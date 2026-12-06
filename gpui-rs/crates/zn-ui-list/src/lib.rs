@@ -27,8 +27,9 @@ use zn_ui_theme::{ElasticScroll, TextInputEvent, ThemeTokens, ZnTextInput, glass
 use crate::cards::{CardListRow, render_cards_view};
 
 pub use crate::cards::{
-    TAG_PILL_GAP, TagPillFit, fit_tag_pills, tag_overflow_chip_width, tag_pill_width,
-    tags_row_width,
+    CARD_ACTION_GAP, CardActionFit, TAG_PILL_GAP, TagPillFit, card_action_button_width,
+    card_count_chip_width, fit_card_actions, fit_tag_pills, tag_overflow_chip_width,
+    tag_pill_width, tags_row_width,
 };
 use crate::fulltext::render_fulltext_view;
 use crate::groups::{compute_groups, webpage_of};
@@ -37,9 +38,11 @@ use crate::toolbar::{
     render_duplicates_banner, render_sort_bar, render_tag_filter_bar, render_toolbar,
 };
 pub use crate::toolbar::{
-    TAG_FILTER_BAR_PX, TAG_FILTER_CHIP_MAX_W, TAG_FILTER_GAP_X, TAG_FILTER_MAX_LINES,
-    TagFilterBarFit, fit_tag_filter_bar, tag_filter_bar_inner_width, tag_filter_chip_width,
+    SortBarMode, TAG_FILTER_BAR_PX, TAG_FILTER_CHIP_MAX_W, TAG_FILTER_GAP_X,
+    TAG_FILTER_MAX_LINES, TagFilterBarFit, ToolbarMode, fit_tag_filter_bar,
+    sort_bar_mode_for_width, tag_filter_bar_inner_width, tag_filter_chip_width,
     tag_filter_clear_width, tag_filter_leading_width, tag_filter_more_width,
+    toolbar_mode_for_width,
 };
 
 /// Group headings as shown in the list: `(label, count)` in display order.
@@ -80,12 +83,13 @@ const PAGE_STEP: usize = 15;
 /// search results with full keyboard navigation.
 pub struct ItemsPaneView {
     pub(crate) state: Entity<AppState>,
-    search_input: Entity<ZnTextInput>,
+    pub(crate) search_input: Entity<ZnTextInput>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) card_list_state: ListState,
     pub(crate) card_list_count: usize,
     pub(crate) card_rows: Vec<CardListRow>,
     pub(crate) card_pane_width: std::rc::Rc<std::cell::Cell<f32>>,
+    pub(crate) toolbar_width: std::rc::Rc<std::cell::Cell<f32>>,
     pub(crate) tag_bar_width: std::rc::Rc<std::cell::Cell<f32>>,
     pub(crate) table_scroll_handle: UniformListScrollHandle,
     pub(crate) table_rows: Vec<TableRow>,
@@ -202,6 +206,7 @@ impl ItemsPaneView {
             card_list_count: 0,
             card_rows: Vec::new(),
             card_pane_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            toolbar_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             tag_bar_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             table_scroll_handle,
             table_rows: Vec::new(),
@@ -736,12 +741,12 @@ impl ItemsPaneView {
             )
         };
 
-        let toolbar = render_toolbar(&self.state, &self.search_input, &theme, cx);
+        let toolbar = render_toolbar(self, &theme, window, cx);
         let tag_filter_bar = render_tag_filter_bar(self, &theme, cx);
         let sort_bar = if in_fulltext {
             None
         } else {
-            Some(render_sort_bar(&self.state, &theme, cx))
+            Some(render_sort_bar(self, &theme, window, cx))
         };
         let duplicates_banner = if in_fulltext {
             None

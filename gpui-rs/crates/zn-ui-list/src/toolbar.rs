@@ -2,45 +2,137 @@ use gpui::{
     App, ClickEvent, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use zn_ui_state::{ActiveDialog, AppState, GroupBy, LibraryView, MenuAction, SortLevel, ViewMode};
+use zn_ui_state::{
+    ActiveDialog, AppState, GroupBy, LibraryView, MenuAction, QuickSearchMode, SortLevel, ViewMode,
+};
 use zn_ui_theme::{
-    ThemeTokens, WhenExt, ZnTextInput, auto_bidi, format_number, icon, is_rtl, mix_hsla,
-    parse_hex_color, pressable, spinner, v_divider, with_alpha,
+    ThemeTokens, WhenExt, auto_bidi, format_number, icon, is_rtl, mix_hsla, parse_hex_color,
+    pressable, spinner, v_divider, with_alpha,
 };
 
 use crate::ItemsPaneView;
+use crate::cards::tag_tooltip;
 use crate::menus::{
     add_menu, add_sort_level_menu, group_by_menu, quick_search_mode_menu, sort_level_menu,
-    tools_menu,
+    toolbar_overflow_menu, tools_menu,
 };
 
+/// Responsive layout tier for the item list search toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarMode {
+    /// Wide desktop (`>= 660px` effective): full search mode label, labeled List/Classic toggle,
+    /// Tools icon, and labeled Add button.
+    Full,
+    /// Medium (`500..660px`): short search mode label, icon-only List/Classic toggle, Tools icon,
+    /// and labeled Add button.
+    Compact,
+    /// Narrow / mobile (`340..500px`): icon-only mode trigger, single view-mode switch icon,
+    /// Tools icon, and icon-only Add button.
+    Narrow,
+    /// Ultra-narrow (`< 340px`, e.g. narrow split pane): icon-only mode trigger, combined overflow
+    /// menu (View + Tools), and icon-only Add button.
+    UltraNarrow,
+}
+
+/// Responsive layout tier for the Group / Sort bar below the toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortBarMode {
+    /// Wide (`>= 700px` effective): full `"Group"` / `"Sort"` / `"Add level"` / `"Customise"` labels.
+    Full,
+    /// Medium (`500..700px`): icon-only Group/Sort indicators and Customise button, compact `"Level"`.
+    Compact,
+    /// Narrow / mobile (`< 500px`): icon-only Group/Sort indicators, `"+"` add-level pill, and
+    /// icon-only Customise button with wrapping.
+    Narrow,
+}
+
+/// Pick the toolbar collapse tier for a pane width at the given UI scale.
+pub fn toolbar_mode_for_width(pane_width: f32, scale: f32) -> ToolbarMode {
+    if !pane_width.is_finite() || pane_width <= 0.0 {
+        return ToolbarMode::Full;
+    }
+    let eff = pane_width / scale.max(0.75);
+    if eff >= 660.0 {
+        ToolbarMode::Full
+    } else if eff >= 500.0 {
+        ToolbarMode::Compact
+    } else if eff >= 340.0 {
+        ToolbarMode::Narrow
+    } else {
+        ToolbarMode::UltraNarrow
+    }
+}
+
+/// Pick the Group / Sort bar collapse tier for a pane width at the given UI scale.
+pub fn sort_bar_mode_for_width(pane_width: f32, scale: f32) -> SortBarMode {
+    if !pane_width.is_finite() || pane_width <= 0.0 {
+        return SortBarMode::Full;
+    }
+    let eff = pane_width / scale.max(0.75);
+    if eff >= 700.0 {
+        SortBarMode::Full
+    } else if eff >= 500.0 {
+        SortBarMode::Compact
+    } else {
+        SortBarMode::Narrow
+    }
+}
+
+fn compact_qmode_label(mode: QuickSearchMode) -> &'static str {
+    match mode {
+        QuickSearchMode::TitleCreatorYear => "Title…",
+        QuickSearchMode::Fields => "Fields",
+        QuickSearchMode::Everything => "All",
+        QuickSearchMode::Fulltext => "Full text",
+    }
+}
+
+fn effective_pane_width(this: &ItemsPaneView, window: &Window) -> f32 {
+    let tb = this.toolbar_width.get();
+    if tb > 0.0 {
+        return tb;
+    }
+    let card = this.card_pane_width.get();
+    if card > 0.0 {
+        return card;
+    }
+    f32::from(window.viewport_size().width)
+}
+
 pub fn render_toolbar(
-    state: &Entity<AppState>,
-    search_input: &Entity<ZnTextInput>,
+    this: &ItemsPaneView,
     theme: &ThemeTokens,
+    window: &Window,
     cx: &Context<ItemsPaneView>,
 ) -> Div {
+    let state = &this.state;
+    let search_input = &this.search_input;
     let st = state.read(cx);
     let qmode = st.qmode;
     let has_query = !st.filter_query.is_empty();
     let search_pending = st.search_pending;
     let view_mode = st.view_mode;
 
+    let pane_width = effective_pane_width(this, window);
+    let mode = toolbar_mode_for_width(pane_width, theme.scale);
+    let narrow_bar = matches!(mode, ToolbarMode::Narrow | ToolbarMode::UltraNarrow);
+
     let hover_wash = with_alpha(theme.foreground, 0.05);
     let primary_hover = with_alpha(theme.primary, 0.90);
 
     // QuickSearchMode inline trigger
     let state_qm = state.clone();
-    let qmode_btn = div()
+    let mut qmode_btn = div()
         .id("toolbar-qmode-btn")
+        .debug_selector(|| "toolbar-qmode-btn".into())
         .flex()
         .flex_none()
         .h(px(30.))
         .ml(px(3.))
-        .pl(px(10.))
-        .pr(px(6.))
+        .pl(px(if narrow_bar { 6. } else { 10. }))
+        .pr(px(if narrow_bar { 4. } else { 6. }))
         .items_center()
-        .gap(px(4.))
+        .gap(px(if narrow_bar { 2. } else { 4. }))
         .rounded(px(6.))
         .cursor_pointer()
         .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
@@ -48,31 +140,68 @@ pub fn render_toolbar(
             state_qm.update(cx, |st, cx| {
                 st.open_popup_menu(ev.position(), 204., items, cx);
             });
-        })
-        .child(
-            div()
-                .text_size(px(12. * theme.scale))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.muted_foreground)
-                .whitespace_nowrap()
-                .child(qmode.label()),
-        )
-        .child(icon("chevron-down", 13., theme.muted_foreground));
+        });
+
+    match mode {
+        ToolbarMode::Full => {
+            qmode_btn = qmode_btn.child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .child(qmode.label()),
+            );
+        }
+        ToolbarMode::Compact => {
+            qmode_btn = qmode_btn
+                .tooltip(tag_tooltip(format!("Search in: {}", qmode.label())))
+                .child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child(compact_qmode_label(qmode)),
+                );
+        }
+        ToolbarMode::Narrow | ToolbarMode::UltraNarrow => {
+            qmode_btn = qmode_btn
+                .tooltip(tag_tooltip(format!("Search in: {}", qmode.label())))
+                .child(icon("sliders-horizontal", 13., theme.muted_foreground));
+        }
+    }
+    qmode_btn = qmode_btn.child(icon("chevron-down", 12., theme.muted_foreground));
     let qmode_btn = pressable(qmode_btn, theme, hover_wash, false);
+
+    let search_min_w = match mode {
+        ToolbarMode::Full => 170.,
+        ToolbarMode::Compact => 130.,
+        ToolbarMode::Narrow => 90.,
+        ToolbarMode::UltraNarrow => 60.,
+    };
 
     // SearchBox
     let mut search_box = div()
+        .id("toolbar-search-box")
+        .debug_selector(|| "toolbar-search-box".into())
         .flex()
         .flex_1()
-        .min_w(px(170.))
+        .min_w(px(search_min_w))
         .h(px(36.))
         .rounded(px(8.))
         .bg(theme.muted)
         .items_center()
         .overflow_hidden()
         .child(qmode_btn)
-        .child(v_divider(18., theme).ml(px(6.)).mr(px(10.)))
-        .child(icon("search", 15., theme.muted_foreground))
+        .child(
+            v_divider(18., theme)
+                .ml(px(if narrow_bar { 3. } else { 6. }))
+                .mr(px(if narrow_bar { 6. } else { 10. })),
+        )
+        .when(mode != ToolbarMode::UltraNarrow, |d| {
+            d.child(icon("search", 15., theme.muted_foreground))
+        })
         .child(
             div()
                 .flex()
@@ -80,8 +209,20 @@ pub fn render_toolbar(
                 .min_w_0()
                 .h_full()
                 .items_center()
-                .pl(px(8.))
-                .pr(px(if has_query { 4. } else { 12. }))
+                .pl(px(if mode == ToolbarMode::UltraNarrow {
+                    2.
+                } else if narrow_bar {
+                    6.
+                } else {
+                    8.
+                }))
+                .pr(px(if has_query {
+                    4.
+                } else if narrow_bar {
+                    8.
+                } else {
+                    12.
+                }))
                 .child(search_input.clone()),
         );
 
@@ -108,7 +249,7 @@ pub fn render_toolbar(
                 .flex()
                 .flex_none()
                 .size(px(24.))
-                .mr(px(6.))
+                .mr(px(4.))
                 .items_center()
                 .justify_center()
                 .rounded(px(5.))
@@ -128,65 +269,23 @@ pub fn render_toolbar(
         ));
     }
 
-    // ViewToggle (List / Classic)
-    let view_toggle = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded(px(8.))
-        .bg(theme.muted)
-        .p(px(3.))
-        .child(view_pill(
-            "view-toggle-cards",
-            "layout-list",
-            "List",
-            view_mode == ViewMode::Cards,
-            ViewMode::Cards,
-            state,
-            theme,
-        ))
-        .child(view_pill(
-            "view-toggle-table",
-            "table-2",
-            "Classic",
-            view_mode == ViewMode::Table,
-            ViewMode::Table,
-            state,
-            theme,
-        ));
-
-    // Tools icon button
-    let state_tools = state.clone();
-    let tools_btn = div()
-        .id("toolbar-tools-btn")
-        .flex()
-        .flex_none()
-        .size(px(32.))
-        .items_center()
-        .justify_center()
-        .rounded(px(8.))
-        .cursor_pointer()
-        .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
-            state_tools.update(cx, |st, cx| {
-                let items = tools_menu(st);
-                st.open_popup_menu(ev.position(), 272., items, cx);
-            });
-        })
-        .child(icon("wrench", 16., theme.muted_foreground));
-    let tools_btn = pressable(tools_btn, theme, hover_wash, false);
-
     // Primary Add button
     let state_add = state.clone();
-    let add_btn = div()
+    let add_labeled = matches!(mode, ToolbarMode::Full | ToolbarMode::Compact);
+    let mut add_btn = div()
         .id("toolbar-add-btn")
+        .debug_selector(|| "toolbar-add-btn".into())
         .flex()
         .flex_none()
         .h(px(36.))
+        .when(!add_labeled, |d| d.w(px(34.)).justify_center())
+        .when(add_labeled, |d| {
+            d.gap(px(6.))
+                .px(px(if mode == ToolbarMode::Full { 14. } else { 11. }))
+        })
         .items_center()
-        .gap(px(6.))
         .rounded(px(8.))
         .bg(theme.primary)
-        .px(px(14.))
         .shadow(theme.primary_shadow())
         .cursor_pointer()
         .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
@@ -195,8 +294,9 @@ pub fn render_toolbar(
                 st.open_popup_menu(ev.position(), 244., items, cx);
             });
         })
-        .child(icon("plus", 14., theme.primary_foreground))
-        .child(
+        .child(icon("plus", 14., theme.primary_foreground));
+    if add_labeled {
+        add_btn = add_btn.child(
             div()
                 .text_size(px(13. * theme.scale))
                 .font_weight(FontWeight::MEDIUM)
@@ -204,29 +304,232 @@ pub fn render_toolbar(
                 .whitespace_nowrap()
                 .child("Add"),
         );
+    } else {
+        add_btn = add_btn.tooltip(tag_tooltip("Add item"));
+    }
     let add_btn = pressable(add_btn, theme, primary_hover, false);
 
-    div()
+    let (pad_x, gap_x) = match mode {
+        ToolbarMode::Full => (16., 10.),
+        ToolbarMode::Compact => (12., 8.),
+        ToolbarMode::Narrow => (10., 6.),
+        ToolbarMode::UltraNarrow => (8., 5.),
+    };
+
+    let mut row = div()
+        .id("items-toolbar")
+        .debug_selector(|| "items-toolbar".into())
         .flex()
         .flex_none()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .items_center()
         .border_b_1()
         .border_color(theme.border_soft)
-        .px(px(16.))
-        .pt(px(14.))
-        .pb(px(10.))
-        .gap(px(10.))
-        .child(search_box)
-        .child(view_toggle)
-        .child(tools_btn)
-        .child(add_btn)
+        .px(px(pad_x))
+        .pt(px(if narrow_bar { 10. } else { 14. }))
+        .pb(px(if narrow_bar { 8. } else { 10. }))
+        .gap(px(gap_x))
+        .child(search_box);
+
+    match mode {
+        ToolbarMode::Full | ToolbarMode::Compact => {
+            let show_labels = mode == ToolbarMode::Full;
+            let view_toggle = div()
+                .id("toolbar-view-toggle")
+                .debug_selector(|| "toolbar-view-toggle".into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .rounded(px(8.))
+                .bg(theme.muted)
+                .p(px(3.))
+                .child(view_pill(
+                    "view-toggle-cards",
+                    "layout-list",
+                    "List",
+                    show_labels,
+                    view_mode == ViewMode::Cards,
+                    ViewMode::Cards,
+                    state,
+                    theme,
+                ))
+                .child(view_pill(
+                    "view-toggle-table",
+                    "table-2",
+                    "Classic",
+                    show_labels,
+                    view_mode == ViewMode::Table,
+                    ViewMode::Table,
+                    state,
+                    theme,
+                ));
+
+            let state_tools = state.clone();
+            let tools_btn = pressable(
+                div()
+                    .id("toolbar-tools-btn")
+                    .debug_selector(|| "toolbar-tools-btn".into())
+                    .flex()
+                    .flex_none()
+                    .size(px(32.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .tooltip(tag_tooltip("Tools"))
+                    .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        state_tools.update(cx, |st, cx| {
+                            let items = tools_menu(st);
+                            st.open_popup_menu(ev.position(), 272., items, cx);
+                        });
+                    })
+                    .child(icon("wrench", 16., theme.muted_foreground)),
+                theme,
+                hover_wash,
+                false,
+            );
+
+            row = row.child(view_toggle).child(tools_btn).child(add_btn);
+        }
+        ToolbarMode::Narrow => {
+            // Single compact toggle button that flips between List and Classic table view.
+            let state_vm = state.clone();
+            let (vm_icon, vm_tip, next_mode) = match view_mode {
+                ViewMode::Cards => ("table-2", "Switch to Classic table", ViewMode::Table),
+                ViewMode::Table => ("layout-list", "Switch to List view", ViewMode::Cards),
+            };
+            let view_switch_btn = pressable(
+                div()
+                    .id("toolbar-view-toggle-compact")
+                    .debug_selector(|| "toolbar-view-toggle-compact".into())
+                    .flex()
+                    .flex_none()
+                    .size(px(32.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .bg(theme.muted)
+                    .cursor_pointer()
+                    .tooltip(tag_tooltip(vm_tip))
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        state_vm.update(cx, |st, cx| st.set_view_mode(next_mode, cx));
+                    })
+                    .child(icon(vm_icon, 15., theme.foreground)),
+                theme,
+                hover_wash,
+                false,
+            );
+
+            let state_tools = state.clone();
+            let tools_btn = pressable(
+                div()
+                    .id("toolbar-tools-btn")
+                    .debug_selector(|| "toolbar-tools-btn".into())
+                    .flex()
+                    .flex_none()
+                    .size(px(32.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .tooltip(tag_tooltip("Tools"))
+                    .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        state_tools.update(cx, |st, cx| {
+                            let items = tools_menu(st);
+                            st.open_popup_menu(ev.position(), 272., items, cx);
+                        });
+                    })
+                    .child(icon("wrench", 16., theme.muted_foreground)),
+                theme,
+                hover_wash,
+                false,
+            );
+
+            row = row.child(view_switch_btn).child(tools_btn).child(add_btn);
+        }
+        ToolbarMode::UltraNarrow => {
+            // Combine View switcher + Tools into a single overflow button so search stays usable.
+            let state_more = state.clone();
+            let overflow_btn = pressable(
+                div()
+                    .id("toolbar-overflow-btn")
+                    .debug_selector(|| "toolbar-overflow-btn".into())
+                    .flex()
+                    .flex_none()
+                    .size(px(32.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .tooltip(tag_tooltip("View & Tools"))
+                    .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        state_more.update(cx, |st, cx| {
+                            let items = toolbar_overflow_menu(st);
+                            st.open_popup_menu(ev.position(), 260., items, cx);
+                        });
+                    })
+                    .child(icon("ellipsis", 16., theme.muted_foreground)),
+                theme,
+                hover_wash,
+                false,
+            );
+
+            row = row.child(overflow_btn).child(add_btn);
+        }
+    }
+
+    let measured_width = this.toolbar_width.clone();
+    let entity_for_width = cx.entity().clone();
+    let search_for_width = this.search_input.clone();
+    let state_for_width = this.state.clone();
+    let scale = theme.scale;
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .on_children_prepainted(move |bounds, _window, cx| {
+            if let Some(first) = bounds.first() {
+                let width = f32::from(first.size.width);
+                if width > 0.0 && (width - measured_width.get()).abs() > 0.5 {
+                    let prev_narrow = matches!(
+                        toolbar_mode_for_width(measured_width.get(), scale),
+                        ToolbarMode::Narrow | ToolbarMode::UltraNarrow
+                    );
+                    let next_narrow = matches!(
+                        toolbar_mode_for_width(width, scale),
+                        ToolbarMode::Narrow | ToolbarMode::UltraNarrow
+                    );
+                    measured_width.set(width);
+                    if prev_narrow != next_narrow {
+                        let is_ft = state_for_width.read(cx).qmode == QuickSearchMode::Fulltext;
+                        let ph = if next_narrow {
+                            if is_ft { "Full text…" } else { "Search…" }
+                        } else if is_ft {
+                            "Search full text…"
+                        } else {
+                            "Search titles, authors, year…"
+                        };
+                        search_for_width.update(cx, |inp, cx| inp.set_placeholder(ph, cx));
+                    }
+                    entity_for_width.update(cx, |_, cx| cx.notify());
+                }
+            }
+        })
+        .child(row)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn view_pill(
     id: &'static str,
     icon_name: &'static str,
     label: &'static str,
+    show_label: bool,
     active: bool,
     target: ViewMode,
     state: &Entity<AppState>,
@@ -244,16 +547,16 @@ fn view_pill(
         with_alpha(theme.foreground, 0.05)
     };
 
-    pressable(
-    div()
+    let mut pill = div()
         .id(id)
         .flex()
         .flex_none()
         .h(px(30.))
         .items_center()
+        .justify_center()
         .gap(px(6.))
         .rounded(px(6.))
-        .px(px(10.))
+        .px(px(if show_label { 10. } else { 8. }))
         .cursor_pointer()
         .when(active, |d| {
             d.bg(theme.background).shadow(theme.sm_shadow())
@@ -261,8 +564,10 @@ fn view_pill(
         .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
             state_c.update(cx, |st, cx| st.set_view_mode(target, cx));
         })
-        .child(icon(icon_name, 14., fg))
-        .child(
+        .child(icon(icon_name, 14., fg));
+
+    if show_label {
+        pill = pill.child(
             div()
                 .text_size(px(13. * theme.scale))
                 .font_weight(if active {
@@ -273,24 +578,32 @@ fn view_pill(
                 .text_color(fg)
                 .whitespace_nowrap()
                 .child(label),
-        ),
-        theme,
-        hover_bg,
-        false,
-    )
+        );
+    } else {
+        pill = pill.tooltip(tag_tooltip(label));
+    }
+
+    pressable(pill, theme, hover_bg, false)
 }
 
 pub fn render_sort_bar(
-    state: &Entity<AppState>,
+    this: &ItemsPaneView,
     theme: &ThemeTokens,
+    window: &Window,
     cx: &Context<ItemsPaneView>,
-) -> Div {
+) -> gpui::Stateful<Div> {
+    let state = &this.state;
     let st = state.read(cx);
     let group_by = st.group_by;
     let sort_levels = st.sort_levels.clone();
     let total = st.total_items;
     let selected_count = st.selected_keys.len();
     let is_cards = st.view_mode == ViewMode::Cards;
+
+    let pane_width = effective_pane_width(this, window);
+    let mode = sort_bar_mode_for_width(pane_width, theme.scale);
+    let full = mode == SortBarMode::Full;
+    let narrow = mode == SortBarMode::Narrow;
 
     let hover_accent = with_alpha(theme.accent, 0.60);
     let hover_wash = with_alpha(theme.foreground, 0.05);
@@ -300,6 +613,7 @@ pub fn render_sort_bar(
     let state_grp = state.clone();
     let group_chip = div()
         .id("sortbar-group-chip")
+        .debug_selector(|| "sortbar-group-chip".into())
         .flex()
         .flex_none()
         .h(px(26.))
@@ -307,7 +621,7 @@ pub fn render_sort_bar(
         .gap(px(4.))
         .rounded_full()
         .border_1()
-        .px(px(10.))
+        .px(px(if narrow { 8. } else { 10. }))
         .cursor_pointer()
         .when(group_none, |d| d.border_color(theme.border).bg(theme.card))
         .when(!group_none, |d| {
@@ -355,57 +669,64 @@ pub fn render_sort_bar(
         true,
     );
 
-    // LevelChips
-    let mut bar = div()
+    let gap_x = if full { 8. } else { 6. };
+    let pad_x = if full { 20. } else { 12. };
+
+    // Left controls (Group + Sort + Level chips + Add level); wraps cleanly when narrow.
+    let mut left_controls = div()
         .flex()
-        .flex_none()
-        .w_full()
+        .flex_wrap()
+        .min_w_0()
         .items_center()
-        .gap(px(8.))
-        .border_b_1()
-        .border_color(theme.border)
-        .px(px(20.))
-        .py(px(6.))
-        .overflow_hidden()
-        // Group label
+        .gap_x(px(gap_x))
+        .gap_y(px(4.))
+        // Group label / icon
         .child(
             div()
+                .id("sortbar-group-label")
                 .flex()
                 .flex_none()
                 .items_center()
                 .gap(px(6.))
+                .when(!full, |d| d.tooltip(tag_tooltip("Group by")))
                 .child(icon("layout-panel-top", 14., theme.muted_foreground))
-                .child(
-                    div()
-                        .text_size(px(12. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .whitespace_nowrap()
-                        .child("Group"),
-                ),
+                .when(full, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .whitespace_nowrap()
+                            .child("Group"),
+                    )
+                }),
         )
         .child(group_chip)
-        .child(v_divider(16., theme).mx(px(2.)))
-        // Sort label
+        .child(v_divider(16., theme).mx(px(if full { 2. } else { 0. })))
+        // Sort label / icon
         .child(
             div()
+                .id("sortbar-sort-label")
                 .flex()
                 .flex_none()
                 .items_center()
                 .gap(px(6.))
+                .when(!full, |d| d.tooltip(tag_tooltip("Sort by")))
                 .child(icon("arrow-down-up", 14., theme.muted_foreground))
-                .child(
-                    div()
-                        .text_size(px(12. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .whitespace_nowrap()
-                        .child("Sort"),
-                ),
+                .when(full, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .whitespace_nowrap()
+                            .child("Sort"),
+                    )
+                }),
         );
 
     let level_count = sort_levels.len();
     for (idx, level) in sort_levels.iter().enumerate() {
         if idx > 0 {
-            bar = bar.child(
+            left_controls = left_controls.child(
                 div()
                     .flex_none()
                     .text_size(px(12. * theme.scale))
@@ -424,9 +745,9 @@ pub fn render_sort_bar(
             .flex()
             .h_full()
             .items_center()
-            .gap(px(6.))
-            .pl(px(10.))
-            .pr(px(4.))
+            .gap(px(if narrow { 4. } else { 6. }))
+            .pl(px(if narrow { 8. } else { 10. }))
+            .pr(px(if narrow { 3. } else { 4. }))
             .child(
                 div()
                     .text_size(px(12. * theme.scale))
@@ -463,11 +784,11 @@ pub fn render_sort_bar(
             .flex()
             .flex_none()
             .h_full()
-            .min_w(px(24.))
+            .min_w(px(22.))
             .items_center()
             .justify_center()
-            .pl(px(4.))
-            .pr(px(10.))
+            .pl(px(3.))
+            .pr(px(if narrow { 7. } else { 10. }))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_accent))
             .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
@@ -491,7 +812,7 @@ pub fn render_sort_bar(
                     .child(level.dir_label()),
             );
 
-        bar = bar.child(
+        left_controls = left_controls.child(
             div()
                 .flex()
                 .flex_none()
@@ -511,44 +832,48 @@ pub fn render_sort_bar(
     if sort_levels.len() < 4 {
         let state_add_lv = state.clone();
         let levels_for_menu = sort_levels.clone();
-        bar = bar.child(pressable(
-            div()
-                .id("sortbar-add-level")
-                .flex()
-                .flex_none()
-                .h(px(26.))
-                .items_center()
-                .gap(px(5.))
-                .rounded_full()
-                .border_1()
-                .border_dashed()
-                .border_color(theme.border)
-                .px(px(8.))
-                .cursor_pointer()
-                .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    let items = add_sort_level_menu(&levels_for_menu);
-                    state_add_lv.update(cx, |st, cx| {
-                        st.open_popup_menu(ev.position(), 208., items, cx);
-                    });
-                })
-                .child(icon("plus", 12., theme.muted_foreground))
-                .child(
-                    div()
-                        .text_size(px(12. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .whitespace_nowrap()
-                        .child("Add level"),
-                ),
-            theme,
-            hover_accent,
-            false,
-        ));
+        let add_lv_label = match mode {
+            SortBarMode::Full => Some("Add level"),
+            SortBarMode::Compact => Some("Level"),
+            SortBarMode::Narrow => None,
+        };
+        let mut add_lv_btn = div()
+            .id("sortbar-add-level")
+            .debug_selector(|| "sortbar-add-level".into())
+            .flex()
+            .flex_none()
+            .h(px(26.))
+            .when(add_lv_label.is_none(), |d| d.w(px(26.)).justify_center())
+            .when(add_lv_label.is_some(), |d| d.gap(px(5.)).px(px(8.)))
+            .items_center()
+            .rounded_full()
+            .border_1()
+            .border_dashed()
+            .border_color(theme.border)
+            .cursor_pointer()
+            .when(add_lv_label.is_none(), |d| {
+                d.tooltip(tag_tooltip("Add sort level"))
+            })
+            .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                let items = add_sort_level_menu(&levels_for_menu);
+                state_add_lv.update(cx, |st, cx| {
+                    st.open_popup_menu(ev.position(), 208., items, cx);
+                });
+            })
+            .child(icon("plus", 12., theme.muted_foreground));
+        if let Some(lbl) = add_lv_label {
+            add_lv_btn = add_lv_btn.child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .child(lbl),
+            );
+        }
+        left_controls = left_controls.child(pressable(add_lv_btn, theme, hover_accent, false));
     }
 
-    // Spacer
-    bar = bar.child(div().flex_1());
-
-    // Item / selection count
+    // Right cluster: Item / selection count + Customise button
     let count_text: SharedString = if selected_count > 1 {
         format!("{} selected", format_number(selected_count as i64)).into()
     } else {
@@ -560,50 +885,73 @@ pub fn render_sort_bar(
         .into()
     };
 
-    bar = bar.child(
-        div()
-            .flex_none()
-            .text_size(px(12. * theme.scale))
-            .text_color(theme.muted_foreground)
-            .whitespace_nowrap()
-            .child(count_text),
-    );
+    let mut right_controls = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(12. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .whitespace_nowrap()
+                .child(count_text),
+        );
 
     // Customise ghost button (Cards view)
     if is_cards {
         let state_cust = state.clone();
-        bar = bar.child(pressable(
-            div()
-                .id("sortbar-customise-btn")
-                .flex()
-                .flex_none()
-                .h(px(24.))
-                .items_center()
-                .gap(px(6.))
-                .rounded(px(6.))
-                .px(px(8.))
-                .cursor_pointer()
-                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    state_cust.update(cx, |st, cx| {
-                        st.open_dialog = Some(ActiveDialog::CustomizeCards);
-                        cx.notify();
-                    });
-                })
-                .child(icon("settings-2", 14., theme.muted_foreground))
-                .child(
-                    div()
-                        .text_size(px(12. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .whitespace_nowrap()
-                        .child("Customise"),
-                ),
-            theme,
-            hover_wash,
-            false,
-        ));
+        let mut cust_btn = div()
+            .id("sortbar-customise-btn")
+            .debug_selector(|| "sortbar-customise-btn".into())
+            .flex()
+            .flex_none()
+            .h(px(24.))
+            .when(!full, |d| d.w(px(26.)).justify_center())
+            .when(full, |d| d.gap(px(6.)).px(px(8.)))
+            .items_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(!full, |d| d.tooltip(tag_tooltip("Customise cards")))
+            .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                state_cust.update(cx, |st, cx| {
+                    st.open_dialog = Some(ActiveDialog::CustomizeCards);
+                    cx.notify();
+                });
+            })
+            .child(icon("settings-2", 14., theme.muted_foreground));
+        if full {
+            cust_btn = cust_btn.child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .child("Customise"),
+            );
+        }
+        right_controls = right_controls.child(pressable(cust_btn, theme, hover_wash, false));
     }
 
-    bar
+    div()
+        .id("items-sort-bar")
+        .debug_selector(|| "items-sort-bar".into())
+        .flex()
+        .flex_wrap()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .justify_between()
+        .gap_x(px(8.))
+        .gap_y(px(5.))
+        .border_b_1()
+        .border_color(theme.border)
+        .px(px(pad_x))
+        .py(px(6.))
+        .overflow_hidden()
+        .child(left_controls)
+        .child(right_controls)
 }
 
 /// Quiet Paper banner shown above the item list when viewing Duplicate Items.
@@ -640,14 +988,17 @@ pub fn render_duplicates_banner(
     let banner = div()
         .id("duplicates-merge-banner")
         .flex()
+        .flex_wrap()
         .flex_none()
         .w_full()
+        .min_w_0()
         .items_center()
         .justify_between()
-        .gap(px(12.))
+        .gap_x(px(12.))
+        .gap_y(px(8.))
         .border_b_1().border_color(with_alpha(theme.foreground, 0.22))
         .bg(mix_hsla(theme.foreground, 0.06, theme.card))
-        .px(px(20.))
+        .px(px(16.))
         .py(px(10.))
         .child(
             div()

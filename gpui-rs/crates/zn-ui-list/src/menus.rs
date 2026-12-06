@@ -240,6 +240,35 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
     out
 }
 
+/// Overflow menu used when the item list toolbar is ultra-narrow (`< 340px`),
+/// combining view-mode switching with the regular Tools menu items.
+pub fn toolbar_overflow_menu(st: &AppState) -> Vec<PopupMenuItem> {
+    let mut out = vec![
+        PopupMenuItem::Heading("View".into()),
+        action_item(
+            "List View",
+            Some("layout-list"),
+            None,
+            st.view_mode == zn_ui_state::ViewMode::Cards,
+            false,
+            false,
+            MenuAction::SetViewMode(zn_ui_state::ViewMode::Cards),
+        ),
+        action_item(
+            "Classic Table",
+            Some("table-2"),
+            None,
+            st.view_mode == zn_ui_state::ViewMode::Table,
+            false,
+            false,
+            MenuAction::SetViewMode(zn_ui_state::ViewMode::Table),
+        ),
+        PopupMenuItem::Separator,
+    ];
+    out.extend(tools_menu(st));
+    out
+}
+
 pub fn add_menu() -> Vec<PopupMenuItem> {
     vec![
         action_item(

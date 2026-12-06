@@ -249,7 +249,7 @@ impl ZoteroLocalSection {
             );
         }
         col = col.child(buttons);
-        col = col.child(div().w(px(380.)).child(self.path_input.clone()));
+        col = col.child(div().w_full().max_w(px(380.)).child(self.path_input.clone()));
 
         // result of the last check
         if let Some(check) = &view.checked {

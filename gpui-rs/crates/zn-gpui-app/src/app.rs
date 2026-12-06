@@ -1714,12 +1714,14 @@ impl ZincApp {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_status_bar(
         &self,
         total_items: i64,
         selected_count: usize,
         services_connected: bool,
         sync_status: &SyncState,
+        viewport_w: f32,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -1729,6 +1731,16 @@ impl ZincApp {
             let st = self.state.read(cx);
             (st.unread_notifications, st.notification_tray_open)
         };
+
+        let eff_w = if viewport_w.is_finite() && viewport_w > 0.0 {
+            viewport_w / theme.scale.max(0.75)
+        } else {
+            1280.0
+        };
+        let show_layout_label = eff_w >= 640.0;
+        let show_sync_label = eff_w >= 500.0;
+        let show_conn_label = eff_w >= 430.0;
+        let tight = eff_w < 500.0;
 
         let count_text = {
             let item_word = if total_items == 1 { "item" } else { "items" };
@@ -1768,86 +1780,139 @@ impl ZincApp {
             "Offline"
         };
 
+        let mut conn_pill = div()
+            .id("status-connector-pill")
+            .flex()
+            .h(px(18.))
+            .items_center()
+            .gap(px(5.))
+            .rounded_full()
+            .px(px(if show_conn_label { 7. } else { 5. }))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.open_settings(Some("integrations"), cx);
+                });
+            }))
+            .child(div().size(px(6.)).rounded_full().bg(conn_dot_color));
+        if show_conn_label {
+            conn_pill = conn_pill.child(
+                div()
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .child(conn_label),
+            );
+        }
+
+        let mut sync_pill = div()
+            .id("status-sync-pill")
+            .flex()
+            .h(px(18.))
+            .items_center()
+            .gap(px(4.))
+            .rounded_full()
+            .px(px(if show_sync_label { 7. } else { 5. }))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.open_dialog = Some(ActiveDialog::SyncStatus);
+                    cx.notify();
+                });
+            }))
+            .child(icon("refresh-cw", 11., sync_color));
+        if show_sync_label {
+            sync_pill = sync_pill.child(
+                div()
+                    .text_size(px(11. * theme.scale))
+                    .text_color(sync_color)
+                    .whitespace_nowrap()
+                    .child(sync_label),
+            );
+        }
+
+        let mut layout_btn = div()
+            .id("status-customize-layout")
+            .flex()
+            .h(px(18.))
+            .items_center()
+            .gap(px(4.))
+            .rounded(px(4.))
+            .px(px(if show_layout_label { 6. } else { 5. }))
+            .cursor_pointer()
+            .when(edit_mode, |d| d.bg(with_alpha(theme.primary, 0.14)))
+            .when(!edit_mode, |d| d.hover(move |s| s.bg(hover_bg)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                this.toggle_layout_edit(cx);
+            }))
+            .child(icon(
+                "layout-dashboard",
+                11.,
+                if edit_mode {
+                    theme.primary_deep
+                } else {
+                    theme.muted_foreground
+                },
+            ));
+        if show_layout_label {
+            layout_btn = layout_btn.child(
+                div()
+                    .text_size(px(11. * theme.scale))
+                    .font_weight(if edit_mode {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if edit_mode {
+                        theme.primary_deep
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .whitespace_nowrap()
+                    .child("Customize Layout"),
+            );
+        }
+
         div()
+            .id("zinc-status-bar")
+            .debug_selector(|| "zinc-status-bar".into())
             .flex()
             .flex_none()
             .h(px(24.))
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .items_center()
             .justify_between()
             .border_t_1()
             .border_color(theme.border_soft)
             .bg(with_alpha(theme.muted, 0.45))
-            .px(px(12.))
-            .gap(px(10.))
+            .px(px(if tight { 8. } else { 12. }))
+            .gap(px(if tight { 6. } else { 10. }))
             // Left: item count & selection summary
             .child(
                 div()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .truncate()
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .whitespace_nowrap()
                     .child(count_text),
             )
-            // Right: Integrations status, Sync state, Customize Layout, Shortcut Help (?)
+            // Right: Integrations status, Sync state, Notifications, Customize Layout, Shortcut Help (?)
             .child(
                 div()
+                    .id("zinc-status-bar-right")
+                    .debug_selector(|| "zinc-status-bar-right".into())
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(6.))
-                    // Subtle local integrations indicator (click opens Integrations settings)
-                    .child(
-                        div()
-                            .id("status-connector-pill")
-                            .flex()
-                            .h(px(18.))
-                            .items_center()
-                            .gap(px(5.))
-                            .rounded_full()
-                            .px(px(7.))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                this.state.update(cx, |s, cx| {
-                                    s.open_settings(Some("integrations"), cx);
-                                });
-                            }))
-                            .child(div().size(px(6.)).rounded_full().bg(conn_dot_color))
-                            .child(
-                                div()
-                                    .text_size(px(11. * theme.scale))
-                                    .text_color(theme.muted_foreground)
-                                    .whitespace_nowrap()
-                                    .child(conn_label),
-                            ),
-                    )
-                    // Sync status pill (click opens SyncStatus dialog)
-                    .child(
-                        div()
-                            .id("status-sync-pill")
-                            .flex()
-                            .h(px(18.))
-                            .items_center()
-                            .gap(px(4.))
-                            .rounded_full()
-                            .px(px(7.))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                this.state.update(cx, |s, cx| {
-                                    s.open_dialog = Some(ActiveDialog::SyncStatus);
-                                    cx.notify();
-                                });
-                            }))
-                            .child(icon("refresh-cw", 11., sync_color))
-                            .child(
-                                div()
-                                    .text_size(px(11. * theme.scale))
-                                    .text_color(sync_color)
-                                    .whitespace_nowrap()
-                                    .child(sync_label),
-                            ),
-                    )
+                    .gap(px(if tight { 4. } else { 6. }))
+                    .child(conn_pill)
+                    .child(sync_pill)
                     // Notification bell: unread count, opens the tray of past toasts
                     .child(
                         div()
@@ -1889,48 +1954,7 @@ impl ZincApp {
                                 )
                             }),
                     )
-                    // Customize Layout toggle button
-                    .child(
-                        div()
-                            .id("status-customize-layout")
-                            .flex()
-                            .h(px(18.))
-                            .items_center()
-                            .gap(px(4.))
-                            .rounded(px(4.))
-                            .px(px(6.))
-                            .cursor_pointer()
-                            .when(edit_mode, |d| d.bg(with_alpha(theme.primary, 0.14)))
-                            .when(!edit_mode, |d| d.hover(move |s| s.bg(hover_bg)))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                this.toggle_layout_edit(cx);
-                            }))
-                            .child(icon(
-                                "layout-dashboard",
-                                11.,
-                                if edit_mode {
-                                    theme.primary_deep
-                                } else {
-                                    theme.muted_foreground
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(11. * theme.scale))
-                                    .font_weight(if edit_mode {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if edit_mode {
-                                        theme.primary_deep
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .whitespace_nowrap()
-                                    .child("Customize Layout"),
-                            ),
-                    )
+                    .child(layout_btn)
                     // Shortcut Help ("?") button
                     .child(
                         div()
@@ -2063,6 +2087,24 @@ impl ZincApp {
         let eff_itempane_w = responsive.inspector_w;
         let center_min_w = responsive.center_min_w;
 
+        let is_mobile = viewport_w.is_finite() && viewport_w > 0.0 && viewport_w < 540.0;
+        let edit_mode = self.dock_layout.edit_mode;
+        // On phone-width viewports, show an explicitly toggled Sidebar or Inspector as a
+        // full-height overlay drawer instead of crushing the item list to ~180px beside a 140px pane.
+        let mobile_drawer_slot = if is_mobile && !edit_mode {
+            if eff_left_open {
+                Some(PaneSlot::Sidebar)
+            } else if eff_right_open {
+                Some(PaneSlot::Inspector)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let inline_left_open = eff_left_open && mobile_drawer_slot != Some(PaneSlot::Sidebar);
+        let inline_right_open = eff_right_open && mobile_drawer_slot != Some(PaneSlot::Inspector);
+
         let is_library = active_tab == ActiveTab::Library;
         let is_settings = active_tab == ActiveTab::Settings;
         let active_web_view = match &active_tab {
@@ -2081,7 +2123,6 @@ impl ZincApp {
         };
 
         let handle_hover = with_alpha(theme.primary, 0.55);
-        let edit_mode = self.dock_layout.edit_mode;
 
         // Collect all visible columns and their visible vertical stacks.
         struct VisibleStack {
@@ -2106,8 +2147,8 @@ impl ZincApp {
             let mut has_sidebar = false;
             let mut has_section = false;
             for (stack_idx, st) in col.iter().enumerate() {
-                let vis = st.visible_panes(eff_left_open, eff_right_open);
-                if let Some(active_slot) = st.active_visible(eff_left_open, eff_right_open) {
+                let vis = st.visible_panes(inline_left_open, inline_right_open);
+                if let Some(active_slot) = st.active_visible(inline_left_open, inline_right_open) {
                     for &s in &vis {
                         match s {
                             PaneSlot::ItemList => has_item_list = true,
@@ -2151,16 +2192,18 @@ impl ZincApp {
         let last_is_flush_sidebar =
             !edit_mode && visible_cols.last().is_some_and(|c| c.is_pure_sidebar);
 
+        let outer_pad = if is_mobile { 6. } else { 12. };
         let mut library_row = div()
+            .relative()
             .flex()
             .flex_row()
             .flex_1()
             .min_h_0()
             .w_full()
-            .pt(px(12.))
-            .pb(px(12.))
-            .pl(px(if first_is_flush_sidebar { 0. } else { 12. }))
-            .pr(px(if last_is_flush_sidebar { 0. } else { 12. }));
+            .pt(px(outer_pad))
+            .pb(px(outer_pad))
+            .pl(px(if first_is_flush_sidebar { 0. } else { outer_pad }))
+            .pr(px(if last_is_flush_sidebar { 0. } else { outer_pad }));
 
         for (v_idx, vcol) in visible_cols.iter().enumerate() {
             if v_idx > 0 {
@@ -2253,6 +2296,68 @@ impl ZincApp {
             library_row = library_row.child(col_div);
         }
 
+        // Mobile drawer overlay for Sidebar / Inspector when toggled open at < 540px.
+        if let Some(drawer_slot) = mobile_drawer_slot {
+            let is_left_drawer = drawer_slot == PaneSlot::Sidebar;
+            let drawer_w = if is_left_drawer {
+                (viewport_w * 0.84).min(300.0).max(200.0)
+            } else {
+                (viewport_w * 0.90).min(360.0).max(240.0)
+            };
+            let drawer_pane = match drawer_slot {
+                PaneSlot::Sidebar => div()
+                    .id("mobile-drawer-sidebar")
+                    .occlude()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .h_full()
+                    .w(px(drawer_w))
+                    .bg(theme.card)
+                    .border_r_1()
+                    .border_color(theme.border)
+                    .shadow(theme.raised_shadow())
+                    .child(self.sidebar.clone()),
+                _ => div()
+                    .id("mobile-drawer-inspector")
+                    .occlude()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .h_full()
+                    .w(px(drawer_w))
+                    .bg(theme.card)
+                    .border_l_1()
+                    .border_color(theme.border)
+                    .shadow(theme.raised_shadow())
+                    .child(self.item_pane.clone()),
+            };
+            let drawer_layer = div()
+                .id("mobile-pane-drawer-layer")
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_row()
+                .when(!is_left_drawer, |d| d.justify_end())
+                .child(
+                    div()
+                        .id("mobile-pane-drawer-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::rgba(0x00000044))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.narrow_open_pane = None;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(drawer_pane);
+            library_row = library_row.child(drawer_layer);
+        }
+
         // Files dragged in from the desktop land anywhere in the library view. The selected
         // collection receives them, or the library root for any other view. Drop targets
         // inside (sidebar rows, the item list) take the files first. The ring is a light
@@ -2296,6 +2401,7 @@ impl ZincApp {
             selected_count,
             services_connected,
             &sync_status,
+            viewport_w,
             &theme,
             cx,
         );

@@ -127,6 +127,122 @@ pub fn tag_overflow_chip_width(hidden: usize, font_size: f32) -> f32 {
     (chars * font_size * TAG_CHAR_W).ceil()
 }
 
+/// Horizontal gap between action buttons in a card's action row.
+pub const CARD_ACTION_GAP: f32 = 6.0;
+
+/// Estimated width of a card action button (with or without its text label).
+pub fn card_action_button_width(label: &str, labeled: bool, compact: bool, scale: f32) -> f32 {
+    let icon_w: f32 = if compact { 13.0 } else { 14.0 };
+    if compact || !labeled {
+        let pad: f32 = if compact { 6.0 } else { 8.0 };
+        (pad * 2.0 + icon_w + 2.0).ceil()
+    } else {
+        let font_size = 12.0 * scale;
+        let text_w = (label.chars().count() as f32 * font_size * 0.62).ceil();
+        (20.0 + icon_w + 5.0 + text_w + 4.0).ceil()
+    }
+}
+
+/// Estimated width of a card count chip (notes or extra attachments).
+pub fn card_count_chip_width(label: &str, is_notes: bool, compact: bool, scale: f32) -> f32 {
+    let icon_w = if compact { 13.0 } else { 14.0 };
+    let pad = if compact {
+        6.0
+    } else if is_notes {
+        10.0
+    } else {
+        9.0
+    };
+    let font_size = 12.0 * scale;
+    let text_w = (label.chars().count() as f32 * font_size * 0.62).ceil();
+    (pad * 2.0 + icon_w + 5.0 + text_w + 4.0).ceil()
+}
+
+/// Responsive fit plan for a card's bottom action row so buttons never slice off at the right edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardActionFit {
+    /// Keep text label on the primary button (`Open PDF` / `Find full text`).
+    pub primary_labeled: bool,
+    /// Keep text labels on secondary buttons (`Open webpage`, `Cite`, `Quick Copy`).
+    pub secondary_labeled: bool,
+    /// How many items in the action row fit whole inside `available_width`.
+    pub visible_count: usize,
+}
+
+fn row_total_width(widths: &[f32], gap: f32) -> f32 {
+    if widths.is_empty() {
+        return 0.0;
+    }
+    widths.iter().sum::<f32>() + gap * (widths.len().saturating_sub(1) as f32)
+}
+
+fn prefix_fit_count(widths: &[f32], available_width: f32, gap: f32) -> usize {
+    let mut used = 0.0;
+    let mut count = 0usize;
+    for (idx, &w) in widths.iter().enumerate() {
+        let next = used + w + if idx == 0 { 0.0 } else { gap };
+        if next > available_width {
+            break;
+        }
+        used = next;
+        count += 1;
+    }
+    count
+}
+
+/// Fit a card's action buttons inside `available_width`:
+/// 1. Full labels if everything fits.
+/// 2. Primary CTA stays labeled; secondary buttons drop to icon-only (with tooltips).
+/// 3. If still too wide, primary also drops to icon-only and only whole buttons that fit are drawn.
+pub fn fit_card_actions(
+    full_widths: &[f32],
+    secondary_compact_widths: &[f32],
+    all_compact_widths: &[f32],
+    available_width: f32,
+    gap: f32,
+) -> CardActionFit {
+    let total = full_widths.len();
+    if total == 0 || !(available_width > 0.0) || !available_width.is_finite() {
+        return CardActionFit {
+            primary_labeled: true,
+            secondary_labeled: true,
+            visible_count: total,
+        };
+    }
+
+    if row_total_width(full_widths, gap) <= available_width {
+        return CardActionFit {
+            primary_labeled: true,
+            secondary_labeled: true,
+            visible_count: total,
+        };
+    }
+
+    if row_total_width(secondary_compact_widths, gap) <= available_width {
+        return CardActionFit {
+            primary_labeled: true,
+            secondary_labeled: false,
+            visible_count: total,
+        };
+    }
+
+    let sec_fit = prefix_fit_count(secondary_compact_widths, available_width, gap);
+    let all_fit = prefix_fit_count(all_compact_widths, available_width, gap);
+    if all_fit > sec_fit || sec_fit == 0 {
+        CardActionFit {
+            primary_labeled: false,
+            secondary_labeled: false,
+            visible_count: all_fit.max(1).min(total),
+        }
+    } else {
+        CardActionFit {
+            primary_labeled: true,
+            secondary_labeled: false,
+            visible_count: sec_fit,
+        }
+    }
+}
+
 /// Which tag pills a card draws: `shown` pills (a prefix, in order), how many the `+N` chip hides,
 /// and whether the first pill shrinks with an ellipsis instead of being cut mid-word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1217,162 +1333,54 @@ fn render_card_row(
     }
 
     // Actions & attachment/note count badges row
-    // The row clips overflowing buttons, so it gets 4 px of padding (cancelled by a negative
-    // margin at the sides) to leave room for the buttons' small shadows and hover glow.
+    // Fit whole buttons into the card width (collapsing secondary labels to icon-only with
+    // tooltips before dropping trailing buttons) so no button is ever sliced off at the edge.
     let mut actions_row = div()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(CARD_ACTION_GAP))
         .mt(px(if compact { 4. } else { 7. }))
         .mx(px(-4.))
         .px(px(4.))
         .pb(px(4.))
         .overflow_hidden();
-    let mut has_any_action = false;
 
+    enum CardActionSpec {
+        PrimaryPdf {
+            att_key: String,
+            label: &'static str,
+        },
+        FindFullText,
+        OpenWebpage(String),
+        Cite,
+        QuickCopy,
+        Notes(i64),
+        ExtraAtts(i64),
+    }
+
+    let mut specs: Vec<CardActionSpec> = Vec::with_capacity(6);
     if let Some(ref pa) = item.primary_attachment {
-        has_any_action = true;
-        let state_open = state.clone();
-        let att_key = pa.key.clone();
-        let it_key = key.clone();
-        let it_title = title_str.clone();
-        actions_row = actions_row.child(card_action_btn(
-            ("card-open-pdf", row_idx),
-            "file-text",
-            open_label(&pa.content_type),
-            ActionTint::Orange,
-            true,
-            compact,
-            theme,
-            move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                cx.stop_propagation();
-                state_open.update(cx, |st, cx| {
-                    st.open_attachment_tab(&att_key, &it_title, &it_key, cx);
-                });
-            },
-        ));
+        specs.push(CardActionSpec::PrimaryPdf {
+            att_key: pa.key.clone(),
+            label: open_label(&pa.content_type),
+        });
     }
-
     if needs_full_text(item) {
-        has_any_action = true;
-        let state_ft = state.clone();
-        let key_ft = key.clone();
-        actions_row = actions_row.child(card_action_btn(
-            ("card-find-ft", row_idx),
-            "download",
-            "Find full text",
-            ActionTint::Blue,
-            true,
-            compact,
-            theme,
-            move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                cx.stop_propagation();
-                state_ft.update(cx, |st, cx| {
-                    st.run_menu_action(MenuAction::FindFullText(key_ft.clone()), cx);
-                });
-            },
-        ));
+        specs.push(CardActionSpec::FindFullText);
     }
-
     let webpage_opt = webpage_of(item);
     if let Some(url) = webpage_opt.clone() {
-        has_any_action = true;
-        actions_row = actions_row.child(card_action_btn(
-            ("card-open-web", row_idx),
-            "external-link",
-            "Open webpage",
-            ActionTint::Neutral,
-            false,
-            compact,
-            theme,
-            move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                cx.stop_propagation();
-                cx.open_url(&url);
-            },
-        ));
+        specs.push(CardActionSpec::OpenWebpage(url));
     }
-
     if is_regular(item) {
-        has_any_action = true;
-        let state_cite = state.clone();
-        let key_cite = key.clone();
-        actions_row = actions_row.child(card_action_btn(
-            ("card-cite", row_idx),
-            "copy",
-            "Cite",
-            ActionTint::Neutral,
-            false,
-            compact,
-            theme,
-            move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                cx.stop_propagation();
-                state_cite.update(cx, |st, cx| st.copy_citation(&key_cite, false, cx));
-            },
-        ));
-
+        specs.push(CardActionSpec::Cite);
         if !compact {
-            let state_qc = state.clone();
-            let key_qc = key.clone();
-            actions_row = actions_row.child(card_action_btn(
-                ("card-quick-copy", row_idx),
-                "clipboard-copy",
-                "Quick Copy",
-                ActionTint::Neutral,
-                false,
-                compact,
-                theme,
-                move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    cx.stop_propagation();
-                    state_qc.update(cx, |st, cx| {
-                        let keys = if st.is_selected(&key_qc) && st.selected_keys.len() > 1 {
-                            st.selected_keys.clone()
-                        } else {
-                            vec![key_qc.clone()]
-                        };
-                        let toast_title = if keys.len() > 1 {
-                            format!("Quick Copied {} citations", keys.len())
-                        } else {
-                            "Quick Copied citation".into()
-                        };
-                        st.copy_citations(
-                            CitationCopy {
-                                keys,
-                                bibliography: true,
-                                toast_title,
-                                show_text: true,
-                                start_drag: true,
-                            },
-                            cx,
-                        );
-                    });
-                },
-            ));
+            specs.push(CardActionSpec::QuickCopy);
         }
     }
-
     if st.show_card_icons && item.note_count > 0 {
-        has_any_action = true;
-        let state_notes = state.clone();
-        let key_notes = key.clone();
-        let label = if compact {
-            item.note_count.to_string()
-        } else {
-            plural(item.note_count, "note")
-        };
-        actions_row = actions_row.child(count_chip(
-            ("card-notes", row_idx),
-            "sticky-note",
-            label,
-            true,
-            compact,
-            theme,
-            move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                cx.stop_propagation();
-                state_notes.update(cx, |st, cx| st.toggle_item_children(&key_notes, cx));
-            },
-        ));
+        specs.push(CardActionSpec::Notes(item.note_count));
     }
-
     let extra_atts = extra_attachments(item);
     let badge_atts = if extra_atts > 0 {
         extra_atts
@@ -1382,21 +1390,255 @@ fn render_card_row(
         0
     };
     if st.show_card_icons && badge_atts > 0 {
-        has_any_action = true;
-        let state_atts = state.clone();
-        let key_atts = key.clone();
-        actions_row = actions_row.child(count_chip(
-            ("card-atts", row_idx),
-            "paperclip",
-            badge_atts.to_string(),
-            false,
-            compact,
-            theme,
-            move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                cx.stop_propagation();
-                state_atts.update(cx, |st, cx| st.toggle_item_children(&key_atts, cx));
-            },
-        ));
+        specs.push(CardActionSpec::ExtraAtts(badge_atts));
+    }
+
+    let action_avail = tags_row_width(card_width);
+    let full_widths: Vec<f32> = specs
+        .iter()
+        .map(|s| match s {
+            CardActionSpec::PrimaryPdf { label, .. } => {
+                card_action_button_width(label, !compact, compact, theme.scale)
+            }
+            CardActionSpec::FindFullText => {
+                card_action_button_width("Find full text", !compact, compact, theme.scale)
+            }
+            CardActionSpec::OpenWebpage(_) => {
+                card_action_button_width("Open webpage", !compact, compact, theme.scale)
+            }
+            CardActionSpec::Cite => {
+                card_action_button_width("Cite", !compact, compact, theme.scale)
+            }
+            CardActionSpec::QuickCopy => {
+                card_action_button_width("Quick Copy", !compact, compact, theme.scale)
+            }
+            CardActionSpec::Notes(n) => {
+                let lbl = if compact {
+                    n.to_string()
+                } else {
+                    plural(*n, "note")
+                };
+                card_count_chip_width(&lbl, true, compact, theme.scale)
+            }
+            CardActionSpec::ExtraAtts(n) => {
+                card_count_chip_width(&n.to_string(), false, compact, theme.scale)
+            }
+        })
+        .collect();
+    let sec_compact_widths: Vec<f32> = specs
+        .iter()
+        .map(|s| match s {
+            CardActionSpec::PrimaryPdf { label, .. } => {
+                card_action_button_width(label, !compact, compact, theme.scale)
+            }
+            CardActionSpec::FindFullText => {
+                card_action_button_width("Find full text", !compact, compact, theme.scale)
+            }
+            CardActionSpec::OpenWebpage(_) => {
+                card_action_button_width("Open webpage", false, compact, theme.scale)
+            }
+            CardActionSpec::Cite => card_action_button_width("Cite", false, compact, theme.scale),
+            CardActionSpec::QuickCopy => {
+                card_action_button_width("Quick Copy", false, compact, theme.scale)
+            }
+            CardActionSpec::Notes(n) => {
+                card_count_chip_width(&n.to_string(), true, compact, theme.scale)
+            }
+            CardActionSpec::ExtraAtts(n) => {
+                card_count_chip_width(&n.to_string(), false, compact, theme.scale)
+            }
+        })
+        .collect();
+    let all_compact_widths: Vec<f32> = specs
+        .iter()
+        .map(|s| match s {
+            CardActionSpec::PrimaryPdf { label, .. } => {
+                card_action_button_width(label, false, compact, theme.scale)
+            }
+            CardActionSpec::FindFullText => {
+                card_action_button_width("Find full text", false, compact, theme.scale)
+            }
+            CardActionSpec::OpenWebpage(_) => {
+                card_action_button_width("Open webpage", false, compact, theme.scale)
+            }
+            CardActionSpec::Cite => card_action_button_width("Cite", false, compact, theme.scale),
+            CardActionSpec::QuickCopy => {
+                card_action_button_width("Quick Copy", false, compact, theme.scale)
+            }
+            CardActionSpec::Notes(n) => {
+                card_count_chip_width(&n.to_string(), true, compact, theme.scale)
+            }
+            CardActionSpec::ExtraAtts(n) => {
+                card_count_chip_width(&n.to_string(), false, compact, theme.scale)
+            }
+        })
+        .collect();
+
+    let action_fit = fit_card_actions(
+        &full_widths,
+        &sec_compact_widths,
+        &all_compact_widths,
+        action_avail,
+        CARD_ACTION_GAP,
+    );
+    let primary_labeled = !compact && action_fit.primary_labeled;
+    let secondary_labeled = !compact && action_fit.secondary_labeled;
+    let has_any_action = !specs.is_empty();
+
+    for spec in specs.into_iter().take(action_fit.visible_count) {
+        match spec {
+            CardActionSpec::PrimaryPdf { att_key, label } => {
+                let state_open = state.clone();
+                let it_key = key.clone();
+                let it_title = title_str.clone();
+                actions_row = actions_row.child(card_action_btn(
+                    ("card-open-pdf", row_idx),
+                    "file-text",
+                    label,
+                    ActionTint::Orange,
+                    true,
+                    compact,
+                    primary_labeled,
+                    theme,
+                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_open.update(cx, |st, cx| {
+                            st.open_attachment_tab(&att_key, &it_title, &it_key, cx);
+                        });
+                    },
+                ));
+            }
+            CardActionSpec::FindFullText => {
+                let state_ft = state.clone();
+                let key_ft = key.clone();
+                actions_row = actions_row.child(card_action_btn(
+                    ("card-find-ft", row_idx),
+                    "download",
+                    "Find full text",
+                    ActionTint::Blue,
+                    true,
+                    compact,
+                    primary_labeled,
+                    theme,
+                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_ft.update(cx, |st, cx| {
+                            st.run_menu_action(MenuAction::FindFullText(key_ft.clone()), cx);
+                        });
+                    },
+                ));
+            }
+            CardActionSpec::OpenWebpage(url) => {
+                actions_row = actions_row.child(card_action_btn(
+                    ("card-open-web", row_idx),
+                    "external-link",
+                    "Open webpage",
+                    ActionTint::Neutral,
+                    false,
+                    compact,
+                    secondary_labeled,
+                    theme,
+                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        cx.open_url(&url);
+                    },
+                ));
+            }
+            CardActionSpec::Cite => {
+                let state_cite = state.clone();
+                let key_cite = key.clone();
+                actions_row = actions_row.child(card_action_btn(
+                    ("card-cite", row_idx),
+                    "copy",
+                    "Cite",
+                    ActionTint::Neutral,
+                    false,
+                    compact,
+                    secondary_labeled,
+                    theme,
+                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_cite.update(cx, |st, cx| st.copy_citation(&key_cite, false, cx));
+                    },
+                ));
+            }
+            CardActionSpec::QuickCopy => {
+                let state_qc = state.clone();
+                let key_qc = key.clone();
+                actions_row = actions_row.child(card_action_btn(
+                    ("card-quick-copy", row_idx),
+                    "clipboard-copy",
+                    "Quick Copy",
+                    ActionTint::Neutral,
+                    false,
+                    compact,
+                    secondary_labeled,
+                    theme,
+                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_qc.update(cx, |st, cx| {
+                            let keys = if st.is_selected(&key_qc) && st.selected_keys.len() > 1 {
+                                st.selected_keys.clone()
+                            } else {
+                                vec![key_qc.clone()]
+                            };
+                            let toast_title = if keys.len() > 1 {
+                                format!("Quick Copied {} citations", keys.len())
+                            } else {
+                                "Quick Copied citation".into()
+                            };
+                            st.copy_citations(
+                                CitationCopy {
+                                    keys,
+                                    bibliography: true,
+                                    toast_title,
+                                    show_text: true,
+                                    start_drag: true,
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                ));
+            }
+            CardActionSpec::Notes(n) => {
+                let state_notes = state.clone();
+                let key_notes = key.clone();
+                let label = if compact || !secondary_labeled {
+                    n.to_string()
+                } else {
+                    plural(n, "note")
+                };
+                actions_row = actions_row.child(count_chip(
+                    ("card-notes", row_idx),
+                    "sticky-note",
+                    label,
+                    true,
+                    compact,
+                    theme,
+                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_notes.update(cx, |st, cx| st.toggle_item_children(&key_notes, cx));
+                    },
+                ));
+            }
+            CardActionSpec::ExtraAtts(n) => {
+                let state_atts = state.clone();
+                let key_atts = key.clone();
+                actions_row = actions_row.child(count_chip(
+                    ("card-atts", row_idx),
+                    "paperclip",
+                    n.to_string(),
+                    false,
+                    compact,
+                    theme,
+                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_atts.update(cx, |st, cx| st.toggle_item_children(&key_atts, cx));
+                    },
+                ));
+            }
+        }
     }
 
     if has_any_action {
@@ -1762,6 +2004,7 @@ fn card_action_btn(
     tint: ActionTint,
     strong: bool,
     compact: bool,
+    show_label: bool,
     theme: &ThemeTokens,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -1792,18 +2035,26 @@ fn card_action_btn(
         .flex_none()
         .h(px(if compact { 22. } else { 26. }))
         .items_center()
+        .justify_center()
         .gap(px(5.))
         .rounded(px(7.))
         .border_1()
         .border_color(border)
         .bg(bg)
-        .px(px(if compact { 6. } else { 10. }))
+        .px(px(if compact {
+            6.
+        } else if show_label {
+            10.
+        } else {
+            8.
+        }))
         .cursor_pointer()
+        .when(!show_label, |d| d.tooltip(tag_tooltip(label)))
         .on_click(on_click)
         .child(icon(icon_name, if compact { 13. } else { 14. }, fg));
     el = pressable(el, theme, hover_bg, true);
 
-    if !compact {
+    if show_label {
         el = el.child(
             div()
                 .text_size(px(12. * theme.scale))

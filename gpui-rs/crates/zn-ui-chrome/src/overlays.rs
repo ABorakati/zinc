@@ -1540,7 +1540,7 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let card_w = match dialog {
+        let card_w: f32 = match dialog {
             ActiveDialog::TagColorPicker { .. } => 360.,
             ActiveDialog::CustomizeCards => 400.,
             ActiveDialog::MergeTag { .. } => 430.,
@@ -1793,6 +1793,8 @@ impl OverlayHostView {
             .flex()
             .items_center()
             .justify_center()
+            .px(px(12.))
+            .py(px(12.))
             // Dimmed click-away backdrop
             .child(
                 div()
@@ -1816,8 +1818,10 @@ impl OverlayHostView {
                     .relative()
                     .flex()
                     .flex_col()
-                    .w(px(card_w))
-                    .max_w(px(640.))
+                    .w_full()
+                    .max_w(px(card_w.min(640.)))
+                    .max_h_full()
+                    .overflow_y_scroll()
                     .rounded(px(12.))
                     .border_1()
                     .border_color(theme.border)

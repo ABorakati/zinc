@@ -174,10 +174,17 @@ fn account_row(
         div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(px(8.))
             .w_full()
-            .child(div().w(px(300.)).flex_none().child(key_input.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(160.))
+                    .max_w(px(300.))
+                    .child(key_input.clone()),
+            )
             .child(
                 button(
                     "settings-zotero-connect",

@@ -486,6 +486,7 @@ pub enum TableColumnAction {
 #[derive(Debug, Clone)]
 pub enum MenuAction {
     SetQuickSearchMode(QuickSearchMode),
+    SetViewMode(ViewMode),
     SetGroupBy(GroupBy),
     SetSortLevel {
         index: usize,

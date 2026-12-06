@@ -469,6 +469,9 @@ pub struct ReaderView {
 
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_tab: SidebarTab,
+    last_viewport_narrow: bool,
+    narrow_sidebar_open: bool,
+    narrow_tools_open: bool,
     pub(crate) sidebar_tab_bounds: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     pub(crate) current_page: usize,
 
@@ -950,6 +953,9 @@ impl ReaderView {
             next_user_ann_id: 1,
             sidebar_open: initial_sidebar_open,
             sidebar_tab: initial_sidebar_tab,
+            last_viewport_narrow: false,
+            narrow_sidebar_open: false,
+            narrow_tools_open: false,
             sidebar_tab_bounds: Rc::new(RefCell::new(HashMap::new())),
             current_page: 0,
             zoom_mode,
@@ -3326,10 +3332,12 @@ impl ReaderView {
         };
         let raw_cur = self.raw_page_index(self.current_page);
         let (pw, ph) = doc.rotated_dims(raw_cur, self.effective_page_rotation(raw_cur));
+        let inline_sidebar = self.sidebar_open && viewport_w >= 760.0;
+        let pad_x = if viewport_w < 540.0 { 12.0 } else { CANVAS_PAD_X };
         let avail_w = (viewport_w
-            - if self.sidebar_open { SIDEBAR_WIDTH } else { 0.0 }
-            - CANVAS_PAD_X * 2.0)
-            .max(240.0);
+            - if inline_sidebar { SIDEBAR_WIDTH } else { 0.0 }
+            - pad_x * 2.0)
+            .max(200.0);
         let avail_h = (viewport_h - 110.0).max(240.0);
 
         match self.zoom_mode {
@@ -3509,8 +3517,19 @@ impl ReaderView {
         &mut self,
         theme: &ThemeTokens,
         eff_zoom: f32,
+        viewport_w: f32,
+        is_narrow_vp: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let eff_w = viewport_w / theme.scale.max(0.75);
+        let is_narrow = eff_w < 640.0;
+        let is_compact = eff_w < 980.0;
+        let sidebar_active = if is_narrow_vp {
+            self.narrow_sidebar_open
+        } else {
+            self.sidebar_open
+        };
+
         let count = self.page_count();
         let page_display = if count == 0 {
             "0 / 0".to_owned()
@@ -3518,8 +3537,20 @@ impl ReaderView {
             format!("{} / {}", self.current_page + 1, count)
         };
         let zoom_label = match self.zoom_mode {
-            ZoomMode::FitWidth => "Fit width".to_owned(),
-            ZoomMode::FitPage => "Fit page".to_owned(),
+            ZoomMode::FitWidth => {
+                if is_narrow {
+                    "Fit".to_owned()
+                } else {
+                    "Fit width".to_owned()
+                }
+            }
+            ZoomMode::FitPage => {
+                if is_narrow {
+                    "Page".to_owned()
+                } else {
+                    "Fit page".to_owned()
+                }
+            }
             ZoomMode::Custom => format!("{}%", (eff_zoom * 100.0).round() as i32),
         };
         let hover_bg = with_alpha(theme.foreground, 0.06);
@@ -3549,37 +3580,49 @@ impl ReaderView {
             .flex_none()
             .flex_row()
             .items_center()
-            .gap(px(4.))
+            .gap(px(if is_narrow { 2. } else { 4. }))
             .child(
                 icon_button(
                     "reader-toggle-sb",
                     "panel-left",
-                    32.,
+                    if is_narrow { 28. } else { 32. },
                     16.,
-                    self.sidebar_open,
+                    sidebar_active,
                     false,
                     theme,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.sidebar_open = !this.sidebar_open;
-                    this.persist_session();
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_narrow_vp {
+                        this.narrow_sidebar_open = !this.narrow_sidebar_open;
+                    } else {
+                        this.sidebar_open = !this.sidebar_open;
+                        this.persist_session();
+                    }
                     cx.notify();
                 })),
             )
-            .child(v_divider(18., theme))
+            .when(!is_narrow, |d| d.child(v_divider(18., theme)))
             .child(
-                icon_button("reader-prev-page", "chevron-up", 28., 15., false, false, theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.step_page(-1, cx))),
+                icon_button(
+                    "reader-prev-page",
+                    "chevron-up",
+                    if is_narrow { 24. } else { 28. },
+                    15.,
+                    false,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.step_page(-1, cx))),
             )
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .h(px(26.))
-                    .min_w(px(58.))
+                    .min_w(px(if is_narrow { 44. } else { 58. }))
                     .items_center()
                     .justify_center()
-                    .px(px(8.))
+                    .px(px(if is_narrow { 5. } else { 8. }))
                     .rounded(px(6.))
                     .border_1()
                     .border_color(theme.border)
@@ -3594,7 +3637,7 @@ impl ReaderView {
                 icon_button(
                     "reader-next-page",
                     "chevron-down",
-                    28.,
+                    if is_narrow { 24. } else { 28. },
                     15.,
                     false,
                     false,
@@ -3605,6 +3648,7 @@ impl ReaderView {
 
         // Spread segmented toggle: Single | Spread (2-up)
         let is_single = self.spread_mode == SpreadMode::None;
+        let show_spread_labels = !is_compact;
         let spread_toggle = div()
             .flex()
             .flex_none()
@@ -3642,22 +3686,24 @@ impl ReaderView {
                             theme.muted_foreground
                         },
                     ))
-                    .child(
-                        div()
-                            .text_size(px(11. * theme.scale))
-                            .font_weight(if is_single {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if is_single {
-                                theme.foreground
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .whitespace_nowrap()
-                            .child("Single"),
-                    ),
+                    .when(show_spread_labels, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .font_weight(if is_single {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_single {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .whitespace_nowrap()
+                                .child("Single"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -3684,78 +3730,47 @@ impl ReaderView {
                             theme.muted_foreground
                         },
                     ))
-                    .child(
-                        div()
-                            .text_size(px(11. * theme.scale))
-                            .font_weight(if !is_single {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if !is_single {
-                                theme.foreground
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .whitespace_nowrap()
-                            .child("Spread (2-up)"),
-                    ),
+                    .when(show_spread_labels, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .font_weight(if !is_single {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if !is_single {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .whitespace_nowrap()
+                                .child("Spread (2-up)"),
+                        )
+                    }),
             );
 
-        // Center group: zoom + rotate + appearance + spread + annotation tools + plugin buttons
-        let mut center_group = div()
+        // Secondary tools: rotate, page ops, appearance, spread, scroll mode, annotation tools, plugin buttons
+        let mut extra_tools = div()
             .flex()
-            .flex_1()
             .flex_row()
+            .when(is_narrow, |d| d.flex_wrap())
             .items_center()
-            .justify_center()
             .gap(px(4.))
-            .child(
-                icon_button("reader-zoom-out", "zoom-out", 30., 15., false, false, theme)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.zoom_by(1.0 / 1.15, eff_zoom, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .id("reader-zoom-readout")
-                    .flex()
-                    .flex_none()
-                    .h(px(26.))
-                    .min_w(px(60.))
-                    .items_center()
-                    .justify_center()
-                    .px(px(6.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_zoom_readout(cx)))
-                    .text_size(px(11.5 * theme.scale))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.secondary_foreground)
-                    .whitespace_nowrap()
-                    .child(zoom_label),
-            )
-            .child(
-                icon_button("reader-zoom-in", "zoom-in", 30., 15., false, false, theme).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.zoom_by(1.15, eff_zoom, cx);
-                    }),
-                ),
-            )
-            .child(
-                icon_button(
-                    "reader-fit-toggle",
-                    "maximize-2",
-                    28.,
-                    15.,
-                    self.zoom_mode != ZoomMode::Custom,
-                    false,
-                    theme,
+            .when(is_narrow, |d| {
+                d.child(
+                    icon_button(
+                        "reader-fit-toggle",
+                        "maximize-2",
+                        28.,
+                        15.,
+                        self.zoom_mode != ZoomMode::Custom,
+                        false,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_fit_mode(cx))),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_fit_mode(cx))),
-            )
-            .child(v_divider(18., theme))
+            })
             .child(
                 icon_button(
                     "reader-rotate-ccw",
@@ -3934,8 +3949,15 @@ impl ReaderView {
                     ),
             );
 
+        if is_narrow {
+            extra_tools = extra_tools.child(
+                icon_button("reader-print-btn", "printer", 28., 14., false, false, theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.print_document(cx))),
+            );
+        }
+
         if !plugin_buttons.is_empty() {
-            center_group = center_group.child(v_divider(18., theme));
+            extra_tools = extra_tools.child(v_divider(18., theme));
             for (idx, pbtn) in plugin_buttons.into_iter().enumerate() {
                 let icon_name = if pbtn.icon.trim().is_empty() {
                     "puzzle".to_owned()
@@ -3945,7 +3967,7 @@ impl ReaderView {
                 let label = pbtn.label.clone();
                 let plugin_id = pbtn.plugin_id.clone();
                 let action_id = pbtn.id.clone();
-                center_group = center_group.child(
+                extra_tools = extra_tools.child(
                     div()
                         .id(SharedString::from(format!("reader-plugin-btn-{idx}")))
                         .flex()
@@ -3986,41 +4008,86 @@ impl ReaderView {
             }
         }
 
-        // Right group: Print + find toggle + inline find bar + Reading view button
-        let mut right_group = div()
+        // Center group: zoom (+ extra tools on desktop/tablet)
+        let mut center_group = div()
             .flex()
-            .flex_none()
+            .flex_1()
+            .min_w_0()
             .flex_row()
             .items_center()
-            .gap(px(6.))
+            .justify_center()
+            .gap(px(if is_narrow { 2. } else { 4. }))
+            .child(
+                icon_button(
+                    "reader-zoom-out",
+                    "zoom-out",
+                    if is_narrow { 26. } else { 30. },
+                    15.,
+                    false,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.zoom_by(1.0 / 1.15, eff_zoom, cx);
+                })),
+            )
             .child(
                 div()
-                    .id("reader-print-btn")
+                    .id("reader-zoom-readout")
                     .flex()
                     .flex_none()
-                    .h(px(28.))
+                    .h(px(26.))
+                    .min_w(px(if is_narrow { 38. } else { 60. }))
                     .items_center()
-                    .gap(px(5.))
-                    .px(px(8.))
+                    .justify_center()
+                    .px(px(if is_narrow { 4. } else { 6. }))
                     .rounded(px(6.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
-                    .on_click(cx.listener(|this, _, _, cx| this.print_document(cx)))
-                    .child(icon("printer", 14., theme.muted_foreground))
-                    .child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .whitespace_nowrap()
-                            .child("Print"),
-                    ),
+                    .on_click(cx.listener(|this, _, _, cx| this.cycle_zoom_readout(cx)))
+                    .text_size(px(11.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.secondary_foreground)
+                    .whitespace_nowrap()
+                    .child(zoom_label),
+            )
+            .child(
+                icon_button(
+                    "reader-zoom-in",
+                    "zoom-in",
+                    if is_narrow { 26. } else { 30. },
+                    15.,
+                    false,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.zoom_by(1.15, eff_zoom, cx);
+                })),
             );
 
-        if self.find_open {
+        let mut extra_tools_opt = Some(extra_tools);
+
+        if !is_narrow {
+            center_group = center_group
+                .child(
+                    icon_button(
+                        "reader-fit-toggle",
+                        "maximize-2",
+                        28.,
+                        15.,
+                        self.zoom_mode != ZoomMode::Custom,
+                        false,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_fit_mode(cx))),
+                )
+                .child(v_divider(18., theme))
+                .children(extra_tools_opt.take());
+        }
+
+        // Inline find bar widget (in primary row when wide, or full-width second strip when narrow)
+        let build_find_bar = |full_width: bool, cx: &mut Context<Self>| {
             let match_counter = if self.find_matches.is_empty() {
                 if self.find_query.trim().is_empty() {
                     String::new()
@@ -4031,73 +4098,133 @@ impl ReaderView {
                 format!("{} / {}", self.active_match_idx + 1, self.find_matches.len())
             };
 
+            div()
+                .flex()
+                .when(full_width, |d| d.flex_1().w_full())
+                .when(!full_width, |d| d.flex_none())
+                .flex_row()
+                .items_center()
+                .h(px(30.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme.input)
+                .bg(theme.background)
+                .pl(px(8.))
+                .pr(px(3.))
+                .gap(px(4.))
+                .child(icon("search", 14., theme.muted_foreground))
+                .child(
+                    div()
+                        .when(full_width, |d| d.flex_1().min_w_0())
+                        .when(!full_width, |d| d.w(px(132.)).min_w_0())
+                        .child(self.find_input.clone()),
+                )
+                .when(!match_counter.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px(px(4.))
+                            .text_size(px(11. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .whitespace_nowrap()
+                            .child(match_counter),
+                    )
+                })
+                .child(
+                    icon_button("reader-find-prev", "chevron-up", 22., 13., false, false, theme)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_find(-1, cx))),
+                )
+                .child(
+                    icon_button(
+                        "reader-find-next",
+                        "chevron-down",
+                        22.,
+                        13.,
+                        false,
+                        false,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.step_find(1, cx))),
+                )
+                .child(
+                    icon_button("reader-find-close", "x", 22., 13., false, false, theme)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_find(window, cx);
+                        })),
+                )
+        };
+
+        // Right group: Print + find toggle + inline find bar + Reading view button (+ narrow tools toggle)
+        let mut right_group = div()
+            .flex()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(px(if is_narrow { 3. } else { 6. }));
+
+        if !is_narrow {
             right_group = right_group.child(
                 div()
+                    .id("reader-print-btn")
                     .flex()
                     .flex_none()
-                    .flex_row()
+                    .h(px(28.))
                     .items_center()
-                    .h(px(30.))
+                    .gap(px(5.))
+                    .px(px(if is_compact { 7. } else { 8. }))
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(theme.input)
+                    .border_color(theme.border)
                     .bg(theme.background)
-                    .pl(px(8.))
-                    .pr(px(3.))
-                    .gap(px(4.))
-                    .child(icon("search", 14., theme.muted_foreground))
-                    .child(div().w(px(132.)).min_w_0().child(self.find_input.clone()))
-                    .when(!match_counter.is_empty(), |d| {
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| this.print_document(cx)))
+                    .child(icon("printer", 14., theme.muted_foreground))
+                    .when(!is_compact, |d| {
                         d.child(
                             div()
-                                .flex_none()
-                                .px(px(4.))
-                                .text_size(px(11. * theme.scale))
-                                .text_color(theme.muted_foreground)
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
                                 .whitespace_nowrap()
-                                .child(match_counter),
+                                .child("Print"),
                         )
-                    })
-                    .child(
-                        icon_button("reader-find-prev", "chevron-up", 22., 13., false, false, theme)
-                            .on_click(cx.listener(|this, _, _, cx| this.step_find(-1, cx))),
-                    )
-                    .child(
-                        icon_button(
-                            "reader-find-next",
-                            "chevron-down",
-                            22.,
-                            13.,
-                            false,
-                            false,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.step_find(1, cx))),
-                    )
-                    .child(
-                        icon_button("reader-find-close", "x", 22., 13., false, false, theme)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_find(window, cx);
-                            })),
-                    ),
-            );
-        } else {
-            right_group = right_group.child(
-                icon_button("reader-find-open", "search", 30., 15., false, false, theme).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.open_find(cx);
                     }),
-                ),
             );
         }
 
-        // Reading view LabelButton matching `Reader.tsx`
+        if self.find_open && !is_narrow {
+            right_group = right_group.child(build_find_bar(false, cx));
+        } else {
+            right_group = right_group.child(
+                icon_button(
+                    "reader-find-open",
+                    "search",
+                    if is_narrow { 28. } else { 30. },
+                    15.,
+                    self.find_open,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.find_open {
+                        this.close_find(window, cx);
+                    } else {
+                        this.open_find(cx);
+                    }
+                })),
+            );
+        }
+
+        // Reading view button (icon-only when compact/narrow)
         let reading_on = self.reading_view;
+        let show_reading_label = !is_compact;
         let reading_btn = div()
             .id("reader-reading-view")
             .flex()
             .flex_none()
-            .h(px(32.))
+            .h(px(if is_narrow { 28. } else { 32. }))
+            .when(!show_reading_label, |d| d.w(px(30.)))
             .items_center()
             .justify_center()
             .gap(px(6.))
@@ -4108,7 +4235,7 @@ impl ReaderView {
             } else {
                 theme.input
             })
-            .px(px(10.))
+            .when(show_reading_label, |d| d.px(px(10.)))
             .cursor_pointer()
             .when(reading_on, |d| d.bg(theme.accent))
             .hover(move |s| s.bg(hover_bg))
@@ -4125,33 +4252,106 @@ impl ReaderView {
                     theme.muted_foreground
                 },
             ))
-            .child(
-                div()
-                    .text_size(px(12. * theme.scale))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.foreground)
-                    .whitespace_nowrap()
-                    .child("Reading view"),
-            );
+            .when(show_reading_label, |d| {
+                d.child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .whitespace_nowrap()
+                        .child("Reading view"),
+                )
+            });
 
         right_group = right_group.child(reading_btn);
 
-        div()
+        if is_narrow {
+            let tools_active = self.narrow_tools_open || self.active_tool.is_some();
+            right_group = right_group.child(
+                icon_button(
+                    "reader-narrow-tools-toggle",
+                    "ellipsis",
+                    28.,
+                    15.,
+                    tools_active,
+                    self.narrow_tools_open,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.narrow_tools_open = !this.narrow_tools_open;
+                    cx.notify();
+                })),
+            );
+        }
+
+        let primary_row = div()
+            .id("reader-toolbar-primary")
+            .debug_selector(|| "reader-toolbar-primary".into())
             .flex()
             .flex_none()
             .flex_row()
             .items_center()
             .justify_between()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .h(px(42.))
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.topbar)
-            .px(px(12.))
-            .gap(px(6.))
+            .px(px(if is_narrow { 6. } else { 12. }))
+            .gap(px(if is_narrow { 4. } else { 6. }))
             .child(left_group)
             .child(center_group)
-            .child(right_group)
+            .child(right_group);
+
+        let mut wrapper = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .child(primary_row);
+
+        if is_narrow && self.narrow_tools_open {
+            if let Some(extra_tools) = extra_tools_opt.take() {
+                wrapper = wrapper.child(
+                    div()
+                        .id("reader-toolbar-secondary")
+                        .debug_selector(|| "reader-toolbar-secondary".into())
+                        .flex()
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.topbar)
+                        .px(px(8.))
+                        .py(px(5.))
+                        .child(extra_tools),
+                );
+            }
+        }
+
+        if is_narrow && self.find_open {
+            wrapper = wrapper.child(
+                div()
+                    .id("reader-toolbar-find-strip")
+                    .flex()
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.topbar)
+                    .px(px(8.))
+                    .py(px(5.))
+                    .child(build_find_bar(true, cx)),
+            );
+        }
+
+        wrapper
     }
 
     fn render_floating_annotation_bar(
@@ -5279,13 +5479,14 @@ impl ReaderView {
         }
 
         // Helper closure to compute pane-relative normalized rect for anchored floating cards.
+        let inline_sb = self.sidebar_open && viewport_w >= 760.0;
         let est_pane_w = (viewport_w
-            - if self.sidebar_open { SIDEBAR_WIDTH } else { 0.0 })
-            .max(320.0);
+            - if inline_sb { SIDEBAR_WIDTH } else { 0.0 })
+            .max(240.0);
         let est_pane_h = (viewport_h - 84.0).max(280.0);
         let pane_b_opt = *self.pane_bounds.borrow();
         let pane_w = pane_b_opt
-            .map(|b| f32::from(b.size.width).max(320.0))
+            .map(|b| f32::from(b.size.width).max(240.0))
             .unwrap_or(est_pane_w);
         let pane_h = pane_b_opt
             .map(|b| f32::from(b.size.height).max(240.0))
@@ -5694,12 +5895,28 @@ impl ReaderView {
 
         let theme = cx.global::<ThemeTokens>().clone();
         let vp = window.viewport_size();
-        let vp_w = f32::from(vp.width).max(640.0);
-        let vp_h = f32::from(vp.height).max(480.0);
+        let raw_vp_w = f32::from(vp.width);
+        let vp_w = if raw_vp_w.is_finite() && raw_vp_w > 0.0 {
+            raw_vp_w.max(240.0)
+        } else {
+            1024.0
+        };
+        let vp_h = f32::from(vp.height).max(320.0);
+        let is_narrow_vp = vp_w < 760.0;
+        if is_narrow_vp != self.last_viewport_narrow {
+            self.last_viewport_narrow = is_narrow_vp;
+            self.narrow_sidebar_open = false;
+            if !is_narrow_vp {
+                self.narrow_tools_open = false;
+            }
+        }
+        let show_inline_sidebar = !is_narrow_vp && self.sidebar_open;
+        let show_overlay_sidebar = is_narrow_vp && self.narrow_sidebar_open;
+
         let dpr = window.scale_factor().clamp(1.0, 2.5);
         let eff_zoom = self.effective_zoom(vp_w, vp_h);
 
-        let toolbar = self.render_toolbar(&theme, eff_zoom, cx);
+        let toolbar = self.render_toolbar(&theme, eff_zoom, vp_w, is_narrow_vp, cx);
 
         let body = if self.loading {
             div()
@@ -5726,19 +5943,20 @@ impl ReaderView {
                 )
         } else {
             let mut row = div()
+                .relative()
                 .flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .flex_row();
 
-            if self.sidebar_open {
-                let sb_scroll = self.sidebar_scroll.clone();
+            let build_sidebar = |this: &mut Self, cx: &mut Context<Self>| {
+                let sb_scroll = this.sidebar_scroll.clone();
                 let controls = SidebarAnnotationsControls {
-                    filter_color: self.annot_filter_color.clone(),
-                    tagging_annotation_id: self.tagging_annotation_id.clone(),
-                    tag_input: Some(self.annot_tag_input.clone()),
-                    can_save_to_pdf: self.doc.is_some(),
+                    filter_color: this.annot_filter_color.clone(),
+                    tagging_annotation_id: this.tagging_annotation_id.clone(),
+                    tag_input: Some(this.annot_tag_input.clone()),
+                    can_save_to_pdf: this.doc.is_some(),
                     on_filter_color: Rc::new(|this, col, cx| {
                         this.annot_filter_color = col;
                         cx.notify();
@@ -5768,10 +5986,12 @@ impl ReaderView {
                         this.save_all_annotations_to_pdf(cx);
                     }),
                 };
-                row = row.child(render_sidebar_with_controls(
-                    self, &theme, &sb_scroll, &controls, cx,
-                ));
-            } else {
+                render_sidebar_with_controls(this, &theme, &sb_scroll, &controls, cx)
+            };
+
+            if show_inline_sidebar {
+                row = row.child(build_sidebar(self, cx));
+            } else if !show_overlay_sidebar {
                 self.sidebar_tab_bounds.borrow_mut().clear();
             }
 
@@ -5810,6 +6030,43 @@ impl ReaderView {
                 ));
             } else {
                 row = row.child(self.render_pdf_canvas(&theme, eff_zoom, dpr, vp_w, vp_h, cx));
+            }
+
+            if show_overlay_sidebar {
+                let sb_el = build_sidebar(self, cx);
+                row = row.child(
+                    div()
+                        .id("reader-mobile-sidebar-layer")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_row()
+                        .child(
+                            div()
+                                .id("reader-mobile-sidebar-backdrop")
+                                .absolute()
+                                .inset_0()
+                                .bg(gpui::rgba(0x00000044))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.narrow_sidebar_open = false;
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("reader-mobile-sidebar-drawer")
+                                .occlude()
+                                .relative()
+                                .h_full()
+                                .max_w(px((vp_w * 0.85).min(300.0)))
+                                .shadow(theme.raised_shadow())
+                                .child(sb_el),
+                        ),
+                );
             }
             row
         };

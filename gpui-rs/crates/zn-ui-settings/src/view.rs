@@ -812,6 +812,8 @@ pub struct SettingsView {
     csl_nav_rows: std::cell::RefCell<Vec<CslNavRow>>,
     /// Width of the settings pane (window minus the left menu) at the last render.
     pane_px: f32,
+    /// Whether the collapsible section drawer is open on narrow (`< 720px`) viewports.
+    mobile_nav_open: bool,
     csl_picker_tab: CslPickerTab,
     csl_category: &'static str,
     csl_visible_limit: usize,
@@ -1146,6 +1148,7 @@ impl SettingsView {
             csl_list_focus: cx.focus_handle(),
             csl_nav_rows: std::cell::RefCell::new(Vec::new()),
             pane_px: 0.,
+            mobile_nav_open: false,
             csl_picker_tab: CslPickerTab::Installed,
             csl_category: "all",
             csl_visible_limit: CSL_PAGE_SIZE,
@@ -1314,6 +1317,7 @@ impl SettingsView {
     }
 
     fn select_section(&mut self, id: SectionId, cx: &mut Context<Self>) {
+        self.mobile_nav_open = false;
         self.shortcut_capture = None;
         self.shortcut_capture_sub = None;
         self.shortcut_notice = None;
@@ -2206,7 +2210,16 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.global::<ThemeTokens>().clone();
-        self.pane_px = settings_pane_width(f32::from(window.viewport_size().width));
+        let vp_w = f32::from(window.viewport_size().width);
+        let is_narrow = vp_w.is_finite() && vp_w > 0.0 && vp_w < 720.0;
+        if !is_narrow && self.mobile_nav_open {
+            self.mobile_nav_open = false;
+        }
+        self.pane_px = if is_narrow {
+            vp_w
+        } else {
+            settings_pane_width(vp_w)
+        };
         let snap = SettingsSnapshot::from_state(self.state.read(cx));
         let tokens = query_tokens(&snap.settings_query);
         let searching = !tokens.is_empty();
@@ -2216,8 +2229,8 @@ impl SettingsView {
             0
         };
 
-        let left_nav = self.render_left_nav(&snap, &tokens, searching, &theme, cx);
-        let search_bar = self.render_search_bar(&snap, searching, total_matches, &theme, cx);
+        let search_bar =
+            self.render_search_bar(&snap, searching, total_matches, is_narrow, &theme, cx);
         let stretch = self.elastic.frame(snap.elastic_scrolling, window, cx);
         let body = elastic_viewport(
             &self.elastic,
@@ -2226,28 +2239,73 @@ impl SettingsView {
                 let scroll = self.body_scroll.clone();
                 move || ScrollEdges::of_handle(&scroll)
             },
-            self.render_body(&snap, &tokens, searching, &theme, cx),
+            self.render_body(&snap, &tokens, searching, is_narrow, &theme, cx),
         );
 
-        div()
+        let mut root = div()
+            .relative()
             .flex()
             .flex_row()
             .size_full()
             .min_w_0()
             .bg(theme.background)
             .font_family(theme.font_sans.clone())
-            .text_color(theme.foreground)
-            .child(left_nav)
-            .child(
+            .text_color(theme.foreground);
+
+        if !is_narrow {
+            let left_nav = self.render_left_nav(&snap, &tokens, searching, &theme, cx);
+            root = root.child(left_nav);
+        }
+
+        root = root.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(search_bar)
+                .child(body),
+        );
+
+        if is_narrow && self.mobile_nav_open {
+            let drawer_nav = self.render_left_nav(&snap, &tokens, searching, &theme, cx);
+            root = root.child(
                 div()
+                    .id("settings-mobile-nav-layer")
+                    .absolute()
+                    .inset_0()
                     .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(search_bar)
-                    .child(body),
-            )
+                    .flex_row()
+                    .child(
+                        div()
+                            .id("settings-mobile-nav-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .bg(gpui::rgba(0x00000044))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.mobile_nav_open = false;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-mobile-nav-drawer")
+                            .occlude()
+                            .relative()
+                            .h_full()
+                            .max_w(px((vp_w * 0.82).min(260.0)))
+                            .shadow(theme.raised_shadow())
+                            .child(drawer_nav),
+                    ),
+            );
+        }
+
+        root
     }
 
     fn render_left_nav(
@@ -2376,10 +2434,12 @@ impl SettingsView {
         snap: &SettingsSnapshot,
         searching: bool,
         total_matches: usize,
+        is_narrow: bool,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Div {
         let has_query = !snap.settings_query.is_empty();
+        let hover_bg = with_alpha(theme.foreground, 0.06);
 
         let mut search_box = div()
             .flex()
@@ -2413,12 +2473,49 @@ impl SettingsView {
             .flex_row()
             .flex_none()
             .items_center()
-            .gap(px(12.))
+            .gap(px(if is_narrow { 8. } else { 12. }))
             .border_b_1()
             .border_color(theme.border)
-            .px(px(24.))
-            .py(px(10.))
-            .child(search_box);
+            .px(px(if is_narrow { 12. } else { 24. }))
+            .py(px(10.));
+
+        if is_narrow {
+            let active_meta = section_meta(snap.settings_section);
+            bar = bar.child(
+                div()
+                    .id("settings-mobile-nav-toggle")
+                    .flex()
+                    .flex_none()
+                    .h(px(30.))
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.card)
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.mobile_nav_open = !this.mobile_nav_open;
+                        cx.notify();
+                    }))
+                    .child(icon("menu", 14., theme.foreground))
+                    .child(
+                        div()
+                            .max_w(px(110.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(active_meta.label),
+                    ),
+            );
+        }
+
+        bar = bar.child(search_box);
 
         if searching {
             let label = if total_matches == 1 {
@@ -2443,6 +2540,7 @@ impl SettingsView {
         snap: &SettingsSnapshot,
         tokens: &[String],
         searching: bool,
+        is_narrow: bool,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2537,7 +2635,7 @@ impl SettingsView {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.body_scroll)
-            .px(px(24.))
+            .px(px(if is_narrow { 12. } else { 24. }))
             .pb(px(96.))
             .items_center()
             .child(container)
@@ -2832,9 +2930,17 @@ impl SettingsView {
                 let mut row = div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().w(px(380.)).child(self.openurl_input.clone()));
+                    .w_full()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.))
+                            .max_w(px(380.))
+                            .child(self.openurl_input.clone()),
+                    );
                 if dirty {
                     let to_commit = draft;
                     row = row.child(
@@ -2996,9 +3102,17 @@ impl SettingsView {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().w(px(380.)).child(self.proxy_input.clone()))
+                            .w_full()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(180.))
+                                    .max_w(px(380.))
+                                    .child(self.proxy_input.clone()),
+                            )
                             .child(
                                 button(
                                     "settings-proxy-add",
@@ -3948,26 +4062,42 @@ impl SettingsView {
                             .child(
                                 div()
                                     .w(px(120.))
+                                    .flex_none()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.muted_foreground)
                                     .child("Subfolder"),
                             )
-                            .child(div().w(px(320.)).child(self.folder_pattern_input.clone())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .max_w(px(320.))
+                                    .child(self.folder_pattern_input.clone()),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
+                            .w_full()
                             .child(
                                 div()
                                     .w(px(120.))
+                                    .flex_none()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.muted_foreground)
                                     .child("File name"),
                             )
-                            .child(div().w(px(320.)).child(self.name_pattern_input.clone())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .max_w(px(320.))
+                                    .child(self.name_pattern_input.clone()),
+                            ),
                     )
                     .child(
                         div()

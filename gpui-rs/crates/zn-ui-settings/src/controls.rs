@@ -1,6 +1,6 @@
 use gpui::{
     Anchor, AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, px, relative,
+    SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, px,
 };
 use zn_ui_theme::{ThemeTokens, WhenExt, divider, icon, with_alpha};
 
@@ -69,18 +69,21 @@ pub fn setting_row(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
-                .gap(px(24.))
+                .justify_between()
+                .gap_x(px(16.))
+                .gap_y(px(8.))
                 .py(px(12.))
                 .w_full()
-                .child(left)
+                .child(left.min_w(px(140.)))
                 .child(
                     div()
                         .flex()
                         .flex_none()
                         .items_center()
                         .justify_end()
-                        .max_w(relative(0.58))
+                        .max_w_full()
                         .child(control),
                 ),
         );

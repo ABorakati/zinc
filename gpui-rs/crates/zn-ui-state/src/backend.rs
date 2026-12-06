@@ -3940,6 +3940,7 @@ impl AppState {
         let previous_menu = self.open_menu.take();
         match action {
             MenuAction::SetQuickSearchMode(m) => self.set_qmode(m, cx),
+            MenuAction::SetViewMode(m) => self.set_view_mode(m, cx),
             MenuAction::SetGroupBy(g) => self.set_group_by(g, cx),
             MenuAction::SetSortLevel { index, key, dir } => {
                 if index < self.sort_levels.len() {

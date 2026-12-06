@@ -7,10 +7,15 @@
 //! The harness does not expose element bounds, so these assert the pure width logic instead of
 //! the laid-out geometry.
 
+use gpui::{AppContext as _, IntoElement, TestAppContext, point, px, size};
 use zn_ui_itempane::{citekey_row_widths, meta_value_width};
 use zn_ui_list::{
-    TAG_PILL_GAP, fit_tag_pills, tag_overflow_chip_width, tag_pill_width, tags_row_width,
+    CARD_ACTION_GAP, ItemsPaneView, SortBarMode, TAG_PILL_GAP, ToolbarMode,
+    card_action_button_width, fit_card_actions, fit_tag_pills, sort_bar_mode_for_width,
+    tag_overflow_chip_width, tag_pill_width, tags_row_width, toolbar_mode_for_width,
 };
+use zn_ui_state::{AppState, GroupBy};
+use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 
 fn close(a: f32, b: f32) -> bool {
     (a - b).abs() < 0.01
@@ -129,4 +134,158 @@ fn a_long_citekey_leaves_the_copy_and_pin_buttons_inside_a_narrow_pane() {
     let wide = citekey_row_widths(390.0);
     assert!(close(wide.copy, row.copy) && close(wide.pin, row.pin));
     assert!(wide.key > row.key, "narrow={:?}, wide={wide:?}", row);
+}
+
+#[test]
+fn toolbar_and_sort_bar_modes_collapse_progressively_with_width_and_scale() {
+    assert_eq!(toolbar_mode_for_width(800.0, 1.0), ToolbarMode::Full);
+    assert_eq!(toolbar_mode_for_width(560.0, 1.0), ToolbarMode::Compact);
+    assert_eq!(toolbar_mode_for_width(390.0, 1.0), ToolbarMode::Narrow);
+    assert_eq!(toolbar_mode_for_width(280.0, 1.0), ToolbarMode::UltraNarrow);
+    // Higher UI scale collapses earlier so larger text never clips.
+    assert_eq!(toolbar_mode_for_width(720.0, 1.25), ToolbarMode::Compact);
+    assert_eq!(toolbar_mode_for_width(560.0, 1.25), ToolbarMode::Narrow);
+
+    assert_eq!(sort_bar_mode_for_width(800.0, 1.0), SortBarMode::Full);
+    assert_eq!(sort_bar_mode_for_width(580.0, 1.0), SortBarMode::Compact);
+    assert_eq!(sort_bar_mode_for_width(390.0, 1.0), SortBarMode::Narrow);
+    assert_eq!(sort_bar_mode_for_width(720.0, 1.25), SortBarMode::Compact);
+}
+
+#[test]
+fn card_actions_collapse_secondary_labels_before_dropping_buttons() {
+    let labels = ["Open PDF", "Open webpage", "Cite", "Quick Copy"];
+    let full: Vec<f32> = labels
+        .iter()
+        .map(|l| card_action_button_width(l, true, false, 1.0))
+        .collect();
+    let sec_compact: Vec<f32> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| card_action_button_width(l, i == 0, false, 1.0))
+        .collect();
+    let all_compact: Vec<f32> = labels
+        .iter()
+        .map(|l| card_action_button_width(l, false, false, 1.0))
+        .collect();
+
+    // Wide card keeps every button labeled.
+    let wide = fit_card_actions(&full, &sec_compact, &all_compact, 520.0, CARD_ACTION_GAP);
+    assert!(wide.primary_labeled && wide.secondary_labeled);
+    assert_eq!(wide.visible_count, 4);
+
+    // Mobile portrait card (366px card -> ~292px actions row): primary stays labeled, secondary
+    // buttons switch to icon-only so all 4 buttons fit whole with zero right-edge clipping.
+    let mobile_avail = tags_row_width(366.0);
+    let mobile = fit_card_actions(
+        &full,
+        &sec_compact,
+        &all_compact,
+        mobile_avail,
+        CARD_ACTION_GAP,
+    );
+    assert!(mobile.primary_labeled);
+    assert!(!mobile.secondary_labeled);
+    assert_eq!(mobile.visible_count, 4);
+
+    // Ultra-narrow card drops labels on all buttons and still fits whole buttons only.
+    let tiny = fit_card_actions(&full, &sec_compact, &all_compact, 120.0, CARD_ACTION_GAP);
+    assert!(!tiny.primary_labeled && !tiny.secondary_labeled);
+    assert!(tiny.visible_count >= 1 && tiny.visible_count < 4);
+}
+
+#[gpui::test]
+fn narrow_list_toolbar_and_sort_bar_stay_within_bounds_and_never_clip(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("responsive-toolbar-geometry").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let mut app =
+        AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    app.group_by = GroupBy::Year;
+    app.reload_all_sync();
+    cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app));
+    let list_state = state.clone();
+    let (list, vcx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(list_state, cx));
+
+    for &(pane_w, min_search_w) in &[(780.0_f32, 200.0_f32), (540.0, 140.0), (390.0, 120.0), (260.0, 60.0)] {
+        vcx.simulate_resize(size(px(pane_w), px(700.)));
+        vcx.run_until_parked();
+        for _ in 0..3 {
+            let list_el = list.clone();
+            vcx.draw(
+                point(px(0.), px(0.)),
+                size(px(pane_w), px(700.)),
+                move |_, _| list_el.into_element(),
+            );
+            vcx.run_until_parked();
+        }
+
+        let tb = vcx
+            .debug_bounds("items-toolbar")
+            .expect("toolbar rendered");
+        let search = vcx
+            .debug_bounds("toolbar-search-box")
+            .expect("search box rendered");
+        let add = vcx
+            .debug_bounds("toolbar-add-btn")
+            .expect("add button rendered");
+        let sort_bar = vcx
+            .debug_bounds("items-sort-bar")
+            .expect("sort bar rendered");
+        let group_chip = vcx
+            .debug_bounds("sortbar-group-chip")
+            .expect("group chip rendered");
+        let add_level = vcx
+            .debug_bounds("sortbar-add-level")
+            .expect("add level chip rendered");
+        let customise = vcx
+            .debug_bounds("sortbar-customise-btn")
+            .expect("customise button rendered");
+
+        assert!(
+            f32::from(tb.size.width) <= pane_w + 0.5,
+            "toolbar width {} must fit {pane_w}px",
+            f32::from(tb.size.width)
+        );
+        assert!(
+            f32::from(search.size.width) >= min_search_w,
+            "search box width {} must stay usable (>= {min_search_w}px) at {pane_w}px",
+            f32::from(search.size.width)
+        );
+        assert!(
+            f32::from(add.origin.x) + f32::from(add.size.width) <= pane_w + 0.5,
+            "add button right edge {} clipped past {pane_w}px",
+            f32::from(add.origin.x) + f32::from(add.size.width)
+        );
+        assert!(
+            f32::from(sort_bar.size.width) <= pane_w + 0.5,
+            "sort bar width {} must fit {pane_w}px",
+            f32::from(sort_bar.size.width)
+        );
+        for (name, b) in [
+            ("group_chip", group_chip),
+            ("add_level", add_level),
+            ("customise", customise),
+        ] {
+            let right = f32::from(b.origin.x) + f32::from(b.size.width);
+            assert!(
+                right <= pane_w + 0.5,
+                "{name} right edge {right} clipped past {pane_w}px"
+            );
+        }
+
+        // Verify the expected toolbar collapse tier fired at each width.
+        if pane_w >= 660.0 {
+            assert!(vcx.debug_bounds("toolbar-view-toggle").is_some());
+            assert!(vcx.debug_bounds("toolbar-tools-btn").is_some());
+        } else if pane_w >= 500.0 {
+            assert!(vcx.debug_bounds("toolbar-view-toggle").is_some());
+            assert!(vcx.debug_bounds("toolbar-tools-btn").is_some());
+        } else if pane_w >= 340.0 {
+            assert!(vcx.debug_bounds("toolbar-view-toggle-compact").is_some());
+            assert!(vcx.debug_bounds("toolbar-tools-btn").is_some());
+        } else {
+            assert!(vcx.debug_bounds("toolbar-overflow-btn").is_some());
+        }
+    }
 }

@@ -21,10 +21,18 @@ impl TopBarView {
 
     fn render_inner(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.global::<ThemeTokens>().clone();
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let eff_w = if viewport_w.is_finite() && viewport_w > 0.0 {
+            viewport_w / theme.scale.max(0.75)
+        } else {
+            1280.0
+        };
+        let is_compact = eff_w < 640.0;
+        let is_narrow = eff_w < 500.0;
 
         let (
             show_menubar,
@@ -67,16 +75,20 @@ impl TopBarView {
 
         root.child(
             div()
+                .id("topbar-main-row")
+                .debug_selector(|| "topbar-main-row".into())
                 .flex()
                 .h(px(40.))
                 .flex_none()
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(if is_narrow { 3. } else { 4. }))
                 .border_b_1()
                 .border_color(theme.border)
                 .bg(theme.topbar)
-                .px(px(12.))
+                .px(px(if is_narrow { 6. } else { 12. }))
                 // Left sidebar toggle
                 .child(
                     div()
@@ -106,10 +118,15 @@ impl TopBarView {
                             )),
                         ),
                 )
-                // Tab strip
-                .child(self.render_tab_strip(&active_tab, &reader_tabs, settings_open, &theme, cx))
-                // Flexible spacer
-                .child(div().flex_1())
+                // Tab strip (fills remaining space and shrinks tabs gracefully instead of overlapping right controls)
+                .child(self.render_tab_strip(
+                    &active_tab,
+                    &reader_tabs,
+                    settings_open,
+                    eff_w,
+                    &theme,
+                    cx,
+                ))
                 // Right controls
                 .child(self.render_right_controls(
                     on_library,
@@ -118,6 +135,9 @@ impl TopBarView {
                     &sync_status,
                     sync_progress.as_deref(),
                     &service_status,
+                    eff_w,
+                    is_compact,
+                    is_narrow,
                     &theme,
                     cx,
                 )),
@@ -137,15 +157,18 @@ impl TopBarView {
         let hover_bg = with_alpha(theme.foreground, 0.05);
         let mut row = div()
             .flex()
-            .h(px(28.))
+            .flex_wrap()
+            .min_h(px(28.))
             .flex_none()
             .w_full()
+            .min_w_0()
             .items_center()
             .gap(px(2.))
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.topbar)
-            .px(px(8.));
+            .px(px(8.))
+            .py(px(2.));
 
         for &(menu_id, label) in MENUS {
             row = row.child(
@@ -599,6 +622,7 @@ impl TopBarView {
         active_tab: &ActiveTab,
         reader_tabs: &[ReaderTabInfo],
         settings_open: bool,
+        eff_w: f32,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -610,55 +634,70 @@ impl TopBarView {
         } else {
             theme.muted_foreground
         };
+        let extra_tabs = reader_tabs.len() + usize::from(settings_open);
+        let narrow = eff_w < 500.0;
+        let compact_library_tab = narrow && extra_tabs > 0;
+        let tab_max_w = if eff_w < 440.0 {
+            136.
+        } else if eff_w < 640.0 {
+            168.
+        } else {
+            224.
+        };
 
         let mut strip = div()
+            .id("topbar-tab-strip")
+            .debug_selector(|| "topbar-tab-strip".into())
             .flex()
+            .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .items_center()
-            .gap(px(4.))
+            .gap(px(if narrow { 3. } else { 4. }))
             .py(px(4.))
             .pr(px(4.))
             .pl(px(2.));
 
         // Library tab chip (not closable)
-        strip = strip.child(
-            div()
-                .id("topbar-tab-library")
-                .flex()
-                .h(px(28.))
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .rounded(px(6.))
-                .px(px(12.))
-                .cursor_pointer()
-                .when(lib_active, |d| {
-                    d.bg(theme.background)
-                        .border_1()
-                        .border_color(theme.border)
-                        .shadow(theme.sm_shadow())
-                })
-                .when(!lib_active, |d| d.hover(move |s| s.bg(hover_bg)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |st, cx| {
-                        st.active_tab = ActiveTab::Library;
-                        cx.notify();
-                    });
-                }))
-                .child(icon("library", 14., lib_fg))
-                .child(
-                    div()
-                        .text_size(px(13. * theme.scale))
-                        .font_weight(if lib_active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(lib_fg)
-                        .whitespace_nowrap()
-                        .child("Library"),
-                ),
-        );
+        let mut lib_chip = div()
+            .id("topbar-tab-library")
+            .flex()
+            .h(px(28.))
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(6.))
+            .px(px(if compact_library_tab { 8. } else { 12. }))
+            .cursor_pointer()
+            .when(lib_active, |d| {
+                d.bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow(theme.sm_shadow())
+            })
+            .when(!lib_active, |d| d.hover(move |s| s.bg(hover_bg)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.update(cx, |st, cx| {
+                    st.active_tab = ActiveTab::Library;
+                    cx.notify();
+                });
+            }))
+            .child(icon("library", 14., lib_fg));
+        if !compact_library_tab {
+            lib_chip = lib_chip.child(
+                div()
+                    .text_size(px(13. * theme.scale))
+                    .font_weight(if lib_active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(lib_fg)
+                    .whitespace_nowrap()
+                    .child("Library"),
+            );
+        }
+        strip = strip.child(lib_chip);
 
         // Reader tabs
         for (idx, tab) in reader_tabs.iter().enumerate() {
@@ -682,11 +721,13 @@ impl TopBarView {
                 div()
                     .flex()
                     .h(px(28.))
-                    .max_w(px(224.))
-                    .flex_none()
+                    .min_w(px(56.))
+                    .max_w(px(tab_max_w))
+                    .flex_shrink(1.0)
+                    .overflow_hidden()
                     .items_center()
                     .rounded(px(6.))
-                    .pr(px(4.))
+                    .pr(px(3.))
                     .when(is_active, |d| {
                         d.bg(theme.background)
                             .border_1()
@@ -702,8 +743,8 @@ impl TopBarView {
                             .min_w_0()
                             .flex_1()
                             .items_center()
-                            .gap(px(6.))
-                            .pl(px(12.))
+                            .gap(px(if narrow { 5. } else { 6. }))
+                            .pl(px(if narrow { 8. } else { 12. }))
                             .pr(px(4.))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -775,11 +816,13 @@ impl TopBarView {
                 div()
                     .flex()
                     .h(px(28.))
-                    .max_w(px(224.))
-                    .flex_none()
+                    .min_w(px(56.))
+                    .max_w(px(tab_max_w))
+                    .flex_shrink(1.0)
+                    .overflow_hidden()
                     .items_center()
                     .rounded(px(6.))
-                    .pr(px(4.))
+                    .pr(px(3.))
                     .when(is_active, |d| {
                         d.bg(theme.background)
                             .border_1()
@@ -795,8 +838,8 @@ impl TopBarView {
                             .min_w_0()
                             .flex_1()
                             .items_center()
-                            .gap(px(6.))
-                            .pl(px(12.))
+                            .gap(px(if narrow { 5. } else { 6. }))
+                            .pl(px(if narrow { 8. } else { 12. }))
                             .pr(px(4.))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -816,6 +859,11 @@ impl TopBarView {
                             .child(icon("settings", 14., fg))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_size(px(13. * theme.scale))
                                     .font_weight(if is_active {
                                         FontWeight::MEDIUM
@@ -823,7 +871,6 @@ impl TopBarView {
                                         FontWeight::NORMAL
                                     })
                                     .text_color(fg)
-                                    .whitespace_nowrap()
                                     .child("Settings"),
                             ),
                     )
@@ -860,6 +907,9 @@ impl TopBarView {
         sync_status: &SyncState,
         sync_progress: Option<&str>,
         service_status: &ServiceStatus,
+        eff_w: f32,
+        is_compact: bool,
+        is_narrow: bool,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -931,91 +981,105 @@ impl TopBarView {
             "Offline".into()
         };
 
-        div()
+        let show_service_pill = eff_w >= 540.0;
+        let show_service_label = !is_compact;
+        let show_sync_label = !is_narrow;
+
+        let mut controls = div()
+            .id("topbar-right-controls")
+            .debug_selector(|| "topbar-right-controls".into())
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(4.))
-            // Subtle local integrations status pill (click opens Integrations settings)
-            .child(
+            .gap(px(if is_narrow { 2. } else { 4. }));
+
+        // Subtle local integrations status pill (click opens Integrations settings)
+        if show_service_pill {
+            let mut svc = div()
+                .id("topbar-service-status")
+                .flex()
+                .h(px(24.))
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .rounded_full()
+                .border_1()
+                .border_color(if services_live {
+                    with_alpha(theme.success_foreground, 0.22)
+                } else {
+                    theme.border_soft
+                })
+                .bg(if services_live {
+                    with_alpha(theme.success, 0.45)
+                } else {
+                    Hsla::transparent_black()
+                })
+                .px(px(if show_service_label { 8. } else { 7. }))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.open_settings(Some("integrations"), cx);
+                    });
+                }))
+                .child(
+                    div()
+                        .size(px(6.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(service_dot_color),
+                );
+            if show_service_label {
+                svc = svc.child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if services_live {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .whitespace_nowrap()
+                        .child(service_label),
+                );
+            }
+            controls = controls.child(svc);
+        }
+
+        // Live sync status pill (icon-only on narrow screens)
+        let mut sync_btn = div()
+            .id("topbar-sync-btn")
+            .flex()
+            .h(px(26.))
+            .when(!show_sync_label, |d| d.w(px(28.)).justify_center())
+            .when(show_sync_label, |d| d.gap(px(5.)).px(px(9.)))
+            .flex_none()
+            .items_center()
+            .rounded_full()
+            .border_1()
+            .border_color(sync_border)
+            .bg(sync_bg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.update(cx, |st, cx| {
+                    st.run_menu_action(MenuAction::SyncNow, cx);
+                });
+            }))
+            .child(icon(sync_icon, 13., sync_icon_color));
+        if show_sync_label {
+            sync_btn = sync_btn.child(
                 div()
-                    .id("topbar-service-status")
-                    .flex()
-                    .h(px(24.))
-                    .flex_none()
-                    .items_center()
-                    .gap(px(5.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if services_live {
-                        with_alpha(theme.success_foreground, 0.22)
-                    } else {
-                        theme.border_soft
-                    })
-                    .bg(if services_live {
-                        with_alpha(theme.success, 0.45)
-                    } else {
-                        Hsla::transparent_black()
-                    })
-                    .px(px(8.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, |st, cx| {
-                            st.open_settings(Some("integrations"), cx);
-                        });
-                    }))
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(service_dot_color),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11. * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if services_live {
-                                theme.foreground
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .whitespace_nowrap()
-                            .child(service_label),
-                    ),
-            )
-            // Live sync status pill
-            .child(
-                div()
-                    .id("topbar-sync-btn")
-                    .flex()
-                    .h(px(26.))
-                    .flex_none()
-                    .items_center()
-                    .gap(px(5.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(sync_border)
-                    .bg(sync_bg)
-                    .px(px(9.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, |st, cx| {
-                            st.run_menu_action(MenuAction::SyncNow, cx);
-                        });
-                    }))
-                    .child(icon(sync_icon, 13., sync_icon_color))
-                    .child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(sync_fg)
-                            .whitespace_nowrap()
-                            .child(sync_label),
-                    ),
-            )
+                    .text_size(px(11.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(sync_fg)
+                    .whitespace_nowrap()
+                    .child(sync_label),
+            );
+        }
+        controls = controls.child(sync_btn);
+
+        controls
             // Right pane toggle
             .child(
                 div()
