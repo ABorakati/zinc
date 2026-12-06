@@ -9,6 +9,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-06
+
+### Added
+- **Velopack auto-update packaging:** wired opt-in Velopack packaging and auto-updates across Windows, macOS, and Linux release builds.
+
+### Fixed
+- **Smooth Linux Wayland touchpad scrolling and kinetic momentum:** removed the hardcoded 3× Wayland continuous-scroll multiplier in vendored `gpui_linux`, buffered `wl_pointer` `Axis` / `AxisSource` / `AxisStop` events cleanly until `Frame`, emitted full `TouchPhase` (`Started` / `Moved` / `Ended`) transitions for elastic overscroll, and added frame-rate-independent kinetic glide after finger lift (cancelled safely on touch-down, click, pointer leave, or modifier changes).
+- **Eliminated O(N) per-scroll list rebuilds across all platforms:** cached grouped card rows, table rows, and scrollbar height models in `ItemsPaneView` so scrolling large libraries no longer re-groups all items and recomputes prefix sums on every scroll frame.
+
 ## [0.4.1] - 2026-12-06
 
 ### Added
@@ -594,7 +603,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.1...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/ABorakati/zinc/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/ABorakati/zinc/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ABorakati/zinc/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/ABorakati/zinc/compare/v0.3.0...v0.3.1
