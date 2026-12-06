@@ -121,6 +121,7 @@ Icon=zinc
 Terminal=false
 Categories=Office;Education;Science;
 Keywords=zotero;references;citations;bibliography;pdf;
+MimeType=x-scheme-handler/zinc;
 EOF
 cp "$APPDIR/Zinc.desktop" "$APPDIR/usr/share/applications/Zinc.desktop"
 

@@ -113,6 +113,23 @@ jobs:
             cargo install cargo-packager --locked
           }
 
+      # Warm Velopack vpk CLI on main so release tags inherit the preinstalled tool.
+      - name: Cache Velopack vpk CLI (warm on main)
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.dotnet/tools
+          key: vpk-bin-1.2.161-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Warm Velopack vpk CLI on main
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          $vpkDir = Join-Path $HOME ".dotnet/tools"
+          if (-not (Test-Path (Join-Path $vpkDir "vpk")) -and -not (Test-Path (Join-Path $vpkDir "vpk.exe"))) {
+            dotnet tool install -g vpk --version 1.2.161
+          }
+
       - name: Install cargo-nextest
         uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         with:
@@ -264,54 +281,51 @@ jobs:
         working-directory: core
         run: bun install --frozen-lockfile
 
-      - name: Cache cargo-packager binary (Windows)
-        if: matrix.os == 'windows-latest'
+      - name: Cache Velopack vpk CLI
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cargo/bin/cargo-packager*
-          key: cargo-packager-bin-${{ runner.os }}-${{ runner.arch }}-v1
+          path: ~/.dotnet/tools
+          key: vpk-bin-1.2.161-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Install cargo-packager (Windows)
-        if: matrix.os == 'windows-latest'
+      - name: Install Velopack vpk CLI
         shell: pwsh
         run: |
-          if (-not (Get-Command "cargo-packager" -ErrorAction SilentlyContinue)) {
-            cargo install cargo-packager --locked
+          $vpkDir = Join-Path $HOME ".dotnet/tools"
+          if (-not (Test-Path (Join-Path $vpkDir "vpk")) -and -not (Test-Path (Join-Path $vpkDir "vpk.exe"))) {
+            dotnet tool install -g vpk --version 1.2.161
           }
-          cargo packager --version
+          $vpkDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$vpkDir$([IO.Path]::PathSeparator)$env:PATH"
+          vpk --version
 
-      - name: Package Windows installer & portable ZIP (cargo-packager, with Word add-in and connector)
+      - name: Package Windows Velopack installer & portable ZIP (with Word add-in and connector)
         if: matrix.os == 'windows-latest'
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           if ($env:RELEASE_TAG) { $env:ZN_RELEASE = $env:RELEASE_TAG -creplace '^v', '' }
-          & gpui-rs/scripts/package.ps1
-          if (-not (Test-Path gpui-rs/dist/release/*-setup.exe)) { throw 'no installer was built' }
-          if (-not (Test-Path gpui-rs/dist/release/*-win-x64.zip)) { throw 'no portable zip was built' }
+          & gpui-rs/scripts/package-velopack.ps1 -DownloadPreviousRepo "https://github.com/${{ github.repository }}"
+          if (-not (Test-Path gpui-rs/dist/release/Zinc-win-Setup.exe)) { throw 'no Velopack installer was built' }
+          if (-not (Test-Path gpui-rs/dist/release/releases.win.json)) { throw 'no Velopack releases.win.json was built' }
 
-      - name: Package macOS DMG & updater app.zip
+      - name: Package macOS Velopack installer & updater bundle
         if: matrix.os == 'macos-latest'
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           if [ -n "$RELEASE_TAG" ]; then export ZN_RELEASE="${RELEASE_TAG#v}"; fi
-          bash gpui-rs/scripts/package-macos.sh
+          bash gpui-rs/scripts/package-velopack-unix.sh --download-github "https://github.com/${{ github.repository }}"
 
-      - name: Download pinned appimagetool (Linux)
+      - name: Package Linux Velopack AppImage & portable tar.gz
         if: matrix.os == 'ubuntu-latest'
         shell: bash
-        run: |
-          TOOL="$RUNNER_TEMP/appimagetool-x86_64.AppImage"
-          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage" -o "$TOOL"
-          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $TOOL" | sha256sum -c -
-          chmod +x "$TOOL"
-          echo "ZN_APPIMAGETOOL=$TOOL" >> "$GITHUB_ENV"
-
-      - name: Package Linux AppImage & tar.gz
-        if: matrix.os == 'ubuntu-latest'
-        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           if [ -n "$RELEASE_TAG" ]; then export ZN_RELEASE="${RELEASE_TAG#v}"; fi
-          bash gpui-rs/scripts/package-linux.sh
+          bash gpui-rs/scripts/package-velopack-unix.sh --download-github "https://github.com/${{ github.repository }}"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -320,9 +334,14 @@ jobs:
           path: |
             gpui-rs/dist/release/*.zip
             gpui-rs/dist/release/*.exe
+            gpui-rs/dist/release/*.pkg
             gpui-rs/dist/release/*.dmg
             gpui-rs/dist/release/*.AppImage
             gpui-rs/dist/release/*.tar.gz
+            gpui-rs/dist/release/*.nupkg
+            gpui-rs/dist/release/releases.*.json
+            gpui-rs/dist/release/assets.*.json
+            gpui-rs/dist/release/RELEASES
             gpui-rs/dist/release/*.sha256
             gpui-rs/dist/release/*.version
           retention-days: 14
@@ -444,9 +463,11 @@ jobs:
           subject-path: |
             release-assets/*.zip
             release-assets/*.exe
+            release-assets/*.pkg
             release-assets/*.dmg
             release-assets/*.AppImage
             release-assets/*.tar.gz
+            release-assets/*.nupkg
 
       - name: Attach desktop packages to the release
         shell: bash
@@ -458,12 +479,19 @@ jobs:
           files=(
             release-assets/*.zip
             release-assets/*.exe
+            release-assets/*.pkg
             release-assets/*.dmg
             release-assets/*.AppImage
             release-assets/*.tar.gz
+            release-assets/*.nupkg
+            release-assets/releases.*.json
+            release-assets/assets.*.json
             release-assets/*.sha256
             release-assets/*.version
           )
+          if [ -f release-assets/RELEASES ]; then
+            files+=(release-assets/RELEASES)
+          fi
           if [ "${#files[@]}" -eq 0 ]; then
             echo "::error::No packaged desktop release assets found to upload."
             exit 1

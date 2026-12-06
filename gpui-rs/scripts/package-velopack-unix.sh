@@ -1,0 +1,338 @@
+#!/usr/bin/env bash
+# Package the native Rust GPUI Zinc app for macOS (arm64/x64) and Linux (x64) using Velopack (`vpk`).
+#
+# Usage:
+#   gpui-rs/scripts/package-velopack-unix.sh \
+#     [--version <ver>] [--arch <arm64|x64>] [--offline] [--skip-build] \
+#     [--download-github <repoUrl>] [--release-notes <path>] [--out <dir>]
+
+set -euo pipefail
+
+VERSION="${ZN_RELEASE:-}"
+ARCH=""
+OFFLINE=0
+SKIP_BUILD=0
+DOWNLOAD_REPO=""
+RELEASE_NOTES=""
+OUT_DIR=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version)
+      VERSION="$2"
+      shift
+      ;;
+    --arch)
+      ARCH="$2"
+      shift
+      ;;
+    --offline)
+      OFFLINE=1
+      ;;
+    --skip-build)
+      SKIP_BUILD=1
+      ;;
+    --download-github)
+      DOWNLOAD_REPO="$2"
+      shift
+      ;;
+    --release-notes)
+      RELEASE_NOTES="$2"
+      shift
+      ;;
+    --out)
+      OUT_DIR="$2"
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--version <ver>] [--arch <arm64|x64>] [--offline] [--skip-build] [--download-github <repoUrl>] [--release-notes <path>] [--out <dir>]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GPUI_RS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$GPUI_RS_ROOT/.." && pwd)"
+BUNDLE_DIR="$GPUI_RS_ROOT/dist/zinc"
+
+if [ -z "$OUT_DIR" ]; then
+  OUT_DIR="$GPUI_RS_ROOT/dist/release"
+fi
+
+OS_NAME="$(uname -s)"
+case "$OS_NAME" in
+  Darwin)
+    CHANNEL="osx"
+    ;;
+  Linux)
+    CHANNEL="linux"
+    ;;
+  *)
+    echo "Error: unsupported OS '$OS_NAME' (expected Darwin or Linux)" >&2
+    exit 1
+    ;;
+esac
+
+# 1. Resolve version, architecture, and build stamp
+if [ -z "$VERSION" ]; then
+  VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$GPUI_RS_ROOT/Cargo.toml")"
+  [ -n "$VERSION" ] || VERSION="0.1.0"
+fi
+VERSION="${VERSION#v}"
+
+if [ -z "$ARCH" ]; then
+  case "$(uname -m)" in
+    arm64|aarch64) ARCH="arm64" ;;
+    *) ARCH="x64" ;;
+  esac
+fi
+
+GIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=8 HEAD 2>/dev/null || echo "00000000")"
+BUILD_DATE="$(date -u +%Y%m%d)"
+BUILD_STAMP="${ZN_BUILD_STAMP:-${VERSION}+${GIT_SHA}-${BUILD_DATE}}"
+BUNDLE_VERSION="$(echo "$VERSION" | sed -E 's/[^0-9.]+/./g; s/^\.|\.$//g')"
+
+export ZN_RELEASE="$VERSION"
+export ZN_BUILD_STAMP="$BUILD_STAMP"
+
+# 2. Locate Velopack CLI (`vpk`)
+VPK_BIN=""
+if command -v vpk >/dev/null 2>&1; then
+  VPK_BIN="$(command -v vpk)"
+elif [ -x "$HOME/.dotnet/tools/vpk" ]; then
+  VPK_BIN="$HOME/.dotnet/tools/vpk"
+else
+  echo "Error: vpk was not found on PATH or at $HOME/.dotnet/tools/vpk. Install it with: dotnet tool install -g vpk" >&2
+  exit 1
+fi
+
+echo "[package-velopack] OS: $OS_NAME | Arch: $ARCH | Version: $VERSION | Stamp: $BUILD_STAMP | vpk: $VPK_BIN"
+
+# 3. Build & stage standalone Bun-free/Node-free distribution
+BUNDLE_ARGS=(--release)
+[ "$OFFLINE" -eq 1 ] && BUNDLE_ARGS+=(--offline)
+[ "$SKIP_BUILD" -eq 1 ] && BUNDLE_ARGS+=(--skip-build)
+bash "$SCRIPT_DIR/bundle-standalone.sh" "${BUNDLE_ARGS[@]}"
+
+if [ ! -f "$BUNDLE_DIR/zinc-gpui" ]; then
+  echo "Error: expected binary not found at $BUNDLE_DIR/zinc-gpui" >&2
+  exit 1
+fi
+
+write_metadata() {
+  local artifact="$1"
+  local leaf
+  leaf="$(basename "$artifact")"
+  local sha
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha="$(sha256sum "$artifact" | awk '{print $1}')"
+  else
+    sha="$(shasum -a 256 "$artifact" | awk '{print $1}')"
+  fi
+  printf '%s  %s\n' "$sha" "$leaf" > "${artifact}.sha256"
+  printf '%s\n' "$BUILD_STAMP" > "${artifact}.version"
+  echo "[package-velopack] SHA-256 ($leaf): $sha"
+}
+
+# 4. Prepare clean output directory and optionally download previous Velopack release for deltas
+rm -rf "$OUT_DIR"
+mkdir -p "$OUT_DIR"
+
+if [ -n "$DOWNLOAD_REPO" ]; then
+  DL_ARGS=(
+    download github
+    --repoUrl "$DOWNLOAD_REPO"
+    --channel "$CHANNEL"
+    --outputDir "$OUT_DIR"
+  )
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    DL_ARGS+=(--token "$GITHUB_TOKEN")
+  fi
+  echo "[package-velopack] Checking previous Velopack releases from $DOWNLOAD_REPO (channel: $CHANNEL)..."
+  if ! "$VPK_BIN" "${DL_ARGS[@]}"; then
+    echo "[package-velopack] Warning: could not download previous Velopack release (expected if no prior Velopack release exists); continuing without delta base." >&2
+  fi
+fi
+
+# 5. Stage app payload into gpui-rs/dist/velopack-stage
+STAGE_DIR="$GPUI_RS_ROOT/dist/velopack-stage"
+rm -rf "$STAGE_DIR"
+mkdir -p "$STAGE_DIR"
+cp "$BUNDLE_DIR/zinc-gpui" "$STAGE_DIR/zinc-gpui"
+chmod 755 "$STAGE_DIR/zinc-gpui"
+cp -R "$BUNDLE_DIR/vendor" "$STAGE_DIR/vendor"
+printf '%s\n' "$BUILD_STAMP" > "$STAGE_DIR/version.txt"
+
+shopt -s nullglob
+
+if [ "$OS_NAME" = "Darwin" ]; then
+  META_DIR="$GPUI_RS_ROOT/dist/velopack-meta"
+  rm -rf "$META_DIR"
+  mkdir -p "$META_DIR"
+
+  # Build Zinc.icns from icon.png via sips & iconutil
+  ICON_PNG="$GPUI_RS_ROOT/assets/icon.png"
+  ICON_ICNS="$META_DIR/Zinc.icns"
+  if [ ! -f "$ICON_PNG" ]; then
+    echo "Error: expected icon.png not found at $ICON_PNG" >&2
+    exit 1
+  fi
+  ICONSET_DIR="$META_DIR/Zinc.iconset"
+  mkdir -p "$ICONSET_DIR"
+  for sz in 16 32 128 256 512; do
+    sips -z "$sz" "$sz" "$ICON_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
+    sz2=$((sz * 2))
+    sips -z "$sz2" "$sz2" "$ICON_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET_DIR" -o "$ICON_ICNS"
+  rm -rf "$ICONSET_DIR"
+
+  INFO_PLIST="$META_DIR/Info.plist"
+  cat > "$INFO_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Zinc</string>
+	<key>CFBundleExecutable</key>
+	<string>zinc-gpui</string>
+	<key>CFBundleIconFile</key>
+	<string>Zinc</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.aborakati.zinc</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Zinc</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>${VERSION}</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>io.github.aborakati.zinc</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>zinc</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>${BUNDLE_VERSION}</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>AGPL-3.0. Not affiliated with the Zotero project.</string>
+</dict>
+</plist>
+EOF
+
+  PACK_ARGS=(
+    pack
+    --packId Zinc
+    --packTitle Zinc
+    --packVersion "$VERSION"
+    --packDir "$STAGE_DIR"
+    --mainExe zinc-gpui
+    --bundleId io.github.aborakati.zinc
+    --icon "$ICON_ICNS"
+    --plist "$INFO_PLIST"
+    --runtime "osx-$ARCH"
+    --channel osx
+    --outputDir "$OUT_DIR"
+  )
+  if [ -n "$RELEASE_NOTES" ] && [ -f "$RELEASE_NOTES" ]; then
+    PACK_ARGS+=(--releaseNotes "$RELEASE_NOTES")
+  fi
+
+  echo "[package-velopack] Running: vpk ${PACK_ARGS[*]}"
+  "$VPK_BIN" "${PACK_ARGS[@]}"
+  rm -rf "$META_DIR"
+
+  if [ ! -f "$OUT_DIR/releases.osx.json" ]; then
+    echo "Error: expected Velopack feed not found at $OUT_DIR/releases.osx.json" >&2
+    exit 1
+  fi
+  FULL_NUPKGS=("$OUT_DIR"/*-full.nupkg)
+  if [ "${#FULL_NUPKGS[@]}" -eq 0 ]; then
+    echo "Error: expected Velopack full package (*-full.nupkg) not found in $OUT_DIR" >&2
+    exit 1
+  fi
+
+  for artifact in "$OUT_DIR"/*.pkg "$OUT_DIR"/*.zip; do
+    write_metadata "$artifact"
+  done
+
+  echo ""
+  echo "[package-velopack] SUCCESS: macOS Velopack release artifacts written to $OUT_DIR"
+else
+  ICON_PNG="$GPUI_RS_ROOT/assets/icon.png"
+  if [ ! -f "$ICON_PNG" ]; then
+    echo "Error: expected icon.png not found at $ICON_PNG" >&2
+    exit 1
+  fi
+
+  PACK_ARGS=(
+    pack
+    --packId Zinc
+    --packTitle Zinc
+    --packVersion "$VERSION"
+    --packDir "$STAGE_DIR"
+    --mainExe zinc-gpui
+    --icon "$ICON_PNG"
+    --categories "Office;Education;Science;"
+    --runtime linux-x64
+    --channel linux
+    --outputDir "$OUT_DIR"
+  )
+  if [ -n "$RELEASE_NOTES" ] && [ -f "$RELEASE_NOTES" ]; then
+    PACK_ARGS+=(--releaseNotes "$RELEASE_NOTES")
+  fi
+
+  echo "[package-velopack] Running: vpk ${PACK_ARGS[*]}"
+  "$VPK_BIN" "${PACK_ARGS[@]}"
+
+  if [ ! -f "$OUT_DIR/releases.linux.json" ]; then
+    echo "Error: expected Velopack feed not found at $OUT_DIR/releases.linux.json" >&2
+    exit 1
+  fi
+  FULL_NUPKGS=("$OUT_DIR"/*-full.nupkg)
+  if [ "${#FULL_NUPKGS[@]}" -eq 0 ]; then
+    echo "Error: expected Velopack full package (*-full.nupkg) not found in $OUT_DIR" >&2
+    exit 1
+  fi
+
+  # Also build portable Linux tarball (.tar.gz) from the staged payload
+  TAR_PARENT="$GPUI_RS_ROOT/dist/velopack-tar"
+  TAR_DIR="$TAR_PARENT/zinc-${VERSION}-linux-x64"
+  rm -rf "$TAR_PARENT"
+  mkdir -p "$TAR_DIR"
+  cp -R "$STAGE_DIR"/. "$TAR_DIR/"
+
+  TAR_PATH="$OUT_DIR/Zinc-${VERSION}-linux-x64.tar.gz"
+  rm -f "$TAR_PATH"
+  tar -C "$TAR_PARENT" -czf "$TAR_PATH" "zinc-${VERSION}-linux-x64"
+  rm -rf "$TAR_PARENT"
+
+  for artifact in "$OUT_DIR"/*.AppImage "$OUT_DIR"/*.tar.gz; do
+    write_metadata "$artifact"
+  done
+
+  echo ""
+  echo "[package-velopack] SUCCESS: Linux Velopack release artifacts written to $OUT_DIR"
+fi

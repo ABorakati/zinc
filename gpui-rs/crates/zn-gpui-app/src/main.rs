@@ -182,6 +182,281 @@ fn build_titlebar_options() -> TitlebarOptions {
     }
 }
 
+#[cfg(all(feature = "velopack", windows))]
+mod velopack_hooks {
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    /// Win32 `CREATE_NO_WINDOW`: prevents console windows from flashing during silent hooks.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ZINC_PROTOCOL_KEY: &str = r"HKCU\Software\Classes\zinc";
+    const LEGACY_UNINSTALL_KEY: &str =
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zinc";
+
+    pub(super) fn velopack_windows_after_install() {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let Some(exe_dir) = exe.parent() else {
+            return;
+        };
+        // Migrate any legacy NSIS installation FIRST (synchronously) so its uninstaller does not
+        // remove the freshly registered `zinc:` protocol handler or integrations below.
+        migrate_legacy_nsis_install(exe_dir);
+        register_zinc_url_protocol(&exe);
+        run_installer_helper(exe_dir, "PostInstall");
+    }
+
+    pub(super) fn velopack_windows_after_update() {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let Some(exe_dir) = exe.parent() else {
+            return;
+        };
+        register_zinc_url_protocol(&exe);
+        run_installer_helper(exe_dir, "PostInstall");
+    }
+
+    pub(super) fn velopack_windows_before_uninstall() {
+        delete_zinc_url_protocol();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            run_installer_helper(exe_dir, "PreUninstall");
+        }
+    }
+
+    fn run_reg_quiet(args: &[&str]) {
+        let _ = Command::new("reg.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .args(args)
+            .status();
+    }
+
+    fn register_zinc_url_protocol(exe: &Path) {
+        let exe_str = exe.to_string_lossy();
+        let icon_value = format!("\"{exe_str}\",0");
+        let open_command = format!("\"{exe_str}\" \"%1\"");
+
+        run_reg_quiet(&[
+            "add",
+            ZINC_PROTOCOL_KEY,
+            "/ve",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "URL:Zinc Protocol",
+            "/f",
+        ]);
+        run_reg_quiet(&[
+            "add",
+            ZINC_PROTOCOL_KEY,
+            "/v",
+            "URL Protocol",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "",
+            "/f",
+        ]);
+        run_reg_quiet(&[
+            "add",
+            r"HKCU\Software\Classes\zinc\DefaultIcon",
+            "/ve",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &icon_value,
+            "/f",
+        ]);
+        run_reg_quiet(&[
+            "add",
+            r"HKCU\Software\Classes\zinc\shell\open\command",
+            "/ve",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &open_command,
+            "/f",
+        ]);
+    }
+
+    fn delete_zinc_url_protocol() {
+        run_reg_quiet(&["delete", ZINC_PROTOCOL_KEY, "/f"]);
+    }
+
+    fn run_installer_helper(exe_dir: &Path, action: &str) {
+        let helper = exe_dir
+            .join("installer")
+            .join("zinc-installer-helper.ps1");
+        if !helper.is_file() {
+            return;
+        }
+        let mut cmd = Command::new("powershell.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ]);
+        cmd.arg(&helper);
+        cmd.args(["-Action", action, "-InstallDir"]);
+        cmd.arg(exe_dir);
+        cmd.arg("-Silent");
+        let _ = cmd.status();
+    }
+
+    fn query_reg_value(key: &str, value_name: &str) -> Option<String> {
+        let output = Command::new("reg.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .args(["query", key, "/v", value_name])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_reg_query_value(&stdout, value_name)
+    }
+
+    fn parse_reg_query_value(output: &str, value_name: &str) -> Option<String> {
+        for line in output.lines() {
+            let trimmed = line.trim();
+            let Some(prefix) = trimmed.get(..value_name.len()) else {
+                continue;
+            };
+            if !prefix.eq_ignore_ascii_case(value_name) {
+                continue;
+            }
+            let rest = &trimmed[value_name.len()..];
+            if !rest.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let rest = rest.trim_start();
+            let after_type = rest
+                .split_once(char::is_whitespace)
+                .map(|(_, val)| val.trim())?;
+            if !after_type.is_empty() {
+                return Some(after_type.to_owned());
+            }
+        }
+        None
+    }
+
+    fn normalize_windows_dir(path: &Path) -> String {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let raw = resolved.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        stripped
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_owned()
+    }
+
+    fn migrate_legacy_nsis_install(current_exe_dir: &Path) {
+        let Some(install_location) = query_reg_value(LEGACY_UNINSTALL_KEY, "InstallLocation")
+        else {
+            return;
+        };
+        let quiet_uninstall = query_reg_value(LEGACY_UNINSTALL_KEY, "QuietUninstallString");
+        // Never invoke Velopack's own Update.exe if the uninstall entry already belongs to Velopack.
+        if quiet_uninstall
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("update.exe"))
+        {
+            return;
+        }
+
+        let legacy_dir = PathBuf::from(install_location.trim().trim_matches('"'));
+        let legacy_norm = normalize_windows_dir(&legacy_dir);
+        let current_norm = normalize_windows_dir(current_exe_dir);
+        if legacy_norm.is_empty() || legacy_norm.eq_ignore_ascii_case(&current_norm) {
+            return;
+        }
+        if let Some(velopack_root) = current_exe_dir.parent()
+            && legacy_norm.eq_ignore_ascii_case(&normalize_windows_dir(velopack_root))
+        {
+            return;
+        }
+
+        let uninstaller = legacy_dir.join("uninstall.exe");
+        if !uninstaller.is_file() {
+            return;
+        }
+
+        // Run the legacy NSIS uninstaller silently WITHOUT `/REMOVEDATA`, so SQLite libraries,
+        // `storage/`, `library.json`, and settings are never touched. Passing `_?=` last (unquoted,
+        // per NSIS rules) makes it wait synchronously before we register the new install.
+        let mut cmd = Command::new(&uninstaller);
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let dir_arg = legacy_dir
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_owned();
+        if !dir_arg.is_empty() && !dir_arg.contains(['"', '\r', '\n']) {
+            cmd.raw_arg(format!("/S _?={dir_arg}"));
+        } else {
+            cmd.arg("/S");
+        }
+        let _ = cmd.status();
+        // When run with `_?=`, NSIS cannot delete its own `uninstall.exe`; clean up the binary
+        // and remove the legacy folder only if it is now empty.
+        let _ = std::fs::remove_file(&uninstaller);
+        let _ = std::fs::remove_dir(&legacy_dir);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parse_reg_query_extracts_install_location_and_quiet_uninstall() {
+            let sample = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Zinc\r\n    InstallLocation    REG_SZ    C:\\Users\\Alice Smith\\AppData\\Local\\Programs\\Zinc\r\n    QuietUninstallString    REG_SZ    \"C:\\Users\\Alice Smith\\AppData\\Local\\Programs\\Zinc\\uninstall.exe\" /S\r\n";
+            assert_eq!(
+                parse_reg_query_value(sample, "InstallLocation").as_deref(),
+                Some(r"C:\Users\Alice Smith\AppData\Local\Programs\Zinc")
+            );
+            assert_eq!(
+                parse_reg_query_value(sample, "QuietUninstallString").as_deref(),
+                Some(r#""C:\Users\Alice Smith\AppData\Local\Programs\Zinc\uninstall.exe" /S"#)
+            );
+            assert_eq!(parse_reg_query_value(sample, "MissingValue"), None);
+        }
+
+        #[test]
+        fn normalize_windows_dir_strips_extended_prefix_and_trailing_slashes() {
+            assert_eq!(
+                normalize_windows_dir(Path::new(r"\\?\C:\Users\Alice\Programs\Zinc\")),
+                r"C:\Users\Alice\Programs\Zinc"
+            );
+            assert_eq!(
+                normalize_windows_dir(Path::new("C:/Users/Alice/Programs/Zinc/")),
+                r"C:\Users\Alice\Programs\Zinc"
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "velopack", windows))]
+use velopack_hooks::{
+    velopack_windows_after_install, velopack_windows_after_update,
+    velopack_windows_before_uninstall,
+};
+
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
     // Velopack must run first so its lifecycle hook flags (`--veloapp-install`,
@@ -190,19 +465,18 @@ fn main() {
     //
     // Auto-apply on startup is disabled so Zinc applies downloaded updates only when the
     // user clicks "Restart to Update" (and never hijacks `--mcp-stdio` or `--precompile-js`).
-    //
-    // Future Windows FastCallback hooks (`on_after_install_fast_callback`,
-    // `on_after_update_fast_callback`, `on_before_uninstall_fast_callback` — Windows-only;
-    // 30 s install/uninstall and 15 s update timeout; process exits immediately afterwards):
-    //   - Register/refresh `HKCU\Software\Classes\zinc` (`zinc:` URL protocol handler)
-    //     pointing at the installed `zinc-gpui.exe`, and delete that key on uninstall.
-    //   - On first Velopack install, locate and silently uninstall any legacy NSIS or Inno
-    //     Setup Zinc install while leaving user SQLite libraries, `storage/`, and settings intact.
-    //   - On uninstall, never delete `*.sqlite*`, `*.db`, or `storage/`.
-    #[cfg(feature = "velopack")]
-    velopack::VelopackApp::build()
-        .set_auto_apply_on_startup(false)
-        .run();
+    #[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
+    {
+        let mut app = velopack::VelopackApp::build().set_auto_apply_on_startup(false);
+        #[cfg(windows)]
+        {
+            app = app
+                .on_after_install_fast_callback(|_v| velopack_windows_after_install())
+                .on_after_update_fast_callback(|_v| velopack_windows_after_update())
+                .on_before_uninstall_fast_callback(|_v| velopack_windows_before_uninstall());
+        }
+        app.run();
+    }
 
     // Packaging mode: precompile every shipped JavaScript file (citeproc-js, Zotero translators)
     // to QuickJS bytecode (plus a V8 startup snapshot of citeproc-js when built with V8) and

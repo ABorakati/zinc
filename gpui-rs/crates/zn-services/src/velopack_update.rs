@@ -1,11 +1,15 @@
-//! Velopack desktop auto-updater backend (behind the `velopack` feature; off by default).
+//! Cross-platform Velopack desktop auto-updater backend (Windows, macOS, Linux).
 //!
 //! Bridges Velopack's [`velopack::UpdateManager`] into Zinc's existing Settings > Updates
 //! flow (`UpdateCheckOutcome`, `UpdateManifest`, `(received, total)` progress callback,
 //! and Restart to Update):
-//! - Source comes from [`VELOPACK_SOURCE_ENV`] (`ZN_VELOPACK_SOURCE`): an `http(s)://` URL
-//!   uses [`velopack::sources::HttpSource`]; any other non-empty value is treated as a local
-//!   releases folder via [`velopack::sources::FileSource`].
+//! - Source resolves in order from runtime [`VELOPACK_SOURCE_ENV`] (`ZN_VELOPACK_SOURCE`),
+//!   compile-time `ZN_VELOPACK_SOURCE`, or [`DEFAULT_VELOPACK_SOURCE`] when installed:
+//!   an `http(s)://` URL uses [`velopack::sources::HttpSource`]; any other non-empty value
+//!   is treated as a local releases folder via [`velopack::sources::FileSource`].
+//! - [`active_for_current_install`] returns `true` only for Velopack-managed installs (or
+//!   when `ZN_VELOPACK_SOURCE` is explicitly set), so portable ZIPs, legacy NSIS, `.deb`,
+//!   and development/test binaries fall back cleanly to Zinc's signed feed updater.
 //! - [`check_for_update`] caches the returned [`velopack::UpdateInfo`] so [`download_update`]
 //!   and [`wait_exit_then_apply_updates`] reuse it without leaking Velopack types into UI crates.
 
@@ -16,9 +20,13 @@ use crate::updater::{
     UpdateCheckOutcome, UpdateError, UpdateManifest, current_platform, default_updates_dir,
 };
 
-/// Environment variable naming the Velopack update source for this build:
-/// either a local releases directory (for the trial) or an `http(s)://` feed URL.
+/// Environment variable overriding the Velopack update source for this build:
+/// either a local releases directory or an `http(s)://` feed URL.
 pub const VELOPACK_SOURCE_ENV: &str = "ZN_VELOPACK_SOURCE";
+
+/// Default GitHub Releases feed URL for Velopack desktop installs (Windows, macOS, Linux).
+pub const DEFAULT_VELOPACK_SOURCE: &str =
+    "https://github.com/ABorakati/zinc/releases/latest/download";
 
 #[derive(Clone)]
 struct StagedUpdate {
@@ -29,12 +37,64 @@ struct StagedUpdate {
 
 static STAGED_UPDATE: Mutex<Option<StagedUpdate>> = Mutex::new(None);
 
-/// Configured Velopack update source from [`VELOPACK_SOURCE_ENV`], if non-empty.
-pub fn configured_source() -> Option<String> {
-    std::env::var(VELOPACK_SOURCE_ENV)
+/// Returns `true` when the running executable is managed by a Velopack install
+/// (Windows `current/` + `Update.exe`, macOS `.app` with `UpdateMac`, or Linux AppImage
+/// with `UpdateNix`).
+pub fn is_velopack_managed() -> bool {
+    velopack::locator::auto_locate_app_manifest(velopack::locator::LocationContext::FromCurrentExe)
+        .is_ok()
+}
+
+/// Returns `true` when Settings > Updates should route through Velopack for this process:
+/// either the current installation is Velopack-managed, or [`VELOPACK_SOURCE_ENV`] is set
+/// to a non-empty override (for local testing/trials).
+pub fn active_for_current_install() -> bool {
+    is_velopack_managed()
+        || std::env::var(VELOPACK_SOURCE_ENV)
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Installed version string from the Velopack app manifest (`sq.version`), if this binary
+/// is running inside a Velopack-managed install.
+pub fn installed_velopack_version() -> Option<String> {
+    velopack::locator::auto_locate_app_manifest(velopack::locator::LocationContext::FromCurrentExe)
         .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .map(|locator| locator.get_manifest_version_full_string())
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn resolve_source(
+    env_source: Option<&str>,
+    baked_source: Option<&str>,
+    velopack_managed: bool,
+    has_installed_version: bool,
+) -> Option<String> {
+    if let Some(src) = env_source.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(src.to_owned());
+    }
+    if let Some(src) = baked_source.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(src.to_owned());
+    }
+    if velopack_managed || has_installed_version {
+        return Some(DEFAULT_VELOPACK_SOURCE.to_owned());
+    }
+    None
+}
+
+/// Configured Velopack update source:
+/// 1. Runtime [`VELOPACK_SOURCE_ENV`] (`ZN_VELOPACK_SOURCE`), if non-empty.
+/// 2. Compile-time `ZN_VELOPACK_SOURCE`, if non-empty.
+/// 3. [`DEFAULT_VELOPACK_SOURCE`] when running as a Velopack-managed or packaged install.
+/// 4. `None` for unpackaged development builds (which never auto-update).
+pub fn configured_source() -> Option<String> {
+    let env_source = std::env::var(VELOPACK_SOURCE_ENV).ok();
+    resolve_source(
+        env_source.as_deref(),
+        option_env!("ZN_VELOPACK_SOURCE"),
+        is_velopack_managed(),
+        crate::updater::installed_version().is_some(),
+    )
 }
 
 fn open_manager(source: &str) -> Result<velopack::UpdateManager, UpdateError> {
@@ -59,8 +119,17 @@ fn total_download_bytes(info: &velopack::UpdateInfo) -> u64 {
     }
 }
 
-/// Velopack's sibling `packages/` directory next to `current/<exe>`, when present.
+/// Velopack's local `packages/` directory from the installed locator (cross-platform),
+/// falling back to a sibling `packages/` directory next to `current/<exe>`.
 fn velopack_packages_dir() -> Option<PathBuf> {
+    if let Ok(locator) = velopack::locator::auto_locate_app_manifest(
+        velopack::locator::LocationContext::FromCurrentExe,
+    ) {
+        let dir = locator.get_packages_dir();
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
     let exe = std::env::current_exe().ok()?;
     let root = exe.parent()?.parent()?;
     let packages = root.join("packages");
@@ -156,14 +225,15 @@ pub fn download_update(on_progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf,
     })
 }
 
-/// Spawn Velopack's `Update.exe apply --silent --waitPid <pid>` so it waits for Zinc to exit
-/// cleanly, swaps `current/` with zero progress dialog or installer window, and relaunches Zinc.
+/// Spawn Velopack's platform updater (`Update.exe` on Windows, `UpdateMac` on macOS,
+/// `UpdateNix` on Linux) so it waits for Zinc to exit cleanly, swaps the installed app
+/// with zero progress dialog or installer window, and relaunches Zinc.
 ///
 /// Uses [`velopack::UpdateManager::wait_exit_then_apply_updates`] with `silent = true` rather
-/// than `apply_updates_and_restart` (which hardcodes `silent = false`, showing a Win32
-/// TaskDialog progress window, and calls `process::exit(0)` without letting GPUI run quit
-/// hooks). Requires a per-user install (`%LOCALAPPDATA%\Zinc`, never `Program Files`, where
-/// UAC elevation would break silence). `Update.exe` automatically force-kills any other
+/// than `apply_updates_and_restart` (which hardcodes `silent = false`, showing a native
+/// progress dialog on Windows, and calls `process::exit(0)` without letting GPUI run quit
+/// hooks). On Windows, requires a per-user install (`%LOCALAPPDATA%\Zinc`, never `Program Files`,
+/// where UAC elevation would break silence); `Update.exe` automatically stops any other
 /// processes running from the install root (including `--mcp-stdio` servers).
 ///
 /// The caller must trigger a clean GPUI quit (`cx.quit()`, which flushes pending note edits
@@ -183,9 +253,72 @@ pub fn wait_exit_then_apply_updates() -> Result<(), UpdateError> {
     let um = open_manager(&staged.source)?;
     um.wait_exit_then_apply_updates(
         &staged.info,
-        true, /* silent: no TaskDialog progress window */
+        true, /* silent: no native progress window */
         true, /* restart: relaunch Zinc after swap */
         Vec::<String>::new(),
     )
     .map_err(|e| UpdateError::Installer(format!("Velopack apply failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_source_points_to_zinc_github_releases() {
+        assert_eq!(
+            DEFAULT_VELOPACK_SOURCE,
+            "https://github.com/ABorakati/zinc/releases/latest/download"
+        );
+    }
+
+    #[test]
+    fn test_binary_is_not_velopack_managed() {
+        assert!(!is_velopack_managed());
+        assert_eq!(installed_velopack_version(), None);
+    }
+
+    #[test]
+    fn resolve_source_follows_env_baked_installed_precedence() {
+        assert_eq!(
+            resolve_source(
+                Some("  https://example.test/releases  "),
+                Some("https://baked.test/releases"),
+                true,
+                true,
+            ),
+            Some("https://example.test/releases".to_owned())
+        );
+        assert_eq!(
+            resolve_source(
+                Some("   "),
+                Some("  https://baked.test/releases  "),
+                true,
+                true,
+            ),
+            Some("https://baked.test/releases".to_owned())
+        );
+        assert_eq!(
+            resolve_source(None, Some("   "), true, false),
+            Some(DEFAULT_VELOPACK_SOURCE.to_owned())
+        );
+        assert_eq!(
+            resolve_source(None, None, false, true),
+            Some(DEFAULT_VELOPACK_SOURCE.to_owned())
+        );
+        assert_eq!(resolve_source(None, None, false, false), None);
+    }
+
+    #[test]
+    fn configured_source_is_none_for_unpackaged_test_binary_without_override() {
+        let env_unset = std::env::var(VELOPACK_SOURCE_ENV)
+            .ok()
+            .is_none_or(|s| s.trim().is_empty());
+        let baked_unset = option_env!("ZN_VELOPACK_SOURCE")
+            .is_none_or(|s| s.trim().is_empty());
+        if env_unset && baked_unset && crate::updater::installed_version().is_none() {
+            assert_eq!(configured_source(), None);
+            assert!(!active_for_current_install());
+        }
+    }
 }

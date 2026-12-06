@@ -144,6 +144,17 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>${VERSION}</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>io.github.aborakati.zinc</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>zinc</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>${BUNDLE_VERSION}</string>
 	<key>LSApplicationCategoryType</key>
