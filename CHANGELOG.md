@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Updates on Windows restart Zinc sooner:** after "Restart to Update", Zinc is back in about 10 seconds instead of 16. The installer starts PowerShell three times instead of six and no longer scans every running program to find Zinc.
+
 ## [0.4.0] - 2026-12-06
 
 The Rust app now does everything the earlier Bun-based Zinc did: the remaining features, menus, keys and settings were ported and checked against the old app's tests (about 2,400 tests in all). Search is several times faster, Windows gets a new installer, and the item list has a new look.

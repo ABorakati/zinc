@@ -9,7 +9,8 @@
       - CloseApp:        close running Zinc processes (exit 1 when one stays open).
       - PreInstall:      close running Zinc processes, remove legacy Bun files and, with `-StopConnector`
                          (the connector is selected), stop running browser connector hosts and
-                         move a locked host binary aside (`.old-<timestamp>`).
+                         move a locked host binary aside (`.old-<timestamp>`). With `-ReportWord`, exit 4
+                         after all that when Microsoft Word runs, so Setup needs no separate CheckWord run.
       - PostInstall:     register the browser connector host and the Microsoft Word COM add-in
                          (`-SkipConnector` / `-SkipWord` leave one out; Word is also skipped with a log
                          line when it runs). Exit code: 1 connector not registered, 2 Word add-in not registered.
@@ -40,6 +41,7 @@ param(
     [switch]$SkipWord,
     [switch]$SkipConnector,
     [switch]$StopConnector,
+    [switch]$ReportWord,
     [switch]$RemoveSettings,
     [switch]$Silent,
     [string]$TestHive = "",
@@ -51,39 +53,38 @@ $ErrorActionPreference = "Stop"
 $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 $HostName = "com.zotero_next.connector_host"
 
-function Get-NativePowerShell {
-    $native = Join-Path $env:WINDIR "Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-    if (Test-Path -LiteralPath $native -PathType Leaf) {
-        return $native
-    }
-    return (Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe")
-}
-
+# Processes with one of these exe names, optionally only those started from under a folder. Get-Process reads
+# names and paths quickly; the command line (which Windows PowerShell 5.1's Get-Process lacks) is looked up for
+# the matches only, so nothing scans every process on the machine.
 function Get-MatchingProcesses {
     param(
         [string[]]$Names,
         [string]$UnderDir = ""
     )
-    $lowerNames = @($Names | ForEach-Object { $_.ToLowerInvariant() })
+    $baseNames = @($Names | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) })
     $prefix = ""
     if ($UnderDir) {
         $prefix = ([IO.Path]::GetFullPath($UnderDir).TrimEnd('\') + '\').ToLowerInvariant()
     }
-    try {
-        $procs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)
-    } catch {
-        Write-Host "[zinc-installer] Process query failed: $($_.Exception.Message)"
-        return @()
-    }
     $hits = @()
-    foreach ($p in $procs) {
-        if (-not $p.Name) { continue }
-        if ($lowerNames -notcontains $p.Name.ToLowerInvariant()) { continue }
+    foreach ($p in @(Get-Process -Name $baseNames -ErrorAction SilentlyContinue)) {
+        $path = $p.Path
         if ($prefix) {
-            if (-not $p.ExecutablePath) { continue }
-            if (-not $p.ExecutablePath.ToLowerInvariant().StartsWith($prefix)) { continue }
+            if (-not $path) { continue }
+            if (-not $path.ToLowerInvariant().StartsWith($prefix)) { continue }
         }
-        $hits += $p
+        $commandLine = $null
+        try {
+            $commandLine = (Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction Stop).CommandLine
+        } catch {
+            Write-Host "[zinc-installer] Could not read the command line of PID $($p.Id): $($_.Exception.Message)"
+        }
+        $hits += [pscustomobject]@{
+            Name           = "$($p.ProcessName).exe"
+            ProcessId      = $p.Id
+            ExecutablePath = $path
+            CommandLine    = $commandLine
+        }
     }
     return $hits
 }
@@ -97,6 +98,9 @@ function Stop-ZincGracefully {
     param([string]$Dir)
     $appNames = @("zinc-gpui.exe", "zotero-next-gpui.exe", "zhw.exe")
     $running = @(Get-MatchingProcesses -Names $appNames -UnderDir $Dir)
+    if ($running.Count -eq 0) {
+        return $true
+    }
     foreach ($p in $running) {
         # Zinc run as an MCP server (started by an AI app) or a JS precompile step has no window, so the
         # polite close below never reaches it. It holds no unsaved state (SQLite commits are atomic): stop it.
@@ -165,6 +169,8 @@ function Stop-ConnectorHosts {
     Move-AsideRunningHost -ConnDir $connDir
 }
 
+# Runs the connector's install or uninstall script in this PowerShell, so no second one has to start: the script only
+# writes a JSON manifest and two registry keys. It fails by throwing; the return value is 0 when it finished.
 function Invoke-ConnectorScript {
     param([string]$ScriptName)
     $connDir = Join-Path $InstallDir "connector"
@@ -173,23 +179,34 @@ function Invoke-ConnectorScript {
         Write-Host "[zinc-installer] Connector script not present, skipping: $scriptPath"
         return 0
     }
-    $ps = Get-NativePowerShell
-    $argsList = @(
-        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-        "-File", $scriptPath,
-        "-ManifestDir", $connDir,
-        "-HostName", $HostName
-    )
+    $arguments = @{ ManifestDir = $connDir; HostName = $HostName }
     if ($ScriptName -eq "install.ps1") {
-        $argsList += @("-HostExe", (Join-Path $connDir "zotero-next-host.exe"))
+        $arguments.HostExe = Join-Path $connDir "zotero-next-host.exe"
     }
     Write-Host "[zinc-installer] Running connector $ScriptName..."
-    & $ps @argsList | Out-Host
-    $rc = $LASTEXITCODE
+    $global:LASTEXITCODE = 0
+    try {
+        & $scriptPath @arguments | Out-Host
+        $rc = $global:LASTEXITCODE
+    } catch {
+        Write-Host "[zinc-installer] Connector $ScriptName failed: $($_.Exception.Message)"
+        $rc = 1
+    }
     Write-Host "[zinc-installer] Connector $ScriptName exited with code $rc"
     return $rc
 }
 
+function Get-NativePowerShell {
+    $native = Join-Path $env:WINDIR "Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    if (Test-Path -LiteralPath $native -PathType Leaf) {
+        return $native
+    }
+    return (Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+# The Word add-in's scripts run in a PowerShell of their own: they load the add-in into the process and leave an
+# AssemblyResolve handler behind, which overflows the stack once the script's variables are gone if this process
+# goes on running.
 function Invoke-WordScript {
     param(
         [string]$ScriptName
@@ -318,6 +335,9 @@ switch ($Action) {
             if (Test-Path -LiteralPath $p -PathType Container) {
                 Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
             }
+        }
+        if ($ReportWord -and (Test-WordRunning)) {
+            exit 4
         }
     }
 

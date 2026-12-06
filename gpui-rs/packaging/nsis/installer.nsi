@@ -136,6 +136,7 @@ Var ZnInnoUninst
 Var ZnExistingDir
 Var ZnWordSkipped
 Var ZnRemoveData
+Var ZnCloseRc
 
 ; ---- installer pages
 !insertmacro MUI_PAGE_WELCOME
@@ -252,12 +253,13 @@ Function ${UN}ZnRunHelper
 FunctionEnd
 
 ; Closes Zinc in a folder. In: $ZnScript, $ZnDir (the install folder), $ZnWhat ("Setup" or "Uninstall") and $ZnCloseAction
-; (the helper action that closes it). A silent run closes Zinc without asking; a window asks first.
+; (the helper action that closes it). A silent run closes Zinc without asking, so it skips the check; a window asks first.
+; Out: $ZnRc is the close action's exit code (0, or 4 when PreInstall -ReportWord found Word running).
 Function ${UN}ZnEnsureClosed
+  IfSilent zn_ec_close
   StrCpy $ZnArgs '-Action CheckRunning -InstallDir "$ZnDir"$ZnExtra'
   Call ${UN}ZnRunHelper
   ${If} $ZnRc != "0"
-    IfSilent zn_ec_close
     MessageBox MB_OKCANCEL|MB_ICONQUESTION "Zinc is running.$\r$\n$\r$\nClick OK to close it now, or Cancel to stop." IDOK zn_ec_close
     Abort "Zinc is running. Close it and run $ZnWhat again."
   ${EndIf}
@@ -265,6 +267,7 @@ Function ${UN}ZnEnsureClosed
   StrCpy $ZnArgs '-Action $ZnCloseAction -InstallDir "$ZnDir"$ZnExtra$ZnCloseFlags'
   Call ${UN}ZnRunHelper
   ${If} $ZnRc != "0"
+  ${AndIf} $ZnRc != "4"
     Abort "Zinc is running and did not close. Close it and run $ZnWhat again."
   ${EndIf}
 FunctionEnd
@@ -692,15 +695,17 @@ Function ZnPrepare
 
   ; Zinc and, when the connector is selected, the connector host in the install folder. Stopping the host deletes or
   ; renames its exe, so an update that leaves the connector alone does not do it. (Removing the connector stops the
-  ; host itself, in RemoveComponent below.)
-  StrCpy $ZnCloseFlags ""
+  ; host itself, in RemoveComponent below.) The same helper run reports whether Word runs (exit 4), which saves
+  ; starting PowerShell again for the first Word check below.
+  StrCpy $ZnCloseFlags " -ReportWord"
 !ifdef ZN_WITH_CONNECTOR
   ${If} ${SectionIsSelected} ${SecConn}
-    StrCpy $ZnCloseFlags " -StopConnector"
+    StrCpy $ZnCloseFlags "$ZnCloseFlags -StopConnector"
   ${EndIf}
 !endif
   StrCpy $ZnDir $INSTDIR
   Call ZnEnsureClosed
+  StrCpy $ZnCloseRc $ZnRc
   StrCpy $ZnCloseFlags ""
 
   ; Word cannot change its add-in while it runs: a window asks, a silent run leaves the add-in as it is.
@@ -716,9 +721,15 @@ Function ZnPrepare
   ${EndIf}
   ${If} $0 == "1"
   ${AndIf} $ZnTestHive == ""
+    StrCpy $ZnRc "0"
+    ${If} $ZnCloseRc == "4"
+      StrCpy $ZnRc "1"
+    ${EndIf}
+    Goto zn_wg_check
     zn_wg_loop:
     StrCpy $ZnArgs '-Action CheckWord -InstallDir "$INSTDIR"$ZnExtra'
     Call ZnRunHelper
+    zn_wg_check:
     ${If} $ZnRc != "0"
       IfSilent zn_wg_skip
       MessageBox MB_YESNOCANCEL|MB_ICONQUESTION "Microsoft Word is running, and the Word add-in cannot be changed while it is open.$\r$\n$\r$\nClose Word, then click Yes to continue.$\r$\nClick No to leave the Word add-in as it is this time, or Cancel to stop." IDYES zn_wg_loop IDNO zn_wg_skip
