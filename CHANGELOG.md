@@ -9,8 +9,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-06
+
+### Added
+- **Institutional access in Settings > Find Full Text:** search built-in university presets or the online SeamlessAccess federation, set an OpenAthens domain, Shibboleth/SAML entity ID, or library proxy (EZproxy) address, and click **Sign in to library…** to log in inside Zinc and keep your library session for Find Full Text.
+- **AI Tools (MCP Server) setup in Settings > Integrations:** clearly shows Zinc's local HTTP (`http://127.0.0.1:23120/mcp`) and stdio (`--mcp-stdio`) MCP endpoints, with copyable setup commands/configs and safe JSON config install for Claude Desktop, Claude Code, ChatGPT, Codex, Antigravity, and Pi.
+
 ### Changed
 - **Updates on Windows restart Zinc sooner:** after "Restart to Update", Zinc is back in about 10 seconds instead of 16. The installer starts PowerShell three times instead of six and no longer scans every running program to find Zinc.
+- **Clearer top-bar status badges:** separated the **Local tools** badge (`Local tools` / `Tools off`) from the compact **Sync status** badge (`Connected` only when online Zotero sync is linked, `Local sync`, `Syncing…`, `Sync error`, or `Sync off`), with full sync summaries shown in notifications and hover tooltips instead of expanding the top bar.
+- **Responsive layouts across toolbars, cards, reader, settings, and modals:** narrow panes and compact cards adapt cleanly without clipping buttons or controls.
+
+### Fixed
+- **Faster citeproc-rs citation previews:** suppressed noisy internal `salsa` INFO logs, reused the open daily log handle without double redaction, and merged plain-text citation and bibliography previews into a single engine pass.
+- **Non-blocking citation key refresh with progress:** **Refresh all citation keys** now compiles the formula once, checks collisions in memory, rebuilds search once, and runs in the background with live progress instead of hanging the window.
+- **Local and online Zotero sync reliability:** chunked large local sync updates into 200-item transactions, used background reloads on sync completion, and paused background Better BibTeX writes during sync to stop UI freezes; accepted empty `[]` responses on Zotero's `format=versions` endpoints; persisted and auto-recovered online sync mode (`zotero-org`); routed **Sync Now** to local sync when active; and fixed the **Sign in to Zotero** dialog so pasting an API key actually connects your account.
+- **Reading View toolbar contrast and uncropped figures:** toolbar controls and accents now match the Light, Sepia, or Dark reading surface regardless of app theme, and figures use layout-aware bounds and aspect-preserving sizing so they are no longer cropped inline or when opened.
+- **Unified menu chevrons and card note button:** popup menus now draw a single consistent chevron icon for both Back and submenus (removing duplicate text glyphs), and clicking a card's **1 note** / **N notes** button opens the note directly in the right sidebar instead of toggling the inline child list.
+- **Browser edition elastic scrolling and compact cards:** fixed WASM elastic scrollback and prevented bottom action buttons from clipping on compact cards.
 
 ## [0.4.0] - 2026-12-06
 
@@ -578,7 +594,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.0...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/ABorakati/zinc/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ABorakati/zinc/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/ABorakati/zinc/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ABorakati/zinc/compare/v0.2.8.1...v0.3.0
