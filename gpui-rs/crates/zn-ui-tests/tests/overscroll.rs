@@ -333,3 +333,54 @@ fn turning_elastic_scrolling_off_stops_the_stretch(cx: &mut TestAppContext) {
     r.redraw();
     assert_eq!(r.stretch(), 0.0);
 }
+
+#[gpui::test]
+fn browser_style_phaseless_inertia_and_slow_frames_still_spring_back_fast(
+    cx: &mut TestAppContext,
+) {
+    let mut r = rig(cx, ViewMode::Cards);
+    assert_eq!(r.fraction(), 0.0);
+
+    // Simulate a browser touchpad flick (TouchPhase::Moved only) at the top edge, followed by
+    // a 1.2 s exponentially decaying inertial wheel tail.
+    for dy in [14.0_f32, 26.0, 36.0] {
+        r.wheel(dy);
+        r.frame();
+    }
+    assert!(r.stretch() > 5.0, "stretched by flick: {}", r.stretch());
+
+    let mut dy = 31.0_f32;
+    let mut settled_ms = None;
+    for step in 1..=75 {
+        r.wheel(dy);
+        r.frame();
+        dy = (dy * 0.88).max(1.0);
+        if r.stretch() == 0.0 && settled_ms.is_none() {
+            settled_ms = Some(step * 16);
+        }
+    }
+    let ms = settled_ms.expect("stretch must settle even while browser inertia tail keeps firing");
+    assert!(ms <= 550, "browser inertia return took {ms} ms (> 550 ms)");
+    assert_eq!(r.stretch(), 0.0);
+
+    // Slow frames (100 ms each, as on a loaded WASM/WebGL page) must still settle within
+    // real wall-clock budget instead of stretching into slow motion.
+    r.cx.executor().advance_clock(Duration::from_millis(200));
+    r.wheel(120.0);
+    r.redraw();
+    assert!(r.stretch() > 5.0);
+    let mut wall_ms = 0;
+    for _ in 0..10 {
+        r.cx.executor().advance_clock(Duration::from_millis(100));
+        r.redraw();
+        wall_ms += 100;
+        if r.stretch() == 0.0 {
+            break;
+        }
+    }
+    assert_eq!(r.stretch(), 0.0);
+    assert!(
+        wall_ms <= 500,
+        "100 ms frames took {wall_ms} ms wall-clock to settle (> 500 ms)"
+    );
+}

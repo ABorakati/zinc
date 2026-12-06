@@ -53,9 +53,12 @@ const CARD_CHILD_H_COMPACT: f32 = 50.0;
 /// the list row leaves below it.
 const CARD_CHILD_TAIL: f32 = 10.0;
 
-/// Height of a child row in the card list (see `CARD_CHILD_H`).
+/// Height of a child row in the card list, combining unscaled padding/borders with the scaled
+/// two-line text body so child rows never clip in compact mode or at small UI scales.
 pub(crate) fn card_child_height(compact: bool, scale: f32) -> f32 {
-    (if compact { CARD_CHILD_H_COMPACT } else { CARD_CHILD_H }) * scale
+    let chrome = if compact { 16.0 } else { 22.0 };
+    let body = (36.0 * scale).ceil().max(28.0);
+    (chrome + body + 2.0).max((if compact { CARD_CHILD_H_COMPACT } else { CARD_CHILD_H }) * scale)
 }
 
 /// Extra height of the last child row of an expanded card (see `CARD_CHILD_TAIL`).
@@ -764,8 +767,13 @@ pub(crate) fn render_scrollbar(
 }
 
 /// Heights the card list model uses for the current density and UI scale.
-pub(crate) fn card_heights(item_h: f32, scale: f32) -> (f32, f32, f32, f32) {
-    (item_h, CARD_HEADER_H * scale, CARD_CHILD_H * scale, card_child_tail(scale))
+pub(crate) fn card_heights(item_h: f32, compact: bool, scale: f32) -> (f32, f32, f32, f32) {
+    (
+        item_h,
+        CARD_HEADER_H * scale,
+        card_child_height(compact, scale),
+        card_child_tail(scale),
+    )
 }
 
 #[cfg(test)]

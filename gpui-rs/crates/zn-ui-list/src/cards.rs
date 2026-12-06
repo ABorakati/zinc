@@ -52,18 +52,68 @@ pub(crate) fn group_header_padding(_scale: f32) -> (f32, f32) {
     (10.0, 10.0)
 }
 
-pub(crate) fn card_row_height(compact: bool, show_abstract: bool, scale: f32) -> f32 {
-    let base = if compact { 92.0 } else { 132.0 };
-    let abstract_extra = if show_abstract {
-        if compact {
-            32.0
-        } else {
-            38.0
-        }
+/// Height of the card's title row (title line vs. hover action buttons).
+fn card_title_row_height(compact: bool, scale: f32) -> f32 {
+    let title_lh = (if compact { 19.5 } else { 21.5 }) * scale;
+    let right_btns_h = if compact { 22.0 } else { 24.0 };
+    title_lh.max(right_btns_h).ceil()
+}
+
+/// Height of a tag pill inside a card, growing with large UI scales so text never clips.
+fn card_tag_pill_height(compact: bool, scale: f32) -> f32 {
+    let tag_font = (if compact { 10.2 } else { 11.0 }) * scale;
+    let base: f32 = if compact { 17.0 } else { 20.0 };
+    base.max((tag_font * 1.45).ceil() + 2.0)
+}
+
+/// Height of an action button or count chip in a card's bottom row.
+fn card_action_btn_height(compact: bool, scale: f32) -> f32 {
+    let btn_font = 12.0 * scale;
+    let base: f32 = if compact { 22.0 } else { 26.0 };
+    base.max((btn_font * 1.45).ceil() + 6.0)
+}
+
+/// Fixed row height of a collapsed card, derived from the actual vertical chrome, margins,
+/// fixed-height buttons/pills, and scaled text lines so nothing clips at any density or UI scale.
+pub(crate) fn card_row_height(
+    compact: bool,
+    show_abstract: bool,
+    show_tags: bool,
+    scale: f32,
+) -> f32 {
+    let outer_pad_y = 4.0; // pt(2) + pb(2)
+    let card_border_y = 2.0; // border_1 top + bottom
+    let card_pad_y = if compact { 12.0 } else { 20.0 }; // pt + pb
+    let title_h = card_title_row_height(compact, scale);
+    let meta_mt = if compact { 2.0 } else { 3.0 };
+    let meta_font = (if compact { 11.8 } else { 12.8 }) * scale;
+    let meta_pill_h = if compact { 16.0 } else { 18.0 };
+    let meta_h = meta_mt + (meta_font * 1.45).ceil().max(meta_pill_h);
+    let abstract_h = if show_abstract {
+        let abs_mt = if compact { 2.0 } else { 4.0 };
+        let abs_lh = (if compact { 14.5 } else { 16.5 }) * scale;
+        abs_mt + (abs_lh * 2.0).ceil()
     } else {
         0.0
     };
-    (base + abstract_extra) * scale
+    let tags_h = if show_tags {
+        let tags_mt = if compact { 3.0 } else { 5.0 };
+        tags_mt + card_tag_pill_height(compact, scale)
+    } else {
+        0.0
+    };
+    let actions_mt = if compact { 4.0 } else { 7.0 };
+    let actions_shadow_pb = 4.0;
+    let actions_h = actions_mt + card_action_btn_height(compact, scale) + actions_shadow_pb;
+    outer_pad_y
+        + card_border_y
+        + card_pad_y
+        + title_h
+        + meta_h
+        + abstract_h
+        + tags_h
+        + actions_h
+        + 2.0
 }
 
 /// Horizontal pixels a card adds around its tags row: the outer row's padding (10 px each side),
@@ -535,13 +585,10 @@ pub(crate) fn render_cards_view(
     // its thumb for the whole list, including rows still loading in the background.
     {
         let st = this.state.read(cx);
-        let item_h = card_row_height(
-            st.card_density == CardDensity::Compact,
-            st.show_card_abstract,
-            theme.scale,
-        );
+        let compact = st.card_density == CardDensity::Compact;
+        let item_h = card_row_height(compact, st.show_card_abstract, st.show_card_tags, theme.scale);
         let (item_h, header_h, child_h, child_tail) =
-            crate::scrollbar::card_heights(item_h, theme.scale);
+            crate::scrollbar::card_heights(item_h, compact, theme.scale);
         let unloaded = (st.total_items.max(0) as usize).saturating_sub(st.items.len());
         this.scrollbar.model = crate::scrollbar::card_model(
             &this.card_rows,
@@ -612,7 +659,7 @@ fn render_cards_range(
     let st = this.state.read(cx);
     let compact = st.card_density == CardDensity::Compact;
     let card_width = this.card_pane_width.get();
-    let row_h = card_row_height(compact, st.show_card_abstract, theme.scale);
+    let row_h = card_row_height(compact, st.show_card_abstract, st.show_card_tags, theme.scale);
     let header_h = if uniform_height {
         row_h
     } else {
@@ -918,7 +965,7 @@ fn render_card_row(
         .flex_row_reverse()
         .items_center()
         .gap(px(2.))
-        .h(px(24.))
+        .h(px(if compact { 22. } else { 24. }))
         .child(more_btn);
 
     if st.show_card_actions {
@@ -1285,11 +1332,12 @@ fn render_card_row(
                 // One pill wider than the whole row shrinks with an ellipsis instead of being cut.
                 let shrink = fit.truncate_first && t_idx == 0;
                 let tag_id: SharedString = format!("card-tag-{row_idx}-{t_idx}").into();
+                let pill_h = card_tag_pill_height(compact, theme.scale);
                 tags_row = tags_row.child(
                     div()
                         .id(tag_id)
                         .flex()
-                        .h(px(if compact { 17. } else { 20. }))
+                        .h(px(pill_h))
                         .items_center()
                         .rounded_full()
                         .border_1()
@@ -1336,6 +1384,7 @@ fn render_card_row(
     // Fit whole buttons into the card width (collapsing secondary labels to icon-only with
     // tooltips before dropping trailing buttons) so no button is ever sliced off at the edge.
     let mut actions_row = div()
+        .debug_selector(move || format!("card-actions-row-{row_idx}"))
         .flex()
         .items_center()
         .gap(px(CARD_ACTION_GAP))
@@ -1661,6 +1710,7 @@ fn render_card_row(
 
     let card = div()
         .id(("card-item", row_idx))
+        .debug_selector(move || format!("card-surface-{row_idx}"))
         .group(card_group)
         .relative()
         .flex()
@@ -2029,11 +2079,12 @@ fn card_action_btn(
         ),
     };
 
+    let btn_h = card_action_btn_height(compact, theme.scale);
     let mut el = div()
         .id(id)
         .flex()
         .flex_none()
-        .h(px(if compact { 22. } else { 26. }))
+        .h(px(btn_h))
         .items_center()
         .justify_center()
         .gap(px(5.))
@@ -2095,11 +2146,12 @@ fn count_chip(
         9.
     };
 
+    let chip_h = card_action_btn_height(compact, theme.scale);
     let chip = div()
         .id(id)
         .flex()
         .flex_none()
-        .h(px(if compact { 22. } else { 26. }))
+        .h(px(chip_h))
         .items_center()
         .gap(px(5.))
         .rounded(px(7.))

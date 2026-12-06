@@ -8,13 +8,15 @@
 //! the laid-out geometry.
 
 use gpui::{AppContext as _, IntoElement, TestAppContext, point, px, size};
+use serde_json::json;
+use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_ui_itempane::{citekey_row_widths, meta_value_width};
 use zn_ui_list::{
     CARD_ACTION_GAP, ItemsPaneView, SortBarMode, TAG_PILL_GAP, ToolbarMode,
     card_action_button_width, fit_card_actions, fit_tag_pills, sort_bar_mode_for_width,
     tag_overflow_chip_width, tag_pill_width, tags_row_width, toolbar_mode_for_width,
 };
-use zn_ui_state::{AppState, GroupBy};
+use zn_ui_state::{AppState, CardDensity, GroupBy, ViewMode};
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 
 fn close(a: f32, b: f32) -> bool {
@@ -286,6 +288,92 @@ fn narrow_list_toolbar_and_sort_bar_stay_within_bounds_and_never_clip(cx: &mut T
             assert!(vcx.debug_bounds("toolbar-tools-btn").is_some());
         } else {
             assert!(vcx.debug_bounds("toolbar-overflow-btn").is_some());
+        }
+    }
+}
+
+#[gpui::test]
+fn cards_never_clip_bottom_action_buttons_in_compact_or_comfortable_mode(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("compact-card-vertical-fit").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let mut app =
+        AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    // Seed an item that shows every optional card row: title, meta, 2-line abstract, tag pill,
+    // and bottom action buttons (Find full text + Open webpage + Cite).
+    let item_data = json!({
+        "itemType": "journalArticle",
+        "title": "Attention Is All You Need",
+        "abstractNote": "A comprehensive survey of 3,000+ references covering attention mechanisms and sequence transduction models across NLP benchmarks.",
+        "url": "https://example.org/paper",
+        "DOI": "10.48550/arXiv.1706.03762",
+        "publicationTitle": "NeurIPS",
+        "date": "2017",
+        "tags": [{"tag": "Key Paper"}, {"tag": "Transformers"}],
+    })
+    .as_object()
+    .cloned()
+    .expect("json object");
+    let _ = create_item(app.db(), &item_data, Some(1), CreateItemOptions::default())
+        .expect("create item");
+
+    app.view_mode = ViewMode::Cards;
+    app.group_by = GroupBy::None;
+    app.show_card_tags = true;
+    app.show_card_icons = true;
+    app.show_card_doi = true;
+    app.reload_all_sync();
+    cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app));
+    let list_state = state.clone();
+    let (list, vcx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(list_state, cx));
+
+    for density in [CardDensity::Compact, CardDensity::Comfortable] {
+        for show_abstract in [false, true] {
+            for scale in [0.85_f32, 1.0, 1.25] {
+                state.update(vcx, |st, cx| {
+                    st.card_density = density;
+                    st.show_card_abstract = show_abstract;
+                    let mut tokens = st.build_theme_tokens();
+                    tokens.scale = scale;
+                    cx.set_global(tokens);
+                    cx.notify();
+                });
+                vcx.run_until_parked();
+                for _ in 0..3 {
+                    let list_el = list.clone();
+                    vcx.draw(
+                        point(px(0.), px(0.)),
+                        size(px(420.), px(700.)),
+                        move |_, _| list_el.into_element(),
+                    );
+                    vcx.run_until_parked();
+                }
+
+                let card = vcx
+                    .debug_bounds("card-surface-0")
+                    .expect("card surface rendered");
+                let actions = vcx
+                    .debug_bounds("card-actions-row-0")
+                    .expect("card actions row rendered");
+
+                let card_bottom = f32::from(card.origin.y) + f32::from(card.size.height);
+                let actions_bottom = f32::from(actions.origin.y) + f32::from(actions.size.height);
+                let card_pad_b = if density == CardDensity::Compact {
+                    6.0
+                } else {
+                    10.0
+                };
+                // Border (1px) + card bottom padding must remain below the actions row, so the
+                // buttons and their press shadows are never clipped by the card's bottom edge.
+                assert!(
+                    actions_bottom <= card_bottom - card_pad_b - 1.0 + 0.5,
+                    "density={density:?} abstract={show_abstract} scale={scale}: \
+                     actions_bottom={actions_bottom:.1} clipped against card_bottom={card_bottom:.1} \
+                     (card_h={:.1}, actions_h={:.1})",
+                    f32::from(card.size.height),
+                    f32::from(actions.size.height),
+                );
+            }
         }
     }
 }

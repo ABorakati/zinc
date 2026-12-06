@@ -86,11 +86,20 @@ const MAX_HOLD_SECS: f32 = 0.06;
 const MIN_STEP_SECS: f32 = 1.0 / 240.0;
 /// The input's speed counts at the moment it lets go only if its last step is this recent.
 const LIFT_SPEED_MAX_IDLE_SECS: f32 = 0.05;
-/// A frame longer than this is stepped as this long, so a stall does not skip the animation.
-const MAX_FRAME_SECS: f32 = 0.05;
 /// Momentum steps come every frame; a pause longer than this means the momentum is over even if
 /// the platform never said so (a later wheel step is ordinary input again).
 const MOMENTUM_GAP_SECS: f32 = 0.15;
+/// Consecutive non-increasing wheel steps in a phaseless stream (browsers emit only
+/// `TouchPhase::Moved`) needed before treating the stream as OS/browser inertial momentum.
+const PHASELESS_DECAY_STEPS: u8 = 3;
+/// Minimum number of strict decreases within those steps so flat constant-delta streams followed
+/// by one smaller step never trip the detector.
+const PHASELESS_STRICT_DROPS: u8 = 2;
+/// A phaseless stream must drop to at most this fraction of its peak delta before it counts as
+/// inertial decay (so steady dragging never trips the detector).
+const PHASELESS_DECAY_RATIO: f32 = 0.85;
+/// Same drop threshold in px/s for frame-coalesced browser wheel streams whose `dt` jitters.
+const PHASELESS_DECAY_RATE_RATIO: f32 = 0.80;
 
 /// Displayed stretch for a raw `overflow` of input past the edge in a scroller `bounds` pixels
 /// high: Chromium's `StretchAmountForAccumulatedOverscroll`, `tanh(2 x / bounds) * 0.1 * bounds`.
@@ -334,6 +343,11 @@ impl Overscroll {
         self.phase != Phase::Rest
     }
 
+    /// Whether the stretch is currently running its Bezier bounce animation.
+    pub fn is_bouncing(&self) -> bool {
+        matches!(self.phase, Phase::Bounce(_))
+    }
+
     /// Move the raw overflow by `delta` (same sign as the stretch pulls further, opposite sign
     /// relaxes it). Starts a stretch from rest, and takes over a bounce in progress. The stretch
     /// ends at rest when `delta` brings it back to zero. The time since the previous step gives
@@ -476,7 +490,16 @@ impl Overscroll {
                         pinned,
                     };
                 } else {
+                    let excess = idle - hold;
                     self.start_bounce(self.stretch_at(overflow), overflow, speed.max(0.0));
+                    if let Phase::Bounce(mut bounce) = self.phase {
+                        bounce.elapsed += excess;
+                        self.phase = if bounce.is_over() {
+                            Phase::Rest
+                        } else {
+                            Phase::Bounce(bounce)
+                        };
+                    }
                 }
             }
             Phase::Bounce(mut bounce) => {
@@ -559,17 +582,50 @@ pub fn route_wheel(stretch: f32, dy: f32, edges: ScrollEdges) -> WheelRoute {
     }
 }
 
+/// How momentum was detected for the current gesture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MomentumKind {
+    #[default]
+    None,
+    /// Reported explicitly by the platform via `TouchPhase::Ended` after `Started`.
+    Phased,
+    /// Inferred from monotonic inertial decay in a phaseless wheel stream (e.g. browser WASM).
+    Phaseless,
+}
+
+impl MomentumKind {
+    fn is_active(self) -> bool {
+        self != Self::None
+    }
+}
+
+/// Decay tracker for phaseless `TouchPhase::Moved` wheel streams (browsers do not expose
+/// touchpad lift phases on DOM `wheel` events, so inertial momentum arrives as decaying `Moved`
+/// steps for ~1 s after the fingers lift).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PhaselessTrack {
+    sign: f32,
+    peak_abs: f32,
+    peak_rate: f32,
+    prev_abs: f32,
+    prev_rate: f32,
+    decay_steps: u8,
+    strict_drops: u8,
+}
+
 /// What the touchpad gesture's phases say so far (see the module notes).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Gesture {
     /// Fingers are on the touchpad: a `Started` arrived and no `Ended` since.
     fingers: bool,
-    /// The fingers lifted and the platform's momentum steps are arriving.
-    momentum: bool,
+    /// The fingers lifted (or inertial decay was detected) and momentum steps are arriving.
+    momentum: MomentumKind,
     /// This momentum already bounced off the edge; the rest of it is absorbed.
     spent: bool,
     /// When the previous step arrived, in seconds on the caller's clock.
     last: Option<f32>,
+    /// Tracks monotonic decay when the platform only emits `TouchPhase::Moved`.
+    phaseless: PhaselessTrack,
 }
 
 /// Whether a scroll step was taken by the overscroll or left to the scroll container.
@@ -609,8 +665,9 @@ impl ElasticInput {
         let g = &mut self.gesture;
         let gap = g.last.map(|t| now - t);
         g.last = Some(now);
-        if g.momentum && gap.is_some_and(|gap| gap > MOMENTUM_GAP_SECS) {
-            g.momentum = false;
+        if g.momentum.is_active() && gap.is_some_and(|gap| gap > MOMENTUM_GAP_SECS) {
+            g.momentum = MomentumKind::None;
+            g.spent = false;
         }
         match phase {
             TouchPhase::Started => {
@@ -621,10 +678,11 @@ impl ElasticInput {
                 };
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
+                g.phaseless = PhaselessTrack::default();
                 if g.fingers {
                     // The fingers lifted: spring back now, as Edge does, whatever comes next.
                     g.fingers = false;
-                    g.momentum = true;
+                    g.momentum = MomentumKind::Phased;
                     // Momentum after a lift that left a stretch belongs to that stretch's bounce.
                     g.spent = self.state.lift();
                     if g.spent && dy == 0.0 {
@@ -632,10 +690,105 @@ impl ElasticInput {
                     }
                 } else {
                     // The platform's momentum ran out.
-                    g.momentum = false;
+                    g.momentum = MomentumKind::None;
+                    g.spent = false;
                 }
             }
-            TouchPhase::Moved => {}
+            TouchPhase::Moved => {
+                // Platforms with real touch phases (`fingers == true` or `MomentumKind::Phased`)
+                // already tell us when fingers lift. For phaseless streams (browser DOM `wheel`),
+                // detect the smooth inertial decay tail so the stretch springs back promptly
+                // instead of hanging until browser momentum dies out.
+                if !g.fingers && g.momentum != MomentumKind::Phased && dy != 0.0 {
+                    let abs_dy = dy.abs();
+                    let sign = dy.signum();
+                    let dt = gap.unwrap_or(0.0);
+                    let fresh = gap.is_none_or(|gap| gap > MOMENTUM_GAP_SECS)
+                        || g.phaseless.sign != sign;
+                    if fresh {
+                        g.momentum = MomentumKind::None;
+                        g.spent = false;
+                        g.phaseless = PhaselessTrack {
+                            sign,
+                            peak_abs: abs_dy,
+                            peak_rate: 0.0,
+                            prev_abs: abs_dy,
+                            prev_rate: 0.0,
+                            decay_steps: 0,
+                            strict_drops: 0,
+                        };
+                    } else if dt >= MIN_STEP_SECS {
+                        let rate = abs_dy / dt;
+                        if g.momentum == MomentumKind::Phaseless {
+                            // Inertia never accelerates: a sharp rise in both delta and speed
+                            // means the user started a fresh swipe.
+                            let jumped_abs = abs_dy > g.phaseless.prev_abs * 1.5 + 3.0;
+                            let jumped_rate = g.phaseless.prev_rate == 0.0
+                                || rate > g.phaseless.prev_rate * 1.5 + 100.0;
+                            if jumped_abs && jumped_rate {
+                                g.momentum = MomentumKind::None;
+                                g.spent = false;
+                                g.phaseless = PhaselessTrack {
+                                    sign,
+                                    peak_abs: abs_dy,
+                                    peak_rate: rate,
+                                    prev_abs: abs_dy,
+                                    prev_rate: rate,
+                                    decay_steps: 0,
+                                    strict_drops: 0,
+                                };
+                            } else {
+                                g.phaseless.prev_abs = abs_dy;
+                                g.phaseless.prev_rate = rate;
+                            }
+                        } else {
+                            let strictly_dropped_abs = abs_dy < g.phaseless.prev_abs - 0.25;
+                            let strictly_dropped_rate = g.phaseless.prev_rate > 0.0
+                                && rate < g.phaseless.prev_rate * 0.95;
+                            let strictly_dropped = strictly_dropped_abs || strictly_dropped_rate;
+                            let non_increasing = abs_dy <= g.phaseless.prev_abs + 0.5
+                                || (g.phaseless.prev_rate > 0.0
+                                    && rate <= g.phaseless.prev_rate * 1.05);
+                            if strictly_dropped {
+                                g.phaseless.decay_steps =
+                                    g.phaseless.decay_steps.saturating_add(1);
+                                g.phaseless.strict_drops =
+                                    g.phaseless.strict_drops.saturating_add(1);
+                            } else if g.phaseless.decay_steps > 0 && non_increasing {
+                                // Quantized integer wheel tails (e.g. 8, 8, 6 or 2, 2, 1) can
+                                // repeat a value once decay has already begun.
+                                g.phaseless.decay_steps =
+                                    g.phaseless.decay_steps.saturating_add(1);
+                            } else if !non_increasing {
+                                g.phaseless.decay_steps = 0;
+                                g.phaseless.strict_drops = 0;
+                                g.phaseless.peak_abs = abs_dy;
+                                g.phaseless.peak_rate = rate;
+                            }
+                            if g.phaseless.decay_steps >= PHASELESS_DECAY_STEPS
+                                && g.phaseless.strict_drops >= PHASELESS_STRICT_DROPS
+                            {
+                                let dropped_abs =
+                                    abs_dy < g.phaseless.peak_abs * PHASELESS_DECAY_RATIO;
+                                let dropped_rate = g.phaseless.peak_rate > 0.0
+                                    && rate < g.phaseless.peak_rate * PHASELESS_DECAY_RATE_RATIO;
+                                if dropped_abs || dropped_rate {
+                                    g.momentum = MomentumKind::Phaseless;
+                                    g.spent = self.state.lift();
+                                }
+                            }
+                            if g.phaseless.peak_rate == 0.0 {
+                                g.phaseless.peak_rate = rate;
+                            }
+                            g.phaseless.prev_abs = abs_dy;
+                            g.phaseless.prev_rate = rate;
+                        }
+                    } else {
+                        g.phaseless.peak_abs = g.phaseless.peak_abs.max(abs_dy);
+                        g.phaseless.prev_abs = abs_dy;
+                    }
+                }
+            }
         }
         if dy == 0.0 {
             return StepResult::Pass;
@@ -650,7 +803,7 @@ impl ElasticInput {
                 let g = &mut self.gesture;
                 let stretch = self.state.stretch();
                 let outward = stretch == 0.0 || dy.signum() == stretch.signum();
-                if g.momentum && outward {
+                if g.momentum.is_active() && outward {
                     if !g.spent {
                         g.spent = true;
                         let speed = gap.map_or(0.0, |gap| dy.abs() / gap.max(MIN_STEP_SECS));
@@ -712,12 +865,18 @@ impl ElasticScroll {
             return 0.0;
         }
         let now = cx.background_executor().now();
-        let dt = shared.last_frame.map_or(0.0, |t| {
-            now.saturating_duration_since(t)
-                .as_secs_f32()
-                .min(MAX_FRAME_SECS)
-        });
+        let raw_dt = shared
+            .last_frame
+            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
         shared.last_frame = Some(now);
+        // While waiting for the next wheel step, cap dt to MAX_HOLD_SECS so a single stall can
+        // still transition cleanly without skipping ahead; once bouncing back, advance by real
+        // wall-clock time so slow WASM/WebGL frames never run the 300 ms return in slow motion.
+        let dt = if shared.input.state().is_bouncing() {
+            raw_dt
+        } else {
+            raw_dt.min(MAX_HOLD_SECS)
+        };
         if shared.input.state_mut().advance(dt) {
             window.request_animation_frame();
         } else {
@@ -1313,5 +1472,101 @@ mod tests {
         // The content changed under the stretch: let go and scroll.
         assert_eq!(route_wheel(20.0, 30.0, mid), WheelRoute::Cancel);
         assert_eq!(route_wheel(-20.0, -30.0, top), WheelRoute::Cancel);
+    }
+
+    #[test]
+    fn phaseless_browser_inertia_at_edge_springs_back_while_tail_still_fires() {
+        let mut input = ElasticInput::default();
+        let mut now = 0.0_f32;
+        // Active flick at the top edge (DOM wheel events only emit TouchPhase::Moved).
+        for dy in [12.0_f32, 22.0, 32.0] {
+            assert_eq!(input.step(dy, TouchPhase::Moved, now, TOP), StepResult::Handled);
+            input.state_mut().advance(FRAME);
+            now += FRAME;
+        }
+        let peak = input.state().stretch();
+        assert!(peak > 5.0, "expected visible stretch, got {peak}");
+
+        // Browser/OS inertial tail decays exponentially for ~1.5 s (90 frames at 60 Hz).
+        let mut dy = 28.0_f32;
+        let mut settled_at = None;
+        for frame in 1..=90 {
+            assert_eq!(input.step(dy, TouchPhase::Moved, now, TOP), StepResult::Handled);
+            input.state_mut().advance(FRAME);
+            now += FRAME;
+            dy = (dy * 0.88).max(1.0);
+            if input.state().stretch() == 0.0 && settled_at.is_none() {
+                settled_at = Some(frame as f32 * FRAME);
+            }
+        }
+        let elapsed = settled_at.expect("stretch must settle while the inertia tail still fires");
+        assert!(
+            elapsed <= 0.55,
+            "browser inertia should spring back promptly (<= 0.55 s), took {elapsed:.3} s"
+        );
+        assert_eq!(input.state().stretch(), 0.0, "no second bounce on remaining tail");
+    }
+
+    #[test]
+    fn phaseless_browser_inertia_reaching_edge_bounces_once_and_absorbs_tail() {
+        let mut input = ElasticInput::default();
+        let mut now = 0.0_f32;
+        // Flick mid-list, then inertial decay reaches the top edge.
+        for dy in [18.0_f32, 34.0, 44.0, 38.0, 32.0, 27.0] {
+            assert_eq!(
+                input.step(dy, TouchPhase::Moved, now, ScrollEdges::default()),
+                StepResult::Pass
+            );
+            input.state_mut().advance(FRAME);
+            now += FRAME;
+        }
+        let mut max_stretch = 0.0_f32;
+        let mut dy = 22.0_f32;
+        for frame in 0..80 {
+            assert_eq!(input.step(dy, TouchPhase::Moved, now, TOP), StepResult::Handled);
+            input.state_mut().advance(FRAME);
+            now += FRAME;
+            max_stretch = max_stretch.max(input.state().stretch());
+            if frame >= 35 {
+                assert_eq!(
+                    input.state().stretch(),
+                    0.0,
+                    "settled within ~0.55 s while tail keeps arriving (frame {frame})"
+                );
+            }
+            dy = (dy * 0.88).max(1.0);
+        }
+        assert!(max_stretch > 4.0, "arriving inertia still bounces visibly: {max_stretch}");
+    }
+
+    #[test]
+    fn phaseless_steady_drag_holds_and_fresh_swipe_breaks_out_of_tail() {
+        let mut input = ElasticInput::default();
+        let mut now = 0.0_f32;
+        // Constant-rate drag must not trip the inertia detector.
+        for _ in 0..10 {
+            input.step(8.0, TouchPhase::Moved, now, TOP);
+            input.state_mut().advance(FRAME);
+            now += FRAME;
+        }
+        assert!(!input.state().is_bouncing(), "steady drag must stay held");
+
+        // Now decay into browser momentum until settled at 0, then immediately swipe hard again.
+        let mut dy = 6.0_f32;
+        for _ in 0..40 {
+            input.step(dy, TouchPhase::Moved, now, TOP);
+            input.state_mut().advance(FRAME);
+            now += FRAME;
+            dy = (dy * 0.85).max(1.0);
+        }
+        assert_eq!(input.state().stretch(), 0.0);
+
+        // A sharp fresh swipe breaks out of the dying 1 px tail without waiting 150 ms.
+        assert_eq!(input.step(20.0, TouchPhase::Moved, now, TOP), StepResult::Handled);
+        assert!(
+            input.state().stretch() > 2.0,
+            "fresh swipe must stretch again immediately, got {}",
+            input.state().stretch()
+        );
     }
 }
