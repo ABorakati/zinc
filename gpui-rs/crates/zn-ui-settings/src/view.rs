@@ -8349,6 +8349,7 @@ fn resolve_data_directory(snap: &SettingsSnapshot) -> PathBuf {
 /// Styles the person installed, from every folder the app reads: the Settings folder, the app's own
 /// styles folder and `<library folder>/styles`. The first folder with an id wins.
 fn scan_all_user_csl_styles() -> Vec<CslStyleItem> {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut out = scan_user_csl_styles(&user_csl_styles_dir());
     #[cfg(not(target_arch = "wasm32"))]
     {

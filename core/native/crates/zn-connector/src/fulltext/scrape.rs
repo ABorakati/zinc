@@ -1746,12 +1746,6 @@ fn looks_like_html_bytes(bytes: &[u8]) -> bool {
     false
 }
 
-fn looks_like_html_document_prefix(prefix: &[u8]) -> bool {
-    let b = strip_utf8_bom_and_ws(prefix);
-    starts_with_ignore_ascii_case(b, b"<!doctype")
-        || starts_with_ignore_ascii_case(b, b"<html")
-}
-
 fn is_html_content_type(content_type: Option<&str>) -> bool {
     let Some(ct) = content_type else {
         return false;

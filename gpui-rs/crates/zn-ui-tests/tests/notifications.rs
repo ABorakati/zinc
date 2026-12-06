@@ -5,9 +5,7 @@
 
 use std::time::Duration;
 
-use gpui::{
-    AppContext as _, Entity, IntoElement, TestAppContext, VisualTestContext, point, px, size,
-};
+use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use zn_ui_chrome::OverlayHostView;
 use zn_ui_state::{
     AppState, TOAST_AUTO_HIDE_SECS, TOAST_PROGRESS_AUTO_HIDE_SECS, ToastKind,
@@ -17,7 +15,7 @@ use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 struct Rig<'a> {
     cx: &'a mut VisualTestContext,
     state: Entity<AppState>,
-    overlay: Entity<OverlayHostView>,
+    _overlay: Entity<OverlayHostView>,
     _fixture: TempLibraryFixture,
     _env: EnvIsolationGuard,
 }
@@ -34,7 +32,7 @@ fn open<'a>(cx: &'a mut TestAppContext, label: &str) -> Rig<'a> {
     Rig {
         cx: vcx,
         state,
-        overlay,
+        _overlay: overlay,
         _fixture: fixture,
         _env: env,
     }
@@ -68,10 +66,6 @@ impl Rig<'_> {
         })
     }
 
-    fn on_screen(&self) -> usize {
-        self.cx.read(|cx| self.state.read(cx).toasts.len())
-    }
-
     fn tray(&self) -> Vec<(String, ToastKind)> {
         self.cx.read(|cx| {
             let st = self.state.read(cx);
@@ -84,17 +78,6 @@ impl Rig<'_> {
 
     fn unread(&self) -> usize {
         self.cx.read(|cx| self.state.read(cx).unread_notifications)
-    }
-
-    fn draw(&mut self) {
-        let overlay = self.overlay.clone();
-        self.cx.draw(
-            point(px(0.), px(0.)),
-            size(px(1100.), px(760.)),
-            move |_, _| overlay.into_element(),
-        );
-        // The window's own frame promotes the selectors into `rendered_frame`.
-        self.cx.run_until_parked();
     }
 }
 

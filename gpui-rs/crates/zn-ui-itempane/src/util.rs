@@ -30,7 +30,6 @@ const MONTHS_FULL: [&str; 12] = [
 #[derive(Debug, Clone)]
 pub struct CreatorDisplay {
     pub creator_type: String,
-    pub label: String,
     pub full_name: String,
 }
 
@@ -262,10 +261,8 @@ pub fn extract_creators(detail: &ItemDetail) -> Vec<CreatorDisplay> {
             if full_name.is_empty() {
                 return None;
             }
-            let label = creator_type_label(&creator_type).to_owned();
             Some(CreatorDisplay {
                 creator_type,
-                label,
                 full_name,
             })
         })
@@ -496,26 +493,6 @@ pub fn fmt_timestamp(iso: &str) -> String {
         return date.to_owned();
     }
     trimmed.to_owned()
-}
-
-pub fn citation_key_of(detail: &ItemDetail) -> String {
-    let direct = data_str(detail, "citationKey").trim();
-    if !direct.is_empty() {
-        return direct.to_owned();
-    }
-    for line in data_str(detail, "extra").lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("Citation Key:")
-            .or_else(|| trimmed.strip_prefix("citation key:"))
-        {
-            let ck = rest.trim();
-            if !ck.is_empty() {
-                return ck.to_owned();
-            }
-        }
-    }
-    String::new()
 }
 
 /// Resolves a collection key into its ancestor-first breadcrumb path (e.g. `["Parent", "Child"]`).
@@ -816,156 +793,6 @@ pub fn normalize_doi(raw: &str) -> String {
     s.to_owned()
 }
 
-fn extract_extra_field(detail: &ItemDetail, prefix: &str) -> String {
-    let lower_prefix = prefix.to_ascii_lowercase();
-    for line in data_str(detail, "extra").lines() {
-        let trimmed = line.trim();
-        if trimmed.to_ascii_lowercase().starts_with(&lower_prefix) {
-            let val = trimmed[prefix.len()..].trim();
-            if !val.is_empty() {
-                return val.to_owned();
-            }
-        }
-    }
-    String::new()
-}
-
-/// A DOI as one URL path: like `encodeURI`, but `?` and `#` are escaped too so they cannot start
-/// a query or a fragment. `/` stays as it is, the DOI resolver takes it raw.
-fn doi_in_path(doi: &str) -> String {
-    let mut out = String::with_capacity(doi.len() + 8);
-    for b in doi.bytes() {
-        let keep = b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'-' | b'_'
-                    | b'.'
-                    | b'!'
-                    | b'~'
-                    | b'*'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b';'
-                    | b','
-                    | b'/'
-                    | b':'
-                    | b'@'
-                    | b'&'
-                    | b'='
-                    | b'+'
-                    | b'$'
-            );
-        if keep {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(hex_upper(b >> 4));
-            out.push(hex_upper(b & 0x0F));
-        }
-    }
-    out
-}
-
-pub fn build_doi_url(detail: &ItemDetail) -> Option<String> {
-    let raw = {
-        let d = data_str(detail, "DOI").trim();
-        if !d.is_empty() {
-            d.to_owned()
-        } else {
-            extract_extra_field(detail, "DOI:")
-        }
-    };
-    let doi = normalize_doi(&raw);
-    if doi.is_empty() {
-        None
-    } else {
-        Some(format!("https://doi.org/{}", doi_in_path(&doi)))
-    }
-}
-
-pub fn build_item_url(detail: &ItemDetail) -> Option<String> {
-    let url = data_str(detail, "url").trim();
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        Some(url.to_owned())
-    } else {
-        None
-    }
-}
-
-fn item_search_query(detail: &ItemDetail) -> Option<String> {
-    let title = data_str(detail, "title").trim();
-    if !title.is_empty() {
-        return Some(title.to_owned());
-    }
-    let doi = normalize_doi(data_str(detail, "DOI"));
-    if !doi.is_empty() {
-        return Some(doi);
-    }
-    None
-}
-
-pub fn build_google_scholar_url(detail: &ItemDetail) -> Option<String> {
-    let q = item_search_query(detail)?;
-    Some(format!(
-        "https://scholar.google.com/scholar?q={}",
-        percent_encode_component(&q)
-    ))
-}
-
-pub fn build_semantic_scholar_url(detail: &ItemDetail) -> Option<String> {
-    let q = item_search_query(detail)?;
-    Some(format!(
-        "https://www.semanticscholar.org/search?q={}",
-        percent_encode_component(&q)
-    ))
-}
-
-pub fn build_pubmed_url(detail: &ItemDetail) -> Option<String> {
-    let pmid = {
-        let direct = data_str(detail, "PMID").trim();
-        if !direct.is_empty() {
-            direct.to_owned()
-        } else {
-            extract_extra_field(detail, "PMID:")
-        }
-    };
-    if !pmid.is_empty() {
-        return Some(format!(
-            "https://pubmed.ncbi.nlm.nih.gov/?term={}",
-            percent_encode_component(&pmid)
-        ));
-    }
-    let q = item_search_query(detail)?;
-    Some(format!(
-        "https://pubmed.ncbi.nlm.nih.gov/?term={}",
-        percent_encode_component(&q)
-    ))
-}
-
-pub fn build_crossref_url(detail: &ItemDetail) -> Option<String> {
-    let doi = normalize_doi(data_str(detail, "DOI"));
-    let q = if !doi.is_empty() {
-        doi
-    } else {
-        item_search_query(detail)?
-    };
-    Some(format!(
-        "https://search.crossref.org/?q={}",
-        percent_encode_component(&q)
-    ))
-}
-
-/// Builds a Z39.88-2004 (OpenURL 1.0 KEV) resolver link matching `gpui-ui/src/locate/openurl.ts`
-/// (the one builder the Locate menu uses, in `zn_ui_state::locate`).
-pub fn build_openurl(detail: &ItemDetail, resolver: &str) -> Option<String> {
-    zn_ui_state::locate::build_open_url(
-        &zn_ui_state::locate::LocateItem::from_data(&detail.data),
-        resolver,
-    )
-}
-
 pub fn open_external_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -1206,93 +1033,6 @@ mod tests {
         assert_eq!(
             canonical_attachment_filename(&det, &att),
             "report final.epub"
-        );
-    }
-
-    #[test]
-    fn locate_engine_url_builders() {
-        let det = sample_detail();
-        assert_eq!(
-            build_doi_url(&det).as_deref(),
-            Some("https://doi.org/10.1056/NEJMoa2400123")
-        );
-        assert_eq!(
-            build_item_url(&det).as_deref(),
-            Some("https://example.org/paper/123")
-        );
-        let gs = build_google_scholar_url(&det).unwrap();
-        assert!(gs.starts_with("https://scholar.google.com/scholar?q="));
-        assert!(gs.contains("Liver%20Transplant"));
-
-        let s2 = build_semantic_scholar_url(&det).unwrap();
-        assert!(s2.starts_with("https://www.semanticscholar.org/search?q="));
-
-        let pm = build_pubmed_url(&det).unwrap();
-        assert!(pm.starts_with("https://pubmed.ncbi.nlm.nih.gov/?term="));
-
-        let cr = build_crossref_url(&det).unwrap();
-        assert_eq!(cr, "https://search.crossref.org/?q=10.1056%2FNEJMoa2400123");
-
-        let openurl =
-            build_openurl(&det, "https://library.example.edu/openurl?sid=zinc#top").unwrap();
-        assert!(
-            openurl.starts_with("https://library.example.edu/openurl?sid=zinc&url_ver=Z39.88-2004")
-        );
-        assert!(openurl.contains("rft.genre=article"));
-        assert!(openurl.contains("rft.aulast=Smith"));
-        assert!(openurl.contains("rft.spage=1201&rft.epage=1215"));
-        assert!(openurl.contains("rft_id=info%3Adoi%2F10.1056%2FNEJMoa2400123"));
-        assert!(openurl.ends_with("#top"));
-
-        // Invalid or empty resolver returns None
-        assert!(build_openurl(&det, "").is_none());
-        assert!(build_openurl(&det, "ftp://invalid.example").is_none());
-    }
-
-    #[test]
-    fn doi_link_keeps_whole_doi_in_the_path() {
-        let mut det = sample_detail();
-        det.data
-            .insert("DOI".into(), json!("doi:10.1002/abc#def?x&y+z"));
-        let url = build_doi_url(&det).unwrap();
-        assert_eq!(url, "https://doi.org/10.1002/abc%23def%3Fx&y+z");
-        assert!(!url.contains('#') && !url.contains('?'));
-
-        det.data
-            .insert("DOI".into(), json!("10.1371/journal.pmed.1000097"));
-        assert_eq!(
-            build_doi_url(&det).as_deref(),
-            Some("https://doi.org/10.1371/journal.pmed.1000097")
-        );
-
-        // A DOI kept in Extra is escaped the same way.
-        det.data.insert("DOI".into(), json!(""));
-        det.data.insert("extra".into(), json!("DOI: 10.5555/a?b#c"));
-        assert_eq!(
-            build_doi_url(&det).as_deref(),
-            Some("https://doi.org/10.5555/a%3Fb%23c")
-        );
-    }
-
-
-    #[test]
-    fn doi_url_escapes_query_and_fragment_characters_but_keeps_slashes() {
-        let mut det = sample_detail();
-        det.data
-            .insert("DOI".into(), json!("10.1002/abc#def?x&y+z"));
-        assert_eq!(
-            build_doi_url(&det).as_deref(),
-            Some("https://doi.org/10.1002/abc%23def%3Fx&y+z")
-        );
-        det.data.insert("DOI".into(), json!("doi:10.1000/a b"));
-        assert_eq!(
-            build_doi_url(&det).as_deref(),
-            Some("https://doi.org/10.1000/a%20b")
-        );
-        det.data.insert("DOI".into(), json!("10.1/\u{e9}"));
-        assert_eq!(
-            build_doi_url(&det).as_deref(),
-            Some("https://doi.org/10.1/%C3%A9")
         );
     }
 }

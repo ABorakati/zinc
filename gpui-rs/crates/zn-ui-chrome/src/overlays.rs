@@ -11,9 +11,8 @@ use gpui::{
 };
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
-    ConflictResolution, MenuAction, NotificationEntry, OpenMenu, PopupMenuItem, SavedSearchCondition,
-    SyncState, TOAST_VISIBLE_LIMIT, ToastKind, ToastMessage, ViewMode, notifications_now_ms,
-    palette_hex,
+    ConflictResolution, MenuAction, NotificationEntry, OpenMenu, PopupMenuItem, SyncState,
+    TOAST_VISIBLE_LIMIT, ToastKind, ToastMessage, ViewMode, notifications_now_ms, palette_hex,
 };
 use zn_ui_theme::{
     ButtonVariant, PRESS_OFFSET, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
@@ -96,6 +95,7 @@ const SYNC_CONFLICT_POLICIES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+#[cfg(target_arch = "wasm32")]
 const EXPORT_FORMATS: &[(&str, &str, &str)] = &[
     ("bibtex", "BibTeX", "bib"),
     ("betterbibtex", "Better BibTeX", "bib"),
@@ -103,34 +103,6 @@ const EXPORT_FORMATS: &[(&str, &str, &str)] = &[
     ("csljson", "CSL-JSON", "json"),
     ("csv", "CSV", "csv"),
 ];
-
-const SEARCH_FIELDS: &[(&str, &str)] = &[
-    ("title", "Title"),
-    ("creator", "Creator"),
-    ("tag", "Tag"),
-    ("year", "Year"),
-    ("publicationTitle", "Publication"),
-    ("itemType", "Item Type"),
-    ("DOI", "DOI"),
-    ("abstractNote", "Abstract"),
-    ("extra", "Extra"),
-];
-
-const SEARCH_OPERATORS: &[(&str, &str)] = &[
-    ("contains", "contains"),
-    ("doesNotContain", "does not contain"),
-    ("is", "is"),
-    ("isNot", "is not"),
-    ("startsWith", "starts with"),
-    ("greaterThan", "greater than"),
-    ("lessThan", "less than"),
-];
-
-struct SearchConditionRow {
-    field: String,
-    operator: String,
-    input: Entity<ZnTextInput>,
-}
 
 pub struct OverlayHostView {
     pub(crate) state: Entity<AppState>,
@@ -144,13 +116,10 @@ pub struct OverlayHostView {
     new_item_type: String,
     import_format: String,
     pending_import_format: Option<String>,
+    #[cfg(target_arch = "wasm32")]
     export_format: String,
     #[cfg(not(target_arch = "wasm32"))]
     export_dialog: Option<(String, Entity<ExportFullDialog>)>,
-    search_match_all: bool,
-    search_edit_key: Option<String>,
-    search_rows: Vec<SearchConditionRow>,
-    search_expanded_picker: Option<(usize, bool)>,
     pub(crate) advanced_search: crate::advanced_search::AdvancedSearchState,
     col_style_tab: String,
     selected_dup_group: usize,
@@ -262,7 +231,10 @@ impl OverlayHostView {
                             this.needs_input_focus = true;
                         }
                         Some(ActiveDialog::ExportLibrary { .. }) => {
-                            this.export_format = "bibtex".into();
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                this.export_format = "bibtex".into();
+                            }
                             #[cfg(not(target_arch = "wasm32"))]
                             {
                                 this.export_dialog = None;
@@ -466,13 +438,10 @@ impl OverlayHostView {
             new_item_type: "journalArticle".into(),
             import_format: "auto".into(),
             pending_import_format: None,
+            #[cfg(target_arch = "wasm32")]
             export_format: "bibtex".into(),
             #[cfg(not(target_arch = "wasm32"))]
             export_dialog: None,
-            search_match_all: true,
-            search_edit_key: None,
-            search_rows: Vec::new(),
-            search_expanded_picker: None,
             advanced_search: crate::advanced_search::AdvancedSearchState::default(),
             col_style_tab: "color".into(),
             selected_dup_group: 0,
@@ -498,52 +467,6 @@ impl OverlayHostView {
             menu_auto_gen: 0,
             menu_mouse_at: std::cell::Cell::new((f32::NAN, f32::NAN)),
         }
-    }
-
-    fn make_search_row(
-        &self,
-        field: &str,
-        operator: &str,
-        value: &str,
-        cx: &mut Context<Self>,
-    ) -> SearchConditionRow {
-        let val = value.to_owned();
-        let input = cx.new(move |cx| {
-            let mut inp = ZnTextInput::new("Match value…", cx)
-                .with_bordered()
-                .with_font_size(12.5);
-            if !val.is_empty() {
-                inp.set_text(val, cx);
-            }
-            inp
-        });
-        cx.subscribe(
-            &input,
-            |this, _inp, event: &TextInputEvent, cx| {
-                zn_ui_theme::hot_call(|| match event {
-                    TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
-                    TextInputEvent::Cancel => this.close_dialog(cx),
-                    TextInputEvent::Changed(_) => cx.notify(),
-                })
-            },
-        )
-        .detach();
-        SearchConditionRow {
-            field: field.to_owned(),
-            operator: operator.to_owned(),
-            input,
-        }
-    }
-
-    fn current_search_conditions(&self, cx: &Context<Self>) -> Vec<SavedSearchCondition> {
-        self.search_rows
-            .iter()
-            .map(|r| SavedSearchCondition {
-                field: r.field.clone(),
-                operator: r.operator.clone(),
-                value: r.input.read(cx).text().trim().to_owned(),
-            })
-            .collect()
     }
 
     pub(crate) fn close_dialog(&mut self, cx: &mut Context<Self>) {
@@ -624,6 +547,7 @@ impl OverlayHostView {
         .detach();
     }
 
+    #[cfg(target_arch = "wasm32")]
     fn browse_export_path(&mut self, cx: &mut Context<Self>) {
         let current = self.dialog_input.read(cx).text().trim().to_owned();
         let initial_dir = default_export_dir(&current);
@@ -2779,6 +2703,7 @@ impl OverlayHostView {
             )
     }
 
+    #[cfg(target_arch = "wasm32")]
     fn render_export_dialog(
         &self,
         scope: &str,
@@ -2929,525 +2854,6 @@ impl OverlayHostView {
                         .on_click(cx.listener(|this, _, _, cx| this.submit_active_dialog(cx))),
                     ),
             )
-    }
-
-    fn render_saved_search_builder_dialog(
-        &self,
-        edit_key: Option<&str>,
-        theme: &ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let hover_bg = with_alpha(theme.foreground, 0.05);
-        let hover_border = with_alpha(theme.primary, 0.5);
-        let is_edit = edit_key.is_some();
-
-        let current_conds = self.current_search_conditions(cx);
-        let active_count = current_conds
-            .iter()
-            .filter(|c| !c.value.trim().is_empty())
-            .count();
-        let preview_matches = self
-            .state
-            .read(cx)
-            .preview_saved_search_count(self.search_match_all, &current_conds);
-
-        let match_row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(12.5 * theme.scale))
-                            .text_color(theme.popover_foreground)
-                            .child("Match"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .rounded(px(7.))
-                            .bg(theme.muted)
-                            .p(px(2.))
-                            .child(
-                                div()
-                                    .id("ss-match-all")
-                                    .flex()
-                                    .h(px(24.))
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .px(px(10.))
-                                    .cursor_pointer()
-                                    .when(self.search_match_all, |d| {
-                                        d.bg(theme.background).shadow(theme.sm_shadow())
-                                    })
-                                    .when(!self.search_match_all, |d| {
-                                        d.hover(move |s| s.bg(hover_bg))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.search_match_all = true;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(12. * theme.scale))
-                                            .font_weight(if self.search_match_all {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(theme.foreground)
-                                            .child("ALL"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("ss-match-any")
-                                    .flex()
-                                    .h(px(24.))
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .px(px(10.))
-                                    .cursor_pointer()
-                                    .when(!self.search_match_all, |d| {
-                                        d.bg(theme.background).shadow(theme.sm_shadow())
-                                    })
-                                    .when(self.search_match_all, |d| {
-                                        d.hover(move |s| s.bg(hover_bg))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.search_match_all = false;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(12. * theme.scale))
-                                            .font_weight(if !self.search_match_all {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(theme.foreground)
-                                            .child("ANY"),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5 * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child("of the following conditions:"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if active_count > 0 {
-                        theme.primary_line
-                    } else {
-                        theme.border_soft
-                    })
-                    .bg(if active_count > 0 {
-                        theme.primary_tint
-                    } else {
-                        theme.muted
-                    })
-                    .px(px(9.))
-                    .py(px(2.))
-                    .child(icon(
-                        "search",
-                        11.,
-                        if active_count > 0 {
-                            theme.primary
-                        } else {
-                            theme.muted_foreground
-                        },
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(11. * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if active_count > 0 {
-                                theme.primary_deep
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .whitespace_nowrap()
-                            .child(if active_count == 0 {
-                                "Enter a value to preview".to_owned()
-                            } else if preview_matches == 1 {
-                                "1 matching item".to_owned()
-                            } else {
-                                format!("{preview_matches} matching items")
-                            }),
-                    ),
-            );
-
-        let mut rows_list = div()
-            .id("ss-rows-scroll")
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .max_h(px(260.))
-            .overflow_y_scroll();
-
-        let row_count = self.search_rows.len();
-        for (idx, row) in self.search_rows.iter().enumerate() {
-            let field_open = self.search_expanded_picker == Some((idx, true));
-            let op_open = self.search_expanded_picker == Some((idx, false));
-            let mut row_block = div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.muted)
-                .p(px(8.));
-
-            let controls = div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .w_full()
-                // Field selector pill
-                .child(
-                    div()
-                        .id(("ss-row-field-btn", idx))
-                        .flex()
-                        .h(px(30.))
-                        .w(px(116.))
-                        .flex_none()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(4.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .px(px(8.))
-                        .cursor_pointer()
-                        .when(field_open, |d| {
-                            d.bg(theme.primary_tint).border_color(theme.primary_line)
-                        })
-                        .when(!field_open, |d| {
-                            d.bg(theme.background)
-                                .border_color(theme.input)
-                                .hover(move |s| s.border_color(hover_border))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.search_expanded_picker = if this.search_expanded_picker == Some((idx, true)) {
-                                None
-                            } else {
-                                Some((idx, true))
-                            };
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(12. * theme.scale))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .child(search_field_label(&row.field)),
-                        )
-                        .child(icon("chevron-down", 12., theme.muted_foreground)),
-                )
-                // Operator selector pill
-                .child(
-                    div()
-                        .id(("ss-row-op-btn", idx))
-                        .flex()
-                        .h(px(30.))
-                        .w(px(126.))
-                        .flex_none()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(4.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .px(px(8.))
-                        .cursor_pointer()
-                        .when(op_open, |d| {
-                            d.bg(theme.primary_tint).border_color(theme.primary_line)
-                        })
-                        .when(!op_open, |d| {
-                            d.bg(theme.background)
-                                .border_color(theme.input)
-                                .hover(move |s| s.border_color(hover_border))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.search_expanded_picker = if this.search_expanded_picker == Some((idx, false)) {
-                                None
-                            } else {
-                                Some((idx, false))
-                            };
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(12. * theme.scale))
-                                .text_color(theme.foreground)
-                                .child(search_op_label(&row.operator)),
-                        )
-                        .child(icon("chevron-down", 12., theme.muted_foreground)),
-                )
-                // Value text input
-                .child(div().flex_1().min_w_0().child(row.input.clone()))
-                // Remove row button
-                .child(
-                    div()
-                        .id(("ss-row-rm", idx))
-                        .flex()
-                        .size(px(28.))
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(theme.input)
-                        .bg(theme.background)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.search_expanded_picker = None;
-                            if this.search_rows.len() > 1 {
-                                this.search_rows.remove(idx);
-                            } else if let Some(first) = this.search_rows.first_mut() {
-                                first.field = "title".into();
-                                first.operator = "contains".into();
-                                first.input.update(cx, |inp, cx| inp.set_text("", cx));
-                            }
-                            cx.notify();
-                        }))
-                        .child(icon(
-                            "minus",
-                            13.,
-                            if row_count > 1 {
-                                theme.foreground
-                            } else {
-                                theme.muted_foreground
-                            },
-                        )),
-                );
-
-            row_block = row_block.child(controls);
-
-            // Inline field picker chips when expanded
-            if field_open {
-                let mut fchips = div().flex().flex_wrap().gap(px(4.)).w_full();
-                for (fidx, &(fid, flabel)) in SEARCH_FIELDS.iter().enumerate() {
-                    let active = row.field == fid;
-                    fchips = fchips.child(
-                        div()
-                            .id(("ss-fpick", idx * 32 + fidx))
-                            .flex()
-                            .h(px(24.))
-                            .items_center()
-                            .rounded(px(5.))
-                            .border_1()
-                            .px(px(8.))
-                            .cursor_pointer()
-                            .when(active, |d| {
-                                d.bg(theme.primary_tint).border_color(theme.primary_line)
-                            })
-                            .when(!active, |d| {
-                                d.bg(theme.background)
-                                    .border_color(theme.border)
-                                    .hover(move |s| s.border_color(hover_border))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(r) = this.search_rows.get_mut(idx) {
-                                    r.field = fid.to_owned();
-                                }
-                                this.search_expanded_picker = None;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(11.5 * theme.scale))
-                                    .font_weight(if active {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if active {
-                                        theme.primary_deep
-                                    } else {
-                                        theme.secondary_foreground
-                                    })
-                                    .child(flabel),
-                            ),
-                    );
-                }
-                row_block = row_block.child(fchips);
-            }
-
-            // Inline operator picker chips when expanded
-            if op_open {
-                let mut ochips = div().flex().flex_wrap().gap(px(4.)).w_full();
-                for (oidx, &(oid, olabel)) in SEARCH_OPERATORS.iter().enumerate() {
-                    let active = row.operator == oid;
-                    ochips = ochips.child(
-                        div()
-                            .id(("ss-opick", idx * 32 + oidx))
-                            .flex()
-                            .h(px(24.))
-                            .items_center()
-                            .rounded(px(5.))
-                            .border_1()
-                            .px(px(8.))
-                            .cursor_pointer()
-                            .when(active, |d| {
-                                d.bg(theme.primary_tint).border_color(theme.primary_line)
-                            })
-                            .when(!active, |d| {
-                                d.bg(theme.background)
-                                    .border_color(theme.border)
-                                    .hover(move |s| s.border_color(hover_border))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(r) = this.search_rows.get_mut(idx) {
-                                    r.operator = oid.to_owned();
-                                }
-                                this.search_expanded_picker = None;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(11.5 * theme.scale))
-                                    .font_weight(if active {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if active {
-                                        theme.primary_deep
-                                    } else {
-                                        theme.secondary_foreground
-                                    })
-                                    .child(olabel),
-                            ),
-                    );
-                }
-                row_block = row_block.child(ochips);
-            }
-
-            rows_list = rows_list.child(row_block);
-        }
-
-        let mut footer = div()
-            .mt(px(4.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .child(
-                button(
-                    "dialog-ss-add-cond",
-                    "Add condition",
-                    Some("plus"),
-                    ButtonVariant::Outline,
-                    28.,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let next = this.make_search_row("title", "contains", "", cx);
-                    this.search_rows.push(next);
-                    this.search_expanded_picker = None;
-                    cx.notify();
-                })),
-            );
-
-        let mut right_btns = div().flex().items_center().gap(px(8.)).child(
-            button(
-                "dialog-ss-cancel",
-                "Cancel",
-                None,
-                ButtonVariant::Outline,
-                30.,
-                theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
-        );
-
-        if is_edit {
-            right_btns = right_btns.child(
-                button(
-                    "dialog-ss-save-new",
-                    "Save as New",
-                    Some("save"),
-                    ButtonVariant::Outline,
-                    30.,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let conds = this.current_search_conditions(cx);
-                    let match_all = this.search_match_all;
-                    let text = this.dialog_input.read(cx).text().trim().to_owned();
-                    let name = if text.is_empty() {
-                        "Untitled Saved Search".to_owned()
-                    } else {
-                        text
-                    };
-                    this.state.update(cx, |st, cx| {
-                        st.open_dialog = None;
-                        st.save_saved_search(None, &name, match_all, conds, cx);
-                    });
-                })),
-            );
-        }
-
-        right_btns = right_btns.child(
-            button(
-                "dialog-ss-create",
-                if is_edit {
-                    "Save Changes"
-                } else {
-                    "Create Saved Search"
-                },
-                Some(if is_edit { "save" } else { "search" }),
-                ButtonVariant::Primary,
-                30.,
-                theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.submit_active_dialog(cx))),
-        );
-
-        footer = footer.child(right_btns);
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .w_full()
-            .child(dialog_title(
-                if is_edit {
-                    "Edit Saved Search"
-                } else {
-                    "New Saved Search"
-                },
-                theme,
-            ))
-            .child(dialog_field_label("Name", theme, self.dialog_input.clone()))
-            .child(match_row)
-            .child(rows_list)
-            .child(footer)
     }
 
     fn render_collection_style_picker_dialog(
@@ -7665,22 +7071,6 @@ fn customize_toggle_row(
         .child(toggle_switch(id, checked, theme).on_click(on_toggle))
 }
 
-fn search_field_label(field: &str) -> &'static str {
-    SEARCH_FIELDS
-        .iter()
-        .find(|(id, _)| *id == field)
-        .map(|(_, label)| *label)
-        .unwrap_or("Field")
-}
-
-fn search_op_label(op: &str) -> &'static str {
-    SEARCH_OPERATORS
-        .iter()
-        .find(|(id, _)| *id == op)
-        .map(|(_, label)| *label)
-        .unwrap_or("contains")
-}
-
 fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
     match dialog {
         ActiveDialog::NewCollection { parent_key, .. } => format!("new-col:{parent_key:?}"),
@@ -7797,6 +7187,7 @@ fn detect_import_format_from_path(path: &Path, current_fmt: &str) -> &'static st
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
 fn export_suggested_filename(fmt: &str) -> &'static str {
     match fmt {
         "bibtex" | "betterbibtex" => "library.bib",
@@ -7807,6 +7198,7 @@ fn export_suggested_filename(fmt: &str) -> &'static str {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn default_export_dir(current_text: &str) -> PathBuf {
     #[cfg(target_arch = "wasm32")]
     {

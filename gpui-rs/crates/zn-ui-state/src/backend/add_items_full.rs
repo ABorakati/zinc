@@ -83,6 +83,7 @@ impl TranslatorAttachment {
     }
 
     /// PDFs are always saved as files; pages only when the translator asked for a snapshot.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     fn wants_download(&self) -> bool {
         self.is_pdf() || (self.is_page() && self.snapshot)
     }

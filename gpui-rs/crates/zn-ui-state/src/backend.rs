@@ -9,7 +9,9 @@ use std::time::Duration;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui::{AsyncApp, ClipboardItem, Context, Pixels, Point, Subscription, WeakEntity};
+use gpui::{AsyncApp, ClipboardItem, Context, Pixels, Point, WeakEntity};
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::Subscription;
 use serde_json::{Map, Value, json};
 #[cfg(target_arch = "wasm32")]
 use zn_base::traits::Clock;
@@ -30,8 +32,10 @@ use zn_db::db::{
         create_item, get_item_detail, list_item_groups, list_items, patch_item,
     },
     libraries::{Library, USER_LIBRARY, list_libraries},
-    tags::{TagColor, TagCount, add_tags, get_tag_colors, list_tags, remove_tags, set_tag_colors},
+    tags::{TagColor, TagCount, add_tags, get_tag_colors, remove_tags, set_tag_colors},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::tags::list_tags;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_search::searches::store::SystemClock;
 use zn_search::{
@@ -391,6 +395,7 @@ pub struct AppState {
     next_toast_hide_token: u64,
     export_collection_key: Option<String>,
     /// Keeps the plugin lifecycle subscriptions (`app-shutdown`) alive.
+    #[cfg(not(target_arch = "wasm32"))]
     plugin_lifecycle_subs: Vec<Subscription>,
     /// Better BibTeX: key upkeep, automatic export schedule and window hints (`backend/bbt_app.rs`).
     bbt: bbt_app::BbtAppState,
@@ -886,6 +891,7 @@ impl AppState {
             next_toast_id: 1,
             next_toast_hide_token: 1,
             export_collection_key: None,
+            #[cfg(not(target_arch = "wasm32"))]
             plugin_lifecycle_subs: Vec::new(),
             bbt: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -2163,19 +2169,6 @@ impl AppState {
             ToastKind::Success,
             cx,
         );
-    }
-
-    fn item_keys_with_tag(&self, tag: &str) -> Vec<String> {
-        let opts = ListOptions {
-            library: Some(self.library_id),
-            tag: Some(tag.to_owned()),
-            limit: Some(5000),
-            offset: Some(0),
-            ..Default::default()
-        };
-        list_items(&*self.db, &opts)
-            .map(|l| l.items.into_iter().map(|i| i.key).collect())
-            .unwrap_or_default()
     }
 
     pub fn toggle_star(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -5296,15 +5289,6 @@ fn to_db_search_operator(field: &str, op: &str) -> &'static str {
             }
         }
         _ => "contains",
-    }
-}
-
-fn from_db_search_operator(field: &str, op: &str) -> String {
-    match op {
-        "beginsWith" => "startsWith".into(),
-        "isAfter" if field == "year" => "greaterThan".into(),
-        "isBefore" if field == "year" => "lessThan".into(),
-        other => other.to_owned(),
     }
 }
 

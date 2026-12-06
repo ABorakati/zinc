@@ -14,8 +14,7 @@ use serde_json::Value;
 use super::*;
 
 use crate::events::{
-    Delivery, LifecycleReason, PluginEvent, PluginEventBus, PluginHook, PrefScope, TimerKind,
-    lifecycle_args,
+    Delivery, LifecycleReason, PluginEvent, PluginEventBus, PluginHook, lifecycle_args,
 };
 
 /// Wall-clock budget of one event callback (one `on-*` delivery).
@@ -109,7 +108,7 @@ impl PluginHostRuntime {
     }
 
     pub(crate) fn with_event_bus<R>(&self, f: impl FnOnce(&mut PluginEventBus) -> R) -> Option<R> {
-        self.shared_imports.lock().ok().map(|mut st| {
+        self.shared_imports.lock().ok().map(|st| {
             let mut bus = st
                 .event_bus
                 .lock()
@@ -557,132 +556,6 @@ impl PluginHostRuntime {
             st.extend_registry.clear_plugin(id);
         }
         Ok(())
-    }
-
-    // ---- helpers the in-process import dispatcher calls (arms in `plugins.rs`) ----
-
-    /// `timers.set-timeout` / `set-interval` / `request-idle`: schedules the timer in the bus,
-    /// so the app pump fires it later (imports cannot call back into the guest).
-    pub(super) fn schedule_timer(
-        st: &SharedImportState,
-        plugin: &str,
-        func: &str,
-        args: &[Value],
-    ) -> std::result::Result<Value, ComponentImportError> {
-        let kind = match func {
-            "set-timeout" => TimerKind::Timeout,
-            "set-interval" => TimerKind::Interval,
-            _ => TimerKind::Idle,
-        };
-        let ms = args.first().and_then(Value::as_u64).unwrap_or(0) as u32;
-        let now = crate::events::monotonic_now_ms();
-        let mut bus = st
-            .event_bus
-            .lock()
-            .map_err(|_| ComponentImportError::Trap("plugin event bus poisoned".to_owned()))?;
-        let id = bus
-            .set_timer(plugin, kind, ms, now)
-            .map_err(|err| ComponentImportError::limit_exceeded(err.to_string()))?;
-        Ok(json!(id))
-    }
-
-    pub(super) fn clear_timer(
-        st: &SharedImportState,
-        plugin: &str,
-        args: &[Value],
-    ) -> Value {
-        let id = args.first().and_then(Value::as_u64).unwrap_or(0) as u32;
-        if let Ok(mut bus) = st.event_bus.lock() {
-            bus.clear_timer(plugin, id);
-        }
-        Value::Null
-    }
-
-    /// Queues an `events.on-pref-changed` for the next pump step (a pref import cannot call
-    /// back into the guest).
-    pub(super) fn queue_pref_changed(
-        st: &SharedImportState,
-        plugin: &str,
-        key: &str,
-        value: Option<&Value>,
-    ) {
-        if let Ok(mut bus) = st.event_bus.lock() {
-            bus.enqueue(PluginEvent::pref_changed(
-                Some(plugin),
-                key,
-                value.cloned(),
-            ));
-        }
-    }
-
-    /// `prefs.observe`: one subscription per key or prefix, with `prefs.app-read` for Zinc's own.
-    pub(super) fn observe_pref(
-        st: &SharedImportState,
-        plugin: &str,
-        args: &[Value],
-    ) -> std::result::Result<Value, ComponentImportError> {
-        let scope = match args.first().and_then(Value::as_str) {
-            Some("app") => PrefScope::App,
-            _ => PrefScope::PluginOwn,
-        };
-        if scope == PrefScope::App {
-            let flat = st
-                .grants
-                .get(plugin)
-                .map(flatten_grants)
-                .unwrap_or_default();
-            if !evaluate_permission_check(&flat, "prefs.app-read") {
-                return Err(ComponentImportError::permission_denied("prefs.app-read"));
-            }
-        }
-        let key = args.get(1).and_then(Value::as_str).unwrap_or("");
-        let prefix = args.get(2).and_then(Value::as_bool).unwrap_or(false);
-        let mut bus = st
-            .event_bus
-            .lock()
-            .map_err(|_| ComponentImportError::Trap("plugin event bus poisoned".to_owned()))?;
-        Ok(json!(bus.observe_prefs(plugin, scope, key, prefix)))
-    }
-
-    pub(super) fn unobserve_pref(
-        st: &SharedImportState,
-        plugin: &str,
-        args: &[Value],
-    ) -> Value {
-        let id = args.first().and_then(Value::as_u64).unwrap_or(0) as u32;
-        if let Ok(mut bus) = st.event_bus.lock() {
-            bus.unobserve_prefs(plugin, id);
-        }
-        Value::Null
-    }
-
-    /// `plugins.observe-plugins` (needs `plugins.read`): hear every plugin's lifecycle hooks.
-    pub(super) fn observe_plugin_hooks(
-        st: &SharedImportState,
-        plugin: &str,
-    ) -> std::result::Result<Value, ComponentImportError> {
-        let flat = st
-            .grants
-            .get(plugin)
-            .map(flatten_grants)
-            .unwrap_or_default();
-        if !evaluate_permission_check(&flat, "plugins.read") {
-            return Err(ComponentImportError::permission_denied("plugins.read"));
-        }
-        if let Ok(mut bus) = st.event_bus.lock() {
-            bus.observe_plugin_hooks(plugin);
-        }
-        Ok(Value::Null)
-    }
-
-    pub(super) fn stop_observing_plugin_hooks(
-        st: &SharedImportState,
-        plugin: &str,
-    ) -> Value {
-        if let Ok(mut bus) = st.event_bus.lock() {
-            bus.stop_observing_plugin_hooks(plugin);
-        }
-        Value::Null
     }
 }
 

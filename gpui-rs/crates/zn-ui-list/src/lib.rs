@@ -19,8 +19,10 @@ use gpui::{
     MouseUpEvent, ParentElement, Render, ScrollStrategy, Styled, Subscription,
     UniformListScrollHandle, Window, div, px,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use zn_ui_state::LibraryView;
 use zn_ui_state::{
-    AppState, CitationCopy, GroupBy, LibraryView, MenuAction, QuickSearchMode, ToastKind, ViewMode,
+    AppState, CitationCopy, GroupBy, MenuAction, QuickSearchMode, ToastKind, ViewMode,
 };
 use zn_ui_theme::{ElasticScroll, TextInputEvent, ThemeTokens, ZnTextInput, glass_panel, hot_call};
 

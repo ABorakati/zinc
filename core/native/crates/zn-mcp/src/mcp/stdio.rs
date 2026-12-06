@@ -6,7 +6,9 @@
 use std::io::{BufRead, Write};
 
 use crate::mcp::http::dispatch_jsonrpc_str;
-use crate::mcp::tools::{BibliographyFormatter, McpOptions};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::mcp::tools::BibliographyFormatter;
+use crate::mcp::tools::McpOptions;
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::SqlBackend;
 

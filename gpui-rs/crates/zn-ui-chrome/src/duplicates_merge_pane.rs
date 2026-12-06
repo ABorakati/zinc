@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement,
+    div, px, AnyElement, Bounds, Context, Entity, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Pixels, Render, StatefulInteractiveElement, Styled, Window,
 };
 use zn_ui_state::{AppState, DuplicateMergeSession};

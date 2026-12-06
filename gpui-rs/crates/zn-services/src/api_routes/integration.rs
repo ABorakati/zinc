@@ -229,9 +229,8 @@ fn hold_for_dialog(
 ) -> Held {
     let start = Instant::now();
     let limit = Duration::from_millis(hold_ms);
-    let mut open = String::new();
     loop {
-        {
+        let open = {
             let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
             let shared = &mut *guard;
             let now = now_ms();
@@ -241,10 +240,10 @@ fn hold_for_dialog(
                 return Held::Command(cmd);
             }
             match &shared.state.pending_dialog {
-                Some(dialog) => open = dialog.id.clone(),
+                Some(dialog) => dialog.id.clone(),
                 None => return Held::Gone,
             }
-        }
+        };
         let spent = start.elapsed();
         if spent >= limit {
             return Held::Waiting(open);

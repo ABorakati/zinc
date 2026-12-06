@@ -8,8 +8,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, div, px,
+    AnyElement, Context, Div, Entity, FontWeight, Hsla, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, div, px,
 };
 use zn_ui_state::{
     AppState, ZoteroFolderSource, ZoteroLocalConflict, ZoteroLocalState, ZoteroLocalView,
@@ -125,7 +125,7 @@ impl ZoteroLocalSection {
         last: bool,
         view: &ZoteroLocalView,
         theme: &ThemeTokens,
-        cx: &mut Context<SettingsView>,
+        _cx: &mut Context<SettingsView>,
     ) -> Div {
         let source = match view.folder_source {
             ZoteroFolderSource::Environment => "Set outside the app (ZN_ZOTERO_DIR)",

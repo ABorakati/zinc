@@ -13,6 +13,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+#[cfg(any(feature = "v8", test))]
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -125,6 +126,7 @@ struct Slot {
     /// How often the running request was stopped (its time limit fired).
     fires: u32,
     /// A stop the worker has not cleared yet (V8: `cancel_terminate_execution`).
+    #[cfg(any(feature = "v8", test))]
     pending: bool,
     /// The first stop was already turned into an error for the request.
     reported: bool,
@@ -154,6 +156,7 @@ impl WorkerHealth {
                 timeout,
                 started: None,
                 fires: 0,
+                #[cfg(any(feature = "v8", test))]
                 pending: false,
                 reported: false,
                 stopped: false,
@@ -193,7 +196,10 @@ impl WorkerHealth {
         let mut s = self.lock();
         s.started = Some(Instant::now());
         s.fires = 0;
-        s.pending = false;
+        #[cfg(any(feature = "v8", test))]
+        {
+            s.pending = false;
+        }
         s.reported = false;
         self.changed.notify_all();
     }
@@ -205,7 +211,10 @@ impl WorkerHealth {
         s.started = None;
         let fired = s.fires > 0;
         s.fires = 0;
-        s.pending = false;
+        #[cfg(any(feature = "v8", test))]
+        {
+            s.pending = false;
+        }
         s.reported = false;
         self.changed.notify_all();
         fired
@@ -225,6 +234,7 @@ impl WorkerHealth {
 
     /// V8 worker: whether a stop was requested since the last call (it must be cancelled
     /// before JS can run again).
+    #[cfg(any(feature = "v8", test))]
     pub fn take_stop(&self) -> bool {
         std::mem::take(&mut self.lock().pending)
     }
@@ -297,6 +307,7 @@ impl WorkerHealth {
 
     /// Start a watchdog thread calling `stop` whenever a request runs past the limit (V8:
     /// `IsolateHandle::terminate_execution`). It ends when the worker thread exits.
+    #[cfg(any(feature = "v8", test))]
     pub fn spawn_watchdog(
         self: &Arc<Self>,
         name: &str,

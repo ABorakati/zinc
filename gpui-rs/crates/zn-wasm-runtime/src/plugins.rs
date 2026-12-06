@@ -38,7 +38,6 @@ use crate::host_bridge::{
 };
 use crate::host_extend::SharedExtendRegistry;
 use crate::host_ui::{dispatch_ui_import, PluginUiHost};
-use crate::plugin_grants::GrantRecord;
 use crate::plugin_ui::{
     build_manifest_fallback_tree, default_mcp_input_schema, normalize_reader_event_kind,
     prefixed_mcp_tool_name, validate_mcp_tool_def, PluginMcpToolAnnotations, PluginMcpToolDef,
@@ -199,7 +198,6 @@ struct SharedImportState {
     removed_static_mcp_tools: HashMap<String, HashSet<String>>,
     static_mcp_tools: HashMap<String, Vec<WitMcpToolDef>>,
     reader_subscriptions: HashMap<String, Vec<String>>,
-    next_timer_id: u32,
     /// Event subscriptions, timers, failures and queued events of the running plugins.
     event_bus: Arc<Mutex<PluginEventBus>>,
     /// Stubs for imports (see [`ImportInterceptor`]); `None` runs the built-in handlers only.

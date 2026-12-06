@@ -1790,7 +1790,7 @@ impl ItemPaneView {
                                     spy_last_y.set(Some(clamped_scroll_y(&spy_handle)));
                                 }
                             })
-                            .on_scroll_wheel({
+                            .on_scroll({
                                 let pending = Rc::clone(&self.scroll_spy_jump_pending);
                                 move |_ev, _window, _cx| pending.set(false)
                             })

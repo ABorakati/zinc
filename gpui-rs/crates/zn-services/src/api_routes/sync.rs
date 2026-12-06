@@ -80,7 +80,6 @@ fn offline_answer() -> ApiResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::api_routes::test_support::TestServer;
     use serde_json::json;
 

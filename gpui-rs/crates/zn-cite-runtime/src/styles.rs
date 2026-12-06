@@ -1934,6 +1934,7 @@ fn extract_style_category_explicit(xml: &str) -> Option<String> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn infer_style_category(xml: &str) -> String {
     if let Some(style_open) = xml.find("<style") {
         let rest = &xml[style_open..];

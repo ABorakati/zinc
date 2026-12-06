@@ -229,7 +229,7 @@ fn seed_duplicate_pair(db: &dyn SqlBackend) {
 fn a_chosen_value_wins_and_tags_collections_children_and_relations_move_to_the_kept_item(
     cx: &mut TestAppContext,
 ) {
-    let mut r = open(cx, "dup-merge-fields", seed_duplicate_pair);
+    let r = open(cx, "dup-merge-fields", seed_duplicate_pair);
 
     r.state.update(r.cx, |st, cx| {
         st.open_merge_items(vec![KEPT.to_owned(), OTHER.to_owned()], cx);
@@ -329,7 +329,7 @@ fn a_chosen_value_wins_and_tags_collections_children_and_relations_move_to_the_k
 
 #[gpui::test]
 fn not_duplicates_hides_the_set_and_keeps_every_item(cx: &mut TestAppContext) {
-    let mut r = open(cx, "dup-merge-not-duplicates", |db| {
+    let r = open(cx, "dup-merge-not-duplicates", |db| {
         create(db, KEPT, "Same", "10.1000/same", "2020-01-01T00:00:00Z");
         create(db, OTHER, "Same", "10.1000/same", "2021-01-01T00:00:00Z");
     });
@@ -474,7 +474,7 @@ fn the_pane_not_duplicates_button_hides_the_set_and_keeps_both_items(cx: &mut Te
 
 #[gpui::test]
 fn merge_items_opens_the_pane_for_a_hand_picked_selection(cx: &mut TestAppContext) {
-    let mut r = open(cx, "dup-merge-menu", |db| {
+    let r = open(cx, "dup-merge-menu", |db| {
         create(db, KEPT, "First", "10.1000/one", "2020-01-01T00:00:00Z");
         create(db, OTHER, "Second", "10.1000/two", "2021-01-01T00:00:00Z");
     });

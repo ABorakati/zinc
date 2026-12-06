@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 use serde_json::{Value, json};
 
 use super::AppState;
@@ -37,6 +38,7 @@ pub struct ReadMeta {
 }
 
 /// Read the text of a read-state file. `None` when it is not a JSON object or list.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn parse_read_state(raw: &str, now_iso: &str) -> Option<ReadStateFile> {
     let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let mut items = BTreeMap::new();
@@ -95,6 +97,7 @@ pub fn parse_read_state(raw: &str, now_iso: &str) -> Option<ReadStateFile> {
 }
 
 /// The text of a read-state file.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn render_read_state(file: &ReadStateFile) -> String {
     let items: serde_json::Map<String, Value> = file
         .items

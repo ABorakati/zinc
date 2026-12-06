@@ -186,6 +186,7 @@ pub fn icon(name: &str, size_px: f32, color: Hsla) -> Svg {
 /// instance of a variable font, ignoring weight and italic requests. These small static
 /// Latin-subset faces give Bold and Italic real glyphs there. The Arabic and Hebrew faces are the
 /// fallback for those scripts, which none of the Latin fonts cover.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 const STATIC_FONT_FILES: &[&str] = &[
     "Inter-Bold.ttf",
     "Inter-Italic.ttf",

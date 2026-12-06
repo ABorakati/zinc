@@ -4,7 +4,7 @@
 //! tag. Each one only asks; the work happens in `zn_ui_state` once the user accepts.
 
 use gpui::prelude::*;
-use gpui::{div, px, Context, InteractiveElement, IntoElement, ParentElement, Styled};
+use gpui::{div, px, Context, IntoElement, ParentElement, Styled};
 use zn_ui_state::TrashConfirm;
 use zn_ui_theme::{button, ButtonVariant, ThemeTokens};
 

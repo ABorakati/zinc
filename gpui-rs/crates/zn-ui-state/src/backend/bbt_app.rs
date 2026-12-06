@@ -4,6 +4,7 @@
 //! The work is done by `zn_services::bbt_service` on the app's own database connection; this
 //! file connects it to the window (toasts, list refresh, clipboard, the 400 ms poll).
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 
 use gpui::{ClipboardItem, Context};
@@ -31,6 +32,7 @@ pub struct BbtAppState {
     scheduler: bbt_service::AutoExportScheduler,
     published_selection: Vec<String>,
     published_style: String,
+    #[cfg(not(target_arch = "wasm32"))]
     reported_errors: HashMap<i64, String>,
 }
 

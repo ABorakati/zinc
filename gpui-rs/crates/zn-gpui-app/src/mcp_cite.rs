@@ -20,7 +20,7 @@ use zn_mcp::mcp::tools::{
     DocumentFormatted, DocumentRequest,
 };
 use zn_ui_state::backend::runtime_engine;
-use zn_ui_state::{CiteEngine, PersistedPrefs};
+use zn_ui_state::PersistedPrefs;
 
 const FALLBACK_STYLE: &str = "vancouver";
 
@@ -522,6 +522,7 @@ mod tests {
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_mcp::mcp::stdio::serve_reader_writer;
     use zn_mcp::mcp::tools::{DocumentCitationItem, DocumentCluster, McpOptions};
+    use zn_ui_state::CiteEngine;
 
     /// The app's defaults (citeproc-rs), whatever the user's own prefs.json says.
     fn test_formatter() -> CiteBibliographyFormatter {

@@ -4,7 +4,7 @@
 //! applied to Zinc's existing toast state here; dialogs, popups and mounted views remain in the
 //! returned queue for their owning GPUI surface.
 
-use gpui::{AppContext, Context};
+use gpui::Context;
 use zn_wasm_runtime::{dispatch_ui_import, PluginUiHost, UiAction};
 
 use crate::backend::AppState;

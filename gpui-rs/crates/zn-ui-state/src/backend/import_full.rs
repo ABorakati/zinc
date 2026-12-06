@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use gpui::Context;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_ops::{import_text_into_library, ImportDuplicatePolicy, ImportTextRequest};
 
 use crate::types::ToastKind;
@@ -74,6 +75,7 @@ impl AppState {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn import_text_with_options(
         &mut self,
         text: String,

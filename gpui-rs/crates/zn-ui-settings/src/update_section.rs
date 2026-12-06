@@ -54,7 +54,7 @@ pub fn restart_to_update(
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (state, manifest, path);
+        let _ = (state, manifest, path, cx);
         Some("Automatic updates are not available in the browser edition.".to_owned())
     }
 }

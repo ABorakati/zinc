@@ -6,7 +6,7 @@
 //! whole selection. Large selections ask for confirmation first (see `CONFIRM_OVER`).
 
 use gpui::Context;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, json};
 use zn_db::db::items::{get_item_detail, patch_item};
 use zn_db::db::tags::remove_tags;
 

@@ -34,7 +34,15 @@ pub const ZOTERO_KEYS_URL: &str = "https://www.zotero.org/settings/keys";
 pub const ZOTERO_API_BASE: &str = "https://api.zotero.org";
 
 /// The name the key is filed under in the system keychain.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_os = "windows", target_os = "macos")
+))]
 const KEYCHAIN_SERVICE: &str = "zotero-next";
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_os = "windows", target_os = "macos")
+))]
 const KEYCHAIN_USER: &str = "zotero-api-key";
 
 /// What happens to attachment files while the account is linked.
@@ -913,7 +921,7 @@ fn check_zotero_api_key(
     base: Option<&str>,
     key: &str,
 ) -> Result<ZoteroAccountInfo, String> {
-    use zn_base::traits::{HttpBackend, HttpRequest};
+    use zn_base::traits::HttpRequest;
 
     let request = HttpRequest {
         method: "GET".to_owned(),

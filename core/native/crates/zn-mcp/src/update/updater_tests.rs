@@ -107,10 +107,6 @@ impl FakeEnv {
     fn has(&self, path: &str) -> bool {
         self.files.borrow().contains_key(path)
     }
-
-    fn feed_json(&self, v: &Value) {
-        *self.feed.borrow_mut() = v.to_string();
-    }
 }
 
 impl UpdateEnv for FakeEnv {

@@ -43,8 +43,10 @@ const NONCE_LEN: usize = 24;
 /// File format version of `secrets/<id>.json`.
 const FILE_VERSION: u64 = 2;
 /// Service name of the master key in the operating system's credential store.
+#[cfg(not(test))]
 const KEYRING_SERVICE: &str = "zinc-plugin-secrets";
 /// User name of the master key in the operating system's credential store.
+#[cfg(not(test))]
 const KEYRING_USER: &str = "master-key";
 /// HKDF salt that domain-separates these keys from any other use.
 const HKDF_SALT: &[u8] = b"zinc-plugin-secrets";
@@ -352,7 +354,7 @@ fn master_key(dir: &Path) -> ([u8; KEY_LEN], Protection) {
     }
     let cache = &*KEY_CACHE;
     let dir_key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    if let Ok(mut map) = cache.lock() {
+    if let Ok(map) = cache.lock() {
         if let Some((key, protection)) = map.get(&dir_key) {
             return (*key, *protection);
         }

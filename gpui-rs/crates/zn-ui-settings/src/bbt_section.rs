@@ -5,12 +5,14 @@
 //! Ported from `gpui-ui/src/features/bbt/Settings.tsx`. The settings, keys and exports live in
 //! `zn_ui_state::backend::bbt_app` (over `zn_services::bbt_service`); this file draws them.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{AsyncApp, PathPromptOptions, WeakEntity};
 use gpui::{
-    AnyElement, App, AppContext, AsyncApp, Context, Div, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, WeakEntity, Window, div, px,
+    AnyElement, App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use zn_services::bbt_service::{
     AutoExport, AutoExportStatus, BbtSettings, DoiAndUrl, FormulaPreview, quick_copy_name,
@@ -36,7 +38,7 @@ const QUICK_COPY_OPTIONS: &[(&str, &str, Option<&str>)] = &[
     ("typst", "Typst", Some("@key")),
 ];
 
-/// Export formats: setting name, label (and, in [`format_extension`], the file extension).
+/// Export formats: setting name, label (and, in `format_extension`, the file extension).
 const FORMAT_OPTIONS: &[(&str, &str, Option<&str>)] = &[
     ("betterbibtex", "Better BibTeX", None),
     ("betterbiblatex", "Better BibLaTeX", None),
@@ -44,6 +46,7 @@ const FORMAT_OPTIONS: &[(&str, &str, Option<&str>)] = &[
     ("bettercslyaml", "Better CSL YAML", None),
 ];
 
+#[cfg(not(target_arch = "wasm32"))]
 fn format_extension(format: &str) -> &'static str {
     match format {
         "bettercsljson" => "json",
@@ -695,6 +698,7 @@ fn collection_label(cols: &[Collection], c: &Collection) -> String {
     parts.join(" / ")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn default_file_name(scope_label: &str, format: &str) -> String {
     let cleaned: String = scope_label
         .chars()

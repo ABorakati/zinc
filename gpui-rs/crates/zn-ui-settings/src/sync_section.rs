@@ -15,16 +15,7 @@ use crate::controls::{segmented, setting_row, setting_row_block, status_badge, B
 use crate::sections::SettingMeta;
 use crate::view::{SettingsSnapshot, SettingsView};
 
-/// The rows of Settings > Sync this module draws.
-pub(crate) const ROW_IDS: [&str; 5] = [
-    "sync.account",
-    "sync.account.files",
-    "sync.account.push",
-    "sync.account.auto",
-    "sync.account.fulltext",
-];
-
-/// Draws one of [`ROW_IDS`]; any other row is left to `view.rs`.
+/// Draws one of the Settings > Sync rows (`sync.account*`); any other row is left to `view.rs`.
 pub(crate) fn render_row(
     view: &SettingsView,
     state: &Entity<AppState>,

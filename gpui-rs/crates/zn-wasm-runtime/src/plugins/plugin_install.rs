@@ -92,7 +92,6 @@ impl PluginInstallPlan {
 
 /// The grant decision of one install: what is allowed, what is shown, and whether it runs.
 pub(crate) struct GrantDecision {
-    pub grants: Grants,
     pub record: GrantRecord,
     pub pending_approval: Vec<String>,
     pub enabled: bool,
@@ -158,32 +157,6 @@ pub(crate) fn resolve_package_root(source: &Path) -> Result<(PathBuf, Option<Pat
     Ok((staging.clone(), Some(staging)))
 }
 
-/// `{ "capabilities": [...], "netHosts": [...] }` as flat permission ids (`net.hosts:<entry>`).
-fn flatten_permission_ids(grants: &Grants) -> Vec<String> {
-    let mut out = Vec::with_capacity(grants.capabilities.len() + grants.net_hosts.len());
-    out.extend(grants.capabilities.iter().cloned());
-    for host in &grants.net_hosts {
-        out.push(format!("{}{host}", zn_plugin_sup::NET_PREFIX));
-    }
-    out
-}
-
-/// Required permissions of `manifest` the user has not approved yet.
-///
-/// A plugin with no `grants.json` record at all asks for everything it requires (it was never
-/// shown); an update asks for the required ids that are neither `seen` nor granted, which is what
-/// `diff_install_permissions_with_seen` reports as `required`.
-fn pending_approval_ids(manifest: &PluginManifest, record: Option<&GrantRecord>) -> Vec<String> {
-    let required = zn_plugin_sup::required_ids(&declared_permissions(manifest));
-    match record {
-        None => required,
-        Some(record) => required
-            .into_iter()
-            .filter(|id| !record.has_seen(id) && !record.is_granted(id))
-            .collect(),
-    }
-}
-
 /// The required ids a fresh install gets with nothing ticked: the `none` and `low` risk ones
 /// (`permissions/risk.ts`: `["none", "low"]`). Anything higher waits for the user, and so does an
 /// id with no known tier (the old code read it as `high`).
@@ -238,7 +211,6 @@ pub(crate) fn decide_grants(
     // keeps the intent but leaves the plugin off until it is granted.
     let intent = prev_intent.unwrap_or(true);
     GrantDecision {
-        grants: record.grants_for(&declared),
         record,
         enabled: intent && pending_approval.is_empty(),
         pending_approval,
@@ -702,13 +674,6 @@ mod tests {
         serde_json::from_value(value).expect("manifest")
     }
 
-    fn grants(caps: &[&str], hosts: &[&str]) -> Grants {
-        Grants {
-            capabilities: caps.iter().map(|c| (*c).to_owned()).collect(),
-            net_hosts: hosts.iter().map(|h| (*h).to_owned()).collect(),
-        }
-    }
-
     fn low_manifest() -> PluginManifest {
         manifest(json!({
             "id": "low@zinc.test",
@@ -738,8 +703,9 @@ mod tests {
     fn a_fresh_install_without_a_prompt_grants_only_the_low_risk_ids() {
         let m = risky_manifest("1.0.0");
         let d = decide_grants(None, &m, None, None, None);
-        assert_eq!(d.grants.capabilities, vec!["library.read".to_owned()]);
-        assert!(d.grants.net_hosts.is_empty(), "a `*` net host is high risk");
+        let g = d.record.grants_for(&declared_permissions(&m));
+        assert_eq!(g.capabilities, vec!["library.read".to_owned()]);
+        assert!(g.net_hosts.is_empty(), "a `*` net host is high risk");
         assert!(d.pending_approval.is_empty());
         assert!(
             d.enabled,
@@ -756,13 +722,14 @@ mod tests {
         let m = risky_manifest("1.0.0");
         let approved = vec!["net.hosts:*".to_owned()];
         let d = decide_grants(None, &m, None, Some(&approved), None);
+        let g = d.record.grants_for(&declared_permissions(&m));
         assert_eq!(
-            d.grants.net_hosts,
+            g.net_hosts,
             vec!["*".to_owned()],
             "a ticked high-risk host is granted"
         );
         assert!(
-            d.grants.capabilities.is_empty(),
+            g.capabilities.is_empty(),
             "an unticked capability is refused"
         );
         assert!(d.enabled);
@@ -808,26 +775,8 @@ mod tests {
             Some(true),
         );
         assert!(d2.enabled);
-        assert!(d2.grants.net_hosts.contains(&"*".to_owned()));
-    }
-
-    #[test]
-    fn a_discovered_plugin_without_a_record_pends_every_required_id() {
-        let m = risky_manifest("1.0.0");
-        let pending = pending_approval_ids(&m, None);
-        assert!(pending.contains(&"library.read".to_owned()));
-        assert!(pending.contains(&"library.erase".to_owned()));
-        let with_seen = pending_approval_ids(
-            &m,
-            Some(&GrantRecord {
-                granted: Vec::new(),
-                seen: pending.clone(),
-            }),
-        );
-        assert!(
-            with_seen.is_empty(),
-            "once the prompt showed every id, nothing pends"
-        );
+        let g2 = d2.record.grants_for(&declared_permissions(&next));
+        assert!(g2.net_hosts.contains(&"*".to_owned()));
     }
 
     #[test]
@@ -910,17 +859,5 @@ mod tests {
         assert!(format!("{err:#}").contains("unsupported plugin file"));
         assert!(runtime.list_plugins().is_empty(), "nothing was installed");
         let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn grants_are_split_into_capabilities_and_net_hosts() {
-        let flat = flatten_permission_ids(&grants(&["library.read"], &["api.crossref.org"]));
-        assert_eq!(
-            flat,
-            vec![
-                "library.read".to_owned(),
-                "net.hosts:api.crossref.org".to_owned()
-            ]
-        );
     }
 }

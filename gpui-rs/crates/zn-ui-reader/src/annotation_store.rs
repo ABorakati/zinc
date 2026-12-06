@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui::{App, AppContext, AsyncApp, Context, Entity};
+use gpui::{App, AsyncApp, Context, Entity};
 use serde_json::Value;
 use zn_ui_state::AppState;
 

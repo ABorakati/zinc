@@ -22,8 +22,10 @@ use zn_db::db::libraries::USER_LIBRARY;
 use super::{AppState, CitationCopy};
 use crate::locate::{
     LocateEngine, LocateEntry, LocateItem, LocateTarget, default_engines, locate_entries,
-    merge_engines, move_engine, parse_open_search, parse_zotero_engines, upsert_engine,
+    move_engine, parse_open_search, upsert_engine,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::locate::{merge_engines, parse_zotero_engines};
 use crate::types::{
     ActiveDialog, ActiveTab, LibraryView, MenuAction, OpenMenu, PopupMenuItem, ToastKind,
 };

@@ -35,9 +35,9 @@ use crate::ink_and_area::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pdf_engine::rasterize_page_bgra;
-use crate::controls::{
-    self, ScrollMode, SpreadMode, delete_pages_in_pdf, print_command, rotate_pages_in_pdf,
-};
+use crate::controls::{self, ScrollMode, SpreadMode, print_command};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::controls::{delete_pages_in_pdf, rotate_pages_in_pdf};
 use crate::pdf_engine::{
     NormalizedRect, OutlineEntry, PageAppearance, PdfDocumentData, ReaderAnnotation, SearchMatch,
     TextWord, crop_figure_thumbnails_batch, extract_page_to_file,
@@ -101,16 +101,6 @@ const ZOTERO_COLORS: [(&str, &str); 5] = [
     ("Blue", "#2EA8E5"),
     ("Purple", "#A28AE5"),
 ];
-
-fn color_name_for_hex(hex: &str) -> &'static str {
-    let lower = hex.trim().to_ascii_lowercase();
-    for (name, h) in ZOTERO_COLORS {
-        if h.eq_ignore_ascii_case(&lower) {
-            return name;
-        }
-    }
-    "Yellow"
-}
 
 fn unrotate_point(dx: f32, dy: f32, rot_deg: u16) -> (f32, f32) {
     match rot_deg % 360 {
@@ -419,17 +409,6 @@ impl AnnotationTool {
             Self::Eraser => "eraser",
         }
     }
-
-    fn as_kind_title(self) -> &'static str {
-        match self {
-            Self::Highlight => "Highlight",
-            Self::Note => "Note",
-            Self::Underline => "Underline",
-            Self::Area => "Area",
-            Self::Ink => "Ink",
-            Self::Eraser => "Eraser",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -450,7 +429,10 @@ struct ThumbKey {
 /// A pending page operation that writes the PDF file, shown as a modal over the page.
 #[derive(Debug, Clone, Copy)]
 enum PageOpConfirm {
-    Rotate { turns: i16 },
+    Rotate {
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        turns: i16,
+    },
     Delete,
 }
 
@@ -481,14 +463,8 @@ pub struct ReaderView {
     pub(crate) appearance: PageAppearance,
     spread_mode: SpreadMode,
     scroll_mode: ScrollMode,
-    /// Main-axis fraction under the cursor and its local cross offset, kept across a zoom.
-    pending_scroll_anchor: Option<(f32, f32)>,
-    /// Main-axis length of the last layout, for the wheel-zoom anchor.
-    last_layout_total: f32,
     pending_page_op: Option<PageOpConfirm>,
     page_op_busy: bool,
-    last_viewport_main: f32,
-    last_persisted_scroll: f32,
     reading_view: bool,
     pub(crate) reading_font_size: f32,
 
@@ -589,7 +565,8 @@ impl ReaderView {
             view.persist_session();
             view.annotation_store
                 .flush(&view.state, &view.attachment_key, cx);
-        }));
+        }))
+        .detach();
 
         let saved_session = load_reader_session(&attachment_key);
         let (appearance, spread_mode, scroll_mode, zoom_mode, reading_view) = {
@@ -964,12 +941,8 @@ impl ReaderView {
             appearance,
             spread_mode,
             scroll_mode,
-            pending_scroll_anchor: None,
-            last_layout_total: 0.0,
             pending_page_op: None,
             page_op_busy: false,
-            last_viewport_main: 800.0,
-            last_persisted_scroll: 0.0,
             reading_view,
             reading_font_size: initial_reading_options.font_size,
             active_tool: None,
@@ -1558,76 +1531,79 @@ impl ReaderView {
         let Some(op) = self.pending_page_op.take() else {
             return;
         };
-        let (Some(path), Some(doc)) = (self.file_path.clone(), self.doc.clone()) else {
-            self.page_op_busy = false;
-            return;
-        };
-        let title = self.title.clone();
-        let raw_page = self.raw_page_index(self.current_page);
-        self.page_op_busy = true;
         #[cfg(not(target_arch = "wasm32"))]
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let bytes = doc.bytes.to_vec();
-                    let (updated, mapping) = match op {
-                        PageOpConfirm::Rotate { turns } => (
-                            rotate_pages_in_pdf(&bytes, &[raw_page], turns as i32)?,
-                            Vec::new(),
-                        ),
-                        PageOpConfirm::Delete => delete_pages_in_pdf(&bytes, &[raw_page])?,
-                    };
-                    let _backup = controls::FileSwap::replace(&path, &updated)
-                        .map_err(|err| err.to_string())?;
-                    let reloaded = Arc::new(PdfDocumentData::load(Some(&path), &title));
-                    Ok::<_, String>((reloaded, mapping))
-                })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.page_op_busy = false;
-                match result {
-                    Ok((doc, mapping)) => {
-                        if !mapping.is_empty() {
-                            view.annotations.retain_mut(|annotation| {
-                                let Some(Some(page)) = mapping.get(annotation.page_index) else {
-                                    return false;
-                                };
-                                annotation.page_index = *page;
-                                true
+        {
+            let (Some(path), Some(doc)) = (self.file_path.clone(), self.doc.clone()) else {
+                self.page_op_busy = false;
+                return;
+            };
+            let title = self.title.clone();
+            let raw_page = self.raw_page_index(self.current_page);
+            self.page_op_busy = true;
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let bytes = doc.bytes.to_vec();
+                        let (updated, mapping) = match op {
+                            PageOpConfirm::Rotate { turns } => (
+                                rotate_pages_in_pdf(&bytes, &[raw_page], turns as i32)?,
+                                Vec::new(),
+                            ),
+                            PageOpConfirm::Delete => delete_pages_in_pdf(&bytes, &[raw_page])?,
+                        };
+                        let _backup = controls::FileSwap::replace(&path, &updated)
+                            .map_err(|err| err.to_string())?;
+                        let reloaded = Arc::new(PdfDocumentData::load(Some(&path), &title));
+                        Ok::<_, String>((reloaded, mapping))
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.page_op_busy = false;
+                    match result {
+                        Ok((doc, mapping)) => {
+                            if !mapping.is_empty() {
+                                view.annotations.retain_mut(|annotation| {
+                                    let Some(Some(page)) = mapping.get(annotation.page_index) else {
+                                        return false;
+                                    };
+                                    annotation.page_index = *page;
+                                    true
+                                });
+                                view.schedule_annotation_save(cx);
+                                view.current_page = mapping
+                                    .get(raw_page)
+                                    .and_then(|page| *page)
+                                    .unwrap_or_else(|| raw_page.saturating_sub(1));
+                            }
+                            view.page_order = (0..doc.page_count()).collect();
+                            view.page_rotations.clear();
+                            view.current_page = view.current_page.min(view.page_order.len().saturating_sub(1));
+                            view.doc = Some(doc);
+                            view.rendered_pages.clear();
+                            view.pending_pages.clear();
+                            view.thumb_cache.clear();
+                            view.pending_thumbs.clear();
+                            view.pending_scroll_target = Some((view.current_page, 0.0));
+                            view.persist_session();
+                            view.state.update(cx, |state, cx| {
+                                state.toast("Updated the PDF file", None, ToastKind::Success, cx);
                             });
-                            view.schedule_annotation_save(cx);
-                            view.current_page = mapping
-                                .get(raw_page)
-                                .and_then(|page| *page)
-                                .unwrap_or_else(|| raw_page.saturating_sub(1));
                         }
-                        view.page_order = (0..doc.page_count()).collect();
-                        view.page_rotations.clear();
-                        view.current_page = view.current_page.min(view.page_order.len().saturating_sub(1));
-                        view.doc = Some(doc);
-                        view.rendered_pages.clear();
-                        view.pending_pages.clear();
-                        view.thumb_cache.clear();
-                        view.pending_thumbs.clear();
-                        view.pending_scroll_target = Some((view.current_page, 0.0));
-                        view.persist_session();
-                        view.state.update(cx, |state, cx| {
-                            state.toast("Updated the PDF file", None, ToastKind::Success, cx);
-                        });
+                        Err(err) => {
+                            view.state.update(cx, |state, cx| {
+                                state.toast("Could not update the PDF file", Some(err), ToastKind::Info, cx);
+                            });
+                        }
                     }
-                    Err(err) => {
-                        view.state.update(cx, |state, cx| {
-                            state.toast("Could not update the PDF file", Some(err), ToastKind::Info, cx);
-                        });
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = op;
             self.page_op_busy = false;
             self.state.update(cx, |state, cx| {
                 state.toast("PDF editing is unavailable in the browser", None, ToastKind::Info, cx);
@@ -4645,7 +4621,7 @@ impl ReaderView {
                 } else {
                     pdf_scroll_offset_for_destination(
                         row_tops[row_idx],
-                        page_layout.get(&raw_p).map(|(_, _, h)| *h).unwrap_or(row_heights[row_idx]),
+                        page_h,
                         Some(y_frac),
                         CANVAS_PAD_Y,
                     )
@@ -4722,7 +4698,7 @@ impl ReaderView {
             .py(px(CANVAS_PAD_Y))
             .px(px(CANVAS_PAD_X))
             .gap(px(PAGE_GAP))
-            .on_scroll_wheel(cx.listener(
+            .on_scroll(cx.listener(
                 move |this, ev: &gpui::ScrollEvent, _, cx| {
                     if ev.modifiers.control || ev.modifiers.platform {
                         let delta_y = match ev.delta {

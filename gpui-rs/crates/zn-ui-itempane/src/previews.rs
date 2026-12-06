@@ -73,6 +73,7 @@ const THUMB_H: f32 = 124.0;
 
 /// What a preview card shows for one attachment.
 #[derive(Clone)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) enum PreviewState {
     /// Being prepared in the background.
     Loading,
@@ -102,6 +103,7 @@ impl PreviewState {
 
 /// A PDF opened for previewing.
 pub(crate) struct PdfDoc {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) bytes: Arc<Vec<u8>>,
     /// Width and height of each page, in points.
     pub(crate) sizes: Vec<(f32, f32)>,
@@ -112,6 +114,7 @@ type PageKey = (String, usize, u32);
 
 /// What the last draw of a PDF preview used (also read by the headless tests).
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct LayoutNote {
     pub(crate) page_w: f32,
     pub(crate) first: usize,
@@ -126,7 +129,9 @@ pub(crate) struct AttachmentPreviews {
     pending: HashSet<String>,
     /// Drawn PDF pages.
     pages: HashMap<PageKey, Arc<RenderImage>>,
+    #[cfg(not(target_arch = "wasm32"))]
     pages_pending: HashSet<PageKey>,
+    #[cfg(not(target_arch = "wasm32"))]
     pages_failed: HashSet<PageKey>,
     /// Scroll position of each PDF's strip.
     scrolls: HashMap<String, ScrollHandle>,
