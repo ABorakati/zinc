@@ -3868,6 +3868,13 @@ impl AppState {
         self.bbt_tick(cx);
         let mut should_notify = false;
 
+        // 0. Pick up deferred background services & plugins first so step 1c immediately
+        // observes incoming word-processor dialogs and live port status on the real handle.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.drain_bg_services() {
+            should_notify = true;
+        }
+
         // 1. Drain HTTP Connector / MCP / Word reveal events.
         let events = self.services.drain_events();
         for ev in events {
@@ -3982,11 +3989,21 @@ impl AppState {
                     should_notify = true;
                 }
             } else {
+                if matches!(self.open_dialog, Some(ActiveDialog::IntegrationDialog(_))) {
+                    self.open_dialog = None;
+                    self.remote_daemon_dialog_id = None;
+                    should_notify = true;
+                }
                 self.services.rebind_api_port_if_needed();
                 if self.refresh_service_status() {
                     should_notify = true;
                 }
             }
+        } else if matches!(self.open_dialog, Some(ActiveDialog::IntegrationDialog(_))) {
+            // The local dialog was answered or cancelled externally (e.g. via HTTP or timeout).
+            self.open_dialog = None;
+            self.remote_daemon_dialog_id = None;
+            should_notify = true;
         }
 
         // 2. Check outside-DB-change file watcher.
@@ -4047,11 +4064,6 @@ impl AppState {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // 7. Pick up deferred background services & plugins (fast first-paint boot).
-            if self.drain_bg_services() {
-                should_notify = true;
-            }
-
             // 8. Pick up deferred background hydration (full 500-item page & group buckets).
             if self.drain_bg_hydration() {
                 should_notify = true;

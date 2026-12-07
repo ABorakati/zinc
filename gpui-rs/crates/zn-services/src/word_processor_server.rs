@@ -314,7 +314,7 @@ mod native_impl {
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_zport::integration::{
         ClientCommand, FIELD_PREFIX, IntegrationFormatter, ParsedFieldCode, Run, StepOutput,
-        parse_field_code, runs_to_html,
+        parse_field_code, runs_to_rtf,
     };
 
     use super::MAX_FRAME_BYTES;
@@ -578,13 +578,13 @@ mod native_impl {
         }
     }
 
-    /// Convert a `Field.setText` text payload (HTML string or `Vec<Run>` array) into `(text, is_rich)`.
+    /// Convert a `Field.setText` text payload (RTF/plain string or `Vec<Run>` array) into `(text, is_rich)`.
     fn encode_field_text_payload(val: Option<&Value>, is_rich_hint: Option<bool>) -> (String, bool) {
         match val {
             Some(Value::String(s)) => (s.clone(), is_rich_hint.unwrap_or(true)),
             Some(arr @ Value::Array(_)) => {
                 if let Ok(runs) = serde_json::from_value::<Vec<Run>>(arr.clone()) {
-                    (runs_to_html(&runs), true)
+                    (format!("{{\\rtf {}}}", runs_to_rtf(&runs)), true)
                 } else {
                     (arr.to_string(), is_rich_hint.unwrap_or(false))
                 }
@@ -939,7 +939,7 @@ mod native_impl {
                     self.doc_id = Some(doc_id_val);
                     Ok(json!({
                         "documentID": doc_id_str,
-                        "outputFormat": "html",
+                        "outputFormat": "rtf",
                         "supportedNotes": ["footnotes", "endnotes"],
                         "supportsTextInsertion": true,
                         "supportsCitationMerging": false,
@@ -1781,7 +1781,10 @@ mod native_impl {
                 arguments: vec![json!("1"), json!("42"), runs_val, json!(false)],
             });
             assert_eq!(m, "Field_setText");
-            assert_eq!(a, vec![json!(1), json!(42), json!("<i>italic</i> plain"), json!(true)]);
+            assert_eq!(
+                a,
+                vec![json!(1), json!(42), json!("{\\rtf {\\i{}italic} plain}"), json!(true)]
+            );
 
             // Document.convert adds count as 5th argument and maps field IDs to integers
             let (m, a) = wire.encode_command(&ClientCommand {
@@ -2016,7 +2019,11 @@ mod native_impl {
                         let raw = args.get(2).and_then(Value::as_str).unwrap_or("");
                         let is_rich = args.get(3).and_then(Value::as_bool).unwrap_or(false);
                         let visible = if is_rich {
-                            runs_to_plain(&html_to_runs(raw))
+                            let inner = raw
+                                .strip_prefix("{\\rtf ")
+                                .and_then(|s| s.strip_suffix('}'))
+                                .unwrap_or(raw);
+                            runs_to_plain(&html_to_runs(inner))
                         } else {
                             raw.to_owned()
                         };

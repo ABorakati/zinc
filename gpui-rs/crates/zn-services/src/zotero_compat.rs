@@ -627,7 +627,7 @@ pub fn signal_daemon_handoff(api_port: u16) -> bool {
             return false;
         }
         let addr = SocketAddr::from(([127, 0, 0, 1], api_port));
-        let io_timeout = Duration::from_millis(250);
+        let io_timeout = Duration::from_millis(750);
 
         let mut role_stream = match TcpStream::connect_timeout(&addr, io_timeout) {
             Ok(stream) => stream,
@@ -748,7 +748,7 @@ pub fn poll_remote_daemon_dialog(api_port: u16) -> Option<crate::PendingIntegrat
         if api_port == 0 {
             return None;
         }
-        let agent = local_daemon_agent(Duration::from_millis(250));
+        let agent = local_daemon_agent(Duration::from_millis(750));
         let role_url = format!("http://127.0.0.1:{api_port}/api/internal/role");
         let role_resp = agent.get(&role_url).call().ok()?;
         let role_status = role_resp.status().as_u16();
@@ -1368,7 +1368,7 @@ mod tests {
         assert!(signal_daemon_handoff(port));
         assert!(ui.handoff_requested());
         assert!(
-            started.elapsed() < Duration::from_millis(750),
+            started.elapsed() < Duration::from_millis(1_200),
             "signal_daemon_handoff should not block waiting for port close"
         );
 

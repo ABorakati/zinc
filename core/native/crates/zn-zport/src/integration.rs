@@ -3595,16 +3595,30 @@ impl IntegrationState {
                     let bi = st.live_bibl_indices[st.bibl_rev_pos - 1];
                     let fid = st.fields[bi].wire.id.clone();
                     let text = if let Some(ref bib) = st.bibliography {
-                        let html: String = bib
-                            .all
-                            .iter()
-                            .filter(|e| !e.omitted)
-                            .map(|e| format!("<div class=\"csl-entry\">{}</div>", runs_to_html(&e.runs)))
-                            .collect();
-                        if html.is_empty() {
-                            "{Bibliography}".to_owned()
+                        if output_format == "rtf" {
+                            let entries: Vec<String> = bib
+                                .all
+                                .iter()
+                                .filter(|e| !e.omitted)
+                                .map(|e| runs_to_rtf(&e.runs))
+                                .collect();
+                            if entries.is_empty() {
+                                "{Bibliography}".to_owned()
+                            } else {
+                                format!("{{\\rtf {}}}", entries.join("\\par "))
+                            }
                         } else {
-                            html
+                            let html: String = bib
+                                .all
+                                .iter()
+                                .filter(|e| !e.omitted)
+                                .map(|e| format!("<div class=\"csl-entry\">{}</div>", runs_to_html(&e.runs)))
+                                .collect();
+                            if html.is_empty() {
+                                "{Bibliography}".to_owned()
+                            } else {
+                                html
+                            }
                         }
                     } else {
                         "{Bibliography}".to_owned()
