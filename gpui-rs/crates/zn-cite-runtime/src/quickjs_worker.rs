@@ -1151,8 +1151,7 @@ mod tests {
 
     /// The macro index in `citeproc_helpers.js` changes speed only: every style formats exactly
     /// as with citeproc-js's own tree walk, from source and from bytecode.
-    #[test]
-    fn macro_index_leaves_output_identical() {
+    fn assert_macro_index_leaves_output_identical(use_bytecode: bool) {
         let Some(path) = citeproc_path() else { return };
         let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
         let mut items: Vec<serde_json::Value> = golden["items"].as_array().unwrap().clone();
@@ -1164,40 +1163,56 @@ mod tests {
         ]);
         let (items, clusters) = (serde_json::to_string(&items).unwrap(), clusters.to_string());
 
-        let dir = temp_cache("macro-index");
-        fs::create_dir_all(&dir).unwrap();
-        let qbc = dir.join("citeproc_commonjs.qbc");
-        compile_citeproc_bytecode_file(&path, &qbc).unwrap();
-        for shipped in [None, Some(qbc)] {
-            // This checks output, not speed: the unindexed tree walk on a busy CI machine can take
-            // longer than the app's per-request limit, so allow more time per call here.
-            let w = CiteprocWorker::spawn_with_limits(
-                &path,
-                shipped.clone(),
-                None,
-                MemoryPolicy::default(),
-                Duration::from_secs(300),
-            )
-            .unwrap();
-            assert_eq!(w.loaded_from_cache(), shipped.is_some());
-            assert!(eval_on_worker(
-                &w,
-                "typeof CSL.XmlJSON.prototype.getNodesByName.__znUnindexed === 'function'"
-            ));
-            let indexed = all_outputs(&w, &items, &clusters);
-            assert!(eval_on_worker(
-                &w,
-                "CSL.XmlJSON.prototype.getNodesByName = CSL.XmlJSON.prototype.getNodesByName.__znUnindexed; \
-                 __znClearEngines(); true"
-            ));
-            let walked = all_outputs(&w, &items, &clusters);
-            assert_eq!(indexed.len(), walked.len());
-            for (a, b) in indexed.iter().zip(&walked) {
-                assert_eq!(a, b, "{} differs with the macro index", a.0);
-                assert!(!a.1.is_empty() && !a.2.is_empty(), "{} formatted nothing", a.0);
-            }
+        let (dir, shipped) = if use_bytecode {
+            let dir = temp_cache("macro-index");
+            fs::create_dir_all(&dir).unwrap();
+            let qbc = dir.join("citeproc_commonjs.qbc");
+            compile_citeproc_bytecode_file(&path, &qbc).unwrap();
+            (Some(dir), Some(qbc))
+        } else {
+            (None, None)
+        };
+
+        // This checks output, not speed: the unindexed tree walk on a busy CI machine can take
+        // longer than the app's per-request limit, so allow more time per call here.
+        let w = CiteprocWorker::spawn_with_limits(
+            &path,
+            shipped.clone(),
+            None,
+            MemoryPolicy::default(),
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        assert_eq!(w.loaded_from_cache(), shipped.is_some());
+        assert!(eval_on_worker(
+            &w,
+            "typeof CSL.XmlJSON.prototype.getNodesByName.__znUnindexed === 'function'"
+        ));
+        let indexed = all_outputs(&w, &items, &clusters);
+        assert!(eval_on_worker(
+            &w,
+            "CSL.XmlJSON.prototype.getNodesByName = CSL.XmlJSON.prototype.getNodesByName.__znUnindexed; \
+             __znClearEngines(); true"
+        ));
+        let walked = all_outputs(&w, &items, &clusters);
+        assert_eq!(indexed.len(), walked.len());
+        for (a, b) in indexed.iter().zip(&walked) {
+            assert_eq!(a, b, "{} differs with the macro index", a.0);
+            assert!(!a.1.is_empty() && !a.2.is_empty(), "{} formatted nothing", a.0);
         }
-        let _ = fs::remove_dir_all(&dir);
+        if let Some(dir) = dir {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn macro_index_leaves_output_identical_from_source() {
+        assert_macro_index_leaves_output_identical(false);
+    }
+
+    #[test]
+    fn macro_index_leaves_output_identical_from_bytecode() {
+        assert_macro_index_leaves_output_identical(true);
     }
 
     /// The counting allocator tracks what QuickJS itself counts against the memory limit.

@@ -81,25 +81,40 @@ struct StyleSpec {
     src: StyleSrc,
 }
 
-const STYLES: &[StyleSpec] = &[
+const STYLES_XML: &[StyleSpec] = &[
     // Fixed CSL files shipped in the repo (deterministic).
     StyleSpec { label: "apa-xml", src: StyleSrc::Xml(APA_XML) },
     StyleSpec { label: "vancouver-xml", src: StyleSrc::Xml(VANCOUVER_XML) },
     StyleSpec { label: "ieee-xml", src: StyleSrc::Xml(IEEE_XML) },
     StyleSpec { label: "chicago-note-xml", src: StyleSrc::Xml(CHICAGO_NOTE_XML) },
     StyleSpec { label: "oscola-xml", src: StyleSrc::Xml(OSCOLA_XML) },
-    // Styles by id, as the app resolves them (built-in catalogue; "apa" is the app default).
+];
+
+const STYLES_AUTHOR_DATE: &[StyleSpec] = &[
+    // Author-date & author-page styles by id (built-in catalogue; "apa" is the app default).
     StyleSpec { label: "apa", src: StyleSrc::Id("apa") },
     StyleSpec { label: "chicago-ad", src: StyleSrc::Id("chicago-author-date") },
-    StyleSpec { label: "chicago-note", src: StyleSrc::Id("chicago-note-bibliography") },
-    StyleSpec { label: "chicago-fullnote", src: StyleSrc::Id("chicago-notes-bibliography") },
-    StyleSpec { label: "oscola", src: StyleSrc::Id("oscola") },
+    StyleSpec { label: "harvard-ctr", src: StyleSrc::Id("harvard-cite-them-right") },
+    StyleSpec { label: "mla", src: StyleSrc::Id("mla") },
+];
+
+const STYLES_NUMERIC: &[StyleSpec] = &[
+    // Numeric styles by id.
     StyleSpec { label: "vancouver", src: StyleSrc::Id("vancouver") },
     StyleSpec { label: "ieee", src: StyleSrc::Id("ieee") },
-    StyleSpec { label: "harvard-ctr", src: StyleSrc::Id("harvard-cite-them-right") },
     StyleSpec { label: "ama", src: StyleSrc::Id("american-medical-association") },
     StyleSpec { label: "nature", src: StyleSrc::Id("nature") },
-    StyleSpec { label: "mla", src: StyleSrc::Id("mla") },
+];
+
+const STYLES_NOTES_CHICAGO: &[StyleSpec] = &[
+    // Note / footnote styles by id (Chicago family).
+    StyleSpec { label: "chicago-note", src: StyleSrc::Id("chicago-note-bibliography") },
+    StyleSpec { label: "chicago-fullnote", src: StyleSrc::Id("chicago-notes-bibliography") },
+];
+
+const STYLES_NOTES_OTHER: &[StyleSpec] = &[
+    // Note / footnote styles by id (OSCOLA, MHRA, Turabian).
+    StyleSpec { label: "oscola", src: StyleSrc::Id("oscola") },
     StyleSpec { label: "mhra", src: StyleSrc::Id("modern-humanities-research-association") },
     StyleSpec { label: "turabian", src: StyleSrc::Id("turabian-fullnote-bibliography") },
 ];
@@ -1025,8 +1040,7 @@ fn report(cells: &[Cell], styles: &[&'static str], scenarios: &[&'static str]) -
 // Tests
 // ---------------------------------------------------------------------------------------------
 
-#[test]
-fn citeproc_js_and_citeproc_rs_agree() {
+fn run_parity_group(group: &str, styles: &[StyleSpec]) {
     let rt = CiteRuntime::new();
     if rt.js_backend_in_use().is_none() {
         let required = std::env::var_os("ZN_PARITY_REQUIRE_JS").is_some()
@@ -1043,7 +1057,7 @@ fn citeproc_js_and_citeproc_rs_agree() {
     let catalog = rt.style_catalog();
     let mut cells: Vec<Cell> = Vec::new();
 
-    for st in STYLES {
+    for st in styles {
         let (style_id, note) = match &st.src {
             StyleSrc::Xml(xml) => ((*xml).to_owned(), Some(xml_is_note(xml))),
             StyleSrc::Id(id) => (
@@ -1063,12 +1077,17 @@ fn citeproc_js_and_citeproc_rs_agree() {
         }
     }
 
-    let style_labels: Vec<&'static str> = STYLES.iter().map(|s| s.label).collect();
+    let style_labels: Vec<&'static str> = styles.iter().map(|s| s.label).collect();
     let scenario_names: Vec<&'static str> = scenarios.iter().map(|s| s.name).collect();
     let text = report(&cells, &style_labels, &scenario_names);
     println!("{text}");
-    let path = std::env::var("ZN_PARITY_REPORT")
-        .unwrap_or_else(|_| concat!(env!("CARGO_TARGET_TMPDIR"), "/citeproc_parity_report.md").to_owned());
+    let path = match std::env::var("ZN_PARITY_REPORT") {
+        Ok(base) => format!("{base}.{group}"),
+        Err(_) => format!(
+            "{}/citeproc_parity_report_{group}.md",
+            env!("CARGO_TARGET_TMPDIR")
+        ),
+    };
     if let Err(e) = std::fs::write(&path, &text) {
         eprintln!("citeproc_parity: could not write report to {path}: {e}");
     } else {
@@ -1093,6 +1112,9 @@ fn citeproc_js_and_citeproc_rs_agree() {
 
     let mut stale: Vec<String> = Vec::new();
     for k in KNOWN {
+        if !styles.iter().any(|st| matches(k.style, st.label)) {
+            continue;
+        }
         let hit = cells.iter().any(|c| {
             matches(k.style, c.style)
                 && matches(k.scenario, c.scenario)
@@ -1117,6 +1139,34 @@ fn citeproc_js_and_citeproc_rs_agree() {
     if std::env::var_os("ZN_PARITY_STRICT").is_some() {
         assert!(stale.is_empty(), "stale KNOWN entries:\n{}", stale.join("\n"));
     }
+}
+
+// Split into 5 balanced style groups so cargo-nextest runs all 18 styles in parallel across cores
+// (~20–24 s per group on V8) instead of serializing ~90 s on one worker thread.
+
+#[test]
+fn citeproc_js_and_citeproc_rs_agree_xml_fixtures() {
+    run_parity_group("xml_fixtures", STYLES_XML);
+}
+
+#[test]
+fn citeproc_js_and_citeproc_rs_agree_author_date() {
+    run_parity_group("author_date", STYLES_AUTHOR_DATE);
+}
+
+#[test]
+fn citeproc_js_and_citeproc_rs_agree_numeric() {
+    run_parity_group("numeric", STYLES_NUMERIC);
+}
+
+#[test]
+fn citeproc_js_and_citeproc_rs_agree_notes_chicago() {
+    run_parity_group("notes_chicago", STYLES_NOTES_CHICAGO);
+}
+
+#[test]
+fn citeproc_js_and_citeproc_rs_agree_notes_other() {
+    run_parity_group("notes_other", STYLES_NOTES_OTHER);
 }
 
 /// A style that declares its own `default-locale` (OSCOLA: en-GB) is formatted in that locale by
