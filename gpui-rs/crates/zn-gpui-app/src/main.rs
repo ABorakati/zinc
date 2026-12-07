@@ -165,6 +165,22 @@ fn run_headless_daemon(explicit_db: Option<String>) -> ! {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
+    // Never drop an active word-processor TCP transaction mid-flight: keep serving until it
+    // finishes (capped at 5 minutes), then exit cleanly so the GUI can claim the preferred ports.
+    let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut waited_for_tx = false;
+    while services.has_active_integration_transaction()
+        && std::time::Instant::now() < drain_deadline
+    {
+        waited_for_tx = true;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if waited_for_tx {
+        // Brief grace window so the port 23116 handler writes the final `Document_complete` frame
+        // after `IntegrationState` clears its active transaction.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+
     services.stop_connector();
     services.stop_db_watcher();
     std::process::exit(0);
@@ -637,11 +653,15 @@ fn main() {
     let launch = parse_args();
     let is_automation = std::env::var("ZN_AUTOMATION").is_ok();
 
-    if !launch.demo
-        && !is_automation
-        && zn_services::request_daemon_handoff(zn_services::configured_api_port())
-    {
-        telemetry::trace_mark("daemon_handoff", "ok");
+    if !launch.demo && !is_automation {
+        let api_port = zn_services::configured_api_port();
+        if launch.focus_dialog {
+            if zn_services::signal_daemon_handoff(api_port) {
+                telemetry::trace_mark("daemon_handoff", "signaled");
+            }
+        } else if zn_services::request_daemon_handoff(api_port) {
+            telemetry::trace_mark("daemon_handoff", "ok");
+        }
     }
 
     gpui_platform::application()

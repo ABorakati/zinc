@@ -614,13 +614,13 @@ fn is_daemon_role_response(status: u16, body: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Ask an existing Zinc background daemon on `127.0.0.1:{api_port}` to hand off and exit
-/// before the desktop GUI binds the local ports.
+/// Signal an existing Zinc background daemon on `127.0.0.1:{api_port}` to hand off and exit
+/// once any active word-processor transaction completes, without waiting for the port to close.
 ///
 /// Only sends `POST /api/internal/handoff` when `GET /api/internal/role` explicitly reports
 /// `"role": "daemon"`; another GUI app instance is never terminated. Returns `true` if a
-/// daemon acknowledged handoff and stopped accepting connections within 1500 ms.
-pub fn request_daemon_handoff(api_port: u16) -> bool {
+/// daemon accepted the handoff signal.
+pub fn signal_daemon_handoff(api_port: u16) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         if api_port == 0 {
@@ -673,7 +673,28 @@ pub fn request_daemon_handoff(api_port: u16) -> bool {
             return false;
         }
         drop(handoff_stream);
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = api_port;
+        false
+    }
+}
 
+/// Ask an existing Zinc background daemon on `127.0.0.1:{api_port}` to hand off and exit
+/// before the desktop GUI binds the local ports.
+///
+/// Only sends `POST /api/internal/handoff` when `GET /api/internal/role` explicitly reports
+/// `"role": "daemon"`; another GUI app instance is never terminated. Returns `true` if a
+/// daemon acknowledged handoff and stopped accepting connections within 1500 ms.
+pub fn request_daemon_handoff(api_port: u16) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !signal_daemon_handoff(api_port) {
+            return false;
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], api_port));
         let deadline = Instant::now() + Duration::from_millis(1_500);
         loop {
             match TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
@@ -692,6 +713,148 @@ pub fn request_daemon_handoff(api_port: u16) -> bool {
     {
         let _ = api_port;
         false
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn local_daemon_agent(timeout: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_global(Some(timeout))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn normalize_dialog_kind(raw: &str) -> String {
+    match raw {
+        "citation" | "Citation" => "citation".to_owned(),
+        "docPrefs" | "DocPrefs" | "prefs" => "prefs".to_owned(),
+        "bibliography" | "Bibliography" => "bibliography".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Poll an existing Zinc `--serve` daemon on `127.0.0.1:{api_port}` for a pending interactive
+/// word-processor dialog so a newly woken GUI can display and relay it without dropping the
+/// daemon's active port 23116 TCP connection.
+///
+/// Only queries `/zotero-next/integration/dialogs` after `GET /api/internal/role` confirms
+/// `"role": "daemon"`.
+pub fn poll_remote_daemon_dialog(api_port: u16) -> Option<crate::PendingIntegrationDialog> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if api_port == 0 {
+            return None;
+        }
+        let agent = local_daemon_agent(Duration::from_millis(250));
+        let role_url = format!("http://127.0.0.1:{api_port}/api/internal/role");
+        let role_resp = agent.get(&role_url).call().ok()?;
+        let role_status = role_resp.status().as_u16();
+        let role_body = role_resp.into_body().read_to_string().ok()?;
+        if !is_daemon_role_response(role_status, &role_body) {
+            return None;
+        }
+
+        let dialogs_url = format!("http://127.0.0.1:{api_port}/zotero-next/integration/dialogs");
+        let resp = agent.get(&dialogs_url).call().ok()?;
+        if !(200..300).contains(&resp.status().as_u16()) {
+            return None;
+        }
+        let body = resp.into_body().read_to_string().ok()?;
+        let parsed: serde_json::Value = serde_json::from_str(&body).ok()?;
+        let first = parsed
+            .get("pending")
+            .and_then(serde_json::Value::as_array)?
+            .first()?;
+        let id = first
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let secret = first
+            .get("secret")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let raw_kind = first
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("citation");
+        let kind = normalize_dialog_kind(raw_kind);
+        let payload = first
+            .get("payload")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        Some(crate::PendingIntegrationDialog {
+            id,
+            secret,
+            kind,
+            payload,
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = api_port;
+        None
+    }
+}
+
+/// Relay the user's answer (or cancellation with `None`) for a pending interactive dialog back
+/// to the `--serve` daemon on `127.0.0.1:{api_port}` so it can complete its active word-processor
+/// transaction before handing ports over to the GUI.
+pub fn answer_remote_daemon_dialog(
+    api_port: u16,
+    id: &str,
+    secret: &str,
+    result: Option<serde_json::Value>,
+) -> std::result::Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if api_port == 0 {
+            return Err("invalid daemon API port".to_owned());
+        }
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("invalid integration dialog id".to_owned());
+        }
+        let agent = local_daemon_agent(Duration::from_millis(1_000));
+        let url = format!("http://127.0.0.1:{api_port}/zotero-next/integration/dialogs/{id}");
+        let body = serde_json::json!({
+            "secret": secret,
+            "result": result,
+        })
+        .to_string();
+
+        let mut req = agent
+            .post(&url)
+            .header("Content-Type", "application/json");
+        if !secret.is_empty() && secret.bytes().all(|b| b.is_ascii_graphic()) {
+            req = req.header("X-Zinc-Dialog-Secret", secret);
+        }
+        let resp = req
+            .send(body)
+            .map_err(|e| format!("failed sending dialog answer to daemon: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.into_body().read_to_string().unwrap_or_default();
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let err_msg = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("daemon rejected dialog answer (HTTP {status})"));
+        Err(err_msg)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (api_port, id, secret, result);
+        Err("remote daemon dialog relay is not supported on wasm32".to_owned())
     }
 }
 
@@ -1156,5 +1319,137 @@ mod tests {
         assert!(request_daemon_handoff(daemon_port));
         daemon_thread.join().expect("join daemon mock");
         assert!(daemon_handoff_called.load(Ordering::SeqCst));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn normalize_dialog_kind_maps_all_known_variants() {
+        assert_eq!(normalize_dialog_kind("citation"), "citation");
+        assert_eq!(normalize_dialog_kind("Citation"), "citation");
+        assert_eq!(normalize_dialog_kind("docPrefs"), "prefs");
+        assert_eq!(normalize_dialog_kind("DocPrefs"), "prefs");
+        assert_eq!(normalize_dialog_kind("prefs"), "prefs");
+        assert_eq!(normalize_dialog_kind("bibliography"), "bibliography");
+        assert_eq!(normalize_dialog_kind("Bibliography"), "bibliography");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn signal_daemon_handoff_signals_daemon_without_waiting_and_ignores_app() {
+        use std::sync::{Arc, Mutex};
+        use zn_connector::connector::session::SessionManager;
+
+        use crate::connector_server::{
+            ConnectorServerConfig, ConnectorServerHandle, UiSelectionState,
+        };
+
+        let ui = Arc::new(UiSelectionState::new());
+        let mut server = ConnectorServerHandle::start_with_shared(
+            ConnectorServerConfig {
+                port: 0,
+                fallback_ephemeral: false,
+                retry_preferred: false,
+                db_path: None,
+            },
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::clone(&ui),
+            Arc::new(SessionManager::new()),
+        )
+        .expect("start local connector server");
+        let port = server.port();
+
+        // App role must be ignored.
+        assert!(!signal_daemon_handoff(port));
+        assert!(!ui.handoff_requested());
+
+        // Daemon role receives the handoff signal and returns immediately even while still running.
+        ui.set_is_daemon(true);
+        let started = Instant::now();
+        assert!(signal_daemon_handoff(port));
+        assert!(ui.handoff_requested());
+        assert!(
+            started.elapsed() < Duration::from_millis(750),
+            "signal_daemon_handoff should not block waiting for port close"
+        );
+
+        server.stop();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn remote_daemon_dialog_poll_and_answer_roundtrip() {
+        use std::sync::{Arc, Mutex};
+        use zn_connector::connector::session::SessionManager;
+        use zn_zport::integration::{DialogKind, PendingDialogInfo};
+
+        use crate::connector_server::{
+            ConnectorServerConfig, ConnectorServerHandle, UiSelectionState,
+        };
+
+        let ui = Arc::new(UiSelectionState::new());
+        let mut server = ConnectorServerHandle::start_with_shared(
+            ConnectorServerConfig {
+                port: 0,
+                fallback_ephemeral: false,
+                retry_preferred: false,
+                db_path: None,
+            },
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::clone(&ui),
+            Arc::new(SessionManager::new()),
+        )
+        .expect("start local connector server");
+        let port = server.port();
+
+        let slot = crate::api_routes::integration::slot_for(&ui);
+        {
+            let mut shared = slot.lock().unwrap();
+            let now = crate::api_routes::integration::now_ms();
+            shared
+                .state
+                .exec_command("setDocPrefs", now)
+                .expect("start integration transaction");
+            shared.state.pending_dialog = Some(PendingDialogInfo {
+                id: "dlg12345".to_owned(),
+                kind: DialogKind::DocPrefs,
+                payload: serde_json::json!({ "style": "apa", "isNew": true }),
+                secret: "sec9876543210abcdef12345".to_owned(),
+                created_at_ms: now,
+            });
+        }
+
+        // Must ignore non-daemon servers.
+        assert!(poll_remote_daemon_dialog(port).is_none());
+
+        // Daemon server exposes the pending dialog with normalized kind ("docPrefs" -> "prefs").
+        ui.set_is_daemon(true);
+        let polled = poll_remote_daemon_dialog(port).expect("expected pending daemon dialog");
+        assert_eq!(polled.id, "dlg12345");
+        assert_eq!(polled.secret, "sec9876543210abcdef12345");
+        assert_eq!(polled.kind, "prefs");
+        assert_eq!(polled.payload["style"], "apa");
+
+        // Input validation guards.
+        assert!(answer_remote_daemon_dialog(0, "dlg12345", "sec", None).is_err());
+        assert!(answer_remote_daemon_dialog(port, "", "sec", None).is_err());
+        assert!(answer_remote_daemon_dialog(port, "../bad", "sec", None).is_err());
+
+        // Wrong secret must be rejected with an error and leave the dialog open.
+        assert!(answer_remote_daemon_dialog(port, "dlg12345", "wrong-secret", None).is_err());
+        assert!(poll_remote_daemon_dialog(port).is_some());
+
+        // Correct secret answers the dialog and advances the integration state machine.
+        answer_remote_daemon_dialog(port, "dlg12345", "sec9876543210abcdef12345", None)
+            .expect("answer remote daemon dialog");
+        assert!(poll_remote_daemon_dialog(port).is_none());
+        {
+            let shared = slot.lock().unwrap();
+            assert!(
+                shared.parked.is_some(),
+                "answering remote daemon dialog should park the next word-processor command"
+            );
+        }
+
+        server.stop();
     }
 }

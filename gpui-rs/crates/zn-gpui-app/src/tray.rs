@@ -158,26 +158,55 @@ impl Drop for SystemTrayHandle {
 
 #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
 mod linux {
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread::JoinHandle;
 
     use anyhow::Context as _;
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Str, Structure};
 
     use super::{SharedTrayState, TrayCommand};
 
     const SNI_PATH: &str = "/StatusNotifierItem";
     const SNI_IFACE: &str = "org.kde.StatusNotifierItem";
+    const DBUSMENU_PATH: &str = "/MenuBar";
+    const DBUSMENU_IFACE: &str = "com.canonical.dbusmenu";
     const WATCHER_SERVICE: &str = "org.kde.StatusNotifierWatcher";
     const WATCHER_PATH: &str = "/StatusNotifierWatcher";
     const WATCHER_IFACE: &str = "org.kde.StatusNotifierWatcher";
 
+    const MENU_ROOT_ID: i32 = 0;
+    const MENU_STATUS_ID: i32 = 1;
+    const MENU_SEP_TOP_ID: i32 = 2;
+    const MENU_OPEN_ID: i32 = 3;
+    const MENU_SETTINGS_ID: i32 = 4;
+    const MENU_SEP_BOTTOM_ID: i32 = 5;
+    const MENU_QUIT_ID: i32 = 6;
+    const MENU_ALL_IDS: [i32; 7] = [
+        MENU_ROOT_ID,
+        MENU_STATUS_ID,
+        MENU_SEP_TOP_ID,
+        MENU_OPEN_ID,
+        MENU_SETTINGS_ID,
+        MENU_SEP_BOTTOM_ID,
+        MENU_QUIT_ID,
+    ];
+    const MENU_CHILD_IDS: [i32; 6] = [
+        MENU_STATUS_ID,
+        MENU_SEP_TOP_ID,
+        MENU_OPEN_ID,
+        MENU_SETTINGS_ID,
+        MENU_SEP_BOTTOM_ID,
+        MENU_QUIT_ID,
+    ];
+
     static NEXT_INSTANCE_ID: AtomicU32 = AtomicU32::new(1);
 
-    struct StatusNotifierItem {
-        shared: Arc<SharedTrayState>,
-        icon_name: &'static str,
+    pub(super) struct StatusNotifierItem {
+        pub(super) shared: Arc<SharedTrayState>,
+        pub(super) icon_name: &'static str,
     }
 
     #[zbus::interface(name = "org.kde.StatusNotifierItem")]
@@ -213,6 +242,11 @@ mod linux {
         }
 
         #[zbus(property)]
+        pub(super) fn menu(&self) -> OwnedObjectPath {
+            ObjectPath::from_static_str_unchecked(DBUSMENU_PATH).into()
+        }
+
+        #[zbus(property)]
         fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
             (
                 String::new(),
@@ -235,6 +269,186 @@ mod linux {
         }
 
         fn scroll(&self, _delta: i32, _orientation: &str) {}
+    }
+
+    pub(super) struct DbusMenu {
+        pub(super) shared: Arc<SharedTrayState>,
+        pub(super) revision: Arc<AtomicU32>,
+    }
+
+    fn prop_str(value: impl Into<Str<'static>>) -> OwnedValue {
+        OwnedValue::from(value.into())
+    }
+
+    fn command_for_menu_item(id: i32) -> Option<TrayCommand> {
+        match id {
+            MENU_OPEN_ID => Some(TrayCommand::ShowWindow),
+            MENU_SETTINGS_ID => Some(TrayCommand::OpenSettings),
+            MENU_QUIT_ID => Some(TrayCommand::Quit),
+            _ => None,
+        }
+    }
+
+    fn build_node_properties(
+        id: i32,
+        tooltip: &str,
+        property_names: &[String],
+    ) -> Option<HashMap<String, OwnedValue>> {
+        let mut props = HashMap::new();
+        match id {
+            MENU_ROOT_ID => {
+                props.insert("children-display".to_owned(), prop_str("submenu"));
+            }
+            MENU_STATUS_ID => {
+                props.insert("label".to_owned(), prop_str(tooltip.to_owned()));
+                props.insert("enabled".to_owned(), OwnedValue::from(false));
+                props.insert("visible".to_owned(), OwnedValue::from(true));
+            }
+            MENU_SEP_TOP_ID | MENU_SEP_BOTTOM_ID => {
+                props.insert("type".to_owned(), prop_str("separator"));
+                props.insert("visible".to_owned(), OwnedValue::from(true));
+            }
+            MENU_OPEN_ID => {
+                props.insert("label".to_owned(), prop_str("Open Zinc"));
+                props.insert("enabled".to_owned(), OwnedValue::from(true));
+                props.insert("visible".to_owned(), OwnedValue::from(true));
+            }
+            MENU_SETTINGS_ID => {
+                props.insert("label".to_owned(), prop_str("Integrations Settings…"));
+                props.insert("enabled".to_owned(), OwnedValue::from(true));
+                props.insert("visible".to_owned(), OwnedValue::from(true));
+            }
+            MENU_QUIT_ID => {
+                props.insert("label".to_owned(), prop_str("Quit Zinc"));
+                props.insert("enabled".to_owned(), OwnedValue::from(true));
+                props.insert("visible".to_owned(), OwnedValue::from(true));
+            }
+            _ => return None,
+        }
+
+        if !property_names.is_empty() {
+            props.retain(|key, _| property_names.iter().any(|wanted| wanted == key));
+        }
+
+        Some(props)
+    }
+
+    fn layout_node(
+        id: i32,
+        tooltip: &str,
+        property_names: &[String],
+        children: Vec<OwnedValue>,
+    ) -> (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>) {
+        let props = build_node_properties(id, tooltip, property_names).unwrap_or_default();
+        (id, props, children)
+    }
+
+    impl DbusMenu {
+        fn handle_event(&self, id: i32, event_id: &str) {
+            if event_id == "clicked" {
+                if let Some(cmd) = command_for_menu_item(id) {
+                    self.shared.push_command(cmd);
+                }
+            }
+        }
+    }
+
+    #[zbus::interface(name = "com.canonical.dbusmenu")]
+    impl DbusMenu {
+        #[zbus(property)]
+        fn version(&self) -> u32 {
+            3
+        }
+
+        #[zbus(property)]
+        fn text_direction(&self) -> String {
+            "ltr".to_owned()
+        }
+
+        #[zbus(property)]
+        fn status(&self) -> String {
+            "normal".to_owned()
+        }
+
+        #[zbus(property)]
+        fn icon_theme_path(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        pub(super) fn get_layout(
+            &self,
+            parent_id: i32,
+            recursion_depth: i32,
+            property_names: Vec<String>,
+        ) -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) {
+            let revision = self.revision.load(Ordering::Acquire);
+            let tooltip = self.shared.current_tooltip();
+            let target_id = if build_node_properties(parent_id, &tooltip, &[]).is_some() {
+                parent_id
+            } else {
+                MENU_ROOT_ID
+            };
+            let children = if target_id == MENU_ROOT_ID && recursion_depth != 0 {
+                MENU_CHILD_IDS
+                    .iter()
+                    .filter_map(|&child_id| {
+                        let node = layout_node(child_id, &tooltip, &property_names, Vec::new());
+                        OwnedValue::try_from(Structure::from(node)).ok()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let root = layout_node(target_id, &tooltip, &property_names, children);
+            (revision, root)
+        }
+
+        pub(super) fn get_group_properties(
+            &self,
+            ids: Vec<i32>,
+            property_names: Vec<String>,
+        ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
+            let tooltip = self.shared.current_tooltip();
+            let target_ids: Vec<i32> = if ids.is_empty() {
+                MENU_ALL_IDS.to_vec()
+            } else {
+                ids
+            };
+            target_ids
+                .into_iter()
+                .filter_map(|id| {
+                    build_node_properties(id, &tooltip, &property_names).map(|props| (id, props))
+                })
+                .collect()
+        }
+
+        pub(super) fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedValue> {
+            let tooltip = self.shared.current_tooltip();
+            let mut props = build_node_properties(id, &tooltip, std::slice::from_ref(&name))
+                .ok_or_else(|| zbus::fdo::Error::Failed(format!("Unknown menu item id: {id}")))?;
+            props.remove(&name).ok_or_else(|| {
+                zbus::fdo::Error::Failed(format!("Unknown property '{name}' on menu item {id}"))
+            })
+        }
+
+        pub(super) fn event(&self, id: i32, event_id: String, _data: OwnedValue, _timestamp: u32) {
+            self.handle_event(id, &event_id);
+        }
+
+        pub(super) fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
+            for (id, event_id, _data, _timestamp) in events {
+                self.handle_event(id, &event_id);
+            }
+            Vec::new()
+        }
+
+        pub(super) fn about_to_show(&self, _id: i32) -> bool {
+            false
+        }
+
+        pub(super) fn about_to_show_group(&self, _ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
+            (Vec::new(), Vec::new())
+        }
     }
 
     #[derive(Default)]
@@ -299,15 +513,22 @@ mod linux {
         let bus_name = format!("org.kde.StatusNotifierItem-{}-{instance_num}", std::process::id());
         let icon_name = resolve_icon_name();
 
+        let menu_revision = Arc::new(AtomicU32::new(1));
         let item = StatusNotifierItem {
             shared: Arc::clone(&shared),
             icon_name,
+        };
+        let menu = DbusMenu {
+            shared: Arc::clone(&shared),
+            revision: Arc::clone(&menu_revision),
         };
 
         let conn = zbus::blocking::connection::Builder::session()
             .context("Failed to initialize session D-Bus connection builder")?
             .serve_at(SNI_PATH, item)
             .context("Failed to register StatusNotifierItem interface on D-Bus")?
+            .serve_at(DBUSMENU_PATH, menu)
+            .context("Failed to register DbusMenu interface on D-Bus")?
             .name(bus_name.as_str())
             .context("Failed to configure StatusNotifierItem D-Bus name")?
             .build()
@@ -345,6 +566,7 @@ mod linux {
                         guard.tooltip_dirty = false;
                         // Drop the lock before doing blocking D-Bus I/O.
                         drop(guard);
+                        let revision = menu_revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
                         if let Err(err) = conn.emit_signal(
                             None::<&str>,
                             SNI_PATH,
@@ -353,6 +575,15 @@ mod linux {
                             &(),
                         ) {
                             log::debug!("Failed to emit StatusNotifierItem NewToolTip: {err}");
+                        }
+                        if let Err(err) = conn.emit_signal(
+                            None::<&str>,
+                            DBUSMENU_PATH,
+                            DBUSMENU_IFACE,
+                            "LayoutUpdated",
+                            &(revision, MENU_ROOT_ID),
+                        ) {
+                            log::debug!("Failed to emit dbusmenu LayoutUpdated: {err}");
                         }
                         guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         continue;
@@ -1283,5 +1514,147 @@ mod tests {
             tooltip: next.clone(),
         });
         assert_eq!(state.current_tooltip(), next);
+    }
+
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    #[test]
+    fn linux_dbusmenu_layout_matches_expected_items() {
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicU32;
+        use zbus::zvariant::OwnedValue;
+
+        let tooltip = format_tray_tooltip(true, true);
+        let state = Arc::new(SharedTrayState::new(TrayStatus {
+            zotero_port_active: true,
+            word_port_active: true,
+            tooltip: tooltip.clone(),
+        }));
+        let menu = linux::DbusMenu {
+            shared: Arc::clone(&state),
+            revision: Arc::new(AtomicU32::new(1)),
+        };
+
+        let (rev, (root_id, root_props, children)) = menu.get_layout(0, -1, Vec::new());
+        assert_eq!(rev, 1);
+        assert_eq!(root_id, 0);
+        assert_eq!(
+            <&str>::try_from(&root_props["children-display"]).unwrap(),
+            "submenu"
+        );
+        assert_eq!(children.len(), 6);
+
+        let decoded: Vec<(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)> = children
+            .into_iter()
+            .map(|child| TryFrom::try_from(child).unwrap())
+            .collect();
+
+        assert_eq!(decoded[0].0, 1);
+        assert_eq!(<&str>::try_from(&decoded[0].1["label"]).unwrap(), tooltip);
+        assert!(!bool::try_from(&decoded[0].1["enabled"]).unwrap());
+        assert!(bool::try_from(&decoded[0].1["visible"]).unwrap());
+
+        assert_eq!(decoded[1].0, 2);
+        assert_eq!(
+            <&str>::try_from(&decoded[1].1["type"]).unwrap(),
+            "separator"
+        );
+
+        assert_eq!(decoded[2].0, 3);
+        assert_eq!(
+            <&str>::try_from(&decoded[2].1["label"]).unwrap(),
+            "Open Zinc"
+        );
+        assert!(bool::try_from(&decoded[2].1["enabled"]).unwrap());
+
+        assert_eq!(decoded[3].0, 4);
+        assert_eq!(
+            <&str>::try_from(&decoded[3].1["label"]).unwrap(),
+            "Integrations Settings…"
+        );
+        assert!(bool::try_from(&decoded[3].1["enabled"]).unwrap());
+
+        assert_eq!(decoded[4].0, 5);
+        assert_eq!(
+            <&str>::try_from(&decoded[4].1["type"]).unwrap(),
+            "separator"
+        );
+
+        assert_eq!(decoded[5].0, 6);
+        assert_eq!(
+            <&str>::try_from(&decoded[5].1["label"]).unwrap(),
+            "Quit Zinc"
+        );
+        assert!(bool::try_from(&decoded[5].1["enabled"]).unwrap());
+
+        let (_, (_, _, shallow_children)) = menu.get_layout(0, 0, Vec::new());
+        assert!(shallow_children.is_empty());
+
+        let (_, (single_id, single_props, single_children)) = menu.get_layout(3, -1, Vec::new());
+        assert_eq!(single_id, 3);
+        assert_eq!(
+            <&str>::try_from(&single_props["label"]).unwrap(),
+            "Open Zinc"
+        );
+        assert!(single_children.is_empty());
+
+        let label_prop = menu.get_property(3, "label".to_owned()).unwrap();
+        assert_eq!(<&str>::try_from(&label_prop).unwrap(), "Open Zinc");
+        assert!(menu.get_property(99, "label".to_owned()).is_err());
+
+        let group = menu.get_group_properties(vec![1, 3], vec!["label".to_owned()]);
+        assert_eq!(group.len(), 2);
+        assert_eq!(group[0].1.len(), 1);
+        assert_eq!(group[1].1.len(), 1);
+
+        assert!(!menu.about_to_show(0));
+        assert_eq!(menu.about_to_show_group(vec![0, 1]), (Vec::new(), Vec::new()));
+
+        let sni = linux::StatusNotifierItem {
+            shared: Arc::clone(&state),
+            icon_name: "zinc",
+        };
+        assert_eq!(sni.menu().as_str(), "/MenuBar");
+    }
+
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    #[test]
+    fn linux_dbusmenu_events_enqueue_expected_tray_commands() {
+        use std::sync::atomic::AtomicU32;
+        use zbus::zvariant::OwnedValue;
+
+        let state = Arc::new(SharedTrayState::new(TrayStatus {
+            zotero_port_active: true,
+            word_port_active: true,
+            tooltip: format_tray_tooltip(true, true),
+        }));
+        let menu = linux::DbusMenu {
+            shared: Arc::clone(&state),
+            revision: Arc::new(AtomicU32::new(1)),
+        };
+
+        menu.event(3, "clicked".to_owned(), OwnedValue::from(0i32), 0);
+        menu.event(4, "clicked".to_owned(), OwnedValue::from(0i32), 0);
+        menu.event(6, "clicked".to_owned(), OwnedValue::from(0i32), 0);
+        menu.event(1, "clicked".to_owned(), OwnedValue::from(0i32), 0);
+        menu.event(3, "hovered".to_owned(), OwnedValue::from(0i32), 0);
+
+        assert_eq!(
+            state.drain_commands(),
+            vec![
+                TrayCommand::ShowWindow,
+                TrayCommand::OpenSettings,
+                TrayCommand::Quit,
+            ]
+        );
+
+        let errors = menu.event_group(vec![
+            (4, "clicked".to_owned(), OwnedValue::from(0i32), 1),
+            (6, "clicked".to_owned(), OwnedValue::from(0i32), 2),
+        ]);
+        assert!(errors.is_empty());
+        assert_eq!(
+            state.drain_commands(),
+            vec![TrayCommand::OpenSettings, TrayCommand::Quit]
+        );
     }
 }

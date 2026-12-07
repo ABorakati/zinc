@@ -340,6 +340,9 @@ pub struct AppState {
     pub service_status: ServiceStatus,
     /// Set when a word processor requests an interactive dialog so the desktop window raises itself.
     pub pending_window_activate: bool,
+    /// Dialog ID currently being relayed from a `--serve` daemon still finishing an active
+    /// word-processor transaction on the preferred API port.
+    remote_daemon_dialog_id: Option<String>,
     pub duplicate_groups: Vec<DuplicateGroupUi>,
     /// The set loaded in the Duplicate Merge pane (master, differing fields, choices).
     pub duplicate_merge: Option<DuplicateMergeSession>,
@@ -861,6 +864,7 @@ impl AppState {
                 webdav_url: None,
             },
             pending_window_activate: false,
+            remote_daemon_dialog_id: None,
             duplicate_groups: Vec::new(),
             duplicate_merge: None,
             duplicates_loaded: false,
@@ -3814,7 +3818,18 @@ impl AppState {
         result: Option<Value>,
         cx: &mut Context<Self>,
     ) {
-        if let Err(err) = self.services.answer_integration_dialog(id, secret, result) {
+        let answer_res = if self.remote_daemon_dialog_id.as_deref() == Some(id) {
+            self.remote_daemon_dialog_id = None;
+            zn_services::answer_remote_daemon_dialog(
+                zn_services::configured_api_port(),
+                id,
+                secret,
+                result,
+            )
+        } else {
+            self.services.answer_integration_dialog(id, secret, result)
+        };
+        if let Err(err) = answer_res {
             self.toast(
                 "Word processor dialog failed",
                 Some(err),
@@ -3937,6 +3952,7 @@ impl AppState {
             should_notify = true;
         }
         if let Some(pending_dlg) = self.services.poll_pending_integration_dialog() {
+            self.remote_daemon_dialog_id = None;
             let already_showing = matches!(
                 &self.open_dialog,
                 Some(ActiveDialog::IntegrationDialog(cur)) if cur.id == pending_dlg.id
@@ -3945,6 +3961,29 @@ impl AppState {
                 self.open_dialog = Some(ActiveDialog::IntegrationDialog(pending_dlg));
                 self.pending_window_activate = true;
                 should_notify = true;
+            }
+        } else if !self.is_demo
+            && self.service_status.api_port != 0
+            && self.service_status.api_port != zn_services::configured_api_port()
+        {
+            if let Some(remote_dlg) =
+                zn_services::poll_remote_daemon_dialog(zn_services::configured_api_port())
+            {
+                let already_showing = matches!(
+                    &self.open_dialog,
+                    Some(ActiveDialog::IntegrationDialog(cur)) if cur.id == remote_dlg.id
+                );
+                self.remote_daemon_dialog_id = Some(remote_dlg.id.clone());
+                if !already_showing {
+                    self.open_dialog = Some(ActiveDialog::IntegrationDialog(remote_dlg));
+                    self.pending_window_activate = true;
+                    should_notify = true;
+                }
+            } else {
+                self.services.rebind_api_port_if_needed();
+                if self.refresh_service_status() {
+                    should_notify = true;
+                }
             }
         }
 

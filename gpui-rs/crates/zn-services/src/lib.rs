@@ -97,9 +97,10 @@ pub use word_processor_server::{
 };
 pub use zotero_compat::{
     BackgroundServiceMode, ZOTERO_COMPAT_SETTINGS_FILE, ZoteroCompatSettings, ZoteroPortState,
-    apply_start_at_login, apply_start_at_login_for_exe, classify_port_state,
-    load_zotero_compat_settings, load_zotero_compat_settings_in, request_daemon_handoff,
-    save_zotero_compat_settings, save_zotero_compat_settings_in, settings_file_path,
+    answer_remote_daemon_dialog, apply_start_at_login, apply_start_at_login_for_exe,
+    classify_port_state, load_zotero_compat_settings, load_zotero_compat_settings_in,
+    poll_remote_daemon_dialog, request_daemon_handoff, save_zotero_compat_settings,
+    save_zotero_compat_settings_in, settings_file_path, signal_daemon_handoff,
     spawn_headless_daemon, wake_gui_for_dialog,
 };
 
@@ -423,6 +424,69 @@ impl ServicesManager {
     /// True once a newly launched desktop Zinc instance asked this headless daemon to hand off ports.
     pub fn handoff_requested(&self) -> bool {
         self.ui_selection.handoff_requested()
+    }
+
+    /// Returns `true` when an interactive word-processor integration transaction is currently in
+    /// progress (or has a pending dialog / parked response command), without advancing
+    /// `last_poll_ms` as if a UI had polled.
+    pub fn has_active_integration_transaction(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let slot = api_routes::integration::slot_for(&self.ui_selection);
+            let now = api_routes::integration::now_ms();
+            let mut shared = slot.lock().unwrap_or_else(|e| e.into_inner());
+            shared.state.tick_timeouts(now);
+            shared.state.in_progress()
+                || shared.state.pending_dialog.is_some()
+                || shared.parked.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// If `api_server` is running on an ephemeral fallback port (`port != configured_api_port()`),
+    /// try to bind `configured_api_port()` and swap out the fallback listener once the preferred
+    /// port becomes free (e.g., after a `--serve` daemon finishes its active transaction and exits).
+    pub fn rebind_api_port_if_needed(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.rebind_api_port_to(configured_api_port());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rebind_api_port_to(&mut self, preferred_api: u16) {
+        if preferred_api == 0 {
+            return;
+        }
+        let needs_rebind = self
+            .api_server
+            .as_ref()
+            .is_some_and(|handle| handle.is_running() && handle.port() != preferred_api);
+        if !needs_rebind {
+            return;
+        }
+        if let Ok(new_handle) = ConnectorServerHandle::start_with_shared(
+            ConnectorServerConfig {
+                port: preferred_api,
+                fallback_ephemeral: false,
+                retry_preferred: false,
+                db_path: self.db_path.clone(),
+            },
+            Arc::clone(&self.events),
+            Arc::clone(&self.ui_selection),
+            Arc::clone(&self.sessions),
+        ) {
+            log::info!(
+                "zn-services: reclaimed preferred API port {}",
+                new_handle.port()
+            );
+            if let Some(mut old_handle) = self.api_server.replace(new_handle) {
+                old_handle.stop();
+            }
+        }
     }
 
     /// Optional callback invoked when a word processor requests an interactive dialog while headless.
@@ -1889,5 +1953,50 @@ mod tests {
         assert!(!mgr.status().running);
         assert_eq!(mgr.api_port(), None);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn has_active_integration_transaction_checks_tx_without_bumping_last_poll_ms() {
+        let mgr = ServicesManager::new();
+        let slot = api_routes::integration::slot_for(&mgr.ui_selection);
+        let initial_last_poll = slot.lock().unwrap().state.last_poll_ms;
+        assert!(!mgr.has_active_integration_transaction());
+        assert_eq!(slot.lock().unwrap().state.last_poll_ms, initial_last_poll);
+
+        {
+            let mut shared = slot.lock().unwrap();
+            let now = api_routes::integration::now_ms();
+            shared
+                .state
+                .exec_command("addEditCitation", now)
+                .expect("start integration transaction");
+        }
+        assert!(mgr.has_active_integration_transaction());
+        assert_eq!(slot.lock().unwrap().state.last_poll_ms, initial_last_poll);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rebind_api_port_claims_preferred_port_once_released() {
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("bind blocker");
+        let target_port = blocker.local_addr().expect("local addr").port();
+
+        let mut mgr = ServicesManager::new();
+        let (_conn_port, fallback_api_port) = mgr
+            .start_dual(0, target_port, None)
+            .expect("start dual with blocked api port");
+        assert_ne!(fallback_api_port, target_port);
+
+        // Still busy while blocker is alive.
+        mgr.rebind_api_port_to(target_port);
+        assert_eq!(mgr.api_port(), Some(fallback_api_port));
+
+        // Once released, rebind swaps onto target_port.
+        drop(blocker);
+        mgr.rebind_api_port_to(target_port);
+        assert_eq!(mgr.api_port(), Some(target_port));
+
+        mgr.stop_connector();
     }
 }
