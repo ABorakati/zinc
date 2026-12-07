@@ -135,7 +135,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 	<key>CFBundleIconFile</key>
 	<string>Zinc</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.aborakati.zinc</string>
+	<string>org.zinc.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -148,7 +148,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>io.github.aborakati.zinc</string>
+			<string>org.zinc.app</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>zinc</string>

@@ -66,9 +66,9 @@ Zinc has a built-in connection for AI assistants (an MCP server), so there is no
 
 ### Still your Zotero library
 
-Zinc copies your Zotero data folder without changing it, then keeps in step with a local Zotero or with your zotero.org account. You can switch between the two apps, or use both. It saves from journal sites with Zotero's own translators and works with the official Zotero Connector. Citation keys with automatic `.bib` export (as in Better BibTeX) and your own attachment folder (as in ZotMoov) come built in, so you need neither plugin.
+Zinc copies your Zotero data folder without changing it, then keeps in step with a local Zotero or with your zotero.org account. You can switch between the two apps, or use both. It saves from journal sites with Zotero's own translators and listens on Zotero 10's standard local ports (`23119` and `23116`), so existing Zotero ecosystem tools — the official **Zotero Connector**, the official **LibreOffice Zotero plugin**, **WordCraft**, **Obsidian** plugins, `pyzotero`, Raycast and **Better BibTeX** tools — work unchanged on Windows, Linux and macOS, including when the Zinc window is closed via the optional background daemon or system tray. Citation keys with automatic `.bib` export (as in Better BibTeX) and your own attachment folder (as in ZotMoov) come built in, so you need neither plugin.
 
-Zinc cannot replace Zotero for everyone yet. Zotero plugins have to be rewritten before they run in Zinc, there is no LibreOffice or Google Docs support, and on Linux and macOS the Word add-in and saving with the app closed are still missing. The [feature comparison](#feature-comparison-with-zotero-10) lists every difference.
+Zinc cannot replace Zotero for everyone yet. In-app Zotero XPI plugins have to be rewritten as sandboxed WebAssembly plugins before they run inside Zinc's UI, and on Linux and macOS the dedicated Microsoft Word COM add-in and native-messaging browser connector are Windows only. The [feature comparison](#feature-comparison-with-zotero-10) lists every difference.
 
 ## Contents
 
@@ -153,6 +153,7 @@ Built in, no plugin to install:
 
 ### Around the app
 
+- **Existing Zotero plugins & tools**: listens on Zotero's own ports (`23119` for the official Zotero Connector, Better BibTeX and Zotero 10's read-only Local Web API v3; `23116` for the official LibreOffice Zotero plugin and WordCraft), with automatic port takeover when Zotero closes and an optional **Background daemon** / **System tray** + start-at-login mode across Windows, Linux and macOS ([Existing Zotero plugins & tools](docs/user-guide/zotero-plugins.md)).
 - **Plugins in a sandbox**: install a plugin from a file in Settings > Plugins, switch it on or off, or remove it. Each plugin runs in its own sandbox and can only do what you allowed when you installed it.
 - **Word add-in** with a sidebar and its own MCP server.
 - **Browser connector**: the official Zotero Connector works while Zinc is open, and the Zinc Connector also saves with the app closed, with a save popup and your library in a browser tab.
@@ -242,9 +243,9 @@ Zinc now needs **194 MB** of memory of its own, a quarter of the 791 MB its earl
 | Sync with zotero.org | ✅ | ⚠️ | Items, collections, tags, notes, annotations and files. Your own library and your group libraries (read-only groups never upload). |
 | Sync through a local Zotero | n/a | ✅ | Reads and writes the Zotero data folder. |
 | Word plugin | ✅ | ✅ | Word only, with a sidebar. Same field format as Zotero's plugin, so a document goes back and forth between them. |
-| LibreOffice plugin | ✅ | ❌ | Zotero 10 ships the LibreOffice extension. Not planned for Zinc. |
-| Google Docs | ✅ | ❌ | Zotero 10 handles Google Docs through the browser connector (the install has the integration code); not tested end to end, so unverified. Not planned for Zinc. |
-| Browser connector | ✅ | ✅ | Works with the official connector on port 23119, or with the native-messaging fork, which also opens your library in a browser tab where you can edit it. |
+| LibreOffice plugin | ✅ | ✅ | Works cross-platform with the official LibreOffice Zotero extension and WordCraft over Zotero's standard port 23116, using Zinc's native Add Citation and Document Preferences dialogs. |
+| Google Docs | ✅ | ⚠️ | Zotero Connector integration routes are served on port 23119 with Google Docs origins allowed; end-to-end Google Docs testing is still limited. |
+| Browser connector | ✅ | ✅ | Works cross-platform with the official Zotero Connector on port 23119 (including with the window closed via background daemon / system tray), or on Windows with the native-messaging fork, which also opens your library in a browser tab. |
 | Translators, import and export | ✅ | ✅ | Zotero's own translators, plus faster built-in importers for common formats. |
 | Citation styles | ✅ | ✅ | Any CSL style, in the desktop app and the browser edition. The default engine, citeproc-rs, matched Zotero on all 84 citations and reference lists checked in Word (six styles). Across all 2,867 official styles, 97.8% of test citations and reference lists match Zotero's formatter exactly, and the rest are known mistakes in Zotero's formatter that citeproc-rs does not copy. Zotero's own citeproc-js is a choice in Settings. |
 | Drag citations into other apps | ✅ | ✅ | Drop items on Word, a browser or an email to insert the Quick Copy text; Shift gives a citation instead of a bibliography entry. Windows only in Zinc. |
@@ -256,10 +257,10 @@ Zinc now needs **194 MB** of memory of its own, a quarter of the 791 MB its earl
 | Duplicate detection and merge | ✅ | ✅ | |
 | My Publications | ✅ | ✅ | |
 | Group libraries | ✅ | ⚠️ | Synced through zotero.org: sidebar section, collections, items, tags and adding items. Not yet for group Trash, saved searches or a local-Zotero route. |
-| Plugins and extensions | ✅ | ⚠️ | Zinc has its own sandboxed plugins, installed and removed in Settings. Zotero plugins have to be rewritten for Zinc first. |
-| macOS and Linux | ✅ | ⚠️ | Linux x86-64 (AppImage and tarball) and macOS (disk image). The Word add-in, the closed-app connector, auto-update and the Find Full Text sign-in window are Windows only. For Zotero 10 this is unverified: the install checked here is the Windows build. |
+| Plugins and extensions | ✅ | ⚠️ | External Zotero plugins & tools (Zotero Connector, LibreOffice plugin, WordCraft, Obsidian/pyzotero/Raycast via Local API, BBT clients) work unchanged on ports 23119 & 23116. In-app Zinc plugins use sandboxed WebAssembly; in-app Zotero XPI plugins must be ported. |
+| macOS and Linux | ✅ | ⚠️ | Linux x86-64 (AppImage, `.deb` and tarball) and macOS (disk image). Auto-update, LibreOffice/WordCraft, Zotero Connector, Local Web API v3 and background daemon / system tray work on all three platforms; the Word COM add-in, native-messaging connector and built-in Find Full Text sign-in window are Windows only. |
 | Mobile apps | ✅ | ❌ | Unverified for Zotero 10 (a desktop install cannot show it). Sync through zotero.org and use Zotero's own mobile apps. |
-| Local API for other programs | ✅ | ✅ | Zotero 10: an HTTP API on the Zotero Connector port, off by default (a preference turns it on). Zinc: the core's HTTP API on port 23120 and connector port 23119. |
+| Local API for other programs | ✅ | ✅ | Zotero 10: read-only Local Web API v3 on port 23119 (off by default). Zinc: serves the same Zotero 10 Local Web API v3 (`/api/users/0/...`, `/api/groups/...`) on port 23119 (on by default, toggle in Settings > Integrations) plus Zinc's own HTTP API on port 23120. |
 | MCP server for AI agents | ❌ | ✅ | In the core, and in the Word add-in. No MCP server was found in the Zotero 10 install. |
 
 ## Install
@@ -281,7 +282,7 @@ Download `Zinc-<version>-x86_64.AppImage` (or `Zinc-<version>-linux-x64.tar.gz`)
 
 Download `Zinc-<version>-arm64.dmg` (or `-x64.dmg` for Intel; macOS 13 or later), open it and drag Zinc to Applications. It is not notarised yet, so open it the first time with right-click > **Open**. To update, drag a newer Zinc over it.
 
-On Linux and macOS the Word add-in, the closed-app browser connector, auto-update and the Find Full Text sign-in window are not available yet. The official Zotero Connector works while Zinc is open. All desktop packages are built by `gpui-rs/scripts/package-{windows.ps1,linux.sh,macos.sh}`.
+On Linux and macOS, the Microsoft Word COM add-in, the native-messaging browser connector, and the built-in Find Full Text sign-in window are Windows only. The official Zotero Connector, the official LibreOffice Zotero plugin, WordCraft, Better BibTeX endpoints, Zotero 10's Local Web API v3, auto-update, and the background daemon / system tray all work on Windows, Linux and macOS (see [Existing Zotero plugins & tools](docs/user-guide/zotero-plugins.md)). All desktop packages are built by `gpui-rs/scripts/package-{windows.ps1,linux.sh,macos.sh}`.
 
 ### With an AI agent
 

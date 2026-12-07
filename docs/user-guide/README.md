@@ -24,6 +24,7 @@ How to install and use Zinc. Zinc runs on Windows, Linux and macOS; where a feat
 - [Better BibTeX](better-bibtex.md): keys, exports, auto-export
 - [Import and export](import-export.md)
 - [The Word add-in](word.md): live citations, formatter and speed, delayed updates, Track Changes
+- [Existing Zotero plugins & tools](zotero-plugins.md): Zotero Connector, LibreOffice, WordCraft, Local Web API v3, background service and system tray
 - [Sync](sync.md): local Zotero and zotero.org
 
 ## Agents, settings and upkeep

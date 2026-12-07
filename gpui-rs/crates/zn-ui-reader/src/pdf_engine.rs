@@ -2161,7 +2161,7 @@ fn build_synthetic_demo_pdf(title: &str) -> Vec<u8> {
 
     let demo_refs = [
         "[1] Melloul, E., Lassen, K., Roulin, D., Grass, F., Perinel, J., Adham, M., & Demartines, N. (2022). Guidelines for Perioperative Care for Liver Surgery: Enhanced Recovery After Surgery (ERAS) Society Recommendations. World Journal of Surgery, 46(8), 1849-1870. doi:10.1007/s00268-022-06584-3",
-        "[2] Borakati, A., Vance, E., Chen, M., & Nair, P. (2026). Diagnostic accuracy of foundation models in multi-centre radiology workflows: a systematic review and meta-analysis. The Lancet Digital Health, 8(4), e214-e228. doi:10.1016/S2589-7500(26)00042-1",
+        "[2] Patel, D., Vance, E., Chen, M., & Nair, P. (2026). Diagnostic accuracy of foundation models in multi-centre radiology workflows: a systematic review and meta-analysis. The Lancet Digital Health, 8(4), e214-e228. doi:10.1016/S2589-7500(26)00042-1",
         "[3] McElreath, R. (2024). Statistical Rethinking: A Bayesian Course with Examples in R and Stan. CRC Press, 3rd Edition, Boca Raton, FL.",
         "[4] Brustia, R., Monsel, A., Skurzak, S., Schiffer, E., Carrier, F. M., & Scatton, O. (2022). Guidelines for Perioperative Care for Liver Transplantation: Enhanced Recovery After Surgery (ERAS) Recommendations. Transplantation, 106(3), 552-561. doi:10.1097/TP.0000000000003808",
         "[5] Pollok, J. M., Tinguely, P., Berenguer, M., Niemann, C. U., Raptis, D. A., & Spiro, M. (2023). Enhanced recovery for liver transplantation: recommendations from the 2022 International Liver Transplantation Society consensus conference. The Lancet Gastroenterology & Hepatology, 8(1), 81-94. doi:10.1016/S2468-1253(22)00268-0",

@@ -218,7 +218,7 @@ mod linux {
 
         #[zbus(property)]
         fn id(&self) -> String {
-            "io.github.aborakati.zinc".to_owned()
+            "org.zinc.app".to_owned()
         }
 
         #[zbus(property)]

@@ -204,7 +204,7 @@ impl TempLibraryFixture {
                     "itemType": "journalArticle",
                     "title": "Diagnostic accuracy of foundation models in multi-centre radiology workflows",
                     "creators": [
-                        { "creatorType": "author", "firstName": "Aditya", "lastName": "Borakati" },
+                        { "creatorType": "author", "firstName": "David", "lastName": "Patel" },
                         { "creatorType": "author", "firstName": "Elena", "lastName": "Vance" }
                     ],
                     "publicationTitle": "The Lancet Digital Health",
@@ -215,7 +215,7 @@ impl TempLibraryFixture {
                     "DOI": "10.1016/S2589-7500(26)00042-1",
                     "abstractNote": "Prospective multi-centre evaluation of radiology foundation models across 42 hospitals with site-level calibration.",
                     "language": "en",
-                    "extra": "Citation Key: borakati2026foundation"
+                    "extra": "Citation Key: patel2026foundation"
                 }),
                 vec!["Starred", "Key Paper", "Methodology", "Review"],
                 Some(seed_keys::COL_CLINICAL),
@@ -345,7 +345,7 @@ impl TempLibraryFixture {
                     "itemType": "journalArticle",
                     "title": "Diagnostic accuracy of foundation models in multi-centre radiology workflows",
                     "creators": [
-                        { "creatorType": "author", "firstName": "Aditya", "lastName": "Borakati" }
+                        { "creatorType": "author", "firstName": "David", "lastName": "Patel" }
                     ],
                     "publicationTitle": "The Lancet Digital Health",
                     "date": "2026-04-12",
@@ -418,7 +418,7 @@ impl TempLibraryFixture {
 
         // Seed a Zotero v9 Rich Note with headings, formatting, colors, table, math, citation,
         // PDF annotation back-link, and RTL Arabic/Hebrew blocks.
-        let rich_note_html = r#"<div data-schema-version="9"><h1 dir="rtl">ملخص الدراسة</h1><p>Pooled sensitivity reached <strong>0.93</strong> with <span style="background-color: #ffd400">site calibration</span> and <span style="color: #2b5fa8">key insight</span>.</p><p><span class="highlight" data-annotation="%7B%22attachmentURI%22%3A%22http%3A%2F%2Fzotero.org%2Fusers%2Flocal%2Ftest%2Fitems%2FATT00001%22%2C%22pageLabel%22%3A%222%22%2C%22position%22%3A%7B%22pageIndex%22%3A1%7D%2C%22color%22%3A%22%23ffd400%22%7D">&quot;Prospective multi-centre calibration&quot;</span> <span class="citation" data-citation="%7B%22citationItems%22%3A%5B%7B%22locator%22%3A%222%22%7D%5D%7D">(Borakati, 2026, p. 2)</span></p><table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody><tr><td>Sensitivity</td><td>0.93</td></tr><tr><td>Specificity</td><td>0.89</td></tr></tbody></table><p>Inline <span class="math">$AUC = 0.94$</span> metric.</p><blockquote dir="rtl"><p>ציטוט בעברית מתוך המאמר</p></blockquote></div>"#;
+        let rich_note_html = r#"<div data-schema-version="9"><h1 dir="rtl">ملخص الدراسة</h1><p>Pooled sensitivity reached <strong>0.93</strong> with <span style="background-color: #ffd400">site calibration</span> and <span style="color: #2b5fa8">key insight</span>.</p><p><span class="highlight" data-annotation="%7B%22attachmentURI%22%3A%22http%3A%2F%2Fzotero.org%2Fusers%2Flocal%2Ftest%2Fitems%2FATT00001%22%2C%22pageLabel%22%3A%222%22%2C%22position%22%3A%7B%22pageIndex%22%3A1%7D%2C%22color%22%3A%22%23ffd400%22%7D">&quot;Prospective multi-centre calibration&quot;</span> <span class="citation" data-citation="%7B%22citationItems%22%3A%5B%7B%22locator%22%3A%222%22%7D%5D%7D">(Patel, 2026, p. 2)</span></p><table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody><tr><td>Sensitivity</td><td>0.93</td></tr><tr><td>Specificity</td><td>0.89</td></tr></tbody></table><p>Inline <span class="math">$AUC = 0.94$</span> metric.</p><blockquote dir="rtl"><p>ציטוט בעברית מתוך המאמר</p></blockquote></div>"#;
         let note_map = json!({
             "itemType": "note",
             "parentItem": seed_keys::ITEM_LANCET,
@@ -523,11 +523,11 @@ pub fn seed_large_library(count: usize) -> Result<TempLibraryFixture> {
     ];
     let item_types = ["journalArticle", "conferencePaper", "book", "preprint"];
     let first_names = [
-        "Aditya", "Elena", "Marcus", "Priya", "Jane", "Alan", "Hannah", "Nathan", "Zhiyuan",
+        "David", "Elena", "Marcus", "Priya", "Jane", "Alan", "Hannah", "Nathan", "Zhiyuan",
         "Richard", "Laurenz", "Amira", "Yael", "Satoshi", "Clara", "Omar",
     ];
     let last_names = [
-        "Borakati", "Vance", "Chen", "Nair", "Smith", "Jones", "Lindqvist", "Sobo", "Zhao",
+        "Patel", "Vance", "Chen", "Nair", "Smith", "Jones", "Lindqvist", "Sobo", "Zhao",
         "McElreath", "Madje", "Al-Mansour", "Levi", "Takahashi", "Kowalski", "Farouk",
     ];
     let topics = [

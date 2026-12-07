@@ -764,7 +764,7 @@ fn e2e_workflow_2_zotero_v3_two_way_sync_pull_edit_push_and_conflict_resolution(
         "itemType": "conferencePaper",
         "title": "Locally Authored GPUI Verification Manuscript",
         "creators": [
-            { "creatorType": "author", "firstName": "Aditya", "lastName": "Borakati" }
+            { "creatorType": "author", "firstName": "David", "lastName": "Patel" }
         ],
         "date": "2026-05-10"
     });

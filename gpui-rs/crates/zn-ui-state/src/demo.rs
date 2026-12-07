@@ -33,7 +33,7 @@ pub fn seed_demo_library(db: &dyn SqlBackend, sample_pdf_path: Option<&str>) {
                 "itemType": "journalArticle",
                 "title": "Diagnostic accuracy of foundation models in multi-centre radiology workflows: a systematic review and meta-analysis",
                 "creators": [
-                    { "creatorType": "author", "firstName": "Aditya", "lastName": "Borakati" },
+                    { "creatorType": "author", "firstName": "David", "lastName": "Patel" },
                     { "creatorType": "author", "firstName": "Elena", "lastName": "Vance" },
                     { "creatorType": "author", "firstName": "Marcus", "lastName": "Chen" },
                     { "creatorType": "author", "firstName": "Priya", "lastName": "Nair" }
@@ -47,7 +47,7 @@ pub fn seed_demo_library(db: &dyn SqlBackend, sample_pdf_path: Option<&str>) {
                 "url": "https://doi.org/10.1016/S2589-7500(26)00042-1",
                 "abstractNote": "Background: Vision-language foundation models are increasingly deployed across clinical radiology workflows, yet prospective multi-centre evidence remains fragmented. Methods: We searched MEDLINE, Embase, and Cochrane Central for prospective evaluations comparing foundation models against specialist readers across 42 hospitals. Findings: Pooled sensitivity was 0.93 (95% CI 0.90–0.95) and specificity 0.89 (0.86–0.92), with substantial heterogeneity across external sites. Interpretation: Site-level calibration and structured human-in-the-loop oversight remain essential prior to autonomous deployment.",
                 "language": "en",
-                "extra": "Citation Key: borakati2026foundation"
+                "extra": "Citation Key: patel2026foundation"
             }),
             vec!["Starred", "Key Paper", "Methodology", "Review"],
             Some("COL00001"),

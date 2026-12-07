@@ -8,11 +8,14 @@ First look at the [log](logs-and-reports.md). **Tools > Report a problem...** ga
 - **A migration failed.** The library file is unchanged (the migration runs in one transaction that is rolled back). The message names the backup `library.backup-v<from>-to-v<to>-<time>.sqlite` that was made next to the library first. See [Database and migrations](../developer-guide/database.md).
 - **The first-run screen appears every time.** The saved library path points at a file that is not there, for example on an unplugged drive. The screen says so. Reconnect the drive, or open or import another library ([First run](first-run.md)).
 
-## The browser connector says Zotero is not running
+## The browser connector or a Zotero plugin says Zotero is not running
 
-The app answers the Zotero connector on port 23119, but only while the real Zotero is not running, because Zotero holds that port itself. The app retries every 30 seconds. Quit Zotero. On Windows you can also use the native-messaging connector host, which does not need either program running ([Adding items](adding-items.md)).
+Zinc answers the official Zotero Connector, Better BibTeX tools and the Zotero 10 Local Web API on port **23119**, and the official LibreOffice Zotero plugin and WordCraft on port **23116**.
 
-The Better BibTeX endpoints are also served on 23119, so they have the same limit ([Better BibTeX](better-bibtex.md)).
+- **Check live status:** Open **Settings > Integrations** and check **Live Zotero Port Status**. Make sure the matching port toggle is turned on and shows **Active**.
+- **Zotero is already open:** Only one app can hold port 23119 or 23116 at a time. When Zotero holds a port, Settings shows **Port busy**; quit Zotero and Zinc takes over automatically within a second.
+- **Zinc was closed:** By default, closing the window stops the local ports. Set **Settings > Integrations > When Zinc closes** to **Background daemon** or **System tray** (and optionally enable **Start background service at login**) so plugins keep working with the window closed. See [Existing Zotero plugins & tools](zotero-plugins.md).
+- On Windows you can also use the native-messaging Zinc Connector, which does not need either program running ([Adding items](adding-items.md)).
 
 ## Port 23120 is busy
 
@@ -72,6 +75,6 @@ The Word add-in and the Word MCP server are Windows only.
 
 **Can I use it on macOS or Linux?** Yes. There is a Linux x64 AppImage and a macOS disk image for Apple Silicon (macOS 13 or later). See [Install](install.md). The Word add-in and the Zinc browser connector's helper are Windows only. Auto-update works on all three systems.
 
-**Can I use it with the official Zotero Connector?** The app implements the connector protocol on port 23119, so the official connector can talk to it while Zotero is closed. On Windows the dedicated Zinc connector also works with neither program running ([Adding items](adding-items.md)).
+**Can I use it with the official Zotero Connector or other Zotero plugins?** Yes. Zinc listens on Zotero's own local ports (`23119` for the official Zotero Connector, Better BibTeX tools and Zotero 10 Local Web API v3; `23116` for the official LibreOffice Zotero plugin and WordCraft) on Windows, Linux and macOS, with an optional background daemon or system tray so they keep working when the window is closed. See [Existing Zotero plugins & tools](zotero-plugins.md). On Windows the dedicated Zinc Connector also works without a background service ([Adding items](adding-items.md)).
 
 **How do I report a bug?** [Logs and Report a problem](logs-and-reports.md).

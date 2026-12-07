@@ -412,7 +412,7 @@ impl DocumentIntelligence {
                             detect_numeric_citations(page_index, &seg, &mut page_citations);
                         }
 
-                        // 2. Author-year inline citations: (Smith et al., 2020), (Borakati & Vance, 2026)
+                        // 2. Author-year inline citations: (Smith et al., 2020), (Patel & Vance, 2026)
                         if !in_bib_region && !normalized_ay.is_empty() {
                             detect_author_year_citations(
                                 page_index,
@@ -1061,7 +1061,7 @@ fn detect_author_year_citations(
             continue;
         }
 
-        // Case B: Narrative citation like "Smith et al. (2020)" or "Borakati & Vance (2026)"
+        // Case B: Narrative citation like "Smith et al. (2020)" or "Patel & Vance (2026)"
         if is_pure_year_parenthetical(inner) && open > 0 {
             let prefix = &text[..open];
             let tokens = tokenize_with_offsets(prefix);
@@ -2610,18 +2610,18 @@ mod tests {
             2,
             0.12,
             0.25,
-            &["Also", "(Borakati", "&", "Vance,", "2026)", "and", "(Smith,", "2019)."],
+            &["Also", "(Patel", "&", "Vance,", "2026)", "and", "(Smith,", "2019)."],
         ));
         p0.extend(make_line_words(
             3,
             0.12,
             0.30,
-            &["Combined", "(Smith", "et", "al.,", "2020;", "Borakati", "&", "Vance,", "2026)."],
+            &["Combined", "(Smith", "et", "al.,", "2020;", "Patel", "&", "Vance,", "2026)."],
         ));
 
         let ay_index = vec![
             (1, "smith".to_owned(), Some("2020".to_owned())),
-            (2, "borakati".to_owned(), Some("2026".to_owned())),
+            (2, "patel".to_owned(), Some("2026".to_owned())),
         ];
         let doc = make_doc(vec![p0]);
         let intel = DocumentIntelligence::analyze(&doc, &ay_index);
@@ -2630,7 +2630,7 @@ mod tests {
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].raw_text, "(Smith et al., 2020)");
         assert_eq!(hits[0].ref_indices, vec![1]);
-        assert_eq!(hits[1].raw_text, "(Borakati & Vance, 2026)");
+        assert_eq!(hits[1].raw_text, "(Patel & Vance, 2026)");
         assert_eq!(hits[1].ref_indices, vec![2]);
         assert_eq!(hits[2].ref_indices, vec![1, 2]);
     }

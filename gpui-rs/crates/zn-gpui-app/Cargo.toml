@@ -68,7 +68,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSButt
 [package.metadata.packager]
 name = "zinc"
 product-name = "Zinc"
-identifier = "io.github.aborakati.zinc"
+identifier = "org.zinc.app"
 description = "A fast, modern, Zotero-compatible reference manager"
 long-description = "Zinc is a pure-Rust, Zotero-compatible reference manager built on Zed's GPUI. It reads and writes your Zotero library, formats citations with citeproc-js, renders PDFs natively, and supports sandboxed WebAssembly plugins."
 homepage = "https://aborakati.github.io/zinc/"

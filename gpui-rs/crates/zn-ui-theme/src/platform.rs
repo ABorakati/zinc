@@ -500,12 +500,20 @@ fn collect_vendor_search_roots(
         // macOS `.app` bundle (`Contents/MacOS/zinc-gpui` -> `Contents/Resources/vendor`)
         if let Some(parent) = dir.parent() {
             push_unique(&mut roots, parent.join("Resources").join("vendor"));
-            // Linux FHS install (`/usr/bin/zinc-gpui` -> `/usr/share/zinc/vendor`)
+            // Linux FHS install (`/usr/bin/zinc-gpui` -> `/usr/share/zinc/vendor` or `/usr/share/zinc-gpui/vendor`)
             push_unique(
                 &mut roots,
                 parent.join("share").join("zinc").join("vendor"),
             );
-            // cargo-packager Linux `.deb` / AppImage resource layout (`/usr/lib/zinc/vendor` or `/usr/lib/Zinc/vendor`)
+            push_unique(
+                &mut roots,
+                parent.join("share").join("zinc-gpui").join("vendor"),
+            );
+            // cargo-packager Linux `.deb` / AppImage resource layout (`/usr/lib/zinc-gpui/vendor`, `/usr/lib/zinc/vendor`, or `/usr/lib/Zinc/vendor`)
+            push_unique(
+                &mut roots,
+                parent.join("lib").join("zinc-gpui").join("vendor"),
+            );
             push_unique(&mut roots, parent.join("lib").join("zinc").join("vendor"));
             push_unique(&mut roots, parent.join("lib").join("Zinc").join("vendor"));
         }
@@ -705,6 +713,12 @@ mod tests {
                 .join("zinc")
                 .join("vendor")
         );
+        assert!(roots.contains(
+            &PathBuf::from("/opt/Zinc.app/Contents")
+                .join("lib")
+                .join("zinc-gpui")
+                .join("vendor")
+        ));
         assert!(roots.contains(&PathBuf::from("/repo/gpui-rs/dist/zinc/vendor")));
         assert!(roots.contains(&PathBuf::from("/work/vendor")));
 

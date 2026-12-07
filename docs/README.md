@@ -1,6 +1,6 @@
 # Zinc documentation
 
-Zinc is a native, Zotero-compatible reference manager for Windows, Linux and macOS. It opens a Zotero library, reads PDFs, adds items from the web, and cites into Word.
+Zinc is a native, Zotero-compatible reference manager for Windows, Linux and macOS. It opens a Zotero library, reads PDFs, adds items from the web, cites into Word, LibreOffice and WordCraft, and works with existing Zotero plugins over Zotero's own local ports.
 
 These pages are plain Markdown. Browse `docs/` on GitHub, or run the documentation site locally (see [Viewing these docs](#viewing-these-docs)).
 
@@ -11,7 +11,7 @@ These pages are plain Markdown. Browse `docs/` on GitHub, or run the documentati
 | Install the app | [Install](user-guide/install.md), then [First run](user-guide/first-run.md) |
 | Learn the library | [Library basics](user-guide/library.md), [Adding items](user-guide/adding-items.md) |
 | Read and annotate PDFs | [The PDF reader](user-guide/reader.md) |
-| Cite in Word or export references | [Citations](user-guide/citations.md), [Word add-in](user-guide/word.md), [Better BibTeX](user-guide/better-bibtex.md) |
+| Cite in Word, LibreOffice, WordCraft or export references | [Citations](user-guide/citations.md), [Word add-in](user-guide/word.md), [Existing Zotero plugins & tools](user-guide/zotero-plugins.md), [Better BibTeX](user-guide/better-bibtex.md) |
 | Sync with Zotero | [Sync](user-guide/sync.md) |
 | Let an AI agent use your library | [MCP for AI agents](user-guide/mcp.md) |
 | Fix a problem | [Troubleshooting and FAQ](user-guide/troubleshooting.md) |
@@ -35,5 +35,5 @@ These pages are plain Markdown. Browse `docs/` on GitHub, or run the documentati
 - Link to other pages with relative links such as `[Sync](sync.md#files)`. Do not link outside `docs/`.
 - Put screenshots in `docs/screenshots/` and embed them with a relative path, for example `![Library](../screenshots/library-cards-light.png)`.
 - Diagrams are Mermaid fences.
-- A new page also needs an entry in the sidebar list in `website/astro.config.mjs`.
+- A new page also needs an entry in the sidebar list in `website/plugins/docs-nav.mjs`.
 - The site's home, Features, Compare and Download pages (`website/src/pages/`) read their benchmark tables, feature lists and comparison grid from the repository README at build time (`website/src/lib/readme.ts`). Edit the README, not the pages, to change those; keep its headings, since the pages look them up by name.

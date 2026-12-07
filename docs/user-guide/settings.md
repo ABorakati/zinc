@@ -4,7 +4,7 @@ Open Settings with **Ctrl+,** or the **Settings...** entry in the Tools menu (th
 
 Most changes apply as soon as you make them; there is no Save button except where a row has its own (the citation key formula, the Unpaywall email). Defaults below are what a fresh install uses.
 
-Some rows exist but are marked as not available yet: **Update feeds automatically** (Files and folders), **Sync automatically** (Sync) and **LibreOffice and Google Docs** (Integrations).
+Some rows exist but are marked as not available yet: **Update feeds automatically** (Files and folders) and **Sync automatically** (Sync).
 
 Where settings are stored:
 
@@ -13,6 +13,7 @@ Where settings are stored:
 | Window and interface choices (Appearance, the library layout, General, Reader, updates, the Locate address, the Experimental and Plugins switches) | `ui-state.json` in the settings folder (see [Folders](first-run.md#folders)). **System** shows the exact path. |
 | Plugins' own settings and data | the plugins folder (see [Plugins](plugins.md#where-plugins-live)) |
 | Reading view typography | `reading-settings.json` next to `ui-state.json` |
+| Zotero port compatibility & background service | `zotero-compat.json` next to `ui-state.json` |
 | Quick Copy style | `cite-settings.json` next to the library database |
 | Attachment storage and the Zotero data folder | `zotero-next.config.json` next to the library database |
 | Better BibTeX | the library database (this computer only) |
@@ -227,13 +228,19 @@ Where the library, Zotero's data and the attachments live. The storage rows are 
 
 ## Integrations
 
-Word, and saving from your browser. Both are Windows only and are installed per user. On Linux and macOS, save from your browser with the official Zotero Connector (see [Adding items](adding-items.md#the-browser-connector)).
+Zotero port compatibility, background service, word processors, browser connectors and AI tools (MCP). See [Existing Zotero plugins & tools](zotero-plugins.md), [Word add-in](word.md), [Adding items](adding-items.md#the-browser-connector) and [MCP for AI agents](mcp.md).
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
-| Microsoft Word add-in | A Zinc sidebar in Word: search, insert citations and a bibliography (Zotero-compatible). Searching your library works without the app open. Citations are formatted by Zinc, with the formatter chosen under Cite, so the add-in starts Zinc when it needs it. Buttons: **Install Microsoft Word add-in**, then **Reinstall** and **Uninstall**. Close Word first. See [Word add-in](word.md). | Installed if you kept the installer's Word component |
-| LibreOffice and Google Docs | Cite-while-you-write for LibreOffice and Google Docs. Not available yet. | |
-| Browser connector (Edge / Chrome) | Save papers and PDFs from Edge or Chrome into this library, even when the app is closed. **Install browser connector** installs the helper and opens the browser's extensions page; you then turn on Developer mode and choose Load unpacked yourself. Afterwards: **Add to Edge...** / **Add to Chrome...** and **Uninstall**. See [Adding items](adding-items.md). | |
+| Live Zotero Port Status | Shows whether Zinc is currently serving **Zotero HTTP Port (23119)** and **Word Processor Port (23116)** (*Active*, *Port busy* when Zotero holds it, *Starting…* or *Off*). | Live status |
+| Use Zotero's HTTP port (23119) | Answer the official Zotero Connector, Better BibTeX tools and Zotero 10 integrations on `127.0.0.1:23119`. Automatically takes over once Zotero closes. | On |
+| Enable Zotero 10 Local API (`/api/users/0`) | Serve Zotero 10's read-only Local Web API v3 on port 23119 (and 23120) for Obsidian, `pyzotero`, Raycast and third-party tools. When active, shows `http://127.0.0.1:23119/api/users/0/items` with a **Copy URL** button. | On |
+| Use Zotero's Word Processor port (23116) | Let the official LibreOffice Zotero plugin and WordCraft insert and refresh citations directly from Zinc on Windows, Linux and macOS. | On |
+| When Zinc closes | Choose whether closing the window stops Zinc completely, hands off to a tiny **Background daemon**, or minimizes to the **System tray**. | **Quit completely**, Background daemon, System tray |
+| Start background service at login | Automatically start Zinc in the background when you sign in so Zotero plugins work before you open the window. | Off |
+| Microsoft Word add-in | Windows only. A Zinc sidebar in Word: search, insert citations and a bibliography (Zotero-compatible). Buttons: **Install Microsoft Word add-in**, then **Reinstall** and **Uninstall**. Close Word first. Also displays live LibreOffice & WordCraft port status. See [Word add-in](word.md). | Installed if you kept the installer's Word component |
+| Browser connector (Edge / Chrome) | Windows only for the native-messaging helper (saves pages with the app closed and opens your library in a browser tab). **Install browser connector** installs the helper and opens the extensions page. On Windows, Linux and macOS the official Zotero Connector also works over port 23119. See [Adding items](adding-items.md#the-browser-connector). | |
+| AI Tools (MCP server) | Shows the HTTP (`http://127.0.0.1:23120/mcp`) and stdio (`zinc-gpui --mcp-stdio`) MCP endpoints with one-click setup for Claude Desktop, Claude Code, ChatGPT, Codex, Antigravity and Pi. See [MCP for AI agents](mcp.md). | |
 
 ## Experimental
 
@@ -255,11 +262,11 @@ The core connection, saved interface state and about.
 | Saved interface state | The file where panel sizes, theme and other window choices are kept, with **Show in folder**. | `ui-state.json` |
 | Reset pane sizes (button: **Reset**) | Widths of the sidebar, item list and item pane. | |
 | Reset the interface (button: **Reset...**) | Back to the default look and layout: panel sizes, theme, font, text size and Settings choices. Asks first. Your library is not touched. | |
-| Runtime | The Bun version and platform the window runs on. | |
+| Runtime | The native Zinc build and operating system platform. | |
 
 ### Updates
 
-Settings under System > Updates. See [Updates](updates.md). Updating in the app is Windows only; on Linux and macOS you download a newer release by hand and the updater does not start.
+Settings under System > Updates. See [Updates](updates.md). Auto-updates work on Windows, Linux (AppImage) and macOS (Zinc.app in a writable folder).
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |

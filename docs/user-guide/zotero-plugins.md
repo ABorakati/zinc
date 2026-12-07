@@ -1,0 +1,120 @@
+# Existing Zotero plugins & tools
+
+Zinc listens on the same local ports that Zotero 10 uses, so existing Zotero browser extensions, word-processor plugins, citation scripts and note-taking integrations can connect to Zinc unchanged — on Windows, Linux and macOS.
+
+You do not need to install separate Zinc-only versions of these tools. Close Zotero, open Zinc (or leave Zinc's background service running), and your existing Zotero tools talk to your Zinc library automatically.
+
+## What works over Zotero's ports
+
+Zinc serves two standard Zotero loopback ports on your computer (`127.0.0.1`, never reachable from the network):
+
+| Port | What connects to it | What you can do |
+| --- | --- | --- |
+| **23119** (HTTP) | **Official Zotero Connector** (Chrome, Edge, Firefox, Safari) | Save articles, PDFs and snapshots straight into your selected Zinc collection, and use connector-based document integrations. |
+| **23119** (HTTP) | **Zotero 10 Local Web API tools** (`/api/users/0/...`, `/api/groups/...`) | Read items, collections, tags, saved searches, BibTeX/CSL JSON exports, PDFs and full text from **Obsidian Zotero Integration / ZotLit**, `pyzotero(local=True)`, Raycast/Alfred extensions, Pandoc/LaTeX scripts and third-party Zotero MCP servers. |
+| **23119** (HTTP) | **Better BibTeX tools** (`/better-bibtex/...`) | Pull `.bib`/CSL exports, query JSON-RPC and format citations from Pandoc filters, Obsidian, VS Code, Emacs, Vim and Typst. See [Better BibTeX](better-bibtex.md). |
+| **23116** (TCP) | **Official LibreOffice Zotero plugin** & **WordCraft** | Insert and edit citations, insert and refresh bibliographies, change document citation styles and unlink citations using Zinc's native dialogs. |
+
+**What does not run on these ports:** Zotero `.xpi` extensions that load inside Zotero's own application window cannot run directly in Zinc. For in-app extensions, Zinc uses sandboxed [Plugins](plugins.md) instead — and two of the most common Zotero plugins, [Better BibTeX](better-bibtex.md) and [ZotMoov attachment storage](zotmoov-storage.md), are already built in.
+
+## Running side by side with Zotero
+
+Only one program on your computer can listen on port 23119 or 23116 at a time.
+
+- **Zotero closed:** Zinc claims both ports when it starts and shows **Active on :23119** and **Active on :23116** in **Settings > Integrations**.
+- **Zotero already open:** Zinc still starts normally without errors, shows **Port 23119 busy** or **Port 23116 busy** in **Settings > Integrations**, and leaves the ports to Zotero while Zotero is open.
+- **Automatic takeover:** As soon as you close Zotero, Zinc detects that the ports are free within a second and takes over automatically — no restart needed.
+
+If you want to keep Zotero handling your plugins while using Zinc at the same time, switch off **Use Zotero's HTTP port (23119)** or **Use Zotero's Word Processor port (23116)** in **Settings > Integrations**.
+
+## Settings > Integrations
+
+Open **Settings** (**Ctrl+,**) > **Integrations** to see live port status and control how Zinc answers Zotero tools:
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| **Live Zotero Port Status** | — | Live badges for **Zotero HTTP Port (23119)** and **Word Processor Port (23116)**: *Active*, *Port busy* (with guidance when Zotero holds it), *Starting…* or *Off*. |
+| **Use Zotero's HTTP port (23119)** | On | Answers the official Zotero Connector, Better BibTeX tools and Zotero 10 integrations on `127.0.0.1:23119`. |
+| **Enable Zotero 10 Local API (`/api/users/0`)** | On | Serves Zotero 10's read-only Local Web API v3 on port 23119 (and on Zinc's local API port 23120). When active, shows `http://127.0.0.1:23119/api/users/0/items` with a **Copy URL** button. |
+| **Use Zotero's Word Processor port (23116)** | On | Lets the official LibreOffice Zotero plugin and WordCraft insert and refresh citations directly from Zinc. |
+| **When Zinc closes** | Quit completely | Chooses whether closing the window stops Zinc completely, hands off to a tiny **Background daemon**, or keeps Zinc in the **System tray**. |
+| **Start background service at login** | Off | Automatically starts Zinc's background service when you sign in so Zotero plugins work before you open the window. |
+
+## Keeping plugins working when the window is closed
+
+By default, closing Zinc stops its local ports. Under **Settings > Integrations > When Zinc closes**, you can keep your Zotero plugins working even with the main window closed:
+
+- **Quit completely** (default): Closes Zinc and frees ports 23119 and 23116 immediately.
+- **Background daemon**: Closes the desktop window and keeps a lightweight headless service running in the background. Browser saves, Local API reads, Better BibTeX exports and word-processor refreshes keep working without a window on screen. If LibreOffice or WordCraft asks for a citation picker or Document Preferences dialog, Zinc automatically opens its window to show the dialog and returns your choice to the document. Reopening Zinc takes the ports back from the daemon cleanly (waiting for any in-progress citation update to finish first).
+- **System tray**: Keeps Zinc tucked in your taskbar tray (Windows), menu bar (macOS) or desktop panel tray (Linux GNOME, KDE and COSMIC) for instant reopening and interactive citation dialogs. Hovering the tray icon shows which ports are active; its menu offers **Show Zinc**, **Integrations Settings** and **Quit**.
+
+Turn on **Start background service at login** to launch your chosen background mode automatically when you sign in to your computer:
+
+- With **System tray** selected, Zinc starts into the tray at login.
+- With **Background daemon** (or **Quit completely**) selected, Zinc starts the headless background service at login.
+
+## LibreOffice Writer and WordCraft
+
+Both the official **LibreOffice Zotero plugin** and **WordCraft** communicate with Zotero over TCP port `23116`. Because Zinc implements that protocol directly, they work on Windows, Linux and macOS with no custom Zinc extension to install.
+
+### Setup
+
+1. Install or keep the official **Zotero LibreOffice Integration** extension in LibreOffice Writer (or use **WordCraft** with its built-in Zotero support).
+2. Close Zotero if it is running.
+3. Start Zinc (or enable its background service) and confirm **Word Processor Port (23116)** shows **Active on :23116** in **Settings > Integrations**.
+
+### Using it
+
+Click any Zotero toolbar action in LibreOffice Writer or WordCraft:
+
+- **Add/Edit Citation:** Opens Zinc's native **Add Citation** dialog. Search your library by title, author, year or citation key, pick one or more references, and press **Insert Citation**.
+- **Document Preferences:** Opens Zinc's native **Document Preferences** dialog to pick a CSL citation style (APA, Vancouver, IEEE, Chicago, Nature and any installed style), choose a language, pick **Footnotes** or **Endnotes** for note styles, and toggle automatic citation updates.
+- **Add/Edit Bibliography**, **Refresh**, **Unlink Citations (Remove Codes)** and **Add Note:** Run directly against your document.
+
+Citations use the same Zotero field format and the citation formatter you chose under **Settings > Cite** ([Formatting mode](citations.md#formatting-mode)), so documents move cleanly back and forth between Zinc and Zotero.
+
+For Microsoft Word on Windows, see [The Word add-in](word.md) for Zinc's dedicated Word sidebar and Word MCP server.
+
+## Browser connectors
+
+The official **Zotero Connector** works in Chrome, Edge, Firefox and Safari on Windows, Linux and macOS via port `23119`. Click the Zotero save button on any journal article, book page or search results list, and it saves metadata, PDFs and snapshots directly into your Zinc library (into whichever collection is currently selected).
+
+On Windows, you can also use the dedicated **Zinc Connector** native-messaging extension, which adds a save popup and opens your library in a browser tab without running a background service. See [Adding items](adding-items.md#the-browser-connector).
+
+## Zotero 10 Local Web API tools (Obsidian, pyzotero, Raycast)
+
+When **Enable Zotero 10 Local API (`/api/users/0`)** is on, Zinc answers read-only Zotero Web API v3 requests at `http://127.0.0.1:23119/api/users/0/...` (and `/api/groups/...` for synced group libraries).
+
+Examples of tools that work with this endpoint:
+
+- **Obsidian** plugins such as Zotero Integration and ZotLit (configured for Zotero's local API or Better BibTeX on port 23119)
+- **Python scripts** using `pyzotero`:
+
+```python
+from pyzotero import zotero
+zot = zotero.Zotero(0, "user", local=True)
+items = zot.top(limit=10)
+```
+
+- **Command-line checks** with `curl`:
+
+```bash
+curl "http://127.0.0.1:23119/api/users/0/items/top?limit=5"
+curl "http://127.0.0.1:23119/api/users/0/items?format=bibtex&limit=10"
+```
+
+- **Raycast, Alfred and third-party Zotero MCP servers** that query Zotero's local API on port 23119.
+
+### Read-only and loopback-only by design
+
+- **Read-only:** Only `GET` and `HEAD` requests are accepted; write methods (`POST`, `PUT`, `PATCH`, `DELETE`) return HTTP 405. Use Zinc's [MCP server](mcp.md) if you want an AI assistant to organise collections, tags or fields.
+- **Local only:** Zinc accepts only loopback `Host` headers (`127.0.0.1`, `localhost`, `[::1]`) and blocks ordinary web pages from reading your library. Browser extensions and local desktop apps work normally.
+
+## Troubleshooting
+
+- **A plugin says "Zotero is not running".** Open **Settings > Integrations** and check **Live Zotero Port Status**. Make sure the matching port toggle is turned on and shows **Active**. If you closed Zinc, set **When Zinc closes** to **Background daemon** or **System tray**.
+- **Badge shows "Port 23119 busy" or "Port 23116 busy".** Zotero (or another application) is currently holding that port. Close Zotero; Zinc takes over automatically within a second.
+- **Local API returns HTTP 403.** Turn on **Enable Zotero 10 Local API (`/api/users/0`)** under **Settings > Integrations**, or make sure your tool is not sending a web-page `Origin` header.
+- **LibreOffice dialog did not pop to the front.** When running in **Background daemon** mode, Zinc opens a window automatically to display the picker. If your desktop focus-stealing prevention keeps it behind LibreOffice, switch to the Zinc window or use **System tray** mode.
+
+For technical details on routes, headers, wire framing and CLI flags, see [Zotero port compatibility & background daemon](../developer-guide/zotero-port-compat.md).

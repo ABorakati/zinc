@@ -2376,7 +2376,7 @@ mod tests {
                 "key": "MAST0001",
                 "itemType": "journalArticle",
                 "title": "Short title",
-                "creators": [{ "creatorType": "author", "firstName": "A.", "lastName": "Borakati" }],
+                "creators": [{ "creatorType": "author", "firstName": "D.", "lastName": "Patel" }],
                 "date": "2024",
                 "DOI": "10.1000/merge-test",
                 "volume": "10",
@@ -2400,7 +2400,7 @@ mod tests {
                 "key": "DUPL0002",
                 "itemType": "journalArticle",
                 "title": "Comprehensive Title for Machine Learning in Surgery",
-                "creators": [{ "creatorType": "author", "firstName": "Aditya", "lastName": "Borakati" }],
+                "creators": [{ "creatorType": "author", "firstName": "David", "lastName": "Patel" }],
                 "date": "2024-03-15",
                 "DOI": "10.1000/merge-test",
                 "abstractNote": "Detailed abstract from second duplicate.",
@@ -2438,7 +2438,7 @@ mod tests {
                 "key": "DUPL0003",
                 "itemType": "preprint",
                 "title": "Preprint Title",
-                "creators": [{ "creatorType": "author", "firstName": "Aditya", "lastName": "Borakati" }],
+                "creators": [{ "creatorType": "author", "firstName": "David", "lastName": "Patel" }],
                 "DOI": "10.1000/merge-test",
                 "tags": [{ "tag": "preprint-tag" }],
                 "dateAdded": "2024-03-01T00:00:00Z"
@@ -2535,7 +2535,7 @@ mod tests {
         // creators chosen from DUPL0002 replace the master's
         assert_eq!(
             merged.data["creators"],
-            json!([{ "creatorType": "author", "firstName": "Aditya", "lastName": "Borakati" }])
+            json!([{ "creatorType": "author", "firstName": "David", "lastName": "Patel" }])
         );
         // dc:replaces holds the merged items' library URIs: http://zotero.org/users/local/<8 chars>/items/<KEY>
         let uri_ok = |uri: &str, key: &str| -> bool {

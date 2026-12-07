@@ -2,11 +2,7 @@
 
 The core serves a local HTTP API for the app's UI, the Word sidebar and add-in, the browser connector, and MCP clients. This page is an overview. It lists the route groups so you can find the code; it does not repeat every request and response shape.
 
-The source of truth is `core/src/api.ts` (the router) and `core/src/api-types.ts` (the contract: routes, request bodies and response types). Each feature module documents its own routes in a comment at the top of its `api.ts`.
-
-## The server
-
-`core/src/server.ts` wraps the router in `Bun.serve`. In the app the server is started by `gpui-ui/src/core.ts`, on `127.0.0.1:23120` in the packaged app (see [Architecture](architecture.md) for the other ports). It can also run on its own:
+The pure-Rust desktop app serves this API in-process via `zn-services::connector_server` (`tiny_http`) on `127.0.0.1:23120` (plus Zotero's ports `23119` and `23116`; see [Architecture](architecture.md) and [Zotero port compatibility & background daemon](zotero-port-compat.md)). The legacy TypeScript/Bun server (`core/src/server.ts`, `core/src/api.ts`, `core/src/api-types.ts`) remains in the repository as a reference and test server:
 
 ```
 bun core/src/server.ts --db <library copy> [--port 23120] [--host 127.0.0.1] [--mount /prefix/=<dir> ...]
@@ -84,17 +80,21 @@ Each request gets a new `seq`, and `GET /api/ui/selection` returns the latest as
 
 The Word add-in has a separate MCP server on port 23125; it is not part of the core.
 
-## The Zotero port: 23119
+## Zotero ports: 23119 (HTTP) & 23116 (Word Processor TCP)
 
-`core/src/zport/index.ts` runs a second server on `127.0.0.1:23119`, where the Zotero Connector extension and word-processor plugins expect Zotero. Zinc answers only while the port is free (Zotero itself not running). Route files register their routes with `registerZRoute(method, path, handler)` from `core/src/zport/routes.ts`. Every response gets Zotero's CORS headers and `X-Zotero-Version: 7.0.0`; an unknown path answers `404 No endpoint found`.
+`zn-services::connector_server` binds `127.0.0.1:23119` (`DEFAULT_CONNECTOR_PORT`), where the official Zotero Connector extension, Better BibTeX clients and Zotero 10 Local Web API v3 tools expect Zotero. If another process (such as Zotero) holds 23119, Zinc falls back to an ephemeral port and retries every 250 ms until 23119 is free. Every Zotero-compatible response carries `X-Zotero-Version: 10.0.0` (and Local Web API v3 routes also carry `Zotero-API-Version: 3`, `Last-Modified-Version` and `Total-Results`); unknown paths answer `404`.
 
-| Path | Module | What |
+| Path | Implementation | What |
 | --- | --- | --- |
-| `/connector/ping`, `getSelectedCollection`, `saveItems`, `saveSnapshot`, `saveSingleFile`, `saveAttachment`, `saveStandaloneAttachment`, `getRecognizedItem`, `hasAttachmentResolvers`, `saveAttachmentFromResolver`, `updateSession`, `delaySync`, `import`, `installStyle`, `getClientHostnames`, `proxies` | `core/src/connector/handlers.ts` (registered by `zport/connector.ts`) | The browser connector protocol, after Zotero's `server_connector.js`. The connector API version is 3 |
-| `/connector/document/execCommand`, `/connector/document/respond`, `/zotero-next/integration/dialogs` | `core/src/zport/integration.ts` | Word-processor integration |
-| `/better-bibtex/cayw`, `/better-bibtex/json-rpc`, `/better-bibtex/export/item`, `/better-bibtex/export` | `core/src/bbt/http.ts` | Better BibTeX endpoints (cite-as-you-write, JSON-RPC, pull exports). They refuse browser requests (any http or https `Origin`, or a non-loopback `Host`) |
+| `/connector/ping`, `getSelectedCollection`, `saveItems`, `saveSnapshot`, `saveSingleFile`, `saveAttachment`, `saveStandaloneAttachment`, `getRecognizedItem`, `hasAttachmentResolvers`, `saveAttachmentFromResolver`, `updateSession`, `delaySync`, `import`, `installStyle`, `getClientHostnames`, `proxies` | `core/native/crates/zn-connector`, `zn-services/src/connector_server.rs` | Official Zotero Connector protocol (Connector API version 3) |
+| `/connector/document/execCommand`, `/connector/document/respond`, `/zotero-next/integration/dialogs` | `core/native/crates/zn-zport/src/integration.rs`, `zn-services/src/api_routes/integration.rs` | Word-processor HTTP integration and GPUI dialog relay queue |
+| `/better-bibtex/cayw`, `/better-bibtex/json-rpc`, `/better-bibtex/export/item`, `/better-bibtex/export` | `core/native/crates/zn-zport/src/bbt_rpc.rs`, `zn-services/src/connector_server.rs` | Better BibTeX endpoints (cite-as-you-write, JSON-RPC, pull exports). Refuses browser web origins and non-loopback `Host` headers |
+| `/api/users/:uid/*`, `/api/groups`, `/api/groups/:gid/*` | `gpui-rs/crates/zn-services/src/api_routes/zotero_local_api.rs` | Read-only (`GET`/`HEAD`) Zotero 10 Local Web API v3 (also served on port 23120). Controlled by Settings > Integrations > Enable Zotero 10 Local API |
+| `/api/internal/role`, `/api/internal/handoff` | `gpui-rs/crates/zn-services/src/connector_server.rs` | Loopback-only (`Origin`-rejected) handoff endpoints on port 23120 between `zinc-gpui --serve` and the interactive GUI |
 
-The browser-connector host (`connector-host/`) runs the same `connectorRoutes` handlers in-process against the database, with no port involved; see [Architecture](architecture.md).
+Separately, `zn-services::word_processor_server` listens on `127.0.0.1:23116` using Zotero's binary-framed TCP protocol for the official LibreOffice Zotero plugin and WordCraft. Full protocol details, Local Web API v3 query parameters, and `--serve` / `--tray` lifecycle are documented in [Zotero port compatibility & background daemon](zotero-port-compat.md).
+
+The Windows browser-connector native host (`core/native/crates/zn-connector-host`) runs the same `zn-connector` handlers in-process against the database, with no port involved; see [Architecture](architecture.md).
 
 ## Adding a route
 

@@ -15,7 +15,7 @@ Errors and crashes are written to a log on your computer. Nothing is uploaded. I
 
 Choose **Tools > Report a problem...**, or **Settings > System > Diagnostics > Report a problem**. A dialog shows one block of text:
 
-- the app version and build, operating system version, Bun version;
+- the app version and build, operating system and platform;
 - the number of library items and the sync mode;
 - the log folder;
 - the last two days of the log, redacted, capped at the newest 400 lines.

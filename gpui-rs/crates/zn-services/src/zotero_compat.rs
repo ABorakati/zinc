@@ -31,14 +31,14 @@ pub const ZOTERO_COMPAT_SETTINGS_FILE: &str = "zotero-compat.json";
 
 /// Linux XDG autostart `.desktop` filename.
 #[cfg(not(target_arch = "wasm32"))]
-const LINUX_AUTOSTART_FILE: &str = "io.github.aborakati.zinc.service.desktop";
+const LINUX_AUTOSTART_FILE: &str = "org.zinc.app.service.desktop";
 
 /// macOS LaunchAgent label and `.plist` stem.
-const MACOS_LAUNCH_AGENT_LABEL: &str = "io.github.aborakati.zinc.service";
+const MACOS_LAUNCH_AGENT_LABEL: &str = "org.zinc.app.service";
 
 /// macOS LaunchAgent `.plist` filename.
 #[cfg(not(target_arch = "wasm32"))]
-const MACOS_LAUNCH_AGENT_FILE: &str = "io.github.aborakati.zinc.service.plist";
+const MACOS_LAUNCH_AGENT_FILE: &str = "org.zinc.app.service.plist";
 
 /// Windows Run registry key and value name.
 #[cfg(target_os = "windows")]
@@ -298,7 +298,7 @@ fn escape_xml(raw: &str) -> String {
     out
 }
 
-/// Build a valid macOS LaunchAgent `.plist` XML document for `io.github.aborakati.zinc.service`.
+/// Build a valid macOS LaunchAgent `.plist` XML document for `org.zinc.app.service`.
 pub fn macos_launch_agent_plist(exe: &Path, mode: BackgroundServiceMode) -> String {
     let escaped_exe = escape_xml(&exe.to_string_lossy());
     let mut program_args = format!("    <string>{escaped_exe}</string>\n");
@@ -1153,7 +1153,7 @@ mod tests {
         let exe = Path::new("/Applications/Zinc & Co/Zinc's <App> \"v1\"/zinc-gpui");
         let plist = macos_launch_agent_plist(exe, BackgroundServiceMode::HeadlessDaemon);
         assert!(plist.contains("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
-        assert!(plist.contains("<string>io.github.aborakati.zinc.service</string>"));
+        assert!(plist.contains("<string>org.zinc.app.service</string>"));
         assert!(plist.contains(
             "<string>/Applications/Zinc &amp; Co/Zinc&apos;s &lt;App&gt; &quot;v1&quot;/zinc-gpui</string>"
         ));

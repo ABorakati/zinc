@@ -208,7 +208,7 @@ if [ "$OS_NAME" = "Darwin" ]; then
 	<key>CFBundleIconFile</key>
 	<string>Zinc</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.aborakati.zinc</string>
+	<string>org.zinc.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -221,7 +221,7 @@ if [ "$OS_NAME" = "Darwin" ]; then
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>io.github.aborakati.zinc</string>
+			<string>org.zinc.app</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>zinc</string>

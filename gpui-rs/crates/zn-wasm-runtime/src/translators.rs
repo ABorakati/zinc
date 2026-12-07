@@ -1046,20 +1046,19 @@ fn candidate_translator_dirs() -> Vec<PathBuf> {
             dirs.push(exe_dir.join("vendor").join("translators"));
             dirs.push(exe_dir.join("vendor").join("zotero").join("translators"));
             // macOS `.app/Contents/MacOS/<exe>` -> `.app/Contents/Resources/vendor/translators`
-            if let Some(contents_dir) = exe_dir.parent() {
-                dirs.push(
-                    contents_dir
-                        .join("Resources")
-                        .join("vendor")
-                        .join("translators"),
-                );
-                dirs.push(
-                    contents_dir
-                        .join("Resources")
-                        .join("vendor")
-                        .join("zotero")
-                        .join("translators"),
-                );
+            // Linux FHS & cargo-packager `.deb` / AppImage -> `../share/{zinc,zinc-gpui}/vendor` and `../lib/{zinc-gpui,zinc,Zinc}/vendor`
+            if let Some(parent_dir) = exe_dir.parent() {
+                for vendor_root in [
+                    parent_dir.join("Resources").join("vendor"),
+                    parent_dir.join("share").join("zinc").join("vendor"),
+                    parent_dir.join("share").join("zinc-gpui").join("vendor"),
+                    parent_dir.join("lib").join("zinc-gpui").join("vendor"),
+                    parent_dir.join("lib").join("zinc").join("vendor"),
+                    parent_dir.join("lib").join("Zinc").join("vendor"),
+                ] {
+                    dirs.push(vendor_root.join("translators"));
+                    dirs.push(vendor_root.join("zotero").join("translators"));
+                }
             }
             dirs.push(exe_dir.join("translators"));
         }

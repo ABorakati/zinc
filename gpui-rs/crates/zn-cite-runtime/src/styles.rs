@@ -101,6 +101,14 @@ pub(crate) fn discover_citeproc_js() -> Option<PathBuf> {
                 "../Resources/vendor/citeproc/citeproc_commonjs.js",
                 "../share/zinc/vendor/citeproc_commonjs.js",
                 "../share/zinc/vendor/citeproc/citeproc_commonjs.js",
+                "../share/zinc-gpui/vendor/citeproc_commonjs.js",
+                "../share/zinc-gpui/vendor/citeproc/citeproc_commonjs.js",
+                "../lib/zinc-gpui/vendor/citeproc_commonjs.js",
+                "../lib/zinc-gpui/vendor/citeproc/citeproc_commonjs.js",
+                "../lib/zinc/vendor/citeproc_commonjs.js",
+                "../lib/zinc/vendor/citeproc/citeproc_commonjs.js",
+                "../lib/Zinc/vendor/citeproc_commonjs.js",
+                "../lib/Zinc/vendor/citeproc/citeproc_commonjs.js",
                 "vendor/citeproc_commonjs.js",
                 "vendor/citeproc/citeproc_commonjs.js",
             ] {
@@ -1711,6 +1719,18 @@ pub(crate) fn style_search_dirs() -> Vec<PathBuf> {
                 "../share/zinc/vendor/styles",
                 "../share/zinc/vendor/zotero/styles",
                 "../share/zinc/vendor/locales",
+                "../share/zinc-gpui/vendor/styles",
+                "../share/zinc-gpui/vendor/zotero/styles",
+                "../share/zinc-gpui/vendor/locales",
+                "../lib/zinc-gpui/vendor/styles",
+                "../lib/zinc-gpui/vendor/zotero/styles",
+                "../lib/zinc-gpui/vendor/locales",
+                "../lib/zinc/vendor/styles",
+                "../lib/zinc/vendor/zotero/styles",
+                "../lib/zinc/vendor/locales",
+                "../lib/Zinc/vendor/styles",
+                "../lib/Zinc/vendor/zotero/styles",
+                "../lib/Zinc/vendor/locales",
                 "vendor/styles",
                 "vendor/zotero/styles",
                 "vendor/locales",
@@ -2041,12 +2061,17 @@ mod tests {
             .iter()
             .position(|p| p.ends_with("/share/zinc/vendor/styles"))
             .expect("Linux share/zinc/vendor/styles entry");
+        let packager_idx = norm
+            .iter()
+            .position(|p| p.ends_with("/lib/zinc-gpui/vendor/styles"))
+            .expect("Linux cargo-packager lib/zinc-gpui/vendor/styles entry");
         let workspace_idx = norm
             .iter()
             .position(|p| p.ends_with("core/vendor/zotero/styles"))
             .expect("workspace vendor styles entry");
         assert!(macos_idx < workspace_idx);
         assert!(linux_idx < workspace_idx);
+        assert!(packager_idx < workspace_idx);
     }
 
     /// Official styles that have no `<bibliography>` (the style itself only formats notes).

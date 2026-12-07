@@ -16,7 +16,7 @@ use zn_ui_tests::{seed_keys, EnvIsolationGuard, TempLibraryFixture};
 
 /// Longer than a typist's gap between two characters, shorter than the pause.
 const KEY_GAP: Duration = Duration::from_millis(40);
-const WORD: &str = "borakati";
+const WORD: &str = "patel";
 
 struct Rig<'a> {
     cx: &'a mut VisualTestContext,

@@ -871,7 +871,7 @@ mod tests {
 
     #[test]
     fn build_cf_html_has_byte_exact_offsets_for_utf8() {
-        let fragment = "<div class=\"csl-entry\">Borakati, A. (2026). <i>Quiet Paper — Café “Test”</i>.</div>";
+        let fragment = "<div class=\"csl-entry\">Patel, D. (2026). <i>Quiet Paper — Café “Test”</i>.</div>";
         let bytes = build_cf_html(fragment);
         let doc = std::str::from_utf8(&bytes).expect("valid utf8");
 

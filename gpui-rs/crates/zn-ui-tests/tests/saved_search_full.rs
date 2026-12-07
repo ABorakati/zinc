@@ -97,7 +97,7 @@ fn every_operator_family_runs_through_the_compiled_engine() {
         ),
         (
             "creator contains",
-            &[("creator", "contains", "Borakati")],
+            &[("creator", "contains", "Patel")],
             true,
             2,
         ),
@@ -168,7 +168,7 @@ fn every_operator_family_runs_through_the_compiled_engine() {
 
     // All fields & tags looks at creator JSON, tags and every text field.
     let any_field = definition(
-        &[("anyField", "contains", "Borakati")],
+        &[("anyField", "contains", "Patel")],
         true,
         SavedSearchOptions::default(),
     );

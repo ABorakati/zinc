@@ -67,7 +67,7 @@ On change waits for the **Auto-export delay (seconds)** after the last edit; Whe
 
 ## HTTP endpoints
 
-For tools built for BBT (Pandoc filters, citation pickers in Obsidian, VS Code, Emacs and vim, zotxt-style tools), the app serves BBT's endpoints on the Zotero-compatible port **23119** on `127.0.0.1`. Zinc only listens on that port while the real Zotero is not running; if Zotero is open it answers instead. Browsers are refused (a request with a web `Origin`, or a non-local `Host`, gets HTTP 403); command-line tools and editors, which send no `Origin`, work.
+For tools built for BBT (Pandoc filters, citation pickers in Obsidian, VS Code, Emacs and vim, zotxt-style tools), Zinc serves BBT's endpoints on the Zotero-compatible port **23119** on `127.0.0.1`. If Zotero is already open, Zotero answers while it runs and Zinc takes over automatically within a second once Zotero closes. To keep these endpoints answering after you close the Zinc window, turn on **Background daemon** or **System tray** under **Settings > Integrations** (see [Existing Zotero plugins & tools](zotero-plugins.md)). Browsers are refused (a request with a web `Origin`, or a non-local `Host`, gets HTTP 403); command-line tools and editors, which send no `Origin`, work.
 
 | Path | What it does |
 | --- | --- |

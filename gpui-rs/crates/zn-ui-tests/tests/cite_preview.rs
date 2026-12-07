@@ -65,7 +65,7 @@ fn opening_citation_settings_formats_in_the_background(cx: &mut TestAppContext) 
         assert!(!s.cite_preview_pending);
         let out = s.cite_preview_active.as_ref().expect("preview result");
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert!(out.citation.contains("Borakati"), "{}", out.citation);
+        assert!(out.citation.contains("Patel"), "{}", out.citation);
         assert!(!out.bibliography.is_empty());
         // Compare off: only the chosen engine ran.
         assert!(s.cite_preview_comparison.is_none(), "compare off must run one engine");
@@ -139,7 +139,7 @@ fn preview_follows_the_selected_item_while_settings_show_citations(cx: &mut Test
     select(cx, &r.state, seed_keys::ITEM_LANCET);
     r.state.update(cx, |s, cx| s.open_settings(Some("cite"), cx));
     cx.run_until_parked();
-    assert!(active_citation(cx, &r.state).contains("Borakati"));
+    assert!(active_citation(cx, &r.state).contains("Patel"));
 
     select(cx, &r.state, seed_keys::ITEM_GPU);
     cx.run_until_parked();
@@ -162,7 +162,7 @@ fn copy_citation_writes_the_clipboard_once_formatting_finishes(cx: &mut TestAppC
         .read_from_clipboard()
         .and_then(|c| c.text())
         .expect("clipboard text");
-    assert!(copied.contains("Borakati"), "{copied}");
+    assert!(copied.contains("Patel"), "{copied}");
     cx.read(|cx| {
         let toasts = &r.state.read(cx).toasts;
         assert_eq!(toasts.last().map(|t| t.title.as_str()), Some("Copied citation"));

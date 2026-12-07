@@ -2312,7 +2312,7 @@ mod tests {
                 "key": "T1",
                 "itemType": "thesis",
                 "title": "ML in allocation",
-                "creators": [{"creatorType": "author", "firstName": "Aditya", "lastName": "Borakati"}],
+                "creators": [{"creatorType": "author", "firstName": "David", "lastName": "Patel"}],
                 "thesisType": "PhD thesis",
                 "university": "King's College London",
                 "date": "2024-09"

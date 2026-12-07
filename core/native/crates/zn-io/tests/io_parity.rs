@@ -200,7 +200,7 @@ fn samples() -> Vec<(&'static str, Value)> {
                 "itemType": "thesis",
                 "title": "Machine learning in transplant allocation",
                 "creators": [
-                    { "creatorType": "author", "firstName": "Aditya", "lastName": "Borakati" }
+                    { "creatorType": "author", "firstName": "David", "lastName": "Patel" }
                 ],
                 "thesisType": "PhD thesis",
                 "university": "King's College London",

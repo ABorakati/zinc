@@ -124,12 +124,12 @@ fn selecting_an_online_style_previews_it_without_installing(cx: &mut TestAppCont
     assert!(out.error.is_none(), "{:?}", out.error);
     // A numeric style: the citation is a number, not the authors' names (APA would name them).
     assert!(
-        out.citation.contains('1') && !out.citation.contains("Borakati"),
+        out.citation.contains('1') && !out.citation.contains("Patel"),
         "numeric style, got {}",
         out.citation
     );
     assert!(
-        out.bibliography.contains("Borakati"),
+        out.bibliography.contains("Patel"),
         "{}",
         out.bibliography
     );
@@ -251,7 +251,7 @@ fn an_installed_style_is_previewed_without_any_download(cx: &mut TestAppContext)
         panic!("expected a finished preview");
     };
     assert!(
-        out.citation.contains('1') && !out.citation.contains("Borakati"),
+        out.citation.contains('1') && !out.citation.contains("Patel"),
         "{}",
         out.citation
     );

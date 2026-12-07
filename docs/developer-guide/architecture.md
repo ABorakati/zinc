@@ -4,7 +4,7 @@ Zinc is a pure-Rust reference manager for Windows, Linux, macOS and the browser 
 
 A few components live outside the main process on Windows: the Microsoft Word COM add-in (`word/`), the pure-Rust browser connector native-messaging host (`zn-connector-host`), and lazy OS web views (`wry`) used for HTML snapshots, EPUBs, and institutional sign-in.
 
-This page is the map. Details are in [Building](building.md), [Testing](testing.md), [Database](database.md), [HTTP API](http-api.md) and [Translators](translators.md).
+This page is the map. Details are in [Building](building.md), [Testing](testing.md), [Database](database.md), [HTTP API](http-api.md), [Zotero port compatibility & background daemon](zotero-port-compat.md) and [Translators](translators.md).
 
 ## Overview
 
@@ -41,12 +41,15 @@ flowchart LR
   wv["zn-ui-webview : lazy wry native webview (WebView2 / WebKitGTK / WKWebView)"]
   app -->|"snapshots, EPUBs, sign-in"| wv
 
-  api["port 23120 : /api and /mcp"]
-  zp["port 23119 : Zotero connector & BBT"]
+  api["port 23120 : /api, /mcp & /api/internal"]
+  zp["port 23119 : Zotero Connector, BBT & Local API v3"]
+  wp["port 23116 : LibreOffice & WordCraft TCP"]
   svc --- api
   svc --- zp
+  svc --- wp
   mcpc["MCP clients"] --> api
-  conn["Zotero Connector extension"] --> zp
+  conn["Zotero Connector / Obsidian / pyzotero"] --> zp
+  lo["LibreOffice Zotero plugin / WordCraft"] --> wp
 
   word["Word add-in : C#, WebView2 sidebar"]
   word -->|"read-only SQLite"| db
@@ -88,7 +91,7 @@ All desktop and browser UI code lives in `gpui-rs/crates/`:
 
 | Crate | Role |
 | --- | --- |
-| `zn-gpui-app` | Desktop entry point (`zinc-gpui` binary) and top-level `ZincApp` root view, keybindings, window chrome, native theme sync |
+| `zn-gpui-app` | Desktop entry point (`zinc-gpui` binary), headless `--serve` daemon, cross-platform system tray (`--tray`: Win32, macOS `NSStatusBar`, Linux D-Bus `StatusNotifierItem` + `dbusmenu`), top-level `ZincApp` root view, keybindings, window chrome, and native theme sync |
 | `zn-gpui-web` | Browser WebAssembly entry point (`cdylib`), mounting the exact same `ZincApp` over `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm` |
 | `zn-ui-theme` | Theme tokens (light/dark, typography scale, semantic colours), bundled variable fonts, 233 Lucide SVG icons, reusable GPUI primitives |
 | `zn-ui-state` | Reactive `AppState` entity, library queries, mutations, background job dispatch, plugin lifecycle hooks, and UI preferences |
@@ -98,7 +101,7 @@ All desktop and browser UI code lives in `gpui-rs/crates/`:
 | `zn-ui-reader` | Native PDF reader (`hayro 0.8`), annotation overlays, hover reference/figure cards, document intelligence, and pure-Rust continuous Reading View (`0.46 ms` reflow) |
 | `zn-ui-webview` | Lazy cross-platform embedded native web views via `wry` (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) for HTML snapshots, EPUBs, and institutional sign-in |
 | `zn-ui-settings` | Settings window covering Appearance, Library, Sync, Better BibTeX, ZotMoov, Reader, Citations, Integrations, and Plugins (Install/Uninstall UI) |
-| `zn-services` | In-process local HTTP API (`tiny_http` on port 23120, `/api` and `/mcp`), Zotero Connector & BBT server (port 23119), zotero.org & local-Zotero sync, Find Full Text, OAuth, DB watcher, and signed auto-updater |
+| `zn-services` | In-process local HTTP API (`tiny_http` on port 23120, `/api` and `/mcp`), Zotero 10 HTTP port (23119: Connector, BBT, Local Web API v3), Word Processor TCP server (23116: LibreOffice & WordCraft), daemon handoff & OS login autostart, zotero.org & local-Zotero sync, Find Full Text, OAuth, DB watcher, and signed auto-updater |
 | `zn-cite-runtime` | Three CSL formatting engines behind `CiteRuntimeEngine`, chosen in Settings > Cite (the saved preference defaults to `CiteprocRs` in `zn-ui-state`): **citeproc-rs** (default; a Rust rewrite of citeproc-js, the `citeproc` git dependency in `gpui-rs/Cargo.toml`, also built for `wasm32`), **citeproc-js** (Zotero's own engine) on a warm V8 worker when built with the `v8` feature or on QuickJS-NG (`rquickjs`) otherwise or as the fallback, and pure-Rust **Hayagriva** (`zn-cite`, "Quick preview"). On `wasm32` citeproc-js runs on the page's JavaScript engine through wasm-bindgen (`web_citeproc.rs`, loaded from `citeproc-web.js`). Hayagriva also takes over per call when citeproc-js is missing or fails. Shipped JS is precompiled to keyed QuickJS bytecode at packaging (`zinc-gpui --precompile-js`). See [Citation engines](#citation-engines) |
 | `zn-wasm-runtime` | Embedded **Wasmtime 50** component-model host for sandboxed `zinc:plugin@0.1.0` plugins (install, AOT compilation cache, capability grants, uninstall) plus QuickJS-NG runner for Zotero web translators |
 | `zn-ui-tests` | Headless GPUI end-to-end and integration tests |
@@ -135,11 +138,12 @@ Settings, state files and the default library live in per-OS directories: `%APPD
 
 | Port | Owner | Purpose |
 | --- | --- | --- |
-| 23120 | `zn-services::connector_server` | Core HTTP API under `/api`, MCP endpoint `/mcp`, and UI reveal routes (`/api/ui/reveal`, `/api/ui/selection`). If occupied, Zinc binds a free loopback port. |
-| 23119 | `zn-services::connector_server` | Zotero-compatible connector port for the official Zotero Connector extension and Better BibTeX HTTP/JSON-RPC endpoints. Bound only when desktop Zotero is not holding it. |
+| 23120 | `zn-services::connector_server` | Core HTTP API under `/api`, Zotero 10 Local Web API v3 (`/api/users/*`, `/api/groups*`), MCP endpoint `/mcp`, UI reveal routes (`/api/ui/reveal`, `/api/ui/selection`), and daemon handoff routes (`/api/internal/{role,handoff}`). If occupied, Zinc binds a free loopback port. |
+| 23119 | `zn-services::connector_server` | Zotero-compatible HTTP port for the official Zotero Connector extension, Better BibTeX HTTP/JSON-RPC endpoints, and Zotero 10's read-only Local Web API v3. Falls back to an ephemeral port if Zotero holds 23119 and retries every 250 ms. |
+| 23116 | `zn-services::word_processor_server` | Zotero-compatible binary-framed TCP port for the official LibreOffice Zotero plugin and WordCraft. Falls back to an ephemeral port if Zotero holds 23116 and retries every 500 ms. |
 | 23125 | `word/addin/McpServer.cs` | The Word add-in's own MCP server (bearer-token authenticated, loopback only, rejects requests with an `Origin` header). |
 
-Details of the routes are in [HTTP API](http-api.md).
+Details of the routes and protocols are in [HTTP API](http-api.md) and [Zotero port compatibility & background daemon](zotero-port-compat.md).
 
 ## PDF rendering and Reading View
 

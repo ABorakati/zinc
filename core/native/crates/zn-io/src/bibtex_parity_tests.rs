@@ -121,7 +121,7 @@ fn separately_braced_parts_of_a_name_are_still_split() {
 #[test]
 fn the_thesis_type_survives_a_bibtex_read() {
     let v = parsed(
-        "@phdthesis{k, title={Machine learning in transplant allocation}, author={Borakati, Aditya}, school={King's College London}, year={2024}}",
+        "@phdthesis{k, title={Machine learning in transplant allocation}, author={Patel, David}, school={King's College London}, year={2024}}",
     );
     assert_eq!(v["errors"], serde_json::json!([]));
     let data = &v["items"][0]["data"];

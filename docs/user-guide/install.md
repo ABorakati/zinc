@@ -8,7 +8,7 @@ Zinc runs on Windows, Linux and macOS. Each release on the **Releases** page of 
 | Linux, 64-bit (x86-64) | `Zinc-<version>-x86_64.AppImage` | A desktop on X11 or Wayland (through XWayland). For snapshots, EPUBs and the note editor: GTK 4 and WebKitGTK 6. |
 | macOS 13 or later, Apple Silicon | `Zinc-<version>-arm64.dmg` | Nothing else. Intel Macs are not supported. |
 
-Some parts are Windows only for now: the Word add-in, the Zinc browser connector's helper (which saves pages with the app closed), and the built-in sign-in window for Find Full Text. On Linux and macOS, use the official Zotero Connector while Zinc is open (see [Adding items](adding-items.md)).
+Some parts are Windows only for now: the Microsoft Word COM add-in, the Zinc browser connector's native-messaging helper, and the built-in sign-in window for Find Full Text. On Windows, Linux and macOS, Zinc works directly with the official Zotero Connector, the official LibreOffice Zotero plugin, WordCraft, Better BibTeX tools and Zotero 10 Local API tools over Zotero's standard local ports — including with the window closed when you turn on the background daemon or system tray (see [Existing Zotero plugins & tools](zotero-plugins.md)).
 
 ## Windows
 
@@ -113,7 +113,7 @@ The steps below are written for the agent.
 6. **Hand over to the user.** These steps need a person:
    - **Start Zinc** and choose a library (see [First run](first-run.md)). Importing from Zotero only reads the Zotero data folder. Do not copy, move or edit the Zotero data folder or a library file yourself.
    - **Windows, if they chose the browser connector: load the extension.** A browser does not let a program add an extension. Tell the user: open `edge://extensions` or `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**, and pick `%LOCALAPPDATA%\Programs\Zinc\connector\extension`. The extension id must be `pakgagonakcalfbmckaolkpidcojacaf`.
-   - **Linux and macOS: saving from the browser.** Suggest the official Zotero Connector from the browser's extension store. It saves into Zinc while Zinc is open.
+   - **Linux and macOS: saving from the browser and citing in LibreOffice / WordCraft.** Suggest the official Zotero Connector (and the official LibreOffice Zotero plugin or WordCraft). They work with Zinc over Zotero's ports (`23119` and `23116`), and turning on **Background daemon** or **System tray** under **Settings > Integrations** keeps them working when Zinc's window is closed ([Existing Zotero plugins & tools](zotero-plugins.md)).
 7. **Connect the agent to the library (optional).** Ask the user first. When Zinc is running, its library MCP server answers on `http://127.0.0.1:23120/mcp` on every system. For Claude Code:
 
    ```sh

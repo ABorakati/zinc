@@ -447,6 +447,10 @@ fn installed_version_near(exe_dir: &Path) -> Option<String> {
         exe_dir.join("version.txt"),
         exe_dir.join("../Resources/version.txt"),
         exe_dir.join("../share/zinc/version.txt"),
+        exe_dir.join("../share/zinc-gpui/version.txt"),
+        exe_dir.join("../lib/zinc-gpui/version.txt"),
+        exe_dir.join("../lib/zinc/version.txt"),
+        exe_dir.join("../lib/Zinc/version.txt"),
     ]
     .iter()
     .find_map(|path| {
@@ -1504,6 +1508,9 @@ mod tests {
         // AppImage: usr/bin/zinc-gpui reads usr/share/zinc/version.txt.
         let appimage = case("appimage", "usr/share/zinc/version.txt", "0.3.0+6aaf8f4d-20261203\n", "usr/bin");
         assert_eq!(appimage.as_deref(), Some("0.3.0+6aaf8f4d-20261203"));
+        // cargo-packager .deb / AppImage: usr/bin/zinc-gpui reads usr/lib/zinc-gpui/version.txt.
+        let packager = case("packager", "usr/lib/zinc-gpui/version.txt", "0.3.0+6aaf8f4d-20261203\n", "usr/bin");
+        assert_eq!(packager.as_deref(), Some("0.3.0+6aaf8f4d-20261203"));
         // A development build has no version.txt; a file that is not a version counts as none.
         assert_eq!(installed_version_near(&root.join("missing")), None);
         assert_eq!(case("junk", "version.txt", "not a version", ""), None);

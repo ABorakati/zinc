@@ -4,7 +4,7 @@ The Zinc Word add-in is Windows only. It lets you cite from your library while y
 
 The add-in reads your library file directly, in read-only mode, so searching your library works whether or not the Zinc app is open. Citations are formatted by Zinc, as Zotero's plug-in needs Zotero. If Zinc is not running when the add-in has to format, it starts Zinc and waits up to about 40 seconds for it. It also starts Zinc on demand when you click **Open in Zinc** on a cited item (see [Open in Zinc](#open-in-zinc)). Start Zinc first if you want to avoid the wait.
 
-**Not supported:** LibreOffice and Google Docs. Settings > Integrations lists "LibreOffice and Google Docs" as a cite-while-you-write integration that is not available yet. Only Microsoft Word on Windows is supported.
+**Other word processors:** For **LibreOffice Writer** (via the official LibreOffice Zotero plugin) and **WordCraft**, Zinc listens on Zotero's standard word-processor port (`23116`) on Windows, Linux and macOS — see [Existing Zotero plugins & tools](zotero-plugins.md#libreoffice-writer-and-wordcraft). The dedicated Zinc sidebar add-in described on this page is for Microsoft Word on Windows.
 
 ## Installing
 

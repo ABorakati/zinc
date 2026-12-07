@@ -1,6 +1,8 @@
 # Plugins
 
-Plugins add features to Zinc: menu commands, item list columns, item pane sections, settings panes, reader buttons, and tools for AI agents. Zinc plugins are not Zotero XPI plugins. They are WebAssembly components targeting the `zinc:plugin@0.1.0` interface, hosted directly inside Zinc's embedded **Wasmtime** runtime with only the permissions you grant them. An existing Zotero plugin has to be ported first (see [Writing a Zinc plugin](../developer-guide/wasm-plugins/writing-a-plugin.md) and the [agent skills for plugin authors](../developer-guide/wasm-plugins/agent-skills.md)).
+Plugins add features to Zinc: menu commands, item list columns, item pane sections, settings panes, reader buttons, and tools for AI agents. Zinc plugins are not Zotero XPI plugins. They are WebAssembly components targeting the `zinc:plugin@0.1.0` interface, hosted directly inside Zinc's embedded **Wasmtime** runtime with only the permissions you grant them. An existing in-app Zotero XPI plugin has to be ported first (see [Writing a Zinc plugin](../developer-guide/wasm-plugins/writing-a-plugin.md) and the [agent skills for plugin authors](../developer-guide/wasm-plugins/agent-skills.md)).
+
+> **Looking for external Zotero plugins and tools?** Browser extensions (the official Zotero Connector), word-processor plugins (the official LibreOffice Zotero plugin and WordCraft), Better BibTeX clients, and Zotero 10 Local API tools (Obsidian, `pyzotero`, Raycast) work with Zinc unchanged over Zotero's standard local ports (`23119` and `23116`). See [Existing Zotero plugins & tools](zotero-plugins.md).
 
 ## Install a plugin
 

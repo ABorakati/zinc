@@ -108,7 +108,7 @@ fn one_selected_item_exports_only_that_item(cx: &mut TestAppContext) {
         false,
         &dest,
     );
-    assert!(text.contains("Borakati"), "{text}");
+    assert!(text.contains("Patel"), "{text}");
     assert!(!text.contains("Smith"), "another item leaked in: {text}");
 }
 

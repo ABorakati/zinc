@@ -272,7 +272,7 @@ impl Drop for OfflineEnvGuard {
 /// Build a corpus of `n` distinct scholarly items in Zotero JSON shape for large-manuscript tests.
 fn build_synthetic_manuscript_items(n: usize) -> Vec<Value> {
     let surnames = [
-        "Borakati",
+        "Patel",
         "Müller",
         "Łukasz",
         "Østergaard",
@@ -290,7 +290,7 @@ fn build_synthetic_manuscript_items(n: usize) -> Vec<Value> {
         "Sobo",
     ];
     let givens = [
-        "Aditya", "Anna", "Piotr", "Søren", "Layla", "Clara", "Kenji", "Omar", "Hannah", "Priya",
+        "David", "Anna", "Piotr", "Søren", "Layla", "Clara", "Kenji", "Omar", "Hannah", "Priya",
         "Chidi", "Elena", "Marcus", "Richard", "Antonio", "Nathan",
     ];
     let journals = [
@@ -1635,7 +1635,7 @@ fn test_2_live_word_com_and_officejs_dual_port_http_contract() {
             .unwrap(),
     )
     .unwrap();
-    assert!(fmt_json["citation"].as_str().unwrap().contains("Borakati"));
+    assert!(fmt_json["citation"].as_str().unwrap().contains("Patel"));
     assert!(fmt_json["bibliography"]
         .as_str()
         .unwrap()
@@ -2365,7 +2365,7 @@ fn word_tracked_changes_deleted_citations_renumber_and_preserve_clean_bibliograp
             json!({
                 "itemType": "journalArticle",
                 "title": "Alpha prospective calibration of radiology foundation models",
-                "creators": [{ "creatorType": "author", "firstName": "Aditya", "lastName": "Borakati" }],
+                "creators": [{ "creatorType": "author", "firstName": "David", "lastName": "Patel" }],
                 "publicationTitle": "The Lancet Digital Health",
                 "volume": "8",
                 "pages": "10-22",

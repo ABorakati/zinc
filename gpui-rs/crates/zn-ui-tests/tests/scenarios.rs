@@ -133,7 +133,7 @@ fn scenario_1_library_grouping_multilevel_sort_and_quick_search_modes() {
         // Quick search across all 4 modes: TitleCreatorYear, Fields, Everything, Fulltext
         h.state.update(cx, |st, cx| {
             st.set_qmode(QuickSearchMode::TitleCreatorYear, cx);
-            st.set_filter_query("Borakati".into(), cx);
+            st.set_filter_query("Patel".into(), cx);
         });
         assert!(
             h.state.read(cx).items.len() >= 2
@@ -864,7 +864,7 @@ fn scenario_3_itempane_fields_fuzzy_dates_creators_related_and_v9_rich_notes() {
                     matches!(
                         r,
                         NoteInline::Citation { text, data_citation: Some(_) }
-                        if text.contains("Borakati, 2026")
+                        if text.contains("Patel, 2026")
                     )
                 })
             }

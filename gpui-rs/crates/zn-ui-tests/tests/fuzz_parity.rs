@@ -399,7 +399,7 @@ fn seed_docs() -> Vec<(&'static str, String)> {
         json!({ "data": {
             "key": "SEED0001", "itemType": "journalArticle", "title": "Diagnostic accuracy of foundation models",
             "creators": [
-                { "creatorType": "author", "firstName": "Aditya", "lastName": "Borakati" },
+                { "creatorType": "author", "firstName": "David", "lastName": "Patel" },
                 { "creatorType": "author", "firstName": "Anna", "lastName": "Müller" }
             ],
             "date": "2026-04-12", "publicationTitle": "The Lancet Digital Health", "volume": "8",
@@ -423,7 +423,7 @@ fn seed_docs() -> Vec<(&'static str, String)> {
         ("rdf", make("rdf")),
         (
             "pubmed-nbib",
-            "PMID- 39991234\nOWN - NLM\nTI  - Prospective multicentre radiology calibration.\nFAU - Borakati, Aditya\nAU  - Borakati A\nJT  - The Lancet Digital Health\nDP  - 2026 Apr\nPG  - e214-e228\nLID - 10.1016/S2589-7500(26)00042-1 [doi]\n".to_owned(),
+            "PMID- 39991234\nOWN - NLM\nTI  - Prospective multicentre radiology calibration.\nFAU - Patel, David\nAU  - Patel D\nJT  - The Lancet Digital Health\nDP  - 2026 Apr\nPG  - e214-e228\nLID - 10.1016/S2589-7500(26)00042-1 [doi]\n".to_owned(),
         ),
     ]
 }

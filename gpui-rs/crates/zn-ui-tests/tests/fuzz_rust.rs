@@ -551,21 +551,21 @@ fn build_minimal_valid_pdf() -> Vec<u8> {
 fn fuzz_importers_and_format_detection() {
     const FORMAT_SEEDS: &[&str] = &[
         // BibTeX
-        "@article{borakati2026,\n  author = {Borakati, Aditya and M\\\"{u}ller, Anna},\n  title = {{Diagnostic Accuracy} of Foundation Models},\n  journal = {The Lancet Digital Health},\n  year = {2026},\n  volume = {8},\n  pages = {e214--e228},\n  doi = {10.1016/S2589-7500(26)00042-1}\n}\n",
+        "@article{patel2026,\n  author = {Patel, David and M\\\"{u}ller, Anna},\n  title = {{Diagnostic Accuracy} of Foundation Models},\n  journal = {The Lancet Digital Health},\n  year = {2026},\n  volume = {8},\n  pages = {e214--e228},\n  doi = {10.1016/S2589-7500(26)00042-1}\n}\n",
         // RIS
-        "TY  - JOUR\nAU  - Borakati, Aditya\nAU  - Smith, Jane\nTI  - Enhanced recovery protocols\nJO  - NEJM\nPY  - 2026\nSP  - 812\nEP  - 826\nDO  - 10.1056/NEJMoa2511092\nER  - \n",
+        "TY  - JOUR\nAU  - Patel, David\nAU  - Smith, Jane\nTI  - Enhanced recovery protocols\nJO  - NEJM\nPY  - 2026\nSP  - 812\nEP  - 826\nDO  - 10.1056/NEJMoa2511092\nER  - \n",
         // EndNote XML
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><xml><records><record><ref-type name=\"Journal Article\">17</ref-type><contributors><authors><author>Vance, Elena</author></authors></contributors><titles><title>EndNote XML Study</title><secondary-title>Nature Medicine</secondary-title></titles><dates><year>2025</year></dates></record></records></xml>",
         // MODS XML
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><modsCollection xmlns=\"http://www.loc.gov/mods/v3\"><mods><titleInfo><title>MODS Scholarly Record</title></titleInfo><name type=\"personal\"><namePart type=\"family\">Sobo</namePart><namePart type=\"given\">Nathan</namePart></name><originInfo><dateIssued>2025</dateIssued></originInfo></mods></modsCollection>",
         // PubMed / NBIB
-        "PMID- 39991234\nOWN - NLM\nTI  - Prospective multicentre radiology calibration.\nFAU - Borakati, Aditya\nAU  - Borakati A\nJT  - The Lancet Digital Health\nDP  - 2026 Apr\nPG  - e214-e228\nLID - 10.1016/S2589-7500(26)00042-1 [doi]\n",
+        "PMID- 39991234\nOWN - NLM\nTI  - Prospective multicentre radiology calibration.\nFAU - Patel, David\nAU  - Patel D\nJT  - The Lancet Digital Health\nDP  - 2026 Apr\nPG  - e214-e228\nLID - 10.1016/S2589-7500(26)00042-1 [doi]\n",
         // Zotero RDF
         "<?xml version=\"1.0\"?><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:bib=\"http://purl.org/net/biblio#\"><bib:Article rdf:about=\"#item_1\"><dc:title>RDF Bibliographic Entry</dc:title><dc:date>2025</dc:date></bib:Article></rdf:RDF>",
         // CSL-JSON
         r#"[{"id":"csl1","type":"article-journal","title":"CSL-JSON Unicode الذكاء الاصطناعي","author":[{"family":"المنصور","given":"ليلى"}],"issued":{"date-parts":[[2025,6,10]]},"DOI":"10.5555/csl.2025"}]"#,
         // Zotero CSV
-        "\"Key\",\"Item Type\",\"Publication Year\",\"Author\",\"Title\",\"Publication Title\",\"DOI\"\n\"CSV00001\",\"journalArticle\",\"2026\",\"Borakati, Aditya; Vance, Elena\",\"CSV Clinical Evaluation\",\"Lancet\",\"10.5555/csv.2026\"\n",
+        "\"Key\",\"Item Type\",\"Publication Year\",\"Author\",\"Title\",\"Publication Title\",\"DOI\"\n\"CSV00001\",\"journalArticle\",\"2026\",\"Patel, David; Vance, Elena\",\"CSV Clinical Evaluation\",\"Lancet\",\"10.5555/csv.2026\"\n",
     ];
     const EXPORT_FORMATS: &[&str] = &[
         "bibtex", "biblatex", "ris", "csljson", "csv", "endnote", "mods", "rdf",

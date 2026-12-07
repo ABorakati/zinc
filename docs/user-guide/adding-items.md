@@ -74,19 +74,19 @@ To save from a web page with the browser's own button, install a connector exten
 
 ### Route 1: the Zotero port (23119)
 
-While the app is running it answers on `127.0.0.1:23119`, the port the Zotero desktop client uses, so the official **Zotero Connector** extension works with it unchanged. Items, PDFs and snapshots saved from the extension appear in the library, and the extension's progress window offers your collections as targets. The collection you have selected in the app is used as the default.
+Zinc answers on `127.0.0.1:23119`, the port the Zotero desktop client uses, so the official **Zotero Connector** extension works with it unchanged on Windows, Linux and macOS. Items, PDFs and snapshots saved from the extension appear in the library, and the extension's progress window offers your collections as targets. The collection you have selected in the app is used as the default.
 
-Limits of this route:
+How this route behaves:
 
-- The app only takes the port when Zotero itself is not running. If Zotero holds it, Zotero answers instead (and the app re-checks every 30 seconds). Do not run both at once if you want saves to land here.
-- If a second copy of the app is already running, it owns the port and the first window shows the same library.
-- The app has to be open.
+- Only one app can hold port 23119 at a time. If Zotero is already open, Zotero answers while it runs, and Zinc automatically takes over within a second as soon as Zotero closes. Check **Settings > Integrations** to see live port status.
+- If a second copy of Zinc is already running, it owns the port and the first window shows the same library.
+- To keep saving from the official Zotero Connector after you close the Zinc window, set **Settings > Integrations > When Zinc closes** to **Background daemon** or **System tray** (and optionally turn on **Start background service at login**). See [Existing Zotero plugins & tools](zotero-plugins.md) for details, including LibreOffice, WordCraft and the Zotero 10 Local Web API.
 
-The Word add-in does not use this port. It talks to the app on its own local address, port 23120 (see [Word](word.md)). The connector port and that address format citations with the formatter chosen in **Settings > Cite** (see [Formatting mode](citations.md#formatting-mode)).
+The Zinc Word add-in on Windows does not use port 23119 — it talks to Zinc on port 23120 (see [Word](word.md)). LibreOffice and WordCraft use Zotero's word-processor port 23116. All of these format citations with the formatter chosen in **Settings > Cite** (see [Formatting mode](citations.md#formatting-mode)).
 
 ### Route 2: the native-messaging connector (works with the app closed)
 
-Windows only. On Linux and macOS use Route 1 with the official Zotero Connector, with Zinc open.
+Windows only. On Linux and macOS, use Route 1 with the official Zotero Connector (and set **Settings > Integrations > When Zinc closes** to **Background daemon** or **System tray** if you want saves to work with the window closed).
 
 A fork of the connector, **Zinc Connector** (Chrome and Edge, Manifest V3), talks to a small helper program that the browser starts on demand. The helper, `zotero-next-host.exe`, runs the same connector handlers against the same library database, so what lands in the library is exactly what a save through route 1 would create: items, stored files, collections, tags, notes, and the queued changes that the next [sync](sync.md) pushes to Zotero. It works whether or not the app (or Zotero) is running.
 

@@ -5246,7 +5246,7 @@ impl SettingsView {
                         .font_family(theme.font_sans.clone())
                         .text_size(px(13.5 * theme.scale))
                         .text_color(theme.foreground)
-                        .child("The quick brown fox jumps over the lazy dog. Borakati et al., 2026 — 0123456789"),
+                        .child("The quick brown fox jumps over the lazy dog. Patel et al., 2026 — 0123456789"),
                 ),
         )
     }
@@ -8310,6 +8310,9 @@ fn discover_extensions_dir() -> Option<PathBuf> {
                 for rel in [
                     "../Resources/extensions",
                     "../share/zinc/extensions",
+                    "../share/zinc-gpui/extensions",
+                    "../lib/zinc-gpui/extensions",
+                    "../lib/zinc/extensions",
                     "extensions",
                 ] {
                     let cand = exe_dir.join(rel);
