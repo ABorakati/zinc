@@ -70,7 +70,13 @@ Version comparison (`core/src/update/version.ts`): the numeric release part firs
 
 ## The installer
 
-The Windows installer is a per-user NSIS installer built by cargo-packager (`pwsh gpui-rs/scripts/package.ps1`, see [Building](building.md)); it is `Zinc-<version>-win-x64-setup.exe`, with a `.sha256` and a `.version` file next to it. It installs without admin rights into `%LOCALAPPDATA%\Programs\Zinc`, with optional components for the Word add-in and the browser connector, and it upgrades in place. It never touches the library or attachments, and the uninstaller asks before removing settings and logs. Its uninstall entry is `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zinc` (`InstallLocation`, `UninstallString`, `QuietUninstallString`).
+CI builds and packages all three platforms (Windows, macOS, and Linux) via **Velopack** (`vpk`) in `.github/workflows/gpui-rs.yml`:
+
+- **Windows (`pwsh gpui-rs/scripts/package-velopack.ps1`)**: produces `Zinc-win-Setup.exe`, `Zinc-win-Portable.zip`, `.nupkg` update packages, and `releases.win.json` / `assets.win.json` / `RELEASES` (with the Word COM add-in and browser connector host bundled, plus lifecycle hooks that migrate legacy NSIS installs and register the `zinc:` URL protocol).
+- **Linux & macOS (`bash gpui-rs/scripts/package-velopack-unix.sh`)**: produces the Linux AppImage and macOS package/bundle (`org.zinc.app`) plus their Velopack update feeds.
+- **Delta updates:** `-DownloadPreviousRepo` / `--download-github` is only passed on tagged releases (`RELEASE_TAG` non-empty) so untagged CI runs stay fast and independent of GitHub releases.
+
+For older NSIS-based Windows installs (`Zinc-<version>-win-x64-setup.exe`, installed into `%LOCALAPPDATA%\Programs\Zinc` with uninstall key `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zinc`), Velopack's post-install hook migrates the legacy installation automatically while preserving libraries, attachments, and settings. The legacy NSIS command-line reference is kept below for reference:
 
 ### Command lines
 

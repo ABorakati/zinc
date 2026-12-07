@@ -282,7 +282,7 @@ Download `Zinc-<version>-x86_64.AppImage` (or `Zinc-<version>-linux-x64.tar.gz`)
 
 Download `Zinc-<version>-arm64.dmg` (or `-x64.dmg` for Intel; macOS 13 or later), open it and drag Zinc to Applications. It is not notarised yet, so open it the first time with right-click > **Open**. To update, drag a newer Zinc over it.
 
-On Linux and macOS, the Microsoft Word COM add-in, the native-messaging browser connector, and the built-in Find Full Text sign-in window are Windows only. The official Zotero Connector, the official LibreOffice Zotero plugin, WordCraft, Better BibTeX endpoints, Zotero 10's Local Web API v3, auto-update, and the background daemon / system tray all work on Windows, Linux and macOS (see [Existing Zotero plugins & tools](docs/user-guide/zotero-plugins.md)). All desktop packages are built by `gpui-rs/scripts/package-{windows.ps1,linux.sh,macos.sh}`.
+On Linux and macOS, the Microsoft Word COM add-in, the native-messaging browser connector, and the built-in Find Full Text sign-in window are Windows only. The official Zotero Connector, the official LibreOffice Zotero plugin, WordCraft, Better BibTeX endpoints, Zotero 10's Local Web API v3, auto-update, and the background daemon / system tray all work on Windows, Linux and macOS (see [Existing Zotero plugins & tools](docs/user-guide/zotero-plugins.md)). All desktop packages are built via Velopack (`gpui-rs/scripts/package-velopack.ps1` on Windows and `gpui-rs/scripts/package-velopack-unix.sh` on Linux/macOS).
 
 ### With an AI agent
 
@@ -345,7 +345,7 @@ The Word add-in has its own MCP server for the open document. The core's server 
 
 ## Building from source
 
-Building the pure-Rust desktop app requires only the **Rust toolchain** (`cargo`, Rust 2024 edition) — no Bun, Node, or npm is needed at build time or run time. For the WebAssembly browser edition, add the `wasm32-unknown-unknown` target and `wasm-bindgen-cli`. The Windows installer is built with `cargo-packager` (`cargo install cargo-packager --locked`, which downloads NSIS itself), and the Word add-in needs the .NET SDK and Bun (both Windows only). Full instructions are in [Building from source](docs/developer-guide/building.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
+Building the pure-Rust desktop app requires only the **Rust toolchain** (`cargo`, Rust 2024 edition) — no Bun, Node, or npm is needed at build time or run time. For the WebAssembly browser edition, add the `wasm32-unknown-unknown` target and `wasm-bindgen-cli`. Desktop release installers and update packages on Windows, Linux, and macOS are built with **Velopack** (`dotnet tool install -g vpk`), and the Word add-in needs the .NET SDK and Bun (Windows only). Full instructions are in [Building from source](docs/developer-guide/building.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ```bash
 # Run the pure-Rust workspace tests
@@ -358,17 +358,17 @@ cargo run --release -p zn-gpui-app -- --db /path/to/library-COPY.sqlite
 cargo run --release -p zn-gpui-app -- --demo
 ```
 
-Package standalone releases (zero Bun/Node artifacts):
+Package standalone releases with Velopack (zero Bun/Node runtime artifacts):
 
 ```bash
-# Windows (portable ZIP + NSIS installer with the Word add-in and browser connector; needs cargo-packager)
-pwsh gpui-rs/scripts/package.ps1
+# Windows (Velopack Setup + portable ZIP with Word add-in and browser connector)
+pwsh gpui-rs/scripts/package-velopack.ps1
 
-# Linux (AppImage + portable .tar.gz)
-bash gpui-rs/scripts/package-linux.sh
+# Linux (Velopack AppImage + update feed; or bash gpui-rs/scripts/package-linux.sh for standalone tarball/AppImage)
+bash gpui-rs/scripts/package-velopack-unix.sh
 
-# macOS (Zinc.app + .dmg + .app.zip)
-bash gpui-rs/scripts/package-macos.sh
+# macOS (Velopack package/bundle org.zinc.app + update feed; or bash gpui-rs/scripts/package-macos.sh for standalone .dmg)
+bash gpui-rs/scripts/package-velopack-unix.sh --arch arm64
 
 # Browser WebAssembly edition (zn-gpui-web -> gpui-rs/dist/web/)
 pwsh gpui-rs/scripts/build-wasm-app.ps1 -Release    # Windows

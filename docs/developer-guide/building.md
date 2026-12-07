@@ -14,7 +14,7 @@ This page covers building, testing, benchmarking and packaging the pure-Rust **Z
 ### Optional targets
 
 - **Browser WebAssembly edition (`zn-gpui-web`)**: `rustup target add wasm32-unknown-unknown` and `wasm-bindgen-cli` (`cargo install wasm-bindgen-cli`).
-- **Windows installer (`package.ps1`)**: PowerShell 7 (`pwsh`) and `cargo-packager` (`cargo install cargo-packager --locked`). cargo-packager downloads NSIS itself. The Word add-in needs the .NET SDK and Bun (next line).
+- **Release packaging (Velopack on Windows, macOS, and Linux)**: .NET SDK (`dotnet`) and the Velopack CLI (`dotnet tool install -g vpk`). On Windows, packaging runs via PowerShell 7 (`pwsh`), and the Word add-in needs Bun (next line).
 - **Windows Word add-in (`word/`)**: .NET SDK (`dotnet`) with .NET Framework 4.8 targeting assemblies (pulled automatically from NuGet) and Bun 1.4.5 for `word/sidebar`.
 - **Linux AppImage (`package-linux.sh`)**: `appimagetool` (optional; skipped gracefully if absent, still produces the `.tar.gz` archive).
 - **Vendored Zotero translators / legacy TypeScript suites**: Bun 1.4.5 (only needed for legacy `gpui-ui/`, `core/` TS tests, or the Astro `website/`; fetching the vendored Zotero code needs only Rust, see below).
@@ -150,30 +150,36 @@ All packaging scripts stage a 100% self-contained, Bun-free and Node-free bundle
 ### Windows
 
 ```powershell
-# Portable ZIP (Zinc-<version>-win-x64.zip) + per-user NSIS installer (Zinc-<version>-win-x64-setup.exe),
-# including the Word COM add-in and the pure-Rust browser connector host
-pwsh gpui-rs/scripts/package.ps1
+# Velopack Setup installer (Zinc-win-Setup.exe), portable ZIP (Zinc-win-Portable.zip),
+# .nupkg packages and release feeds — including the Word COM add-in and browser connector host
+pwsh gpui-rs/scripts/package-velopack.ps1
 ```
 
-`cargo-packager` builds the installer from `gpui-rs/packaging/nsis/installer.nsi` and downloads NSIS the first time. The installer is per user (`%LOCALAPPDATA%\Programs\Zinc`, no administrator rights), with the Word add-in and browser connector as components, a `zinc:` URL protocol and a Start-menu shortcut. It accepts `/S`, `/D=<folder>`, `/COMPONENTS="app,word,connector"`, `/TASKS="desktopicon"`, `/DIR="<folder>"` and `/ZNRELAUNCH`, and also the earlier Inno switches (`/VERYSILENT`, `/SILENT`, `/SUPPRESSMSGBOXES`, `/NORESTART`, `/LOG=`) so installed copies can still update through it. The uninstaller is `uninstall.exe` in the install folder (`uninstall.exe /S [/REMOVEDATA]`), and the Add/Remove Programs entry is `Zinc`. Options: `-Version <ver>`, `-Offline`, `-SkipBuild`, `-SkipWord`, `-SkipConnector`, `-OutDir <dir>`. Setting `$env:ZN_SIGN_CERT` enables optional Authenticode signing via `signtool.exe`. To stage only the standalone folder without zipping or building the installer, run `pwsh gpui-rs/scripts/bundle-standalone.ps1 -Release`.
+CI packages all three platforms via **Velopack** (`vpk`). On tagged releases, pass `-DownloadPreviousRepo "https://github.com/ABorakati/zinc"` so Velopack also generates delta `.nupkg` updates against the previous GitHub release (skipped on untagged branch builds). Options: `-Version <ver>`, `-Offline`, `-SkipBuild`, `-SkipWord`, `-SkipConnector`, `-DownloadPreviousRepo <url>`, `-ReleaseNotes <path>`, `-OutDir <dir>`. Setting `$env:ZN_SIGN_CERT` enables optional Authenticode signing via `signtool.exe`. To stage only the standalone folder without packaging, run `pwsh gpui-rs/scripts/bundle-standalone.ps1 -Release`.
 
 ### Linux
 
 ```bash
-# Produces Zinc-<version>-x86_64.AppImage (if appimagetool is installed) and Zinc-<version>-linux-x64.tar.gz
+# Velopack AppImage + update packages & feeds (pass --download-github on tagged releases for deltas)
+bash gpui-rs/scripts/package-velopack-unix.sh
+
+# Or standalone AppImage / .tar.gz without Velopack:
 bash gpui-rs/scripts/package-linux.sh
 ```
 
-Options: `--version <ver>`, `--offline`, `--skip-build`, `--out <dir>`. `appimagetool` runs with `--appimage-extract-and-run`, so FUSE is not required (containers and WSL2 work). Set `ZN_APPIMAGETOOL` if `appimagetool` is not on `PATH`. To stage only the standalone folder, run `bash gpui-rs/scripts/bundle-standalone.sh --release`.
+Options for `package-velopack-unix.sh`: `--version <ver>`, `--arch <x64>`, `--offline`, `--skip-build`, `--download-github <repoUrl>`, `--release-notes <path>`, `--out <dir>`. For `package-linux.sh`, `appimagetool` runs with `--appimage-extract-and-run` (no FUSE required; set `ZN_APPIMAGETOOL` if not on `PATH`). To stage only the standalone folder, run `bash gpui-rs/scripts/bundle-standalone.sh --release`.
 
 ### macOS
 
 ```bash
-# Produces Zinc.app, Zinc-<version>-<arm64|x64>.dmg, and Zinc-<version>-<arm64|x64>.app.zip
+# Velopack .pkg / .zip + update feeds (bundle ID org.zinc.app; pass --download-github on tagged releases for deltas)
+bash gpui-rs/scripts/package-velopack-unix.sh --arch arm64
+
+# Or standalone Zinc.app, .dmg, and .app.zip without Velopack:
 bash gpui-rs/scripts/package-macos.sh
 ```
 
-Options: `--version <ver>`, `--arch <arm64|x64>`, `--offline`, `--skip-build`, `--out <dir>`. Signs ad hoc (`codesign --sign -`) by default for Apple Silicon, or with a Developer ID identity and hardened runtime when `ZN_MAC_SIGN_IDENTITY` is set.
+Options: `--version <ver>`, `--arch <arm64|x64>`, `--offline`, `--skip-build`, `--download-github <repoUrl>`, `--out <dir>`. Signs ad hoc (`codesign --sign -`) by default for Apple Silicon, or with a Developer ID identity and hardened runtime when `ZN_MAC_SIGN_IDENTITY` is set.
 
 ## Building the Browser WebAssembly edition (`zn-gpui-web`)
 

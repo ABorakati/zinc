@@ -177,8 +177,8 @@ When `startAtLogin` is enabled, `apply_start_at_login()` registers Zinc with `--
 | OS | Registration location |
 | --- | --- |
 | **Windows** | Registry `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `ZincBackgroundService` |
-| **macOS** | `~/Library/LaunchAgents/io.github.aborakati.zinc.service.plist` (`Label: io.github.aborakati.zinc.service`, `RunAtLoad: true`, `KeepAlive: false`) |
-| **Linux** | `$XDG_CONFIG_HOME/autostart/io.github.aborakati.zinc.service.desktop` (or `~/.config/autostart/io.github.aborakati.zinc.service.desktop`) |
+| **macOS** | `~/Library/LaunchAgents/org.zinc.app.service.plist` (`Label: org.zinc.app.service`, `RunAtLoad: true`, `KeepAlive: false`) |
+| **Linux** | `$XDG_CONFIG_HOME/autostart/org.zinc.app.service.desktop` (or `~/.config/autostart/org.zinc.app.service.desktop`) |
 
 ### System tray backends
 
@@ -186,4 +186,4 @@ When `startAtLogin` is enabled, `apply_start_at_login()` registers Zinc with `--
 
 - **Windows:** Win32 `Shell_NotifyIconW` with a hidden message-only window and native popup menu.
 - **macOS:** Native AppKit `NSStatusBar` / `NSStatusItem` / `NSMenu` via `objc2-app-kit`.
-- **Linux:** Freedesktop / KDE / COSMIC `org.kde.StatusNotifierItem` paired with `com.canonical.dbusmenu` over session D-Bus (`zbus`).
+- **Linux:** Freedesktop / KDE / COSMIC `org.kde.StatusNotifierItem` (`Id: org.zinc.app`) paired with `com.canonical.dbusmenu` over session D-Bus (`zbus`).
