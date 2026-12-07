@@ -1899,6 +1899,7 @@ mod tests {
         std::fs::write(&pdf, b"%PDF-1.4 mendeley").unwrap();
 
         let m = RusqliteBackend::open_file(&path).unwrap();
+        m.execute_batch("PRAGMA synchronous = OFF; BEGIN;").unwrap();
         m.execute_batch(
             "CREATE TABLE Documents (
                 id INTEGER PRIMARY KEY, uuid TEXT, type TEXT, title TEXT, abstract TEXT,
@@ -1949,6 +1950,7 @@ mod tests {
             &[SqlValue::Text("https://example.org/paper".to_owned())],
         )
         .unwrap();
+        m.execute_batch("COMMIT;").unwrap();
         path
     }
 
@@ -2083,6 +2085,7 @@ mod tests {
         let m_path = tmp.0.join("lib60.sqlite").to_string_lossy().into_owned();
         {
             let m = RusqliteBackend::open_file(&m_path).unwrap();
+            m.execute_batch("PRAGMA synchronous = OFF; BEGIN;").unwrap();
             m.execute_batch(
                 "CREATE TABLE Documents (id INTEGER PRIMARY KEY, uuid TEXT, type TEXT, title TEXT, abstract TEXT, year TEXT, month TEXT, day TEXT,
                     publication TEXT, volume TEXT, issue TEXT, pages TEXT, doi TEXT, isbn TEXT, issn TEXT, publisher TEXT, city TEXT, country TEXT,
@@ -2109,6 +2112,7 @@ mod tests {
                 )
                 .unwrap();
             }
+            m.execute_batch("COMMIT;").unwrap();
         }
         let res = import_mendeley(
             &db,

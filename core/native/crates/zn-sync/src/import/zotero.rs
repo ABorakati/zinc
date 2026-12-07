@@ -877,8 +877,11 @@ pub fn import_zotero_backends(
         .filter(|l| !l.starts_with("PRAGMA "))
         .collect::<Vec<_>>()
         .join("\n");
-    out.execute_batch(&schema_clean)?;
-    out.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = OFF;")?;
+    // Set synchronous = OFF and wrap DDL in one transaction before running SCHEMA_SQL so
+    // building the throwaway `.importing` DB doesn't pay ~25 separate fsyncs on Windows NTFS.
+    out.execute_batch("PRAGMA synchronous = OFF;")?;
+    out.execute_batch(&format!("BEGIN;\n{schema_clean}\nCOMMIT;"))?;
+    out.execute_batch("PRAGMA foreign_keys = ON;")?;
     out.execute_batch("BEGIN; PRAGMA defer_foreign_keys = ON;")?;
 
     let mut counts = ImportCounts {
@@ -1467,7 +1470,7 @@ pub fn import_zotero(
             roots,
             on_progress,
         )?;
-        out.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        out.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA wal_checkpoint(TRUNCATE)")?;
         drop(out);
         drop(src);
         swap_into_place(&building, &target)?;
@@ -1579,7 +1582,9 @@ pub(crate) mod tests {
 
         let zdb = RusqliteBackend::open_file(&zdir.join("zotero.sqlite").to_string_lossy()).unwrap();
         zdb.execute_batch(
-            "CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT);
+            "PRAGMA synchronous = OFF;
+             BEGIN;
+             CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT);
              CREATE TABLE feeds (libraryID INTEGER PRIMARY KEY);
              CREATE TABLE itemTypesCombined (itemTypeID INT PRIMARY KEY, typeName TEXT);
              CREATE TABLE fieldsCombined (fieldID INT PRIMARY KEY, fieldName TEXT);
@@ -1637,7 +1642,8 @@ pub(crate) mod tests {
               (7,1,2,'application/pdf',NULL,'attachments:linked.pdf',NULL,NULL);
              INSERT INTO itemAnnotations VALUES (5,2,1,NULL,'highlighted','my comment','#ffd400','3','00000|000001|00002','{\"pageIndex\":2,\"rects\":[[1,2,3,4]]}');
              INSERT INTO deletedItems VALUES (6);
-             INSERT INTO publicationsItems VALUES (1);",
+             INSERT INTO publicationsItems VALUES (1);
+             COMMIT;",
         )
         .unwrap();
         let target = root.join("out").join("library.sqlite");

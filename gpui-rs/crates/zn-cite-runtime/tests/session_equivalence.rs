@@ -21,14 +21,6 @@ const IEEE: &str = include_str!("fixtures/ieee.csl");
 const CHICAGO_NOTE: &str = include_str!("fixtures/chicago-note.csl");
 const OSCOLA: &str = include_str!("fixtures/oscola.csl");
 
-const STYLES: [(&str, &str); 5] = [
-    ("apa", APA),
-    ("vancouver", VANCOUVER),
-    ("ieee", IEEE),
-    ("chicago-note", CHICAGO_NOTE),
-    ("oscola", OSCOLA),
-];
-
 fn is_note(xml: &str) -> bool {
     xml[..xml.len().min(2000)].contains("class=\"note\"")
 }
@@ -306,48 +298,117 @@ fn run_random(
 /// One runtime per JavaScript engine built in (V8 with the `v8` feature, and QuickJS); empty
 /// when citeproc-js is missing.
 fn runtimes() -> Vec<CiteRuntime> {
-    if !CiteRuntime::new().citeproc_available() {
-        eprintln!("citeproc_commonjs.js not found; skipping (run `bun install` in core/)");
-        return Vec::new();
+    let mut out = Vec::new();
+    for backend in CiteJsBackend::built_in() {
+        let rt = CiteRuntime::with_js_backend(backend);
+        if !rt.citeproc_available() {
+            if out.is_empty() {
+                eprintln!("citeproc_commonjs.js not found; skipping (run `bun install` in core/)");
+            }
+            return Vec::new();
+        }
+        assert_eq!(rt.js_backend_in_use(), Some(backend), "engine did not start");
+        eprintln!("-- {backend:?}");
+        out.push(rt);
     }
-    CiteJsBackend::built_in()
-        .into_iter()
-        .map(|backend| {
-            let rt = CiteRuntime::with_js_backend(backend);
-            assert_eq!(rt.js_backend_in_use(), Some(backend), "engine did not start");
-            eprintln!("-- {backend:?}");
-            rt
-        })
-        .collect()
+    out
 }
 
-#[test]
-fn session_matches_full_format_document_for_random_edits() {
-    for rt in runtimes() {
-        let seeds: Vec<u32> = match std::env::var("ZN_SESSION_SEEDS") {
-            Ok(n) => (1..=n.parse().unwrap()).collect(),
-            Err(_) => vec![3, 11],
-        };
-        for (name, xml) in STYLES {
-            let (ops, rebuilt) = run_random(&rt, name, xml, &seeds, 30, false);
-            println!(
-                "{name}: {ops} random operations matched format_document ({rebuilt} took a full pass)"
-            );
-        }
+fn random_seeds() -> Vec<u32> {
+    match std::env::var("ZN_SESSION_SEEDS") {
+        Ok(n) => (1..=n.parse().unwrap()).collect(),
+        Err(_) => vec![3, 11],
     }
 }
 
-#[test]
-fn session_matches_full_format_with_locators() {
+fn run_random_edits_seeds(name: &str, xml: &str, seeds: &[u32]) {
     for rt in runtimes() {
-        for (name, xml) in [
-            ("oscola", OSCOLA),
-            ("chicago-note", CHICAGO_NOTE),
-            ("ieee", IEEE),
-        ] {
-            run_random(&rt, name, xml, &[5], 25, true);
-        }
+        let (ops, rebuilt) = run_random(&rt, name, xml, seeds, 30, false);
+        println!(
+            "{name}: {ops} random operations matched format_document ({rebuilt} took a full pass)"
+        );
     }
+}
+
+fn run_random_edits_style(name: &str, xml: &str) {
+    let seeds = random_seeds();
+    run_random_edits_seeds(name, xml, &seeds);
+}
+
+fn run_locators_style(name: &str, xml: &str) {
+    for rt in runtimes() {
+        run_random(&rt, name, xml, &[5], 25, true);
+    }
+}
+
+// Split per style (and per seed for the two heavy note styles, chicago-note and oscola) so
+// cargo-nextest runs every slice in parallel across cores instead of serializing ~190 s of
+// QuickJS/V8 work on a single worker thread.
+
+#[test]
+fn session_matches_full_format_document_for_random_edits_apa() {
+    run_random_edits_style("apa", APA);
+}
+
+#[test]
+fn session_matches_full_format_document_for_random_edits_vancouver() {
+    run_random_edits_style("vancouver", VANCOUVER);
+}
+
+#[test]
+fn session_matches_full_format_document_for_random_edits_ieee() {
+    run_random_edits_style("ieee", IEEE);
+}
+
+#[test]
+fn session_matches_full_format_document_for_random_edits_chicago_note_seed_3() {
+    let seeds = match std::env::var("ZN_SESSION_SEEDS") {
+        Ok(n) => (1..=n.parse::<u32>().unwrap()).filter(|s| s % 2 == 1).collect(),
+        Err(_) => vec![3],
+    };
+    run_random_edits_seeds("chicago-note", CHICAGO_NOTE, &seeds);
+}
+
+#[test]
+fn session_matches_full_format_document_for_random_edits_chicago_note_seed_11() {
+    let seeds = match std::env::var("ZN_SESSION_SEEDS") {
+        Ok(n) => (1..=n.parse::<u32>().unwrap()).filter(|s| s % 2 == 0).collect(),
+        Err(_) => vec![11],
+    };
+    run_random_edits_seeds("chicago-note", CHICAGO_NOTE, &seeds);
+}
+
+#[test]
+fn session_matches_full_format_document_for_random_edits_oscola_seed_3() {
+    let seeds = match std::env::var("ZN_SESSION_SEEDS") {
+        Ok(n) => (1..=n.parse::<u32>().unwrap()).filter(|s| s % 2 == 1).collect(),
+        Err(_) => vec![3],
+    };
+    run_random_edits_seeds("oscola", OSCOLA, &seeds);
+}
+
+#[test]
+fn session_matches_full_format_document_for_random_edits_oscola_seed_11() {
+    let seeds = match std::env::var("ZN_SESSION_SEEDS") {
+        Ok(n) => (1..=n.parse::<u32>().unwrap()).filter(|s| s % 2 == 0).collect(),
+        Err(_) => vec![11],
+    };
+    run_random_edits_seeds("oscola", OSCOLA, &seeds);
+}
+
+#[test]
+fn session_matches_full_format_with_locators_oscola() {
+    run_locators_style("oscola", OSCOLA);
+}
+
+#[test]
+fn session_matches_full_format_with_locators_chicago_note() {
+    run_locators_style("chicago-note", CHICAGO_NOTE);
+}
+
+#[test]
+fn session_matches_full_format_with_locators_ieee() {
+    run_locators_style("ieee", IEEE);
 }
 
 #[test]
