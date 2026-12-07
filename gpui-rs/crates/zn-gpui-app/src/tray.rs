@@ -4,7 +4,8 @@
 //! on a dedicated background thread and queues [`TrayCommand`] events for the GPUI event loop:
 //! - **Linux**: Freedesktop / KDE / COSMIC `org.kde.StatusNotifierItem` over session D-Bus (`zbus`).
 //! - **Windows**: Pure Win32 `Shell_NotifyIconW` with a hidden message-only window and popup menu.
-//! - **macOS / other / wasm32**: Clean non-failing fallback handle (`is_active() == false`).
+//! - **macOS**: Native AppKit `NSStatusBar` / `NSStatusItem` / `NSMenu` via `objc2-app-kit`.
+//! - **Other / wasm32**: Clean non-failing fallback handle (`is_active() == false`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -86,9 +87,12 @@ pub struct SystemTrayHandle {
     backend: linux::BackendHandle,
     #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
     backend: windows::BackendHandle,
+    #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+    backend: macos::BackendHandle,
     #[cfg(not(any(
         all(target_os = "linux", not(target_arch = "wasm32")),
         all(target_os = "windows", not(target_arch = "wasm32")),
+        all(target_os = "macos", not(target_arch = "wasm32")),
     )))]
     backend: fallback::BackendHandle,
 }
@@ -105,9 +109,13 @@ impl SystemTrayHandle {
         #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
         let backend = windows::start(Arc::clone(&shared))?;
 
+        #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+        let backend = macos::start(Arc::clone(&shared))?;
+
         #[cfg(not(any(
             all(target_os = "linux", not(target_arch = "wasm32")),
             all(target_os = "windows", not(target_arch = "wasm32")),
+            all(target_os = "macos", not(target_arch = "wasm32")),
         )))]
         let backend = fallback::start(Arc::clone(&shared))?;
 
@@ -977,12 +985,213 @@ mod windows {
 }
 
 // -----------------------------------------------------------------------------
-// macOS / other Unix / wasm32: Clean non-failing fallback handle
+// macOS: Native AppKit NSStatusBar / NSStatusItem / NSMenu via objc2-app-kit
+// -----------------------------------------------------------------------------
+
+#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+mod macos {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, Sel};
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_app_kit::{
+        NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    };
+    use objc2_foundation::{NSObject, NSString};
+
+    use super::{SharedTrayState, TrayCommand};
+
+    struct TrayTargetIvars {
+        shared: Arc<SharedTrayState>,
+    }
+
+    // SAFETY:
+    // - `NSObject` has no subclassing invariants beyond standard Cocoa object lifecycle.
+    // - `ZincTrayTarget` does not implement `Drop` and is restricted to the AppKit main thread.
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = TrayTargetIvars]
+        struct ZincTrayTarget;
+
+        impl ZincTrayTarget {
+            #[unsafe(method(zincShowWindow:))]
+            fn zinc_show_window(&self, _sender: Option<&AnyObject>) {
+                self.ivars().shared.push_command(TrayCommand::ShowWindow);
+            }
+
+            #[unsafe(method(zincOpenSettings:))]
+            fn zinc_open_settings(&self, _sender: Option<&AnyObject>) {
+                self.ivars().shared.push_command(TrayCommand::OpenSettings);
+            }
+
+            #[unsafe(method(zincQuit:))]
+            fn zinc_quit(&self, _sender: Option<&AnyObject>) {
+                self.ivars().shared.push_command(TrayCommand::Quit);
+            }
+        }
+    );
+
+    impl ZincTrayTarget {
+        fn new(mtm: MainThreadMarker, shared: Arc<SharedTrayState>) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(TrayTargetIvars { shared });
+            // SAFETY: `NSObject`'s `-init` is safe on a freshly allocated subclass with ivars set.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    fn make_action_item(
+        mtm: MainThreadMarker,
+        title: &str,
+        action: Sel,
+        target: &ZincTrayTarget,
+    ) -> Retained<NSMenuItem> {
+        let title_ns = NSString::from_str(title);
+        let empty = NSString::from_str("");
+        // SAFETY: `action` matches a method declared on `ZincTrayTarget`, which stays retained
+        // in `BackendHandle` for the lifetime of the menu item.
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &title_ns,
+                Some(action),
+                &empty,
+            )
+        };
+        let target_obj: &AnyObject = target.as_ref();
+        // SAFETY: `target` is retained by `BackendHandle` while the menu item is attached to the menu.
+        unsafe {
+            item.setTarget(Some(target_obj));
+        }
+        item
+    }
+
+    pub(super) struct BackendHandle {
+        shared: Arc<SharedTrayState>,
+        status_item: Option<Retained<NSStatusItem>>,
+        status_menu_item: Option<Retained<NSMenuItem>>,
+        _menu: Option<Retained<NSMenu>>,
+        _target: Option<Retained<ZincTrayTarget>>,
+    }
+
+    impl BackendHandle {
+        pub(super) fn notify_status_changed(&self) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let tooltip = self.shared.current_tooltip();
+            let tooltip_ns = NSString::from_str(&tooltip);
+            if let Some(ref status_item) = self.status_item
+                && let Some(button) = status_item.button(mtm)
+            {
+                button.setToolTip(Some(&tooltip_ns));
+            }
+            if let Some(ref item) = self.status_menu_item {
+                item.setTitle(&tooltip_ns);
+            }
+        }
+
+        pub(super) fn stop(&mut self) {
+            if let Some(item) = self.status_item.take()
+                && MainThreadMarker::new().is_some()
+            {
+                item.setMenu(None);
+                NSStatusBar::systemStatusBar().removeStatusItem(&item);
+            }
+            self.status_menu_item = None;
+            self._menu = None;
+            self._target = None;
+        }
+    }
+
+    pub(super) fn start(shared: Arc<SharedTrayState>) -> anyhow::Result<BackendHandle> {
+        let Some(mtm) = MainThreadMarker::new() else {
+            anyhow::bail!("macOS system tray must be initialized on the AppKit main thread");
+        };
+
+        let status_bar = NSStatusBar::systemStatusBar();
+        let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
+        let tooltip = shared.current_tooltip();
+        let tooltip_ns = NSString::from_str(&tooltip);
+
+        if let Some(button) = status_item.button(mtm) {
+            let desc = NSString::from_str("Zinc");
+            let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("books.vertical"),
+                Some(&desc),
+            )
+            .or_else(|| {
+                NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str("book.closed"),
+                    Some(&desc),
+                )
+            });
+            if let Some(img) = symbol {
+                img.setTemplate(true);
+                button.setImage(Some(&img));
+            } else {
+                button.setTitle(&NSString::from_str("Zn"));
+            }
+            button.setToolTip(Some(&tooltip_ns));
+        }
+
+        let target = ZincTrayTarget::new(mtm, Arc::clone(&shared));
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Zinc"));
+
+        // Disabled status line showing active Zotero ports (:23119, :23116).
+        let empty = NSString::from_str("");
+        // SAFETY: `None` selector is valid for a non-interactive status menu item.
+        let status_menu_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &tooltip_ns,
+                None,
+                &empty,
+            )
+        };
+        status_menu_item.setEnabled(false);
+        menu.addItem(&status_menu_item);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let open_item = make_action_item(mtm, "Open Zinc", sel!(zincShowWindow:), &target);
+        menu.addItem(&open_item);
+
+        let settings_item = make_action_item(
+            mtm,
+            "Integrations Settings…",
+            sel!(zincOpenSettings:),
+            &target,
+        );
+        menu.addItem(&settings_item);
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let quit_item = make_action_item(mtm, "Quit Zinc", sel!(zincQuit:), &target);
+        menu.addItem(&quit_item);
+
+        status_item.setMenu(Some(&menu));
+        shared.active.store(true, Ordering::Release);
+
+        Ok(BackendHandle {
+            shared,
+            status_item: Some(status_item),
+            status_menu_item: Some(status_menu_item),
+            _menu: Some(menu),
+            _target: Some(target),
+        })
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Other Unix / wasm32: Clean non-failing fallback handle
 // -----------------------------------------------------------------------------
 
 #[cfg(not(any(
     all(target_os = "linux", not(target_arch = "wasm32")),
     all(target_os = "windows", not(target_arch = "wasm32")),
+    all(target_os = "macos", not(target_arch = "wasm32")),
 )))]
 mod fallback {
     use std::sync::Arc;

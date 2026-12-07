@@ -59,6 +59,9 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { workspace = true, features = ["font-kit"] }
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSObject", "NSString", "std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "objc2-core-foundation", "std"] }
 
 # Cross-platform desktop packaging via cargo-packager (Windows NSIS, macOS .app/.dmg, Linux .deb/AppImage).
 # See gpui-rs/scripts/PACKAGING.md and gpui-rs/scripts/package.ps1 for build commands and the Windows installer.
