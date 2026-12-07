@@ -9,6 +9,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-07
+
+### Added
+- **Zotero 10 integrations:** loopback HTTP + Local Web API v3 on `:23119`, WordCraft / LibreOffice TCP server on `:23116`, and headless `--serve` background daemon.
+- **Standalone floating citation picker & Document Preferences:** opens in its own compact, dynamically resizing frosted-translucent window (`560×340` → `560×510` on selection; `580×610` for Document Preferences) without lifting the main library window—works when Zinc is open, minimized to tray, or closed with `--serve`.
+- **Cross-platform system tray:** `--tray` with Linux `com.canonical.dbusmenu` menu, macOS native `NSStatusBar`, and Windows `Shell_NotifyIconW`.
+
+### Fixed
+- **WordCraft & LibreOffice RTF formatting:** emit RTF over `:23116` so `&`, italics, en-dashes, and hanging indents render cleanly instead of raw HTML entities.
+- **Quick Format Enter multi-citation:** pressing Enter with a query appends the top match; Enter on an empty box inserts the cluster.
+- **Neutral defaults & clean identifiers:** `org.zinc.app` identifiers, neutral default institution (`none`), and Velopack-only cross-platform packaging.
+
 ## [0.4.2] - 2026-12-06
 
 ### Added
@@ -603,7 +615,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.2...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/ABorakati/zinc/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ABorakati/zinc/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/ABorakati/zinc/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ABorakati/zinc/compare/v0.3.1...v0.4.0
