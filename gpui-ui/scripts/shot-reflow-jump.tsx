@@ -36,7 +36,7 @@ if (!process.env.ZN_READING_SETTINGS) {
 	console.error("set ZN_READING_SETTINGS=<scratch json>: the probe changes the reading settings");
 	process.exit(2);
 }
-const OUT = val("out", "C:/Users/abora/zn-ws/_tmp/reflow-jump");
+const OUT = val("out", "C:/Users/<user>/zn-ws/_tmp/reflow-jump");
 const TAG = val("tag", "after");
 const NO_LINKS = args.includes("--no-links"); // skip the slow in-text link sweeps
 mkdirSync(OUT, { recursive: true });

@@ -1,5 +1,5 @@
 // Copies Zotero's coloured tags into a zotero-next library (meta 'tagColors').
-//   bun core/scripts/import-tag-colors.ts --zotero C:/Users/abora/Zotero --db <library.sqlite> [--apply]
+//   bun core/scripts/import-tag-colors.ts --zotero C:/Users/<user>/Zotero --db <library.sqlite> [--apply]
 // Zotero's DB is only ever read from a snapshot copy (zotero.sqlite + -wal + -shm in a temp dir).
 // Without --apply it prints the colours (dry run); with --apply it writes only meta 'tagColors'.
 import { Database } from "bun:sqlite";

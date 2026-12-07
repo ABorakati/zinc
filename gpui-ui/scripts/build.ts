@@ -42,7 +42,7 @@ import { DEFAULT_UPDATE_URL, updatePubkey } from "./_update-key";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "..");
-const repo = resolve(root, ".."); // C:\Users\abora\zotero-next: the virtual embedded root mirrors this tree
+const repo = resolve(root, ".."); // C:\Users\<user>\zotero-next: the virtual embedded root mirrors this tree
 const repoName = "gpui-ui";
 
 // BUILD_VERSION is "0.1.0+<commit>-<yyyymmdd>": the release number, the repo commit it was built from and the build date (logs, crash

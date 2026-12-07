@@ -244,7 +244,7 @@ impl FullTextSection {
 
         let institution_query = cx.new(|cx| {
             ZnTextInput::new(
-                "Search universities and libraries (e.g. Oxford, MIT, King's College)…",
+                "Search universities and libraries (e.g. Oxford, MIT, Cambridge)…",
                 cx,
             )
             .with_bordered()
@@ -311,7 +311,7 @@ impl FullTextSection {
 
         let openathens_input = make_inst_input(
             InstitutionField::OpenAthensDomain,
-            "e.g. kcl.ac.uk",
+            "e.g. university.edu",
             initial_inst
                 .and_then(|i| i.openathens_domain.clone())
                 .unwrap_or_default(),

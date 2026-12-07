@@ -1,10 +1,10 @@
 // Headless screenshots of the first-run screen against a MOCK api (no library, no Zotero, no dialogs; nothing on disk is read or written):
 //   bun scripts/shot-firstrun.tsx [out-dir] [light|dark]
-// Writes <out-dir>/firstrun-{choose,no-zotero,importing,error}[-light].png. Default out-dir: C:/Users/abora/zn-ws/_tmp/firstrun.
+// Writes <out-dir>/firstrun-{choose,no-zotero,importing,error}[-light].png. Default out-dir: C:/Users/<user>/zn-ws/_tmp/firstrun.
 // The preferences stay in memory (ZN_UI_STATE=off) so the real %APPDATA% is not touched.
 process.env.ZN_UI_STATE = "off";
 const args = process.argv.slice(2);
-const outDir = args.find((a) => /[\\/]/.test(a)) ?? "C:/Users/abora/zn-ws/_tmp/firstrun";
+const outDir = args.find((a) => /[\\/]/.test(a)) ?? "C:/Users/<user>/zn-ws/_tmp/firstrun";
 const mode = args.includes("light") ? "light" : "dark";
 const suffix = mode === "light" ? "-light" : "";
 

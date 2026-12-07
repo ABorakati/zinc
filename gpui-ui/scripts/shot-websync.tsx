@@ -25,7 +25,7 @@ const server = Bun.serve({
 			conflicts: 0,
 			busy: false,
 			account: state.keySet
-				? { keySet: true, userId: 1234567, username: "aborakati", canWrite: true, filesAccess: false }
+				? { keySet: true, userId: 1234567, username: "example_user", canWrite: true, filesAccess: false }
 				: { keySet: false },
 			libraryVersion: 8123,
 			lastPullAt: new Date(Date.now() - 4 * 60_000).toISOString(),
@@ -70,7 +70,7 @@ const server = Bun.serve({
 			return json(status());
 		}
 		if (path === "/api/sync/status")
-			return json({ enabled: false, zotero: "closed", dataDir: "C:/Users/abora/Zotero", pending: 0, conflicts: 0 });
+			return json({ enabled: false, zotero: "closed", dataDir: "C:/Users/<user>/Zotero", pending: 0, conflicts: 0 });
 		return json({ error: "mock: not found" }, 404);
 	},
 });

@@ -1,7 +1,7 @@
 // Headless end-to-end check of "one library per computer" in the Zinc Connector (docs/design/browser-edition.md, section 6):
 //   bun web/connector-onelib-check.ts [--ext <connector build/manifestv3>] [--chrome <chrome.exe>] [--work <dir>] [--shots <dir>] [--keep]
 // --ext: the connector built from its `browser-library` branch with `bun scripts/build-win.ts --library <gpui-ui/dist-extension>`
-// (default C:\Users\abora\zotero-next-connector-library\build\manifestv3).
+// (default C:\Users\<user>\zotero-next-connector-library\build\manifestv3).
 //
 // What it walks through, in one Chrome for Testing run (fresh profile, CDP port 9362):
 //   1. no native host registered     -> saves go to the browser library; the popup says "Saving to: This browser" and has no Change control

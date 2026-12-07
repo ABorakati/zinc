@@ -41,7 +41,7 @@ const DEFAULT_PDFS = [
 	"figures=key:KHJEVRID", // Prats-Uribe 2021, 12 pages, 9.9 MB, page 5 = dense vector scatter plots
 	"type3=key:UKKC2SMQ", // Platt 1999, 11 pages: Type3 bitmap fonts (what an old LaTeX PDF looks like to the renderer)
 ];
-const SCRATCH = "C:/Users/abora/AppData/Local/Temp/claude/C--Users-abora-Hecate/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad";
+const SCRATCH = "C:/Users/<user>/AppData/Local/Temp/claude/C--Users-user-workspace/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad";
 const dpr = Number(val("dpr", "1"));
 
 // ---------------------------------------------------------------------------------------------------------------- memory

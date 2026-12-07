@@ -33,7 +33,7 @@ if (!KEY) {
 }
 const OUT = val(
 	"out",
-	"C:/Users/abora/AppData/Local/Temp/claude/C--Users-abora-Hecate/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/reader-shots",
+	"C:/Users/<user>/AppData/Local/Temp/claude/C--Users-user-workspace/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/reader-shots",
 );
 const only = new Set(val("only", "sidebar,reading,links").split(","));
 mkdirSync(OUT, { recursive: true });
@@ -131,7 +131,7 @@ try {
 		if (has("scan")) {
 			const tr = JSON.stringify(r.getAutomationTree());
 			await Bun.write(
-				"C:/Users/abora/AppData/Local/Temp/claude/C--Users-abora-Hecate/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/rdl-tree.json",
+				"C:/Users/<user>/AppData/Local/Temp/claude/C--Users-user-workspace/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/rdl-tree.json",
 				tr,
 			);
 		}

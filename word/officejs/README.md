@@ -60,7 +60,7 @@ The sidebar's "Automatically update citations" setting is shared with the COM ad
   `NOTES.md`.
 - Bun only (no node, npm, npx; `bunx` is fine). Never `bun install`, `bun add` or `bun remove`: `node_modules` are junctions to
   the main checkout. No new dependencies.
-- Never open `data/library.sqlite`, `C:\Users\abora\Zotero\*`, or ports 23119/23120.
+- Never open `data/library.sqlite`, `C:\Users\<user>\Zotero\*`, or ports 23119/23120.
 - Never start Word or any window, and take no screenshots: the user works in a clinical system on this screen. Test with fakes
   of the Office.js objects you use; testing in Word happens later, by the coordinating session, with the user's permission.
 - Typecheck with `bun check` (in `word/officejs`), test with `bun test`, format with `bun fmt`. Commit on your own branch only.

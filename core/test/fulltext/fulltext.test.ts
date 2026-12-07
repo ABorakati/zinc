@@ -202,6 +202,7 @@ describe.skipIf(!HAVE_FULLTEXT_WASM)("Find Full Text: institutional hand-off", (
 
 	test("a paywalled paper ends in needs-sign-in with the OpenAthens link", async () => {
 		const e = env(paywall);
+		await e.svc.updateSettings({ institution: { id: "kcl", name: "King's College London" } });
 		article(e.db, "ITEM0020", "10.1097/SLA.0000000000005603");
 		const job = await e.svc.waitJob(await e.svc.start(["ITEM0020"], false));
 		const it = job.items[0];

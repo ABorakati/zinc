@@ -2,7 +2,7 @@
 // Result; the runner compares engines' Results (and, where a test suite gives one, the expected output).
 //
 //   corpora   tools/csl-parity/corpus/*.ts write <cache>/corpus/<name>.jsonl  (cache: ZN_PARITY_CACHE, default
-//             C:/Users/abora/zn-ws/csl-parity-cache; downloads and generated corpora live there, never in the repo)
+//             C:/Users/<user>/zn-ws/csl-parity-cache; downloads and generated corpora live there, never in the repo)
 //   engines   in-process adapters (engines/*.ts, e.g. citeproc-js) or an external command speaking JSONL: one Job per line on
 //             stdin, one Result per line on stdout, in any order, matched by id
 //   runner    tools/csl-parity/run.ts --corpus <name> --engine <a> [--engine <b>] -> <cache>/reports/<corpus>-<engines>.{json,md}
@@ -73,4 +73,4 @@ export interface Engine {
 	close?(): Promise<void>;
 }
 
-export const CACHE_DIR = process.env.ZN_PARITY_CACHE ?? "C:/Users/abora/zn-ws/csl-parity-cache";
+export const CACHE_DIR = process.env.ZN_PARITY_CACHE ?? "C:/Users/<user>/zn-ws/csl-parity-cache";

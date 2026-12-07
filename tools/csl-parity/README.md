@@ -11,7 +11,7 @@ XML), a locale, CSL-JSON items, citation clusters in document order, and an opti
 **Engine** turns a batch of Jobs into **Results** (`ok`, `output`, `error`, `ms`).
 
 - Corpora: `corpus/*.ts` write `<CACHE_DIR>/corpus/<name>.jsonl`. `CACHE_DIR` defaults to
-  `C:/Users/abora/zn-ws/csl-parity-cache` and can be overridden with `ZN_PARITY_CACHE`. Downloads and generated
+  `C:/Users/<user>/zn-ws/csl-parity-cache` and can be overridden with `ZN_PARITY_CACHE`. Downloads and generated
   data live there, never in the repo.
 - Engines: `engines/citeproc-js.ts` (in-process) and `engines/external.ts` (a command).
 - Reports: `<CACHE_DIR>/reports/<corpus>-<engines joined by +>.{json,md}`.

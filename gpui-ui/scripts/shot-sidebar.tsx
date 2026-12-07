@@ -34,7 +34,7 @@ const outIdx = args.indexOf("--out");
 const SHOTS =
 	outIdx >= 0
 		? args[outIdx + 1]!
-		: "C:/Users/abora/AppData/Local/Temp/claude/C--Users-abora-Hecate/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/gpui-shots";
+		: "C:/Users/<user>/AppData/Local/Temp/claude/C--Users-user-workspace/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/gpui-shots";
 const ALL = ["base", "menu", "create", "rename", "drag", "tags", "tagmenu", "search", "saved", "itemdrop"];
 const wanted = args.filter((a) => ALL.includes(a));
 const scenes = wanted.length ? wanted : ALL;

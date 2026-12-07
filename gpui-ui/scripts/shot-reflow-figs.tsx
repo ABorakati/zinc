@@ -29,7 +29,7 @@ if (!process.env.ZN_READING_SETTINGS) {
 	console.error("set ZN_READING_SETTINGS=<scratch json>: the probe changes the reading settings");
 	process.exit(2);
 }
-const OUT = val("out", "C:/Users/abora/zn-ws/_tmp/reflow-figs");
+const OUT = val("out", "C:/Users/<user>/zn-ws/_tmp/reflow-figs");
 const TAG = val("tag", "fig");
 const N = Number(val("n", "4"));
 mkdirSync(OUT, { recursive: true });

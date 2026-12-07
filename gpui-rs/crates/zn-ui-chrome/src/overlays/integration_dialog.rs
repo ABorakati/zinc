@@ -209,22 +209,35 @@ impl IntegrationDialogState {
                 TextInputEvent::Cancel => this.close_dialog(cx),
                 TextInputEvent::Submit(_) => {
                     if this.integration_dialog.kind == "citation" {
-                        if this.integration_dialog.cluster.is_empty() {
-                            let query = this
-                                .integration_dialog
-                                .search_input
-                                .read(cx)
-                                .text()
-                                .to_owned();
+                        let query = this
+                            .integration_dialog
+                            .search_input
+                            .read(cx)
+                            .text()
+                            .to_owned();
+                        // Match Zotero's Quick Format workflow: pressing Enter with a search
+                        // query (or an empty cluster) appends the top match and keeps the picker
+                        // open for multi-citation clusters; pressing Enter on an empty search box
+                        // once at least one item is selected inserts the citation.
+                        if !query.trim().is_empty() || this.integration_dialog.cluster.is_empty() {
                             let notes_only = this.integration_dialog.is_note;
-                            let first_match = {
+                            let next_match = {
                                 let st = this.state.read(cx);
-                                filter_library_items(&st.items, &query, notes_only)
-                                    .into_iter()
-                                    .next()
+                                let filtered = filter_library_items(&st.items, &query, notes_only);
+                                filtered
+                                    .iter()
+                                    .find(|item| {
+                                        !this
+                                            .integration_dialog
+                                            .cluster
+                                            .iter()
+                                            .any(|c| c.key.as_deref() == Some(item.key.as_str()))
+                                    })
+                                    .or_else(|| filtered.first())
+                                    .copied()
                                     .cloned()
                             };
-                            if let Some(item) = first_match {
+                            if let Some(item) = next_match {
                                 this.integration_dialog.add_library_item(&item, cx);
                                 cx.notify();
                             }

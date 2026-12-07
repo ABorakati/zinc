@@ -1,7 +1,7 @@
 // Headless screenshots of the sidebar's collection sort / group / colour / icon / pin features, against MOCK data (no core, no library):
 //   bun scripts/shot-collections-ui.tsx [dark|light] [--out DIR]
 // Writes <DIR>/collections-{items-colour,sections,menu-view,menu-collection,menu-colour}[-light].png (DIR defaults to
-// C:/Users/abora/zn-ws/_tmp/collections-ui). The sidecar and ui-state live in a temp dir that is deleted at the end.
+// C:/Users/<user>/zn-ws/_tmp/collections-ui). The sidecar and ui-state live in a temp dir that is deleted at the end.
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +9,7 @@ import { join } from "node:path";
 const args = process.argv.slice(2);
 const mode = args.includes("light") ? "light" : "dark";
 const outIdx = args.indexOf("--out");
-const OUT = outIdx >= 0 ? args[outIdx + 1]! : "C:/Users/abora/zn-ws/_tmp/collections-ui";
+const OUT = outIdx >= 0 ? args[outIdx + 1]! : "C:/Users/<user>/zn-ws/_tmp/collections-ui";
 mkdirSync(OUT, { recursive: true });
 const tmp = mkdtempSync(join(tmpdir(), "zn-collections-shot-"));
 process.env.ZN_COLLECTION_STYLE = join(tmp, "collection-style.json");

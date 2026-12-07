@@ -1,7 +1,7 @@
 # zotero-next host
 
 Native-messaging host for the **Zinc Connector** browser extension (the fork in
-`C:\Users\abora\zotero-next-connector`). It lets the extension save web pages, PDFs and references straight into the
+`C:\Users\<user>\zotero-next-connector`). It lets the extension save web pages, PDFs and references straight into the
 zotero-next library **while neither zotero-next nor Zotero is running**.
 
 Chrome starts `zotero-next-host.exe` when the extension connects (`chrome.runtime.connectNative`) and closes it with
@@ -13,7 +13,7 @@ zotero-next sync pushes to Zotero.
 ## Install
 
 ```powershell
-cd C:\Users\abora\zotero-next\connector-host
+cd C:\Users\<user>\zotero-next\connector-host
 bun install              # once (type definitions only)
 bun run build            # -> dist\zotero-next-host.exe
 powershell -File .\install.ps1
@@ -77,7 +77,7 @@ The host formats no citations. A `method: "api"` request for `/api/cite/*` or `/
 * Selected collection: if the app is running (`http://127.0.0.1:23120/api/ui/selection`, or `ZN_PORT`) its UI selection
   is used; otherwise `lastTarget`; otherwise My Library. `ZNH_APP_PORT=0` turns the app lookup off.
 * Full-text: HTML is indexed in the host; PDFs through zotero-next's own worker pool, loaded from the checkout in
-  `ZNH_REPO` (default `C:/Users/abora/zotero-next`: `core/src/extract/pdf-worker.ts`, `vendor/document-worker/build`).
+  `ZNH_REPO` (default `C:/Users/<user>/zotero-next`: `core/src/extract/pdf-worker.ts`, `vendor/document-worker/build`).
   Without the checkout PDFs are stored but not indexed.
 
 ## Tests

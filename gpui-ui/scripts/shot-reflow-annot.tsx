@@ -38,7 +38,7 @@ if (!KEY) {
 }
 const OUT = val(
 	"out",
-	"C:/Users/abora/AppData/Local/Temp/claude/f0fa428ec9c4b270/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/rv-shots",
+	"C:/Users/<user>/AppData/Local/Temp/claude/f0fa428ec9c4b270/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/rv-shots",
 );
 mkdirSync(OUT, { recursive: true });
 process.env.ZN_READER_STATE = "off";

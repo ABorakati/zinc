@@ -7,7 +7,7 @@ builds it: a working plugin host, the host side of the WIT imports, the Zinc UI 
 sample plugins. The WIT is the contract. If you find a real flaw in it, do not silently change it: make the smallest fix,
 and list it under "WIT changes" in your report so the coordinator can review it.
 
-The architecture is fixed by the spike (`C:\Users\abora\zotero-next\.claude\worktrees\wasm-plugin-spike-b1f662\docs\developer-guide\wasm-plugins-spike.md`,
+The architecture is fixed by the spike (`C:\Users\<user>\zotero-next\.claude\worktrees\wasm-plugin-spike-b1f662\docs\developer-guide\wasm-plugins-spike.md`,
 section "Recommendation"; its code in `...\spikes\wasm-plugins\` shows working jco, JSPI, Worker and subprocess code):
 
 - Plugins are components transpiled with `jco transpile --instantiation async --async-mode jspi` and run in ONE separate Bun
@@ -21,13 +21,13 @@ section "Recommendation"; its code in `...\spikes\wasm-plugins\` shows working j
 
 ## Shared worktree
 
-All agents work in `C:\Users\abora\zotero-next\.claude\worktrees\wasm-plugins` (branch `claude/wasm-plugins`). Each agent
+All agents work in `C:\Users\<user>\zotero-next\.claude\worktrees\wasm-plugins` (branch `claude/wasm-plugins`). Each agent
 owns files, named in its brief. Edit only your own files. If you need a change in a file you do not own, do not make it: list
 it under "Needs from other areas" in your report. Never run git commands that change state (`commit`, `stash`, `checkout`,
 `reset`, `restore`, `clean`, `add`, `merge`, `rebase`). Read-only git is fine. The coordinator commits.
 
 `gpui-ui/node_modules` and `core/node_modules` are JUNCTIONS to the main checkout's folders
-(`C:\Users\abora\zotero-next\gpui-ui\node_modules`). Never run `bun install`, `bun add` or `bun remove` in `gpui-ui/` or `core/`,
+(`C:\Users\<user>\zotero-next\gpui-ui\node_modules`). Never run `bun install`, `bun add` or `bun remove` in `gpui-ui/` or `core/`,
 and never write inside those folders: it would change the main checkout. New dependencies go only in `plugin-host/package.json`.
 
 ## Disk
@@ -39,7 +39,7 @@ override `CARGO_TARGET_DIR`, `--target-dir` or profile settings.
 
 ## Safety
 
-- Never open or write `data/library.sqlite`, `C:\Users\abora\Zotero\*`, or anything on ports 23119 / 23120.
+- Never open or write `data/library.sqlite`, `C:\Users\<user>\Zotero\*`, or anything on ports 23119 / 23120.
 - Tests that need a core start their own throwaway core on a free port with a temporary COPY of a library (see how existing
   tests do it: `core/test/`, `gpui-ui/scripts/shot-*.tsx`). A core on port 23160 (a copy) may be running; read-only use is fine.
 - Bun only: `bun`, `bunx`. No node, npm or npx. Typecheck TypeScript with `bun check` (from `gpui-ui/`, or `bunx tsc --noEmit`

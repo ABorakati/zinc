@@ -1,7 +1,7 @@
 // Headless end-to-end check of the Zinc Connector saving into the browser library (no native host; CONTRACT.md, work package C):
 //   bun web/connector-browser-check.ts [--ext <connector build/manifestv3>] [--chrome <chrome.exe>] [--work <dir>] [--shots <dir>] [--keep]
 // --ext: the connector built from its `browser-library` branch with `bun scripts/build-win.ts --library <gpui-ui/dist-extension>`
-// (default C:\Users\abora\zotero-next-connector-library\build\manifestv3).
+// (default C:\Users\<user>\zotero-next-connector-library\build\manifestv3).
 //
 // Chrome for Testing, its own fresh profile, CDP port 9353. No native host is registered for the first part. Nothing leaves this
 // machine: Chrome runs with --no-proxy-server and host-resolver rules that make every name except 127.0.0.1 unresolvable (so

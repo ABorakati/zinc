@@ -120,17 +120,17 @@ Owns: `shell/sectionPanes.tsx`, everything under `itempane/`, `settings/defs/sid
 
 ## Rules for every agent
 
-- Work only in your worktree (`C:\Users\abora\zotero-next\.claude\worktrees\layouts-p2-<agent>`), on your branch
+- Work only in your worktree (`C:\Users\<user>\zotero-next\.claude\worktrees\layouts-p2-<agent>`), on your branch
   (`claude/layouts-p2-<agent>`). Commit there when done; never merge, push, switch branches or touch `main`.
 - Bun only: `bun check` (typecheck), `bun test`. Never `npm`, `npx`, `node`, `bun install`, `bun add`, `bun remove`.
   `node_modules`, `core/vendor` are junctions to the main checkout: never delete them.
-- Never open or write `data/library.sqlite` or anything under `C:\Users\abora\Zotero\`; never use ports 23119 / 23120.
+- Never open or write `data/library.sqlite` or anything under `C:\Users\<user>\Zotero\`; never use ports 23119 / 23120.
 - No windows on the screen: check UI only with the headless GPUIX scripts (`scripts/shell-shot-lib.tsx`, `createTestRoot`).
   A core on a library copy is running at `http://127.0.0.1:23165` for screenshots: `ZN_URL=http://127.0.0.1:23165`, and set
-  `ZN_SHOTS` to your own folder: `C:\Users\abora\AppData\Local\Temp\claude\layouts-p2\<agent>`.
+  `ZN_SHOTS` to your own folder: `C:\Users\<user>\AppData\Local\Temp\claude\layouts-p2\<agent>`.
 - Done means: `bun check` clean in `gpui-ui`, the full `bun test` in `gpui-ui` passing (67 plugin tests included), your own
   tests and shots, one commit (or a few) on your branch, and a hand-over note at
-  `C:\Users\abora\AppData\Roaming\Claude\side-session-notes\local_f33c2830-2344-4819-9bb4-d646b2b1074e\layouts-p2-<agent>.md`:
+  `C:\Users\<user>\AppData\Roaming\Claude\side-session-notes\local_f33c2830-2344-4819-9bb4-d646b2b1074e\layouts-p2-<agent>.md`:
   what you built, files, how you verified it (with screenshot paths), anything another agent's file needs, and open issues.
 - Code style: follow the files around you (comment headers that say what a file does, tabs, the `t()` / `tok()` style
   helpers, testId props for headless checks). Keep comments plain and short.

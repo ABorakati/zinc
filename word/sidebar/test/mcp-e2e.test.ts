@@ -3,7 +3,7 @@
 // Off by default. Build into a scratch dir first (never word/dist: that is the installed add-in) and point the tests at it:
 //   ZN_WORD_DIST=<dir> bun build.ts                       (sidebar -> <dir>/addin/sidebar)
 //   dotnet build word/harness -c Release -p:OutputPath=<dir>/harness/
-//   bun C:/Users/abora/zn-ws/copy-lib.ts <copy.sqlite>
+//   bun C:/Users/<user>/zn-ws/copy-lib.ts <copy.sqlite>
 //   ZN_WORD_DIST=<dir> ZN_MCP_E2E=1 ZN_TEST_DB=<copy.sqlite> bun test test/mcp-e2e.test.ts          # part 1: HTTP layer + library tools, no Word
 // Part 2 (the full citation flow in a private Word) formats citations through a test Zinc (an empty in-memory library, never the user's):
 //   cargo run --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --features zn-cite-runtime/v8 --bin zinc-cite-api

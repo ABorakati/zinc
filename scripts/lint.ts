@@ -17,7 +17,7 @@ const hasLint = (bun: string) =>
 const candidates = [
 	process.execPath,
 	process.env.ZN_BUN_CANARY,
-	"C:/Users/abora/zn-ws/_tmp/bun-aot/canary-2026-11-16/bun-windows-x64/bun.exe",
+	"C:/Users/<user>/zn-ws/_tmp/bun-aot/canary-2026-11-16/bun-windows-x64/bun.exe",
 ];
 const bun = candidates.find((b): b is string => !!b && existsSync(b) && hasLint(b));
 if (!bun) {

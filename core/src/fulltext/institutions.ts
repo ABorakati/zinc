@@ -113,11 +113,6 @@ function preset(id: string, name: string, o: { oa?: string; saml?: string; proxy
 }
 
 export const PRESETS: InstitutionPreset[] = [
-	preset("kcl", "King's College London", {
-		oa: "kcl.ac.uk",
-		saml: "https://kclidp.kcl.ac.uk/idp/shibboleth",
-		proxyHost: "login.kcl.idm.oclc.org",
-	}),
 	preset("bath", "University of Bath", { saml: "https://idp.bath.ac.uk/shibboleth" }),
 	preset("birmingham", "University of Birmingham", { saml: "https://idp.bham.ac.uk/shibboleth" }),
 	preset("bristol", "University of Bristol", { saml: "https://idp.bris.ac.uk/shibboleth" }),
@@ -128,6 +123,11 @@ export const PRESETS: InstitutionPreset[] = [
 	preset("exeter", "University of Exeter", { saml: "https://elibrary.exeter.ac.uk/idp/shibboleth" }),
 	preset("glasgow", "University of Glasgow", { saml: "https://idp.gla.ac.uk/shibboleth", proxyHost: "login.uofglasgow.idm.oclc.org" }),
 	preset("imperial", "Imperial College London", { saml: "https://shibboleth.imperial.ac.uk/shibboleth" }),
+	preset("kcl", "King's College London", {
+		oa: "kcl.ac.uk",
+		saml: "https://kclidp.kcl.ac.uk/idp/shibboleth",
+		proxyHost: "login.kcl.idm.oclc.org",
+	}),
 	preset("lancaster", "Lancaster University", { saml: "https://idp.lancs.ac.uk/idp/shibboleth" }),
 	preset("leeds", "University of Leeds", { oa: "leeds.ac.uk", saml: "https://passport01.leeds.ac.uk/idp/shibboleth" }),
 	preset("leicester", "University of Leicester", { saml: "https://idp.le.ac.uk/shibboleth" }),
@@ -150,7 +150,7 @@ export const PRESETS: InstitutionPreset[] = [
 	preset("york", "University of York", { saml: "https://shib.york.ac.uk/shibboleth" }),
 ];
 
-export const DEFAULT_INSTITUTION_ID = "kcl";
+export const DEFAULT_INSTITUTION_ID = "none";
 
 export function findPreset(id: string | undefined): InstitutionPreset | null {
 	return PRESETS.find((p) => p.id === id) ?? null;
@@ -236,7 +236,7 @@ export function normalizeInstitution(input: unknown): InstitutionSettings {
 	if (id) out.id = id;
 	const domain = o.openathensDomain === undefined ? undefined : normHost(str(o.openathensDomain));
 	if (domain) {
-		if (!HOSTNAME_RE.test(domain)) throw new Error("the OpenAthens domain is not a valid domain name (for example kcl.ac.uk)");
+		if (!HOSTNAME_RE.test(domain)) throw new Error("the OpenAthens domain is not a valid domain name (for example university.edu)");
 		out.openathensDomain = domain;
 	} else if (domain === "") out.openathensDomain = "";
 	if (o.shibbolethEntityId !== undefined) {
@@ -282,9 +282,9 @@ function proxyOf(prefix: string | undefined): { login_host: string; suffix: stri
 	return p.ok ? { login_host: p.loginHost, suffix: p.suffix } : null;
 }
 
-/** The institution settings become the engine's institution block. Absent settings = the engine default (KCL). */
+/** The institution settings become the engine's institution block. Absent settings = no institution (open access only). */
 export function resolveInstitution(s: InstitutionSettings | undefined): ResolvedInstitution {
-	if (!s) return describe(DEFAULT_INSTITUTION_ID, "kcl", true, undefined, KCL_ENGINE);
+	if (!s) return describe(DEFAULT_INSTITUTION_ID, "none", false, undefined, blankEngine("No institution", "", "", null));
 	const id = s.id || findPreset(slug(s.name))?.id || "other";
 	if (id === "none") {
 		const e = blankEngine(s.name || "No institution", "", "", null);

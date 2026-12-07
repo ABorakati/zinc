@@ -13,7 +13,7 @@ Phase 2 (a later round, not now) builds the host. Do not write host code, TypeSc
 
 ## Five agents, one worktree
 
-All five agents work at the same time in `C:\Users\abora\zotero-next\.claude\worktrees\wasm-plugins` (branch
+All five agents work at the same time in `C:\Users\<user>\zotero-next\.claude\worktrees\wasm-plugins` (branch
 `claude/wasm-plugins`, cut from `main`). Each agent owns files. Edit only your own files.
 
 | Area | Owner files |
@@ -37,7 +37,7 @@ All five agents work at the same time in `C:\Users\abora\zotero-next\.claude\wor
 
 ## Decisions already made (from the spike)
 
-Read `C:\Users\abora\zotero-next\.claude\worktrees\wasm-plugin-spike-b1f662\docs\developer-guide\wasm-plugins-spike.md` and
+Read `C:\Users\<user>\zotero-next\.claude\worktrees\wasm-plugin-spike-b1f662\docs\developer-guide\wasm-plugins-spike.md` and
 the spike's WIT at `...\wasm-plugin-spike-b1f662\spikes\wasm-plugins\wit\plugin.wit`. In short:
 
 - Plugins are WebAssembly components (the component model, WIT interfaces), run by Wasmtime (`zhw`).
@@ -55,7 +55,7 @@ the spike's WIT at `...\wasm-plugin-spike-b1f662\spikes\wasm-plugins\wit\plugin.
 
 ## Sources of truth
 
-- Zotero's source (sparse, shallow, current main): `C:\Users\abora\AppData\Local\Temp\zotero-src`. Read-only. Add paths with
+- Zotero's source (sparse, shallow, current main): `C:\Users\<user>\AppData\Local\Temp\zotero-src`. Read-only. Add paths with
   `git -C <that dir> sparse-checkout add --no-cone <path>`. Key paths: `chrome/content/zotero/xpcom/pluginAPI/`,
   `chrome/content/zotero/elements/`, `chrome/content/zotero/xpcom/reader.js`, `xpcom/notifier.js`, `xpcom/prefs.js`,
   `xpcom/plugins.js`, `xpcom/data/`, `xpcom/search.js`, `zoteroPane.js`, `tabs.js`, `contextPane.js`, `itemTree.jsx`,
@@ -63,7 +63,7 @@ the spike's WIT at `...\wasm-plugin-spike-b1f662\spikes\wasm-plugins\wit\plugin.
 - Zotero 7 developer docs: https://www.zotero.org/support/dev/zotero_7_for_developers ; `windingwind/zotero-plugin-toolkit`
   and `windingwind/zotero-types` on GitHub (what real plugins use in practice).
 - Zinc's Zotero-compat layer (a different, JS-sandbox approach; useful as a map of what Zinc already exposes and how):
-  `C:\Users\abora\zotero-next\.claude\worktrees\zotero-plugins\gpui-ui\src\plugins\` and its doc
+  `C:\Users\<user>\zotero-next\.claude\worktrees\zotero-plugins\gpui-ui\src\plugins\` and its doc
   `...\zotero-plugins\docs\developer-guide\zotero-plugins.md`. Read-only.
 - Zinc itself, in your worktree: `gpui-ui/src/` (the UI: `itempane/`, `table/`, `sidebar/`, `reader/` including
   `reader/plugins.ts`, `settings/`, `shell/`, `ui/`, `theme.ts`), `core/` (the local server; `core/schema.sql`), and
@@ -83,7 +83,7 @@ command there. Fix only errors in your own files.
 
 ## Safety
 
-- Never open or write `data/library.sqlite`, `C:\Users\abora\Zotero\*`, or anything on ports 23119 / 23120.
+- Never open or write `data/library.sqlite`, `C:\Users\<user>\Zotero\*`, or anything on ports 23119 / 23120.
 - Bun only: `bun`, `bunx`. No node, npm or npx. No `cargo` in this phase.
 - Disk C: is nearly full. Do not run `bun install` in the worktree. Write scratch output only under `%TEMP%`.
 - No pushes, no network posts. Reading web pages and downloading Zotero's own source from github.com/zotero is fine.

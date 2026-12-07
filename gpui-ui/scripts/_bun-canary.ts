@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 
 export const CANARY_VERSION = "1.4.4-canary.20261116.1";
-const WINDOWS_LOCAL = "C:/Users/abora/zn-ws/_tmp/bun-aot/canary-2026-11-16/bun-windows-x64/bun.exe";
+const WINDOWS_LOCAL = "C:/Users/<user>/zn-ws/_tmp/bun-aot/canary-2026-11-16/bun-windows-x64/bun.exe";
 
 /** npm package per `${process.platform}-${process.arch}`, with its sha512 (base64, npm's dist.integrity) for CANARY_VERSION. */
 const PACKAGES: Record<string, { name: string; sha512: string }> = {

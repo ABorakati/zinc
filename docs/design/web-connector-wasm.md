@@ -10,7 +10,7 @@ Short answer: yes. The WebAssembly app runs unchanged as a Manifest V3 extension
 
 | Piece | Where | What it does |
 |---|---|---|
-| Zinc Connector | `C:\Users\abora\zotero-next-connector` (separate repo, fork of Zotero Connectors, Chrome MV3) | Saves pages. Every connector call goes over Chrome native messaging (`src/browserExt/nativeHost.js`), not HTTP. |
+| Zinc Connector | `C:\Users\<user>\zotero-next-connector` (separate repo, fork of Zotero Connectors, Chrome MV3) | Saves pages. Every connector call goes over Chrome native messaging (`src/browserExt/nativeHost.js`), not HTTP. |
 | Native host | `connector-host/` | `zotero-next-host.exe`, started by Chrome on demand. Runs the core's connector handlers against `library.sqlite` (WAL, safe next to the running app). Frames: 4-byte length + JSON; host-to-browser messages are cut into chunks under 1 MB. |
 | Browser build of the app | `gpui-ui/web/` (`build.ts`, `main.tsx`, `sqlite.ts`, `pdf.ts`), CI job "Browser build" (`.github/workflows/web.yml`) | The real UI (GPUI compiled to WebAssembly, GPUIX `browser.mjs`) on the real core (`core/src/api.ts` `handleApi`), SQLite WebAssembly, PDFium WebAssembly. A demo library loaded into memory. |
 | UI-to-core seam | `gpui-ui/src/api.ts` `setDirect()` | The UI sends every API call as a `Request` to one function. The desktop app points it at the in-process core or loopback HTTP. The web build points it at `handleApi(req, db)` in the tab (`gpui-ui/web/main.tsx`). |
@@ -135,7 +135,7 @@ Main risks: a GPUI code path that needs `eval` or blob workers (blocked by MV3);
 
 ## 6. Phase 2 built: the library in the connector
 
-Status: 2026-11-12. Branches: `claude/connector-library-05fc7d` (zotero-next) and `connector-library` (zotero-next-connector, worktree `C:\Users\abora\zotero-next-connector-library`). Not merged, not pushed.
+Status: 2026-11-12. Branches: `claude/connector-library-05fc7d` (zotero-next) and `connector-library` (zotero-next-connector, worktree `C:\Users\<user>\zotero-next-connector-library`). Not merged, not pushed.
 
 What was built:
 

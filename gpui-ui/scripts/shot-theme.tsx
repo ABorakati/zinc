@@ -9,7 +9,7 @@ import { textStyle, tokens, tw, twUnknown } from "../src/theme";
 
 const out =
 	process.argv[2] ??
-	"C:/Users/abora/AppData/Local/Temp/claude/C--Users-abora-Hecate/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/gpui-shots/theme.png";
+	"C:/Users/<user>/AppData/Local/Temp/claude/C--Users-user-workspace/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/gpui-shots/theme.png";
 
 const SWATCHES = [
 	"background",

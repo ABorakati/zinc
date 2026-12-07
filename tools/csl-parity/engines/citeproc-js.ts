@@ -6,7 +6,7 @@ import CSL from "../../../core/node_modules/citeproc/citeproc_commonjs.js";
 import { CACHE_DIR, type Cluster, type Engine, type Job, type Result } from "../types";
 
 const CSL_ANY = CSL as any;
-const WORD_DEMO_LOCALES = "C:/Users/abora/zotero-next/website/word-demo/locales";
+const WORD_DEMO_LOCALES = "C:/Users/<user>/zotero-next/website/word-demo/locales";
 const CLUSTER_ITEM_KEYS = ["locator", "label", "prefix", "suffix", "suppress-author", "author-only"] as const;
 
 const localeCache = new Map<string, string>();

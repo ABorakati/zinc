@@ -68,7 +68,7 @@ Code: `core/src/update/` (`version.ts`, `manifest.ts`, `machine.ts` state machin
    (a public key is safe to commit). `scripts/_update-key.ts` reads it and `build.ts` bakes it into the exe. A build without a key never updates.
    A packaged exe cannot be pointed at another key by an environment variable.
 3. The private key is only read by `release.ts` from `ZN_UPDATE_KEY`, which must not point inside the repo.
-   The private key in `C:\Users\abora\zn-ws\_tmp\update\` is a throw-away TEST key; never ship with it.
+   The private key in `C:\Users\<user>\zn-ws\_tmp\update\` is a throw-away TEST key; never ship with it.
 
 ## Where to host the feed
 

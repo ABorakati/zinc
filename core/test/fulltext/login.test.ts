@@ -855,8 +855,12 @@ describe("CookieJar.merge", () => {
 // ---------------------------------------------------------------- institutions, settings, API
 
 describe("institutions and settings", () => {
-	test("no institution configured = the engine default, unchanged", () => {
-		const cfg = buildEngineConfig({});
+	test("no institution configured defaults to none; KCL preset works when selected", () => {
+		const def = buildEngineConfig({});
+		expect(def.institution).toMatchObject({ name: "No institution" });
+		expect(def.inst).toMatchObject({ enabled: false, login_mode: "handoff" });
+
+		const cfg = buildEngineConfig({ institution: normalizeInstitution({ id: "kcl", name: "King's College London" }) });
 		expect(cfg.institution).toMatchObject({
 			name: "King's College London",
 			openathens_domain: "kcl.ac.uk",
@@ -968,7 +972,7 @@ describe.skipIf(!HAVE_FULLTEXT_WASM)("Find Full Text API: settings, institutions
 		const { dir, call } = setup();
 		const v0 = (await (await call("GET", "/settings"))!.json()) as FullTextSettingsView;
 		expect(v0.isDefaultInstitution).toBe(true);
-		expect(v0.institution.name).toBe("King's College London");
+		expect(v0.institution.name).toBe("No institution");
 		expect(v0.embeddedBrowser).toBe(false);
 
 		const put = await call("PUT", "/settings", {
@@ -1007,7 +1011,7 @@ describe.skipIf(!HAVE_FULLTEXT_WASM)("Find Full Text API: settings, institutions
 
 		const back = (await (await call("PUT", "/settings", { institution: null }))!.json()) as FullTextSettingsView;
 		expect(back.isDefaultInstitution).toBe(true);
-		expect(back.institution.name).toBe("King's College London");
+		expect(back.institution.name).toBe("No institution");
 	});
 
 	test("institutions search: presets, then federation hits for 3+ characters; offline is fine", async () => {
@@ -1049,9 +1053,9 @@ describe.skipIf(!HAVE_FULLTEXT_WASM)("Find Full Text API: settings, institutions
 	test("sign-in without a bridge: unavailable; status not available", async () => {
 		const { call } = setup();
 		const r = (await (await call("POST", "/sign-in"))!.json()) as FullTextSignInResult;
-		expect(r).toEqual({ result: "unavailable", institution: "King's College London" });
+		expect(r).toEqual({ result: "unavailable", institution: "No institution" });
 		const st = (await (await call("GET", "/sign-in/status"))!.json()) as FullTextSignInStatus;
-		expect(st).toMatchObject({ available: false, signedIn: false, institution: "King's College London" });
+		expect(st).toMatchObject({ available: false, signedIn: false, institution: "No institution" });
 	});
 
 	test("sign-in with a bridge uses the configured institution; status follows", async () => {
@@ -1089,6 +1093,7 @@ describe.skipIf(!HAVE_FULLTEXT_WASM)("Find Full Text API: settings, institutions
 		bridge.cookies = [{ name: "oa", value: "x", domain: ".openathens.net", path: "/", secure: true, httpOnly: true }];
 		setBrowserBridge(bridge);
 		const { call } = setup();
+		await call("PUT", "/settings", { institution: { id: "ucl", name: "University College London" } });
 		const st = (await (await call("GET", "/sign-in/status"))!.json()) as FullTextSignInStatus;
 		expect(st.signedIn).toBe(true);
 		expect(bridge.cookieCalls[0]).toBe("https://login.openathens.net/");
@@ -1099,6 +1104,7 @@ describe.skipIf(!HAVE_FULLTEXT_WASM)("Find Full Text API: settings, institutions
 		bridge.cookies = [{ name: "oa", value: "x", domain: ".openathens.net", path: "/", secure: true, httpOnly: true }];
 		setBrowserBridge(bridge);
 		const { call } = setup();
+		await call("PUT", "/settings", { institution: { id: "ucl", name: "University College London" } });
 		expect(((await (await call("GET", "/sign-in/status"))!.json()) as FullTextSignInStatus).signedIn).toBe(true);
 		// the session was marked signed in, so it stays signed in without re-reading cookies (downloads use the browser)
 		bridge.cookies = [];

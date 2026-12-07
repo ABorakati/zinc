@@ -1,5 +1,5 @@
 // Copies Zotero's saved searches into a zotero-next library (table saved_searches).
-//   bun core/scripts/import-saved-searches.ts --zotero C:/Users/abora/Zotero --db <library.sqlite> [--apply]
+//   bun core/scripts/import-saved-searches.ts --zotero C:/Users/<user>/Zotero --db <library.sqlite> [--apply]
 // Zotero's DB is only ever read from a snapshot copy (zotero.sqlite + -wal + -shm in a temp dir).
 // Without --apply it prints what would be imported (dry run); with --apply it adds the searches to
 // --db (searches with an existing name are skipped, so it is safe to re-run).

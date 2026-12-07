@@ -22,7 +22,7 @@ import { OverlayHost } from "../src/ui";
 
 uiState.disableWrites();
 
-const DIR = "C:/Users/abora/AppData/Local/Temp/claude/C--Users-abora-Hecate/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/gpui-shots";
+const DIR = "C:/Users/<user>/AppData/Local/Temp/claude/C--Users-user-workspace/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/gpui-shots";
 const args = process.argv.slice(2);
 const flag = (n: string) => args.indexOf(`--${n}`);
 const val = (n: string, d: string) => (flag(n) >= 0 ? args[flag(n) + 1]! : d);

@@ -1039,7 +1039,7 @@ pub struct EngineInstitution {
 }
 
 pub const WARM_TARGET: &str = "https://www.nature.com/";
-pub const DEFAULT_INSTITUTION_ID: &str = "kcl";
+pub const DEFAULT_INSTITUTION_ID: &str = "none";
 
 const GENERIC_IDP_HOSTS: &[&str] = &[
     "login.openathens.net",
@@ -1131,7 +1131,6 @@ fn make_preset(
 
 pub fn presets() -> Vec<InstitutionPreset> {
     vec![
-        make_preset("kcl", "King's College London", Some("kcl.ac.uk"), Some("https://kclidp.kcl.ac.uk/idp/shibboleth"), Some("login.kcl.idm.oclc.org")),
         make_preset("bath", "University of Bath", None, Some("https://idp.bath.ac.uk/shibboleth"), None),
         make_preset("birmingham", "University of Birmingham", None, Some("https://idp.bham.ac.uk/shibboleth"), None),
         make_preset("bristol", "University of Bristol", None, Some("https://idp.bris.ac.uk/shibboleth"), None),
@@ -1142,6 +1141,7 @@ pub fn presets() -> Vec<InstitutionPreset> {
         make_preset("exeter", "University of Exeter", None, Some("https://elibrary.exeter.ac.uk/idp/shibboleth"), None),
         make_preset("glasgow", "University of Glasgow", None, Some("https://idp.gla.ac.uk/shibboleth"), Some("login.uofglasgow.idm.oclc.org")),
         make_preset("imperial", "Imperial College London", None, Some("https://shibboleth.imperial.ac.uk/shibboleth"), None),
+        make_preset("kcl", "King's College London", Some("kcl.ac.uk"), Some("https://kclidp.kcl.ac.uk/idp/shibboleth"), Some("login.kcl.idm.oclc.org")),
         make_preset("lancaster", "Lancaster University", None, Some("https://idp.lancs.ac.uk/idp/shibboleth"), None),
         make_preset("leeds", "University of Leeds", Some("leeds.ac.uk"), Some("https://passport01.leeds.ac.uk/idp/shibboleth"), None),
         make_preset("leicester", "University of Leicester", None, Some("https://idp.le.ac.uk/shibboleth"), None),
@@ -1415,7 +1415,7 @@ pub fn normalize_institution(input: &Value) -> Result<InstitutionSettings, Strin
         if !domain.is_empty() {
             if !is_valid_hostname(&domain) {
                 return Err(
-                    "the OpenAthens domain is not a valid domain name (for example kcl.ac.uk)"
+                    "the OpenAthens domain is not a valid domain name (for example university.edu)"
                         .to_owned(),
                 );
             }
@@ -1572,12 +1572,13 @@ fn describe(
 
 pub fn resolve_institution(s: Option<&InstitutionSettings>) -> ResolvedInstitution {
     let Some(s) = s else {
+        let e = blank_engine("No institution".to_owned(), String::new(), String::new(), None);
         return describe(
             DEFAULT_INSTITUTION_ID.to_owned(),
-            "kcl".to_owned(),
-            true,
+            "none".to_owned(),
+            false,
             None,
-            kcl_engine(),
+            e,
         );
     };
     let id = s
@@ -3508,9 +3509,10 @@ mod tests {
 
     #[test]
     fn institutions_config_presets_and_validation() {
-        // Default = KCL
+        // Default = no institution (open access only until user selects one)
         let cfg = build_engine_config(&FulltextSettings::default(), BuildOptions::default());
-        assert_eq!(cfg.institution.get("name").and_then(Value::as_str), Some("King's College London"));
+        assert_eq!(cfg.institution.get("name").and_then(Value::as_str), Some("No institution"));
+        assert_eq!(cfg.inst.get("enabled").and_then(Value::as_bool), Some(false));
         assert_eq!(cfg.inst.get("login_mode").and_then(Value::as_str), Some("handoff"));
 
         // Embedded browser switches login_mode to window unless forced to handoff

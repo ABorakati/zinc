@@ -32,8 +32,17 @@ fn institution(v: Value) -> InstitutionSettings {
 }
 
 #[test]
-fn no_institution_configured_is_the_engine_default_kcl_unchanged() {
-    let cfg = build_engine_config(&FulltextSettings::default(), BuildOptions::default());
+fn no_institution_configured_defaults_to_none_and_kcl_preset_works_when_selected() {
+    let default_cfg = build_engine_config(&FulltextSettings::default(), BuildOptions::default());
+    assert_eq!(default_cfg.institution["name"], "No institution");
+    assert_eq!(default_cfg.inst["enabled"], false);
+    assert_eq!(default_cfg.inst["login_mode"], "handoff");
+
+    let kcl_settings = FulltextSettings {
+        institution: Some(institution(json!({ "id": "kcl", "name": "King's College London" }))),
+        ..Default::default()
+    };
+    let cfg = build_engine_config(&kcl_settings, BuildOptions::default());
     let i = &cfg.institution;
     assert_eq!(i["name"], "King's College London");
     assert_eq!(i["openathens_domain"], "kcl.ac.uk");

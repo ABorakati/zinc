@@ -21,7 +21,7 @@ import { hasClipboardImage, readClipboardImage } from "../src/shell/clipboard-wi
 import { OverlayHost } from "../src/ui";
 
 const KEY = "I3ME399W";
-const OUT_DIR = "C:/Users/abora/zn-ws/_tmp/annot-tools/probe-results";
+const OUT_DIR = "C:/Users/<user>/zn-ws/_tmp/annot-tools/probe-results";
 await Bun.$`mkdir -p ${OUT_DIR}`;
 
 console.log("=== 1. Starting Annotations Tools Probe ===");

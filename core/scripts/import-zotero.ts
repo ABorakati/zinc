@@ -1,4 +1,4 @@
-// Usage: bun core/scripts/import-zotero.ts --zotero C:/Users/abora/Zotero --out data/library.sqlite [--replace]
+// Usage: bun core/scripts/import-zotero.ts --zotero C:/Users/<user>/Zotero --out data/library.sqlite [--replace]
 import { dirname, join } from "node:path";
 import { importZotero } from "../src/import/zotero";
 

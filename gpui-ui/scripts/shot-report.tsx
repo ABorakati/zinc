@@ -12,7 +12,7 @@ import { REPORT_DAYS, type Report } from "../src/features/report/report";
 import { formatReport } from "../src/shell/errorlog";
 
 const args = process.argv.slice(2);
-const outDir = args.find((a) => /[\\/]/.test(a)) ?? "C:/Users/abora/zn-ws/_tmp/errorlog";
+const outDir = args.find((a) => /[\\/]/.test(a)) ?? "C:/Users/<user>/zn-ws/_tmp/errorlog";
 const mode = args.includes("light") ? "light" : "dark";
 mkdirSync(outDir, { recursive: true });
 

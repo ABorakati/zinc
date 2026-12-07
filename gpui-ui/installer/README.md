@@ -3,7 +3,7 @@
 `bun gpui-ui/scripts/installer.ts` builds `gpui-ui/out/installer/Zinc-Setup-<version>.exe` (and a `.json` with version, size and
 sha256) from the packaged AOT folder (`bun gpui-ui/scripts/package.ts --aot`). It does not rebuild the package.
 
-Tool: Inno Setup 7 (`zotero-next.iss`). Found via `ZN_ISCC`, `C:/Users/abora/zn-ws/_tmp/installer/inno/ISCC.exe`,
+Tool: Inno Setup 7 (`zotero-next.iss`). Found via `ZN_ISCC`, `C:/Users/<user>/zn-ws/_tmp/installer/inno/ISCC.exe`,
 `%LOCALAPPDATA%\Programs\Inno Setup 7`, Program Files or PATH. To get it without admin: download `innosetup-7.1.1-x64.exe` from
 https://github.com/jrsoftware/issrc/releases and run it with `/VERYSILENT /CURRENTUSER /PORTABLE=1 /NOICONS /DIR=<folder>`.
 
@@ -26,7 +26,7 @@ https://github.com/jrsoftware/issrc/releases and run it with `/VERYSILENT /CURRE
 
 Two ways to save from the browser into the library:
 
-- **Zinc Connector** (this component): a fork of the Zotero Connector (`C:\Users\abora\zotero-next-connector`, branch
+- **Zinc Connector** (this component): a fork of the Zotero Connector (`C:\Users\<user>\zotero-next-connector`, branch
   `zotero-next`) that talks to `zotero-next-host.exe` over Chrome native messaging. Saves go straight into the library database, **with
   the app closed**. Works in Chrome and Edge.
 - **The official Zotero Connector** from the Chrome Web Store or the Edge Add-ons store: needs nothing from this installer, but only works

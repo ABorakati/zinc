@@ -31,7 +31,7 @@ if (!KEY) {
 }
 const OUT = val(
 	"out",
-	"C:/Users/abora/AppData/Local/Temp/claude/C--Users-abora-Hecate/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/reader-shots",
+	"C:/Users/<user>/AppData/Local/Temp/claude/C--Users-user-workspace/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/reader-shots",
 );
 mkdirSync(OUT, { recursive: true });
 setReaderDpr(1);

@@ -488,6 +488,12 @@ fn open_access_only_runs_say_so_and_institutional_access_can_be_switched_off() {
     insert_article(&db, "ITEM0001", 1);
 
     let (mut svc, inputs) = service_with(&fs, vec![run_finished(json!([]))]);
+    svc.update_settings(
+        &fs,
+        None,
+        &json!({ "institution": { "id": "ucl", "name": "University College London" } }),
+    )
+    .unwrap();
     svc.start(&db, &fs, &clock, None, &["ITEM0001".into()], true)
         .unwrap();
     svc.drive(&db, &fs, &pdf_http(), &clock, None, None, None, 8);
@@ -582,7 +588,7 @@ fn settings_round_trip_is_persisted_in_the_settings_file_and_bad_input_is_reject
 
     let v0 = svc.settings_view(&fs, None);
     assert!(v0.is_default_institution);
-    assert_eq!(v0.institution.name, "King's College London");
+    assert_eq!(v0.institution.name, "No institution");
     assert!(!v0.embedded_browser);
 
     let v1 = svc
@@ -644,7 +650,7 @@ fn settings_round_trip_is_persisted_in_the_settings_file_and_bad_input_is_reject
         .update_settings(&fs, None, &json!({ "institution": null }))
         .unwrap();
     assert!(back.is_default_institution);
-    assert_eq!(back.institution.name, "King's College London");
+    assert_eq!(back.institution.name, "No institution");
 }
 
 // ---------------------------------------------------------------- institution search
@@ -820,14 +826,14 @@ fn sign_in_without_a_bridge_is_unavailable_and_the_status_says_not_available() {
         r,
         FullTextSignInResult {
             result: "unavailable".into(),
-            institution: "King's College London".into(),
+            institution: "No institution".into(),
             ca_error: None
         }
     );
     let st = svc.sign_in_status(&fs, &clock, None);
     assert!(!st.available);
     assert!(!st.signed_in);
-    assert_eq!(st.institution.as_deref(), Some("King's College London"));
+    assert_eq!(st.institution.as_deref(), Some("No institution"));
 }
 
 #[test]
@@ -899,6 +905,12 @@ fn the_status_is_signed_in_when_the_session_holds_cookies_and_stays_so_without_r
     let mut bridge = SignInBridge::new();
     bridge.cookies = vec![openathens_cookie()];
     let (mut svc, _) = service_with(&fs, Vec::new());
+    svc.update_settings(
+        &fs,
+        Some(&bridge),
+        &json!({ "institution": { "id": "ucl", "name": "University College London" } }),
+    )
+    .unwrap();
 
     assert!(svc.sign_in_status(&fs, &clock, Some(&bridge)).signed_in);
     assert_eq!(

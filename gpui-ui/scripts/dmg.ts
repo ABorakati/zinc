@@ -74,7 +74,7 @@ const plist = {
 	CFBundleDisplayName: "Zinc",
 	CFBundleExecutable: "zotero-next-gpui",
 	CFBundleIconFile: "Zinc",
-	CFBundleIdentifier: "io.github.aborakati.zinc",
+	CFBundleIdentifier: "org.zinc.app",
 	CFBundleInfoDictionaryVersion: "6.0",
 	CFBundleName: "Zinc",
 	CFBundlePackageType: "APPL",

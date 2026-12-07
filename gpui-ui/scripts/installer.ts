@@ -12,7 +12,7 @@
 //   --reuse-connector  use the staged connector (and its already built host and extension) instead of rebuilding
 //   --test             a differently identified installer ("Zinc (installer test)", own AppId), file name ending -TEST: for sandbox runs
 //
-// Inno Setup is found via ZN_ISCC, then C:/Users/abora/zn-ws/_tmp/installer/inno, %LOCALAPPDATA%/Programs/Inno Setup 7, Program Files, PATH.
+// Inno Setup is found via ZN_ISCC, then C:/Users/<user>/zn-ws/_tmp/installer/inno, %LOCALAPPDATA%/Programs/Inno Setup 7, Program Files, PATH.
 // Signing (scripts/sign.ts): with a certificate configured the add-in dll, the setup and the uninstaller are signed through ISCC's
 // SignTool hook, and the package's exe and zn_pdf.dll are signed first if they are not yet; without one, "unsigned: ..." is printed.
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -50,7 +50,7 @@ const run = (cmd: string[], cwd = root) => {
 function findIscc(): string {
 	const cands = [
 		process.env.ZN_ISCC,
-		"C:/Users/abora/zn-ws/_tmp/installer/inno/ISCC.exe",
+		"C:/Users/<user>/zn-ws/_tmp/installer/inno/ISCC.exe",
 		process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, "Programs", "Inno Setup 7", "ISCC.exe"),
 		"C:/Program Files (x86)/Inno Setup 7/ISCC.exe",
 		"C:/Program Files/Inno Setup 7/ISCC.exe",

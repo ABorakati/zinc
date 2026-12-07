@@ -9,7 +9,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CACHE_DIR, type CslItem, type Job } from "../types";
 
-const STYLES = "C:/Users/abora/zotero-next/website/word-demo/styles";
+const STYLES = "C:/Users/<user>/zotero-next/website/word-demo/styles";
 
 const items: CslItem[] = [
 	{

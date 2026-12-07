@@ -2635,127 +2635,150 @@ mod tests {
         true
     }
 
+    fn minimal_zotero_db_template() -> &'static [u8] {
+        use std::sync::OnceLock;
+        static TEMPLATE: OnceLock<Vec<u8>> = OnceLock::new();
+        TEMPLATE.get_or_init(|| {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = std::env::temp_dir()
+                .join(format!("zn-zotero-rs-template-{}-{seq}.sqlite", std::process::id()));
+            let _ = std::fs::remove_file(&tmp);
+            {
+                let conn = Connection::open(&tmp).unwrap();
+                // Single transaction + synchronous=OFF while building the immutable seed template
+                // avoids ~1,100 per-INSERT NTFS journal fsyncs (~165s/test on Windows CI).
+                conn.execute_batch(
+                    "PRAGMA synchronous = OFF;
+                    PRAGMA journal_mode = MEMORY;
+                    PRAGMA foreign_keys = ON;
+                    BEGIN;
+                    CREATE TABLE libraries (
+                        libraryID INTEGER PRIMARY KEY, type TEXT NOT NULL, editable INT DEFAULT 1,
+                        filesEditable INT DEFAULT 1, version INT DEFAULT 0, storageVersion INT DEFAULT 0,
+                        lastSync INT DEFAULT 0, archived INT DEFAULT 0, clientVersion INT DEFAULT 0
+                    );
+                    CREATE TABLE itemTypesCombined (itemTypeID INTEGER PRIMARY KEY, typeName TEXT NOT NULL UNIQUE, display INT DEFAULT 2, custom INT DEFAULT 0);
+                    CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT NOT NULL UNIQUE, label TEXT, custom INT DEFAULT 0);
+                    CREATE TABLE itemTypeFieldsCombined (itemTypeID INT NOT NULL, fieldID INT NOT NULL, hide INT DEFAULT 0, orderIndex INT DEFAULT 0, PRIMARY KEY (itemTypeID, fieldID));
+                    CREATE TABLE baseFieldMappingsCombined (itemTypeID INT NOT NULL, baseFieldID INT NOT NULL, fieldID INT NOT NULL, PRIMARY KEY (itemTypeID, baseFieldID, fieldID));
+                    CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT NOT NULL UNIQUE);
+                    CREATE TABLE itemTypeCreatorTypes (itemTypeID INT NOT NULL, creatorTypeID INT NOT NULL, primaryField INT DEFAULT 0, PRIMARY KEY (itemTypeID, creatorTypeID));
+                    CREATE TABLE charsets (charsetID INTEGER PRIMARY KEY, charset TEXT NOT NULL UNIQUE);
+                    CREATE TABLE settings (setting TEXT NOT NULL, key TEXT NOT NULL, value, PRIMARY KEY (setting, key));
+                    CREATE TABLE items (
+                        itemID INTEGER PRIMARY KEY AUTOINCREMENT, itemTypeID INT NOT NULL REFERENCES itemTypesCombined(itemTypeID),
+                        dateAdded TEXT NOT NULL, dateModified TEXT NOT NULL, clientDateModified TEXT NOT NULL,
+                        libraryID INT NOT NULL REFERENCES libraries(libraryID), key TEXT NOT NULL,
+                        version INT NOT NULL DEFAULT 0, synced INT NOT NULL DEFAULT 0, clientVersion INT NOT NULL DEFAULT 0,
+                        UNIQUE (libraryID, key)
+                    );
+                    CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY REFERENCES items(itemID) ON DELETE CASCADE, dateDeleted TEXT NOT NULL);
+                    CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY AUTOINCREMENT, value UNIQUE, valueNormalized TEXT);
+                    CREATE TABLE itemData (itemID INT NOT NULL REFERENCES items(itemID) ON DELETE CASCADE, fieldID INT NOT NULL REFERENCES fieldsCombined(fieldID), valueID INT NOT NULL REFERENCES itemDataValues(valueID), PRIMARY KEY (itemID, fieldID));
+                    CREATE TABLE creators (creatorID INTEGER PRIMARY KEY AUTOINCREMENT, firstName TEXT NOT NULL, lastName TEXT NOT NULL, fieldMode INT NOT NULL DEFAULT 0, firstNameNormalized TEXT, lastNameNormalized TEXT);
+                    CREATE TABLE itemCreators (itemID INT NOT NULL REFERENCES items(itemID) ON DELETE CASCADE, creatorID INT NOT NULL REFERENCES creators(creatorID) ON DELETE CASCADE, creatorTypeID INT NOT NULL DEFAULT 1 REFERENCES creatorTypes(creatorTypeID), orderIndex INT NOT NULL DEFAULT 0, PRIMARY KEY (itemID, creatorID, creatorTypeID, orderIndex), UNIQUE (itemID, orderIndex));
+                    CREATE TABLE tags (tagID INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, nameNormalized TEXT);
+                    CREATE TABLE itemTags (itemID INT NOT NULL REFERENCES items(itemID) ON DELETE CASCADE, tagID INT NOT NULL REFERENCES tags(tagID) ON DELETE CASCADE, type INT NOT NULL DEFAULT 0, PRIMARY KEY (itemID, tagID));
+                    CREATE TABLE collections (collectionID INTEGER PRIMARY KEY AUTOINCREMENT, collectionName TEXT NOT NULL, parentCollectionID INT REFERENCES collections(collectionID), clientDateModified TEXT NOT NULL, libraryID INT NOT NULL REFERENCES libraries(libraryID), key TEXT NOT NULL, version INT NOT NULL DEFAULT 0, synced INT NOT NULL DEFAULT 0, clientVersion INT NOT NULL DEFAULT 0, UNIQUE (libraryID, key));
+                    CREATE TABLE deletedCollections (collectionID INTEGER PRIMARY KEY REFERENCES collections(collectionID) ON DELETE CASCADE, dateDeleted TEXT NOT NULL);
+                    CREATE TABLE collectionItems (collectionID INT NOT NULL REFERENCES collections(collectionID) ON DELETE CASCADE, itemID INT NOT NULL REFERENCES items(itemID) ON DELETE CASCADE, orderIndex INT NOT NULL DEFAULT 0, PRIMARY KEY (collectionID, itemID));
+                    CREATE TABLE relationPredicates (predicateID INTEGER PRIMARY KEY AUTOINCREMENT, predicate TEXT UNIQUE);
+                    CREATE TABLE itemRelations (itemID INT NOT NULL REFERENCES items(itemID) ON DELETE CASCADE, predicateID INT NOT NULL REFERENCES relationPredicates(predicateID), object TEXT NOT NULL, PRIMARY KEY (itemID, predicateID, object));
+                    CREATE TABLE publicationsItems (itemID INTEGER PRIMARY KEY REFERENCES items(itemID) ON DELETE CASCADE);
+                    CREATE TABLE itemNotes (itemID INTEGER PRIMARY KEY REFERENCES items(itemID) ON DELETE CASCADE, parentItemID INT REFERENCES items(itemID) ON DELETE CASCADE, note TEXT, title TEXT);
+                    CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY REFERENCES items(itemID) ON DELETE CASCADE, parentItemID INT REFERENCES items(itemID) ON DELETE CASCADE, linkMode INT, contentType TEXT, charsetID INT REFERENCES charsets(charsetID), path TEXT, syncState INT, storageModTime INT, storageHash TEXT, lastProcessedModificationTime INT, lastRead TEXT);
+                    CREATE TABLE itemAnnotations (itemID INTEGER PRIMARY KEY REFERENCES items(itemID) ON DELETE CASCADE, parentItemID INT NOT NULL REFERENCES items(itemID) ON DELETE CASCADE, type INT, authorName TEXT, text TEXT, textNormalized TEXT, comment TEXT, commentNormalized TEXT, color TEXT, pageLabel TEXT, sortIndex TEXT, position TEXT, isExternal INT);
+                    CREATE TABLE syncDeleteLog (syncObjectTypeID INT NOT NULL, libraryID INT NOT NULL, key TEXT NOT NULL, dateDeleted TEXT NOT NULL, PRIMARY KEY (syncObjectTypeID, libraryID, key));
+
+                    CREATE TRIGGER trg_itemData_valid_field BEFORE INSERT ON itemData
+                    WHEN NOT EXISTS (SELECT 1 FROM items i JOIN itemTypeFieldsCombined f ON f.itemTypeID = i.itemTypeID WHERE i.itemID = NEW.itemID AND f.fieldID = NEW.fieldID)
+                    BEGIN SELECT RAISE(ABORT, 'itemData fieldID is invalid for item itemTypeID'); END;
+
+                    CREATE TRIGGER trg_itemCreators_valid_type BEFORE INSERT ON itemCreators
+                    WHEN NOT EXISTS (SELECT 1 FROM items i JOIN itemTypeCreatorTypes c ON c.itemTypeID = i.itemTypeID WHERE i.itemID = NEW.itemID AND c.creatorTypeID = NEW.creatorTypeID)
+                    BEGIN SELECT RAISE(ABORT, 'itemCreators creatorTypeID is invalid for item itemTypeID'); END;
+
+                    CREATE TRIGGER trg_items_type_change_fields BEFORE UPDATE OF itemTypeID ON items
+                    WHEN EXISTS (SELECT 1 FROM itemData d WHERE d.itemID = NEW.itemID AND d.fieldID NOT IN (SELECT fieldID FROM itemTypeFieldsCombined WHERE itemTypeID = NEW.itemTypeID))
+                    BEGIN SELECT RAISE(ABORT, 'stale itemData fieldID invalid for new itemTypeID'); END;
+
+                    CREATE TRIGGER trg_items_type_change_creators BEFORE UPDATE OF itemTypeID ON items
+                    WHEN EXISTS (SELECT 1 FROM itemCreators c WHERE c.itemID = NEW.itemID AND c.creatorTypeID NOT IN (SELECT creatorTypeID FROM itemTypeCreatorTypes WHERE itemTypeID = NEW.itemTypeID))
+                    BEGIN SELECT RAISE(ABORT, 'stale itemCreators creatorTypeID invalid for new itemTypeID'); END;
+                    "
+                ).unwrap();
+
+                conn.execute("INSERT INTO libraries (libraryID, type, clientVersion) VALUES (1, 'user', 100)", []).unwrap();
+                conn.execute("INSERT INTO charsets (charsetID, charset) VALUES (1, 'utf-8')", []).unwrap();
+                conn.execute("INSERT INTO settings (setting, key, value) VALUES ('account', 'userID', '12345')", []).unwrap();
+
+                let schema: Value = serde_json::from_str(SCHEMA_JSON).unwrap();
+                let mut field_ids: HashMap<String, i64> = HashMap::new();
+                let mut ct_ids: HashMap<String, i64> = HashMap::new();
+
+                let ensure_ct = |conn: &Connection, ct_ids: &mut HashMap<String, i64>, name: &str| -> i64 {
+                    if let Some(&id) = ct_ids.get(name) {
+                        return id;
+                    }
+                    let id = (ct_ids.len() + 1) as i64;
+                    ct_ids.insert(name.to_owned(), id);
+                    conn.execute("INSERT INTO creatorTypes (creatorTypeID, creatorType) VALUES (?, ?)", (id, name)).unwrap();
+                    id
+                };
+                let ensure_field = |conn: &Connection, field_ids: &mut HashMap<String, i64>, name: &str| -> i64 {
+                    if let Some(&id) = field_ids.get(name) {
+                        return id;
+                    }
+                    let id = (field_ids.len() + 1) as i64;
+                    field_ids.insert(name.to_owned(), id);
+                    conn.execute("INSERT INTO fieldsCombined (fieldID, fieldName) VALUES (?, ?)", (id, name)).unwrap();
+                    id
+                };
+
+                ensure_ct(&conn, &mut ct_ids, "author");
+                for (idx, t) in schema["itemTypes"].as_array().unwrap().iter().enumerate() {
+                    let tid = (idx + 1) as i64;
+                    let tname = t["itemType"].as_str().unwrap();
+                    conn.execute("INSERT INTO itemTypesCombined (itemTypeID, typeName) VALUES (?, ?)", (tid, tname)).unwrap();
+                    for (fidx, f) in t["fields"].as_array().unwrap().iter().enumerate() {
+                        let fname = f["field"].as_str().unwrap();
+                        let fid = ensure_field(&conn, &mut field_ids, fname);
+                        conn.execute(
+                            "INSERT INTO itemTypeFieldsCombined (itemTypeID, fieldID, orderIndex) VALUES (?, ?, ?)",
+                            (tid, fid, fidx as i64),
+                        ).unwrap();
+                        if let Some(bf) = f.get("baseField").and_then(Value::as_str) {
+                            let bfid = ensure_field(&conn, &mut field_ids, bf);
+                            conn.execute(
+                                "INSERT INTO baseFieldMappingsCombined (itemTypeID, baseFieldID, fieldID) VALUES (?, ?, ?)",
+                                (tid, bfid, fid),
+                            ).unwrap();
+                        }
+                    }
+                    for c in t["creatorTypes"].as_array().unwrap() {
+                        let cname = c["creatorType"].as_str().unwrap();
+                        let ctid = ensure_ct(&conn, &mut ct_ids, cname);
+                        let primary = i64::from(c.get("primary").and_then(Value::as_bool).unwrap_or(false));
+                        conn.execute(
+                            "INSERT INTO itemTypeCreatorTypes (itemTypeID, creatorTypeID, primaryField) VALUES (?, ?, ?)",
+                            (tid, ctid, primary),
+                        ).unwrap();
+                    }
+                }
+                conn.execute_batch("COMMIT; PRAGMA journal_mode = DELETE;").unwrap();
+            }
+            let bytes = std::fs::read(&tmp).unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            bytes
+        })
+    }
+
     fn create_minimal_zotero_dir() -> PathBuf {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("zn-zotero-rs-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("storage")).unwrap();
-        let conn = Connection::open(dir.join("zotero.sqlite")).unwrap();
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-            CREATE TABLE libraries (
-                libraryID INTEGER PRIMARY KEY, type TEXT NOT NULL, editable INT DEFAULT 1,
-                filesEditable INT DEFAULT 1, version INT DEFAULT 0, storageVersion INT DEFAULT 0,
-                lastSync INT DEFAULT 0, archived INT DEFAULT 0, clientVersion INT DEFAULT 0
-            );
-            CREATE TABLE itemTypesCombined (itemTypeID INTEGER PRIMARY KEY, typeName TEXT NOT NULL UNIQUE, display INT DEFAULT 2, custom INT DEFAULT 0);
-            CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT NOT NULL UNIQUE, label TEXT, custom INT DEFAULT 0);
-            CREATE TABLE itemTypeFieldsCombined (itemTypeID INT NOT NULL, fieldID INT NOT NULL, hide INT DEFAULT 0, orderIndex INT DEFAULT 0, PRIMARY KEY (itemTypeID, fieldID));
-            CREATE TABLE baseFieldMappingsCombined (itemTypeID INT NOT NULL, baseFieldID INT NOT NULL, fieldID INT NOT NULL, PRIMARY KEY (itemTypeID, baseFieldID, fieldID));
-            CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT NOT NULL UNIQUE);
-            CREATE TABLE itemTypeCreatorTypes (itemTypeID INT NOT NULL, creatorTypeID INT NOT NULL, primaryField INT DEFAULT 0, PRIMARY KEY (itemTypeID, creatorTypeID));
-            CREATE TABLE charsets (charsetID INTEGER PRIMARY KEY, charset TEXT NOT NULL UNIQUE);
-            CREATE TABLE settings (setting TEXT NOT NULL, key TEXT NOT NULL, value, PRIMARY KEY (setting, key));
-            CREATE TABLE items (
-                itemID INTEGER PRIMARY KEY AUTOINCREMENT, itemTypeID INT NOT NULL REFERENCES itemTypesCombined(itemTypeID),
-                dateAdded TEXT NOT NULL, dateModified TEXT NOT NULL, clientDateModified TEXT NOT NULL,
-                libraryID INT NOT NULL REFERENCES libraries(libraryID), key TEXT NOT NULL,
-                version INT NOT NULL DEFAULT 0, synced INT NOT NULL DEFAULT 0, clientVersion INT NOT NULL DEFAULT 0,
-                UNIQUE (libraryID, key)
-            );
-            CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY REFERENCES items(itemID) ON DELETE CASCADE, dateDeleted TEXT NOT NULL);
-            CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY AUTOINCREMENT, value UNIQUE, valueNormalized TEXT);
-            CREATE TABLE itemData (itemID INT NOT NULL REFERENCES items(itemID) ON DELETE CASCADE, fieldID INT NOT NULL REFERENCES fieldsCombined(fieldID), valueID INT NOT NULL REFERENCES itemDataValues(valueID), PRIMARY KEY (itemID, fieldID));
-            CREATE TABLE creators (creatorID INTEGER PRIMARY KEY AUTOINCREMENT, firstName TEXT NOT NULL, lastName TEXT NOT NULL, fieldMode INT NOT NULL DEFAULT 0, firstNameNormalized TEXT, lastNameNormalized TEXT);
-            CREATE TABLE itemCreators (itemID INT NOT NULL REFERENCES items(itemID) ON DELETE CASCADE, creatorID INT NOT NULL REFERENCES creators(creatorID) ON DELETE CASCADE, creatorTypeID INT NOT NULL DEFAULT 1 REFERENCES creatorTypes(creatorTypeID), orderIndex INT NOT NULL DEFAULT 0, PRIMARY KEY (itemID, creatorID, creatorTypeID, orderIndex), UNIQUE (itemID, orderIndex));
-            CREATE TABLE tags (tagID INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, nameNormalized TEXT);
-            CREATE TABLE itemTags (itemID INT NOT NULL REFERENCES items(itemID) ON DELETE CASCADE, tagID INT NOT NULL REFERENCES tags(tagID) ON DELETE CASCADE, type INT NOT NULL DEFAULT 0, PRIMARY KEY (itemID, tagID));
-            CREATE TABLE collections (collectionID INTEGER PRIMARY KEY AUTOINCREMENT, collectionName TEXT NOT NULL, parentCollectionID INT REFERENCES collections(collectionID), clientDateModified TEXT NOT NULL, libraryID INT NOT NULL REFERENCES libraries(libraryID), key TEXT NOT NULL, version INT NOT NULL DEFAULT 0, synced INT NOT NULL DEFAULT 0, clientVersion INT NOT NULL DEFAULT 0, UNIQUE (libraryID, key));
-            CREATE TABLE deletedCollections (collectionID INTEGER PRIMARY KEY REFERENCES collections(collectionID) ON DELETE CASCADE, dateDeleted TEXT NOT NULL);
-            CREATE TABLE collectionItems (collectionID INT NOT NULL REFERENCES collections(collectionID) ON DELETE CASCADE, itemID INT NOT NULL REFERENCES items(itemID) ON DELETE CASCADE, orderIndex INT NOT NULL DEFAULT 0, PRIMARY KEY (collectionID, itemID));
-            CREATE TABLE relationPredicates (predicateID INTEGER PRIMARY KEY AUTOINCREMENT, predicate TEXT UNIQUE);
-            CREATE TABLE itemRelations (itemID INT NOT NULL REFERENCES items(itemID) ON DELETE CASCADE, predicateID INT NOT NULL REFERENCES relationPredicates(predicateID), object TEXT NOT NULL, PRIMARY KEY (itemID, predicateID, object));
-            CREATE TABLE publicationsItems (itemID INTEGER PRIMARY KEY REFERENCES items(itemID) ON DELETE CASCADE);
-            CREATE TABLE itemNotes (itemID INTEGER PRIMARY KEY REFERENCES items(itemID) ON DELETE CASCADE, parentItemID INT REFERENCES items(itemID) ON DELETE CASCADE, note TEXT, title TEXT);
-            CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY REFERENCES items(itemID) ON DELETE CASCADE, parentItemID INT REFERENCES items(itemID) ON DELETE CASCADE, linkMode INT, contentType TEXT, charsetID INT REFERENCES charsets(charsetID), path TEXT, syncState INT, storageModTime INT, storageHash TEXT, lastProcessedModificationTime INT, lastRead TEXT);
-            CREATE TABLE itemAnnotations (itemID INTEGER PRIMARY KEY REFERENCES items(itemID) ON DELETE CASCADE, parentItemID INT NOT NULL REFERENCES items(itemID) ON DELETE CASCADE, type INT, authorName TEXT, text TEXT, textNormalized TEXT, comment TEXT, commentNormalized TEXT, color TEXT, pageLabel TEXT, sortIndex TEXT, position TEXT, isExternal INT);
-            CREATE TABLE syncDeleteLog (syncObjectTypeID INT NOT NULL, libraryID INT NOT NULL, key TEXT NOT NULL, dateDeleted TEXT NOT NULL, PRIMARY KEY (syncObjectTypeID, libraryID, key));
-
-            CREATE TRIGGER trg_itemData_valid_field BEFORE INSERT ON itemData
-            WHEN NOT EXISTS (SELECT 1 FROM items i JOIN itemTypeFieldsCombined f ON f.itemTypeID = i.itemTypeID WHERE i.itemID = NEW.itemID AND f.fieldID = NEW.fieldID)
-            BEGIN SELECT RAISE(ABORT, 'itemData fieldID is invalid for item itemTypeID'); END;
-
-            CREATE TRIGGER trg_itemCreators_valid_type BEFORE INSERT ON itemCreators
-            WHEN NOT EXISTS (SELECT 1 FROM items i JOIN itemTypeCreatorTypes c ON c.itemTypeID = i.itemTypeID WHERE i.itemID = NEW.itemID AND c.creatorTypeID = NEW.creatorTypeID)
-            BEGIN SELECT RAISE(ABORT, 'itemCreators creatorTypeID is invalid for item itemTypeID'); END;
-
-            CREATE TRIGGER trg_items_type_change_fields BEFORE UPDATE OF itemTypeID ON items
-            WHEN EXISTS (SELECT 1 FROM itemData d WHERE d.itemID = NEW.itemID AND d.fieldID NOT IN (SELECT fieldID FROM itemTypeFieldsCombined WHERE itemTypeID = NEW.itemTypeID))
-            BEGIN SELECT RAISE(ABORT, 'stale itemData fieldID invalid for new itemTypeID'); END;
-
-            CREATE TRIGGER trg_items_type_change_creators BEFORE UPDATE OF itemTypeID ON items
-            WHEN EXISTS (SELECT 1 FROM itemCreators c WHERE c.itemID = NEW.itemID AND c.creatorTypeID NOT IN (SELECT creatorTypeID FROM itemTypeCreatorTypes WHERE itemTypeID = NEW.itemTypeID))
-            BEGIN SELECT RAISE(ABORT, 'stale itemCreators creatorTypeID invalid for new itemTypeID'); END;
-            "
-        ).unwrap();
-
-        conn.execute("INSERT INTO libraries (libraryID, type, clientVersion) VALUES (1, 'user', 100)", []).unwrap();
-        conn.execute("INSERT INTO charsets (charsetID, charset) VALUES (1, 'utf-8')", []).unwrap();
-        conn.execute("INSERT INTO settings (setting, key, value) VALUES ('account', 'userID', '12345')", []).unwrap();
-
-        let schema: Value = serde_json::from_str(SCHEMA_JSON).unwrap();
-        let mut field_ids: HashMap<String, i64> = HashMap::new();
-        let mut ct_ids: HashMap<String, i64> = HashMap::new();
-
-        let ensure_ct = |conn: &Connection, ct_ids: &mut HashMap<String, i64>, name: &str| -> i64 {
-            if let Some(&id) = ct_ids.get(name) {
-                return id;
-            }
-            let id = (ct_ids.len() + 1) as i64;
-            ct_ids.insert(name.to_owned(), id);
-            conn.execute("INSERT INTO creatorTypes (creatorTypeID, creatorType) VALUES (?, ?)", (id, name)).unwrap();
-            id
-        };
-        let ensure_field = |conn: &Connection, field_ids: &mut HashMap<String, i64>, name: &str| -> i64 {
-            if let Some(&id) = field_ids.get(name) {
-                return id;
-            }
-            let id = (field_ids.len() + 1) as i64;
-            field_ids.insert(name.to_owned(), id);
-            conn.execute("INSERT INTO fieldsCombined (fieldID, fieldName) VALUES (?, ?)", (id, name)).unwrap();
-            id
-        };
-
-        ensure_ct(&conn, &mut ct_ids, "author");
-        for (idx, t) in schema["itemTypes"].as_array().unwrap().iter().enumerate() {
-            let tid = (idx + 1) as i64;
-            let tname = t["itemType"].as_str().unwrap();
-            conn.execute("INSERT INTO itemTypesCombined (itemTypeID, typeName) VALUES (?, ?)", (tid, tname)).unwrap();
-            for (fidx, f) in t["fields"].as_array().unwrap().iter().enumerate() {
-                let fname = f["field"].as_str().unwrap();
-                let fid = ensure_field(&conn, &mut field_ids, fname);
-                conn.execute(
-                    "INSERT INTO itemTypeFieldsCombined (itemTypeID, fieldID, orderIndex) VALUES (?, ?, ?)",
-                    (tid, fid, fidx as i64),
-                ).unwrap();
-                if let Some(bf) = f.get("baseField").and_then(Value::as_str) {
-                    let bfid = ensure_field(&conn, &mut field_ids, bf);
-                    conn.execute(
-                        "INSERT INTO baseFieldMappingsCombined (itemTypeID, baseFieldID, fieldID) VALUES (?, ?, ?)",
-                        (tid, bfid, fid),
-                    ).unwrap();
-                }
-            }
-            for c in t["creatorTypes"].as_array().unwrap() {
-                let cname = c["creatorType"].as_str().unwrap();
-                let ctid = ensure_ct(&conn, &mut ct_ids, cname);
-                let primary = i64::from(c.get("primary").and_then(Value::as_bool).unwrap_or(false));
-                conn.execute(
-                    "INSERT INTO itemTypeCreatorTypes (itemTypeID, creatorTypeID, primaryField) VALUES (?, ?, ?)",
-                    (tid, ctid, primary),
-                ).unwrap();
-            }
-        }
+        std::fs::write(dir.join("zotero.sqlite"), minimal_zotero_db_template()).unwrap();
         dir
     }
 

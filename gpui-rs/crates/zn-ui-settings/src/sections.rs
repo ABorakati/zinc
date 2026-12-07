@@ -247,7 +247,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::FullText,
         group: Some("Institutional Access"),
         label: "OpenAthens domain",
-        description: Some("Your institution's OpenAthens domain (for example, kcl.ac.uk). Used to route article pages through OpenAthens."),
+        description: Some("Your institution's OpenAthens domain (for example, university.edu). Used to route article pages through OpenAthens."),
         keywords: &["openathens", "domain", "sso", "library"],
     },
     #[cfg(not(target_arch = "wasm32"))]

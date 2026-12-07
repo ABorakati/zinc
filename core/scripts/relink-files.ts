@@ -3,8 +3,8 @@
 // (path NULL, or path pointing at a file that no longer exists). Dry-run unless --apply.
 //
 // Usage:
-//   bun core/scripts/relink-files.ts --db data/library.sqlite [--zotero C:/Users/abora/Zotero]
-//        [--base "C:/Users/abora/OneDrive/Zotero Library"] [--root <extra search dir>]...
+//   bun core/scripts/relink-files.ts --db data/library.sqlite [--zotero C:/Users/<user>/Zotero]
+//        [--base "C:/Users/<user>/OneDrive/Zotero Library"] [--root <extra search dir>]...
 //        [--no-fuzzy] [--apply] [--report out.json]
 //
 // Matching order: canonical Zotero location -> storage/<KEY>/ rename -> exact file name ->
@@ -37,7 +37,7 @@ if (!dbPath) {
 }
 const apply = args.includes("--apply");
 const fuzzy = !args.includes("--no-fuzzy");
-const zoteroDir = opt("zotero") ?? "C:/Users/abora/Zotero";
+const zoteroDir = opt("zotero") ?? "C:/Users/<user>/Zotero";
 const storageDir = join(zoteroDir, "storage");
 
 function prefBase(): string | null {

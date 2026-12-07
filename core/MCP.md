@@ -49,7 +49,7 @@ WASM plugins can contribute tools (`docs/developer-guide/wasm-plugins/mcp.md`). 
 stdio (works with the app closed):
 
 ```
-claude mcp add zotero-next --scope user -- C:\Users\abora\.bun\bin\bun.exe C:\Users\abora\zotero-next\core\scripts\mcp-stdio.ts --db C:\Users\abora\zotero-next\data\library.sqlite
+claude mcp add zotero-next --scope user -- C:\Users\<user>\.bun\bin\bun.exe C:\Users\<user>\zotero-next\core\scripts\mcp-stdio.ts --db C:\Users\<user>\zotero-next\data\library.sqlite
 ```
 
 HTTP (app/core server must be running):

@@ -32,7 +32,7 @@ const args = process.argv.slice(2);
 const modes = (["light", "dark"] as const).filter((m) => (!args.includes("light") && !args.includes("dark") ? true : args.includes(m)));
 const outDir =
 	args.find((a) => !["light", "dark"].includes(a)) ??
-	"C:/Users/abora/AppData/Local/Temp/claude/C--Users-abora-Hecate/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/gpui-shots";
+	"C:/Users/<user>/AppData/Local/Temp/claude/C--Users-user-workspace/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/gpui-shots";
 mkdirSync(outDir, { recursive: true });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let failed = 0;

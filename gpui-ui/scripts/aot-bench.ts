@@ -37,7 +37,7 @@ const innerPort = Number(arg("inproc-port", "23162"));
 const modes = arg("modes", "external,inproc").split(",");
 const dbSource = arg(
 	"db-source",
-	"C:/Users/abora/AppData/Local/Temp/claude/C--Users-abora-Hecate/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/gpui-core/lib.sqlite",
+	"C:/Users/<user>/AppData/Local/Temp/claude/C--Users-user-workspace/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/gpui-core/lib.sqlite",
 );
 const outDir = join(root, "out");
 

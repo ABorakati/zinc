@@ -27,7 +27,7 @@ import { ReferencesPanel } from "../src/features/references/ReferencesPanel";
 const args = process.argv.slice(2);
 const outDir =
 	args.find((a) => /[\\/]/.test(a)) ??
-	"C:/Users/abora/AppData/Local/Temp/claude/C--Users-abora-Hecate/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/gpui-shots";
+	"C:/Users/<user>/AppData/Local/Temp/claude/C--Users-user-workspace/0719cea7-1eb3-4344-a1e4-a862c3bde6eb/scratchpad/gpui-shots";
 const mode = args.includes("light") ? "light" : "dark";
 const only = args.filter((a) => !/[\\/]/.test(a) && a !== "light" && a !== "dark");
 mkdirSync(outDir, { recursive: true });
