@@ -3810,6 +3810,18 @@ impl AppState {
         cx.notify();
     }
 
+    /// Seed an active integration dialog discovered from a running headless `--serve` daemon
+    /// (used by standalone `--focus-dialog` windows so answering routes back to that daemon).
+    pub fn set_remote_integration_dialog(
+        &mut self,
+        dlg: zn_services::PendingIntegrationDialog,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_daemon_dialog_id = Some(dlg.id.clone());
+        self.open_dialog = Some(ActiveDialog::IntegrationDialog(dlg));
+        cx.notify();
+    }
+
     /// Answer (or cancel with `None`) a pending interactive Word / LibreOffice / WordCraft dialog.
     pub fn answer_integration_dialog(
         &mut self,

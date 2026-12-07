@@ -11,6 +11,8 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, SharedString, Window,
 };
 use zn_ui_chrome::{OverlayHostView, SidebarView, TopBarView};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_ui_chrome::{integration_dialog_window_spec, IntegrationDialogView};
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_list::ItemsPaneView;
 use zn_ui_reader::ReaderView;
@@ -255,6 +257,84 @@ pub struct ZincApp {
     /// Shared flag set when the user explicitly chooses Quit (keyboard shortcut, menu, or tray).
     #[cfg(not(target_arch = "wasm32"))]
     explicit_quit: Option<Arc<AtomicBool>>,
+    /// Standalone floating OS window hosting the active word-processor dialog (`Add Citation`,
+    /// `Document Preferences`, `Edit Bibliography`) so the main library window stays hidden/behind.
+    #[cfg(not(target_arch = "wasm32"))]
+    integration_dialog_window: Option<gpui::WindowHandle<IntegrationDialogView>>,
+    /// Pending dialog ID last presented in `integration_dialog_window`.
+    #[cfg(not(target_arch = "wasm32"))]
+    integration_dialog_id: Option<String>,
+    /// Dialog kind last presented in `integration_dialog_window` (`"citation"`, `"prefs"`, etc.).
+    #[cfg(not(target_arch = "wasm32"))]
+    integration_dialog_last_kind: Option<String>,
+    /// Deferred close deadline so chained `prefs` → `citation` dialogs reuse the same window
+    /// without flickering closed and reopening.
+    #[cfg(not(target_arch = "wasm32"))]
+    integration_dialog_close_after: Option<std::time::Instant>,
+}
+
+/// Open a standalone compact OS window hosting `IntegrationDialogView` (Add Citation, Document
+/// Preferences, Edit Bibliography) without linking it as transient to the main library window,
+/// so the main Zinc desktop app never pops up behind the picker.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_integration_dialog_window(
+    state: Entity<AppState>,
+    kind: &str,
+    quit_on_close: Option<Arc<AtomicBool>>,
+    cx: &mut App,
+) -> anyhow::Result<gpui::WindowHandle<IntegrationDialogView>> {
+    let (title, width, height) = integration_dialog_window_spec(kind, false, false);
+    let bounds = gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+        None,
+        gpui::size(px(width), px(height)),
+        cx,
+    ));
+    let state_view = state.clone();
+    let handle = cx.open_window(
+        gpui::WindowOptions {
+            window_bounds: Some(bounds),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some(title.into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            app_id: Some("org.zinc.app.citation".to_owned()),
+            window_min_size: Some(gpui::size(px(440.), px(320.))),
+            window_decorations: Some(gpui::WindowDecorations::Server),
+            kind: gpui::WindowKind::Normal,
+            is_minimizable: false,
+            is_resizable: true,
+            focus: true,
+            show: true,
+            ..Default::default()
+        },
+        move |_window, cx| cx.new(|cx| IntegrationDialogView::new(state_view, true, cx)),
+    )?;
+
+    let state_close = state.clone();
+    let _ = handle.update(cx, |view, window, cx| {
+        let fh = view.input_focus_handle(cx);
+        window.focus(&fh, cx);
+        window.activate_window();
+        cx.activate(true);
+        window.on_window_should_close(cx, move |_window, cx| {
+            hot_call(|| {
+                state_close.update(cx, |st, cx| {
+                    if let Some(ActiveDialog::IntegrationDialog(pending)) = st.open_dialog.clone() {
+                        st.answer_integration_dialog(&pending.id, &pending.secret, None, cx);
+                    }
+                });
+                if let Some(ref flag) = quit_on_close {
+                    flag.store(true, Ordering::SeqCst);
+                    zn_ui_theme::telemetry::mark_clean_exit();
+                    cx.quit();
+                }
+                true
+            })
+        });
+    });
+    crate::win_native::force_show_and_lift_title("Zinc — ", false);
+    Ok(handle)
 }
 
 impl ZincApp {
@@ -280,6 +360,11 @@ impl ZincApp {
         if !is_demo {
             settings_view.update(cx, |view, cx| view.start_auto_update_checks(cx));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let overlay_host = cx.new(|cx| {
+            OverlayHostView::new(state.clone(), cx).with_standalone_integration_dialog(!cfg!(test))
+        });
+        #[cfg(target_arch = "wasm32")]
         let overlay_host = cx.new(|cx| OverlayHostView::new(state.clone(), cx));
 
         let (shortcuts_revision, shortcuts) = {
@@ -348,6 +433,14 @@ impl ZincApp {
             last_background_mode: None,
             #[cfg(not(target_arch = "wasm32"))]
             explicit_quit: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            integration_dialog_window: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            integration_dialog_id: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            integration_dialog_last_kind: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            integration_dialog_close_after: None,
         };
         app.sync_reader_views(&state, cx);
         app.sync_section_state(cx);
@@ -2611,6 +2704,101 @@ impl ZincApp {
     /// Sync the system tray lifecycle, refresh its tooltip, drain pending tray commands, and
     /// bring the desktop window to the foreground when an external word processor requests a
     /// Citation Picker or Document Preferences dialog.
+    /// Returns `true` when the standalone floating integration dialog window is open or an
+    /// interactive word-processor dialog is pending, so the host poll loop uses a fast cadence.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn has_active_integration_dialog_window(&self, cx: &App) -> bool {
+        self.integration_dialog_window.is_some()
+            || matches!(
+                self.state.read(cx).open_dialog,
+                Some(ActiveDialog::IntegrationDialog(_))
+            )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn close_integration_dialog_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.integration_dialog_window.take() {
+            let _ = handle.update(cx, |_view, win, _cx| {
+                win.remove_window();
+            });
+        }
+        self.integration_dialog_id = None;
+        self.integration_dialog_last_kind = None;
+        self.integration_dialog_close_after = None;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sync_integration_dialog_window(&mut self, cx: &mut Context<Self>) {
+        let pending = match self.state.read(cx).open_dialog.clone() {
+            Some(ActiveDialog::IntegrationDialog(p)) => Some(p),
+            _ => None,
+        };
+
+        if let Some(pending) = pending {
+            self.integration_dialog_close_after = None;
+            let same_id = self.integration_dialog_id.as_deref() == Some(pending.id.as_str());
+            let kind_changed =
+                self.integration_dialog_last_kind.as_deref() != Some(pending.kind.as_str());
+
+            if let Some(handle) = self.integration_dialog_window {
+                let updated = handle.update(cx, |view, win, cx| {
+                    if !same_id {
+                        if kind_changed {
+                            let (title, w, h) =
+                                integration_dialog_window_spec(&pending.kind, false, false);
+                            win.set_window_title(title);
+                            win.resize(gpui::size(px(w), px(h)));
+                        }
+                        let fh = view.input_focus_handle(cx);
+                        win.focus(&fh, cx);
+                        win.activate_window();
+                        cx.activate(true);
+                        cx.notify();
+                    }
+                });
+                if updated.is_ok() {
+                    if !same_id {
+                        self.integration_dialog_id = Some(pending.id.clone());
+                        self.integration_dialog_last_kind = Some(pending.kind.clone());
+                        crate::win_native::force_show_and_lift_title("Zinc — ", false);
+                    }
+                    return;
+                }
+                // Window was closed externally — clear stale handle and reopen below.
+                self.integration_dialog_window = None;
+            }
+
+            match open_integration_dialog_window(self.state.clone(), &pending.kind, None, cx) {
+                Ok(handle) => {
+                    self.integration_dialog_window = Some(handle);
+                    self.integration_dialog_id = Some(pending.id.clone());
+                    self.integration_dialog_last_kind = Some(pending.kind.clone());
+                }
+                Err(err) => {
+                    log::warn!("zinc-gpui: failed to open floating citation window: {err}");
+                }
+            }
+            return;
+        }
+
+        // No pending dialog — close the floating window after a brief grace period so chained
+        // `prefs` → `citation` dialogs reuse the same window without flickering.
+        if self.integration_dialog_window.is_some() {
+            let now = std::time::Instant::now();
+            let grace_ms = if self.integration_dialog_last_kind.as_deref() == Some("prefs") {
+                650
+            } else {
+                80
+            };
+            let deadline = *self
+                .integration_dialog_close_after
+                .get_or_insert_with(|| now + std::time::Duration::from_millis(grace_ms));
+            if now >= deadline {
+                self.close_integration_dialog_window(cx);
+            }
+        }
+    }
+
     pub fn poll_desktop_integrations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (is_demo, bg_mode, zotero_port_active, word_port_active) = {
             let st = self.state.read(cx);
@@ -2694,6 +2882,7 @@ impl ZincApp {
                     if let Some(ref flag) = self.explicit_quit {
                         flag.store(true, Ordering::SeqCst);
                     }
+                    self.close_integration_dialog_window(cx);
                     self.stop_tray();
                     zn_ui_theme::telemetry::mark_clean_exit();
                     cx.quit();
@@ -2702,12 +2891,12 @@ impl ZincApp {
             }
         }
 
-        let should_activate = self
+        // Interactive word-processor dialogs are hosted in their own compact floating OS window
+        // by `sync_integration_dialog_window` (invoked outside `window.update` so `cx.open_window`
+        // never re-enters an active main-window borrow), keeping the main library hidden/behind.
+        let _ = self
             .state
             .update(cx, |s, _| s.take_pending_window_activate());
-        if should_activate {
-            Self::activate_desktop_window(window, cx);
-        }
     }
 
     fn activate_desktop_window(window: &mut Window, cx: &mut Context<Self>) {

@@ -7,16 +7,40 @@ use std::collections::BTreeMap;
 
 use gpui::{
     div, px, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window,
 };
-use zn_ui_state::{AppState, ItemSummary};
+use zn_ui_state::{ActiveDialog, AppState, ItemSummary};
 use zn_ui_theme::{
     button, icon, item_type_icon, toggle_switch, with_alpha, ButtonVariant, TextInputEvent,
     ThemeTokens, WhenExt, ZnTextInput,
 };
 
-use super::{dialog_description, dialog_title, parse_mini_json, MiniJson, OverlayHostView};
+use super::{dialog_description, dialog_title, parse_mini_json, MiniJson};
+
+/// Preferred native floating window title and dimensions `(title, width, height)` for an
+/// integration dialog kind (`"citation"`, `"prefs"`, `"bibliography"`).
+pub fn integration_dialog_window_spec(
+    kind: &str,
+    editing_existing: bool,
+    is_note: bool,
+) -> (&'static str, f32, f32) {
+    match kind {
+        "citation" => {
+            let title = if is_note {
+                "Zinc — Insert Note"
+            } else if editing_existing {
+                "Zinc — Edit Citation"
+            } else {
+                "Zinc — Add Citation"
+            };
+            (title, 560.0, 480.0)
+        }
+        "prefs" => ("Zinc — Document Preferences", 580.0, 560.0),
+        "bibliography" => ("Zinc — Edit Bibliography", 560.0, 440.0),
+        _ => ("Zinc — Word Processor", 520.0, 320.0),
+    }
+}
 
 const MAX_CITATION_RESULTS: usize = 40;
 
@@ -146,7 +170,223 @@ pub(crate) struct BibEntry {
     pub custom: bool,
 }
 
-/// Interactive state for the active word-processor dialog inside `OverlayHostView`.
+/// Standalone or embedded GPUI view for interactive word-processor dialogs (`Add Citation`,
+/// `Document Preferences`, `Edit Bibliography`).
+///
+/// When `standalone` is `true`, this view is mounted as the root of its own compact floating
+/// OS window so the main Zinc desktop library never pops up behind the citation picker.
+/// When `standalone` is `false`, it renders the inner dialog body inside `OverlayHostView`
+/// (used on web / `wasm32` and single-window headless UI tests).
+pub struct IntegrationDialogView {
+    pub(crate) state: Entity<AppState>,
+    pub(crate) integration_dialog: IntegrationDialogState,
+    focus_handle: FocusHandle,
+    needs_input_focus: bool,
+    standalone: bool,
+    last_window_title: Option<&'static str>,
+}
+
+impl IntegrationDialogView {
+    pub fn new(state: Entity<AppState>, standalone: bool, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        let mut integration_dialog = IntegrationDialogState::new(cx);
+
+        cx.observe(&state, |this, state_entity, cx| {
+            zn_ui_theme::hot_call(|| {
+                if let Some(ActiveDialog::IntegrationDialog(pending_dlg)) =
+                    state_entity.read(cx).open_dialog.clone()
+                {
+                    let was_synced = this.integration_dialog.synced_id.as_deref()
+                        == Some(pending_dlg.id.as_str());
+                    if !was_synced {
+                        let payload_json = pending_dlg.payload.to_string();
+                        this.integration_dialog.sync_from_dialog(
+                            &pending_dlg.id,
+                            &pending_dlg.secret,
+                            &pending_dlg.kind,
+                            &payload_json,
+                            &state_entity,
+                            cx,
+                        );
+                        this.needs_input_focus =
+                            matches!(pending_dlg.kind.as_str(), "citation" | "prefs");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
+        let initial_dialog = state.read(cx).open_dialog.clone();
+        let needs_input_focus =
+            if let Some(ActiveDialog::IntegrationDialog(ref pending_dlg)) = initial_dialog {
+                let payload_json = pending_dlg.payload.to_string();
+                integration_dialog.sync_from_dialog(
+                    &pending_dlg.id,
+                    &pending_dlg.secret,
+                    &pending_dlg.kind,
+                    &payload_json,
+                    &state,
+                    cx,
+                );
+                matches!(pending_dlg.kind.as_str(), "citation" | "prefs")
+            } else {
+                false
+            };
+
+        Self {
+            state,
+            integration_dialog,
+            focus_handle,
+            needs_input_focus,
+            standalone,
+            last_window_title: None,
+        }
+    }
+
+    pub fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |st, cx| {
+            if let Some(ActiveDialog::IntegrationDialog(pending)) = st.open_dialog.clone() {
+                st.answer_integration_dialog(&pending.id, &pending.secret, None, cx);
+                return;
+            }
+            st.open_dialog = None;
+            cx.notify();
+        });
+    }
+
+    pub fn submit_dialog(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        self.integration_dialog.submit(&state, cx);
+    }
+
+    pub fn input_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.integration_dialog.focus_handle(cx)
+    }
+
+    fn sync_from_state_if_needed(&mut self, cx: &mut Context<Self>) {
+        if let Some(ActiveDialog::IntegrationDialog(pending_dlg)) =
+            self.state.read(cx).open_dialog.clone()
+        {
+            if self.integration_dialog.synced_id.as_deref() != Some(pending_dlg.id.as_str()) {
+                let payload_json = pending_dlg.payload.to_string();
+                let state = self.state.clone();
+                self.integration_dialog.sync_from_dialog(
+                    &pending_dlg.id,
+                    &pending_dlg.secret,
+                    &pending_dlg.kind,
+                    &payload_json,
+                    &state,
+                    cx,
+                );
+                self.needs_input_focus =
+                    matches!(pending_dlg.kind.as_str(), "citation" | "prefs");
+            }
+        }
+    }
+}
+
+impl Focusable for IntegrationDialogView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for IntegrationDialogView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        zn_ui_theme::hot_call(|| {
+            self.sync_from_state_if_needed(cx);
+
+            if self.needs_input_focus {
+                self.needs_input_focus = false;
+                let fh = self.integration_dialog.focus_handle(cx);
+                window.focus(&fh, cx);
+            }
+
+            let theme = cx.global::<ThemeTokens>().clone();
+            let pending = match self.state.read(cx).open_dialog.clone() {
+                Some(ActiveDialog::IntegrationDialog(p)) => Some(p),
+                _ => None,
+            };
+
+            if !self.standalone {
+                return match pending {
+                    Some(p) => {
+                        let payload_json = p.payload.to_string();
+                        self.render_integration_dialog(
+                            &p.id,
+                            &p.secret,
+                            &p.kind,
+                            &payload_json,
+                            &theme,
+                            cx,
+                        )
+                    }
+                    None => div().into_any_element(),
+                };
+            }
+
+            let body = match pending {
+                Some(p) => {
+                    let (title, _, _) = integration_dialog_window_spec(
+                        &p.kind,
+                        self.integration_dialog.editing_existing,
+                        self.integration_dialog.is_note,
+                    );
+                    if self.last_window_title != Some(title) {
+                        window.set_window_title(title);
+                        self.last_window_title = Some(title);
+                    }
+                    let payload_json = p.payload.to_string();
+                    self.render_integration_dialog(
+                        &p.id,
+                        &p.secret,
+                        &p.kind,
+                        &payload_json,
+                        &theme,
+                        cx,
+                    )
+                }
+                None => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(13. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Waiting for word processor…"),
+                    )
+                    .into_any_element(),
+            };
+
+            div()
+                .id("standalone-integration-dialog-root")
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(theme.popover)
+                .text_color(theme.popover_foreground)
+                .font_family(theme.font_sans.clone())
+                .p(px(18.))
+                .overflow_y_scroll()
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        this.close_dialog(cx);
+                    }
+                }))
+                .child(body)
+                .into_any_element()
+        })
+    }
+}
+
+/// Interactive state for the active word-processor dialog inside `IntegrationDialogView`.
 pub(crate) struct IntegrationDialogState {
     pub synced_id: Option<String>,
     pub dialog_id: String,
@@ -183,8 +423,8 @@ pub(crate) struct IntegrationDialogState {
 }
 
 impl IntegrationDialogState {
-    /// Create the dialog state and wire its input subscriptions on `OverlayHostView`.
-    pub(crate) fn new(cx: &mut Context<OverlayHostView>) -> Self {
+    /// Create the dialog state and wire its input subscriptions on `IntegrationDialogView`.
+    pub(crate) fn new(cx: &mut Context<IntegrationDialogView>) -> Self {
         let search_input =
             cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
         let locator_input = cx.new(|cx| {
@@ -328,7 +568,7 @@ impl IntegrationDialogState {
         kind: &str,
         payload_json: &str,
         state: &Entity<AppState>,
-        cx: &mut Context<OverlayHostView>,
+        cx: &mut Context<IntegrationDialogView>,
     ) {
         if self.synced_id.as_deref() == Some(id) {
             return;
@@ -387,7 +627,7 @@ impl IntegrationDialogState {
         }
     }
 
-    fn sync_active_item_inputs(&mut self, cx: &mut Context<OverlayHostView>) {
+    fn sync_active_item_inputs(&mut self, cx: &mut Context<IntegrationDialogView>) {
         let (loc, pre, suf) = self
             .active_cluster_idx
             .and_then(|idx| self.cluster.get(idx))
@@ -398,14 +638,14 @@ impl IntegrationDialogState {
         self.suffix_input.update(cx, |inp, cx| inp.set_text(suf, cx));
     }
 
-    fn select_cluster_item(&mut self, idx: usize, cx: &mut Context<OverlayHostView>) {
+    fn select_cluster_item(&mut self, idx: usize, cx: &mut Context<IntegrationDialogView>) {
         if idx < self.cluster.len() {
             self.active_cluster_idx = Some(idx);
             self.sync_active_item_inputs(cx);
         }
     }
 
-    fn add_library_item(&mut self, item: &ItemSummary, cx: &mut Context<OverlayHostView>) {
+    fn add_library_item(&mut self, item: &ItemSummary, cx: &mut Context<IntegrationDialogView>) {
         if let Some(existing_pos) = self
             .cluster
             .iter()
@@ -433,7 +673,7 @@ impl IntegrationDialogState {
         self.sync_active_item_inputs(cx);
     }
 
-    fn remove_cluster_item(&mut self, idx: usize, cx: &mut Context<OverlayHostView>) {
+    fn remove_cluster_item(&mut self, idx: usize, cx: &mut Context<IntegrationDialogView>) {
         if idx >= self.cluster.len() {
             return;
         }
@@ -450,7 +690,7 @@ impl IntegrationDialogState {
     pub(crate) fn submit(
         &mut self,
         state: &Entity<AppState>,
-        cx: &mut Context<OverlayHostView>,
+        cx: &mut Context<IntegrationDialogView>,
     ) {
         let id = self.dialog_id.clone();
         let secret = self.secret.clone();
@@ -489,7 +729,7 @@ impl IntegrationDialogState {
     }
 }
 
-impl OverlayHostView {
+impl IntegrationDialogView {
     pub(crate) fn render_integration_dialog(
         &mut self,
         id: &str,
@@ -2379,5 +2619,32 @@ mod tests {
 
         let all = filter_library_items(&items, "", false);
         assert_eq!(all.len(), MAX_CITATION_RESULTS);
+    }
+
+    #[test]
+    fn floating_dialog_window_specs_match_kind_and_prefix() {
+        let (add_t, add_w, add_h) = integration_dialog_window_spec("citation", false, false);
+        assert_eq!(add_t, "Zinc — Add Citation");
+        assert!(add_w >= 440.0 && add_h >= 320.0);
+
+        let (edit_t, _, _) = integration_dialog_window_spec("citation", true, false);
+        assert_eq!(edit_t, "Zinc — Edit Citation");
+
+        let (note_t, _, _) = integration_dialog_window_spec("citation", false, true);
+        assert_eq!(note_t, "Zinc — Insert Note");
+
+        let (prefs_t, prefs_w, prefs_h) = integration_dialog_window_spec("prefs", false, false);
+        assert_eq!(prefs_t, "Zinc — Document Preferences");
+        assert!(prefs_w >= 500.0 && prefs_h >= 480.0);
+
+        let (bib_t, _, _) = integration_dialog_window_spec("bibliography", false, false);
+        assert_eq!(bib_t, "Zinc — Edit Bibliography");
+
+        for title in [add_t, edit_t, note_t, prefs_t, bib_t] {
+            assert!(
+                title.starts_with("Zinc — "),
+                "floating window title {title:?} must start with 'Zinc — ' for Win32 targeted lift"
+            );
+        }
     }
 }

@@ -23,7 +23,7 @@ use zn_ui_theme::{
 use crate::RemoveTagColorTarget;
 
 mod add_items_dialog;
-mod integration_dialog;
+pub(crate) mod integration_dialog;
 mod trash_confirm_dialog;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_install;
@@ -122,7 +122,8 @@ pub struct OverlayHostView {
     #[cfg(not(target_arch = "wasm32"))]
     export_dialog: Option<(String, Entity<ExportFullDialog>)>,
     pub(crate) advanced_search: crate::advanced_search::AdvancedSearchState,
-    pub(crate) integration_dialog: integration_dialog::IntegrationDialogState,
+    integration_dialog_view: Entity<integration_dialog::IntegrationDialogView>,
+    suppress_integration_dialog: bool,
     col_style_tab: String,
     selected_dup_group: usize,
     selected_dup_master: Option<String>,
@@ -356,18 +357,12 @@ impl OverlayHostView {
                             this.needs_input_focus = wants_input;
                         }
                         Some(ActiveDialog::IntegrationDialog(pending_dlg)) => {
-                            let payload_json = pending_dlg.payload.to_string();
-                            let wants_focus =
-                                matches!(pending_dlg.kind.as_str(), "citation" | "prefs");
-                            this.integration_dialog.sync_from_dialog(
-                                &pending_dlg.id,
-                                &pending_dlg.secret,
-                                &pending_dlg.kind,
-                                &payload_json,
-                                &state_entity,
-                                cx,
-                            );
-                            this.needs_input_focus = wants_focus;
+                            if !this.suppress_integration_dialog {
+                                this.needs_input_focus =
+                                    matches!(pending_dlg.kind.as_str(), "citation" | "prefs");
+                            } else {
+                                this.needs_input_focus = false;
+                            }
                         }
                         _ => {
                             this.needs_input_focus = false;
@@ -442,19 +437,11 @@ impl OverlayHostView {
         )
         .detach();
 
-        let mut integration_dialog = integration_dialog::IntegrationDialogState::new(cx);
+        let integration_dialog_view =
+            cx.new(|cx| integration_dialog::IntegrationDialogView::new(state.clone(), false, cx));
         let initial_dialog = state.read(cx).open_dialog.clone();
         let (last_dialog_tag, needs_input_focus) =
             if let Some(ActiveDialog::IntegrationDialog(ref pending_dlg)) = initial_dialog {
-                let payload_json = pending_dlg.payload.to_string();
-                integration_dialog.sync_from_dialog(
-                    &pending_dlg.id,
-                    &pending_dlg.secret,
-                    &pending_dlg.kind,
-                    &payload_json,
-                    &state,
-                    cx,
-                );
                 let tag = initial_dialog.as_ref().map(dialog_identity_tag);
                 let focus = matches!(pending_dlg.kind.as_str(), "citation" | "prefs");
                 (tag, focus)
@@ -479,7 +466,8 @@ impl OverlayHostView {
             #[cfg(not(target_arch = "wasm32"))]
             export_dialog: None,
             advanced_search: crate::advanced_search::AdvancedSearchState::default(),
-            integration_dialog,
+            integration_dialog_view,
+            suppress_integration_dialog: false,
             col_style_tab: "color".into(),
             selected_dup_group: 0,
             selected_dup_master: None,
@@ -504,6 +492,21 @@ impl OverlayHostView {
             menu_auto_gen: 0,
             menu_mouse_at: std::cell::Cell::new((f32::NAN, f32::NAN)),
         }
+    }
+
+    /// When enabled, `ActiveDialog::IntegrationDialog` is hosted in its own floating OS window
+    /// by `zn-gpui-app` and suppressed from rendering inside the main library window.
+    pub fn with_standalone_integration_dialog(mut self, enabled: bool) -> Self {
+        self.suppress_integration_dialog = enabled;
+        if enabled
+            && matches!(
+                self.last_dialog_tag.as_deref(),
+                Some(t) if t.starts_with("integration-dialog:")
+            )
+        {
+            self.needs_input_focus = false;
+        }
+        self
     }
 
     pub(crate) fn close_dialog(&mut self, cx: &mut Context<Self>) {
@@ -831,8 +834,10 @@ impl OverlayHostView {
                 });
             }
             Some(ActiveDialog::IntegrationDialog(_)) => {
-                let state = self.state.clone();
-                self.integration_dialog.submit(&state, cx);
+                if !self.suppress_integration_dialog {
+                    self.integration_dialog_view
+                        .update(cx, |view, cx| view.submit_dialog(cx));
+                }
             }
             _ => {}
         }
@@ -908,7 +913,7 @@ impl OverlayHostView {
                 self.state.read(cx).open_dialog,
                 Some(ActiveDialog::IntegrationDialog(_))
             ) {
-                self.integration_dialog.focus_handle(cx)
+                self.integration_dialog_view.read(cx).input_focus_handle(cx)
             } else {
                 self.dialog_input.read(cx).focus_handle(cx)
             };
@@ -917,7 +922,7 @@ impl OverlayHostView {
 
         let theme = cx.global::<ThemeTokens>().clone();
 
-        let (open_menu, open_dialog, toasts, notifications, tray_open) = {
+        let (open_menu, raw_open_dialog, toasts, notifications, tray_open) = {
             let st = self.state.read(cx);
             (
                 st.open_menu.clone(),
@@ -926,6 +931,10 @@ impl OverlayHostView {
                 st.notifications.clone(),
                 st.notification_tray_open,
             )
+        };
+        let open_dialog = match raw_open_dialog {
+            Some(ActiveDialog::IntegrationDialog(_)) if self.suppress_integration_dialog => None,
+            other => other,
         };
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1775,16 +1784,8 @@ impl OverlayHostView {
                 )
                 .into_any_element()
             }
-            ActiveDialog::IntegrationDialog(pending) => {
-                let payload_json = pending.payload.to_string();
-                self.render_integration_dialog(
-                    &pending.id,
-                    &pending.secret,
-                    &pending.kind,
-                    &payload_json,
-                    theme,
-                    cx,
-                )
+            ActiveDialog::IntegrationDialog(_) => {
+                self.integration_dialog_view.clone().into_any_element()
             }
         };
 

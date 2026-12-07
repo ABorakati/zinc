@@ -653,13 +653,9 @@ fn main() {
     let launch = parse_args();
     let is_automation = std::env::var("ZN_AUTOMATION").is_ok();
 
-    if !launch.demo && !is_automation {
+    if !launch.demo && !is_automation && !launch.focus_dialog {
         let api_port = zn_services::configured_api_port();
-        if launch.focus_dialog {
-            if zn_services::signal_daemon_handoff(api_port) {
-                telemetry::trace_mark("daemon_handoff", "signaled");
-            }
-        } else if zn_services::request_daemon_handoff(api_port) {
+        if zn_services::request_daemon_handoff(api_port) {
             telemetry::trace_mark("daemon_handoff", "ok");
         }
     }
@@ -738,6 +734,132 @@ fn main() {
             // Initialize global Quiet Paper theme tokens
             let initial_theme = app_state.read(cx).build_theme_tokens();
             cx.set_global(initial_theme);
+
+            // Standalone floating picker mode (`--focus-dialog`): woken on demand by the
+            // headless `--serve` background daemon when WordCraft / LibreOffice / Word requests a
+            // citation or Document Preferences. Opens ONLY the compact floating dialog window
+            // (never the main desktop library) and exits cleanly once the interaction finishes,
+            // leaving `--serve` running quietly in the background.
+            if launch.focus_dialog && !first_run {
+                let shortcuts = app_state.read(cx).shortcuts.clone();
+                zn_gpui_app::apply_app_shortcuts(cx, &shortcuts);
+                let api_port = zn_services::configured_api_port();
+                let initial_remote = zn_services::poll_remote_daemon_dialog(api_port);
+                let initial_kind = initial_remote
+                    .as_ref()
+                    .map(|d| d.kind.clone())
+                    .unwrap_or_else(|| "citation".to_owned());
+                if let Some(dlg) = initial_remote {
+                    app_state.update(cx, |st, cx| {
+                        st.set_remote_integration_dialog(dlg, cx);
+                    });
+                }
+
+                let dialog_win = zn_gpui_app::open_integration_dialog_window(
+                    app_state.clone(),
+                    &initial_kind,
+                    Some(explicit_quit.clone()),
+                    cx,
+                )
+                .expect("failed to open Zinc floating citation dialog window");
+                win_native::apply_window_icon();
+                sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+
+                let state_poll = app_state.clone();
+                let quit_flag = explicit_quit.clone();
+                cx.spawn(async move |cx| {
+                    let mut saw_dialog = cx.update(|cx| {
+                        matches!(
+                            state_poll.read(cx).open_dialog,
+                            Some(ActiveDialog::IntegrationDialog(_))
+                        )
+                    });
+                    let mut last_id: Option<String> = cx.update(|cx| match &state_poll.read(cx).open_dialog {
+                        Some(ActiveDialog::IntegrationDialog(p)) => Some(p.id.clone()),
+                        _ => None,
+                    });
+                    let mut last_kind: Option<String> = if saw_dialog {
+                        Some(initial_kind)
+                    } else {
+                        None
+                    };
+                    let mut idle_since: Option<std::time::Instant> = None;
+
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(60))
+                            .await;
+                        let should_exit = cx.update(|cx| {
+                            zn_ui_theme::hot_call(|| {
+                                state_poll.update(cx, |st, cx| st.poll_service_events(cx));
+                                let current = match state_poll.read(cx).open_dialog.clone() {
+                                    Some(ActiveDialog::IntegrationDialog(p)) => Some(p),
+                                    _ => None,
+                                };
+                                if let Some(pending) = current {
+                                    saw_dialog = true;
+                                    idle_since = None;
+                                    let changed = last_id.as_deref() != Some(pending.id.as_str());
+                                    let kind_changed =
+                                        last_kind.as_deref() != Some(pending.kind.as_str());
+                                    if changed {
+                                        last_id = Some(pending.id.clone());
+                                        last_kind = Some(pending.kind.clone());
+                                        let _ = dialog_win.update(cx, |view, win, cx| {
+                                            if kind_changed {
+                                                let (title, w, h) =
+                                                    zn_ui_chrome::integration_dialog_window_spec(
+                                                        &pending.kind,
+                                                        false,
+                                                        false,
+                                                    );
+                                                win.set_window_title(title);
+                                                win.resize(size(px(w), px(h)));
+                                            }
+                                            let fh = view.input_focus_handle(cx);
+                                            win.focus(&fh, cx);
+                                            win.activate_window();
+                                            cx.activate(true);
+                                            cx.notify();
+                                        });
+                                        win_native::force_show_and_lift_title("Zinc — ", false);
+                                    }
+                                    false
+                                } else {
+                                    let now = std::time::Instant::now();
+                                    let since = *idle_since.get_or_insert(now);
+                                    let timeout_ms = if !saw_dialog {
+                                        5_000
+                                    } else if last_kind.as_deref() == Some("prefs") {
+                                        1_200
+                                    } else {
+                                        250
+                                    };
+                                    if now.duration_since(since)
+                                        >= std::time::Duration::from_millis(timeout_ms)
+                                    {
+                                        let _ = dialog_win.update(cx, |_, win, _| {
+                                            win.remove_window();
+                                        });
+                                        quit_flag
+                                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                                        telemetry::mark_clean_exit();
+                                        cx.quit();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            })
+                        });
+                        if should_exit {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                return;
+            }
 
             // Apply initial tab selection if requested via CLI
             let initial_tab = if launch.open_reader {
@@ -1007,12 +1129,20 @@ fn main() {
 
             // Poll background startup hydration (fast 50ms cadence until complete) and
             // steady-state Connector / MCP / Word reveal events (400ms), plus system tray
-            // lifecycle / commands and incoming word-processor dialog window activation.
+            // lifecycle / commands and standalone floating word-processor dialog sync.
             let state_poll = app_state.clone();
             let window_poll = window;
+            let app_entity_poll = window
+                .update(cx, |_view, _window, cx| cx.entity())
+                .expect("ZincApp entity available");
             cx.spawn(async move |cx| {
                 loop {
-                    let fast = cx.update(|cx| state_poll.read(cx).has_pending_startup_work());
+                    let fast = cx.update(|cx| {
+                        let startup = state_poll.read(cx).has_pending_startup_work();
+                        let dialog_active =
+                            app_entity_poll.read(cx).has_active_integration_dialog_window(cx);
+                        startup || dialog_active
+                    });
                     let delay = if fast {
                         std::time::Duration::from_millis(50)
                     } else {
@@ -1024,6 +1154,9 @@ fn main() {
                             state_poll.update(cx, |st, cx| st.poll_service_events(cx));
                             let _ = window_poll.update(cx, |view, window, cx| {
                                 view.poll_desktop_integrations(window, cx);
+                            });
+                            app_entity_poll.update(cx, |view, cx| {
+                                view.sync_integration_dialog_window(cx);
                             });
                         });
                     });

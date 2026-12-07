@@ -253,6 +253,39 @@ mod imp {
         1
     }
 
+    struct TitleSearch<'a> {
+        prefix: &'a str,
+        found: *mut c_void,
+    }
+
+    unsafe extern "system" fn enum_find_hwnd_by_prefix(hwnd: *mut c_void, lparam: isize) -> i32 {
+        let search = &mut *(lparam as *mut TitleSearch<'_>);
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title.starts_with(search.prefix) {
+                search.found = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+
+    unsafe fn find_hwnd_by_title_prefix(prefix: &str) -> *mut c_void {
+        let mut search = TitleSearch {
+            prefix,
+            found: null_mut(),
+        };
+        let tid = GetCurrentThreadId();
+        EnumThreadWindows(
+            tid,
+            enum_find_hwnd_by_prefix,
+            (&mut search as *mut TitleSearch<'_>) as isize,
+        );
+        search.found
+    }
+
     /// Locate the Zinc top-level HWND on the calling GUI thread via `EnumThreadWindows`.
     unsafe fn find_zinc_hwnd() -> *mut c_void {
         let mut hwnd: *mut c_void = null_mut();
@@ -768,40 +801,54 @@ mod imp {
     // 4. Force Show & Lift HWND on Launch
     // -------------------------------------------------------------------------
 
+    unsafe fn lift_hwnd(hwnd: *mut c_void, log_status: bool) {
+        if hwnd.is_null() {
+            if log_status {
+                eprintln!("[zinc-gpui] Warning: could not locate Win32 HWND on GUI thread");
+            }
+            return;
+        }
+        // SW_SHOWNORMAL would undo a restored maximized window; only un-minimize.
+        let cmd = if IsIconic(hwnd) != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        ShowWindow(hwnd, cmd);
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+
+        if log_status {
+            let vis = IsWindowVisible(hwnd) != 0;
+            let fg = GetForegroundWindow() == hwnd;
+            let mut r = Rect::default();
+            GetWindowRect(hwnd, &mut r);
+            eprintln!(
+                "[zinc-gpui] Win32 HWND={:?} visible={} foreground={} rect=({}, {}, {}, {})",
+                hwnd, vis, fg, r.left, r.top, r.right, r.bottom
+            );
+        }
+    }
+
     pub fn force_show_and_lift(log_status: bool) {
         // SAFETY: Called on the GUI thread; `hwnd` is checked non-null before passing to Win32
         // windowing APIs, and `r` is a valid stack-allocated `Rect`.
         unsafe {
             let hwnd = find_zinc_hwnd();
-            if hwnd.is_null() {
-                if log_status {
-                    eprintln!("[zinc-gpui] Warning: could not locate Win32 HWND on GUI thread");
-                }
-                return;
-            }
-            // SW_SHOWNORMAL would undo a restored maximized window; only un-minimize.
-            let cmd = if IsIconic(hwnd) != 0 {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            };
-            ShowWindow(hwnd, cmd);
-            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-            BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
+            lift_hwnd(hwnd, log_status);
+        }
+    }
 
-            if log_status {
-                let vis = IsWindowVisible(hwnd) != 0;
-                let fg = GetForegroundWindow() == hwnd;
-                let mut r = Rect::default();
-                GetWindowRect(hwnd, &mut r);
-                eprintln!(
-                    "[zinc-gpui] Win32 HWND={:?} visible={} foreground={} rect=({}, {}, {}, {})",
-                    hwnd, vis, fg, r.left, r.top, r.right, r.bottom
-                );
-            }
+    pub fn force_show_and_lift_title(title_prefix: &str, log_status: bool) {
+        // SAFETY: Called on the GUI thread; `hwnd` is checked non-null before passing to Win32
+        // windowing APIs. Targets only a specific secondary window (e.g. `"Zinc — "`) so the
+        // main Zinc desktop window is not lifted behind it.
+        unsafe {
+            let hwnd = find_hwnd_by_title_prefix(title_prefix);
+            lift_hwnd(hwnd, log_status);
         }
     }
 }
@@ -826,6 +873,8 @@ mod imp {
     }
 
     pub fn force_show_and_lift(_log_status: bool) {}
+
+    pub fn force_show_and_lift_title(_title_prefix: &str, _log_status: bool) {}
 }
 
 /// Apply Windows 10/11 DWM dark title bar and custom caption/text/border colors (`0xRRGGBB`).
@@ -846,6 +895,12 @@ pub fn begin_ole_quick_copy_drag(plain_text: &str, html_fragment: &str) -> Resul
 /// Force the Zinc window visible and lifted to the top of the Z-order on startup.
 pub fn force_show_and_lift(log_status: bool) {
     imp::force_show_and_lift(log_status);
+}
+
+/// Lift only a Zinc window whose Win32 title begins with `title_prefix` (e.g. `"Zinc — "` for
+/// standalone floating citation/preferences dialogs), leaving the main window untouched.
+pub fn force_show_and_lift_title(title_prefix: &str, log_status: bool) {
+    imp::force_show_and_lift_title(title_prefix, log_status);
 }
 
 #[cfg(test)]
