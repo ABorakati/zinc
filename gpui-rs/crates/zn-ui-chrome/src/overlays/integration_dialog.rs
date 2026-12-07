@@ -18,27 +18,58 @@ use zn_ui_theme::{
 
 use super::{dialog_description, dialog_title, parse_mini_json, MiniJson};
 
-/// Preferred native floating window title and dimensions `(title, width, height)` for an
+/// Preferred native floating window title and initial dimensions `(title, width, height)` for an
 /// integration dialog kind (`"citation"`, `"prefs"`, `"bibliography"`).
+///
+/// Citation pickers open compact (`560×340`) when empty and expand dynamically via
+/// [`integration_dialog_desired_size`] once items are selected into the cluster.
 pub fn integration_dialog_window_spec(
     kind: &str,
     editing_existing: bool,
     is_note: bool,
 ) -> (&'static str, f32, f32) {
-    match kind {
+    let (w, h) = integration_dialog_desired_size(kind, editing_existing, true);
+    let title = match kind {
         "citation" => {
-            let title = if is_note {
+            if is_note {
                 "Zinc — Insert Note"
             } else if editing_existing {
                 "Zinc — Edit Citation"
             } else {
                 "Zinc — Add Citation"
-            };
-            (title, 560.0, 480.0)
+            }
         }
-        "prefs" => ("Zinc — Document Preferences", 580.0, 560.0),
-        "bibliography" => ("Zinc — Edit Bibliography", 560.0, 440.0),
-        _ => ("Zinc — Word Processor", 520.0, 320.0),
+        "prefs" => "Zinc — Document Preferences",
+        "bibliography" => "Zinc — Edit Bibliography",
+        _ => "Zinc — Word Processor",
+    };
+    (title, w, h)
+}
+
+/// Dynamic floating window dimensions `(width, height)` tailored to the active dialog's content
+/// so empty pickers stay compact without dead vertical space and Document Preferences never clips.
+pub fn integration_dialog_desired_size(
+    kind: &str,
+    has_cluster_items: bool,
+    has_bib_entries: bool,
+) -> (f32, f32) {
+    match kind {
+        "citation" => {
+            if has_cluster_items {
+                (560.0, 510.0)
+            } else {
+                (560.0, 340.0)
+            }
+        }
+        "prefs" => (580.0, 610.0),
+        "bibliography" => {
+            if has_bib_entries {
+                (560.0, 420.0)
+            } else {
+                (560.0, 220.0)
+            }
+        }
+        _ => (520.0, 260.0),
     }
 }
 
@@ -184,6 +215,7 @@ pub struct IntegrationDialogView {
     needs_input_focus: bool,
     standalone: bool,
     last_window_title: Option<&'static str>,
+    last_window_size: Option<(f32, f32)>,
 }
 
 impl IntegrationDialogView {
@@ -241,6 +273,7 @@ impl IntegrationDialogView {
             needs_input_focus,
             standalone,
             last_window_title: None,
+            last_window_size: None,
         }
     }
 
@@ -328,6 +361,8 @@ impl Render for IntegrationDialogView {
 
             let body = match pending {
                 Some(p) => {
+                    let has_cluster = !self.integration_dialog.cluster.is_empty();
+                    let has_bib = !self.integration_dialog.bib_entries.is_empty();
                     let (title, _, _) = integration_dialog_window_spec(
                         &p.kind,
                         self.integration_dialog.editing_existing,
@@ -336,6 +371,16 @@ impl Render for IntegrationDialogView {
                     if self.last_window_title != Some(title) {
                         window.set_window_title(title);
                         self.last_window_title = Some(title);
+                    }
+                    let desired = integration_dialog_desired_size(&p.kind, has_cluster, has_bib);
+                    if self.last_window_size != Some(desired) {
+                        let cur = window.viewport_size();
+                        let cur_w = f32::from(cur.width);
+                        let cur_h = f32::from(cur.height);
+                        if (cur_w - desired.0).abs() > 2.0 || (cur_h - desired.1).abs() > 2.0 {
+                            window.resize(gpui::size(px(desired.0), px(desired.1)));
+                        }
+                        self.last_window_size = Some(desired);
                     }
                     let payload_json = p.payload.to_string();
                     self.render_integration_dialog(
@@ -364,17 +409,22 @@ impl Render for IntegrationDialogView {
                     .into_any_element(),
             };
 
+            // Slight frosted translucency over native window blur (`WindowBackgroundAppearance::Blurred`)
+            // plus a crisp 1px outer hairline so the floating dialog stays legible on white pages.
+            let surface_alpha = if theme.dark { 0.88 } else { 0.91 };
             div()
                 .id("standalone-integration-dialog-root")
                 .track_focus(&self.focus_handle)
                 .size_full()
                 .flex()
                 .flex_col()
-                .bg(theme.popover)
+                .border_1()
+                .border_color(theme.border)
+                .bg(with_alpha(theme.popover, surface_alpha))
                 .text_color(theme.popover_foreground)
                 .font_family(theme.font_sans.clone())
-                .p(px(18.))
-                .overflow_y_scroll()
+                .p(px(16.))
+                .overflow_hidden()
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                     if ev.keystroke.key == "escape" {
                         this.close_dialog(cx);
@@ -784,6 +834,7 @@ impl IntegrationDialogView {
             .flex_col()
             .gap(px(10.))
             .w_full()
+            .when(self.standalone, |d| d.flex_1().min_h_0())
             .child(dialog_title(title, theme))
             .child(dialog_description(&subtitle, theme));
 
@@ -879,18 +930,20 @@ impl IntegrationDialogView {
                 .child(div().flex_1().child(self.integration_dialog.search_input.clone())),
         );
 
-        // Library matches list (up to 40)
+        // Library matches list (up to 40); flex-grows to fill compact floating window cleanly.
         let hover_bg = with_alpha(theme.primary, 0.08);
         let mut list = div()
             .id("integration-citation-results")
             .flex()
             .flex_col()
             .gap(px(2.))
-            .max_h(px(210.))
+            .when(self.standalone, |d| d.flex_1().min_h(px(110.)))
+            .when(!self.standalone, |d| d.max_h(px(210.)))
             .overflow_y_scroll()
             .rounded(px(8.))
             .border_1()
             .border_color(theme.border)
+            .bg(with_alpha(theme.background, if self.standalone { 0.78 } else { 1.0 }))
             .p(px(4.));
 
         if matches.is_empty() {
@@ -1100,7 +1153,11 @@ impl IntegrationDialogView {
 
         col.child(
             div()
+                .flex_none()
                 .mt(px(4.))
+                .when(self.standalone, |d| {
+                    d.pt(px(8.)).border_t_1().border_color(theme.border_soft)
+                })
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1179,11 +1236,13 @@ impl IntegrationDialogView {
             .flex()
             .flex_col()
             .gap(px(2.))
-            .max_h(px(210.))
+            .when(self.standalone, |d| d.flex_1().min_h(px(160.)))
+            .when(!self.standalone, |d| d.max_h(px(210.)))
             .overflow_y_scroll()
             .rounded(px(8.))
             .border_1()
             .border_color(theme.border)
+            .bg(with_alpha(theme.background, if self.standalone { 0.78 } else { 1.0 }))
             .p(px(4.));
 
         if filtered.is_empty() {
@@ -1334,6 +1393,7 @@ impl IntegrationDialogView {
             .flex_col()
             .gap(px(10.))
             .w_full()
+            .when(self.standalone, |d| d.flex_1().min_h_0())
             .child(dialog_title("Document Preferences", theme))
             .child(dialog_description(prefs_desc, theme))
             .child(self.integration_dialog.search_input.clone())
@@ -1485,7 +1545,11 @@ impl IntegrationDialogView {
             )
             .child(
                 div()
+                    .flex_none()
                     .mt(px(4.))
+                    .when(self.standalone, |d| {
+                        d.pt(px(8.)).border_t_1().border_color(theme.border_soft)
+                    })
                     .flex()
                     .items_center()
                     .justify_end()
@@ -1554,6 +1618,7 @@ impl IntegrationDialogView {
             .flex_col()
             .gap(px(12.))
             .w_full()
+            .when(self.standalone, |d| d.flex_1().min_h_0())
             .child(dialog_title("Edit Bibliography", theme))
             .child(dialog_description(&desc, theme));
 
@@ -1563,11 +1628,13 @@ impl IntegrationDialogView {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .max_h(px(240.))
+                .when(self.standalone, |d| d.flex_1().min_h(px(120.)))
+                .when(!self.standalone, |d| d.max_h(px(240.)))
                 .overflow_y_scroll()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(theme.border)
+                .bg(with_alpha(theme.background, if self.standalone { 0.78 } else { 1.0 }))
                 .p(px(4.));
 
             for (idx, entry) in self.integration_dialog.bib_entries.iter().enumerate() {
@@ -1644,7 +1711,11 @@ impl IntegrationDialogView {
 
         col.child(
             div()
+                .flex_none()
                 .mt(px(4.))
+                .when(self.standalone, |d| {
+                    d.pt(px(8.)).border_t_1().border_color(theme.border_soft)
+                })
                 .flex()
                 .items_center()
                 .justify_end()
@@ -2625,20 +2696,35 @@ mod tests {
     fn floating_dialog_window_specs_match_kind_and_prefix() {
         let (add_t, add_w, add_h) = integration_dialog_window_spec("citation", false, false);
         assert_eq!(add_t, "Zinc — Add Citation");
-        assert!(add_w >= 440.0 && add_h >= 320.0);
+        assert_eq!((add_w, add_h), (560.0, 340.0));
 
-        let (edit_t, _, _) = integration_dialog_window_spec("citation", true, false);
+        let (edit_t, edit_w, edit_h) = integration_dialog_window_spec("citation", true, false);
         assert_eq!(edit_t, "Zinc — Edit Citation");
+        assert_eq!((edit_w, edit_h), (560.0, 510.0));
 
         let (note_t, _, _) = integration_dialog_window_spec("citation", false, true);
         assert_eq!(note_t, "Zinc — Insert Note");
 
         let (prefs_t, prefs_w, prefs_h) = integration_dialog_window_spec("prefs", false, false);
         assert_eq!(prefs_t, "Zinc — Document Preferences");
-        assert!(prefs_w >= 500.0 && prefs_h >= 480.0);
+        assert_eq!((prefs_w, prefs_h), (580.0, 610.0));
 
-        let (bib_t, _, _) = integration_dialog_window_spec("bibliography", false, false);
+        let (bib_t, bib_w, bib_h) = integration_dialog_window_spec("bibliography", false, false);
         assert_eq!(bib_t, "Zinc — Edit Bibliography");
+        assert_eq!((bib_w, bib_h), (560.0, 420.0));
+
+        assert_eq!(
+            integration_dialog_desired_size("citation", false, false),
+            (560.0, 340.0)
+        );
+        assert_eq!(
+            integration_dialog_desired_size("citation", true, false),
+            (560.0, 510.0)
+        );
+        assert_eq!(
+            integration_dialog_desired_size("bibliography", false, false),
+            (560.0, 220.0)
+        );
 
         for title in [add_t, edit_t, note_t, prefs_t, bib_t] {
             assert!(

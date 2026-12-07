@@ -8,7 +8,9 @@ pub mod sidebar;
 pub mod top_bar;
 
 pub use duplicates_merge_pane::DuplicatesMergePane;
-pub use overlays::integration_dialog::{integration_dialog_window_spec, IntegrationDialogView};
+pub use overlays::integration_dialog::{
+    integration_dialog_desired_size, integration_dialog_window_spec, IntegrationDialogView,
+};
 pub use overlays::OverlayHostView;
 pub use sidebar::SidebarView;
 pub use top_bar::TopBarView;
