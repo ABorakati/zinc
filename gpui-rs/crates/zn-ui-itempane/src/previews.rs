@@ -119,6 +119,7 @@ pub(crate) struct LayoutNote {
     pub(crate) page_w: f32,
     pub(crate) first: usize,
     pub(crate) last: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) pages: usize,
 }
 

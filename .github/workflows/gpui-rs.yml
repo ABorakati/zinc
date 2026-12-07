@@ -88,10 +88,22 @@ jobs:
           restore-keys: |
             cargo-registry-${{ runner.os }}-
 
+      - name: Configure Windows lld-link directly (for kache)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $sysroot = (& rustc --print sysroot).Trim()
+          $lld = Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-msvc\bin\gcc-ld\lld-link.exe"
+          if (-not (Test-Path -LiteralPath $lld -PathType Leaf)) {
+            throw "Expected rust-lld linker not found at $lld"
+          }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Set up kache Rust build cache
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           cache-key-prefix: kache-gpui-test
+          cache-dir: ${{ runner.os == 'Windows' && format('{0}/kache-store', runner.temp) || '' }}
           max-size: 2GiB
           pr-comment: false
           save-cache: ${{ github.ref == 'refs/heads/main' }}
@@ -257,10 +269,22 @@ jobs:
 
       - *cache-cargo-registry
 
+      - name: Configure Windows lld-link directly (for kache)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $sysroot = (& rustc --print sysroot).Trim()
+          $lld = Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-msvc\bin\gcc-ld\lld-link.exe"
+          if (-not (Test-Path -LiteralPath $lld -PathType Leaf)) {
+            throw "Expected rust-lld linker not found at $lld"
+          }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Set up kache Rust build cache (release packaging)
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           cache-key-prefix: kache-gpui-pkg
+          cache-dir: ${{ runner.os == 'Windows' && format('{0}/kache-store', runner.temp) || '' }}
           max-size: 2GiB
           pr-comment: false
           save-cache: ${{ github.ref == 'refs/heads/main' }}

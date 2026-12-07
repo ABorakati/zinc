@@ -74,6 +74,7 @@ mod native_impl {
     use super::*;
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 struct IntegrationPaths {
     word_install: PathBuf,
     word_uninstall: PathBuf,

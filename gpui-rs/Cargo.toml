@@ -26,9 +26,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
-[workspace.lints.cargo]
-# Workspace-hack crates exist solely for cargo-hakari feature unification and are never imported in Rust source.
-unused_dependencies = "allow"
+# Note: `[workspace.lints.cargo]` requires nightly `-Zcargo-lints` and spams unused-key warnings on stable.
 
 [workspace.lints.clippy]
 # Safety & hygiene guardrails (adapted from ohmyrust / BeautifulRust).

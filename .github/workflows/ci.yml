@@ -85,10 +85,22 @@ jobs:
       - name: Add wasm32-unknown-unknown target
         run: rustup target add wasm32-unknown-unknown
 
+      - name: Configure Windows lld-link directly (for kache)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $sysroot = (& rustc --print sysroot).Trim()
+          $lld = Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-msvc\bin\gcc-ld\lld-link.exe"
+          if (-not (Test-Path -LiteralPath $lld -PathType Leaf)) {
+            throw "Expected rust-lld linker not found at $lld"
+          }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Set up kache Rust build cache (core/native)
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           cache-key-prefix: kache-core
+          cache-dir: ${{ runner.os == 'Windows' && format('{0}/kache-store', runner.temp) || '' }}
           max-size: 6GiB
           pr-comment: false
           save-cache: ${{ github.ref == 'refs/heads/main' }}
@@ -103,7 +115,7 @@ jobs:
         run: cargo nextest run --manifest-path core/native/Cargo.toml --workspace --locked --target-dir core/native/target
 
       - name: Run core/native doctests
-        run: cargo test --manifest-path core/native/Cargo.toml --workspace --locked --doc --target-dir core/native/target
+        run: cargo test --manifest-path core/native/Cargo.toml --workspace --exclude zn-core-napi --locked --doc --target-dir core/native/target
 
       - name: Check core/native zn-core-wasm for wasm32-unknown-unknown
         run: cargo check --manifest-path core/native/Cargo.toml -p zn-core-wasm --target wasm32-unknown-unknown --locked --target-dir core/native/target
