@@ -3963,6 +3963,8 @@ impl AppState {
                 should_notify = true;
             }
         } else if !self.is_demo
+            && cfg!(not(test))
+            && std::env::var_os("ZN_AUTOMATION").is_none()
             && self.service_status.api_port != 0
             && self.service_status.api_port != zn_services::configured_api_port()
         {
