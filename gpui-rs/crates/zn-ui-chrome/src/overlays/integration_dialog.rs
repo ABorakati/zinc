@@ -1,0 +1,2370 @@
+//! Native GPUI modal dialogs for word processor integration (LibreOffice, WordCraft, Microsoft Word):
+//! - `"citation"`: Add / Edit Citation picker with instant library search, cluster chips, and locator/prefix/suffix options.
+//! - `"prefs"`: Document Preferences (citation style filter, locale, footnote/endnote display, update options).
+//! - `"bibliography"`: Edit Bibliography summary and entry omit/include review.
+
+use std::collections::BTreeMap;
+
+use gpui::{
+    div, px, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled,
+};
+use zn_ui_state::{AppState, ItemSummary};
+use zn_ui_theme::{
+    button, icon, item_type_icon, toggle_switch, with_alpha, ButtonVariant, TextInputEvent,
+    ThemeTokens, WhenExt, ZnTextInput,
+};
+
+use super::{dialog_description, dialog_title, parse_mini_json, MiniJson, OverlayHostView};
+
+const MAX_CITATION_RESULTS: usize = 40;
+
+const LOCALE_OPTIONS: &[(&str, &str)] = &[
+    ("en-US", "English (US)"),
+    ("en-GB", "English (UK)"),
+    ("de-DE", "Deutsch"),
+    ("fr-FR", "Français"),
+    ("es-ES", "Español"),
+];
+
+const BUNDLED_STYLES: &[(&str, &str, &str)] = &[
+    ("apa", "American Psychological Association 7th edition", "author-date"),
+    ("vancouver", "Vancouver", "numeric"),
+    ("ieee", "IEEE", "numeric"),
+    ("chicago-author-date", "Chicago Manual of Style (author-date)", "author-date"),
+    ("chicago-note-bibliography", "Chicago Manual of Style (notes, shortened)", "note"),
+    ("chicago-notes-bibliography", "Chicago Manual of Style (notes, full)", "note"),
+    ("harvard-cite-them-right", "Cite Them Right — Harvard", "author-date"),
+    ("mla", "Modern Language Association 9th edition", "author-date"),
+    ("nature", "Nature", "numeric"),
+    ("science", "Science", "numeric"),
+    ("the-lancet", "The Lancet", "numeric"),
+    ("bmj", "BMJ", "numeric"),
+    ("new-england-journal-of-medicine", "New England Journal of Medicine", "numeric"),
+    ("jama", "JAMA", "numeric"),
+    ("american-medical-association", "American Medical Association", "numeric"),
+    ("cell", "Cell", "author-date"),
+    ("plos-one", "PLOS ONE", "numeric"),
+    ("springer-basic-author-date", "Springer — Basic (author-date)", "author-date"),
+    ("elsevier-vancouver", "Elsevier — Vancouver", "numeric"),
+    ("elsevier-harvard", "Elsevier — Harvard", "author-date"),
+    ("american-chemical-society", "American Chemical Society", "numeric"),
+    ("american-institute-of-physics", "American Institute of Physics", "numeric"),
+    ("american-mathematical-society", "American Mathematical Society", "numeric"),
+    ("royal-society-of-chemistry", "Royal Society of Chemistry", "numeric"),
+    ("oscola", "OSCOLA", "note"),
+    ("bluebook-law-review", "Bluebook Law Review", "note"),
+    ("modern-humanities-research-association", "MHRA (notes)", "note"),
+    ("turabian-fullnote-bibliography", "Turabian 9th edition (full note)", "note"),
+    ("pnas", "PNAS", "numeric"),
+    ("frontiers", "Frontiers", "author-date"),
+    ("mdpi", "MDPI", "numeric"),
+    ("american-sociological-association", "American Sociological Association", "author-date"),
+    ("american-political-science-association", "American Political Science Association", "author-date"),
+    ("american-anthropological-association", "American Anthropological Association", "author-date"),
+    ("din-1505-2", "DIN 1505-2", "author-date"),
+    ("associacao-brasileira-de-normas-tecnicas", "ABNT", "author-date"),
+    ("china-national-standard-gb-t-7714-2015-numeric", "GB/T 7714-2015 (numeric)", "numeric"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClusterItem {
+    pub key: Option<String>,
+    pub existing_idx: Option<usize>,
+    pub title: String,
+    pub creators: String,
+    pub year: String,
+    pub citation_key: Option<String>,
+    pub locator: String,
+    pub label: String,
+    pub prefix: String,
+    pub suffix: String,
+    pub suppress_author: bool,
+    pub author_only: bool,
+}
+
+impl ClusterItem {
+    fn chip_label(&self) -> String {
+        let base = if !self.creators.trim().is_empty() {
+            first_creator_short(&self.creators)
+        } else if !self.title.trim().is_empty() {
+            truncate_chars(self.title.trim(), 24)
+        } else if let Some(ref ck) = self.citation_key {
+            format!("@{ck}")
+        } else {
+            "Citation".to_owned()
+        };
+        let mut out = if !self.year.trim().is_empty() {
+            format!("{base} ({})", self.year.trim())
+        } else {
+            base
+        };
+        if !self.locator.trim().is_empty() {
+            out.push_str(&format!(", {}", self.locator.trim()));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CitationPayload {
+    pub is_note: bool,
+    pub unsorted: bool,
+    pub style: String,
+    pub items: Vec<ClusterItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StyleOption {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DocPrefsPayload {
+    pub style: String,
+    pub locale: String,
+    pub note_type: i64,
+    pub field_type: String,
+    pub supported_notes: Vec<String>,
+    pub delay_citation_updates: bool,
+    pub automatic_journal_abbreviations: bool,
+    pub is_new: bool,
+    pub extra_styles: Vec<StyleOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BibEntry {
+    pub key: Option<String>,
+    pub text: String,
+    pub default_text: String,
+    pub cited: bool,
+    pub uncited: bool,
+    pub omitted: bool,
+    pub custom: bool,
+}
+
+/// Interactive state for the active word-processor dialog inside `OverlayHostView`.
+pub(crate) struct IntegrationDialogState {
+    pub synced_id: Option<String>,
+    pub dialog_id: String,
+    pub secret: String,
+    pub kind: String,
+
+    // Shared filter/search box (used for library search in "citation" and style filter in "prefs").
+    pub search_input: Entity<ZnTextInput>,
+
+    // Citation picker state
+    pub is_note: bool,
+    pub unsorted: bool,
+    pub citation_style_label: String,
+    pub editing_existing: bool,
+    pub cluster: Vec<ClusterItem>,
+    pub active_cluster_idx: Option<usize>,
+    pub locator_input: Entity<ZnTextInput>,
+    pub prefix_input: Entity<ZnTextInput>,
+    pub suffix_input: Entity<ZnTextInput>,
+
+    // Document preferences state
+    pub selected_style: String,
+    pub selected_locale: String,
+    pub note_type: i64,
+    pub field_type: String,
+    pub supported_notes: Vec<String>,
+    pub delay_citation_updates: bool,
+    pub automatic_journal_abbreviations: bool,
+    pub is_new_doc: bool,
+    pub extra_styles: Vec<StyleOption>,
+
+    // Bibliography state
+    pub bib_entries: Vec<BibEntry>,
+}
+
+impl IntegrationDialogState {
+    /// Create the dialog state and wire its input subscriptions on `OverlayHostView`.
+    pub(crate) fn new(cx: &mut Context<OverlayHostView>) -> Self {
+        let search_input =
+            cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
+        let locator_input = cx.new(|cx| {
+            ZnTextInput::new("e.g. 42 or 12-15", cx)
+                .with_bordered()
+                .with_font_size(12.5)
+        });
+        let prefix_input = cx.new(|cx| {
+            ZnTextInput::new("e.g. see ", cx)
+                .with_bordered()
+                .with_font_size(12.5)
+        });
+        let suffix_input = cx.new(|cx| {
+            ZnTextInput::new("e.g. ; ch. 3", cx)
+                .with_bordered()
+                .with_font_size(12.5)
+        });
+
+        cx.subscribe(&search_input, |this, _input, event: &TextInputEvent, cx| {
+            zn_ui_theme::hot_call(|| match event {
+                TextInputEvent::Changed(_) => cx.notify(),
+                TextInputEvent::Cancel => this.close_dialog(cx),
+                TextInputEvent::Submit(_) => {
+                    if this.integration_dialog.kind == "citation" {
+                        if this.integration_dialog.cluster.is_empty() {
+                            let query = this
+                                .integration_dialog
+                                .search_input
+                                .read(cx)
+                                .text()
+                                .to_owned();
+                            let notes_only = this.integration_dialog.is_note;
+                            let first_match = {
+                                let st = this.state.read(cx);
+                                filter_library_items(&st.items, &query, notes_only)
+                                    .into_iter()
+                                    .next()
+                                    .cloned()
+                            };
+                            if let Some(item) = first_match {
+                                this.integration_dialog.add_library_item(&item, cx);
+                                cx.notify();
+                            }
+                        } else {
+                            let state = this.state.clone();
+                            this.integration_dialog.submit(&state, cx);
+                        }
+                    } else if this.integration_dialog.kind == "prefs" {
+                        let state = this.state.clone();
+                        this.integration_dialog.submit(&state, cx);
+                    }
+                }
+            })
+        })
+        .detach();
+
+        for (field_kind, inp) in [
+            (0u8, &locator_input),
+            (1u8, &prefix_input),
+            (2u8, &suffix_input),
+        ] {
+            cx.subscribe(inp, move |this, input, event: &TextInputEvent, cx| {
+                zn_ui_theme::hot_call(|| match event {
+                    TextInputEvent::Changed(_) => {
+                        let text = input.read(cx).text().to_owned();
+                        if let Some(idx) = this.integration_dialog.active_cluster_idx {
+                            if let Some(item) = this.integration_dialog.cluster.get_mut(idx) {
+                                match field_kind {
+                                    0 => item.locator = text,
+                                    1 => item.prefix = text,
+                                    _ => item.suffix = text,
+                                }
+                            }
+                        }
+                        cx.notify();
+                    }
+                    TextInputEvent::Cancel => this.close_dialog(cx),
+                    TextInputEvent::Submit(_) => {
+                        if this.integration_dialog.kind == "citation"
+                            && !this.integration_dialog.cluster.is_empty()
+                        {
+                            let state = this.state.clone();
+                            this.integration_dialog.submit(&state, cx);
+                        }
+                    }
+                })
+            })
+            .detach();
+        }
+
+        Self {
+            synced_id: None,
+            dialog_id: String::new(),
+            secret: String::new(),
+            kind: String::new(),
+            search_input,
+            is_note: false,
+            unsorted: false,
+            citation_style_label: String::new(),
+            editing_existing: false,
+            cluster: Vec::new(),
+            active_cluster_idx: None,
+            locator_input,
+            prefix_input,
+            suffix_input,
+            selected_style: "apa".to_owned(),
+            selected_locale: "en-US".to_owned(),
+            note_type: 1,
+            field_type: "Field".to_owned(),
+            supported_notes: Vec::new(),
+            delay_citation_updates: false,
+            automatic_journal_abbreviations: false,
+            is_new_doc: false,
+            extra_styles: Vec::new(),
+            bib_entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.search_input.read(cx).focus_handle(cx)
+    }
+
+    /// Synchronize local UI state from a newly opened `PendingIntegrationDialog`.
+    pub(crate) fn sync_from_dialog(
+        &mut self,
+        id: &str,
+        secret: &str,
+        kind: &str,
+        payload_json: &str,
+        state: &Entity<AppState>,
+        cx: &mut Context<OverlayHostView>,
+    ) {
+        if self.synced_id.as_deref() == Some(id) {
+            return;
+        }
+        self.synced_id = Some(id.to_owned());
+        self.dialog_id = id.to_owned();
+        self.secret = secret.to_owned();
+        self.kind = kind.to_owned();
+
+        let fallback_style = state.read(cx).cite_style.clone();
+
+        match kind {
+            "citation" => {
+                let parsed = parse_citation_payload(payload_json);
+                self.is_note = parsed.is_note;
+                self.unsorted = parsed.unsorted;
+                self.citation_style_label = parsed.style;
+                self.editing_existing = !parsed.items.is_empty();
+                self.cluster = parsed.items;
+                self.active_cluster_idx = if self.cluster.is_empty() {
+                    None
+                } else {
+                    Some(self.cluster.len() - 1)
+                };
+                let ph = if self.is_note {
+                    "Search notes by title or text…"
+                } else {
+                    "Search library by title, author, year, or citation key…"
+                };
+                self.search_input.update(cx, |inp, cx| {
+                    inp.set_placeholder(ph, cx);
+                    inp.set_text("", cx);
+                });
+                self.sync_active_item_inputs(cx);
+            }
+            "prefs" => {
+                let parsed = parse_doc_prefs_payload(payload_json, &fallback_style);
+                self.selected_style = parsed.style;
+                self.selected_locale = parsed.locale;
+                self.note_type = parsed.note_type;
+                self.field_type = parsed.field_type;
+                self.supported_notes = parsed.supported_notes;
+                self.delay_citation_updates = parsed.delay_citation_updates;
+                self.automatic_journal_abbreviations = parsed.automatic_journal_abbreviations;
+                self.is_new_doc = parsed.is_new;
+                self.extra_styles = parsed.extra_styles;
+                self.search_input.update(cx, |inp, cx| {
+                    inp.set_placeholder("Filter citation styles (APA, Vancouver, IEEE, Chicago…)", cx);
+                    inp.set_text("", cx);
+                });
+            }
+            "bibliography" => {
+                self.bib_entries = parse_bibliography_payload(payload_json);
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_active_item_inputs(&mut self, cx: &mut Context<OverlayHostView>) {
+        let (loc, pre, suf) = self
+            .active_cluster_idx
+            .and_then(|idx| self.cluster.get(idx))
+            .map(|c| (c.locator.clone(), c.prefix.clone(), c.suffix.clone()))
+            .unwrap_or_default();
+        self.locator_input.update(cx, |inp, cx| inp.set_text(loc, cx));
+        self.prefix_input.update(cx, |inp, cx| inp.set_text(pre, cx));
+        self.suffix_input.update(cx, |inp, cx| inp.set_text(suf, cx));
+    }
+
+    fn select_cluster_item(&mut self, idx: usize, cx: &mut Context<OverlayHostView>) {
+        if idx < self.cluster.len() {
+            self.active_cluster_idx = Some(idx);
+            self.sync_active_item_inputs(cx);
+        }
+    }
+
+    fn add_library_item(&mut self, item: &ItemSummary, cx: &mut Context<OverlayHostView>) {
+        if let Some(existing_pos) = self
+            .cluster
+            .iter()
+            .position(|c| c.key.as_deref() == Some(item.key.as_str()))
+        {
+            self.select_cluster_item(existing_pos, cx);
+            return;
+        }
+        let cluster_item = ClusterItem {
+            key: Some(item.key.clone()),
+            existing_idx: None,
+            title: item.title.clone(),
+            creators: item.creators_summary.clone(),
+            year: item.year.map(|y| y.to_string()).unwrap_or_default(),
+            citation_key: item_citation_key(item),
+            locator: String::new(),
+            label: "page".to_owned(),
+            prefix: String::new(),
+            suffix: String::new(),
+            suppress_author: false,
+            author_only: false,
+        };
+        self.cluster.push(cluster_item);
+        self.active_cluster_idx = Some(self.cluster.len() - 1);
+        self.sync_active_item_inputs(cx);
+    }
+
+    fn remove_cluster_item(&mut self, idx: usize, cx: &mut Context<OverlayHostView>) {
+        if idx >= self.cluster.len() {
+            return;
+        }
+        self.cluster.remove(idx);
+        self.active_cluster_idx = if self.cluster.is_empty() {
+            None
+        } else {
+            Some(idx.min(self.cluster.len() - 1))
+        };
+        self.sync_active_item_inputs(cx);
+    }
+
+    /// Submit the active integration dialog response to `AppState::answer_integration_dialog`.
+    pub(crate) fn submit(
+        &mut self,
+        state: &Entity<AppState>,
+        cx: &mut Context<OverlayHostView>,
+    ) {
+        let id = self.dialog_id.clone();
+        let secret = self.secret.clone();
+        if id.is_empty() {
+            return;
+        }
+
+        let json_str = match self.kind.as_str() {
+            "citation" => {
+                if self.cluster.is_empty() {
+                    return;
+                }
+                build_citation_choice_json(&self.cluster, self.unsorted)
+            }
+            "prefs" => {
+                if self.selected_style.trim().is_empty() {
+                    return;
+                }
+                build_doc_prefs_choice_json(
+                    &self.selected_style,
+                    &self.selected_locale,
+                    self.note_type,
+                    &self.field_type,
+                    self.delay_citation_updates,
+                    self.automatic_journal_abbreviations,
+                )
+            }
+            "bibliography" => build_bibliography_choice_json(&self.bib_entries),
+            _ => return,
+        };
+
+        state.update(cx, |st, cx| {
+            let val = json_str.parse().ok();
+            st.answer_integration_dialog(&id, &secret, val, cx);
+        });
+    }
+}
+
+impl OverlayHostView {
+    pub(crate) fn render_integration_dialog(
+        &mut self,
+        id: &str,
+        _secret: &str,
+        kind: &str,
+        _payload_json: &str,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match kind {
+            "citation" => self.render_integration_citation(id, theme, cx),
+            "prefs" => self.render_integration_prefs(theme, cx),
+            "bibliography" => self.render_integration_bibliography(theme, cx),
+            _ => self.render_integration_unknown(kind, theme, cx),
+        }
+    }
+
+    fn render_integration_citation(
+        &mut self,
+        _id: &str,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let query = self.integration_dialog.search_input.read(cx).text().to_owned();
+        let notes_only = self.integration_dialog.is_note;
+        let matches: Vec<ItemSummary> = {
+            let st = self.state.read(cx);
+            filter_library_items(&st.items, &query, notes_only)
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+
+        let title = if self.integration_dialog.is_note {
+            "Insert Note"
+        } else if self.integration_dialog.editing_existing {
+            "Edit Citation"
+        } else {
+            "Add Citation"
+        };
+        let subtitle = if self.integration_dialog.citation_style_label.is_empty() {
+            "Search your library and click items to add them to this citation.".to_owned()
+        } else {
+            format!(
+                "Search your library to cite ({} style).",
+                self.integration_dialog.citation_style_label
+            )
+        };
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .w_full()
+            .child(dialog_title(title, theme))
+            .child(dialog_description(&subtitle, theme));
+
+        // Selected citation cluster chips
+        if !self.integration_dialog.cluster.is_empty() {
+            let active_idx = self.integration_dialog.active_cluster_idx;
+            let chip_close_hover = with_alpha(theme.foreground, 0.08);
+            let mut chips = div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .w_full()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(theme.muted)
+                .p(px(6.));
+            for (idx, item) in self.integration_dialog.cluster.iter().enumerate() {
+                let is_active = active_idx == Some(idx);
+                let chip_bg = if is_active {
+                    theme.primary_tint
+                } else {
+                    theme.background
+                };
+                let chip_border = if is_active {
+                    theme.primary_line
+                } else {
+                    theme.border
+                };
+                let chip_fg = if is_active {
+                    theme.primary_deep
+                } else {
+                    theme.foreground
+                };
+                chips = chips.child(
+                    div()
+                        .id(("integration-chip", idx))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(26.))
+                        .pl(px(8.))
+                        .pr(px(4.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(chip_border)
+                        .bg(chip_bg)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.integration_dialog.select_cluster_item(idx, cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .max_w(px(220.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12. * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(chip_fg)
+                                .child(SharedString::from(item.chip_label())),
+                        )
+                        .child(
+                            div()
+                                .id(("integration-chip-remove", idx))
+                                .flex()
+                                .size(px(18.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(chip_close_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.integration_dialog.remove_cluster_item(idx, cx);
+                                    cx.notify();
+                                }))
+                                .child(icon("x", 11., theme.muted_foreground)),
+                        ),
+                );
+            }
+            col = col.child(chips);
+        }
+
+        // Search box
+        col = col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .w_full()
+                .child(div().flex_1().child(self.integration_dialog.search_input.clone())),
+        );
+
+        // Library matches list (up to 40)
+        let hover_bg = with_alpha(theme.primary, 0.08);
+        let mut list = div()
+            .id("integration-citation-results")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .max_h(px(210.))
+            .overflow_y_scroll()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .p(px(4.));
+
+        if matches.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(10.))
+                    .py(px(18.))
+                    .text_size(px(12.5 * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(if query.trim().is_empty() {
+                        "No items in the current library view."
+                    } else {
+                        "No matching items found."
+                    }),
+            );
+        } else {
+            for (idx, item) in matches.iter().enumerate() {
+                let already_added = self
+                    .integration_dialog
+                    .cluster
+                    .iter()
+                    .any(|c| c.key.as_deref() == Some(item.key.as_str()));
+                let mut meta_parts = Vec::new();
+                if !item.creators_summary.trim().is_empty() {
+                    meta_parts.push(item.creators_summary.trim().to_owned());
+                }
+                if let Some(y) = item.year {
+                    meta_parts.push(y.to_string());
+                }
+                if let Some(ck) = item_citation_key(item) {
+                    meta_parts.push(format!("@{ck}"));
+                }
+                let meta_line = meta_parts.join(" · ");
+                let item_clone = item.clone();
+                let row_title = if item.title.trim().is_empty() {
+                    "(Untitled)".to_owned()
+                } else {
+                    item.title.clone()
+                };
+
+                list = list.child(
+                    div()
+                        .id(("integration-result", idx))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(already_added, |d| d.bg(theme.primary_soft))
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.integration_dialog.add_library_item(&item_clone, cx);
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            item_type_icon(&item.item_type),
+                            14.,
+                            if already_added {
+                                theme.primary_deep
+                            } else {
+                                theme.muted_foreground
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(12.5 * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.popover_foreground)
+                                        .child(SharedString::from(row_title)),
+                                )
+                                .when(!meta_line.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(11. * theme.scale))
+                                            .text_color(theme.muted_foreground)
+                                            .child(SharedString::from(meta_line)),
+                                    )
+                                }),
+                        )
+                        .when(already_added, |d| {
+                            d.child(icon("check", 13., theme.primary_deep))
+                        }),
+                );
+            }
+        }
+        col = col.child(list);
+
+        // Quick fields for the active cluster item
+        if let Some(active_idx) = self.integration_dialog.active_cluster_idx {
+            if let Some(active_item) = self.integration_dialog.cluster.get(active_idx) {
+                let suppress_author = active_item.suppress_author;
+                let active_name = if active_item.title.trim().is_empty() {
+                    active_item.chip_label()
+                } else {
+                    truncate_chars(active_item.title.trim(), 48)
+                };
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(theme.border_soft)
+                        .bg(theme.muted)
+                        .p(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11.5 * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted_foreground)
+                                        .child(SharedString::from(format!("Options for: {active_name}"))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(8.))
+                                .w_full()
+                                .child(labeled_mini_input(
+                                    "Page / Locator",
+                                    self.integration_dialog.locator_input.clone(),
+                                    theme,
+                                ))
+                                .child(labeled_mini_input(
+                                    "Prefix",
+                                    self.integration_dialog.prefix_input.clone(),
+                                    theme,
+                                ))
+                                .child(labeled_mini_input(
+                                    "Suffix",
+                                    self.integration_dialog.suffix_input.clone(),
+                                    theme,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(12. * theme.scale))
+                                        .text_color(theme.popover_foreground)
+                                        .child("Suppress author"),
+                                )
+                                .child(
+                                    toggle_switch(
+                                        "integration-suppress-author",
+                                        suppress_author,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(idx) = this.integration_dialog.active_cluster_idx {
+                                            if let Some(item) =
+                                                this.integration_dialog.cluster.get_mut(idx)
+                                            {
+                                                item.suppress_author = !item.suppress_author;
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let count = self.integration_dialog.cluster.len();
+        let can_submit = count > 0;
+        let primary_label = if self.integration_dialog.editing_existing {
+            "Update Citation"
+        } else {
+            "Insert Citation"
+        };
+        let status_text = match count {
+            0 => "Select at least one item".to_owned(),
+            1 => "1 item selected".to_owned(),
+            n => format!("{n} items selected"),
+        };
+
+        col.child(
+            div()
+                .mt(px(4.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(SharedString::from(status_text)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            button(
+                                "integration-citation-cancel",
+                                "Cancel",
+                                None,
+                                ButtonVariant::Outline,
+                                30.,
+                                theme,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                        )
+                        .child(
+                            button(
+                                "integration-citation-submit",
+                                primary_label,
+                                None,
+                                if can_submit {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Outline
+                                },
+                                30.,
+                                theme,
+                            )
+                            .when(!can_submit, |d| d.opacity(0.55))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.integration_dialog.cluster.is_empty() {
+                                    let state = this.state.clone();
+                                    this.integration_dialog.submit(&state, cx);
+                                }
+                            })),
+                        ),
+                ),
+        )
+        .into_any_element()
+    }
+
+    fn render_integration_prefs(
+        &mut self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let query = self.integration_dialog.search_input.read(cx).text().to_owned();
+        let all_styles = available_style_options(
+            &self.integration_dialog.extra_styles,
+            &self.integration_dialog.selected_style,
+        );
+        let filtered = filter_styles(&all_styles, &query);
+        let selected_style_id = self.integration_dialog.selected_style.clone();
+        let selected_style_cat = all_styles
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case(&selected_style_id))
+            .map(|s| s.category.as_str())
+            .unwrap_or("author-date");
+        let show_note_toggle = selected_style_cat == "note"
+            || !self.integration_dialog.supported_notes.is_empty();
+
+        let hover_bg = with_alpha(theme.primary, 0.08);
+        let mut style_list = div()
+            .id("integration-prefs-style-list")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .max_h(px(210.))
+            .overflow_y_scroll()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .p(px(4.));
+
+        if filtered.is_empty() {
+            style_list = style_list.child(
+                div()
+                    .px(px(10.))
+                    .py(px(16.))
+                    .text_size(px(12.5 * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child("No citation styles match your filter."),
+            );
+        } else {
+            for (idx, style) in filtered.iter().enumerate() {
+                let is_sel = style.id.eq_ignore_ascii_case(&selected_style_id);
+                let style_id = style.id.clone();
+                let cat_label = style_category_label(&style.category);
+                style_list = style_list.child(
+                    div()
+                        .id(("integration-style-row", idx))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(is_sel, |d| d.bg(theme.primary_soft))
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.integration_dialog.selected_style = style_id.clone();
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(12.5 * theme.scale))
+                                        .font_weight(if is_sel {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if is_sel {
+                                            theme.primary_deep
+                                        } else {
+                                            theme.popover_foreground
+                                        })
+                                        .child(SharedString::from(style.title.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11. * theme.scale))
+                                        .text_color(theme.muted_foreground)
+                                        .child(SharedString::from(format!(
+                                            "{} · {}",
+                                            style.id, cat_label
+                                        ))),
+                                ),
+                        )
+                        .when(is_sel, |d| {
+                            d.child(icon("check", 13., theme.primary_deep))
+                        }),
+                );
+            }
+        }
+
+        // Locale pills
+        let mut locales = LOCALE_OPTIONS
+            .iter()
+            .map(|(code, name)| (code.to_string(), name.to_string()))
+            .collect::<Vec<_>>();
+        let cur_locale = self.integration_dialog.selected_locale.clone();
+        if !cur_locale.is_empty()
+            && !locales
+                .iter()
+                .any(|(code, _)| code.eq_ignore_ascii_case(&cur_locale))
+        {
+            locales.insert(0, (cur_locale.clone(), cur_locale.clone()));
+        }
+
+        let mut locale_pills = div().flex().flex_wrap().gap(px(6.)).w_full();
+        for (idx, (code, label)) in locales.into_iter().enumerate() {
+            let active = code.eq_ignore_ascii_case(&cur_locale);
+            let code_click = code.clone();
+            locale_pills = locale_pills.child(
+                div()
+                    .id(("integration-locale", idx))
+                    .flex()
+                    .h(px(26.))
+                    .items_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .px(px(9.))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(theme.primary_tint).border_color(theme.primary_line)
+                    })
+                    .when(!active, |d| {
+                        d.bg(theme.background)
+                            .border_color(theme.border)
+                            .hover(move |s| s.bg(hover_bg))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.integration_dialog.selected_locale = code_click.clone();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.primary_deep
+                            } else {
+                                theme.secondary_foreground
+                            })
+                            .whitespace_nowrap()
+                            .child(SharedString::from(format!("{label} ({code})"))),
+                    ),
+            );
+        }
+
+        let note_type = self.integration_dialog.note_type;
+        let delay_updates = self.integration_dialog.delay_citation_updates;
+        let auto_abbr = self.integration_dialog.automatic_journal_abbreviations;
+        let prefs_desc = if self.integration_dialog.is_new_doc {
+            "Choose a citation style and language to start citing in this document."
+        } else {
+            "Choose the citation style and formatting options for this document."
+        };
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .w_full()
+            .child(dialog_title("Document Preferences", theme))
+            .child(dialog_description(prefs_desc, theme))
+            .child(self.integration_dialog.search_input.clone())
+            .child(style_list)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Language"),
+                    )
+                    .child(locale_pills),
+            );
+
+        if show_note_toggle {
+            let is_footnotes = note_type != 2;
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(12.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.popover_foreground)
+                            .child("Display citations as"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .rounded(px(8.))
+                            .bg(theme.muted)
+                            .p(px(2.))
+                            .child(
+                                div()
+                                    .id("integration-note-footnotes")
+                                    .flex()
+                                    .h(px(26.))
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .px(px(10.))
+                                    .cursor_pointer()
+                                    .when(is_footnotes, |d| {
+                                        d.bg(theme.background).shadow(theme.sm_shadow())
+                                    })
+                                    .when(!is_footnotes, |d| d.hover(move |s| s.bg(hover_bg)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.integration_dialog.note_type = 1;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12. * theme.scale))
+                                            .font_weight(if is_footnotes {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(theme.foreground)
+                                            .child("Footnotes"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("integration-note-endnotes")
+                                    .flex()
+                                    .h(px(26.))
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .px(px(10.))
+                                    .cursor_pointer()
+                                    .when(!is_footnotes, |d| {
+                                        d.bg(theme.background).shadow(theme.sm_shadow())
+                                    })
+                                    .when(is_footnotes, |d| d.hover(move |s| s.bg(hover_bg)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.integration_dialog.note_type = 2;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12. * theme.scale))
+                                            .font_weight(if !is_footnotes {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(theme.foreground)
+                                            .child("Endnotes"),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+
+        col = col
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.popover_foreground)
+                            .child("Automatically abbreviate journal titles"),
+                    )
+                    .child(
+                        toggle_switch("integration-auto-abbr", auto_abbr, theme).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.integration_dialog.automatic_journal_abbreviations =
+                                    !this.integration_dialog.automatic_journal_abbreviations;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.popover_foreground)
+                            .child("Delay automatic citation updates"),
+                    )
+                    .child(
+                        toggle_switch("integration-delay-updates", delay_updates, theme).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.integration_dialog.delay_citation_updates =
+                                    !this.integration_dialog.delay_citation_updates;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "integration-prefs-cancel",
+                            "Cancel",
+                            None,
+                            ButtonVariant::Outline,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    )
+                    .child(
+                        button(
+                            "integration-prefs-save",
+                            "Save Preferences",
+                            None,
+                            ButtonVariant::Primary,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let state = this.state.clone();
+                            this.integration_dialog.submit(&state, cx);
+                        })),
+                    ),
+            );
+
+        col.into_any_element()
+    }
+
+    fn render_integration_bibliography(
+        &mut self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let total = self.integration_dialog.bib_entries.len();
+        let omitted_count = self
+            .integration_dialog
+            .bib_entries
+            .iter()
+            .filter(|e| e.omitted)
+            .count();
+        let included_count = total.saturating_sub(omitted_count);
+        let hover_bg = with_alpha(theme.primary, 0.08);
+
+        let desc = if total == 0 {
+            "Confirm updating or inserting the bibliography in your document.".to_owned()
+        } else {
+            format!(
+                "{included_count} reference{} included{}. Click an entry to omit or restore it.",
+                if included_count == 1 { "" } else { "s" },
+                if omitted_count > 0 {
+                    format!(", {omitted_count} omitted")
+                } else {
+                    String::new()
+                }
+            )
+        };
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title("Edit Bibliography", theme))
+            .child(dialog_description(&desc, theme));
+
+        if total > 0 {
+            let mut list = div()
+                .id("integration-bib-entries")
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .max_h(px(240.))
+                .overflow_y_scroll()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border)
+                .p(px(4.));
+
+            for (idx, entry) in self.integration_dialog.bib_entries.iter().enumerate() {
+                let included = !entry.omitted;
+                let has_key = entry.key.as_deref().is_some_and(|k| !k.is_empty());
+                let display_text = if entry.text.trim().is_empty() {
+                    entry.default_text.trim().to_owned()
+                } else {
+                    entry.text.trim().to_owned()
+                };
+                let label = if display_text.is_empty() {
+                    format!("Reference {}", idx + 1)
+                } else {
+                    display_text
+                };
+
+                list = list.child(
+                    div()
+                        .id(("integration-bib-entry", idx))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .when(has_key, |d| {
+                            d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(ent) = this.integration_dialog.bib_entries.get_mut(idx) {
+                                if ent.key.as_deref().is_some_and(|k| !k.is_empty()) {
+                                    ent.omitted = !ent.omitted;
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .size(px(16.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .border_1()
+                                .when(included, |d| {
+                                    d.border_color(theme.primary)
+                                        .bg(theme.primary)
+                                        .child(icon("check", 11., theme.primary_foreground))
+                                })
+                                .when(!included, |d| {
+                                    d.border_color(theme.border).bg(theme.background)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.5 * theme.scale))
+                                .text_color(if included {
+                                    theme.popover_foreground
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(SharedString::from(label)),
+                        ),
+                );
+            }
+            col = col.child(list);
+        }
+
+        col.child(
+            div()
+                .mt(px(4.))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .child(
+                    button(
+                        "integration-bib-cancel",
+                        "Cancel",
+                        None,
+                        ButtonVariant::Outline,
+                        30.,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                )
+                .child(
+                    button(
+                        "integration-bib-submit",
+                        "Update Bibliography",
+                        None,
+                        ButtonVariant::Primary,
+                        30.,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let state = this.state.clone();
+                        this.integration_dialog.submit(&state, cx);
+                    })),
+                ),
+        )
+        .into_any_element()
+    }
+
+    fn render_integration_unknown(
+        &self,
+        kind: &str,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title("Word Processor Request", theme))
+            .child(dialog_description(
+                &format!("Unsupported word processor dialog request ({kind})."),
+                theme,
+            ))
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        button(
+                            "integration-unknown-close",
+                            "Cancel",
+                            None,
+                            ButtonVariant::Outline,
+                            30.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn labeled_mini_input(
+    label: &str,
+    input: Entity<ZnTextInput>,
+    theme: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child(SharedString::from(label.to_owned())),
+        )
+        .child(input)
+}
+
+fn first_creator_short(creators: &str) -> String {
+    let first = creators
+        .split([';', ','])
+        .next()
+        .map(str::trim)
+        .unwrap_or("");
+    if first.is_empty() {
+        return truncate_chars(creators.trim(), 20);
+    }
+    if creators.contains(',') || creators.contains(';') {
+        let rest_nonempty = creators
+            .split([';', ','])
+            .skip(1)
+            .any(|s| !s.trim().is_empty());
+        if rest_nonempty {
+            return format!("{} et al.", truncate_chars(first, 18));
+        }
+    }
+    truncate_chars(first, 22)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn item_citation_key(item: &ItemSummary) -> Option<String> {
+    if let Some(ref fields) = item.fields {
+        if let Some(ck) = fields.get("citationKey").and_then(|v| v.as_str()) {
+            let trimmed = ck.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        if let Some(extra) = fields.get("extra").and_then(|v| v.as_str()) {
+            for line in extra.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed
+                    .strip_prefix("Citation Key:")
+                    .or_else(|| trimmed.strip_prefix("citation key:"))
+                {
+                    let val = rest.trim();
+                    if !val.is_empty() {
+                        return Some(val.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn filter_library_items<'a>(
+    items: &'a [ItemSummary],
+    query: &str,
+    notes_only: bool,
+) -> Vec<&'a ItemSummary> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut out = Vec::new();
+    for item in items {
+        let ty = item.item_type.as_str();
+        if notes_only {
+            if ty != "note" {
+                continue;
+            }
+        } else if matches!(ty, "attachment" | "note" | "annotation") {
+            continue;
+        }
+
+        if !tokens.is_empty() {
+            let title_lc = item.title.to_ascii_lowercase();
+            let creators_lc = item.creators_summary.to_ascii_lowercase();
+            let year_str = item.year.map(|y| y.to_string()).unwrap_or_default();
+            let key_lc = item.key.to_ascii_lowercase();
+            let citekey_lc = item_citation_key(item)
+                .map(|c| c.to_ascii_lowercase())
+                .unwrap_or_default();
+            let pub_lc = item
+                .publication
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            let matched = tokens.iter().all(|tok| {
+                title_lc.contains(tok)
+                    || creators_lc.contains(tok)
+                    || year_str.contains(tok)
+                    || key_lc.contains(tok)
+                    || citekey_lc.contains(tok)
+                    || pub_lc.contains(tok)
+            });
+            if !matched {
+                continue;
+            }
+        }
+
+        out.push(item);
+        if out.len() >= MAX_CITATION_RESULTS {
+            break;
+        }
+    }
+    out
+}
+
+pub(crate) fn normalize_style_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("https://www.zotero.org/styles/")
+        .or_else(|| trimmed.strip_prefix("http://www.zotero.org/styles/"))
+        .unwrap_or(trimmed);
+    stripped.strip_suffix(".csl").unwrap_or(stripped).to_owned()
+}
+
+pub(crate) fn available_style_options(
+    extra_styles: &[StyleOption],
+    current_style: &str,
+) -> Vec<StyleOption> {
+    let mut out: Vec<StyleOption> = Vec::new();
+    let mut push_unique = |opt: StyleOption| {
+        if opt.id.is_empty() {
+            return;
+        }
+        if !out
+            .iter()
+            .any(|existing| existing.id.eq_ignore_ascii_case(&opt.id))
+        {
+            out.push(opt);
+        }
+    };
+
+    for s in extra_styles {
+        push_unique(s.clone());
+    }
+    for &(id, title, cat) in BUNDLED_STYLES {
+        push_unique(StyleOption {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            category: cat.to_owned(),
+        });
+    }
+
+    let cur = normalize_style_id(current_style);
+    if !cur.is_empty()
+        && !out
+            .iter()
+            .any(|existing| existing.id.eq_ignore_ascii_case(&cur))
+    {
+        out.insert(
+            0,
+            StyleOption {
+                id: cur.clone(),
+                title: cur,
+                category: "author-date".to_owned(),
+            },
+        );
+    }
+    out
+}
+
+pub(crate) fn filter_styles<'a>(styles: &'a [StyleOption], query: &str) -> Vec<&'a StyleOption> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return styles.iter().collect();
+    }
+    styles
+        .iter()
+        .filter(|s| {
+            let id_lc = s.id.to_ascii_lowercase();
+            let title_lc = s.title.to_ascii_lowercase();
+            let cat_lc = s.category.to_ascii_lowercase();
+            tokens
+                .iter()
+                .all(|tok| id_lc.contains(tok) || title_lc.contains(tok) || cat_lc.contains(tok))
+        })
+        .collect()
+}
+
+fn style_category_label(cat: &str) -> &'static str {
+    match cat {
+        "numeric" => "Numeric",
+        "note" => "Note",
+        _ => "Author-Date",
+    }
+}
+
+pub(crate) fn parse_citation_payload(json: &str) -> CitationPayload {
+    let Some(root) = parse_mini_json(json) else {
+        return CitationPayload::default();
+    };
+    let is_note = root
+        .get("isNote")
+        .and_then(MiniJson::as_bool)
+        .unwrap_or(false);
+    let unsorted = root
+        .get("unsorted")
+        .and_then(MiniJson::as_bool)
+        .unwrap_or(false);
+    let style = root
+        .get("style")
+        .and_then(MiniJson::as_str)
+        .map(normalize_style_id)
+        .unwrap_or_default();
+
+    let mut items = Vec::new();
+    if let Some(arr) = root.get("items").and_then(MiniJson::as_array) {
+        for (idx, entry) in arr.iter().enumerate() {
+            let key = entry
+                .get("key")
+                .and_then(MiniJson::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let title = entry
+                .get("title")
+                .and_then(MiniJson::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let creators = entry
+                .get("creators")
+                .and_then(MiniJson::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let year = entry
+                .get("year")
+                .and_then(MiniJson::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let locator = entry
+                .get("locator")
+                .and_then(MiniJson::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let label = entry
+                .get("label")
+                .and_then(MiniJson::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("page")
+                .to_owned();
+            let prefix = entry
+                .get("prefix")
+                .and_then(MiniJson::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let suffix = entry
+                .get("suffix")
+                .and_then(MiniJson::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let suppress_author = entry
+                .get("suppressAuthor")
+                .and_then(MiniJson::as_bool)
+                .unwrap_or(false);
+            let author_only = entry
+                .get("authorOnly")
+                .and_then(MiniJson::as_bool)
+                .unwrap_or(false);
+
+            items.push(ClusterItem {
+                key,
+                existing_idx: Some(idx),
+                title,
+                creators,
+                year,
+                citation_key: None,
+                locator,
+                label,
+                prefix,
+                suffix,
+                suppress_author,
+                author_only,
+            });
+        }
+    }
+
+    CitationPayload {
+        is_note,
+        unsorted,
+        style,
+        items,
+    }
+}
+
+pub(crate) fn parse_doc_prefs_payload(json: &str, fallback_style: &str) -> DocPrefsPayload {
+    let fallback = {
+        let norm = normalize_style_id(fallback_style);
+        if norm.is_empty() {
+            "apa".to_owned()
+        } else {
+            norm
+        }
+    };
+    let Some(root) = parse_mini_json(json) else {
+        return DocPrefsPayload {
+            style: fallback,
+            locale: "en-US".to_owned(),
+            note_type: 1,
+            field_type: "Field".to_owned(),
+            supported_notes: Vec::new(),
+            delay_citation_updates: false,
+            automatic_journal_abbreviations: false,
+            is_new: false,
+            extra_styles: Vec::new(),
+        };
+    };
+
+    let raw_style = root
+        .get("style")
+        .and_then(MiniJson::as_str)
+        .map(normalize_style_id)
+        .unwrap_or_default();
+    let style = if raw_style.is_empty() {
+        fallback
+    } else {
+        raw_style
+    };
+    let locale = root
+        .get("locale")
+        .and_then(MiniJson::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("en-US")
+        .to_owned();
+    let note_type = root
+        .get("noteType")
+        .and_then(MiniJson::as_f64)
+        .map(|n| n as i64)
+        .filter(|&n| n == 1 || n == 2)
+        .unwrap_or(1);
+    let field_type = root
+        .get("fieldType")
+        .and_then(MiniJson::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Field")
+        .to_owned();
+    let supported_notes = root
+        .get("supportedNotes")
+        .and_then(MiniJson::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(MiniJson::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let delay_citation_updates = root
+        .get("delayCitationUpdates")
+        .and_then(MiniJson::as_bool)
+        .unwrap_or(false);
+    let automatic_journal_abbreviations = root
+        .get("automaticJournalAbbreviations")
+        .and_then(MiniJson::as_bool)
+        .unwrap_or(false);
+    let is_new = root
+        .get("isNew")
+        .and_then(MiniJson::as_bool)
+        .unwrap_or(false);
+
+    let mut extra_styles = Vec::new();
+    if let Some(arr) = root.get("styles").and_then(MiniJson::as_array) {
+        for entry in arr {
+            if let Some(id_str) = entry.as_str() {
+                let id = normalize_style_id(id_str);
+                if !id.is_empty() {
+                    extra_styles.push(StyleOption {
+                        title: id.clone(),
+                        id,
+                        category: "author-date".to_owned(),
+                    });
+                }
+            } else if entry.is_object() {
+                let id = entry
+                    .get("id")
+                    .and_then(MiniJson::as_str)
+                    .map(normalize_style_id)
+                    .unwrap_or_default();
+                if !id.is_empty() {
+                    let title = entry
+                        .get("title")
+                        .and_then(MiniJson::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&id)
+                        .to_owned();
+                    let category = entry
+                        .get("category")
+                        .and_then(MiniJson::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("author-date")
+                        .to_owned();
+                    extra_styles.push(StyleOption {
+                        id,
+                        title,
+                        category,
+                    });
+                }
+            }
+        }
+    }
+
+    DocPrefsPayload {
+        style,
+        locale,
+        note_type,
+        field_type,
+        supported_notes,
+        delay_citation_updates,
+        automatic_journal_abbreviations,
+        is_new,
+        extra_styles,
+    }
+}
+
+pub(crate) fn parse_bibliography_payload(json: &str) -> Vec<BibEntry> {
+    let Some(root) = parse_mini_json(json) else {
+        return Vec::new();
+    };
+    let Some(arr) = root.get("entries").and_then(MiniJson::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|entry| BibEntry {
+            key: entry
+                .get("key")
+                .and_then(MiniJson::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            text: entry
+                .get("text")
+                .and_then(MiniJson::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            default_text: entry
+                .get("defaultText")
+                .and_then(MiniJson::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            cited: entry
+                .get("cited")
+                .and_then(MiniJson::as_bool)
+                .unwrap_or(false),
+            uncited: entry
+                .get("uncited")
+                .and_then(MiniJson::as_bool)
+                .unwrap_or(false),
+            omitted: entry
+                .get("omitted")
+                .and_then(MiniJson::as_bool)
+                .unwrap_or(false),
+            custom: entry
+                .get("custom")
+                .and_then(MiniJson::as_bool)
+                .unwrap_or(false),
+        })
+        .collect()
+}
+
+/// Serialize a `CitationChoice` JSON payload matching `zn_zport::integration::CitationChoice`.
+pub(crate) fn build_citation_choice_json(items: &[ClusterItem], unsorted: bool) -> String {
+    let mut out = String::from("{\"items\":[");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        let mut first = true;
+        if let Some(ref key) = item.key
+            && !key.is_empty()
+        {
+            push_json_kv_str(&mut out, &mut first, "key", key);
+        }
+        if let Some(existing_idx) = item.existing_idx {
+            push_json_kv_raw(&mut out, &mut first, "existing", &existing_idx.to_string());
+        }
+        let loc = item.locator.trim();
+        if !loc.is_empty() {
+            push_json_kv_str(&mut out, &mut first, "locator", loc);
+            let label = if item.label.trim().is_empty() {
+                "page"
+            } else {
+                item.label.trim()
+            };
+            push_json_kv_str(&mut out, &mut first, "label", label);
+        }
+        if !item.prefix.is_empty() {
+            push_json_kv_str(&mut out, &mut first, "prefix", &item.prefix);
+        }
+        if !item.suffix.is_empty() {
+            push_json_kv_str(&mut out, &mut first, "suffix", &item.suffix);
+        }
+        if item.suppress_author {
+            push_json_kv_raw(&mut out, &mut first, "suppressAuthor", "true");
+        }
+        if item.author_only {
+            push_json_kv_raw(&mut out, &mut first, "authorOnly", "true");
+        }
+        out.push('}');
+    }
+    out.push_str("],\"unsorted\":");
+    out.push_str(if unsorted { "true" } else { "false" });
+    out.push('}');
+    out
+}
+
+/// Serialize a `DocPrefsChoice` JSON payload matching `zn_zport::integration::DocPrefsChoice`.
+pub(crate) fn build_doc_prefs_choice_json(
+    style: &str,
+    locale: &str,
+    note_type: i64,
+    field_type: &str,
+    delay_citation_updates: bool,
+    automatic_journal_abbreviations: bool,
+) -> String {
+    let mut out = String::from("{");
+    let mut first = true;
+    push_json_kv_str(&mut out, &mut first, "style", style.trim());
+    let loc = if locale.trim().is_empty() {
+        "en-US"
+    } else {
+        locale.trim()
+    };
+    push_json_kv_str(&mut out, &mut first, "locale", loc);
+    let nt = if note_type == 2 { 2 } else { 1 };
+    push_json_kv_raw(&mut out, &mut first, "noteType", &nt.to_string());
+    let ft = if field_type.trim().is_empty() {
+        "Field"
+    } else {
+        field_type.trim()
+    };
+    push_json_kv_str(&mut out, &mut first, "fieldType", ft);
+    push_json_kv_raw(
+        &mut out,
+        &mut first,
+        "delayCitationUpdates",
+        if delay_citation_updates { "true" } else { "false" },
+    );
+    push_json_kv_raw(
+        &mut out,
+        &mut first,
+        "automaticJournalAbbreviations",
+        if automatic_journal_abbreviations {
+            "true"
+        } else {
+            "false"
+        },
+    );
+    out.push('}');
+    out
+}
+
+/// Serialize a `BibliographyChoice` JSON payload matching `zn_zport::integration::BibliographyChoice`.
+pub(crate) fn build_bibliography_choice_json(entries: &[BibEntry]) -> String {
+    let mut omitted: Vec<&str> = Vec::new();
+    let mut uncited: Vec<&str> = Vec::new();
+    let mut custom: BTreeMap<&str, &str> = BTreeMap::new();
+
+    for entry in entries {
+        let Some(ref key) = entry.key else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        if entry.omitted {
+            omitted.push(key.as_str());
+        }
+        if entry.uncited && !entry.cited {
+            uncited.push(key.as_str());
+        }
+        if entry.custom && !entry.text.is_empty() {
+            custom.insert(key.as_str(), entry.text.as_str());
+        }
+    }
+
+    let mut out = String::from("{\"omitted\":[");
+    for (idx, k) in omitted.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, k);
+    }
+    out.push_str("],\"uncited\":[");
+    for (idx, k) in uncited.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, k);
+    }
+    out.push_str("],\"custom\":{");
+    for (idx, (k, text)) in custom.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, k);
+        out.push(':');
+        push_json_str(&mut out, text);
+    }
+    out.push_str("}}");
+    out
+}
+
+fn push_json_kv_str(out: &mut String, first: &mut bool, key: &str, val: &str) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    push_json_str(out, key);
+    out.push(':');
+    push_json_str(out, val);
+}
+
+fn push_json_kv_raw(out: &mut String, first: &mut bool, key: &str, raw_val: &str) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    push_json_str(out, key);
+    out.push(':');
+    out.push_str(raw_val);
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn sample_item(
+        key: &str,
+        item_type: &str,
+        title: &str,
+        creators: &str,
+        year: Option<i64>,
+        citekey: Option<&str>,
+    ) -> ItemSummary {
+        let mut fields = serde_json::Map::new();
+        if let Some(ck) = citekey {
+            fields.insert("citationKey".into(), Value::String(ck.into()));
+        }
+        ItemSummary {
+            key: key.into(),
+            item_type: item_type.into(),
+            title: title.into(),
+            creators_summary: creators.into(),
+            year,
+            publication: Some("Nature".into()),
+            date_added: "2025-01-01".into(),
+            primary_attachment: None,
+            attachment_count: 0,
+            note_count: 0,
+            fields: Some(fields),
+            creators: None,
+            tags: None,
+        }
+    }
+
+    #[test]
+    fn citation_payload_parses_existing_items_and_serializes_choice() {
+        let payload = json!({
+            "isNote": false,
+            "unsorted": true,
+            "style": "https://www.zotero.org/styles/vancouver",
+            "items": [
+                {
+                    "key": "ITEM0001",
+                    "title": "Deep Learning for \"Clinical\" Data",
+                    "creators": "Smith, Jones",
+                    "year": "2024",
+                    "locator": "42-45",
+                    "label": "page",
+                    "prefix": "see ",
+                    "suffix": " for details",
+                    "suppressAuthor": true,
+                    "authorOnly": false
+                },
+                {
+                    "key": null,
+                    "title": "Embedded Citation",
+                    "creators": "Doe",
+                    "year": "2020",
+                    "locator": "",
+                    "label": "page",
+                    "prefix": "",
+                    "suffix": "",
+                    "suppressAuthor": false,
+                    "authorOnly": false
+                }
+            ]
+        })
+        .to_string();
+
+        let parsed = parse_citation_payload(&payload);
+        assert!(!parsed.is_note);
+        assert!(parsed.unsorted);
+        assert_eq!(parsed.style, "vancouver");
+        assert_eq!(parsed.items.len(), 2);
+        assert_eq!(parsed.items[0].key.as_deref(), Some("ITEM0001"));
+        assert_eq!(parsed.items[0].existing_idx, Some(0));
+        assert_eq!(parsed.items[0].locator, "42-45");
+        assert!(parsed.items[0].suppress_author);
+        assert_eq!(parsed.items[1].key, None);
+        assert_eq!(parsed.items[1].existing_idx, Some(1));
+
+        let choice_json = build_citation_choice_json(&parsed.items, parsed.unsorted);
+        let v: Value = serde_json::from_str(&choice_json).expect("valid CitationChoice JSON");
+        assert_eq!(v["unsorted"], json!(true));
+        assert_eq!(v["items"][0]["key"], json!("ITEM0001"));
+        assert_eq!(v["items"][0]["existing"], json!(0));
+        assert_eq!(v["items"][0]["locator"], json!("42-45"));
+        assert_eq!(v["items"][0]["label"], json!("page"));
+        assert_eq!(v["items"][0]["prefix"], json!("see "));
+        assert_eq!(v["items"][0]["suffix"], json!(" for details"));
+        assert_eq!(v["items"][0]["suppressAuthor"], json!(true));
+        assert!(v["items"][0].get("authorOnly").is_none());
+        assert!(v["items"][1].get("key").is_none());
+        assert_eq!(v["items"][1]["existing"], json!(1));
+        assert!(v["items"][1].get("locator").is_none());
+    }
+
+    #[test]
+    fn doc_prefs_payload_and_response_match_schema() {
+        let payload = json!({
+            "style": "http://www.zotero.org/styles/chicago-note-bibliography",
+            "locale": "en-GB",
+            "noteType": 2,
+            "fieldType": "ReferenceMark",
+            "supportedNotes": ["footnotes", "endnotes"],
+            "delayCitationUpdates": true,
+            "automaticJournalAbbreviations": true,
+            "isNew": false,
+            "styles": [
+                {"id": "custom-med", "title": "Custom Medical Style", "category": "numeric"}
+            ]
+        })
+        .to_string();
+
+        let parsed = parse_doc_prefs_payload(&payload, "apa");
+        assert_eq!(parsed.style, "chicago-note-bibliography");
+        assert_eq!(parsed.locale, "en-GB");
+        assert_eq!(parsed.note_type, 2);
+        assert_eq!(parsed.field_type, "ReferenceMark");
+        assert_eq!(parsed.supported_notes, vec!["footnotes", "endnotes"]);
+        assert!(parsed.delay_citation_updates);
+        assert!(parsed.automatic_journal_abbreviations);
+        assert_eq!(parsed.extra_styles.len(), 1);
+        assert_eq!(parsed.extra_styles[0].id, "custom-med");
+
+        let catalog = available_style_options(&parsed.extra_styles, &parsed.style);
+        assert_eq!(catalog[0].id, "custom-med");
+        assert!(catalog.iter().any(|s| s.id == "apa"));
+        assert!(catalog.iter().any(|s| s.id == "vancouver"));
+
+        let choice_json = build_doc_prefs_choice_json(
+            &parsed.style,
+            &parsed.locale,
+            parsed.note_type,
+            &parsed.field_type,
+            parsed.delay_citation_updates,
+            parsed.automatic_journal_abbreviations,
+        );
+        let v: Value = serde_json::from_str(&choice_json).expect("valid DocPrefsChoice JSON");
+        assert_eq!(v["style"], json!("chicago-note-bibliography"));
+        assert_eq!(v["locale"], json!("en-GB"));
+        assert_eq!(v["noteType"], json!(2));
+        assert_eq!(v["fieldType"], json!("ReferenceMark"));
+        assert_eq!(v["delayCitationUpdates"], json!(true));
+        assert_eq!(v["automaticJournalAbbreviations"], json!(true));
+    }
+
+    #[test]
+    fn bibliography_payload_and_response_match_schema() {
+        let payload = json!({
+            "entries": [
+                {
+                    "id": "1",
+                    "key": "KEY00001",
+                    "text": "Smith (2024)",
+                    "defaultText": "Smith (2024)",
+                    "cited": true,
+                    "uncited": false,
+                    "omitted": true,
+                    "custom": false
+                },
+                {
+                    "id": "2",
+                    "key": "KEY00002",
+                    "text": "Custom \"Formatted\" Entry\nLine 2",
+                    "defaultText": "Jones (2023)",
+                    "cited": false,
+                    "uncited": true,
+                    "omitted": false,
+                    "custom": true
+                }
+            ]
+        })
+        .to_string();
+
+        let entries = parse_bibliography_payload(&payload);
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].omitted);
+        assert!(entries[1].uncited);
+        assert!(entries[1].custom);
+
+        let choice_json = build_bibliography_choice_json(&entries);
+        let v: Value = serde_json::from_str(&choice_json).expect("valid BibliographyChoice JSON");
+        assert_eq!(v["omitted"], json!(["KEY00001"]));
+        assert_eq!(v["uncited"], json!(["KEY00002"]));
+        assert_eq!(
+            v["custom"]["KEY00002"],
+            json!("Custom \"Formatted\" Entry\nLine 2")
+        );
+    }
+
+    #[test]
+    fn library_search_matches_title_author_year_and_citekey_and_caps_at_40() {
+        let mut items = vec![
+            sample_item("K1", "journalArticle", "Attention Is All You Need", "Vaswani et al.", Some(2017), Some("vaswani2017")),
+            sample_item("K2", "book", "The Art of Computer Programming", "Knuth", Some(1968), Some("knuth1968")),
+            sample_item("A1", "attachment", "vaswani2017.pdf", "", None, None),
+            sample_item("N1", "note", "Note on Vaswani", "", None, None),
+        ];
+        for i in 0..50 {
+            items.push(sample_item(
+                &format!("B{i:02}"),
+                "journalArticle",
+                &format!("Paper {i}"),
+                "Author",
+                Some(2025),
+                None,
+            ));
+        }
+
+        let by_citekey = filter_library_items(&items, "vaswani2017", false);
+        assert_eq!(by_citekey.len(), 1);
+        assert_eq!(by_citekey[0].key, "K1");
+
+        let by_year_and_author = filter_library_items(&items, "knuth 1968", false);
+        assert_eq!(by_year_and_author.len(), 1);
+        assert_eq!(by_year_and_author[0].key, "K2");
+
+        let notes = filter_library_items(&items, "vaswani", true);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].key, "N1");
+
+        let all = filter_library_items(&items, "", false);
+        assert_eq!(all.len(), MAX_CITATION_RESULTS);
+    }
+}

@@ -54,19 +54,19 @@ const DEFAULT_STYLE: &str = "vancouver";
 // ---------------------------------------------------------------------------------------------
 
 /// The one transaction of an app, plus the command a `respond` waits for after a dialog.
-struct Shared {
-    state: IntegrationState,
+pub(crate) struct Shared {
+    pub(crate) state: IntegrationState,
     /// The command that followed an answered dialog; handed out by the next `respond`.
-    parked: Option<ClientCommand>,
+    pub(crate) parked: Option<ClientCommand>,
 }
 
-type Slot = Arc<Mutex<Shared>>;
+pub(crate) type Slot = Arc<Mutex<Shared>>;
 
 /// One slot per `UiSelectionState` (both listeners of an app share it; each test server has its
 /// own). Slots of dropped states are removed on the next lookup.
 static SLOTS: Mutex<Vec<(Weak<UiSelectionState>, Slot)>> = Mutex::new(Vec::new());
 
-fn slot_for(ui: &Arc<UiSelectionState>) -> Slot {
+pub(crate) fn slot_for(ui: &Arc<UiSelectionState>) -> Slot {
     let mut registry = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
     registry.retain(|(weak, _)| weak.strong_count() > 0);
     if let Some((_, slot)) = registry
@@ -83,7 +83,7 @@ fn slot_for(ui: &Arc<UiSelectionState>) -> Slot {
     slot
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -276,7 +276,7 @@ fn parse_body(req: &ApiRequest) -> Value {
 
 /// An unanswered dialog counts as cancelled after the dialog timeout (the old server resolved it
 /// with `null`), so the transaction goes on instead of waiting for it for ever.
-fn expire_dialog(
+pub(crate) fn expire_dialog(
     shared: &mut Shared,
     db: &dyn SqlBackend,
     fmt: &dyn IntegrationFormatter,
@@ -302,7 +302,7 @@ fn expire_dialog(
 // ---------------------------------------------------------------------------------------------
 
 /// `IntegrationFormatter` over a [`CiteRuntime`] (the engine the app and both servers share).
-struct AppFormatter<'a> {
+pub(crate) struct AppFormatter<'a> {
     rt: &'a CiteRuntime,
     /// The Quick Copy style the app window reported (empty when it has not).
     hint_style: String,
@@ -311,7 +311,7 @@ struct AppFormatter<'a> {
 }
 
 impl<'a> AppFormatter<'a> {
-    fn for_request(ctx: &RouteCtx<'a>) -> Self {
+    pub(crate) fn for_request(ctx: &RouteCtx<'a>) -> Self {
         let hint_style = ctx
             .ui_selection
             .bbt_hints

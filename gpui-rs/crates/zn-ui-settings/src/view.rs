@@ -4397,6 +4397,14 @@ impl SettingsView {
                     .into_any_element();
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
+            "integrations.zotero_port" => crate::zotero_port_section::render_zotero_port_row(
+                &state,
+                meta,
+                last,
+                &snap.service_status,
+                theme,
+                cx,
+            ),
             "integrations.connectors" => {
                 let ctrl = self
                     .render_word_browser_connector_card(snap, theme, cx)
@@ -4418,13 +4426,21 @@ impl SettingsView {
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "integrations.word" => {
+                let (wp_label, wp_tone) = if cfg!(target_arch = "wasm32") {
+                    ("Desktop only", BadgeTone::Muted)
+                } else {
+                    crate::zotero_port_section::word_processor_integration_badge(
+                        snap.service_status.word_processor_port_state,
+                    )
+                };
                 let ctrl = div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.))
                     .child(status_badge("Word Ready", BadgeTone::Success, theme))
-                    .child(status_badge("LibreOffice Planned", BadgeTone::Muted, theme))
+                    .child(status_badge(wp_label, wp_tone, theme))
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
@@ -7782,24 +7798,37 @@ impl SettingsView {
 
     fn render_local_services_card(&self, snap: &SettingsSnapshot, theme: &ThemeTokens) -> Div {
         let svc = &snap.service_status;
+        let (connector_desc, connector_badge, connector_tone) = if cfg!(target_arch = "wasm32") {
+            (
+                "Local browser connector runs in the Zinc desktop app".into(),
+                "Desktop only".into(),
+                BadgeTone::Muted,
+            )
+        } else {
+            crate::zotero_port_section::connector_service_row_summary(svc)
+        };
+        let (wp_desc, wp_badge, wp_tone) = if cfg!(target_arch = "wasm32") {
+            (
+                "Local connection for LibreOffice and WordCraft citations".into(),
+                "Desktop only".into(),
+                BadgeTone::Muted,
+            )
+        } else {
+            crate::zotero_port_section::word_processor_service_row_summary(svc)
+        };
+
         let rows: Vec<(&str, String, String, BadgeTone)> = vec![
             (
                 "Browser Connector",
-                if svc.connector_running {
-                    "Local service active".into()
-                } else {
-                    "Local service paused".into()
-                },
-                if svc.connector_running {
-                    "Connected".into()
-                } else {
-                    "Offline".into()
-                },
-                if svc.connector_running {
-                    BadgeTone::Success
-                } else {
-                    BadgeTone::Muted
-                },
+                connector_desc,
+                connector_badge,
+                connector_tone,
+            ),
+            (
+                "Word Processor Port (LibreOffice & WordCraft)",
+                wp_desc,
+                wp_badge,
+                wp_tone,
             ),
             (
                 "AI Tools (MCP Server)",

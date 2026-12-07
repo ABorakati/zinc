@@ -14,5 +14,6 @@ mod update_section;
 mod view;
 #[cfg(not(target_arch = "wasm32"))]
 mod zotero_local_section;
+mod zotero_port_section;
 
 pub use view::SettingsView;

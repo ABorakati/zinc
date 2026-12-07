@@ -5,8 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
@@ -253,6 +252,12 @@ pub struct UiSelectionState {
     plugin_mcp_bridge: Mutex<Option<Arc<dyn PluginMcpBridge>>>,
     /// Better BibTeX selection, style and clipboard hints from the window.
     pub(crate) bbt_hints: Mutex<crate::bbt_service::BbtUiHints>,
+    /// Whether Zotero 10 Local API endpoints (`/api/users/...`, `/api/groups/...`) are enabled.
+    zotero_local_api_enabled: AtomicBool,
+    /// Whether this server belongs to the headless background daemon (vs. interactive app).
+    is_daemon: AtomicBool,
+    /// Set by `POST /api/internal/handoff` when an interactive app asks the daemon to yield ports.
+    handoff_requested: AtomicBool,
     /// One citation engine for both servers, normally the app's own (see
     /// [`Self::set_cite_runtime`]), so a single citeproc worker is started and kept warm.
     #[cfg(not(target_arch = "wasm32"))]
@@ -271,6 +276,9 @@ impl std::fmt::Debug for UiSelectionState {
                     .map(|g| g.is_some())
                     .unwrap_or(false),
             )
+            .field("zotero_local_api_enabled", &self.zotero_local_api_enabled())
+            .field("is_daemon", &self.is_daemon())
+            .field("handoff_requested", &self.handoff_requested())
             .finish()
     }
 }
@@ -282,6 +290,9 @@ impl Default for UiSelectionState {
             connector_state: ConnectorState::default(),
             plugin_mcp_bridge: Mutex::new(None),
             bbt_hints: Mutex::new(crate::bbt_service::BbtUiHints::default()),
+            zotero_local_api_enabled: AtomicBool::new(true),
+            is_daemon: AtomicBool::new(false),
+            handoff_requested: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             cite_runtime: std::sync::OnceLock::new(),
         }
@@ -456,6 +467,37 @@ impl UiSelectionState {
         guard.rev = rev;
         rev
     }
+
+    /// Enable or disable the Zotero 10 Local API endpoints.
+    pub fn set_zotero_local_api_enabled(&self, enabled: bool) {
+        self.zotero_local_api_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether the Zotero 10 Local API endpoints are enabled (default: `true`).
+    pub fn zotero_local_api_enabled(&self) -> bool {
+        self.zotero_local_api_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Mark whether this server belongs to the headless background daemon (default: `false`).
+    pub fn set_is_daemon(&self, is_daemon: bool) {
+        self.is_daemon.store(is_daemon, Ordering::Relaxed);
+    }
+
+    /// Whether this server belongs to the headless background daemon.
+    pub fn is_daemon(&self) -> bool {
+        self.is_daemon.load(Ordering::Relaxed)
+    }
+
+    /// Record a port-handoff request from an interactive Zinc app instance.
+    pub fn request_handoff(&self) {
+        self.handoff_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns `true` once a daemon handoff has been requested via `POST /api/internal/handoff`.
+    pub fn handoff_requested(&self) -> bool {
+        self.handoff_requested.load(Ordering::SeqCst)
+    }
 }
 
 fn normalize_selection_kind(raw: &str) -> Option<&'static str> {
@@ -537,6 +579,9 @@ pub struct ConnectorServerConfig {
     pub port: u16,
     /// When `port != 0` is busy, automatically bind `127.0.0.1:0` instead of failing startup.
     pub fallback_ephemeral: bool,
+    /// When `port != 0` was initially busy and we fell back to an ephemeral port, keep retrying
+    /// in the background until `port` becomes available.
+    pub retry_preferred: bool,
     /// Optional SQLite database path. When `None` or `":memory:"`, uses an in-memory Zinc DB.
     pub db_path: Option<String>,
 }
@@ -546,6 +591,7 @@ impl Default for ConnectorServerConfig {
         Self {
             port: DEFAULT_CONNECTOR_PORT,
             fallback_ephemeral: true,
+            retry_preferred: true,
             db_path: None,
         }
     }
@@ -556,11 +602,12 @@ impl Default for ConnectorServerConfig {
 /// Dropping the handle signals shutdown, unblocks the listener loop, and joins the worker thread.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct ConnectorServerHandle {
-    port: u16,
-    bind_addr: String,
+    live_port: Arc<AtomicU16>,
+    preferred_port: u16,
     db_path: Option<String>,
     stop: Arc<AtomicBool>,
     server: Arc<Server>,
+    retry_server: Arc<Mutex<Option<Arc<Server>>>>,
     events: Arc<Mutex<Vec<ConnectorEvent>>>,
     ui_selection: Arc<UiSelectionState>,
     thread: Option<JoinHandle<()>>,
@@ -615,8 +662,10 @@ impl ConnectorServerHandle {
             #[cfg(unix)]
             ListenAddr::Unix(_) => 0,
         };
-        let bind_addr = format!("127.0.0.1:{port}");
+        let live_port = Arc::new(AtomicU16::new(port));
+        let preferred_port = cfg.port;
         let server = Arc::new(server);
+        let retry_server: Arc<Mutex<Option<Arc<Server>>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
 
         let worker_server = Arc::clone(&server);
@@ -640,8 +689,11 @@ impl ConnectorServerHandle {
             })
             .context("failed to spawn zn-services HTTP server thread")?;
 
-        let retry_thread = if cfg.port == DEFAULT_CONNECTOR_PORT && port != cfg.port {
+        let retry_thread = if cfg.retry_preferred && cfg.port != 0 && port != cfg.port {
             Some(native_impl::connector_security::retry_connector_port(
+                cfg.port,
+                Arc::clone(&live_port),
+                Arc::clone(&retry_server),
                 Arc::clone(&stop),
                 Arc::clone(&events),
                 Arc::clone(&ui_selection),
@@ -653,11 +705,12 @@ impl ConnectorServerHandle {
         };
 
         Ok(Self {
-            port,
-            bind_addr,
+            live_port,
+            preferred_port,
             db_path: cfg.db_path,
             stop,
             server,
+            retry_server,
             events,
             ui_selection,
             thread: Some(thread),
@@ -665,14 +718,25 @@ impl ConnectorServerHandle {
         })
     }
 
-    /// The bound TCP port on `127.0.0.1`.
+    /// The bound TCP port on `127.0.0.1` (updates dynamically once the retry thread acquires the
+    /// preferred port).
     pub fn port(&self) -> u16 {
-        self.port
+        self.live_port.load(Ordering::Relaxed)
+    }
+
+    /// The preferred TCP port requested at startup (`0` for ephemeral).
+    pub fn preferred_port(&self) -> u16 {
+        self.preferred_port
+    }
+
+    /// True when a non-zero preferred port was requested and is currently bound.
+    pub fn is_on_preferred_port(&self) -> bool {
+        self.preferred_port != 0 && self.port() == self.preferred_port
     }
 
     /// Base URL such as `http://127.0.0.1:23119`.
     pub fn base_url(&self) -> String {
-        format!("http://{}", self.bind_addr)
+        format!("http://127.0.0.1:{}", self.port())
     }
 
     /// Configured database path, if file-backed.
@@ -710,6 +774,15 @@ impl ConnectorServerHandle {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.server.unblock();
+        if let Some(retry_srv) = self
+            .retry_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            retry_srv.unblock();
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -729,8 +802,8 @@ impl Drop for ConnectorServerHandle {
 /// Stub HTTP server handle on `wasm32` where loopback TCP listeners are unavailable.
 #[cfg(target_arch = "wasm32")]
 pub struct ConnectorServerHandle {
-    port: u16,
-    bind_addr: String,
+    live_port: Arc<AtomicU16>,
+    preferred_port: u16,
     db_path: Option<String>,
     events: Arc<Mutex<Vec<ConnectorEvent>>>,
     ui_selection: Arc<UiSelectionState>,
@@ -752,11 +825,19 @@ impl ConnectorServerHandle {
     }
 
     pub fn port(&self) -> u16 {
-        self.port
+        self.live_port.load(Ordering::Relaxed)
+    }
+
+    pub fn preferred_port(&self) -> u16 {
+        self.preferred_port
+    }
+
+    pub fn is_on_preferred_port(&self) -> bool {
+        self.preferred_port != 0 && self.port() == self.preferred_port
     }
 
     pub fn base_url(&self) -> String {
-        format!("http://{}", self.bind_addr)
+        format!("http://127.0.0.1:{}", self.port())
     }
 
     pub fn db_path(&self) -> Option<&str> {
@@ -973,20 +1054,39 @@ fn route_request(
     let method = req.method.as_str();
     let path = req.path.as_str();
 
-    // 1. Connector Ping (JSON response tailored for GPUI + Zotero Connector)
+    // 1. Connector Ping (JSON response tailored for GPUI + Zotero Connector; HTML when requested)
     if path == "/connector/ping" {
         if method == "GET" || method == "HEAD" {
-            return json_resp(
-                200,
-                &json!({
-                    "zinc": true,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "gpui": true
-                }),
+            let wants_html = zn_base::http::header(req, "accept").is_some_and(|accept| {
+                let lower = accept.to_ascii_lowercase();
+                lower.contains("text/html") && !lower.contains("application/json")
+            });
+            let mut res = if wants_html {
+                zn_base::http::text_response(
+                    200,
+                    "text/html; charset=utf-8",
+                    "<!DOCTYPE html><html><body>Zotero is running</body></html>",
+                )
+            } else {
+                json_resp(
+                    200,
+                    &json!({
+                        "zinc": true,
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "gpui": true
+                    }),
+                )
+            };
+            if method == "HEAD" {
+                res.body.clear();
+            }
+            return zn_zport::index::with_cors(
+                res,
+                zn_zport::index::allowed_cors_origin(req, path).as_deref(),
             );
         }
         if method == "POST" {
-            return json_resp(
+            let res = json_resp(
                 200,
                 &json!({
                     "zinc": true,
@@ -1001,12 +1101,49 @@ fn route_request(
                     }
                 }),
             );
+            return zn_zport::index::with_cors(
+                res,
+                zn_zport::index::allowed_cors_origin(req, path).as_deref(),
+            );
         }
     }
 
     // 2. Connector Save Items -> persist to SQLite (into active collection) AND push ConnectorEvent::ItemsSaved
     if path == "/connector/saveItems" && method == "POST" {
-        return handle_save_items(db, ui_selection, events, req);
+        let res = handle_save_items(db, ui_selection, events, req);
+        return zn_zport::index::with_cors(
+            res,
+            zn_zport::index::allowed_cors_origin(req, path).as_deref(),
+        );
+    }
+
+    // 2a. Loopback-guarded internal process role & daemon handoff endpoints
+    if path == "/api/internal/role" {
+        if method == "GET" {
+            let role = if ui_selection.is_daemon() {
+                "daemon"
+            } else {
+                "app"
+            };
+            return json_resp(
+                200,
+                &json!({
+                    "role": role,
+                    "pid": std::process::id(),
+                }),
+            );
+        }
+        return json_resp(405, &json!({ "error": "method not allowed" }));
+    }
+    if path == "/api/internal/handoff" {
+        if method == "POST" {
+            if ui_selection.is_daemon() {
+                ui_selection.request_handoff();
+                return json_resp(200, &json!({ "handoff": true }));
+            }
+            return json_resp(409, &json!({ "handoff": false, "role": "app" }));
+        }
+        return json_resp(405, &json!({ "error": "method not allowed" }));
     }
 
     // 2b. Old local-API contract: Word / Office.js integration, cite, files, changes, sync and
@@ -1022,7 +1159,14 @@ fn route_request(
             http: http_ref,
         };
         if let Some(res) = crate::api_routes::handle(&ctx, req) {
-            return res;
+            return if path.starts_with("/connector/") {
+                zn_zport::index::with_cors(
+                    res,
+                    zn_zport::index::allowed_cors_origin(req, path).as_deref(),
+                )
+            } else {
+                res
+            };
         }
     }
 
@@ -1048,7 +1192,10 @@ fn route_request(
             recognize: None,
         };
         if let Some(res) = route_connector_api(&ctx, req) {
-            return res;
+            return zn_zport::index::with_cors(
+                res,
+                zn_zport::index::allowed_cors_origin(req, path).as_deref(),
+            );
         }
     }
 
@@ -3934,6 +4081,7 @@ mod reader_tests {
         let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
             port: 0,
             fallback_ephemeral: true,
+            retry_preferred: false,
             db_path: None,
         })
         .expect("start connector server");
@@ -4052,6 +4200,7 @@ mod reader_tests {
         let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
             port: 0,
             fallback_ephemeral: true,
+            retry_preferred: false,
             db_path: None,
         })
         .expect("start connector server");
@@ -4221,6 +4370,300 @@ mod reader_tests {
         );
 
         mgr.stop_connector();
+    }
+
+    #[test]
+    fn connector_ping_save_items_and_options_return_zotero_10_headers_and_extension_cors() {
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: None,
+        })
+        .expect("start connector server");
+        let base = server.base_url();
+        let origin = "chrome-extension://abcdefghijklmnop";
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+
+        // 1. GET /connector/ping with extension Origin -> JSON + Zotero 10 + CORS
+        let get_ping = agent
+            .get(&format!("{base}/connector/ping"))
+            .header("Origin", origin)
+            .call()
+            .expect("GET /connector/ping");
+        assert_eq!(get_ping.status().as_u16(), 200);
+        assert_eq!(
+            get_ping
+                .headers()
+                .get("x-zotero-version")
+                .and_then(|v| v.to_str().ok()),
+            Some(zn_zport::index::ZOTERO_COMPAT_VERSION)
+        );
+        assert_eq!(
+            get_ping
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some(origin)
+        );
+        let get_body: Value = serde_json::from_str(
+            &get_ping.into_body().read_to_string().expect("get ping body"),
+        )
+        .expect("get ping json");
+        assert_eq!(get_body["zinc"], true);
+        assert_eq!(get_body["gpui"], true);
+
+        // 2. GET /connector/ping with Accept: text/html -> HTML "Zotero is running" + Zotero 10
+        let html_ping = agent
+            .get(&format!("{base}/connector/ping"))
+            .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+            .call()
+            .expect("GET /connector/ping html");
+        assert_eq!(html_ping.status().as_u16(), 200);
+        assert_eq!(
+            html_ping
+                .headers()
+                .get("x-zotero-version")
+                .and_then(|v| v.to_str().ok()),
+            Some(zn_zport::index::ZOTERO_COMPAT_VERSION)
+        );
+        let html_body = html_ping.into_body().read_to_string().expect("html body");
+        assert!(
+            html_body.contains("Zotero is running"),
+            "expected 'Zotero is running', got: {html_body}"
+        );
+
+        // 3. POST /connector/ping with extension Origin -> JSON prefs + Zotero 10 + CORS
+        let post_ping = agent
+            .post(&format!("{base}/connector/ping"))
+            .header("Origin", origin)
+            .header("Content-Type", "application/json")
+            .send("{}")
+            .expect("POST /connector/ping");
+        assert_eq!(post_ping.status().as_u16(), 200);
+        assert_eq!(
+            post_ping
+                .headers()
+                .get("x-zotero-version")
+                .and_then(|v| v.to_str().ok()),
+            Some(zn_zport::index::ZOTERO_COMPAT_VERSION)
+        );
+        assert_eq!(
+            post_ping
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some(origin)
+        );
+        let post_body: Value = serde_json::from_str(
+            &post_ping.into_body().read_to_string().expect("post ping body"),
+        )
+        .expect("post ping json");
+        assert_eq!(post_body["zinc"], true);
+        assert_eq!(post_body["prefs"]["automaticSnapshots"], true);
+
+        // 4. OPTIONS /connector/ping and /connector/saveItems with extension Origin
+        for path in ["/connector/ping", "/connector/saveItems"] {
+            let preflight = ureq::http::Request::builder()
+                .method("OPTIONS")
+                .uri(format!("{base}{path}"))
+                .header("Origin", origin)
+                .body(())
+                .expect("build OPTIONS request");
+            let resp = agent.run(preflight).expect("OPTIONS preflight");
+            assert!(
+                matches!(resp.status().as_u16(), 200 | 204),
+                "unexpected OPTIONS {path} status: {}",
+                resp.status().as_u16()
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("x-zotero-version")
+                    .and_then(|v| v.to_str().ok()),
+                Some(zn_zport::index::ZOTERO_COMPAT_VERSION)
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(origin)
+            );
+        }
+
+        // 5. POST /connector/saveItems with extension Origin -> 201 + Zotero 10 + CORS
+        let save_payload = json!({
+            "items": [{
+                "itemType": "journalArticle",
+                "title": "Zotero 10 Connector Header Verification"
+            }]
+        });
+        let save_resp = agent
+            .post(&format!("{base}/connector/saveItems"))
+            .header("Origin", origin)
+            .header("Content-Type", "application/json")
+            .send(save_payload.to_string())
+            .expect("POST /connector/saveItems");
+        assert_eq!(save_resp.status().as_u16(), 201);
+        assert_eq!(
+            save_resp
+                .headers()
+                .get("x-zotero-version")
+                .and_then(|v| v.to_str().ok()),
+            Some(zn_zport::index::ZOTERO_COMPAT_VERSION)
+        );
+        assert_eq!(
+            save_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some(origin)
+        );
+
+        server.stop();
+    }
+
+    #[test]
+    fn internal_role_and_handoff_routes_reflect_app_vs_daemon() {
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: None,
+        })
+        .expect("start connector server");
+        let base = server.base_url();
+        let ui = Arc::clone(server.ui_selection());
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+
+        // Default flags
+        assert!(ui.zotero_local_api_enabled());
+        assert!(!ui.is_daemon());
+        assert!(!ui.handoff_requested());
+        ui.set_zotero_local_api_enabled(false);
+        assert!(!ui.zotero_local_api_enabled());
+        ui.set_zotero_local_api_enabled(true);
+        assert!(ui.zotero_local_api_enabled());
+
+        // App role: GET /api/internal/role -> "app", POST /api/internal/handoff -> 409
+        let role_resp = agent
+            .get(&format!("{base}/api/internal/role"))
+            .call()
+            .expect("GET /api/internal/role");
+        assert_eq!(role_resp.status().as_u16(), 200);
+        let role_json: Value = serde_json::from_str(
+            &role_resp.into_body().read_to_string().expect("role body"),
+        )
+        .expect("role json");
+        assert_eq!(role_json["role"], "app");
+        assert_eq!(role_json["pid"], std::process::id());
+
+        let app_handoff_req = ureq::http::Request::builder()
+            .method("POST")
+            .uri(format!("{base}/api/internal/handoff"))
+            .body(())
+            .expect("build handoff request");
+        let app_handoff = agent.run(app_handoff_req).expect("POST handoff (app)");
+        assert_eq!(app_handoff.status().as_u16(), 409);
+        let app_handoff_json: Value = serde_json::from_str(
+            &app_handoff
+                .into_body()
+                .read_to_string()
+                .expect("app handoff body"),
+        )
+        .expect("app handoff json");
+        assert_eq!(app_handoff_json["handoff"], false);
+        assert_eq!(app_handoff_json["role"], "app");
+        assert!(!ui.handoff_requested());
+
+        // Daemon role: GET /api/internal/role -> "daemon", POST /api/internal/handoff -> 200
+        ui.set_is_daemon(true);
+        let daemon_role_resp = agent
+            .get(&format!("{base}/api/internal/role"))
+            .call()
+            .expect("GET /api/internal/role (daemon)");
+        assert_eq!(daemon_role_resp.status().as_u16(), 200);
+        let daemon_role_json: Value = serde_json::from_str(
+            &daemon_role_resp
+                .into_body()
+                .read_to_string()
+                .expect("daemon role body"),
+        )
+        .expect("daemon role json");
+        assert_eq!(daemon_role_json["role"], "daemon");
+        assert_eq!(daemon_role_json["pid"], std::process::id());
+
+        let daemon_handoff_req = ureq::http::Request::builder()
+            .method("POST")
+            .uri(format!("{base}/api/internal/handoff"))
+            .body(())
+            .expect("build daemon handoff request");
+        let daemon_handoff = agent
+            .run(daemon_handoff_req)
+            .expect("POST handoff (daemon)");
+        assert_eq!(daemon_handoff.status().as_u16(), 200);
+        let daemon_handoff_json: Value = serde_json::from_str(
+            &daemon_handoff
+                .into_body()
+                .read_to_string()
+                .expect("daemon handoff body"),
+        )
+        .expect("daemon handoff json");
+        assert_eq!(daemon_handoff_json["handoff"], true);
+        assert!(ui.handoff_requested());
+
+        server.stop();
+    }
+
+    #[test]
+    fn connector_server_acquires_preferred_port_dynamically_when_released() {
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("bind dummy blocker");
+        let preferred = blocker.local_addr().expect("blocker addr").port();
+
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: preferred,
+            fallback_ephemeral: true,
+            retry_preferred: true,
+            db_path: None,
+        })
+        .expect("start server with busy preferred port");
+
+        assert_eq!(server.preferred_port(), preferred);
+        assert_ne!(server.port(), preferred);
+        assert!(!server.is_on_preferred_port());
+
+        drop(blocker);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !server.is_on_preferred_port() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        assert!(
+            server.is_on_preferred_port(),
+            "expected server to acquire preferred port {preferred}, still on {}",
+            server.port()
+        );
+        assert_eq!(server.port(), preferred);
+        assert_eq!(server.base_url(), format!("http://127.0.0.1:{preferred}"));
+
+        let ping = ureq::get(&format!("{}/connector/ping", server.base_url()))
+            .call()
+            .expect("GET /connector/ping on newly acquired preferred port");
+        assert_eq!(ping.status().as_u16(), 200);
+        assert_eq!(
+            ping.headers()
+                .get("x-zotero-version")
+                .and_then(|v| v.to_str().ok()),
+            Some(zn_zport::index::ZOTERO_COMPAT_VERSION)
+        );
+
+        server.stop();
     }
 }
 } // mod native_impl

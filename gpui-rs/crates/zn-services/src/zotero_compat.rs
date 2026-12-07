@@ -1,0 +1,1160 @@
+//! Zotero port compatibility settings, live port status classification,
+//! cross-platform start-at-login registration, and daemon/GUI handoff helpers.
+
+use std::path::{Path, PathBuf};
+
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::{SocketAddr, TcpStream};
+#[cfg(not(target_arch = "wasm32"))]
+use std::process::{Command, Stdio};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_base::util::library_location::settings_dir;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_base::util::platform_dirs::DirInput;
+
+/// Settings filename inside Zinc's `settings_dir`.
+pub const ZOTERO_COMPAT_SETTINGS_FILE: &str = "zotero-compat.json";
+
+/// Linux XDG autostart `.desktop` filename.
+#[cfg(not(target_arch = "wasm32"))]
+const LINUX_AUTOSTART_FILE: &str = "io.github.aborakati.zinc.service.desktop";
+
+/// macOS LaunchAgent label and `.plist` stem.
+const MACOS_LAUNCH_AGENT_LABEL: &str = "io.github.aborakati.zinc.service";
+
+/// macOS LaunchAgent `.plist` filename.
+#[cfg(not(target_arch = "wasm32"))]
+const MACOS_LAUNCH_AGENT_FILE: &str = "io.github.aborakati.zinc.service.plist";
+
+/// Windows Run registry key and value name.
+#[cfg(target_os = "windows")]
+const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(target_os = "windows")]
+const WINDOWS_RUN_VALUE: &str = "ZincBackgroundService";
+
+/// Minimum interval between debounced `--focus-dialog` wake launches.
+#[cfg(not(target_arch = "wasm32"))]
+const WAKE_DEBOUNCE_MS: u64 = 5_000;
+
+/// Behavior when the last Zinc desktop window closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundServiceMode {
+    #[default]
+    Off,
+    HeadlessDaemon,
+    SystemTray,
+}
+
+/// Persisted Zotero port compatibility and background service settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ZoteroCompatSettings {
+    /// Listen on Zotero's HTTP connector / BBT / Local API port (127.0.0.1:23119).
+    pub zotero_port_enabled: bool,
+    /// Serve Zotero 10 read-only Local Web API v3 (/api/users/0/...) on port 23119 & 23120.
+    pub zotero_local_api_enabled: bool,
+    /// Listen on Zotero's Word Processor integration TCP port (127.0.0.1:23116) for LibreOffice & WordCraft.
+    pub word_processor_port_enabled: bool,
+    /// What happens when the last Zinc desktop window closes.
+    pub background_mode: BackgroundServiceMode,
+    /// Register Zinc background service to start automatically at OS login.
+    pub start_at_login: bool,
+}
+
+impl Default for ZoteroCompatSettings {
+    fn default() -> Self {
+        Self {
+            zotero_port_enabled: true,
+            zotero_local_api_enabled: true,
+            word_processor_port_enabled: true,
+            background_mode: BackgroundServiceMode::Off,
+            start_at_login: false,
+        }
+    }
+}
+
+/// Live runtime state for a Zotero-compatible loopback port (23119 or 23116).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoteroPortState {
+    #[default]
+    Disabled,
+    Active,
+    /// Preferred Zotero port (23119 or 23116) is currently held by another process (e.g. Zotero 10).
+    BusyByOther,
+    Offline,
+}
+
+/// Classify a Zotero-compatible port's runtime state from config and listener status.
+pub fn classify_port_state(
+    enabled: bool,
+    running: bool,
+    preferred: u16,
+    bound: Option<u16>,
+) -> ZoteroPortState {
+    if !enabled {
+        return ZoteroPortState::Disabled;
+    }
+    if !running {
+        return ZoteroPortState::Offline;
+    }
+    match bound {
+        Some(port) if port == preferred => ZoteroPortState::Active,
+        Some(_) => ZoteroPortState::BusyByOther,
+        None => ZoteroPortState::Offline,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolved_settings_dir() -> PathBuf {
+    PathBuf::from(settings_dir(&DirInput::default()))
+}
+
+/// Path to `zotero-compat.json` inside Zinc's settings folder (relative fallback on wasm32).
+pub fn settings_file_path() -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        resolved_settings_dir().join(ZOTERO_COMPAT_SETTINGS_FILE)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        PathBuf::from(ZOTERO_COMPAT_SETTINGS_FILE)
+    }
+}
+
+/// Load Zotero compatibility settings from Zinc's default settings directory,
+/// falling back to [`ZoteroCompatSettings::default`] if missing or corrupt.
+pub fn load_zotero_compat_settings() -> ZoteroCompatSettings {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        load_zotero_compat_settings_in(&resolved_settings_dir())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        ZoteroCompatSettings::default()
+    }
+}
+
+/// Load Zotero compatibility settings from `dir/zotero-compat.json`,
+/// falling back to [`ZoteroCompatSettings::default`] if missing or corrupt.
+pub fn load_zotero_compat_settings_in(dir: &Path) -> ZoteroCompatSettings {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        fs::read(dir.join(ZOTERO_COMPAT_SETTINGS_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = dir;
+        ZoteroCompatSettings::default()
+    }
+}
+
+/// Persist Zotero compatibility settings atomically to Zinc's default settings directory.
+pub fn save_zotero_compat_settings(settings: &ZoteroCompatSettings) -> anyhow::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        save_zotero_compat_settings_in(&resolved_settings_dir(), settings)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = settings;
+        Ok(())
+    }
+}
+
+/// Persist Zotero compatibility settings atomically to `dir/zotero-compat.json`.
+pub fn save_zotero_compat_settings_in(
+    dir: &Path,
+    settings: &ZoteroCompatSettings,
+) -> anyhow::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let data = serde_json::to_vec_pretty(settings)
+            .context("failed to serialize ZoteroCompatSettings")?;
+        write_file_atomic(&dir.join(ZOTERO_COMPAT_SETTINGS_FILE), &data)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (dir, settings);
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create directory {}", parent.display()))?;
+
+    let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    let tmp = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = fs::write(&tmp, bytes)
+        .with_context(|| format!("failed to write temporary file {}", tmp.display()))
+        .and_then(|()| {
+            fs::rename(&tmp, target).with_context(|| {
+                format!(
+                    "failed to rename {} to {}",
+                    tmp.display(),
+                    target.display()
+                )
+            })
+        });
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_file_if_exists(path: &Path) -> anyhow::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("failed to remove {}", path.display())),
+    }
+}
+
+/// CLI flags used when starting Zinc as a background service at login.
+pub fn launch_args_for_mode(mode: BackgroundServiceMode) -> &'static [&'static str] {
+    match mode {
+        BackgroundServiceMode::SystemTray => &["--tray"],
+        BackgroundServiceMode::HeadlessDaemon | BackgroundServiceMode::Off => &["--serve"],
+    }
+}
+
+fn escape_desktop_exec_arg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Build a valid XDG autostart `.desktop` file for Linux.
+pub fn linux_autostart_desktop_entry(exe: &Path, mode: BackgroundServiceMode) -> String {
+    let quoted_exe = escape_desktop_exec_arg(&exe.to_string_lossy());
+    let args = launch_args_for_mode(mode).join(" ");
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Version=1.0\n\
+         Name=Zinc Background Service\n\
+         Comment=Zinc reference manager background service\n\
+         Exec={quoted_exe} {args}\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+fn escape_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Build a valid macOS LaunchAgent `.plist` XML document for `io.github.aborakati.zinc.service`.
+pub fn macos_launch_agent_plist(exe: &Path, mode: BackgroundServiceMode) -> String {
+    let escaped_exe = escape_xml(&exe.to_string_lossy());
+    let mut program_args = format!("    <string>{escaped_exe}</string>\n");
+    for arg in launch_args_for_mode(mode) {
+        let escaped_arg = escape_xml(arg);
+        program_args.push_str(&format!("    <string>{escaped_arg}</string>\n"));
+    }
+    [
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">"#,
+        r#"<plist version="1.0">"#,
+        "<dict>",
+        "  <key>Label</key>",
+        &format!("  <string>{MACOS_LAUNCH_AGENT_LABEL}</string>"),
+        "  <key>ProgramArguments</key>",
+        "  <array>",
+        program_args.trim_end_matches('\n'),
+        "  </array>",
+        "  <key>RunAtLoad</key>",
+        "  <true/>",
+        "  <key>KeepAlive</key>",
+        "  <false/>",
+        "</dict>",
+        "</plist>",
+        "",
+    ]
+    .join("\n")
+}
+
+/// Format the Windows `HKCU\...\Run` command-line value (`"<exe>" --serve` or `"<exe>" --tray`).
+pub fn windows_run_registry_value(exe: &Path, mode: BackgroundServiceMode) -> String {
+    let args = launch_args_for_mode(mode).join(" ");
+    format!("\"{}\" {args}", exe.to_string_lossy())
+}
+
+/// Register or unregister Zinc's background service at OS login using the current executable.
+pub fn apply_start_at_login(enabled: bool, mode: BackgroundServiceMode) -> anyhow::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let exe =
+            std::env::current_exe().context("failed to determine current executable path")?;
+        apply_start_at_login_for_exe(enabled, mode, &exe)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (enabled, mode);
+        Ok(())
+    }
+}
+
+/// Register or unregister Zinc's background service at OS login for an explicit executable path.
+pub fn apply_start_at_login_for_exe(
+    enabled: bool,
+    mode: BackgroundServiceMode,
+    exe: &Path,
+) -> anyhow::Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (enabled, mode, exe);
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        apply_windows_run_registry(enabled, mode, exe)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .context("HOME environment variable is not set")?;
+        let agents_dir = PathBuf::from(home).join("Library").join("LaunchAgents");
+        apply_macos_launch_agent_in(&agents_dir, enabled, mode, exe)
+    }
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "windows"),
+        not(target_os = "macos")
+    ))]
+    {
+        let autostart_dir = linux_autostart_dir()?;
+        apply_linux_autostart_in(&autostart_dir, enabled, mode, exe)
+    }
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "windows"),
+    not(target_os = "macos")
+))]
+fn linux_autostart_dir() -> anyhow::Result<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed).join("autostart"));
+        }
+    }
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .context("HOME environment variable is not set")?;
+    Ok(PathBuf::from(home).join(".config").join("autostart"))
+}
+
+/// Write or remove the XDG `.desktop` autostart entry inside `autostart_dir`.
+pub fn apply_linux_autostart_in(
+    autostart_dir: &Path,
+    enabled: bool,
+    mode: BackgroundServiceMode,
+    exe: &Path,
+) -> anyhow::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let target = autostart_dir.join(LINUX_AUTOSTART_FILE);
+        if enabled {
+            let content = linux_autostart_desktop_entry(exe, mode);
+            write_file_atomic(&target, content.as_bytes())
+        } else {
+            remove_file_if_exists(&target)
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (autostart_dir, enabled, mode, exe);
+        Ok(())
+    }
+}
+
+/// Write or remove the macOS LaunchAgent `.plist` inside `agents_dir`.
+pub fn apply_macos_launch_agent_in(
+    agents_dir: &Path,
+    enabled: bool,
+    mode: BackgroundServiceMode,
+    exe: &Path,
+) -> anyhow::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let target = agents_dir.join(MACOS_LAUNCH_AGENT_FILE);
+        if enabled {
+            let content = macos_launch_agent_plist(exe, mode);
+            write_file_atomic(&target, content.as_bytes())
+        } else {
+            remove_file_if_exists(&target)
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (agents_dir, enabled, mode, exe);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_run_registry(
+    enabled: bool,
+    mode: BackgroundServiceMode,
+    exe: &Path,
+) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if enabled {
+        let value = windows_run_registry_value(exe, mode);
+        let status = Command::new("reg.exe")
+            .args([
+                "add",
+                WINDOWS_RUN_KEY,
+                "/v",
+                WINDOWS_RUN_VALUE,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &value,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("failed to run reg.exe add")?;
+        if !status.success() {
+            anyhow::bail!("reg.exe add failed with status {status}");
+        }
+        return Ok(());
+    }
+
+    let query_status = Command::new("reg.exe")
+        .args(["query", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("failed to run reg.exe query")?;
+    if !query_status.success() {
+        return Ok(());
+    }
+
+    let status = Command::new("reg.exe")
+        .args(["delete", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE, "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("failed to run reg.exe delete")?;
+    if !status.success() {
+        anyhow::bail!("reg.exe delete failed with status {status}");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((pos, 4));
+    }
+    if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+        return Some((pos, 2));
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_content_length(headers: &str) -> Option<usize> {
+    for line in headers.lines() {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+            && let Ok(len) = value.trim().parse::<usize>()
+        {
+            return Some(len);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_http_response(buf: &[u8], require_content_length: bool) -> Option<(u16, String)> {
+    let (header_end, sep_len) = find_header_end(buf)?;
+    let header_str = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let status_line = header_str.lines().next()?;
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next()?;
+    if !proto.starts_with("HTTP/1.") {
+        return None;
+    }
+    let status: u16 = parts.next()?.parse().ok()?;
+    let body = &buf[header_end + sep_len..];
+    let content_len = parse_content_length(header_str);
+
+    if require_content_length {
+        let expected = content_len?;
+        if body.len() < expected {
+            return None;
+        }
+        return Some((
+            status,
+            String::from_utf8_lossy(&body[..expected]).into_owned(),
+        ));
+    }
+
+    let body_slice = match content_len {
+        Some(expected) if body.len() >= expected => &body[..expected],
+        _ => body,
+    };
+    Some((status, String::from_utf8_lossy(body_slice).into_owned()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_http_response(stream: &mut TcpStream) -> Option<(u16, String)> {
+    const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = MAX_RESPONSE_BYTES.saturating_sub(buf.len());
+                let take = n.min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if let Some(parsed) = parse_http_response(&buf, true) {
+                    return Some(parsed);
+                }
+                if buf.len() >= MAX_RESPONSE_BYTES {
+                    break;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(_) => return None,
+        }
+    }
+
+    parse_http_response(&buf, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_daemon_role_response(status: u16, body: &str) -> bool {
+    if !(200..300).contains(&status) {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("role").and_then(|r| r.as_str()).map(|s| s == "daemon"))
+        .unwrap_or(false)
+}
+
+/// Ask an existing Zinc background daemon on `127.0.0.1:{api_port}` to hand off and exit
+/// before the desktop GUI binds the local ports.
+///
+/// Only sends `POST /api/internal/handoff` when `GET /api/internal/role` explicitly reports
+/// `"role": "daemon"`; another GUI app instance is never terminated. Returns `true` if a
+/// daemon acknowledged handoff and stopped accepting connections within 1500 ms.
+pub fn request_daemon_handoff(api_port: u16) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if api_port == 0 {
+            return false;
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], api_port));
+        let io_timeout = Duration::from_millis(250);
+
+        let mut role_stream = match TcpStream::connect_timeout(&addr, io_timeout) {
+            Ok(stream) => stream,
+            Err(_) => return false,
+        };
+        let _ = role_stream.set_read_timeout(Some(io_timeout));
+        let _ = role_stream.set_write_timeout(Some(io_timeout));
+
+        let get_req = format!(
+            "GET /api/internal/role HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nConnection: close\r\n\r\n"
+        );
+        if role_stream.write_all(get_req.as_bytes()).is_err() {
+            return false;
+        }
+        let _ = role_stream.flush();
+
+        let Some((status, body)) = read_http_response(&mut role_stream) else {
+            return false;
+        };
+        drop(role_stream);
+
+        if !is_daemon_role_response(status, &body) {
+            return false;
+        }
+
+        let mut handoff_stream = match TcpStream::connect_timeout(&addr, io_timeout) {
+            Ok(stream) => stream,
+            Err(_) => return false,
+        };
+        let _ = handoff_stream.set_read_timeout(Some(io_timeout));
+        let _ = handoff_stream.set_write_timeout(Some(io_timeout));
+
+        let post_req = format!(
+            "POST /api/internal/handoff HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        if handoff_stream.write_all(post_req.as_bytes()).is_err() {
+            return false;
+        }
+        let _ = handoff_stream.flush();
+        if let Some((handoff_status, _)) = read_http_response(&mut handoff_stream)
+            && handoff_status >= 400
+        {
+            return false;
+        }
+        drop(handoff_stream);
+
+        let deadline = Instant::now() + Duration::from_millis(1_500);
+        loop {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
+                Err(_) => return true,
+                Ok(conn) => drop(conn),
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = api_port;
+        false
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_detached(exe: &Path, args: &[&str]) -> anyhow::Result<()> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    let _child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn {}", exe.display()))?;
+    Ok(())
+}
+
+/// Spawn a detached headless daemon (`<exe> --serve [--db <path>]`).
+pub fn spawn_headless_daemon(exe: &Path, db_path: Option<&str>) -> anyhow::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut args = vec!["--serve"];
+        if let Some(db) = db_path.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--db");
+            args.push(db);
+        }
+        spawn_detached(exe, &args)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (exe, db_path);
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn claim_wake_slot(now_ms: u64, last_token: &AtomicU64) -> Option<(u64, u64)> {
+    // Store (now_ms + 1) so 0 unambiguously represents "never woken yet".
+    let now_token = now_ms.saturating_add(1);
+    let mut prev = last_token.load(Ordering::Acquire);
+    loop {
+        if prev != 0 && now_token.saturating_sub(prev) < WAKE_DEBOUNCE_MS {
+            return None;
+        }
+        match last_token.compare_exchange_weak(
+            prev,
+            now_token,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some((prev, now_token)),
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// Wake the Zinc desktop GUI (`<exe> --focus-dialog [--db <path>]`), debounced to at most once
+/// every 5 seconds so rapid external citation/connector requests do not spawn multiple windows.
+pub fn wake_gui_for_dialog(exe: &Path, db_path: Option<&str>) -> anyhow::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        static LAST_WAKE_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+        let epoch = EPOCH.get_or_init(Instant::now);
+        let now_ms = u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+        let Some((prev_token, new_token)) = claim_wake_slot(now_ms, &LAST_WAKE_TOKEN) else {
+            return Ok(());
+        };
+
+        let mut args = vec!["--focus-dialog"];
+        if let Some(db) = db_path.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--db");
+            args.push(db);
+        }
+        let res = spawn_detached(exe, &args);
+        if res.is_err() {
+            let _ = LAST_WAKE_TOKEN.compare_exchange(
+                new_token,
+                prev_token,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        res
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (exe, db_path);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "zn-zotero-compat-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn settings_defaults_and_json_round_trip() {
+        let defaults = ZoteroCompatSettings::default();
+        assert!(defaults.zotero_port_enabled);
+        assert!(defaults.zotero_local_api_enabled);
+        assert!(defaults.word_processor_port_enabled);
+        assert_eq!(defaults.background_mode, BackgroundServiceMode::Off);
+        assert!(!defaults.start_at_login);
+
+        let custom = ZoteroCompatSettings {
+            zotero_port_enabled: false,
+            zotero_local_api_enabled: true,
+            word_processor_port_enabled: false,
+            background_mode: BackgroundServiceMode::SystemTray,
+            start_at_login: true,
+        };
+        let json = serde_json::to_string(&custom).expect("serialize settings");
+        assert!(json.contains("\"zoteroPortEnabled\":false"));
+        assert!(json.contains("\"backgroundMode\":\"system_tray\""));
+        let parsed: ZoteroCompatSettings =
+            serde_json::from_str(&json).expect("deserialize settings");
+        assert_eq!(parsed, custom);
+
+        let partial: ZoteroCompatSettings =
+            serde_json::from_str("{}").expect("partial json falls back to defaults");
+        assert_eq!(partial, defaults);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn settings_persistence_and_fallback_in_temp_dir() {
+        let dir = TempDir::new("settings");
+
+        // Missing file returns defaults.
+        assert_eq!(
+            load_zotero_compat_settings_in(&dir.path),
+            ZoteroCompatSettings::default()
+        );
+
+        // Save creates file and round-trips cleanly.
+        let nested = dir.path.join("nested");
+        let saved = ZoteroCompatSettings {
+            zotero_port_enabled: true,
+            zotero_local_api_enabled: false,
+            word_processor_port_enabled: true,
+            background_mode: BackgroundServiceMode::HeadlessDaemon,
+            start_at_login: true,
+        };
+        save_zotero_compat_settings_in(&nested, &saved).expect("save settings");
+        assert!(nested.join(ZOTERO_COMPAT_SETTINGS_FILE).is_file());
+        assert_eq!(load_zotero_compat_settings_in(&nested), saved);
+
+        // Corrupt JSON falls back to defaults.
+        fs::write(nested.join(ZOTERO_COMPAT_SETTINGS_FILE), "{not valid json")
+            .expect("write corrupt settings");
+        assert_eq!(
+            load_zotero_compat_settings_in(&nested),
+            ZoteroCompatSettings::default()
+        );
+    }
+
+    #[test]
+    fn classify_port_state_covers_all_combinations() {
+        // Disabled overrides everything.
+        assert_eq!(
+            classify_port_state(false, false, 23119, None),
+            ZoteroPortState::Disabled
+        );
+        assert_eq!(
+            classify_port_state(false, true, 23119, Some(23119)),
+            ZoteroPortState::Disabled
+        );
+        assert_eq!(
+            classify_port_state(false, true, 23119, Some(50000)),
+            ZoteroPortState::Disabled
+        );
+
+        // Enabled + not running -> Offline regardless of bound port.
+        assert_eq!(
+            classify_port_state(true, false, 23119, None),
+            ZoteroPortState::Offline
+        );
+        assert_eq!(
+            classify_port_state(true, false, 23116, Some(23116)),
+            ZoteroPortState::Offline
+        );
+
+        // Enabled + running -> Active on preferred, BusyByOther on fallback, Offline on None.
+        assert_eq!(
+            classify_port_state(true, true, 23119, Some(23119)),
+            ZoteroPortState::Active
+        );
+        assert_eq!(
+            classify_port_state(true, true, 23116, Some(23116)),
+            ZoteroPortState::Active
+        );
+        assert_eq!(
+            classify_port_state(true, true, 23119, Some(54321)),
+            ZoteroPortState::BusyByOther
+        );
+        assert_eq!(
+            classify_port_state(true, true, 23116, None),
+            ZoteroPortState::Offline
+        );
+    }
+
+    #[test]
+    fn launch_args_match_background_mode() {
+        assert_eq!(
+            launch_args_for_mode(BackgroundServiceMode::Off),
+            &["--serve"]
+        );
+        assert_eq!(
+            launch_args_for_mode(BackgroundServiceMode::HeadlessDaemon),
+            &["--serve"]
+        );
+        assert_eq!(
+            launch_args_for_mode(BackgroundServiceMode::SystemTray),
+            &["--tray"]
+        );
+    }
+
+    #[test]
+    fn linux_desktop_entry_generation() {
+        let exe = Path::new("/opt/zinc/zinc-gpui");
+        let serve = linux_autostart_desktop_entry(exe, BackgroundServiceMode::HeadlessDaemon);
+        assert!(serve.starts_with("[Desktop Entry]\n"));
+        assert!(serve.contains("Type=Application\n"));
+        assert!(serve.contains("Name=Zinc Background Service\n"));
+        assert!(serve.contains("Exec=\"/opt/zinc/zinc-gpui\" --serve\n"));
+        assert!(serve.contains("Terminal=false\n"));
+        assert!(serve.contains("X-GNOME-Autostart-enabled=true\n"));
+
+        let tray = linux_autostart_desktop_entry(exe, BackgroundServiceMode::SystemTray);
+        assert!(tray.contains("Exec=\"/opt/zinc/zinc-gpui\" --tray\n"));
+
+        let special = Path::new("/opt/z$100%/\"zinc\"");
+        let escaped = linux_autostart_desktop_entry(special, BackgroundServiceMode::Off);
+        assert!(escaped.contains("Exec=\"/opt/z\\$100%%/\\\"zinc\\\"\" --serve\n"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn linux_autostart_create_and_remove_in_temp_dir() {
+        let dir = TempDir::new("linux-autostart");
+        let autostart = dir.path.join("autostart");
+        let exe = Path::new("/usr/local/bin/zinc-gpui");
+
+        apply_linux_autostart_in(&autostart, true, BackgroundServiceMode::SystemTray, exe)
+            .expect("create desktop entry");
+        let file = autostart.join(LINUX_AUTOSTART_FILE);
+        assert!(file.is_file());
+        let content = fs::read_to_string(&file).expect("read desktop entry");
+        assert!(content.contains("--tray"));
+
+        apply_linux_autostart_in(&autostart, false, BackgroundServiceMode::SystemTray, exe)
+            .expect("remove desktop entry");
+        assert!(!file.exists());
+
+        // Removing again when already absent is a no-op.
+        apply_linux_autostart_in(&autostart, false, BackgroundServiceMode::SystemTray, exe)
+            .expect("idempotent remove");
+    }
+
+    #[test]
+    fn macos_plist_generation_and_xml_escaping() {
+        let exe = Path::new("/Applications/Zinc & Co/Zinc's <App> \"v1\"/zinc-gpui");
+        let plist = macos_launch_agent_plist(exe, BackgroundServiceMode::HeadlessDaemon);
+        assert!(plist.contains("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(plist.contains("<string>io.github.aborakati.zinc.service</string>"));
+        assert!(plist.contains(
+            "<string>/Applications/Zinc &amp; Co/Zinc&apos;s &lt;App&gt; &quot;v1&quot;/zinc-gpui</string>"
+        ));
+        assert!(plist.contains("<string>--serve</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key>\n  <true/>"));
+        assert!(plist.contains("<key>KeepAlive</key>\n  <false/>"));
+
+        let tray = macos_launch_agent_plist(
+            Path::new("/Applications/Zinc.app/Contents/MacOS/zinc-gpui"),
+            BackgroundServiceMode::SystemTray,
+        );
+        assert!(tray.contains("<string>--tray</string>"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn macos_launch_agent_create_and_remove_in_temp_dir() {
+        let dir = TempDir::new("macos-plist");
+        let agents = dir.path.join("LaunchAgents");
+        let exe = Path::new("/Applications/Zinc.app/Contents/MacOS/zinc-gpui");
+
+        apply_macos_launch_agent_in(&agents, true, BackgroundServiceMode::HeadlessDaemon, exe)
+            .expect("create plist");
+        let file = agents.join(MACOS_LAUNCH_AGENT_FILE);
+        assert!(file.is_file());
+        let content = fs::read_to_string(&file).expect("read plist");
+        assert!(content.contains("<string>--serve</string>"));
+
+        apply_macos_launch_agent_in(&agents, false, BackgroundServiceMode::HeadlessDaemon, exe)
+            .expect("remove plist");
+        assert!(!file.exists());
+
+        // Removing again when already absent is a no-op.
+        apply_macos_launch_agent_in(&agents, false, BackgroundServiceMode::HeadlessDaemon, exe)
+            .expect("idempotent remove");
+    }
+
+    #[test]
+    fn windows_run_registry_value_formatting() {
+        let exe = Path::new(r"C:\Program Files\Zinc\zinc-gpui.exe");
+        assert_eq!(
+            windows_run_registry_value(exe, BackgroundServiceMode::HeadlessDaemon),
+            r#""C:\Program Files\Zinc\zinc-gpui.exe" --serve"#
+        );
+        assert_eq!(
+            windows_run_registry_value(exe, BackgroundServiceMode::SystemTray),
+            r#""C:\Program Files\Zinc\zinc-gpui.exe" --tray"#
+        );
+        assert_eq!(
+            windows_run_registry_value(exe, BackgroundServiceMode::Off),
+            r#""C:\Program Files\Zinc\zinc-gpui.exe" --serve"#
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wake_debounce_allows_after_interval() {
+        let last = AtomicU64::new(0);
+        assert!(claim_wake_slot(0, &last).is_some());
+        assert!(claim_wake_slot(100, &last).is_none());
+        assert!(claim_wake_slot(4_999, &last).is_none());
+        assert!(claim_wake_slot(5_000, &last).is_some());
+        assert!(claim_wake_slot(6_000, &last).is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_request_line(stream: &mut TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut buf = [0u8; 1024];
+        let mut out = Vec::new();
+        while let Ok(n) = stream.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            if out.windows(4).any(|w| w == b"\r\n\r\n") || out.len() >= 4096 {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&out)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn request_daemon_handoff_handles_daemon_app_and_closed_port() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        // 1. Closed port returns false immediately.
+        let unused_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_port = unused_listener.local_addr().expect("local addr").port();
+        drop(unused_listener);
+        assert!(!request_daemon_handoff(closed_port));
+
+        // 2. Role "app" must NOT receive POST /api/internal/handoff and returns false.
+        let app_listener = TcpListener::bind("127.0.0.1:0").expect("bind app mock");
+        let app_port = app_listener.local_addr().expect("local addr").port();
+        let app_handoff_called = Arc::new(AtomicBool::new(false));
+        let app_handoff_flag = Arc::clone(&app_handoff_called);
+        let app_thread = std::thread::spawn(move || {
+            let _ = app_listener.set_nonblocking(false);
+            if let Ok((mut stream, _)) = app_listener.accept() {
+                let line = read_request_line(&mut stream);
+                assert!(line.starts_with("GET /api/internal/role "), "got: {line}");
+                let body = r#"{"role":"app"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            let _ = app_listener.set_nonblocking(true);
+            if let Ok((mut stream, _)) = app_listener.accept() {
+                let line = read_request_line(&mut stream);
+                if line.contains("/api/internal/handoff") {
+                    app_handoff_flag.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+        assert!(!request_daemon_handoff(app_port));
+        app_thread.join().expect("join app mock");
+        assert!(!app_handoff_called.load(Ordering::SeqCst));
+
+        // 3. Role "daemon" receives POST /api/internal/handoff and closes listener -> returns true.
+        let daemon_listener = TcpListener::bind("127.0.0.1:0").expect("bind daemon mock");
+        let daemon_port = daemon_listener.local_addr().expect("local addr").port();
+        let daemon_handoff_called = Arc::new(AtomicBool::new(false));
+        let daemon_handoff_flag = Arc::clone(&daemon_handoff_called);
+        let daemon_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = daemon_listener.accept() {
+                let line = read_request_line(&mut stream);
+                assert!(line.starts_with("GET /api/internal/role "), "got: {line}");
+                let body = r#"{"role": "daemon"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            if let Ok((mut stream, _)) = daemon_listener.accept() {
+                let line = read_request_line(&mut stream);
+                assert!(
+                    line.starts_with("POST /api/internal/handoff "),
+                    "got: {line}"
+                );
+                daemon_handoff_flag.store(true, Ordering::SeqCst);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            // Drop daemon_listener so port stops accepting connections.
+            drop(daemon_listener);
+        });
+        assert!(request_daemon_handoff(daemon_port));
+        daemon_thread.join().expect("join daemon mock");
+        assert!(daemon_handoff_called.load(Ordering::SeqCst));
+    }
+}

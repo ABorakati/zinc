@@ -309,10 +309,16 @@ pub struct PluginUiRegistry {
     pub reader_buttons: Vec<PluginReaderButton>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceStatus {
     pub connector_running: bool,
     pub connector_port: u16,
+    pub api_port: u16,
+    pub zotero_port_state: zn_services::ZoteroPortState,
+    pub word_processor_running: bool,
+    pub word_processor_port: u16,
+    pub word_processor_port_state: zn_services::ZoteroPortState,
+    pub zotero_compat: zn_services::ZoteroCompatSettings,
     pub mcp_enabled: bool,
     pub translator_count: usize,
     pub citeproc_ready: bool,
@@ -782,6 +788,7 @@ pub enum ActiveDialog {
         keys: Vec<String>,
         action: BulkEdit,
     },
+    IntegrationDialog(zn_services::PendingIntegrationDialog),
 }
 
 fn default_true() -> bool {

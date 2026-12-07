@@ -37,6 +37,8 @@ struct LaunchArgs {
     open_reader: bool,
     reading_view: bool,
     demo_styled: bool,
+    tray: bool,
+    focus_dialog: bool,
     mode: Option<ThemeMode>,
     initial_tab: String,
     initial_view: Option<ViewMode>,
@@ -45,14 +47,19 @@ struct LaunchArgs {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn parse_args() -> LaunchArgs {
-    let mut args = std::env::args().skip(1);
+fn parse_args_from<I>(args: I) -> LaunchArgs
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = args.into_iter();
     let mut out = LaunchArgs {
         db_path: None,
         demo: false,
         open_reader: false,
         reading_view: false,
         demo_styled: false,
+        tray: false,
+        focus_dialog: false,
         mode: None,
         initial_tab: "library".into(),
         initial_view: None,
@@ -66,6 +73,8 @@ fn parse_args() -> LaunchArgs {
             "--open-reader" => out.open_reader = true,
             "--reading-view" => out.reading_view = true,
             "--demo-styled" => out.demo_styled = true,
+            "--tray" => out.tray = true,
+            "--focus-dialog" => out.focus_dialog = true,
             "--dark" => out.mode = Some(ThemeMode::Dark),
             "--light" => out.mode = Some(ThemeMode::Light),
             "--tab" => {
@@ -96,6 +105,83 @@ fn parse_args() -> LaunchArgs {
         }
     }
     out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_args() -> LaunchArgs {
+    parse_args_from(std::env::args().skip(1))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_serve_args<I>(args: I) -> Result<Option<Option<String>>, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter();
+    if iter.next().as_deref() != Some("--serve") {
+        return Ok(None);
+    }
+    match (iter.next(), iter.next(), iter.next()) {
+        (None, _, _) => Ok(Some(None)),
+        (Some(flag), Some(path), None) if flag == "--db" && !path.trim().is_empty() => {
+            Ok(Some(Some(path)))
+        }
+        (Some(path), None, _) if !path.starts_with("--") && !path.trim().is_empty() => {
+            Ok(Some(Some(path)))
+        }
+        _ => Err("usage: zinc-gpui --serve [--db <library.sqlite>]".to_owned()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_headless_daemon(explicit_db: Option<String>) -> ! {
+    let Some(db_path) = resolve_default_db_path(explicit_db, false) else {
+        eprintln!("zinc-gpui --serve: no library found; pass --db <library.sqlite>");
+        std::process::exit(2);
+    };
+
+    let mut services = zn_services::ServicesManager::new();
+    services.set_is_daemon(true);
+
+    let cite_runtime = std::sync::Arc::new(zn_cite_runtime::CiteRuntime::new());
+    let _ = services.set_cite_runtime(cite_runtime);
+
+    let wake_db = db_path.clone();
+    services.set_on_dialog_wake(Some(std::sync::Arc::new(move || {
+        if let Ok(exe) = std::env::current_exe()
+            && let Err(err) = zn_services::wake_gui_for_dialog(&exe, Some(&wake_db))
+        {
+            eprintln!("zinc-gpui --serve: failed to wake GUI for dialog: {err}");
+        }
+    })));
+
+    let compat = zn_services::load_zotero_compat_settings();
+    if let Err(err) = services.start_with_compat(Some(db_path), compat) {
+        eprintln!("zinc-gpui --serve: failed to start background services: {err}");
+        std::process::exit(1);
+    }
+
+    while !services.handoff_requested() {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    services.stop_connector();
+    services.stop_db_watcher();
+    std::process::exit(0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn handoff_to_headless_daemon(state: &gpui::Entity<AppState>, db_path: &str, cx: &mut App) {
+    let trimmed = db_path.trim();
+    if trimmed.is_empty() || trimmed == ":memory:" {
+        return;
+    }
+    state.update(cx, |s, _| s.stop_services());
+    if let Ok(exe) = std::env::current_exe()
+        && let Err(err) = zn_services::spawn_headless_daemon(&exe, Some(trimmed))
+    {
+        log::warn!("zinc-gpui: failed to spawn headless daemon on close: {err}");
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -532,10 +618,31 @@ fn main() {
             }
         }
     }
+    // Headless background daemon: `zinc-gpui --serve [--db <path>]` serves Zotero connector,
+    // Better BibTeX, Local API, MCP, and Word Processor integration ports without GPUI/GPU
+    // initialization, waking the GUI on demand for interactive dialogs and exiting cleanly once
+    // a newly launched desktop Zinc requests port handoff.
+    match parse_serve_args(std::env::args().skip(1)) {
+        Ok(Some(explicit_db)) => run_headless_daemon(explicit_db),
+        Err(usage) => {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        }
+        Ok(None) => {}
+    }
+
     let prev_crash = telemetry::init_logging();
     let _exit_guard = telemetry::CleanExitGuard;
     telemetry::trace_mark("app_start", "");
     let launch = parse_args();
+    let is_automation = std::env::var("ZN_AUTOMATION").is_ok();
+
+    if !launch.demo
+        && !is_automation
+        && zn_services::request_daemon_handoff(zn_services::configured_api_port())
+    {
+        telemetry::trace_mark("daemon_handoff", "ok");
+    }
 
     gpui_platform::application()
         .with_assets(ZincAssets::discover())
@@ -549,12 +656,21 @@ fn main() {
             // Text-box keys now; the app's own shortcuts (with the person's changes) are bound
             // by `ZincApp::new` once the saved preferences are loaded, and again on every change.
             bind_text_input_keys(cx);
-            cx.on_action(|_: &Quit, cx| {
+            let explicit_quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let quit_flag_action = explicit_quit.clone();
+            cx.on_action(move |_: &Quit, cx| {
                 zn_ui_theme::hot_call(|| {
+                    quit_flag_action.store(true, std::sync::atomic::Ordering::SeqCst);
                     telemetry::mark_clean_exit();
                     cx.quit();
                 });
             });
+            let quit_flag_app = explicit_quit.clone();
+            cx.on_app_quit(move |_cx| {
+                quit_flag_app.store(true, std::sync::atomic::Ordering::SeqCst);
+                async {}
+            })
+            .detach();
 
             let resolved_db_path = resolve_default_db_path(launch.db_path.clone(), launch.demo);
             // No library configured (and no --demo): show the first-run page instead of
@@ -664,6 +780,32 @@ fn main() {
                 telemetry::trace_mark("window_frame_restored", &format!("{:?}", plan.state));
             }
 
+            let initial_tray = if launch.tray && !launch.demo && !is_automation {
+                let initial_status = zn_gpui_app::tray::TrayStatus {
+                    zotero_port_active: false,
+                    word_port_active: false,
+                    tooltip: zn_gpui_app::tray::format_tray_tooltip(false, false),
+                };
+                match zn_gpui_app::tray::SystemTrayHandle::start(initial_status) {
+                    Ok(handle) if handle.is_active() => Some(handle),
+                    Ok(mut handle) => {
+                        handle.stop();
+                        None
+                    }
+                    Err(err) => {
+                        log::debug!(
+                            "zinc-gpui --tray: system tray unavailable ({err}); opening window"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let started_in_tray = initial_tray.is_some() && !launch.focus_dialog;
+
+            let app_state_view = app_state.clone();
+            let explicit_quit_view = explicit_quit.clone();
             let window = cx
                 .open_window(
                     WindowOptions {
@@ -677,11 +819,20 @@ fn main() {
                         )),
                         window_decorations: Some(WindowDecorations::Server),
                         tabbing_identifier: Some("org.zinc.app.main".to_owned()),
-                        focus: true,
+                        focus: !started_in_tray,
                         show: true,
                         ..Default::default()
                     },
-                    |_window, cx| cx.new(|cx| ZincApp::new(app_state.clone(), cx)),
+                    move |_window, cx| {
+                        cx.new(|cx| {
+                            let mut app = ZincApp::new(app_state_view, cx);
+                            app.set_explicit_quit_flag(explicit_quit_view);
+                            if let Some(tray) = initial_tray {
+                                app.install_initial_tray(tray, true);
+                            }
+                            app
+                        })
+                    },
                 )
                 .expect("failed to open Zinc GPUI window");
             // The window's one "should close" handler also saves the window's frame, so the
@@ -710,16 +861,66 @@ fn main() {
                     .detach();
             });
 
-            // Closing the window saves a note edit still waiting for its save delay (quitting is
-            // covered by the item pane itself).
+            // Closing the window saves a note edit still waiting for its save delay, saves the
+            // window frame, and handles background-service handoff or minimize-to-tray (unless
+            // the user explicitly triggered Quit).
+            let state_close = app_state.clone();
+            let quit_flag_close = explicit_quit.clone();
+            let allow_background_handoff = !launch.demo && !is_automation;
             let _ = window.update(cx, |view, window, cx| {
                 let pane = view.item_pane().downgrade();
-                zn_ui_itempane::ItemPaneView::save_note_edits_before_window_closes_then(
-                    pane,
-                    window,
-                    cx,
-                    save_frame_on_close,
-                );
+                let app_view = cx.entity().downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    zn_ui_theme::hot_call(|| {
+                        let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
+                        save_frame_on_close(window, cx);
+
+                        if !allow_background_handoff
+                            || quit_flag_close.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            return true;
+                        }
+
+                        let (bg_mode, db_path) = {
+                            let st = state_close.read(cx);
+                            let mode = if st.has_pending_startup_work() {
+                                zn_services::load_zotero_compat_settings().background_mode
+                            } else {
+                                st.zotero_compat_settings().background_mode
+                            };
+                            (mode, st.db_path.clone())
+                        };
+
+                        let tray_active = app_view
+                            .upgrade()
+                            .is_some_and(|v| v.read(cx).has_active_tray());
+
+                        match bg_mode {
+                            zn_services::BackgroundServiceMode::HeadlessDaemon => {
+                                handoff_to_headless_daemon(&state_close, &db_path, cx);
+                                true
+                            }
+                            zn_services::BackgroundServiceMode::SystemTray => {
+                                if tray_active {
+                                    window.minimize_window();
+                                    false
+                                } else {
+                                    handoff_to_headless_daemon(&state_close, &db_path, cx);
+                                    true
+                                }
+                            }
+                            zn_services::BackgroundServiceMode::Off => {
+                                if tray_active {
+                                    window.minimize_window();
+                                    false
+                                } else {
+                                    true
+                                }
+                            }
+                        }
+                    })
+                });
+                view.poll_desktop_integrations(window, cx);
             });
 
             // Wire live `subsecond` hot-reload handler via an atomic generation counter
@@ -746,35 +947,49 @@ fn main() {
 
             // On Windows, `cx.activate(true)` is a no-op; explicitly activate + lift the HWND,
             // apply native DWM titlebar/border colors and `.ico` app icon.
-            let _ = window.update(cx, |view, window, cx| {
-                let fh = view.focus_handle(cx);
-                window.focus(&fh, cx);
-                window.activate_window();
-                cx.activate(true);
-            });
-            win_native::force_show_and_lift(false);
-            win_native::apply_window_icon();
-            sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
-
-            let win_handle = window;
-            cx.spawn(async move |cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(180))
-                    .await;
-                let _ = cx.update(|cx| {
-                    let _ = win_handle.update(cx, |_view, window, _cx| {
-                        window.activate_window();
-                    });
-                    win_native::force_show_and_lift(true);
-                    win_native::apply_window_icon();
-                    sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+            if started_in_tray {
+                let _ = window.update(cx, |_view, window, _cx| {
+                    window.minimize_window();
                 });
-            })
-            .detach();
+                win_native::apply_window_icon();
+                sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+            } else {
+                let _ = window.update(cx, |view, window, cx| {
+                    let fh = view.focus_handle(cx);
+                    window.focus(&fh, cx);
+                    window.activate_window();
+                    cx.activate(true);
+                });
+                win_native::force_show_and_lift(launch.focus_dialog);
+                win_native::apply_window_icon();
+                sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+
+                let focus_dialog = launch.focus_dialog;
+                let win_handle = window;
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(180))
+                        .await;
+                    let _ = cx.update(|cx| {
+                        let _ = win_handle.update(cx, |_view, window, cx| {
+                            window.activate_window();
+                            if focus_dialog {
+                                cx.activate(true);
+                            }
+                        });
+                        win_native::force_show_and_lift(true);
+                        win_native::apply_window_icon();
+                        sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+                    });
+                })
+                .detach();
+            }
 
             // Poll background startup hydration (fast 50ms cadence until complete) and
-            // steady-state Connector / MCP / Word reveal events (400ms).
+            // steady-state Connector / MCP / Word reveal events (400ms), plus system tray
+            // lifecycle / commands and incoming word-processor dialog window activation.
             let state_poll = app_state.clone();
+            let window_poll = window;
             cx.spawn(async move |cx| {
                 loop {
                     let fast = cx.update(|cx| state_poll.read(cx).has_pending_startup_work());
@@ -787,6 +1002,9 @@ fn main() {
                     let _ = cx.update(|cx| {
                         zn_ui_theme::hot_call(|| {
                             state_poll.update(cx, |st, cx| st.poll_service_events(cx));
+                            let _ = window_poll.update(cx, |view, window, cx| {
+                                view.poll_desktop_integrations(window, cx);
+                            });
                         });
                     });
                 }
@@ -972,5 +1190,36 @@ mod tests {
         assert_eq!(tb.title.as_ref().map(|s| s.as_ref()), Some("Zinc"));
         assert!(!tb.appears_transparent);
         assert!(tb.traffic_light_position.is_none());
+    }
+
+    #[test]
+    fn parse_serve_args_handles_optional_db_flag_and_positional_path() {
+        let to_vec = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_serve_args(to_vec(&[])), Ok(None));
+        assert_eq!(parse_serve_args(to_vec(&["--demo"])), Ok(None));
+        assert_eq!(parse_serve_args(to_vec(&["--serve"])), Ok(Some(None)));
+        assert_eq!(
+            parse_serve_args(to_vec(&["--serve", "--db", "/tmp/lib.sqlite"])),
+            Ok(Some(Some("/tmp/lib.sqlite".to_owned())))
+        );
+        assert_eq!(
+            parse_serve_args(to_vec(&["--serve", "/tmp/lib.sqlite"])),
+            Ok(Some(Some("/tmp/lib.sqlite".to_owned())))
+        );
+        assert!(parse_serve_args(to_vec(&["--serve", "--db"])).is_err());
+        assert!(parse_serve_args(to_vec(&["--serve", "--unknown"])).is_err());
+        assert!(parse_serve_args(to_vec(&["--serve", "/a.sqlite", "/b.sqlite"])).is_err());
+    }
+
+    #[test]
+    fn parse_args_recognizes_tray_and_focus_dialog_flags() {
+        let parsed = parse_args_from(
+            ["--tray", "--focus-dialog", "--db", "/tmp/zinc.sqlite"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        assert!(parsed.tray);
+        assert!(parsed.focus_dialog);
+        assert_eq!(parsed.db_path.as_deref(), Some("/tmp/zinc.sqlite"));
     }
 }

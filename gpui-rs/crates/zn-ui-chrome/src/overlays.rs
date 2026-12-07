@@ -23,6 +23,7 @@ use zn_ui_theme::{
 use crate::RemoveTagColorTarget;
 
 mod add_items_dialog;
+mod integration_dialog;
 mod trash_confirm_dialog;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_install;
@@ -121,6 +122,7 @@ pub struct OverlayHostView {
     #[cfg(not(target_arch = "wasm32"))]
     export_dialog: Option<(String, Entity<ExportFullDialog>)>,
     pub(crate) advanced_search: crate::advanced_search::AdvancedSearchState,
+    pub(crate) integration_dialog: integration_dialog::IntegrationDialogState,
     col_style_tab: String,
     selected_dup_group: usize,
     selected_dup_master: Option<String>,
@@ -353,6 +355,20 @@ impl OverlayHostView {
                             }
                             this.needs_input_focus = wants_input;
                         }
+                        Some(ActiveDialog::IntegrationDialog(pending_dlg)) => {
+                            let payload_json = pending_dlg.payload.to_string();
+                            let wants_focus =
+                                matches!(pending_dlg.kind.as_str(), "citation" | "prefs");
+                            this.integration_dialog.sync_from_dialog(
+                                &pending_dlg.id,
+                                &pending_dlg.secret,
+                                &pending_dlg.kind,
+                                &payload_json,
+                                &state_entity,
+                                cx,
+                            );
+                            this.needs_input_focus = wants_focus;
+                        }
                         _ => {
                             this.needs_input_focus = false;
                         }
@@ -426,14 +442,34 @@ impl OverlayHostView {
         )
         .detach();
 
+        let mut integration_dialog = integration_dialog::IntegrationDialogState::new(cx);
+        let initial_dialog = state.read(cx).open_dialog.clone();
+        let (last_dialog_tag, needs_input_focus) =
+            if let Some(ActiveDialog::IntegrationDialog(ref pending_dlg)) = initial_dialog {
+                let payload_json = pending_dlg.payload.to_string();
+                integration_dialog.sync_from_dialog(
+                    &pending_dlg.id,
+                    &pending_dlg.secret,
+                    &pending_dlg.kind,
+                    &payload_json,
+                    &state,
+                    cx,
+                );
+                let tag = initial_dialog.as_ref().map(dialog_identity_tag);
+                let focus = matches!(pending_dlg.kind.as_str(), "citation" | "prefs");
+                (tag, focus)
+            } else {
+                (None, false)
+            };
+
         Self {
             state,
             dialog_input,
             identifier_input,
             secondary_input,
             tertiary_input,
-            last_dialog_tag: None,
-            needs_input_focus: false,
+            last_dialog_tag,
+            needs_input_focus,
             identifier_resolving: false,
             new_item_type: "journalArticle".into(),
             import_format: "auto".into(),
@@ -443,6 +479,7 @@ impl OverlayHostView {
             #[cfg(not(target_arch = "wasm32"))]
             export_dialog: None,
             advanced_search: crate::advanced_search::AdvancedSearchState::default(),
+            integration_dialog,
             col_style_tab: "color".into(),
             selected_dup_group: 0,
             selected_dup_master: None,
@@ -472,6 +509,10 @@ impl OverlayHostView {
     pub(crate) fn close_dialog(&mut self, cx: &mut Context<Self>) {
         self.confirm_uninstall_plugin = None;
         self.state.update(cx, |st, cx| {
+            if let Some(ActiveDialog::IntegrationDialog(pending)) = st.open_dialog.clone() {
+                st.answer_integration_dialog(&pending.id, &pending.secret, None, cx);
+                return;
+            }
             st.open_dialog = None;
             cx.notify();
         });
@@ -789,6 +830,10 @@ impl OverlayHostView {
                     cx.notify();
                 });
             }
+            Some(ActiveDialog::IntegrationDialog(_)) => {
+                let state = self.state.clone();
+                self.integration_dialog.submit(&state, cx);
+            }
             _ => {}
         }
     }
@@ -859,6 +904,11 @@ impl OverlayHostView {
                 Some(ActiveDialog::AddByIdentifier)
             ) {
                 self.identifier_input.read(cx).focus_handle(cx)
+            } else if matches!(
+                self.state.read(cx).open_dialog,
+                Some(ActiveDialog::IntegrationDialog(_))
+            ) {
+                self.integration_dialog.focus_handle(cx)
             } else {
                 self.dialog_input.read(cx).focus_handle(cx)
             };
@@ -1490,6 +1540,11 @@ impl OverlayHostView {
             | ActiveDialog::FirstRun
             | ActiveDialog::PluginDialog { .. } => 520.,
             ActiveDialog::DuplicateMerge | ActiveDialog::PluginManager => 540.,
+            ActiveDialog::IntegrationDialog(pending) => match pending.kind.as_str() {
+                "citation" => 560.,
+                "prefs" => 540.,
+                _ => 520.,
+            },
             ActiveDialog::SavedSearchBuilder | ActiveDialog::EditSavedSearch { .. } => 600.,
             _ => 400.,
         };
@@ -1719,6 +1774,17 @@ impl OverlayHostView {
                     cx,
                 )
                 .into_any_element()
+            }
+            ActiveDialog::IntegrationDialog(pending) => {
+                let payload_json = pending.payload.to_string();
+                self.render_integration_dialog(
+                    &pending.id,
+                    &pending.secret,
+                    &pending.kind,
+                    &payload_json,
+                    theme,
+                    cx,
+                )
             }
         };
 
@@ -7121,6 +7187,9 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
             plugin_id, title, ..
         } => format!("plugin-dialog:{plugin_id}:{title}"),
         ActiveDialog::ConfirmBulkEdit { keys, .. } => format!("bulk-edit:{}", keys.join(",")),
+        ActiveDialog::IntegrationDialog(pending) => {
+            format!("integration-dialog:{}:{}", pending.kind, pending.id)
+        }
     }
 }
 

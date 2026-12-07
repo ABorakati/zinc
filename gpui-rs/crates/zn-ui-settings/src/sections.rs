@@ -867,6 +867,18 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["services", "importers", "connector", "ai", "mcp", "citations", "plugins"],
     },
     SettingMeta {
+        id: "integrations.zotero_port",
+        section: SectionId::Integrations,
+        group: Some("Zotero Compatibility"),
+        label: "Zotero port & background service",
+        description: Some("Let existing Zotero 10 plugins, LibreOffice, WordCraft, Obsidian, and browser connectors talk directly to Zinc — even when Zinc is closed."),
+        keywords: &[
+            "zotero", "port", "23119", "23116", "local api", "plugins",
+            "libreoffice", "wordcraft", "obsidian", "background", "daemon",
+            "tray", "login", "autostart", "closed",
+        ],
+    },
+    SettingMeta {
         id: "integrations.connectors",
         section: SectionId::Integrations,
         group: Some("Browser & Word Integrations"),
@@ -890,8 +902,8 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::Integrations,
         group: Some("Word Processors"),
         label: "Word Processor Add-in",
-        description: Some("Cite-while-you-write add-ins inserting Zotero-compatible citations into Word and LibreOffice."),
-        keywords: &["word", "microsoft word", "libreoffice", "plugin", "add-in", "cite"],
+        description: Some("Cite-while-you-write integrations inserting Zotero-compatible citations into Microsoft Word, LibreOffice, and WordCraft."),
+        keywords: &["word", "microsoft word", "libreoffice", "wordcraft", "plugin", "add-in", "cite", "23116"],
     },
     SettingMeta {
         id: "integrations.mcp",

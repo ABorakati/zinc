@@ -55,6 +55,7 @@ impl TestServer {
         let server = ConnectorServerHandle::start(ConnectorServerConfig {
             port: 0,
             fallback_ephemeral: true,
+            retry_preferred: false,
             db_path: Some(db_file.to_string_lossy().into_owned()),
         })
         .expect("start local server");

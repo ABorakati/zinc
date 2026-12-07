@@ -13,6 +13,7 @@ use crate::integration::{
 use serde_json::json;
 
 pub const ZOTERO_PORT: u16 = 23119;
+pub const ZOTERO_COMPAT_VERSION: &str = "10.0.0";
 
 // -----------------------------------------------------------------------------
 // Origin & gate policy (routes.ts)
@@ -142,7 +143,7 @@ const CORS_STATIC: &[(&str, &str)] = &[
     ),
     ("Access-Control-Max-Age", "600"),
     ("Vary", "Origin"),
-    ("X-Zotero-Version", "7.0.0"),
+    ("X-Zotero-Version", ZOTERO_COMPAT_VERSION),
 ];
 
 pub fn with_cors(mut res: ApiResponse, allowed_origin: Option<&str>) -> ApiResponse {
@@ -164,8 +165,10 @@ pub fn with_cors(mut res: ApiResponse, allowed_origin: Option<&str>) -> ApiRespo
 
 fn forbidden(why: &str) -> ApiResponse {
     let mut res = text_response(403, "text/plain; charset=utf-8", why);
-    res.headers
-        .insert("X-Zotero-Version".to_owned(), "7.0.0".to_owned());
+    res.headers.insert(
+        "X-Zotero-Version".to_owned(),
+        ZOTERO_COMPAT_VERSION.to_owned(),
+    );
     res
 }
 
@@ -512,7 +515,7 @@ mod tests {
         assert_eq!(r_forbid.status, 403);
         assert_eq!(
             r_forbid.headers.get("X-Zotero-Version").map(String::as_str),
-            Some("7.0.0")
+            Some(ZOTERO_COMPAT_VERSION)
         );
 
         // Extension OPTIONS preflight gets Access-Control-Allow-Origin

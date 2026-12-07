@@ -28,6 +28,8 @@ pub mod update_install;
 pub mod updater;
 #[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
 pub mod velopack_update;
+pub mod word_processor_server;
+pub mod zotero_compat;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -90,6 +92,16 @@ pub use updater::{
     is_newer, manifest_platform, meets_min_version, parse_version, sha256_hex,
     validate_manifest_shape, verify_manifest, verify_manifest_with,
 };
+pub use word_processor_server::{
+    DEFAULT_WORD_PROCESSOR_PORT, WordProcessorServerConfig, WordProcessorServerHandle,
+};
+pub use zotero_compat::{
+    BackgroundServiceMode, ZOTERO_COMPAT_SETTINGS_FILE, ZoteroCompatSettings, ZoteroPortState,
+    apply_start_at_login, apply_start_at_login_for_exe, classify_port_state,
+    load_zotero_compat_settings, load_zotero_compat_settings_in, request_daemon_handoff,
+    save_zotero_compat_settings, save_zotero_compat_settings_in, settings_file_path,
+    spawn_headless_daemon, wake_gui_for_dialog,
+};
 
 /// Unified service events drained by the GPUI event loop.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +136,17 @@ impl From<ConnectorEvent> for ServiceEvent {
     }
 }
 
+/// An interactive dialog requested by a connected word processor (Word, LibreOffice, WordCraft).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingIntegrationDialog {
+    pub id: String,
+    pub secret: String,
+    /// `"citation"`, `"prefs"`, or `"bibliography"`.
+    pub kind: String,
+    pub payload: Value,
+}
+
 /// Snapshot of background service runtime status for settings/status bar UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,14 +161,28 @@ pub struct ServicesStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_path: Option<String>,
     pub pending_events: usize,
+    #[serde(default)]
+    pub zotero_port_state: ZoteroPortState,
+    #[serde(default)]
+    pub word_processor_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_processor_port: Option<u16>,
+    #[serde(default)]
+    pub word_processor_port_state: ZoteroPortState,
+    #[serde(default)]
+    pub compat_settings: ZoteroCompatSettings,
 }
 
 /// Top-level coordinator owning Zinc's optional background local HTTP servers
-/// (`23119` connector + `23120` API), shared UI selection state, full-text batch worker state,
+/// (`23119` connector + `23120` API), Zotero Word Processor TCP server (`23116`),
+/// shared UI selection state, full-text batch worker state,
 /// sync conflict queue, and external DB file watcher.
 pub struct ServicesManager {
     connector: Option<ConnectorServerHandle>,
     api_server: Option<ConnectorServerHandle>,
+    word_processor: Option<WordProcessorServerHandle>,
+    compat_settings: ZoteroCompatSettings,
+    on_dialog_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     events: Arc<Mutex<Vec<ConnectorEvent>>>,
     ui_selection: Arc<UiSelectionState>,
     sessions: Arc<SessionManager>,
@@ -160,6 +197,9 @@ impl Default for ServicesManager {
         Self {
             connector: None,
             api_server: None,
+            word_processor: None,
+            compat_settings: ZoteroCompatSettings::default(),
+            on_dialog_wake: None,
             events: Arc::new(Mutex::new(Vec::new())),
             ui_selection: Arc::new(UiSelectionState::new()),
             sessions: Arc::new(SessionManager::new()),
@@ -210,12 +250,14 @@ impl ServicesManager {
         let bound_connector = self.start_connector(ConnectorServerConfig {
             port: connector_port,
             fallback_ephemeral: true,
+            retry_preferred: connector_port != 0,
             db_path: db_path.clone(),
         })?;
         let api_handle = ConnectorServerHandle::start_with_shared(
             ConnectorServerConfig {
                 port: api_port,
                 fallback_ephemeral: true,
+                retry_preferred: false,
                 db_path,
             },
             Arc::clone(&self.events),
@@ -227,17 +269,259 @@ impl ServicesManager {
         Ok((bound_connector, bound_api))
     }
 
-    /// Start the local HTTP servers on `23119` (connector) and `23120` (API / `ZN_PORT`),
-    /// auto-falling back to ephemeral ports if either preferred port is busy.
-    pub fn start_default(&mut self, db_path: Option<String>) -> Result<u16> {
+    /// Start the local HTTP & Word Processor servers honouring persisted [`ZoteroCompatSettings`].
+    pub fn start_with_compat(
+        &mut self,
+        db_path: Option<String>,
+        settings: ZoteroCompatSettings,
+    ) -> Result<u16> {
+        self.stop_connector();
+        self.compat_settings = settings.clone();
+        self.db_path = db_path.clone();
+        self.ui_selection
+            .set_zotero_local_api_enabled(settings.zotero_local_api_enabled);
+
+        if let Some(ref p) = db_path {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && trimmed != ":memory:" {
+                self.start_db_watcher(PathBuf::from(trimmed));
+            }
+        }
+
         let preferred_api = configured_api_port();
-        let (connector_port, _api_port) =
-            self.start_dual(DEFAULT_CONNECTOR_PORT, preferred_api, db_path)?;
-        Ok(connector_port)
+        let api_handle = ConnectorServerHandle::start_with_shared(
+            ConnectorServerConfig {
+                port: preferred_api,
+                fallback_ephemeral: true,
+                retry_preferred: false,
+                db_path: db_path.clone(),
+            },
+            Arc::clone(&self.events),
+            Arc::clone(&self.ui_selection),
+            Arc::clone(&self.sessions),
+        )?;
+        let bound_api = api_handle.port();
+        self.api_server = Some(api_handle);
+
+        let bound_connector = if settings.zotero_port_enabled {
+            match ConnectorServerHandle::start_with_shared(
+                ConnectorServerConfig {
+                    port: DEFAULT_CONNECTOR_PORT,
+                    fallback_ephemeral: true,
+                    retry_preferred: true,
+                    db_path: db_path.clone(),
+                },
+                Arc::clone(&self.events),
+                Arc::clone(&self.ui_selection),
+                Arc::clone(&self.sessions),
+            ) {
+                Ok(handle) => {
+                    let p = handle.port();
+                    self.connector = Some(handle);
+                    p
+                }
+                Err(e) => {
+                    log::warn!("zn-services: failed to start Zotero port 23119 listener: {e}");
+                    bound_api
+                }
+            }
+        } else {
+            bound_api
+        };
+
+        if settings.word_processor_port_enabled {
+            match WordProcessorServerHandle::start_with_shared(
+                WordProcessorServerConfig {
+                    port: DEFAULT_WORD_PROCESSOR_PORT,
+                    fallback_ephemeral: true,
+                    retry_preferred: true,
+                    db_path,
+                    on_dialog_wake: self.on_dialog_wake.clone(),
+                },
+                Arc::clone(&self.ui_selection),
+            ) {
+                Ok(handle) => {
+                    self.word_processor = Some(handle);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "zn-services: failed to start Word Processor port 23116 listener: {e}"
+                    );
+                }
+            }
+        }
+
+        Ok(bound_connector)
     }
 
-    /// Stop both local HTTP servers if running.
+    /// Start the local HTTP & Word Processor servers using the persisted Zotero compatibility settings.
+    pub fn start_default(&mut self, db_path: Option<String>) -> Result<u16> {
+        let settings = load_zotero_compat_settings();
+        self.start_with_compat(db_path, settings)
+    }
+
+    /// Apply updated [`ZoteroCompatSettings`] live without restarting the Zinc API server.
+    pub fn apply_zotero_compat_settings(&mut self, settings: ZoteroCompatSettings) {
+        self.compat_settings = settings.clone();
+        self.ui_selection
+            .set_zotero_local_api_enabled(settings.zotero_local_api_enabled);
+
+        // Toggle port 23119 connector listener live.
+        if settings.zotero_port_enabled {
+            if self.connector.is_none() {
+                match ConnectorServerHandle::start_with_shared(
+                    ConnectorServerConfig {
+                        port: DEFAULT_CONNECTOR_PORT,
+                        fallback_ephemeral: true,
+                        retry_preferred: true,
+                        db_path: self.db_path.clone(),
+                    },
+                    Arc::clone(&self.events),
+                    Arc::clone(&self.ui_selection),
+                    Arc::clone(&self.sessions),
+                ) {
+                    Ok(handle) => self.connector = Some(handle),
+                    Err(e) => log::warn!("zn-services: failed to start port 23119 listener: {e}"),
+                }
+            }
+        } else if let Some(mut handle) = self.connector.take() {
+            handle.stop();
+        }
+
+        // Toggle port 23116 word processor listener live.
+        if settings.word_processor_port_enabled {
+            if self.word_processor.is_none() {
+                match WordProcessorServerHandle::start_with_shared(
+                    WordProcessorServerConfig {
+                        port: DEFAULT_WORD_PROCESSOR_PORT,
+                        fallback_ephemeral: true,
+                        retry_preferred: true,
+                        db_path: self.db_path.clone(),
+                        on_dialog_wake: self.on_dialog_wake.clone(),
+                    },
+                    Arc::clone(&self.ui_selection),
+                ) {
+                    Ok(handle) => self.word_processor = Some(handle),
+                    Err(e) => log::warn!("zn-services: failed to start port 23116 listener: {e}"),
+                }
+            }
+        } else if let Some(mut handle) = self.word_processor.take() {
+            handle.stop();
+        }
+    }
+
+    /// Current persisted/active Zotero compatibility settings.
+    pub fn compat_settings(&self) -> &ZoteroCompatSettings {
+        &self.compat_settings
+    }
+
+    /// Mark whether this server instance is running as the headless `--serve` daemon.
+    pub fn set_is_daemon(&self, is_daemon: bool) {
+        self.ui_selection.set_is_daemon(is_daemon);
+    }
+
+    /// True once a newly launched desktop Zinc instance asked this headless daemon to hand off ports.
+    pub fn handoff_requested(&self) -> bool {
+        self.ui_selection.handoff_requested()
+    }
+
+    /// Optional callback invoked when a word processor requests an interactive dialog while headless.
+    pub fn set_on_dialog_wake(&mut self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.on_dialog_wake = cb;
+    }
+
+    /// Bound local Word Processor TCP port (`23116`), if running.
+    pub fn word_processor_port(&self) -> Option<u16> {
+        self.word_processor
+            .as_ref()
+            .map(WordProcessorServerHandle::port)
+    }
+
+    /// Poll for a pending interactive word-processor dialog (Citation Picker / Document Preferences)
+    /// directly in-process, marking the UI as alive for the integration state machine.
+    pub fn poll_pending_integration_dialog(&self) -> Option<PendingIntegrationDialog> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let slot = api_routes::integration::slot_for(&self.ui_selection);
+            let now = api_routes::integration::now_ms();
+            let mut shared = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = shared.state.poll_dialogs(now);
+            let d = shared.state.pending_dialog.as_ref()?;
+            let kind = match d.kind {
+                zn_zport::integration::DialogKind::Citation => "citation",
+                zn_zport::integration::DialogKind::DocPrefs => "prefs",
+                zn_zport::integration::DialogKind::Bibliography => "bibliography",
+            };
+            Some(PendingIntegrationDialog {
+                id: d.id.clone(),
+                secret: d.secret.clone(),
+                kind: kind.to_owned(),
+                payload: d.payload.clone(),
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
+    /// Answer (or cancel with `None`) a pending interactive word-processor dialog directly in-process.
+    pub fn answer_integration_dialog(
+        &self,
+        id: &str,
+        secret: &str,
+        result: Option<Value>,
+    ) -> std::result::Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let db = match self.db_path.as_deref() {
+                Some(p) if !p.trim().is_empty() && p != ":memory:" => {
+                    zn_db::db::rusqlite_backend::RusqliteBackend::open_library(p)
+                        .map_err(|e| e.to_string())?
+                }
+                _ => zn_db::db::rusqlite_backend::RusqliteBackend::open_library(":memory:")
+                    .map_err(|e| e.to_string())?,
+            };
+            let http = UreqHttpBackend::web();
+            let ctx = api_routes::RouteCtx {
+                db: &db,
+                db_path: self.db_path.as_deref(),
+                ui_selection: &self.ui_selection,
+                http: &http,
+            };
+            let fmt = api_routes::integration::AppFormatter::for_request(&ctx);
+            let slot = api_routes::integration::slot_for(&self.ui_selection);
+            let now = api_routes::integration::now_ms();
+            let mut shared = slot.lock().unwrap_or_else(|e| e.into_inner());
+            match shared
+                .state
+                .answer_dialog(&db, &fmt, id, secret, result, now)
+            {
+                Ok(next) => {
+                    if let Some(cmd) = next {
+                        shared.parked = Some(cmd);
+                    }
+                    Ok(())
+                }
+                Err((_code, body)) => Err(body
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed to answer integration dialog")
+                    .to_owned()),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (id, secret, result);
+            Err("integration dialogs are not supported on wasm32".to_owned())
+        }
+    }
+
+    /// Stop all local HTTP and Word Processor servers if running.
     pub fn stop_connector(&mut self) {
+        if let Some(mut handle) = self.word_processor.take() {
+            handle.stop();
+        }
         if let Some(mut handle) = self.api_server.take() {
             handle.stop();
         }
@@ -486,13 +770,39 @@ impl ServicesManager {
     pub fn status(&self) -> ServicesStatus {
         let pending_events = self.events.lock().map(|q| q.len()).unwrap_or(0);
         let api_port = self.api_port();
+        let connector_running = self
+            .connector
+            .as_ref()
+            .is_some_and(ConnectorServerHandle::is_running);
+        let api_running = self
+            .api_server
+            .as_ref()
+            .is_some_and(ConnectorServerHandle::is_running);
+        let connector_port = self.connector.as_ref().map(ConnectorServerHandle::port);
+        let zotero_port_state = classify_port_state(
+            self.compat_settings.zotero_port_enabled,
+            connector_running,
+            DEFAULT_CONNECTOR_PORT,
+            connector_port,
+        );
+        let word_processor_running = self
+            .word_processor
+            .as_ref()
+            .is_some_and(WordProcessorServerHandle::is_running);
+        let word_processor_port = self
+            .word_processor
+            .as_ref()
+            .map(WordProcessorServerHandle::port);
+        let word_processor_port_state = classify_port_state(
+            self.compat_settings.word_processor_port_enabled,
+            word_processor_running,
+            DEFAULT_WORD_PROCESSOR_PORT,
+            word_processor_port,
+        );
+
         match &self.connector {
             Some(handle) => ServicesStatus {
-                running: handle.is_running()
-                    || self
-                        .api_server
-                        .as_ref()
-                        .is_some_and(ConnectorServerHandle::is_running),
+                running: connector_running || api_running,
                 port: Some(handle.port()),
                 api_port,
                 base_url: Some(handle.base_url()),
@@ -501,17 +811,24 @@ impl ServicesManager {
                     .map(str::to_owned)
                     .or_else(|| self.db_path.clone()),
                 pending_events,
+                zotero_port_state,
+                word_processor_running,
+                word_processor_port,
+                word_processor_port_state,
+                compat_settings: self.compat_settings.clone(),
             },
             None => ServicesStatus {
-                running: self
-                    .api_server
-                    .as_ref()
-                    .is_some_and(ConnectorServerHandle::is_running),
-                port: None,
+                running: api_running,
+                port: api_port,
                 api_port,
                 base_url: self.api_base_url(),
                 db_path: self.db_path.clone(),
                 pending_events,
+                zotero_port_state,
+                word_processor_running,
+                word_processor_port,
+                word_processor_port_state,
+                compat_settings: self.compat_settings.clone(),
             },
         }
     }
@@ -674,6 +991,7 @@ mod tests {
             .start_connector(ConnectorServerConfig {
                 port: 0,
                 fallback_ephemeral: true,
+                retry_preferred: false,
                 db_path: None,
             })
             .expect("connector server should bind ephemeral port");
@@ -869,6 +1187,7 @@ mod tests {
             .start_connector(ConnectorServerConfig {
                 port: 0,
                 fallback_ephemeral: true,
+                retry_preferred: false,
                 db_path: None,
             })
             .expect("connector server should bind ephemeral port");

@@ -1,0 +1,2397 @@
+//! Zotero-compatible binary-framed TCP Word Processor Integration Server (`127.0.0.1:23116`).
+//!
+//! Speaks the local socket wire protocol used by both the official **LibreOffice Zotero extension**
+//! (`zotero-libreoffice-integration`) and **WordCraft** (`storytold/wordcraft` `crates/zotero`),
+//! bridging it directly onto Zinc's shared [`zn_zport::integration::IntegrationState`] and dialog
+//! queue (`crate::api_routes::integration::slot_for`).
+//!
+//! Wire framing:
+//! - 4-byte big-endian `txid` (`u32`)
+//! - 4-byte big-endian `len` (`u32`, max 32 MiB)
+//! - `len` bytes of UTF-8 JSON (or `ERR:<message>` on client RPC failure)
+//!
+//! Client opens a TCP connection to `127.0.0.1:23116` and sends an initial command frame with
+//! `txid == 0` (e.g. `{"command":"addEditCitation","templateVersion":1}`). The server then drives
+//! the transaction by sending RPC calls `["Method_name", [args...]]` with monotonically increasing
+//! `txid = 1, 2, 3, ...` until `Document_complete` finishes the session.
+
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread::{self, JoinHandle};
+
+use anyhow::Result;
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context;
+
+use crate::connector_server::UiSelectionState;
+
+/// Default loopback TCP port for Zotero's Word Processor Integration socket server
+/// (LibreOffice Zotero extension and WordCraft).
+pub const DEFAULT_WORD_PROCESSOR_PORT: u16 = 23116;
+
+/// Maximum permitted binary frame payload size (32 MiB).
+pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+/// Configuration for [`WordProcessorServerHandle::start_with_shared`].
+#[derive(Clone)]
+pub struct WordProcessorServerConfig {
+    /// Preferred loopback port (default: `23116`; pass `0` for an OS-assigned ephemeral port).
+    pub port: u16,
+    /// When `port != 0` is occupied (for example, Zotero is already running), bind `127.0.0.1:0`
+    /// instead of failing startup.
+    pub fallback_ephemeral: bool,
+    /// When `port != 0` was busy and the server fell back to an ephemeral port, retry binding
+    /// `127.0.0.1:<port>` every 500 ms until acquired or stopped.
+    pub retry_preferred: bool,
+    /// Optional SQLite database path. When `None` or `":memory:"`, uses an in-memory Zinc DB.
+    pub db_path: Option<String>,
+    /// Optional callback invoked once per pending dialog (e.g., to launch or focus the Zinc GUI
+    /// when running in headless background daemon mode).
+    pub on_dialog_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for WordProcessorServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WordProcessorServerConfig")
+            .field("port", &self.port)
+            .field("fallback_ephemeral", &self.fallback_ephemeral)
+            .field("retry_preferred", &self.retry_preferred)
+            .field("db_path", &self.db_path)
+            .field("has_on_dialog_wake", &self.on_dialog_wake.is_some())
+            .finish()
+    }
+}
+
+impl Default for WordProcessorServerConfig {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_WORD_PROCESSOR_PORT,
+            fallback_ephemeral: true,
+            retry_preferred: true,
+            db_path: None,
+            on_dialog_wake: None,
+        }
+    }
+}
+
+/// Running handle to Zinc's binary-framed TCP Word Processor Integration Server.
+///
+/// Dropping the handle signals shutdown and cleanly joins the listener and retry threads.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct WordProcessorServerHandle {
+    preferred_port: u16,
+    live_port: Arc<AtomicU16>,
+    db_path: Option<String>,
+    ui_selection: Arc<UiSelectionState>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    retry_thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WordProcessorServerHandle {
+    /// Start the TCP word-processor server with a fresh [`UiSelectionState`].
+    pub fn start(cfg: WordProcessorServerConfig) -> Result<Self> {
+        Self::start_with_shared(cfg, Arc::new(UiSelectionState::new()))
+    }
+
+    /// Start the TCP word-processor server sharing `ui_selection` (and therefore the same
+    /// integration transaction slot, dialog queue, and citation engine) with Zinc's HTTP servers.
+    pub fn start_with_shared(
+        cfg: WordProcessorServerConfig,
+        ui_selection: Arc<UiSelectionState>,
+    ) -> Result<Self> {
+        let preferred_port = cfg.port;
+        let listener = match std::net::TcpListener::bind(("127.0.0.1", cfg.port)) {
+            Ok(l) => l,
+            Err(primary_err) => {
+                if cfg.fallback_ephemeral && cfg.port != 0 {
+                    log::warn!(
+                        "zn-services(wp): port {} busy ({}); falling back to ephemeral loopback port",
+                        cfg.port,
+                        primary_err
+                    );
+                    std::net::TcpListener::bind(("127.0.0.1", 0)).context(
+                        "failed to bind fallback word-processor TCP listener on 127.0.0.1:0",
+                    )?
+                } else {
+                    return Err(anyhow::anyhow!(
+                        "failed to bind word-processor TCP listener on 127.0.0.1:{}: {}",
+                        cfg.port,
+                        primary_err
+                    ));
+                }
+            }
+        };
+
+        let bound_port = listener
+            .local_addr()
+            .context("failed to read bound word-processor TCP address")?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .context("failed to set word-processor TCP listener non-blocking")?;
+
+        let live_port = Arc::new(AtomicU16::new(bound_port));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let worker_stop = Arc::clone(&stop);
+        let worker_ui = Arc::clone(&ui_selection);
+        let worker_db_path = cfg.db_path.clone();
+        let worker_wake = cfg.on_dialog_wake.clone();
+
+        let thread = thread::Builder::new()
+            .name(format!("zn-wp-tcp-{bound_port}"))
+            .spawn(move || {
+                native_impl::run_accept_loop(
+                    listener,
+                    worker_stop,
+                    worker_ui,
+                    worker_db_path,
+                    worker_wake,
+                );
+            })
+            .context("failed to spawn zn-services word-processor TCP listener thread")?;
+
+        let retry_thread = if preferred_port != 0 && bound_port != preferred_port && cfg.retry_preferred
+        {
+            let retry_stop = Arc::clone(&stop);
+            let retry_live_port = Arc::clone(&live_port);
+            let retry_ui = Arc::clone(&ui_selection);
+            let retry_db_path = cfg.db_path.clone();
+            let retry_wake = cfg.on_dialog_wake.clone();
+            Some(
+                thread::Builder::new()
+                    .name(format!("zn-wp-tcp-retry-{preferred_port}"))
+                    .spawn(move || {
+                        native_impl::run_retry_preferred_loop(
+                            preferred_port,
+                            retry_live_port,
+                            retry_stop,
+                            retry_ui,
+                            retry_db_path,
+                            retry_wake,
+                        );
+                    })
+                    .context("failed to spawn zn-services word-processor port retry thread")?,
+            )
+        } else {
+            None
+        };
+
+        Ok(Self {
+            preferred_port,
+            live_port,
+            db_path: cfg.db_path,
+            ui_selection,
+            stop,
+            thread: Some(thread),
+            retry_thread,
+        })
+    }
+
+    /// Current live bound TCP port on `127.0.0.1` (updates atomically if the preferred port is
+    /// acquired later by the retry thread).
+    pub fn port(&self) -> u16 {
+        self.live_port.load(Ordering::Acquire)
+    }
+
+    /// Configured preferred port (`0` if an ephemeral port was requested).
+    pub fn preferred_port(&self) -> u16 {
+        self.preferred_port
+    }
+
+    /// True if currently bound to the preferred port (or if no fixed preferred port was requested).
+    pub fn is_on_preferred_port(&self) -> bool {
+        self.preferred_port == 0 || self.port() == self.preferred_port
+    }
+
+    /// Configured database path, if file-backed.
+    pub fn db_path(&self) -> Option<&str> {
+        self.db_path.as_deref()
+    }
+
+    /// Shared live UI selection state.
+    pub fn ui_selection(&self) -> &Arc<UiSelectionState> {
+        &self.ui_selection
+    }
+
+    /// True while the background listener has not been stopped.
+    pub fn is_running(&self) -> bool {
+        !self.stop.load(Ordering::Acquire)
+            && (self.thread.is_some() || self.retry_thread.is_some())
+    }
+
+    /// Signal the listener and retry threads to exit and join them cleanly.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.retry_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for WordProcessorServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Stub handle on `wasm32` where loopback TCP listeners are unavailable.
+#[cfg(target_arch = "wasm32")]
+pub struct WordProcessorServerHandle {
+    preferred_port: u16,
+    db_path: Option<String>,
+    ui_selection: Arc<UiSelectionState>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WordProcessorServerHandle {
+    pub fn start(_cfg: WordProcessorServerConfig) -> Result<Self> {
+        anyhow::bail!("local word-processor TCP server is not available on wasm32")
+    }
+
+    pub fn start_with_shared(
+        _cfg: WordProcessorServerConfig,
+        _ui_selection: Arc<UiSelectionState>,
+    ) -> Result<Self> {
+        anyhow::bail!("local word-processor TCP server is not available on wasm32")
+    }
+
+    pub fn port(&self) -> u16 {
+        0
+    }
+
+    pub fn preferred_port(&self) -> u16 {
+        self.preferred_port
+    }
+
+    pub fn is_on_preferred_port(&self) -> bool {
+        false
+    }
+
+    pub fn db_path(&self) -> Option<&str> {
+        self.db_path.as_deref()
+    }
+
+    pub fn ui_selection(&self) -> &Arc<UiSelectionState> {
+        &self.ui_selection
+    }
+
+    pub fn is_running(&self) -> bool {
+        false
+    }
+
+    pub fn stop(&mut self) {}
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WordProcessorServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native_impl {
+    use std::collections::HashMap;
+    use std::io::{self, ErrorKind, Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+    use zn_base::traits::SqlBackend;
+    use zn_connector::connector::handlers::DisabledHttpBackend;
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use zn_zport::integration::{
+        ClientCommand, FIELD_PREFIX, IntegrationFormatter, ParsedFieldCode, Run, StepOutput,
+        parse_field_code, runs_to_html,
+    };
+
+    use super::MAX_FRAME_BYTES;
+    use crate::api_routes::RouteCtx;
+    use crate::api_routes::integration::{AppFormatter, Shared, expire_dialog, now_ms, slot_for};
+    use crate::connector_server::UiSelectionState;
+
+    /// Protocol version advertised to `Application_getActiveDocument`.
+    const PROTOCOL_VERSION: i64 = 4;
+    /// Poll interval while waiting for the non-blocking accept loop.
+    const ACCEPT_POLL_MS: u64 = 20;
+    /// Poll interval while waiting for an interactive dialog answer.
+    const DIALOG_POLL_MS: u64 = 40;
+    /// Interval between attempts to acquire the preferred port when busy.
+    const PREFERRED_PORT_RETRY_MS: u64 = 500;
+    /// Slice sleep inside the retry wait so `stop()` returns promptly.
+    const RETRY_SLEEP_STEP_MS: u64 = 50;
+    /// Per-read socket timeout so blocked reads periodically re-check `stop`.
+    const SOCKET_READ_SLICE_MS: u64 = 200;
+    /// Timeout waiting for the initial `txid == 0` command frame after TCP connect.
+    const INITIAL_COMMAND_TIMEOUT_MS: u64 = 15_000;
+    /// Timeout waiting for the client's acknowledgement of `Document_complete`.
+    const COMPLETE_ACK_TIMEOUT_MS: u64 = 5_000;
+
+    /// Errors encountered while reading or writing binary-framed messages.
+    #[derive(Debug)]
+    pub(super) enum FrameError {
+        TooLarge(u32),
+        TruncatedHeader,
+        TruncatedPayload,
+        InvalidUtf8,
+        Stopped,
+        TimedOut,
+        Io(io::Error),
+    }
+
+    impl std::fmt::Display for FrameError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::TooLarge(len) => {
+                    write!(f, "frame length {len} exceeds maximum {MAX_FRAME_BYTES}")
+                }
+                Self::TruncatedHeader => write!(f, "truncated binary frame header"),
+                Self::TruncatedPayload => write!(f, "truncated binary frame payload"),
+                Self::InvalidUtf8 => write!(f, "binary frame payload is not valid UTF-8"),
+                Self::Stopped => write!(f, "server stopped while reading frame"),
+                Self::TimedOut => write!(f, "timed out waiting for frame"),
+                Self::Io(e) => write!(f, "frame I/O error: {e}"),
+            }
+        }
+    }
+
+    impl std::error::Error for FrameError {}
+
+    /// Encode one `(txid, payload)` frame into `[txid: u32 BE][len: u32 BE][payload]`.
+    pub(super) fn encode_frame(txid: u32, payload: &[u8]) -> Result<Vec<u8>, FrameError> {
+        if payload.len() > MAX_FRAME_BYTES {
+            return Err(FrameError::TooLarge(
+                u32::try_from(payload.len()).unwrap_or(u32::MAX),
+            ));
+        }
+        let len = payload.len() as u32;
+        let mut buf = Vec::with_capacity(8 + payload.len());
+        buf.extend_from_slice(&txid.to_be_bytes());
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(payload);
+        Ok(buf)
+    }
+
+    /// Write one `(txid, payload)` frame to `writer` and flush.
+    pub(super) fn write_frame<W: Write>(
+        writer: &mut W,
+        txid: u32,
+        payload: &str,
+    ) -> Result<(), FrameError> {
+        let encoded = encode_frame(txid, payload.as_bytes())?;
+        writer.write_all(&encoded).map_err(FrameError::Io)?;
+        writer.flush().map_err(FrameError::Io)?;
+        Ok(())
+    }
+
+    /// Read one binary frame from any `Read` stream (returns `Ok(None)` on clean EOF at frame
+    /// boundary). Checks `stop` and `deadline` whenever the underlying stream yields
+    /// `WouldBlock` or `TimedOut`.
+    pub(super) fn read_frame<R: Read>(
+        reader: &mut R,
+        stop: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<Option<(u32, String)>, FrameError> {
+        let mut header = [0u8; 8];
+        let mut read_so_far = 0usize;
+        while read_so_far < 8 {
+            if stop.load(Ordering::Relaxed) {
+                return Err(FrameError::Stopped);
+            }
+            match reader.read(&mut header[read_so_far..]) {
+                Ok(0) => {
+                    if read_so_far == 0 {
+                        return Ok(None);
+                    }
+                    return Err(FrameError::TruncatedHeader);
+                }
+                Ok(n) => read_so_far += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if stop.load(Ordering::Relaxed) {
+                        return Err(FrameError::Stopped);
+                    }
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Err(FrameError::TimedOut);
+                    }
+                }
+                Err(e) => return Err(FrameError::Io(e)),
+            }
+        }
+
+        let txid = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        if (len as usize) > MAX_FRAME_BYTES {
+            return Err(FrameError::TooLarge(len));
+        }
+
+        let mut payload = vec![0u8; len as usize];
+        let mut payload_read = 0usize;
+        while payload_read < payload.len() {
+            if stop.load(Ordering::Relaxed) {
+                return Err(FrameError::Stopped);
+            }
+            match reader.read(&mut payload[payload_read..]) {
+                Ok(0) => return Err(FrameError::TruncatedPayload),
+                Ok(n) => payload_read += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if stop.load(Ordering::Relaxed) {
+                        return Err(FrameError::Stopped);
+                    }
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Err(FrameError::TimedOut);
+                    }
+                }
+                Err(e) => return Err(FrameError::Io(e)),
+            }
+        }
+
+        let text = String::from_utf8(payload).map_err(|_| FrameError::InvalidUtf8)?;
+        Ok(Some((txid, text)))
+    }
+
+    /// Parse and normalize the client's initial `txid == 0` command payload.
+    ///
+    /// Accepts:
+    /// - Modern JSON object: `{"command": "addEditCitation", "templateVersion": 1}`
+    /// - JSON string: `"addEditCitation"`
+    /// - Legacy bare string: `addEditCitation`
+    ///
+    /// Normalizes `"setDocumentPreferences"` to `"setDocPrefs"` and validates against the
+    /// supported word-processor command set.
+    pub(super) fn parse_initial_command(payload: &str) -> Result<String, String> {
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            return Err("empty initial command payload".to_owned());
+        }
+
+        let raw_cmd = match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Object(obj)) => obj
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| "missing string \"command\" field in initial payload".to_owned())?,
+            Ok(Value::String(s)) => {
+                let s = s.trim();
+                if s.is_empty() {
+                    return Err("empty string command in initial payload".to_owned());
+                }
+                s.to_owned()
+            }
+            Ok(_) => {
+                return Err("initial command payload must be a JSON object or string".to_owned());
+            }
+            Err(_) => trimmed.to_owned(),
+        };
+
+        let normalized = match raw_cmd.as_str() {
+            "setDocumentPreferences" => "setDocPrefs",
+            other => other,
+        };
+
+        match normalized {
+            "addEditCitation"
+            | "addEditBibliography"
+            | "addNote"
+            | "refresh"
+            | "removeCodes"
+            | "setDocPrefs"
+            | "addCitation"
+            | "editCitation"
+            | "addBibliography"
+            | "editBibliography" => Ok(normalized.to_owned()),
+            other => Err(format!("unsupported word-processor command: {other}")),
+        }
+    }
+
+    /// Convert a JSON ID (`Number` or `String`) to its canonical string key for `zn_zport`.
+    pub(super) fn value_to_id_string(v: &Value) -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        }
+    }
+
+    /// Convert a string ID into an integer JSON `Value` if numeric, otherwise keep as string.
+    pub(super) fn id_value_from_str(s: &str) -> Value {
+        if let Ok(n) = s.parse::<i64>() {
+            Value::from(n)
+        } else {
+            Value::String(s.to_owned())
+        }
+    }
+
+    /// Strip optional `"ADDIN ZOTERO_"` or `"ZOTERO_"` prefix so `zn_zport::integration`
+    /// (which prepends `"ADDIN ZOTERO_"` before parsing) accepts field codes from any client.
+    pub(super) fn strip_zotero_field_prefix(code: &str) -> String {
+        let trimmed = code.trim();
+        if let Some(after_addin) = trimmed.strip_prefix("ADDIN") {
+            let after_ws = after_addin.trim_start();
+            if !after_ws.is_empty()
+                && after_ws.len() < after_addin.len()
+                && let Some(after_zotero) = after_ws.strip_prefix("ZOTERO_")
+            {
+                return after_zotero.to_owned();
+            }
+        }
+        if let Some(after_zotero) = trimmed.strip_prefix("ZOTERO_") {
+            return after_zotero.to_owned();
+        }
+        trimmed.to_owned()
+    }
+
+    /// Map `zn_zport`'s field type (`"Field"` default or empty) to LibreOffice/WordCraft's
+    /// `"ReferenceMark"` while preserving `"Bookmark"` and explicit types.
+    pub(super) fn wire_field_type(arg: Option<&Value>) -> String {
+        match arg.and_then(Value::as_str).map(str::trim) {
+            Some("Bookmark") => "Bookmark".to_owned(),
+            Some("ReferenceMark") | Some("Field") | Some("") | None => "ReferenceMark".to_owned(),
+            Some(other) => other.to_owned(),
+        }
+    }
+
+    /// Best-effort fallback text derived from a field's code when a client does not implement
+    /// `Field_getText`.
+    fn fallback_text_from_code(normalized_code: &str) -> String {
+        let full = format!("{FIELD_PREFIX}{normalized_code}");
+        match parse_field_code(&full) {
+            Some(ParsedFieldCode::Item(cite)) => cite.properties.plain_citation.unwrap_or_default(),
+            Some(ParsedFieldCode::Bibl(_)) => "{Bibliography}".to_owned(),
+            None => String::new(),
+        }
+    }
+
+    /// Convert a `Field.setText` text payload (HTML string or `Vec<Run>` array) into `(text, is_rich)`.
+    fn encode_field_text_payload(val: Option<&Value>, is_rich_hint: Option<bool>) -> (String, bool) {
+        match val {
+            Some(Value::String(s)) => (s.clone(), is_rich_hint.unwrap_or(true)),
+            Some(arr @ Value::Array(_)) => {
+                if let Ok(runs) = serde_json::from_value::<Vec<Run>>(arr.clone()) {
+                    (runs_to_html(&runs), true)
+                } else {
+                    (arr.to_string(), is_rich_hint.unwrap_or(false))
+                }
+            }
+            Some(Value::Null) | None => (String::new(), is_rich_hint.unwrap_or(false)),
+            Some(other) => (other.to_string(), is_rich_hint.unwrap_or(false)),
+        }
+    }
+
+    /// Per-connection translation state between `zn_zport::integration` (HTTP connector shape) and
+    /// Zotero's Port 23116 socket protocol (LibreOffice / WordCraft shape).
+    #[derive(Debug)]
+    pub(super) struct SessionWireState {
+        doc_id: Option<Value>,
+        field_ids: HashMap<String, Value>,
+        client_supports_get_text: bool,
+    }
+
+    impl Default for SessionWireState {
+        fn default() -> Self {
+            Self {
+                doc_id: None,
+                field_ids: HashMap::new(),
+                client_supports_get_text: true,
+            }
+        }
+    }
+
+    impl SessionWireState {
+        fn doc_id_value(&self, fallback_arg: Option<&Value>) -> Value {
+            if let Some(ref id) = self.doc_id {
+                return id.clone();
+            }
+            match fallback_arg {
+                Some(Value::Number(n)) => Value::Number(n.clone()),
+                Some(Value::String(s)) if !s.is_empty() => id_value_from_str(s),
+                Some(other) if !other.is_null() => other.clone(),
+                _ => Value::from(0),
+            }
+        }
+
+        fn field_id_value(&self, arg: Option<&Value>) -> Value {
+            match arg {
+                Some(Value::Number(n)) => Value::Number(n.clone()),
+                Some(Value::String(s)) => self
+                    .field_ids
+                    .get(s)
+                    .cloned()
+                    .unwrap_or_else(|| id_value_from_str(s)),
+                Some(other) => other.clone(),
+                None => Value::from(0),
+            }
+        }
+
+        fn remember_field_id(&mut self, raw: Value) -> String {
+            let key = value_to_id_string(&raw);
+            self.field_ids.insert(key.clone(), raw);
+            key
+        }
+
+        /// Translate a `zn_zport::integration::ClientCommand` into the Port 23116 RPC tuple
+        /// `["Method_Name", [args...]]`.
+        pub(super) fn encode_command(&self, cmd: &ClientCommand) -> (String, Vec<Value>) {
+            let method = cmd.command.replace('.', "_");
+            let args = &cmd.arguments;
+            let wire_args = match cmd.command.as_str() {
+                "Application.getActiveDocument" => vec![Value::from(PROTOCOL_VERSION)],
+                "Document.getDocumentData"
+                | "Document.activate"
+                | "Document.cleanup"
+                | "Document.complete" => {
+                    vec![self.doc_id_value(args.first())]
+                }
+                "Document.setDocumentData" => {
+                    let data_str = args
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    vec![self.doc_id_value(args.first()), Value::String(data_str)]
+                }
+                "Document.canInsertField"
+                | "Document.getFields"
+                | "Document.cursorInField" => {
+                    vec![
+                        self.doc_id_value(args.first()),
+                        Value::String(wire_field_type(args.get(1))),
+                    ]
+                }
+                "Document.insertField" => {
+                    let note_type = args.get(2).and_then(Value::as_i64).unwrap_or(0);
+                    vec![
+                        self.doc_id_value(args.first()),
+                        Value::String(wire_field_type(args.get(1))),
+                        Value::from(note_type),
+                    ]
+                }
+                "Document.insertText" => {
+                    let text = args
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    vec![self.doc_id_value(args.first()), Value::String(text)]
+                }
+                "Document.setBibliographyStyle" => {
+                    let first_line_indent = args.get(1).and_then(Value::as_i64).unwrap_or(0);
+                    let body_indent = args.get(2).and_then(Value::as_i64).unwrap_or(0);
+                    let line_spacing = args.get(3).and_then(Value::as_i64).unwrap_or(240);
+                    let entry_spacing = args.get(4).and_then(Value::as_i64).unwrap_or(240);
+                    let tab_stops = args
+                        .get(5)
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let tab_stops_count = args
+                        .get(6)
+                        .and_then(Value::as_i64)
+                        .unwrap_or(tab_stops.len() as i64);
+                    vec![
+                        self.doc_id_value(args.first()),
+                        Value::from(first_line_indent),
+                        Value::from(body_indent),
+                        Value::from(line_spacing),
+                        Value::from(entry_spacing),
+                        Value::Array(tab_stops),
+                        Value::from(tab_stops_count),
+                    ]
+                }
+                "Document.convert" => {
+                    let raw_ids = args
+                        .get(1)
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mapped_ids: Vec<Value> = raw_ids
+                        .iter()
+                        .map(|id| self.field_id_value(Some(id)))
+                        .collect();
+                    let count = args
+                        .get(4)
+                        .and_then(Value::as_i64)
+                        .unwrap_or(mapped_ids.len() as i64);
+                    let to_field_type = wire_field_type(args.get(2));
+                    let to_note_type = args
+                        .get(3)
+                        .cloned()
+                        .unwrap_or_else(|| Value::Array(Vec::new()));
+                    vec![
+                        self.doc_id_value(args.first()),
+                        Value::Array(mapped_ids),
+                        Value::String(to_field_type),
+                        to_note_type,
+                        Value::from(count),
+                    ]
+                }
+                "Document.displayAlert" => {
+                    let text = args
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let icon = args.get(2).and_then(Value::as_i64).unwrap_or(0);
+                    let buttons = args.get(3).and_then(Value::as_i64).unwrap_or(0);
+                    vec![
+                        self.doc_id_value(args.first()),
+                        Value::String(text),
+                        Value::from(icon),
+                        Value::from(buttons),
+                    ]
+                }
+                "Field.setCode" => {
+                    if args.len() >= 3 {
+                        let code = args[2].as_str().unwrap_or("").to_owned();
+                        vec![
+                            self.doc_id_value(args.first()),
+                            self.field_id_value(args.get(1)),
+                            Value::String(code),
+                        ]
+                    } else {
+                        let code = args
+                            .get(1)
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        vec![
+                            self.doc_id_value(None),
+                            self.field_id_value(args.first()),
+                            Value::String(code),
+                        ]
+                    }
+                }
+                "Field.setText" => {
+                    let (doc_id, field_id, text_val, is_rich_hint) = if args.len() >= 4 {
+                        (
+                            self.doc_id_value(args.first()),
+                            self.field_id_value(args.get(1)),
+                            args.get(2),
+                            args.get(3).and_then(Value::as_bool),
+                        )
+                    } else if args.len() == 3 && args[2].is_boolean() {
+                        (
+                            self.doc_id_value(None),
+                            self.field_id_value(args.first()),
+                            args.get(1),
+                            args[2].as_bool(),
+                        )
+                    } else if args.len() == 3 {
+                        (
+                            self.doc_id_value(args.first()),
+                            self.field_id_value(args.get(1)),
+                            args.get(2),
+                            None,
+                        )
+                    } else {
+                        (
+                            self.doc_id_value(None),
+                            self.field_id_value(args.first()),
+                            args.get(1),
+                            None,
+                        )
+                    };
+                    let (text, is_rich) = encode_field_text_payload(text_val, is_rich_hint);
+                    vec![doc_id, field_id, Value::String(text), Value::Bool(is_rich)]
+                }
+                "Field.getText" | "Field.delete" | "Field.removeCode" | "Field.select" => {
+                    if args.len() >= 2 {
+                        vec![
+                            self.doc_id_value(args.first()),
+                            self.field_id_value(args.get(1)),
+                        ]
+                    } else {
+                        vec![self.doc_id_value(None), self.field_id_value(args.first())]
+                    }
+                }
+                "Field.convert" => {
+                    if args.len() >= 4 {
+                        vec![
+                            self.doc_id_value(args.first()),
+                            self.field_id_value(args.get(1)),
+                            Value::String(wire_field_type(args.get(2))),
+                            args[3].clone(),
+                        ]
+                    } else if args.len() == 3 {
+                        vec![
+                            self.doc_id_value(None),
+                            self.field_id_value(args.first()),
+                            Value::String(wire_field_type(args.get(1))),
+                            args[2].clone(),
+                        ]
+                    } else {
+                        let mut out = vec![self.doc_id_value(args.first())];
+                        if let Some(fid) = args.get(1) {
+                            out.push(self.field_id_value(Some(fid)));
+                        }
+                        out
+                    }
+                }
+                other if other.starts_with("Field.") => {
+                    let mut out = Vec::with_capacity(args.len().max(2));
+                    if args.len() >= 2 {
+                        out.push(self.doc_id_value(args.first()));
+                        out.push(self.field_id_value(args.get(1)));
+                        out.extend_from_slice(&args[2..]);
+                    } else {
+                        out.push(self.doc_id_value(None));
+                        if let Some(fid) = args.first() {
+                            out.push(self.field_id_value(Some(fid)));
+                        }
+                    }
+                    out
+                }
+                other if other.starts_with("Document.") => {
+                    let mut out = Vec::with_capacity(args.len().max(1));
+                    out.push(self.doc_id_value(args.first()));
+                    if args.len() > 1 {
+                        out.extend_from_slice(&args[1..]);
+                    }
+                    out
+                }
+                _ => args.clone(),
+            };
+            (method, wire_args)
+        }
+
+        /// Query `Field_getText` on the client for a single field, falling back cleanly if the
+        /// client does not support `Field_getText`.
+        fn fetch_field_text(
+            &mut self,
+            raw_field_id: &Value,
+            normalized_code: &str,
+            stream: &mut TcpStream,
+            next_txid: &mut u32,
+            stop: &AtomicBool,
+            rpc_timeout: Duration,
+        ) -> Result<String, FrameError> {
+            if !self.client_supports_get_text {
+                return Ok(fallback_text_from_code(normalized_code));
+            }
+            let doc_id = self.doc_id_value(None);
+            let call = json!(["Field_getText", [doc_id, raw_field_id]]).to_string();
+            let txid = alloc_txid(next_txid);
+            write_frame(stream, txid, &call)?;
+            let deadline = Some(Instant::now() + rpc_timeout);
+            let Some((reply_txid, payload)) = read_frame(stream, stop, deadline)? else {
+                return Err(FrameError::TruncatedPayload);
+            };
+            if reply_txid != txid {
+                return Err(FrameError::Io(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("Field_getText txid mismatch: expected {txid}, got {reply_txid}"),
+                )));
+            }
+            if payload.starts_with("ERR:") {
+                self.client_supports_get_text = false;
+                return Ok(fallback_text_from_code(normalized_code));
+            }
+            match parse_reply_json(&payload) {
+                Value::String(s) => Ok(s),
+                Value::Null => {
+                    self.client_supports_get_text = false;
+                    Ok(fallback_text_from_code(normalized_code))
+                }
+                other => Ok(other.to_string()),
+            }
+        }
+
+        /// Translate a client RPC reply from Port 23116 shape into the JSON value expected by
+        /// `IntegrationState::respond`.
+        fn decode_reply(
+            &mut self,
+            cmd: &ClientCommand,
+            reply: Value,
+            stream: &mut TcpStream,
+            next_txid: &mut u32,
+            stop: &AtomicBool,
+            rpc_timeout: Duration,
+        ) -> Result<Value, FrameError> {
+            match cmd.command.as_str() {
+                "Application.getActiveDocument" => {
+                    let doc_id_val = match &reply {
+                        Value::Array(arr) if arr.len() >= 2 => arr[1].clone(),
+                        Value::Array(arr) if arr.len() == 1 => arr[0].clone(),
+                        Value::Object(obj) => obj
+                            .get("documentID")
+                            .cloned()
+                            .unwrap_or_else(|| Value::from(0)),
+                        other if !other.is_null() => other.clone(),
+                        _ => Value::from(0),
+                    };
+                    let doc_id_str = value_to_id_string(&doc_id_val);
+                    self.doc_id = Some(doc_id_val);
+                    Ok(json!({
+                        "documentID": doc_id_str,
+                        "outputFormat": "html",
+                        "supportedNotes": ["footnotes", "endnotes"],
+                        "supportsTextInsertion": true,
+                        "supportsCitationMerging": false,
+                        "processorName": "LibreOffice / WordCraft"
+                    }))
+                }
+                "Document.getDocumentData" => Ok(match reply {
+                    Value::String(s) => Value::String(s),
+                    Value::Null => Value::String(String::new()),
+                    other => Value::String(other.to_string()),
+                }),
+                "Document.getFields" => {
+                    let Some(arr) = reply.as_array() else {
+                        return Ok(Value::Array(Vec::new()));
+                    };
+                    if arr.is_empty() {
+                        return Ok(Value::Array(Vec::new()));
+                    }
+                    // Standard Port 23116 format: [ids_array, codes_array, notes_array]
+                    if let Some(ids) = arr[0].as_array() {
+                        let codes = arr.get(1).and_then(Value::as_array);
+                        let notes = arr.get(2).and_then(Value::as_array);
+                        let texts = arr.get(3).and_then(Value::as_array);
+                        let mut out = Vec::with_capacity(ids.len());
+                        for (i, raw_id) in ids.iter().enumerate() {
+                            let id_str = self.remember_field_id(raw_id.clone());
+                            let raw_code = codes
+                                .and_then(|c| c.get(i))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let code = strip_zotero_field_prefix(raw_code);
+                            let note_index = notes
+                                .and_then(|n| n.get(i))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let text = if let Some(t) =
+                                texts.and_then(|ts| ts.get(i)).and_then(Value::as_str)
+                            {
+                                t.to_owned()
+                            } else {
+                                self.fetch_field_text(
+                                    raw_id,
+                                    &code,
+                                    stream,
+                                    next_txid,
+                                    stop,
+                                    rpc_timeout,
+                                )?
+                            };
+                            out.push(json!({
+                                "id": id_str,
+                                "code": code,
+                                "text": text,
+                                "noteIndex": note_index,
+                                "adjacent": false
+                            }));
+                        }
+                        return Ok(Value::Array(out));
+                    }
+                    // Defensive fallback: array of field objects
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        if let Some(obj) = item.as_object() {
+                            let raw_id = obj.get("id").cloned().unwrap_or_else(|| Value::from(0));
+                            let id_str = self.remember_field_id(raw_id.clone());
+                            let raw_code = obj.get("code").and_then(Value::as_str).unwrap_or("");
+                            let code = strip_zotero_field_prefix(raw_code);
+                            let note_index =
+                                obj.get("noteIndex").and_then(Value::as_u64).unwrap_or(0);
+                            let text = if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                                t.to_owned()
+                            } else {
+                                self.fetch_field_text(
+                                    &raw_id,
+                                    &code,
+                                    stream,
+                                    next_txid,
+                                    stop,
+                                    rpc_timeout,
+                                )?
+                            };
+                            out.push(json!({
+                                "id": id_str,
+                                "code": code,
+                                "text": text,
+                                "noteIndex": note_index,
+                                "adjacent": obj.get("adjacent").cloned().unwrap_or(Value::Bool(false))
+                            }));
+                        }
+                    }
+                    Ok(Value::Array(out))
+                }
+                "Document.cursorInField" => {
+                    if reply.is_null() {
+                        return Ok(Value::Null);
+                    }
+                    if let Some(arr) = reply.as_array() {
+                        if arr.is_empty() {
+                            return Ok(Value::Null);
+                        }
+                        let raw_id = arr[0].clone();
+                        let id_str = self.remember_field_id(raw_id.clone());
+                        let raw_code = arr.get(1).and_then(Value::as_str).unwrap_or("");
+                        let code = strip_zotero_field_prefix(raw_code);
+                        let note_index = arr.get(2).and_then(Value::as_u64).unwrap_or(0);
+                        let text = if let Some(t) = arr.get(3).and_then(Value::as_str) {
+                            t.to_owned()
+                        } else {
+                            self.fetch_field_text(
+                                &raw_id,
+                                &code,
+                                stream,
+                                next_txid,
+                                stop,
+                                rpc_timeout,
+                            )?
+                        };
+                        return Ok(json!({
+                            "id": id_str,
+                            "code": code,
+                            "text": text,
+                            "noteIndex": note_index,
+                            "adjacent": false
+                        }));
+                    }
+                    if let Some(obj) = reply.as_object() {
+                        let raw_id = obj.get("id").cloned().unwrap_or_else(|| Value::from(0));
+                        let id_str = self.remember_field_id(raw_id.clone());
+                        let raw_code = obj.get("code").and_then(Value::as_str).unwrap_or("");
+                        let code = strip_zotero_field_prefix(raw_code);
+                        let note_index =
+                            obj.get("noteIndex").and_then(Value::as_u64).unwrap_or(0);
+                        let text = if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                            t.to_owned()
+                        } else {
+                            self.fetch_field_text(
+                                &raw_id,
+                                &code,
+                                stream,
+                                next_txid,
+                                stop,
+                                rpc_timeout,
+                            )?
+                        };
+                        return Ok(json!({
+                            "id": id_str,
+                            "code": code,
+                            "text": text,
+                            "noteIndex": note_index,
+                            "adjacent": obj.get("adjacent").cloned().unwrap_or(Value::Bool(false))
+                        }));
+                    }
+                    Ok(Value::Null)
+                }
+                "Document.insertField" => {
+                    let note_type = cmd.arguments.get(2).and_then(Value::as_i64).unwrap_or(0);
+                    if let Some(arr) = reply.as_array() {
+                        let raw_id = arr.first().cloned().unwrap_or_else(|| Value::from(0));
+                        let id_str = self.remember_field_id(raw_id);
+                        let raw_code = arr.get(1).and_then(Value::as_str).unwrap_or("");
+                        let code = strip_zotero_field_prefix(raw_code);
+                        let note_index = arr.get(2).and_then(Value::as_u64).unwrap_or(0);
+                        return Ok(json!({
+                            "id": id_str,
+                            "code": code,
+                            "text": "",
+                            "noteIndex": note_index,
+                            "noteType": note_type,
+                            "adjacent": false
+                        }));
+                    }
+                    if let Some(obj) = reply.as_object() {
+                        let raw_id = obj.get("id").cloned().unwrap_or_else(|| Value::from(0));
+                        let id_str = self.remember_field_id(raw_id);
+                        let raw_code = obj.get("code").and_then(Value::as_str).unwrap_or("");
+                        let code = strip_zotero_field_prefix(raw_code);
+                        let note_index =
+                            obj.get("noteIndex").and_then(Value::as_u64).unwrap_or(0);
+                        let text = obj
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        return Ok(json!({
+                            "id": id_str,
+                            "code": code,
+                            "text": text,
+                            "noteIndex": note_index,
+                            "noteType": note_type,
+                            "adjacent": false
+                        }));
+                    }
+                    let id_str = self.remember_field_id(reply);
+                    Ok(json!({
+                        "id": id_str,
+                        "code": "",
+                        "text": "",
+                        "noteIndex": 0,
+                        "noteType": note_type,
+                        "adjacent": false
+                    }))
+                }
+                _ => Ok(reply),
+            }
+        }
+    }
+
+    fn alloc_txid(counter: &mut u32) -> u32 {
+        let txid = *counter;
+        *counter = counter.checked_add(1).unwrap_or(1);
+        txid
+    }
+
+    fn parse_reply_json(payload: &str) -> Value {
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            return Value::Null;
+        }
+        serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(payload.to_owned()))
+    }
+
+    fn open_server_db(db_path: Option<&str>) -> Option<RusqliteBackend> {
+        match db_path {
+            Some(path) if !path.trim().is_empty() && path != ":memory:" => {
+                match RusqliteBackend::open_library(path) {
+                    Ok(db) => Some(db),
+                    Err(e) => {
+                        log::error!(
+                            "zn-services(wp): failed to open SQLite library at {path}: {e}"
+                        );
+                        RusqliteBackend::open_library(":memory:").ok()
+                    }
+                }
+            }
+            _ => RusqliteBackend::open_library(":memory:").ok(),
+        }
+    }
+
+    /// Expire an abandoned transaction cleanly without altering `last_poll_ms`, so a broken TCP
+    /// client never leaves the shared integration slot stuck in progress.
+    fn abort_active_transaction(slot: &Mutex<Shared>) {
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = &mut *guard;
+        if shared.state.in_progress() || shared.state.pending_dialog.is_some() {
+            let max_window = shared
+                .state
+                .options
+                .client_answer_timeout_ms
+                .max(shared.state.options.dialog_timeout_ms);
+            let far_future = now_ms().saturating_add(max_window).saturating_add(1);
+            shared.state.tick_timeouts(far_future);
+        }
+        shared.parked = None;
+    }
+
+    /// Poll `slot` every [`DIALOG_POLL_MS`] until the open dialog is answered (yielding the next
+    /// [`ClientCommand`] in `shared.parked`), cancelled/expired, or the server stops.
+    ///
+    /// Invokes `on_dialog_wake` once for each distinct pending dialog ID.
+    fn wait_for_dialog_answer(
+        slot: &Mutex<Shared>,
+        db: &dyn SqlBackend,
+        fmt: &dyn IntegrationFormatter,
+        stop: &AtomicBool,
+        initial_dialog_id: &str,
+        on_dialog_wake: Option<&Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<ClientCommand> {
+        let mut last_woken_id = initial_dialog_id.to_owned();
+        if let Some(wake) = on_dialog_wake {
+            wake();
+        }
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let newly_opened = {
+                let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                let shared = &mut *guard;
+                let now = now_ms();
+                expire_dialog(shared, db, fmt, now);
+                shared.state.tick_timeouts(now);
+                if let Some(cmd) = shared.parked.take() {
+                    return Some(cmd);
+                }
+                match &shared.state.pending_dialog {
+                    Some(dlg) if dlg.id != last_woken_id => Some(dlg.id.clone()),
+                    Some(_) => None,
+                    None => return None,
+                }
+            };
+            if let Some(new_id) = newly_opened {
+                last_woken_id = new_id;
+                if let Some(wake) = on_dialog_wake {
+                    wake();
+                }
+            }
+            thread::sleep(Duration::from_millis(DIALOG_POLL_MS));
+        }
+    }
+
+    /// Drive one client TCP connection from its initial `txid == 0` command through
+    /// `Document_complete`.
+    fn handle_connection(
+        mut stream: TcpStream,
+        db: &RusqliteBackend,
+        db_path: Option<&str>,
+        ui_selection: &Arc<UiSelectionState>,
+        stop: &AtomicBool,
+        on_dialog_wake: Option<&Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(SOCKET_READ_SLICE_MS)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+        let init_deadline = Some(Instant::now() + Duration::from_millis(INITIAL_COMMAND_TIMEOUT_MS));
+        let (init_txid, init_payload) = match read_frame(&mut stream, stop, init_deadline) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return,
+            Err(e) => {
+                log::debug!("zn-services(wp): failed reading initial command frame: {e}");
+                return;
+            }
+        };
+        if init_txid != 0 {
+            log::warn!(
+                "zn-services(wp): expected initial command frame with txid 0, got {init_txid}"
+            );
+            return;
+        }
+        let command = match parse_initial_command(&init_payload) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                log::warn!("zn-services(wp): invalid initial command: {err}");
+                return;
+            }
+        };
+
+        let http = DisabledHttpBackend;
+        let route_ctx = RouteCtx {
+            db,
+            db_path,
+            ui_selection,
+            http: &http,
+        };
+        let fmt = AppFormatter::for_request(&route_ctx);
+        let slot = slot_for(ui_selection);
+
+        let (mut current_cmd, rpc_timeout) = {
+            let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let shared = &mut *guard;
+            let now = now_ms();
+            expire_dialog(shared, db, &fmt, now);
+            shared.state.tick_timeouts(now);
+            let timeout_ms = shared
+                .state
+                .options
+                .client_answer_timeout_ms
+                .max(1_000) as u64;
+            match shared.state.exec_command(&command, now) {
+                Ok(cmd) => {
+                    shared.parked = None;
+                    (cmd, Duration::from_millis(timeout_ms))
+                }
+                Err((status, msg)) => {
+                    log::warn!(
+                        "zn-services(wp): exec_command({command}) rejected ({status}): {msg}"
+                    );
+                    return;
+                }
+            }
+        };
+
+        let mut wire = SessionWireState::default();
+        let mut next_txid: u32 = 1;
+        let mut completed_cleanly = false;
+
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let is_complete = current_cmd.command == "Document.complete";
+            let (method, args) = wire.encode_command(&current_cmd);
+            let txid = alloc_txid(&mut next_txid);
+            let payload = json!([method, args]).to_string();
+
+            if let Err(e) = write_frame(&mut stream, txid, &payload) {
+                log::debug!("zn-services(wp): write_frame({method}) failed: {e}");
+                break;
+            }
+
+            if is_complete {
+                // Wait briefly for the client's reply to Document_complete, tolerating immediate
+                // EOF if the client closes its socket right after receiving Document_complete.
+                let ack_deadline =
+                    Some(Instant::now() + Duration::from_millis(COMPLETE_ACK_TIMEOUT_MS));
+                let _ = read_frame(&mut stream, stop, ack_deadline);
+                completed_cleanly = true;
+                break;
+            }
+
+            let deadline = Some(Instant::now() + rpc_timeout);
+            let (reply_txid, reply_payload) = match read_frame(&mut stream, stop, deadline) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => {
+                    log::debug!("zn-services(wp): client closed connection waiting for {method}");
+                    break;
+                }
+                Err(e) => {
+                    log::debug!("zn-services(wp): read_frame({method}) failed: {e}");
+                    break;
+                }
+            };
+
+            if reply_txid != txid {
+                log::warn!(
+                    "zn-services(wp): txid mismatch for {method}: expected {txid}, got {reply_txid}"
+                );
+                break;
+            }
+
+            let translated_answer = if let Some(err_msg) = reply_payload.strip_prefix("ERR:") {
+                let err_msg = err_msg.trim();
+                if matches!(
+                    current_cmd.command.as_str(),
+                    "Document.cleanup" | "Document.activate"
+                ) {
+                    log::debug!(
+                        "zn-services(wp): ignoring non-fatal client error on {}: {err_msg}",
+                        current_cmd.command
+                    );
+                    Value::Null
+                } else {
+                    json!({
+                        "error": "WordProcessorError",
+                        "message": err_msg
+                    })
+                }
+            } else {
+                let parsed = parse_reply_json(&reply_payload);
+                match wire.decode_reply(
+                    &current_cmd,
+                    parsed,
+                    &mut stream,
+                    &mut next_txid,
+                    stop,
+                    rpc_timeout,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::debug!("zn-services(wp): decode_reply({method}) failed: {e}");
+                        break;
+                    }
+                }
+            };
+
+            let step = {
+                let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                let shared = &mut *guard;
+                let now = now_ms();
+                expire_dialog(shared, db, &fmt, now);
+                shared.state.tick_timeouts(now);
+                shared.state.respond(db, &fmt, None, translated_answer, now)
+            };
+
+            match step {
+                Ok(StepOutput::ClientCommand(next)) => {
+                    current_cmd = next;
+                }
+                Ok(StepOutput::WaitingForDialog(dlg)) => {
+                    match wait_for_dialog_answer(
+                        &slot,
+                        db,
+                        &fmt,
+                        stop,
+                        &dlg.id,
+                        on_dialog_wake,
+                    ) {
+                        Some(next) => current_cmd = next,
+                        None => break,
+                    }
+                }
+                Ok(StepOutput::Completed) => {
+                    completed_cleanly = true;
+                    break;
+                }
+                Err((status, msg)) => {
+                    log::warn!("zn-services(wp): IntegrationState::respond failed ({status}): {msg}");
+                    break;
+                }
+            }
+        }
+
+        if !completed_cleanly {
+            abort_active_transaction(&slot);
+        }
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    pub(super) fn run_accept_loop(
+        listener: TcpListener,
+        stop: Arc<AtomicBool>,
+        ui_selection: Arc<UiSelectionState>,
+        db_path: Option<String>,
+        on_dialog_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        let Some(db) = open_server_db(db_path.as_deref()) else {
+            log::error!(
+                "zn-services(wp): unable to initialize SQLite backend for word-processor TCP server"
+            );
+            return;
+        };
+
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _peer)) => {
+                    handle_connection(
+                        stream,
+                        &db,
+                        db_path.as_deref(),
+                        &ui_selection,
+                        &stop,
+                        on_dialog_wake.as_ref(),
+                    );
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(ACCEPT_POLL_MS));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if !stop.load(Ordering::Relaxed) {
+                        log::debug!("zn-services(wp): TCP accept loop ended: {e}");
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn run_retry_preferred_loop(
+        preferred_port: u16,
+        live_port: Arc<AtomicU16>,
+        stop: Arc<AtomicBool>,
+        ui_selection: Arc<UiSelectionState>,
+        db_path: Option<String>,
+        on_dialog_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        let steps = (PREFERRED_PORT_RETRY_MS / RETRY_SLEEP_STEP_MS).max(1);
+        while !stop.load(Ordering::Relaxed) {
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", preferred_port))
+                && listener.set_nonblocking(true).is_ok()
+            {
+                live_port.store(preferred_port, Ordering::Release);
+                log::info!(
+                    "zn-services(wp): acquired preferred word-processor port {preferred_port}"
+                );
+                run_accept_loop(listener, stop, ui_selection, db_path, on_dialog_wake);
+                return;
+            }
+            for _ in 0..steps {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(RETRY_SLEEP_STEP_MS));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::io::Cursor;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+        use super::*;
+        use super::super::{
+            DEFAULT_WORD_PROCESSOR_PORT, WordProcessorServerConfig, WordProcessorServerHandle,
+        };
+        use zn_db::db::items::{CreateItemOptions, create_item};
+        use zn_zport::integration::{
+            DialogKind, build_prefs_xml, default_prefs, html_to_runs, runs_to_plain,
+        };
+
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        struct TempLibrary {
+            dir: PathBuf,
+            db_path: String,
+        }
+
+        impl TempLibrary {
+            fn new(tag: &str) -> Self {
+                let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!(
+                    "zn-wp-srv-{tag}-{}-{n}",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&dir).expect("create temp dir");
+                let db_file = dir.join("library.sqlite");
+                let db_path = db_file.to_string_lossy().into_owned();
+                let db = RusqliteBackend::open_library(&db_path).expect("open temp library");
+                create_item(
+                    &db,
+                    json!({
+                        "itemType": "journalArticle",
+                        "title": "Deep learning for radiology",
+                        "creators": [{ "creatorType": "author", "firstName": "Jane", "lastName": "Smith" }],
+                        "date": "2020"
+                    })
+                    .as_object()
+                    .unwrap(),
+                    None,
+                    CreateItemOptions {
+                        key: Some("AAAAAAA1".to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .expect("create item AAAAAAA1");
+                create_item(
+                    &db,
+                    json!({
+                        "itemType": "book",
+                        "title": "Surgical anatomy",
+                        "creators": [{ "creatorType": "author", "firstName": "John", "lastName": "Doe" }],
+                        "date": "2021"
+                    })
+                    .as_object()
+                    .unwrap(),
+                    None,
+                    CreateItemOptions {
+                        key: Some("BBBBBBB2".to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .expect("create item BBBBBBB2");
+                drop(db);
+                Self { dir, db_path }
+            }
+        }
+
+        impl Drop for TempLibrary {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        fn ui_with_vancouver() -> Arc<UiSelectionState> {
+            let ui = Arc::new(UiSelectionState::new());
+            ui.bbt_hints
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .quick_copy_style = "vancouver".to_owned();
+            ui
+        }
+
+        fn vancouver_refmark_doc(has_bib: bool) -> String {
+            let mut prefs = default_prefs("vancouver", "en-US");
+            prefs.field_type = "ReferenceMark".to_owned();
+            prefs.has_bibliography = has_bib;
+            prefs.bibliography_style_has_been_set = false;
+            build_prefs_xml(&prefs, None)
+        }
+
+        // ---------------------------------------------------------------------
+        // Unit tests: framing, command parsing, wire translation
+        // ---------------------------------------------------------------------
+
+        #[test]
+        fn frame_encode_decode_roundtrip() {
+            let stop = AtomicBool::new(false);
+            let mut wire = Vec::new();
+            wire.extend_from_slice(
+                &encode_frame(0, br#"{"command":"addEditCitation","templateVersion":1}"#).unwrap(),
+            );
+            wire.extend_from_slice(
+                &encode_frame(1, "[\"Field_setText\",[1,2,\"Müller — naïve\",true]]".as_bytes())
+                    .unwrap(),
+            );
+            wire.extend_from_slice(&encode_frame(2, b"").unwrap());
+
+            let mut cur = Cursor::new(wire);
+            assert_eq!(
+                read_frame(&mut cur, &stop, None).unwrap(),
+                Some((
+                    0,
+                    r#"{"command":"addEditCitation","templateVersion":1}"#.to_owned()
+                ))
+            );
+            assert_eq!(
+                read_frame(&mut cur, &stop, None).unwrap(),
+                Some((
+                    1,
+                    "[\"Field_setText\",[1,2,\"Müller — naïve\",true]]".to_owned()
+                ))
+            );
+            assert_eq!(
+                read_frame(&mut cur, &stop, None).unwrap(),
+                Some((2, String::new()))
+            );
+            // Clean EOF at frame boundary
+            assert_eq!(read_frame(&mut cur, &stop, None).unwrap(), None);
+        }
+
+        #[test]
+        fn frame_rejects_oversized_and_truncated_frames() {
+            let stop = AtomicBool::new(false);
+
+            // Oversized frame declared in header (> 32 MiB)
+            let mut huge_hdr = Vec::new();
+            huge_hdr.extend_from_slice(&1u32.to_be_bytes());
+            huge_hdr.extend_from_slice(&((MAX_FRAME_BYTES as u32) + 1).to_be_bytes());
+            let mut cur = Cursor::new(huge_hdr);
+            assert!(matches!(
+                read_frame(&mut cur, &stop, None),
+                Err(FrameError::TooLarge(n)) if n == (MAX_FRAME_BYTES as u32) + 1
+            ));
+
+            // Truncated header (3 bytes)
+            let mut cur = Cursor::new(vec![0u8, 0, 1]);
+            assert!(matches!(
+                read_frame(&mut cur, &stop, None),
+                Err(FrameError::TruncatedHeader)
+            ));
+
+            // Truncated payload (declares 10 bytes, only 4 available)
+            let mut trunc_body = Vec::new();
+            trunc_body.extend_from_slice(&7u32.to_be_bytes());
+            trunc_body.extend_from_slice(&10u32.to_be_bytes());
+            trunc_body.extend_from_slice(b"abcd");
+            let mut cur = Cursor::new(trunc_body);
+            assert!(matches!(
+                read_frame(&mut cur, &stop, None),
+                Err(FrameError::TruncatedPayload)
+            ));
+
+            // Invalid UTF-8 payload
+            let mut bad_utf8 = Vec::new();
+            bad_utf8.extend_from_slice(&2u32.to_be_bytes());
+            bad_utf8.extend_from_slice(&2u32.to_be_bytes());
+            bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+            let mut cur = Cursor::new(bad_utf8);
+            assert!(matches!(
+                read_frame(&mut cur, &stop, None),
+                Err(FrameError::InvalidUtf8)
+            ));
+        }
+
+        #[test]
+        fn initial_command_parsing_modern_alias_and_legacy() {
+            assert_eq!(
+                parse_initial_command(r#"{"command": "addEditCitation", "templateVersion": 1}"#)
+                    .unwrap(),
+                "addEditCitation"
+            );
+            assert_eq!(
+                parse_initial_command(
+                    r#"{"command": "setDocumentPreferences", "templateVersion": 1}"#
+                )
+                .unwrap(),
+                "setDocPrefs"
+            );
+            assert_eq!(
+                parse_initial_command(r#""addEditBibliography""#).unwrap(),
+                "addEditBibliography"
+            );
+            assert_eq!(
+                parse_initial_command("  refresh  ").unwrap(),
+                "refresh"
+            );
+            assert_eq!(
+                parse_initial_command("setDocumentPreferences").unwrap(),
+                "setDocPrefs"
+            );
+            for cmd in [
+                "addEditCitation",
+                "addEditBibliography",
+                "addNote",
+                "refresh",
+                "removeCodes",
+                "setDocPrefs",
+                "addCitation",
+                "editCitation",
+                "addBibliography",
+                "editBibliography",
+            ] {
+                assert_eq!(parse_initial_command(cmd).unwrap(), cmd);
+            }
+            assert!(parse_initial_command(r#"{"command":"unknownCommand"}"#).is_err());
+            assert!(parse_initial_command("   ").is_err());
+        }
+
+        #[test]
+        fn wire_translation_shapes_and_prefixes() {
+            assert_eq!(
+                strip_zotero_field_prefix("ADDIN ZOTERO_ITEM CSL_CITATION {}"),
+                "ITEM CSL_CITATION {}"
+            );
+            assert_eq!(
+                strip_zotero_field_prefix("ZOTERO_ITEM CSL_CITATION {}"),
+                "ITEM CSL_CITATION {}"
+            );
+            assert_eq!(
+                strip_zotero_field_prefix("ITEM CSL_CITATION {}"),
+                "ITEM CSL_CITATION {}"
+            );
+            assert_eq!(
+                strip_zotero_field_prefix("ZOTERO_BIBL {} CSL_BIBLIOGRAPHY"),
+                "BIBL {} CSL_BIBLIOGRAPHY"
+            );
+
+            let mut wire = SessionWireState::default();
+            wire.doc_id = Some(Value::from(1));
+            wire.remember_field_id(Value::from(42));
+            wire.remember_field_id(Value::from(43));
+
+            let (m, a) = wire.encode_command(&ClientCommand {
+                command: "Application.getActiveDocument".to_owned(),
+                arguments: Vec::new(),
+            });
+            assert_eq!(m, "Application_getActiveDocument");
+            assert_eq!(a, vec![json!(4)]);
+
+            // Field.setText with a Run array -> converts to HTML string + is_rich = true
+            let runs_val = serde_json::to_value(vec![
+                Run {
+                    t: "italic".to_owned(),
+                    i: Some(1),
+                    ..Default::default()
+                },
+                Run {
+                    t: " plain".to_owned(),
+                    ..Default::default()
+                },
+            ])
+            .unwrap();
+            let (m, a) = wire.encode_command(&ClientCommand {
+                command: "Field.setText".to_owned(),
+                arguments: vec![json!("1"), json!("42"), runs_val, json!(false)],
+            });
+            assert_eq!(m, "Field_setText");
+            assert_eq!(a, vec![json!(1), json!(42), json!("<i>italic</i> plain"), json!(true)]);
+
+            // Document.convert adds count as 5th argument and maps field IDs to integers
+            let (m, a) = wire.encode_command(&ClientCommand {
+                command: "Document.convert".to_owned(),
+                arguments: vec![
+                    json!("1"),
+                    json!(["42", "43"]),
+                    json!("Field"),
+                    json!([1, 1]),
+                ],
+            });
+            assert_eq!(m, "Document_convert");
+            assert_eq!(
+                a,
+                vec![json!(1), json!([42, 43]), json!("ReferenceMark"), json!([1, 1]), json!(2)]
+            );
+
+            // Document.setBibliographyStyle preserves all 7 args
+            let (m, a) = wire.encode_command(&ClientCommand {
+                command: "Document.setBibliographyStyle".to_owned(),
+                arguments: vec![
+                    json!("1"),
+                    json!(-720),
+                    json!(720),
+                    json!(240),
+                    json!(240),
+                    json!([]),
+                    json!(0),
+                ],
+            });
+            assert_eq!(m, "Document_setBibliographyStyle");
+            assert_eq!(
+                a,
+                vec![json!(1), json!(-720), json!(720), json!(240), json!(240), json!([]), json!(0)]
+            );
+        }
+
+        #[test]
+        fn default_port_and_preferred_port_retry() {
+            assert_eq!(DEFAULT_WORD_PROCESSOR_PORT, 23116);
+
+            // Hold an OS-assigned port busy, start server targeting that port with retry_preferred
+            let blocker = TcpListener::bind(("127.0.0.1", 0)).expect("bind blocker");
+            let busy_port = blocker.local_addr().unwrap().port();
+
+            let mut handle = WordProcessorServerHandle::start_with_shared(
+                WordProcessorServerConfig {
+                    port: busy_port,
+                    fallback_ephemeral: true,
+                    retry_preferred: true,
+                    db_path: None,
+                    on_dialog_wake: None,
+                },
+                ui_with_vancouver(),
+            )
+            .expect("start with fallback");
+
+            assert!(handle.is_running());
+            assert_eq!(handle.preferred_port(), busy_port);
+            assert_ne!(handle.port(), busy_port);
+            assert!(!handle.is_on_preferred_port());
+
+            // Release the blocker: the retry thread should acquire busy_port within ~1-2s
+            drop(blocker);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !handle.is_on_preferred_port() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                handle.is_on_preferred_port(),
+                "expected server to acquire preferred port {busy_port}, still on {}",
+                handle.port()
+            );
+            assert_eq!(handle.port(), busy_port);
+
+            handle.stop();
+            assert!(!handle.is_running());
+        }
+
+        // ---------------------------------------------------------------------
+        // Mock WordCraft / LibreOffice TCP client for full loopback E2E tests
+        // ---------------------------------------------------------------------
+
+        #[derive(Debug, Clone)]
+        struct MockField {
+            id: i64,
+            code: String,
+            text: String,
+            note_index: i64,
+        }
+
+        struct MockWordProcessorClient {
+            doc_id: i64,
+            doc_data: String,
+            fields: Vec<MockField>,
+            next_field_id: i64,
+            cursor: Option<i64>,
+            alert_answer: i64,
+            alerts: Vec<String>,
+            bib_styles: Vec<Vec<Value>>,
+            unlinked_ids: Vec<i64>,
+            rpc_log: Vec<String>,
+            completed: bool,
+            support_get_text: bool,
+            support_cleanup: bool,
+        }
+
+        impl MockWordProcessorClient {
+            fn new(doc_data: String) -> Self {
+                Self {
+                    doc_id: 1,
+                    doc_data,
+                    fields: Vec::new(),
+                    next_field_id: 10,
+                    cursor: None,
+                    alert_answer: 1,
+                    alerts: Vec::new(),
+                    bib_styles: Vec::new(),
+                    unlinked_ids: Vec::new(),
+                    rpc_log: Vec::new(),
+                    completed: false,
+                    support_get_text: true,
+                    support_cleanup: true,
+                }
+            }
+
+            fn handle_rpc(&mut self, method: &str, args: &[Value]) -> Result<Value, String> {
+                self.rpc_log.push(method.to_owned());
+                match method {
+                    "Application_getActiveDocument" => {
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(4));
+                        Ok(json!([4, self.doc_id]))
+                    }
+                    "Document_getDocumentData" => {
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(self.doc_id));
+                        Ok(Value::String(self.doc_data.clone()))
+                    }
+                    "Document_setDocumentData" => {
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(self.doc_id));
+                        self.doc_data = args
+                            .get(1)
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        Ok(Value::Null)
+                    }
+                    "Document_canInsertField" => {
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(self.doc_id));
+                        Ok(Value::Bool(true))
+                    }
+                    "Document_getFields" => {
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(self.doc_id));
+                        let ids: Vec<Value> =
+                            self.fields.iter().map(|f| Value::from(f.id)).collect();
+                        let codes: Vec<Value> = self
+                            .fields
+                            .iter()
+                            .map(|f| Value::String(f.code.clone()))
+                            .collect();
+                        let notes: Vec<Value> = self
+                            .fields
+                            .iter()
+                            .map(|f| Value::from(f.note_index))
+                            .collect();
+                        Ok(json!([ids, codes, notes]))
+                    }
+                    "Document_cursorInField" => {
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(self.doc_id));
+                        if let Some(cid) = self.cursor
+                            && let Some(f) = self.fields.iter().find(|f| f.id == cid)
+                        {
+                            return Ok(json!([f.id, f.code, f.note_index]));
+                        }
+                        Ok(Value::Null)
+                    }
+                    "Document_insertField" => {
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(self.doc_id));
+                        let id = self.next_field_id;
+                        self.next_field_id += 1;
+                        let note_type = args.get(2).and_then(Value::as_i64).unwrap_or(0);
+                        let field = MockField {
+                            id,
+                            code: String::new(),
+                            text: String::new(),
+                            note_index: if note_type > 0 { 1 } else { 0 },
+                        };
+                        self.cursor = Some(id);
+                        self.fields.push(field.clone());
+                        Ok(json!([field.id, field.code, field.note_index]))
+                    }
+                    "Field_getText" => {
+                        if !self.support_get_text {
+                            return Err("unknown method Field_getText".to_owned());
+                        }
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(self.doc_id));
+                        let fid = args
+                            .get(1)
+                            .and_then(Value::as_i64)
+                            .expect("integer field_id");
+                        let text = self
+                            .fields
+                            .iter()
+                            .find(|f| f.id == fid)
+                            .map(|f| f.text.clone())
+                            .unwrap_or_default();
+                        Ok(Value::String(text))
+                    }
+                    "Field_setCode" => {
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(self.doc_id));
+                        let fid = args
+                            .get(1)
+                            .and_then(Value::as_i64)
+                            .expect("integer field_id");
+                        let code = args
+                            .get(2)
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        self.fields
+                            .iter_mut()
+                            .find(|f| f.id == fid)
+                            .expect("field exists for Field_setCode")
+                            .code = code;
+                        Ok(Value::Null)
+                    }
+                    "Field_setText" => {
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(self.doc_id));
+                        let fid = args
+                            .get(1)
+                            .and_then(Value::as_i64)
+                            .expect("integer field_id");
+                        let raw = args.get(2).and_then(Value::as_str).unwrap_or("");
+                        let is_rich = args.get(3).and_then(Value::as_bool).unwrap_or(false);
+                        let visible = if is_rich {
+                            runs_to_plain(&html_to_runs(raw))
+                        } else {
+                            raw.to_owned()
+                        };
+                        self.fields
+                            .iter_mut()
+                            .find(|f| f.id == fid)
+                            .expect("field exists for Field_setText")
+                            .text = visible;
+                        Ok(Value::Null)
+                    }
+                    "Field_removeCode" => {
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(self.doc_id));
+                        let fid = args
+                            .get(1)
+                            .and_then(Value::as_i64)
+                            .expect("integer field_id");
+                        self.unlinked_ids.push(fid);
+                        self.fields.retain(|f| f.id != fid);
+                        if self.cursor == Some(fid) {
+                            self.cursor = None;
+                        }
+                        Ok(Value::Null)
+                    }
+                    "Field_delete" => {
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(self.doc_id));
+                        let fid = args
+                            .get(1)
+                            .and_then(Value::as_i64)
+                            .expect("integer field_id");
+                        self.fields.retain(|f| f.id != fid);
+                        if self.cursor == Some(fid) {
+                            self.cursor = None;
+                        }
+                        Ok(Value::Null)
+                    }
+                    "Field_select" => Ok(Value::Null),
+                    "Document_setBibliographyStyle" => {
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(self.doc_id));
+                        assert_eq!(args.len(), 7);
+                        self.bib_styles.push(args.to_vec());
+                        Ok(Value::Null)
+                    }
+                    "Document_displayAlert" => {
+                        assert_eq!(args.first().and_then(Value::as_i64), Some(self.doc_id));
+                        self.alerts.push(
+                            args.get(1)
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                        );
+                        Ok(Value::from(self.alert_answer))
+                    }
+                    "Document_cleanup" | "Document_activate" => {
+                        if !self.support_cleanup {
+                            return Err(format!("unknown method {method}"));
+                        }
+                        Ok(Value::Null)
+                    }
+                    "Document_complete" => {
+                        self.completed = true;
+                        Ok(Value::Null)
+                    }
+                    other => Err(format!("unexpected RPC method: {other}")),
+                }
+            }
+
+            fn run(&mut self, port: u16, initial_payload: &str) {
+                let mut stream =
+                    TcpStream::connect(("127.0.0.1", port)).expect("connect to wp server");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .expect("set client read timeout");
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(10)))
+                    .expect("set client write timeout");
+                write_frame(&mut stream, 0, initial_payload).expect("send initial command");
+
+                let never_stop = AtomicBool::new(false);
+                let mut expected_txid = 1u32;
+                for _ in 0..200 {
+                    let Some((txid, payload)) =
+                        read_frame(&mut stream, &never_stop, None).expect("read server RPC")
+                    else {
+                        break;
+                    };
+                    assert_eq!(txid, expected_txid, "server txid should be monotonic");
+                    expected_txid += 1;
+
+                    let arr: Vec<Value> =
+                        serde_json::from_str(&payload).expect("server RPC JSON array");
+                    let method = arr[0].as_str().expect("method name").to_owned();
+                    let args = arr[1].as_array().cloned().unwrap_or_default();
+
+                    let reply_str = match self.handle_rpc(&method, &args) {
+                        Ok(v) => v.to_string(),
+                        Err(msg) => format!("ERR:{msg}"),
+                    };
+                    write_frame(&mut stream, txid, &reply_str).expect("write client reply");
+                    if method == "Document_complete" {
+                        break;
+                    }
+                }
+            }
+        }
+
+        fn citation_field(id: i64, item_key: &str, stale_text: &str) -> MockField {
+            let code = format!(
+                "ITEM CSL_CITATION {}",
+                json!({
+                    "citationID": format!("cit{id:05}"),
+                    "properties": {
+                        "formattedCitation": stale_text,
+                        "plainCitation": stale_text,
+                        "noteIndex": 0
+                    },
+                    "citationItems": [{
+                        "id": id,
+                        "uris": [format!("http://zotero.org/users/local/znlocal0/items/{item_key}")]
+                    }],
+                    "schema": zn_zport::integration::CITATION_SCHEMA
+                })
+            );
+            MockField {
+                id,
+                code,
+                text: stale_text.to_owned(),
+                note_index: 0,
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Full loopback TCP E2E tests
+        // ---------------------------------------------------------------------
+
+        #[test]
+        fn e2e_refresh_updates_citation_and_bibliography() {
+            let lib = TempLibrary::new("refresh");
+            let ui = ui_with_vancouver();
+            let mut srv = WordProcessorServerHandle::start_with_shared(
+                WordProcessorServerConfig {
+                    port: 0,
+                    fallback_ephemeral: true,
+                    retry_preferred: false,
+                    db_path: Some(lib.db_path.clone()),
+                    on_dialog_wake: None,
+                },
+                Arc::clone(&ui),
+            )
+            .expect("start wp server");
+
+            let mut client = MockWordProcessorClient::new(vancouver_refmark_doc(true));
+            client.fields.push(citation_field(101, "AAAAAAA1", "(stale)"));
+            client.fields.push(MockField {
+                id: 102,
+                code: r#"BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY"#.to_owned(),
+                text: "{Bibliography}".to_owned(),
+                note_index: 0,
+            });
+
+            client.run(srv.port(), r#"{"command":"refresh","templateVersion":1}"#);
+
+            assert!(client.completed, "expected Document_complete; log={:?}", client.rpc_log);
+            assert!(
+                client.alerts.is_empty(),
+                "unexpected alerts: {:?}",
+                client.alerts
+            );
+            assert!(
+                client.fields[0].text.contains('1') && client.fields[0].text != "(stale)",
+                "citation text should be refreshed: {:?}",
+                client.fields[0].text
+            );
+            assert_eq!(
+                client.bib_styles.len(),
+                1,
+                "expected Document_setBibliographyStyle to be called once"
+            );
+            assert!(
+                client.fields[1].text.contains("Deep learning for radiology"),
+                "bibliography should contain cited title: {:?}",
+                client.fields[1].text
+            );
+            assert!(client.doc_data.contains("bibliographyStyleHasBeenSet=\"1\""));
+
+            srv.stop();
+        }
+
+        #[test]
+        fn e2e_remove_codes_unlinks_citations() {
+            let lib = TempLibrary::new("remove");
+            let ui = ui_with_vancouver();
+            let mut srv = WordProcessorServerHandle::start_with_shared(
+                WordProcessorServerConfig {
+                    port: 0,
+                    fallback_ephemeral: true,
+                    retry_preferred: false,
+                    db_path: Some(lib.db_path.clone()),
+                    on_dialog_wake: None,
+                },
+                Arc::clone(&ui),
+            )
+            .expect("start wp server");
+
+            let mut client = MockWordProcessorClient::new(vancouver_refmark_doc(false));
+            client.fields.push(citation_field(201, "AAAAAAA1", "(1)"));
+            client.fields.push(citation_field(202, "BBBBBBB2", "(2)"));
+            client.alert_answer = 1; // Confirm unlink
+
+            client.run(srv.port(), r#"{"command":"removeCodes","templateVersion":1}"#);
+
+            assert!(client.completed, "expected Document_complete; log={:?}", client.rpc_log);
+            assert!(
+                client
+                    .alerts
+                    .iter()
+                    .any(|a| a.to_ascii_lowercase().contains("unlink")),
+                "expected unlink confirmation alert, got {:?}",
+                client.alerts
+            );
+            assert!(client.fields.is_empty(), "all fields should be unlinked");
+            assert_eq!(client.unlinked_ids, vec![202, 201]);
+
+            srv.stop();
+        }
+
+        #[test]
+        fn e2e_add_edit_citation_answers_dialog_and_inserts_field() {
+            let lib = TempLibrary::new("add-cite");
+            let ui = ui_with_vancouver();
+            let wake_count = Arc::new(AtomicUsize::new(0));
+            let wake_counter = Arc::clone(&wake_count);
+
+            // Mark UI present so IntegrationState queues the interactive citation dialog.
+            {
+                let slot = slot_for(&ui);
+                let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = guard.state.poll_dialogs(now_ms());
+            }
+
+            let mut srv = WordProcessorServerHandle::start_with_shared(
+                WordProcessorServerConfig {
+                    port: 0,
+                    fallback_ephemeral: true,
+                    retry_preferred: false,
+                    db_path: Some(lib.db_path.clone()),
+                    on_dialog_wake: Some(Arc::new(move || {
+                        wake_counter.fetch_add(1, Ordering::SeqCst);
+                    })),
+                },
+                Arc::clone(&ui),
+            )
+            .expect("start wp server");
+
+            // Background thread acting as the Zinc GUI answering the queued citation dialog.
+            let answer_ui = Arc::clone(&ui);
+            let answer_db_path = lib.db_path.clone();
+            let answerer = thread::spawn(move || {
+                let slot = slot_for(&answer_ui);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    let pending = {
+                        let guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.state.pending_dialog.clone()
+                    };
+                    if let Some(dlg) = pending {
+                        assert_eq!(dlg.kind, DialogKind::Citation);
+                        let db = RusqliteBackend::open_library(&answer_db_path)
+                            .expect("open temp db in answerer");
+                        let http = DisabledHttpBackend;
+                        let ctx = RouteCtx {
+                            db: &db,
+                            db_path: Some(&answer_db_path),
+                            ui_selection: &answer_ui,
+                            http: &http,
+                        };
+                        let fmt = AppFormatter::for_request(&ctx);
+                        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        let next = guard
+                            .state
+                            .answer_dialog(
+                                &db,
+                                &fmt,
+                                &dlg.id,
+                                &dlg.secret,
+                                Some(json!({ "items": [{ "key": "AAAAAAA1" }] })),
+                                now_ms(),
+                            )
+                            .expect("answer citation dialog");
+                        guard.parked = next;
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                panic!("timed out waiting for pending Citation dialog");
+            });
+
+            let mut client = MockWordProcessorClient::new(vancouver_refmark_doc(false));
+            client.run(
+                srv.port(),
+                r#"{"command":"addEditCitation","templateVersion":1}"#,
+            );
+
+            answerer.join().expect("dialog answerer thread");
+
+            assert!(client.completed, "expected Document_complete; log={:?}", client.rpc_log);
+            assert_eq!(
+                wake_count.load(Ordering::SeqCst),
+                1,
+                "on_dialog_wake should fire once for the citation dialog"
+            );
+            assert!(
+                client.alerts.is_empty(),
+                "unexpected alerts: {:?}",
+                client.alerts
+            );
+            assert_eq!(client.fields.len(), 1, "should have inserted one citation field");
+            assert!(
+                client.fields[0].code.starts_with("ITEM CSL_CITATION {"),
+                "unexpected field code: {}",
+                client.fields[0].code
+            );
+            assert!(
+                client.fields[0].code.contains("AAAAAAA1"),
+                "field code should reference AAAAAAA1: {}",
+                client.fields[0].code
+            );
+            assert!(
+                client.fields[0].text.contains('1') && client.fields[0].text.len() <= 6,
+                "unexpected formatted citation text: {:?}",
+                client.fields[0].text
+            );
+            assert!(client.rpc_log.iter().any(|m| m == "Document_insertField"));
+            assert!(client.rpc_log.iter().any(|m| m == "Field_setCode"));
+            assert!(client.rpc_log.iter().any(|m| m == "Field_setText"));
+            assert!(client.rpc_log.iter().any(|m| m == "Document_complete"));
+
+            srv.stop();
+        }
+
+        #[test]
+        fn e2e_minimal_client_without_get_text_or_cleanup_completes_refresh() {
+            let lib = TempLibrary::new("minimal");
+            let ui = ui_with_vancouver();
+            let mut srv = WordProcessorServerHandle::start_with_shared(
+                WordProcessorServerConfig {
+                    port: 0,
+                    fallback_ephemeral: true,
+                    retry_preferred: false,
+                    db_path: Some(lib.db_path.clone()),
+                    on_dialog_wake: None,
+                },
+                Arc::clone(&ui),
+            )
+            .expect("start wp server");
+
+            let mut client = MockWordProcessorClient::new(vancouver_refmark_doc(false));
+            client.support_get_text = false;
+            client.support_cleanup = false;
+            client.fields.push(citation_field(301, "BBBBBBB2", "(old)"));
+
+            client.run(srv.port(), "refresh");
+
+            assert!(client.completed, "expected Document_complete; log={:?}", client.rpc_log);
+            assert!(
+                client.alerts.is_empty(),
+                "unexpected alerts: {:?}",
+                client.alerts
+            );
+            assert!(
+                client.fields[0].text.contains('1') && client.fields[0].text != "(old)",
+                "citation text should be updated even without Field_getText: {:?}",
+                client.fields[0].text
+            );
+
+            srv.stop();
+        }
+    }
+}

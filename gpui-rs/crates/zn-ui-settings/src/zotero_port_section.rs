@@ -1,0 +1,828 @@
+//! Settings > Integrations > Zotero port & background service.
+//!
+//! Shows live status for Zinc's Zotero-compatible local ports (`127.0.0.1:23119` for the
+//! Browser Connector, Better BibTeX, and Zotero 10 Local API; `127.0.0.1:23116` for the
+//! LibreOffice Zotero plugin and WordCraft) and lets the user configure port toggles,
+//! close behavior (quit, background daemon, or system tray), and start-at-login.
+
+use gpui::{
+    ClipboardItem, Context, Div, Entity, FontWeight, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
+};
+use zn_services::{
+    BackgroundServiceMode, DEFAULT_CONNECTOR_PORT, DEFAULT_WORD_PROCESSOR_PORT, ZoteroPortState,
+};
+use zn_ui_state::{AppState, ServiceStatus, ToastKind};
+use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon, toggle_switch};
+
+use crate::controls::{BadgeTone, segmented, setting_row_block, status_badge};
+use crate::sections::SettingMeta;
+use crate::view::SettingsView;
+
+/// Sample read-only Zotero 10 Local API endpoint served on port 23119 when enabled.
+pub(crate) const ZOTERO_LOCAL_API_ITEMS_URL: &str = "http://127.0.0.1:23119/api/users/0/items";
+
+/// Which Zotero-compatible local port a status row represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZoteroPortKind {
+    /// Port 23119: Browser Connector, Better BibTeX & Local API.
+    Http,
+    /// Port 23116: LibreOffice Zotero plugin & WordCraft.
+    WordProcessor,
+}
+
+/// Visual status badge and optional busy-port guidance for a Zotero port row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PortStatusPresentation {
+    pub badge_label: &'static str,
+    pub badge_tone: BadgeTone,
+    pub busy_note: Option<&'static str>,
+}
+
+/// Map a port kind and live [`ZoteroPortState`] to its badge label, tone, and optional busy note.
+pub(crate) fn port_status_presentation(
+    kind: ZoteroPortKind,
+    state: ZoteroPortState,
+) -> PortStatusPresentation {
+    match (kind, state) {
+        (ZoteroPortKind::Http, ZoteroPortState::Active) => PortStatusPresentation {
+            badge_label: "Active on :23119",
+            badge_tone: BadgeTone::Success,
+            busy_note: None,
+        },
+        (ZoteroPortKind::Http, ZoteroPortState::BusyByOther) => PortStatusPresentation {
+            badge_label: "Port 23119 busy",
+            badge_tone: BadgeTone::Warning,
+            busy_note: Some(
+                "Zotero (or another app) is currently using port 23119. Zinc will take over automatically once it closes.",
+            ),
+        },
+        (ZoteroPortKind::Http, ZoteroPortState::Disabled) => PortStatusPresentation {
+            badge_label: "Off",
+            badge_tone: BadgeTone::Muted,
+            busy_note: None,
+        },
+        (ZoteroPortKind::Http, ZoteroPortState::Offline) => PortStatusPresentation {
+            badge_label: "Starting…",
+            badge_tone: BadgeTone::Muted,
+            busy_note: None,
+        },
+        (ZoteroPortKind::WordProcessor, ZoteroPortState::Active) => PortStatusPresentation {
+            badge_label: "Active on :23116",
+            badge_tone: BadgeTone::Success,
+            busy_note: None,
+        },
+        (ZoteroPortKind::WordProcessor, ZoteroPortState::BusyByOther) => PortStatusPresentation {
+            badge_label: "Port 23116 busy",
+            badge_tone: BadgeTone::Warning,
+            busy_note: Some(
+                "Zotero is holding port 23116. Close Zotero so LibreOffice and WordCraft can connect to Zinc.",
+            ),
+        },
+        (ZoteroPortKind::WordProcessor, ZoteroPortState::Disabled) => PortStatusPresentation {
+            badge_label: "Off",
+            badge_tone: BadgeTone::Muted,
+            busy_note: None,
+        },
+        (ZoteroPortKind::WordProcessor, ZoteroPortState::Offline) => PortStatusPresentation {
+            badge_label: "Starting…",
+            badge_tone: BadgeTone::Muted,
+            busy_note: None,
+        },
+    }
+}
+
+/// Plain-language caption explaining each "When Zinc closes" background service mode.
+pub(crate) fn background_mode_description(mode: BackgroundServiceMode) -> &'static str {
+    match mode {
+        BackgroundServiceMode::Off => {
+            "Stops Zinc and its local Zotero ports when you close the window."
+        }
+        BackgroundServiceMode::HeadlessDaemon => {
+            "Closes the window and keeps a tiny headless service running so Zotero plugins keep working."
+        }
+        BackgroundServiceMode::SystemTray => {
+            "Keeps Zinc tucked in your system tray for instant reopening and interactive citation pickers."
+        }
+    }
+}
+
+/// Live LibreOffice & WordCraft status badge for the `integrations.word` row.
+pub(crate) fn word_processor_integration_badge(state: ZoteroPortState) -> (&'static str, BadgeTone) {
+    match state {
+        ZoteroPortState::Active => ("LibreOffice & WordCraft Ready", BadgeTone::Success),
+        ZoteroPortState::BusyByOther => ("Port 23116 Busy", BadgeTone::Warning),
+        ZoteroPortState::Disabled => ("Port 23116 Off", BadgeTone::Muted),
+        ZoteroPortState::Offline => ("Port 23116 Starting…", BadgeTone::Muted),
+    }
+}
+
+/// Summary `(description, badge_label, badge_tone)` for the Browser Connector row in
+/// Settings > Integrations > Integration status.
+pub(crate) fn connector_service_row_summary(svc: &ServiceStatus) -> (String, String, BadgeTone) {
+    if svc.connector_running && svc.connector_port > 0 {
+        if svc.connector_port == DEFAULT_CONNECTOR_PORT {
+            (
+                format!("Listening on 127.0.0.1:{DEFAULT_CONNECTOR_PORT} (Zotero port)"),
+                format!("Active on :{DEFAULT_CONNECTOR_PORT}"),
+                BadgeTone::Success,
+            )
+        } else if svc.zotero_port_state == ZoteroPortState::BusyByOther {
+            (
+                format!(
+                    "Port {DEFAULT_CONNECTOR_PORT} busy — using fallback port :{}",
+                    svc.connector_port
+                ),
+                format!("Fallback :{}", svc.connector_port),
+                BadgeTone::Warning,
+            )
+        } else {
+            (
+                format!("Listening on 127.0.0.1:{}", svc.connector_port),
+                format!("Active on :{}", svc.connector_port),
+                BadgeTone::Success,
+            )
+        }
+    } else if svc.connector_running {
+        (
+            "Local service active".to_owned(),
+            "Connected".to_owned(),
+            BadgeTone::Success,
+        )
+    } else if svc.zotero_port_state == ZoteroPortState::Disabled {
+        (
+            format!("Zotero HTTP port ({DEFAULT_CONNECTOR_PORT}) is turned off"),
+            "Off".to_owned(),
+            BadgeTone::Muted,
+        )
+    } else {
+        (
+            "Local service paused".to_owned(),
+            "Offline".to_owned(),
+            BadgeTone::Muted,
+        )
+    }
+}
+
+/// Summary `(description, badge_label, badge_tone)` for the Word Processor Port row in
+/// Settings > Integrations > Integration status.
+pub(crate) fn word_processor_service_row_summary(
+    svc: &ServiceStatus,
+) -> (String, String, BadgeTone) {
+    match svc.word_processor_port_state {
+        ZoteroPortState::Active => {
+            let port = if svc.word_processor_port > 0 {
+                svc.word_processor_port
+            } else {
+                DEFAULT_WORD_PROCESSOR_PORT
+            };
+            (
+                format!("Listening on 127.0.0.1:{port} for LibreOffice and WordCraft"),
+                format!("Active on :{port}"),
+                BadgeTone::Success,
+            )
+        }
+        ZoteroPortState::BusyByOther => {
+            let desc = if svc.word_processor_port > 0
+                && svc.word_processor_port != DEFAULT_WORD_PROCESSOR_PORT
+            {
+                format!(
+                    "Port {DEFAULT_WORD_PROCESSOR_PORT} busy — using fallback port :{}",
+                    svc.word_processor_port
+                )
+            } else {
+                format!("Port {DEFAULT_WORD_PROCESSOR_PORT} is currently in use by another app")
+            };
+            (
+                desc,
+                format!("Port {DEFAULT_WORD_PROCESSOR_PORT} busy"),
+                BadgeTone::Warning,
+            )
+        }
+        ZoteroPortState::Disabled => (
+            format!("Word processor port ({DEFAULT_WORD_PROCESSOR_PORT}) is turned off"),
+            "Off".to_owned(),
+            BadgeTone::Muted,
+        ),
+        ZoteroPortState::Offline => (
+            "Starting local service for LibreOffice and WordCraft".to_owned(),
+            "Starting…".to_owned(),
+            BadgeTone::Muted,
+        ),
+    }
+}
+
+fn render_port_status_row(
+    title: &'static str,
+    subtitle: &'static str,
+    badge_label: &'static str,
+    badge_tone: BadgeTone,
+    busy_note: Option<&'static str>,
+    theme: &ThemeTokens,
+) -> Div {
+    let mut row = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .w_full()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.border_soft)
+        .bg(theme.card)
+        .px(px(10.))
+        .py(px(8.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .flex_1()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .text_size(px(12.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .child(subtitle),
+                        ),
+                )
+                .child(status_badge(badge_label, badge_tone, theme)),
+        );
+
+    if let Some(note) = busy_note {
+        row = row.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(6.))
+                .rounded(px(5.))
+                .bg(theme.warning)
+                .px(px(8.))
+                .py(px(6.))
+                .child(
+                    div()
+                        .pt(px(2.))
+                        .child(icon("alert-triangle", 12., theme.warning_foreground)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11. * theme.scale))
+                        .line_height(px(15. * theme.scale))
+                        .text_color(theme.warning_foreground)
+                        .child(note),
+                ),
+        );
+    }
+
+    row
+}
+
+fn render_toggle_row(
+    label: &'static str,
+    description: &'static str,
+    control: impl IntoElement,
+    theme: &ThemeTokens,
+) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_x(px(16.))
+        .gap_y(px(8.))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(160.))
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(12.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .line_height(px(16. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(description),
+                ),
+        )
+        .child(div().flex().flex_none().items_center().child(control))
+}
+
+/// Render Settings > Integrations > Zotero port & background service.
+pub(crate) fn render_zotero_port_row(
+    state: &Entity<AppState>,
+    meta: &'static SettingMeta,
+    last: bool,
+    svc: &ServiceStatus,
+    theme: &ThemeTokens,
+    cx: &mut Context<SettingsView>,
+) -> Div {
+    let http_pres = if cfg!(target_arch = "wasm32") {
+        PortStatusPresentation {
+            badge_label: "Desktop only",
+            badge_tone: BadgeTone::Muted,
+            busy_note: None,
+        }
+    } else {
+        port_status_presentation(ZoteroPortKind::Http, svc.zotero_port_state)
+    };
+    let wp_pres = if cfg!(target_arch = "wasm32") {
+        PortStatusPresentation {
+            badge_label: "Desktop only",
+            badge_tone: BadgeTone::Muted,
+            busy_note: None,
+        }
+    } else {
+        port_status_presentation(ZoteroPortKind::WordProcessor, svc.word_processor_port_state)
+    };
+
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .w_full()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme.border_soft)
+        .bg(theme.background)
+        .p(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(icon("plug", 15., theme.primary))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .flex_1()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .text_size(px(12.5 * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("Live Zotero Port Status"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    "Drop-in local ports for Zotero 10 browser connectors, plugins, and word processors.",
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .w_full()
+                .child(render_port_status_row(
+                    "Zotero HTTP Port (23119)",
+                    "Connector, Better BibTeX & Local API",
+                    http_pres.badge_label,
+                    http_pres.badge_tone,
+                    http_pres.busy_note,
+                    theme,
+                ))
+                .child(render_port_status_row(
+                    "Word Processor Port (23116)",
+                    "LibreOffice & WordCraft",
+                    wp_pres.badge_label,
+                    wp_pres.badge_tone,
+                    wp_pres.busy_note,
+                    theme,
+                )),
+        );
+
+    if cfg!(target_arch = "wasm32") {
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(6.))
+                .rounded(px(6.))
+                .bg(theme.muted)
+                .px(px(8.))
+                .py(px(6.))
+                .child(div().pt(px(2.)).child(icon("info", 12., theme.muted_foreground)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5 * theme.scale))
+                        .line_height(px(16. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            "Local Zotero ports and background service are available in the Zinc desktop app.",
+                        ),
+                ),
+        );
+    } else {
+        let compat = &svc.zotero_compat;
+
+        let st_http = state.clone();
+        let http_toggle = toggle_switch(
+            "settings-zotero-port-http",
+            compat.zotero_port_enabled,
+            theme,
+        )
+        .on_click(move |_ev, _window, cx| {
+            st_http.update(cx, |s, cx| {
+                let mut next = s.zotero_compat_settings();
+                next.zotero_port_enabled = !next.zotero_port_enabled;
+                s.set_zotero_compat_settings(next, cx);
+            });
+        });
+
+        let st_api = state.clone();
+        let local_api_toggle = toggle_switch(
+            "settings-zotero-local-api",
+            compat.zotero_local_api_enabled,
+            theme,
+        )
+        .on_click(move |_ev, _window, cx| {
+            st_api.update(cx, |s, cx| {
+                let mut next = s.zotero_compat_settings();
+                next.zotero_local_api_enabled = !next.zotero_local_api_enabled;
+                s.set_zotero_compat_settings(next, cx);
+            });
+        });
+
+        let mut local_api_block = div().flex().flex_col().gap(px(6.)).w_full().child(
+            render_toggle_row(
+                "Enable Zotero 10 Local API (/api/users/0)",
+                "Let Obsidian plugins, Raycast, pyzotero, and third-party Zotero tools read your library on port 23119.",
+                local_api_toggle,
+                theme,
+            ),
+        );
+
+        if compat.zotero_local_api_enabled && svc.zotero_port_state == ZoteroPortState::Active {
+            let st_copy = state.clone();
+            local_api_block = local_api_block.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.muted)
+                    .px(px(8.))
+                    .py(px(5.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.foreground)
+                            .child(ZOTERO_LOCAL_API_ITEMS_URL),
+                    )
+                    .child(
+                        button(
+                            "settings-zotero-local-api-copy",
+                            "Copy URL",
+                            Some("copy"),
+                            ButtonVariant::Outline,
+                            24.,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                ZOTERO_LOCAL_API_ITEMS_URL.to_owned(),
+                            ));
+                            st_copy.update(cx, |s, cx| {
+                                s.toast(
+                                    "Copied Zotero Local API URL",
+                                    Some(ZOTERO_LOCAL_API_ITEMS_URL.to_owned()),
+                                    ToastKind::Success,
+                                    cx,
+                                );
+                            });
+                        })),
+                    ),
+            );
+        }
+
+        let st_wp = state.clone();
+        let wp_toggle = toggle_switch(
+            "settings-zotero-port-word-processor",
+            compat.word_processor_port_enabled,
+            theme,
+        )
+        .on_click(move |_ev, _window, cx| {
+            st_wp.update(cx, |s, cx| {
+                let mut next = s.zotero_compat_settings();
+                next.word_processor_port_enabled = !next.word_processor_port_enabled;
+                s.set_zotero_compat_settings(next, cx);
+            });
+        });
+
+        let st_bg = state.clone();
+        let bg_mode_control = segmented(
+            "settings-zotero-background-mode",
+            compat.background_mode,
+            &[
+                (BackgroundServiceMode::Off, "Quit completely"),
+                (BackgroundServiceMode::HeadlessDaemon, "Background daemon"),
+                (BackgroundServiceMode::SystemTray, "System tray"),
+            ],
+            theme,
+            move |mode, _window, cx| {
+                st_bg.update(cx, |s, cx| {
+                    let mut next = s.zotero_compat_settings();
+                    next.background_mode = mode;
+                    s.set_zotero_compat_settings(next, cx);
+                });
+            },
+        );
+
+        let st_login = state.clone();
+        let login_toggle = toggle_switch(
+            "settings-zotero-start-at-login",
+            compat.start_at_login,
+            theme,
+        )
+        .on_click(move |_ev, _window, cx| {
+            st_login.update(cx, |s, cx| {
+                let mut next = s.zotero_compat_settings();
+                next.start_at_login = !next.start_at_login;
+                s.set_zotero_compat_settings(next, cx);
+            });
+        });
+
+        card = card
+            .child(divider(theme))
+            .child(render_toggle_row(
+                "Use Zotero's HTTP port (23119)",
+                "Answer the official Zotero Connector, Better BibTeX tools, and Zotero 10 integrations on 127.0.0.1:23119.",
+                http_toggle,
+                theme,
+            ))
+            .child(divider(theme))
+            .child(local_api_block)
+            .child(divider(theme))
+            .child(render_toggle_row(
+                "Use Zotero's Word Processor port (23116)",
+                "Let the official LibreOffice Zotero plugin and WordCraft insert and refresh citations directly from Zinc.",
+                wp_toggle,
+                theme,
+            ))
+            .child(divider(theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child("When Zinc closes"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .line_height(px(16. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(background_mode_description(compat.background_mode)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .child(bg_mode_control),
+                    ),
+            )
+            .child(divider(theme))
+            .child(render_toggle_row(
+                "Start background service at login",
+                "Automatically start Zinc in the background when you sign in so Zotero plugins work before you open the app.",
+                login_toggle,
+                theme,
+            ));
+    }
+
+    setting_row_block(
+        meta.label,
+        meta.description,
+        last,
+        card.into_any_element(),
+        theme,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sections::{SectionId, matching_settings_for_section, query_tokens};
+
+    #[test]
+    fn port_status_presentation_covers_all_variants_for_both_ports() {
+        let http_active = port_status_presentation(ZoteroPortKind::Http, ZoteroPortState::Active);
+        assert_eq!(http_active.badge_label, "Active on :23119");
+        assert_eq!(http_active.badge_tone, BadgeTone::Success);
+        assert!(http_active.busy_note.is_none());
+
+        let http_busy =
+            port_status_presentation(ZoteroPortKind::Http, ZoteroPortState::BusyByOther);
+        assert_eq!(http_busy.badge_label, "Port 23119 busy");
+        assert_eq!(http_busy.badge_tone, BadgeTone::Warning);
+        assert!(
+            http_busy
+                .busy_note
+                .is_some_and(|n| n.contains("23119") && n.contains("Zotero"))
+        );
+
+        let http_disabled =
+            port_status_presentation(ZoteroPortKind::Http, ZoteroPortState::Disabled);
+        assert_eq!(http_disabled.badge_label, "Off");
+        assert_eq!(http_disabled.badge_tone, BadgeTone::Muted);
+        assert!(http_disabled.busy_note.is_none());
+
+        let http_offline = port_status_presentation(ZoteroPortKind::Http, ZoteroPortState::Offline);
+        assert_eq!(http_offline.badge_label, "Starting…");
+        assert_eq!(http_offline.badge_tone, BadgeTone::Muted);
+        assert!(http_offline.busy_note.is_none());
+
+        let wp_active =
+            port_status_presentation(ZoteroPortKind::WordProcessor, ZoteroPortState::Active);
+        assert_eq!(wp_active.badge_label, "Active on :23116");
+        assert_eq!(wp_active.badge_tone, BadgeTone::Success);
+        assert!(wp_active.busy_note.is_none());
+
+        let wp_busy =
+            port_status_presentation(ZoteroPortKind::WordProcessor, ZoteroPortState::BusyByOther);
+        assert_eq!(wp_busy.badge_label, "Port 23116 busy");
+        assert_eq!(wp_busy.badge_tone, BadgeTone::Warning);
+        assert!(
+            wp_busy
+                .busy_note
+                .is_some_and(|n| n.contains("23116") && n.contains("LibreOffice"))
+        );
+
+        let wp_disabled =
+            port_status_presentation(ZoteroPortKind::WordProcessor, ZoteroPortState::Disabled);
+        assert_eq!(wp_disabled.badge_label, "Off");
+        assert_eq!(wp_disabled.badge_tone, BadgeTone::Muted);
+        assert!(wp_disabled.busy_note.is_none());
+
+        let wp_offline =
+            port_status_presentation(ZoteroPortKind::WordProcessor, ZoteroPortState::Offline);
+        assert_eq!(wp_offline.badge_label, "Starting…");
+        assert_eq!(wp_offline.badge_tone, BadgeTone::Muted);
+        assert!(wp_offline.busy_note.is_none());
+
+        assert_eq!(
+            word_processor_integration_badge(ZoteroPortState::Active),
+            ("LibreOffice & WordCraft Ready", BadgeTone::Success)
+        );
+        assert_eq!(
+            word_processor_integration_badge(ZoteroPortState::BusyByOther),
+            ("Port 23116 Busy", BadgeTone::Warning)
+        );
+        assert_eq!(
+            word_processor_integration_badge(ZoteroPortState::Disabled),
+            ("Port 23116 Off", BadgeTone::Muted)
+        );
+        assert_eq!(
+            word_processor_integration_badge(ZoteroPortState::Offline),
+            ("Port 23116 Starting…", BadgeTone::Muted)
+        );
+    }
+
+    #[test]
+    fn background_mode_descriptions_cover_all_variants() {
+        let off = background_mode_description(BackgroundServiceMode::Off);
+        let daemon = background_mode_description(BackgroundServiceMode::HeadlessDaemon);
+        let tray = background_mode_description(BackgroundServiceMode::SystemTray);
+
+        assert!(!off.trim().is_empty());
+        assert!(!daemon.trim().is_empty());
+        assert!(!tray.trim().is_empty());
+        assert_ne!(off, daemon);
+        assert_ne!(daemon, tray);
+        assert_ne!(off, tray);
+
+        assert!(daemon.contains("headless service"));
+        assert!(tray.contains("system tray"));
+    }
+
+    #[test]
+    fn local_services_summaries_show_actual_ports_and_fallback() {
+        let active = ServiceStatus {
+            connector_running: true,
+            connector_port: DEFAULT_CONNECTOR_PORT,
+            zotero_port_state: ZoteroPortState::Active,
+            word_processor_running: true,
+            word_processor_port: DEFAULT_WORD_PROCESSOR_PORT,
+            word_processor_port_state: ZoteroPortState::Active,
+            ..ServiceStatus::default()
+        };
+        let (conn_desc, conn_badge, conn_tone) = connector_service_row_summary(&active);
+        assert!(conn_desc.contains("23119"));
+        assert_eq!(conn_badge, "Active on :23119");
+        assert_eq!(conn_tone, BadgeTone::Success);
+
+        let (wp_desc, wp_badge, wp_tone) = word_processor_service_row_summary(&active);
+        assert!(wp_desc.contains("23116"));
+        assert_eq!(wp_badge, "Active on :23116");
+        assert_eq!(wp_tone, BadgeTone::Success);
+
+        let fallback = ServiceStatus {
+            connector_running: true,
+            connector_port: 49152,
+            zotero_port_state: ZoteroPortState::BusyByOther,
+            word_processor_running: true,
+            word_processor_port: 49153,
+            word_processor_port_state: ZoteroPortState::BusyByOther,
+            ..ServiceStatus::default()
+        };
+        let (fb_desc, fb_badge, fb_tone) = connector_service_row_summary(&fallback);
+        assert!(fb_desc.contains("23119") && fb_desc.contains("49152"));
+        assert_eq!(fb_badge, "Fallback :49152");
+        assert_eq!(fb_tone, BadgeTone::Warning);
+
+        let (wp_fb_desc, wp_fb_badge, wp_fb_tone) = word_processor_service_row_summary(&fallback);
+        assert!(wp_fb_desc.contains("23116") && wp_fb_desc.contains("49153"));
+        assert_eq!(wp_fb_badge, "Port 23116 busy");
+        assert_eq!(wp_fb_tone, BadgeTone::Warning);
+    }
+
+    #[test]
+    fn integrations_zotero_port_search_keywords_match() {
+        for query in [
+            "23119",
+            "23116",
+            "libreoffice",
+            "wordcraft",
+            "local api",
+            "tray",
+            "login",
+        ] {
+            let tokens = query_tokens(query);
+            let hits = matching_settings_for_section(SectionId::Integrations, &tokens);
+            assert!(
+                hits.iter().any(|m| m.id == "integrations.zotero_port"),
+                "query '{query}' should match integrations.zotero_port"
+            );
+        }
+
+        for query in ["libreoffice", "wordcraft"] {
+            let tokens = query_tokens(query);
+            let hits = matching_settings_for_section(SectionId::Integrations, &tokens);
+            assert!(
+                hits.iter().any(|m| m.id == "integrations.word"),
+                "query '{query}' should match integrations.word"
+            );
+        }
+    }
+}

@@ -415,6 +415,7 @@ mod native {
         let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
             port: 0,
             fallback_ephemeral: false,
+            retry_preferred: false,
             db_path: Some(db_str.clone()),
         })
         .expect("start the app's local server");

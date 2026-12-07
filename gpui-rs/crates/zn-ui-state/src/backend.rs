@@ -338,6 +338,8 @@ pub struct AppState {
     oauth_listener: Option<OAuthCallbackHandle>,
     pub plugins: PluginUiRegistry,
     pub service_status: ServiceStatus,
+    /// Set when a word processor requests an interactive dialog so the desktop window raises itself.
+    pub pending_window_activate: bool,
     pub duplicate_groups: Vec<DuplicateGroupUi>,
     /// The set loaded in the Duplicate Merge pane (master, differing fields, choices).
     pub duplicate_merge: Option<DuplicateMergeSession>,
@@ -845,6 +847,12 @@ impl AppState {
                 connector_running: svc_st.running,
                 // 0 = the local server has not bound a port yet.
                 connector_port: svc_st.port.unwrap_or(0),
+                api_port: svc_st.api_port.unwrap_or(0),
+                zotero_port_state: svc_st.zotero_port_state,
+                word_processor_running: svc_st.word_processor_running,
+                word_processor_port: svc_st.word_processor_port.unwrap_or(0),
+                word_processor_port_state: svc_st.word_processor_port_state,
+                zotero_compat: svc_st.compat_settings,
                 mcp_enabled: svc_st.running,
                 translator_count,
                 citeproc_ready,
@@ -852,6 +860,7 @@ impl AppState {
                 zotero_username: None,
                 webdav_url: None,
             },
+            pending_window_activate: false,
             duplicate_groups: Vec::new(),
             duplicate_merge: None,
             duplicates_loaded: false,
@@ -1879,10 +1888,7 @@ impl AppState {
                         ))));
                 }
                 self.sync_services_selection();
-                let svc_st = self.services.status();
-                self.service_status.connector_running = svc_st.running;
-                self.service_status.connector_port = svc_st.port.unwrap_or(0);
-                self.service_status.mcp_enabled = svc_st.running;
+                let _ = self.refresh_service_status();
                 self.sync_conflicts = self.services.sync_conflicts();
                 self.fulltext_progress = self.services.fulltext_progress();
                 self.sync_plugins_ui();
@@ -1893,7 +1899,10 @@ impl AppState {
                     .unwrap_or(0);
                 trace_mark(
                     "bg_services_ready",
-                    &format!("connector={} plugins={}", svc_st.running, plugin_count),
+                    &format!(
+                        "connector={} plugins={}",
+                        self.service_status.connector_running, plugin_count
+                    ),
                 );
                 true
             }
@@ -3735,6 +3744,104 @@ impl AppState {
         }
     }
 
+    /// Refresh `self.service_status` from live `ServicesManager` handles (returns `true` if changed).
+    pub fn refresh_service_status(&mut self) -> bool {
+        let svc_st = self.services.status();
+        let next = ServiceStatus {
+            connector_running: svc_st.running,
+            connector_port: svc_st.port.unwrap_or(0),
+            api_port: svc_st.api_port.unwrap_or(0),
+            zotero_port_state: svc_st.zotero_port_state,
+            word_processor_running: svc_st.word_processor_running,
+            word_processor_port: svc_st.word_processor_port.unwrap_or(0),
+            word_processor_port_state: svc_st.word_processor_port_state,
+            zotero_compat: svc_st.compat_settings,
+            mcp_enabled: svc_st.running,
+            translator_count: self.service_status.translator_count,
+            citeproc_ready: self.service_status.citeproc_ready,
+            wasmtime_ready: self.service_status.wasmtime_ready,
+            zotero_username: self.service_status.zotero_username.clone(),
+            webdav_url: self.service_status.webdav_url.clone(),
+        };
+        if next != self.service_status {
+            self.service_status = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Current persisted/active Zotero port compatibility & background service settings.
+    pub fn zotero_compat_settings(&self) -> zn_services::ZoteroCompatSettings {
+        self.service_status.zotero_compat.clone()
+    }
+
+    /// Update Zotero port compatibility & background service settings live, persist them to disk,
+    /// and sync OS start-at-login registration.
+    pub fn set_zotero_compat_settings(
+        &mut self,
+        settings: zn_services::ZoteroCompatSettings,
+        cx: &mut Context<Self>,
+    ) {
+        self.services.apply_zotero_compat_settings(settings.clone());
+        if let Err(err) = zn_services::save_zotero_compat_settings(&settings) {
+            self.toast(
+                "Could not save Zotero port settings",
+                Some(err.to_string()),
+                ToastKind::Error,
+                cx,
+            );
+        }
+        if let Err(err) =
+            zn_services::apply_start_at_login(settings.start_at_login, settings.background_mode)
+        {
+            self.toast(
+                "Could not update start-at-login setting",
+                Some(err.to_string()),
+                ToastKind::Error,
+                cx,
+            );
+        }
+        let _ = self.refresh_service_status();
+        cx.notify();
+    }
+
+    /// Answer (or cancel with `None`) a pending interactive Word / LibreOffice / WordCraft dialog.
+    pub fn answer_integration_dialog(
+        &mut self,
+        id: &str,
+        secret: &str,
+        result: Option<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = self.services.answer_integration_dialog(id, secret, result) {
+            self.toast(
+                "Word processor dialog failed",
+                Some(err),
+                ToastKind::Error,
+                cx,
+            );
+        }
+        if matches!(
+            &self.open_dialog,
+            Some(ActiveDialog::IntegrationDialog(d)) if d.id == id
+        ) {
+            self.open_dialog = None;
+        }
+        cx.notify();
+    }
+
+    /// Stop all background HTTP / Word Processor servers (used before handing off to `--serve`).
+    pub fn stop_services(&mut self) {
+        self.services.stop_connector();
+        let _ = self.refresh_service_status();
+    }
+
+    /// Consume the pending window-activate request raised by an incoming word-processor dialog.
+    pub fn take_pending_window_activate(&mut self) -> bool {
+        std::mem::take(&mut self.pending_window_activate)
+    }
+
     pub fn poll_services(&mut self, cx: &mut Context<Self>) {
         self.poll_service_events(cx);
     }
@@ -3823,6 +3930,23 @@ impl AppState {
         // below, so the library writes of that background thread are not reported as outside changes).
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_zotero_local_sync(cx);
+
+        // 1c. Live port status updates (e.g. when Zotero closes and Zinc acquires :23119 / :23116)
+        // and incoming interactive word-processor dialogs (LibreOffice / WordCraft / Word).
+        if self.refresh_service_status() {
+            should_notify = true;
+        }
+        if let Some(pending_dlg) = self.services.poll_pending_integration_dialog() {
+            let already_showing = matches!(
+                &self.open_dialog,
+                Some(ActiveDialog::IntegrationDialog(cur)) if cur.id == pending_dlg.id
+            );
+            if !already_showing {
+                self.open_dialog = Some(ActiveDialog::IntegrationDialog(pending_dlg));
+                self.pending_window_activate = true;
+                should_notify = true;
+            }
+        }
 
         // 2. Check outside-DB-change file watcher.
         if self.services.external_db_changed() {

@@ -28,9 +28,10 @@ use crate::connector_server::UiSelectionState;
 mod changes;
 mod cite;
 mod files;
-mod integration;
+pub(crate) mod integration;
 mod library;
 mod sync;
+mod zotero_local_api;
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -68,6 +69,9 @@ pub(crate) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse
     }
     if tail.starts_with("sync/") || tail.starts_with("websync/") {
         return sync::handle(ctx, req);
+    }
+    if tail.starts_with("users/") || tail == "groups" || tail.starts_with("groups/") {
+        return zotero_local_api::handle(ctx, req, ctx.ui_selection.zotero_local_api_enabled());
     }
     library::handle(ctx, req)
 }

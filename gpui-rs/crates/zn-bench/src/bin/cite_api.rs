@@ -33,6 +33,7 @@ fn main() -> Result<()> {
     let server = ConnectorServerHandle::start(ConnectorServerConfig {
         port,
         fallback_ephemeral: false,
+        retry_preferred: false,
         db_path: None,
     })?;
     println!("listening on http://127.0.0.1:{}", server.port());

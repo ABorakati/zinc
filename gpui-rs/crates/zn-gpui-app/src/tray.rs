@@ -1,0 +1,1078 @@
+//! Cross-platform system tray controller for Zinc's "Minimize to system tray" mode.
+//!
+//! Provides a lightweight, non-blocking [`SystemTrayHandle`] that runs the platform tray backend
+//! on a dedicated background thread and queues [`TrayCommand`] events for the GPUI event loop:
+//! - **Linux**: Freedesktop / KDE / COSMIC `org.kde.StatusNotifierItem` over session D-Bus (`zbus`).
+//! - **Windows**: Pure Win32 `Shell_NotifyIconW` with a hidden message-only window and popup menu.
+//! - **macOS / other / wasm32**: Clean non-failing fallback handle (`is_active() == false`).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// User-triggered actions emitted by the platform system tray icon or context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayCommand {
+    /// Restore and focus the Zinc desktop window.
+    ShowWindow,
+    /// Open Zinc Settings > Integrations.
+    OpenSettings,
+    /// Quit Zinc completely (stopping background services).
+    Quit,
+}
+
+/// Live status snapshot displayed by the tray tooltip and menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayStatus {
+    pub zotero_port_active: bool,
+    pub word_port_active: bool,
+    pub tooltip: String,
+}
+
+/// Format a concise status tooltip describing the active integration endpoints.
+pub fn format_tray_tooltip(zotero_port_active: bool, word_port_active: bool) -> String {
+    match (zotero_port_active, word_port_active) {
+        (true, true) => "Zinc — Ready for Zotero integrations (:23119, :23116)".to_string(),
+        (true, false) => "Zinc — Ready for Zotero integrations (:23119)".to_string(),
+        (false, true) => "Zinc — Ready for Word integration (:23116)".to_string(),
+        (false, false) => "Zinc — Running in background".to_string(),
+    }
+}
+
+struct SharedTrayState {
+    commands: Mutex<Vec<TrayCommand>>,
+    status: Mutex<TrayStatus>,
+    active: AtomicBool,
+    stop: AtomicBool,
+}
+
+impl SharedTrayState {
+    fn new(initial_status: TrayStatus) -> Self {
+        Self {
+            commands: Mutex::new(Vec::new()),
+            status: Mutex::new(initial_status),
+            active: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    fn push_command(&self, cmd: TrayCommand) {
+        let mut guard = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(cmd);
+    }
+
+    fn drain_commands(&self) -> Vec<TrayCommand> {
+        let mut guard = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    fn set_status(&self, status: TrayStatus) {
+        let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = status;
+    }
+
+    fn current_tooltip(&self) -> String {
+        let guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tooltip.clone()
+    }
+}
+
+/// Handle to the running platform system tray icon.
+///
+/// Dropping the handle automatically calls [`SystemTrayHandle::stop`] to remove the tray icon
+/// and join the background thread cleanly.
+pub struct SystemTrayHandle {
+    shared: Arc<SharedTrayState>,
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    backend: linux::BackendHandle,
+    #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
+    backend: windows::BackendHandle,
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_arch = "wasm32")),
+        all(target_os = "windows", not(target_arch = "wasm32")),
+    )))]
+    backend: fallback::BackendHandle,
+}
+
+impl SystemTrayHandle {
+    /// Start the platform system tray icon on a background thread.
+    /// Returns `Ok(handle)` if started, or `Err(reason)` if the desktop environment has no tray.
+    pub fn start(initial_status: TrayStatus) -> anyhow::Result<Self> {
+        let shared = Arc::new(SharedTrayState::new(initial_status));
+
+        #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+        let backend = linux::start(Arc::clone(&shared))?;
+
+        #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
+        let backend = windows::start(Arc::clone(&shared))?;
+
+        #[cfg(not(any(
+            all(target_os = "linux", not(target_arch = "wasm32")),
+            all(target_os = "windows", not(target_arch = "wasm32")),
+        )))]
+        let backend = fallback::start(Arc::clone(&shared))?;
+
+        Ok(Self { shared, backend })
+    }
+
+    /// Update tooltip/status displayed in the tray menu.
+    pub fn update_status(&self, status: TrayStatus) {
+        self.shared.set_status(status);
+        self.backend.notify_status_changed();
+    }
+
+    /// Drain pending user commands from tray icon clicks / context menu items (non-blocking).
+    pub fn drain_commands(&self) -> Vec<TrayCommand> {
+        self.shared.drain_commands()
+    }
+
+    /// Returns true if the platform tray backend is active.
+    pub fn is_active(&self) -> bool {
+        self.shared.active.load(Ordering::Acquire)
+    }
+
+    /// Shut down and remove the tray icon cleanly.
+    pub fn stop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.active.store(false, Ordering::SeqCst);
+        self.backend.stop();
+    }
+}
+
+impl Drop for SystemTrayHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Linux: Freedesktop / KDE / COSMIC StatusNotifierItem over session D-Bus
+// -----------------------------------------------------------------------------
+
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+mod linux {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::JoinHandle;
+
+    use anyhow::Context as _;
+
+    use super::{SharedTrayState, TrayCommand};
+
+    const SNI_PATH: &str = "/StatusNotifierItem";
+    const SNI_IFACE: &str = "org.kde.StatusNotifierItem";
+    const WATCHER_SERVICE: &str = "org.kde.StatusNotifierWatcher";
+    const WATCHER_PATH: &str = "/StatusNotifierWatcher";
+    const WATCHER_IFACE: &str = "org.kde.StatusNotifierWatcher";
+
+    static NEXT_INSTANCE_ID: AtomicU32 = AtomicU32::new(1);
+
+    struct StatusNotifierItem {
+        shared: Arc<SharedTrayState>,
+        icon_name: &'static str,
+    }
+
+    #[zbus::interface(name = "org.kde.StatusNotifierItem")]
+    impl StatusNotifierItem {
+        #[zbus(property)]
+        fn category(&self) -> String {
+            "ApplicationStatus".to_owned()
+        }
+
+        #[zbus(property)]
+        fn id(&self) -> String {
+            "io.github.aborakati.zinc".to_owned()
+        }
+
+        #[zbus(property)]
+        fn title(&self) -> String {
+            "Zinc".to_owned()
+        }
+
+        #[zbus(property)]
+        fn status(&self) -> String {
+            "Active".to_owned()
+        }
+
+        #[zbus(property)]
+        fn icon_name(&self) -> String {
+            self.icon_name.to_owned()
+        }
+
+        #[zbus(property)]
+        fn item_is_menu(&self) -> bool {
+            false
+        }
+
+        #[zbus(property)]
+        fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
+            (
+                String::new(),
+                Vec::new(),
+                "Zinc".to_string(),
+                self.shared.current_tooltip(),
+            )
+        }
+
+        fn activate(&self, _x: i32, _y: i32) {
+            self.shared.push_command(TrayCommand::ShowWindow);
+        }
+
+        fn secondary_activate(&self, _x: i32, _y: i32) {
+            self.shared.push_command(TrayCommand::ShowWindow);
+        }
+
+        fn context_menu(&self, _x: i32, _y: i32) {
+            self.shared.push_command(TrayCommand::ShowWindow);
+        }
+
+        fn scroll(&self, _delta: i32, _orientation: &str) {}
+    }
+
+    #[derive(Default)]
+    struct WakeState {
+        tooltip_dirty: bool,
+    }
+
+    pub(super) struct BackendHandle {
+        wake: Arc<(Mutex<WakeState>, Condvar)>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl BackendHandle {
+        pub(super) fn notify_status_changed(&self) {
+            let (lock, cvar) = &*self.wake;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.tooltip_dirty = true;
+            cvar.notify_all();
+        }
+
+        pub(super) fn stop(&mut self) {
+            self.wake.1.notify_all();
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn resolve_icon_name() -> &'static str {
+        let mut roots = Vec::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(home).join(".local/share/icons"));
+        }
+        if let Some(xdg_data_home) = std::env::var_os("XDG_DATA_HOME") {
+            roots.push(PathBuf::from(xdg_data_home).join("icons"));
+        }
+        if let Some(xdg_data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+            for dir in std::env::split_paths(&xdg_data_dirs) {
+                roots.push(dir.join("icons"));
+            }
+        } else {
+            roots.push(PathBuf::from("/usr/local/share/icons"));
+            roots.push(PathBuf::from("/usr/share/icons"));
+        }
+
+        let has_zinc_icon = roots.into_iter().any(|root| {
+            let hicolor = root.join("hicolor");
+            ["scalable/apps/zinc.svg", "256x256/apps/zinc.png", "128x128/apps/zinc.png", "48x48/apps/zinc.png"]
+                .iter()
+                .any(|rel| hicolor.join(rel).is_file())
+        });
+
+        if has_zinc_icon {
+            "zinc"
+        } else {
+            "accessories-dictionary"
+        }
+    }
+
+    pub(super) fn start(shared: Arc<SharedTrayState>) -> anyhow::Result<BackendHandle> {
+        let instance_num = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        let bus_name = format!("org.kde.StatusNotifierItem-{}-{instance_num}", std::process::id());
+        let icon_name = resolve_icon_name();
+
+        let item = StatusNotifierItem {
+            shared: Arc::clone(&shared),
+            icon_name,
+        };
+
+        let conn = zbus::blocking::connection::Builder::session()
+            .context("Failed to initialize session D-Bus connection builder")?
+            .serve_at(SNI_PATH, item)
+            .context("Failed to register StatusNotifierItem interface on D-Bus")?
+            .name(bus_name.as_str())
+            .context("Failed to configure StatusNotifierItem D-Bus name")?
+            .build()
+            .context("Failed to connect to session D-Bus for system tray")?;
+
+        let watcher_registered = match conn.call_method(
+            Some(WATCHER_SERVICE),
+            WATCHER_PATH,
+            Some(WATCHER_IFACE),
+            "RegisterStatusNotifierItem",
+            &(bus_name.as_str(),),
+        ) {
+            Ok(_) => true,
+            Err(err) => {
+                log::debug!(
+                    "StatusNotifierWatcher unavailable ({err}); system tray backend not active"
+                );
+                false
+            }
+        };
+
+        shared.active.store(watcher_registered, Ordering::Release);
+
+        let wake = Arc::new((Mutex::new(WakeState::default()), Condvar::new()));
+        let wake_thread = Arc::clone(&wake);
+        let shared_thread = Arc::clone(&shared);
+
+        let thread = std::thread::Builder::new()
+            .name("zinc-tray-dbus".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*wake_thread;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !shared_thread.stop.load(Ordering::Acquire) {
+                    if guard.tooltip_dirty {
+                        guard.tooltip_dirty = false;
+                        // Drop the lock before doing blocking D-Bus I/O.
+                        drop(guard);
+                        if let Err(err) = conn.emit_signal(
+                            None::<&str>,
+                            SNI_PATH,
+                            SNI_IFACE,
+                            "NewToolTip",
+                            &(),
+                        ) {
+                            log::debug!("Failed to emit StatusNotifierItem NewToolTip: {err}");
+                        }
+                        guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                drop(guard);
+                drop(conn);
+            })
+            .context("Failed to spawn Linux system tray thread")?;
+
+        Ok(BackendHandle {
+            wake,
+            thread: Some(thread),
+        })
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Windows: Pure Win32 Shell_NotifyIconW + hidden message-only window + popup menu
+// -----------------------------------------------------------------------------
+
+#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
+mod windows {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread::JoinHandle;
+
+    use anyhow::Context as _;
+
+    use super::{SharedTrayState, TrayCommand};
+
+    const HWND_MESSAGE: *mut c_void = (-3isize) as *mut c_void;
+    const GWLP_USERDATA: i32 = -21;
+
+    const WM_NULL: u32 = 0x0000;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_CONTEXTMENU: u32 = 0x007B;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_USER: u32 = 0x0400;
+    const WM_TRAY_CALLBACK: u32 = WM_USER + 1;
+    const WM_TRAY_UPDATE_TIP: u32 = WM_USER + 2;
+
+    const NIM_ADD: u32 = 0x0000_0000;
+    const NIM_MODIFY: u32 = 0x0000_0001;
+    const NIM_DELETE: u32 = 0x0000_0002;
+
+    const NIF_MESSAGE: u32 = 0x0000_0001;
+    const NIF_ICON: u32 = 0x0000_0002;
+    const NIF_TIP: u32 = 0x0000_0004;
+
+    const IMAGE_ICON: u32 = 1;
+    const LR_LOADFROMFILE: u32 = 0x0010;
+    const SM_CXSMICON: i32 = 49;
+    const IDI_APPLICATION: *const u16 = 32512usize as *const u16;
+
+    const MF_STRING: u32 = 0x0000_0000;
+    const MF_SEPARATOR: u32 = 0x0000_0800;
+
+    const TPM_LEFTALIGN: u32 = 0x0000;
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    const TPM_BOTTOMALIGN: u32 = 0x0020;
+    const TPM_RETURNCMD: u32 = 0x0100;
+
+    const MENU_OPEN_ZINC: usize = 1;
+    const MENU_INTEGRATIONS_SETTINGS: usize = 2;
+    const MENU_QUIT_ZINC: usize = 3;
+
+    static NEXT_TRAY_ID: AtomicU32 = AtomicU32::new(1);
+
+    type WndProc = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Guid {
+        d1: u32,
+        d2: u16,
+        d3: u16,
+        d4: [u8; 8],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: *mut c_void,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+    }
+
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        lpfn_wnd_proc: WndProc,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: *mut c_void,
+        h_icon: *mut c_void,
+        h_cursor: *mut c_void,
+        hbr_background: *mut c_void,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct NotifyIconDataW {
+        cb_size: u32,
+        h_wnd: *mut c_void,
+        u_id: u32,
+        u_flags: u32,
+        u_callback_message: u32,
+        h_icon: *mut c_void,
+        sz_tip: [u16; 128],
+        dw_state: u32,
+        dw_state_mask: u32,
+        sz_info: [u16; 256],
+        u_timeout_or_version: u32,
+        sz_info_title: [u16; 64],
+        dw_info_flags: u32,
+        guid_item: Guid,
+        h_balloon_icon: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassW(wnd_class: *const WndClassW) -> u16;
+        fn UnregisterClassW(class_name: *const u16, instance: *mut c_void) -> i32;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: *mut c_void,
+            menu: *mut c_void,
+            instance: *mut c_void,
+            param: *mut c_void,
+        ) -> *mut c_void;
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn GetMessageW(
+            msg: *mut Msg,
+            hwnd: *mut c_void,
+            msg_filter_min: u32,
+            msg_filter_max: u32,
+        ) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> isize;
+        fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn PostQuitMessage(exit_code: i32);
+        fn LoadImageW(
+            hinst: *mut c_void,
+            name: *const u16,
+            img_type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> *mut c_void;
+        fn LoadIconW(hinst: *mut c_void, icon_name: *const u16) -> *mut c_void;
+        fn DestroyIcon(hicon: *mut c_void) -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn CreatePopupMenu() -> *mut c_void;
+        fn AppendMenuW(
+            hmenu: *mut c_void,
+            flags: u32,
+            id_new_item: usize,
+            new_item: *const u16,
+        ) -> i32;
+        fn TrackPopupMenu(
+            hmenu: *mut c_void,
+            flags: u32,
+            x: i32,
+            y: i32,
+            reserved: i32,
+            hwnd: *mut c_void,
+            prc_rect: *const c_void,
+        ) -> i32;
+        fn DestroyMenu(hmenu: *mut c_void) -> i32;
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        #[cfg(target_pointer_width = "64")]
+        fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, new_long: isize) -> isize;
+        #[cfg(target_pointer_width = "64")]
+        fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
+        #[cfg(target_pointer_width = "32")]
+        fn SetWindowLongW(hwnd: *mut c_void, index: i32, new_long: i32) -> i32;
+        #[cfg(target_pointer_width = "32")]
+        fn GetWindowLongW(hwnd: *mut c_void, index: i32) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn Shell_NotifyIconW(message: u32, data: *const NotifyIconDataW) -> i32;
+    }
+
+    struct WindowContext {
+        shared: Arc<SharedTrayState>,
+        tray_id: u32,
+        hicon: *mut c_void,
+    }
+
+    pub(super) struct BackendHandle {
+        hwnd: Arc<AtomicIsize>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl BackendHandle {
+        pub(super) fn notify_status_changed(&self) {
+            let raw = self.hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                // SAFETY: `raw` is either 0 or the live message-only HWND while the tray thread runs.
+                unsafe {
+                    PostMessageW(raw as *mut c_void, WM_TRAY_UPDATE_TIP, 0, 0);
+                }
+            }
+        }
+
+        pub(super) fn stop(&mut self) {
+            let raw = self.hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                // SAFETY: `PostMessageW` is thread-safe and requests the hidden window to close.
+                unsafe {
+                    PostMessageW(raw as *mut c_void, WM_CLOSE, 0, 0);
+                }
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn write_tip(dst: &mut [u16; 128], tooltip: &str) {
+        dst.fill(0);
+        for (slot, unit) in dst.iter_mut().take(127).zip(tooltip.encode_utf16()) {
+            *slot = unit;
+        }
+    }
+
+    fn new_nid(hwnd: *mut c_void, tray_id: u32, hicon: *mut c_void) -> NotifyIconDataW {
+        NotifyIconDataW {
+            cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
+            h_wnd: hwnd,
+            u_id: tray_id,
+            u_flags: 0,
+            u_callback_message: 0,
+            h_icon: hicon,
+            sz_tip: [0; 128],
+            dw_state: 0,
+            dw_state_mask: 0,
+            sz_info: [0; 256],
+            u_timeout_or_version: 0,
+            sz_info_title: [0; 64],
+            dw_info_flags: 0,
+            guid_item: Guid::default(),
+            h_balloon_icon: null_mut(),
+        }
+    }
+
+    fn find_icon_path() -> Option<PathBuf> {
+        let mut candidates = Vec::new();
+        for root in zn_ui_theme::platform::vendor_search_roots() {
+            candidates.push(root.join("icon.ico"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("icon.ico"));
+                candidates.push(dir.join("assets").join("icon.ico"));
+            }
+        }
+        if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR").map(PathBuf::from) {
+            if let Some(gpui_rs_root) = manifest_dir.parent().and_then(|p| p.parent()) {
+                candidates.push(gpui_rs_root.join("assets").join("icon.ico"));
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("gpui-rs").join("assets").join("icon.ico"));
+            candidates.push(cwd.join("assets").join("icon.ico"));
+            candidates.push(cwd.join("icon.ico"));
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    fn load_tray_icon() -> (*mut c_void, bool) {
+        // SAFETY: `GetSystemMetrics` and `LoadImageW` / `LoadIconW` are called on the tray thread;
+        // returned icon handles are checked against null before use.
+        unsafe {
+            let cx = match GetSystemMetrics(SM_CXSMICON) {
+                n if n > 0 => n,
+                _ => 16,
+            };
+            if let Some(path) = find_icon_path() {
+                let wide_path = wide(&path.to_string_lossy());
+                let hicon = LoadImageW(
+                    null_mut(),
+                    wide_path.as_ptr(),
+                    IMAGE_ICON,
+                    cx,
+                    cx,
+                    LR_LOADFROMFILE,
+                );
+                if !hicon.is_null() {
+                    return (hicon, true);
+                }
+            }
+            (LoadIconW(null_mut(), IDI_APPLICATION), false)
+        }
+    }
+
+    fn set_user_data(hwnd: *mut c_void, ptr: isize) {
+        #[cfg(target_pointer_width = "64")]
+        // SAFETY: `hwnd` is a valid window created on this thread.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
+        }
+        #[cfg(target_pointer_width = "32")]
+        // SAFETY: `hwnd` is a valid window created on this thread.
+        unsafe {
+            SetWindowLongW(hwnd, GWLP_USERDATA, ptr as i32);
+        }
+    }
+
+    fn get_user_data(hwnd: *mut c_void) -> isize {
+        #[cfg(target_pointer_width = "64")]
+        // SAFETY: `hwnd` is a valid window passed by Win32 `DispatchMessageW`.
+        unsafe {
+            GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+        }
+        #[cfg(target_pointer_width = "32")]
+        // SAFETY: `hwnd` is a valid window passed by Win32 `DispatchMessageW`.
+        unsafe {
+            GetWindowLongW(hwnd, GWLP_USERDATA) as isize
+        }
+    }
+
+    fn show_context_menu(hwnd: *mut c_void, shared: &SharedTrayState) {
+        let open_label = wide("Open Zinc");
+        let settings_label = wide("Integrations Settings");
+        let quit_label = wide("Quit Zinc");
+
+        // SAFETY: All Win32 menu operations occur on the thread owning `hwnd`; menu strings are
+        // NUL-terminated UTF-16 slices and `hmenu` is destroyed before returning.
+        let selected = unsafe {
+            let hmenu = CreatePopupMenu();
+            if hmenu.is_null() {
+                return;
+            }
+            AppendMenuW(hmenu, MF_STRING, MENU_OPEN_ZINC, open_label.as_ptr());
+            AppendMenuW(
+                hmenu,
+                MF_STRING,
+                MENU_INTEGRATIONS_SETTINGS,
+                settings_label.as_ptr(),
+            );
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuW(hmenu, MF_STRING, MENU_QUIT_ZINC, quit_label.as_ptr());
+
+            let mut pt = Point::default();
+            GetCursorPos(&mut pt);
+            SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenu(
+                hmenu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            );
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            DestroyMenu(hmenu);
+            cmd as usize
+        };
+
+        match selected {
+            MENU_OPEN_ZINC => shared.push_command(TrayCommand::ShowWindow),
+            MENU_INTEGRATIONS_SETTINGS => shared.push_command(TrayCommand::OpenSettings),
+            MENU_QUIT_ZINC => shared.push_command(TrayCommand::Quit),
+            _ => {}
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        let user_ptr = get_user_data(hwnd) as *const WindowContext;
+        match msg {
+            WM_TRAY_CALLBACK => {
+                if !user_ptr.is_null() {
+                    // SAFETY: `user_ptr` remains valid for the entire message loop on this thread.
+                    let ctx = unsafe { &*user_ptr };
+                    let mouse_msg = (lparam as u32) & 0xFFFF;
+                    match mouse_msg {
+                        WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                            ctx.shared.push_command(TrayCommand::ShowWindow);
+                        }
+                        WM_RBUTTONUP | WM_CONTEXTMENU => {
+                            show_context_menu(hwnd, &ctx.shared);
+                        }
+                        _ => {}
+                    }
+                }
+                0
+            }
+            WM_TRAY_UPDATE_TIP => {
+                if !user_ptr.is_null() {
+                    // SAFETY: `user_ptr` remains valid for the entire message loop on this thread.
+                    let ctx = unsafe { &*user_ptr };
+                    let mut nid = new_nid(hwnd, ctx.tray_id, ctx.hicon);
+                    nid.u_flags = NIF_TIP;
+                    write_tip(&mut nid.sz_tip, &ctx.shared.current_tooltip());
+                    // SAFETY: `nid` is fully initialized with `cb_size == size_of::<NotifyIconDataW>()`.
+                    unsafe {
+                        Shell_NotifyIconW(NIM_MODIFY, &nid);
+                    }
+                }
+                0
+            }
+            WM_CLOSE => {
+                // SAFETY: `hwnd` is owned by this thread and safe to destroy on close.
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
+                0
+            }
+            WM_DESTROY => {
+                if !user_ptr.is_null() {
+                    // SAFETY: `user_ptr` remains valid for the entire message loop on this thread.
+                    let ctx = unsafe { &*user_ptr };
+                    let delete_nid = new_nid(hwnd, ctx.tray_id, null_mut());
+                    // SAFETY: `hwnd` is still valid inside `WM_DESTROY`; deletes the tray icon cleanly.
+                    unsafe {
+                        Shell_NotifyIconW(NIM_DELETE, &delete_nid);
+                    }
+                    set_user_data(hwnd, 0);
+                }
+                // SAFETY: Posts `WM_QUIT` to exit the tray thread's `GetMessageW` loop.
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                0
+            }
+            _ => {
+                // SAFETY: Standard Win32 default window procedure forwarding.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+
+    pub(super) fn start(shared: Arc<SharedTrayState>) -> anyhow::Result<BackendHandle> {
+        let tray_id = NEXT_TRAY_ID.fetch_add(1, Ordering::Relaxed);
+        let hwnd_cell = Arc::new(AtomicIsize::new(0));
+        let hwnd_thread = Arc::clone(&hwnd_cell);
+        let shared_thread = Arc::clone(&shared);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<anyhow::Result<()>>(1);
+
+        let thread = std::thread::Builder::new()
+            .name("zinc-tray-win32".to_string())
+            .spawn(move || {
+                // SAFETY: `GetModuleHandleW(null)` returns the current executable's HINSTANCE.
+                let hinstance = unsafe { GetModuleHandleW(null_mut()) };
+                let class_name = wide(&format!("ZincTrayWindow_{tray_id}"));
+                let window_name = wide("ZincTray");
+
+                let wc = WndClassW {
+                    style: 0,
+                    lpfn_wnd_proc: wnd_proc,
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: hinstance,
+                    h_icon: null_mut(),
+                    h_cursor: null_mut(),
+                    hbr_background: null_mut(),
+                    lpsz_menu_name: null_mut(),
+                    lpsz_class_name: class_name.as_ptr(),
+                };
+
+                // SAFETY: `wc` is valid for the duration of `RegisterClassW`, with NUL-terminated class name.
+                let atom = unsafe { RegisterClassW(&wc) };
+                if atom == 0 {
+                    let _ = ready_tx.send(Err(anyhow::anyhow!("RegisterClassW failed for tray window")));
+                    return;
+                }
+
+                // SAFETY: Creates a hidden message-only window (`HWND_MESSAGE`) owned by this thread.
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        window_name.as_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        null_mut(),
+                        hinstance,
+                        null_mut(),
+                    )
+                };
+
+                if hwnd.is_null() {
+                    // SAFETY: `class_name` was registered above on `hinstance`.
+                    unsafe {
+                        UnregisterClassW(class_name.as_ptr(), hinstance);
+                    }
+                    let _ = ready_tx.send(Err(anyhow::anyhow!("CreateWindowExW failed for tray window")));
+                    return;
+                }
+
+                let (hicon, owns_icon) = load_tray_icon();
+                let ctx = Box::new(WindowContext {
+                    shared: Arc::clone(&shared_thread),
+                    tray_id,
+                    hicon,
+                });
+                let ctx_ptr = Box::into_raw(ctx);
+                set_user_data(hwnd, ctx_ptr as isize);
+
+                let mut nid = new_nid(hwnd, tray_id, hicon);
+                nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                nid.u_callback_message = WM_TRAY_CALLBACK;
+                write_tip(&mut nid.sz_tip, &shared_thread.current_tooltip());
+
+                // SAFETY: `nid` points to a valid `NotifyIconDataW` for `hwnd` owned by this thread.
+                let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+                if added == 0 {
+                    set_user_data(hwnd, 0);
+                    // SAFETY: `ctx_ptr` was created via `Box::into_raw` above and no window callbacks remain.
+                    unsafe {
+                        drop(Box::from_raw(ctx_ptr));
+                        DestroyWindow(hwnd);
+                        if owns_icon && !hicon.is_null() {
+                            DestroyIcon(hicon);
+                        }
+                        UnregisterClassW(class_name.as_ptr(), hinstance);
+                    }
+                    let _ = ready_tx.send(Err(anyhow::anyhow!(
+                        "Shell_NotifyIconW(NIM_ADD) failed; desktop tray unavailable"
+                    )));
+                    return;
+                }
+
+                hwnd_thread.store(hwnd as isize, Ordering::Release);
+                shared_thread.active.store(true, Ordering::Release);
+                let _ = ready_tx.send(Ok(()));
+
+                let mut msg = Msg {
+                    hwnd: null_mut(),
+                    message: 0,
+                    w_param: 0,
+                    l_param: 0,
+                    time: 0,
+                    pt: Point::default(),
+                };
+                loop {
+                    // SAFETY: `msg` is stack-allocated and valid for `GetMessageW`.
+                    let res = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+                    if res <= 0 {
+                        break;
+                    }
+                    // SAFETY: `msg` was populated by `GetMessageW` on this thread.
+                    unsafe {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                hwnd_thread.store(0, Ordering::Release);
+                shared_thread.active.store(false, Ordering::Release);
+
+                let delete_nid = new_nid(hwnd, tray_id, null_mut());
+                // SAFETY: Ensures the tray icon is removed if the loop exited unexpectedly, frees `ctx_ptr`,
+                // and releases icon/window class resources owned by this thread.
+                unsafe {
+                    Shell_NotifyIconW(NIM_DELETE, &delete_nid);
+                    drop(Box::from_raw(ctx_ptr));
+                    if owns_icon && !hicon.is_null() {
+                        DestroyIcon(hicon);
+                    }
+                    UnregisterClassW(class_name.as_ptr(), hinstance);
+                }
+            })
+            .context("Failed to spawn Windows system tray thread")?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(BackendHandle {
+                hwnd: hwnd_cell,
+                thread: Some(thread),
+            }),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(anyhow::anyhow!("Windows system tray thread exited before initialization"))
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// macOS / other Unix / wasm32: Clean non-failing fallback handle
+// -----------------------------------------------------------------------------
+
+#[cfg(not(any(
+    all(target_os = "linux", not(target_arch = "wasm32")),
+    all(target_os = "windows", not(target_arch = "wasm32")),
+)))]
+mod fallback {
+    use std::sync::Arc;
+
+    use super::SharedTrayState;
+
+    pub(super) struct BackendHandle;
+
+    impl BackendHandle {
+        pub(super) fn notify_status_changed(&self) {}
+
+        pub(super) fn stop(&mut self) {}
+    }
+
+    pub(super) fn start(_shared: Arc<SharedTrayState>) -> anyhow::Result<BackendHandle> {
+        Ok(BackendHandle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_tray_tooltip_covers_all_combinations() {
+        let both = format_tray_tooltip(true, true);
+        let zotero_only = format_tray_tooltip(true, false);
+        let word_only = format_tray_tooltip(false, true);
+        let neither = format_tray_tooltip(false, false);
+
+        assert!(both.starts_with("Zinc"));
+        assert!(both.contains(":23119"));
+        assert!(both.contains(":23116"));
+
+        assert!(zotero_only.starts_with("Zinc"));
+        assert!(zotero_only.contains(":23119"));
+        assert!(!zotero_only.contains(":23116"));
+
+        assert!(word_only.starts_with("Zinc"));
+        assert!(!word_only.contains(":23119"));
+        assert!(word_only.contains(":23116"));
+
+        assert!(neither.starts_with("Zinc"));
+        assert!(!neither.contains(":23119"));
+        assert!(!neither.contains(":23116"));
+
+        let unique = std::collections::HashSet::from([both, zotero_only, word_only, neither]);
+        assert_eq!(unique.len(), 4);
+    }
+
+    #[test]
+    fn command_queue_preserves_fifo_order_and_drains_cleanly() {
+        let state = SharedTrayState::new(TrayStatus {
+            zotero_port_active: true,
+            word_port_active: true,
+            tooltip: format_tray_tooltip(true, true),
+        });
+
+        assert!(state.drain_commands().is_empty());
+
+        state.push_command(TrayCommand::ShowWindow);
+        state.push_command(TrayCommand::OpenSettings);
+        state.push_command(TrayCommand::Quit);
+
+        assert_eq!(
+            state.drain_commands(),
+            vec![
+                TrayCommand::ShowWindow,
+                TrayCommand::OpenSettings,
+                TrayCommand::Quit,
+            ]
+        );
+        assert!(state.drain_commands().is_empty());
+    }
+
+    #[test]
+    fn update_status_refreshes_tooltip() {
+        let state = SharedTrayState::new(TrayStatus {
+            zotero_port_active: false,
+            word_port_active: false,
+            tooltip: format_tray_tooltip(false, false),
+        });
+        assert_eq!(state.current_tooltip(), format_tray_tooltip(false, false));
+
+        let next = format_tray_tooltip(true, false);
+        state.set_status(TrayStatus {
+            zotero_port_active: true,
+            word_port_active: false,
+            tooltip: next.clone(),
+        });
+        assert_eq!(state.current_tooltip(), next);
+    }
+}

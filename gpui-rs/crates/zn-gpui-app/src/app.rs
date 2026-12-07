@@ -1,5 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
     actions, div, prelude::*, px, rgba, Action, App, ClickEvent, Context, CursorStyle, Entity,
@@ -232,6 +236,25 @@ pub struct ZincApp {
     narrow_open_pane: Option<PaneSlot>,
     /// `AppState::shortcuts_revision` the key bindings were last built for.
     applied_shortcuts_revision: u64,
+    /// Active OS system tray controller (`BackgroundServiceMode::SystemTray` or `--tray`).
+    #[cfg(not(target_arch = "wasm32"))]
+    tray: Option<crate::tray::SystemTrayHandle>,
+    /// Last `(zotero_port_active, word_port_active)` state pushed to the tray tooltip.
+    #[cfg(not(target_arch = "wasm32"))]
+    last_tray_ports: Option<(bool, bool)>,
+    /// Avoid retrying tray startup on every poll tick when the desktop has no tray backend.
+    #[cfg(not(target_arch = "wasm32"))]
+    tray_start_failed: bool,
+    /// Keep the tray icon active when launched explicitly with `--tray`, unless the user later
+    /// switches the background service mode away from `SystemTray` in Settings.
+    #[cfg(not(target_arch = "wasm32"))]
+    force_tray: bool,
+    /// Last observed `BackgroundServiceMode` so we can detect user changes in Settings.
+    #[cfg(not(target_arch = "wasm32"))]
+    last_background_mode: Option<zn_services::BackgroundServiceMode>,
+    /// Shared flag set when the user explicitly chooses Quit (keyboard shortcut, menu, or tray).
+    #[cfg(not(target_arch = "wasm32"))]
+    explicit_quit: Option<Arc<AtomicBool>>,
 }
 
 impl ZincApp {
@@ -313,6 +336,18 @@ impl ZincApp {
             last_viewport_narrow: false,
             narrow_open_pane: None,
             applied_shortcuts_revision: shortcuts_revision,
+            #[cfg(not(target_arch = "wasm32"))]
+            tray: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_tray_ports: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            tray_start_failed: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            force_tray: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_background_mode: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            explicit_quit: None,
         };
         app.sync_reader_views(&state, cx);
         app.sync_section_state(cx);
@@ -320,6 +355,14 @@ impl ZincApp {
         // and the plugin timer pump on the background executor (desktop plugins only).
         #[cfg(not(target_arch = "wasm32"))]
         state.update(cx, |st, cx| st.wire_plugin_lifecycle(cx));
+        #[cfg(not(target_arch = "wasm32"))]
+        cx.on_app_quit(|this: &mut Self, _cx| {
+            hot_call(|| {
+                this.stop_tray();
+            });
+            async {}
+        })
+        .detach();
         app
     }
 
@@ -2525,6 +2568,152 @@ impl Focusable for ZincApp {
 impl Render for ZincApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         hot_call(|| self.render_inner(window, cx))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ZincApp {
+    /// Wire the shared explicit-quit flag so `TrayCommand::Quit` suppresses close-time handoff.
+    pub fn set_explicit_quit_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.explicit_quit = Some(flag);
+    }
+
+    /// Hand an already-started tray handle (e.g. from `--tray` startup) to `ZincApp`.
+    pub fn install_initial_tray(
+        &mut self,
+        tray: crate::tray::SystemTrayHandle,
+        force_tray: bool,
+    ) {
+        if let Some(mut existing) = self.tray.take() {
+            existing.stop();
+        }
+        self.tray = Some(tray);
+        self.last_tray_ports = None;
+        self.tray_start_failed = false;
+        self.force_tray = force_tray;
+    }
+
+    /// Returns true if a platform system tray icon is currently active and able to restore Zinc.
+    pub fn has_active_tray(&self) -> bool {
+        self.tray
+            .as_ref()
+            .is_some_and(crate::tray::SystemTrayHandle::is_active)
+    }
+
+    /// Stop and remove the platform system tray icon, if running.
+    pub fn stop_tray(&mut self) {
+        if let Some(mut tray) = self.tray.take() {
+            tray.stop();
+        }
+        self.last_tray_ports = None;
+    }
+
+    /// Sync the system tray lifecycle, refresh its tooltip, drain pending tray commands, and
+    /// bring the desktop window to the foreground when an external word processor requests a
+    /// Citation Picker or Document Preferences dialog.
+    pub fn poll_desktop_integrations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (is_demo, bg_mode, zotero_port_active, word_port_active) = {
+            let st = self.state.read(cx);
+            (
+                st.is_demo,
+                st.zotero_compat_settings().background_mode,
+                st.service_status.zotero_port_state == zn_services::ZoteroPortState::Active,
+                st.service_status.word_processor_port_state == zn_services::ZoteroPortState::Active,
+            )
+        };
+
+        let is_automation = std::env::var("ZN_AUTOMATION").is_ok();
+        let allow_tray = !is_demo && !is_automation;
+
+        if self.last_background_mode != Some(bg_mode) {
+            if self.last_background_mode == Some(zn_services::BackgroundServiceMode::SystemTray)
+                && bg_mode != zn_services::BackgroundServiceMode::SystemTray
+            {
+                self.force_tray = false;
+            }
+            if bg_mode != zn_services::BackgroundServiceMode::SystemTray {
+                self.tray_start_failed = false;
+            }
+            self.last_background_mode = Some(bg_mode);
+        }
+
+        let want_tray = allow_tray
+            && (self.force_tray || bg_mode == zn_services::BackgroundServiceMode::SystemTray);
+
+        if want_tray && self.tray.is_none() && !self.tray_start_failed {
+            let initial_status = crate::tray::TrayStatus {
+                zotero_port_active,
+                word_port_active,
+                tooltip: crate::tray::format_tray_tooltip(zotero_port_active, word_port_active),
+            };
+            match crate::tray::SystemTrayHandle::start(initial_status) {
+                Ok(handle) => {
+                    self.tray = Some(handle);
+                    self.last_tray_ports = Some((zotero_port_active, word_port_active));
+                }
+                Err(err) => {
+                    log::debug!("zinc-gpui: system tray unavailable ({err})");
+                    self.tray_start_failed = true;
+                }
+            }
+        } else if !want_tray && self.tray.is_some() {
+            self.stop_tray();
+        }
+
+        if let Some(ref tray) = self.tray {
+            let current_ports = (zotero_port_active, word_port_active);
+            if self.last_tray_ports != Some(current_ports) {
+                tray.update_status(crate::tray::TrayStatus {
+                    zotero_port_active,
+                    word_port_active,
+                    tooltip: crate::tray::format_tray_tooltip(
+                        zotero_port_active,
+                        word_port_active,
+                    ),
+                });
+                self.last_tray_ports = Some(current_ports);
+            }
+        }
+
+        let tray_commands = self
+            .tray
+            .as_ref()
+            .map(crate::tray::SystemTrayHandle::drain_commands)
+            .unwrap_or_default();
+        for cmd in tray_commands {
+            match cmd {
+                crate::tray::TrayCommand::ShowWindow => {
+                    Self::activate_desktop_window(window, cx);
+                }
+                crate::tray::TrayCommand::OpenSettings => {
+                    Self::activate_desktop_window(window, cx);
+                    self.state
+                        .update(cx, |s, cx| s.open_settings(Some("integrations"), cx));
+                }
+                crate::tray::TrayCommand::Quit => {
+                    if let Some(ref flag) = self.explicit_quit {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    self.stop_tray();
+                    zn_ui_theme::telemetry::mark_clean_exit();
+                    cx.quit();
+                    return;
+                }
+            }
+        }
+
+        let should_activate = self
+            .state
+            .update(cx, |s, _| s.take_pending_window_activate());
+        if should_activate {
+            Self::activate_desktop_window(window, cx);
+        }
+    }
+
+    fn activate_desktop_window(window: &mut Window, cx: &mut Context<Self>) {
+        cx.activate(true);
+        window.activate_window();
+        crate::win_native::force_show_and_lift(false);
     }
 }
 
