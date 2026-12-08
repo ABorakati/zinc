@@ -227,6 +227,7 @@ impl WordProcessorServerHandle {
     /// Signal the listener and retry threads to exit and join them cleanly.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        crate::api_routes::integration::slot_for(&self.ui_selection).notify_all();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -304,7 +305,7 @@ mod native_impl {
     use std::io::{self, ErrorKind, Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::{Arc, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -319,15 +320,17 @@ mod native_impl {
 
     use super::MAX_FRAME_BYTES;
     use crate::api_routes::RouteCtx;
-    use crate::api_routes::integration::{AppFormatter, Shared, expire_dialog, now_ms, slot_for};
+    use crate::api_routes::integration::{
+        AppFormatter, SlotState, expire_dialog, now_ms, slot_for,
+    };
     use crate::connector_server::UiSelectionState;
 
     /// Protocol version advertised to `Application_getActiveDocument`.
     const PROTOCOL_VERSION: i64 = 4;
     /// Poll interval while waiting for the non-blocking accept loop.
     const ACCEPT_POLL_MS: u64 = 20;
-    /// Poll interval while waiting for an interactive dialog answer.
-    const DIALOG_POLL_MS: u64 = 40;
+    /// Maximum Condvar wait slice while waiting for a dialog answer (checks `stop` / expiry).
+    const DIALOG_WAIT_SLICE_MS: u64 = 250;
     /// Interval between attempts to acquire the preferred port when busy.
     const PREFERRED_PORT_RETRY_MS: u64 = 500;
     /// Slice sleep inside the retry wait so `stop()` returns promptly.
@@ -1205,7 +1208,7 @@ mod native_impl {
 
     /// Expire an abandoned transaction cleanly without altering `last_poll_ms`, so a broken TCP
     /// client never leaves the shared integration slot stuck in progress.
-    fn abort_active_transaction(slot: &Mutex<Shared>) {
+    fn abort_active_transaction(slot: &SlotState) {
         let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
         let shared = &mut *guard;
         if shared.state.in_progress() || shared.state.pending_dialog.is_some() {
@@ -1218,14 +1221,15 @@ mod native_impl {
             shared.state.tick_timeouts(far_future);
         }
         shared.parked = None;
+        slot.notify_all();
     }
 
-    /// Poll `slot` every [`DIALOG_POLL_MS`] until the open dialog is answered (yielding the next
+    /// Block on `slot`'s `Condvar` until the open dialog is answered (yielding the next
     /// [`ClientCommand`] in `shared.parked`), cancelled/expired, or the server stops.
     ///
     /// Invokes `on_dialog_wake` once for each distinct pending dialog ID.
     fn wait_for_dialog_answer(
-        slot: &Mutex<Shared>,
+        slot: &SlotState,
         db: &dyn SqlBackend,
         fmt: &dyn IntegrationFormatter,
         stop: &AtomicBool,
@@ -1236,32 +1240,32 @@ mod native_impl {
         if let Some(wake) = on_dialog_wake {
             wake();
         }
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            let newly_opened = {
-                let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                let shared = &mut *guard;
-                let now = now_ms();
-                expire_dialog(shared, db, fmt, now);
-                shared.state.tick_timeouts(now);
-                if let Some(cmd) = shared.parked.take() {
-                    return Some(cmd);
-                }
-                match &shared.state.pending_dialog {
-                    Some(dlg) if dlg.id != last_woken_id => Some(dlg.id.clone()),
-                    Some(_) => None,
-                    None => return None,
-                }
+            let now = now_ms();
+            expire_dialog(&mut guard, db, fmt, now);
+            guard.state.tick_timeouts(now);
+            if let Some(cmd) = guard.parked.take() {
+                return Some(cmd);
+            }
+            let newly_opened = match &guard.state.pending_dialog {
+                Some(dlg) if dlg.id != last_woken_id => Some(dlg.id.clone()),
+                Some(_) => None,
+                None => return None,
             };
             if let Some(new_id) = newly_opened {
                 last_woken_id = new_id;
+                drop(guard);
                 if let Some(wake) = on_dialog_wake {
                     wake();
                 }
+                guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                continue;
             }
-            thread::sleep(Duration::from_millis(DIALOG_POLL_MS));
+            guard = slot.wait_timeout(guard, Duration::from_millis(DIALOG_WAIT_SLICE_MS));
         }
     }
 
@@ -2351,6 +2355,7 @@ mod native_impl {
                             )
                             .expect("answer citation dialog");
                         guard.parked = next;
+                        slot.notify_all();
                         return;
                     }
                     thread::sleep(Duration::from_millis(15));
@@ -2500,6 +2505,7 @@ mod native_impl {
                             )
                             .expect("answer DocPrefs dialog");
                         guard.parked = next;
+                        slot.notify_all();
                         return;
                     }
                     thread::sleep(Duration::from_millis(15));

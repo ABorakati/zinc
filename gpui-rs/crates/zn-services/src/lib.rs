@@ -567,6 +567,7 @@ impl ServicesManager {
                     if let Some(cmd) = next {
                         shared.parked = Some(cmd);
                     }
+                    slot.notify_all();
                     Ok(())
                 }
                 Err((_code, body)) => Err(body

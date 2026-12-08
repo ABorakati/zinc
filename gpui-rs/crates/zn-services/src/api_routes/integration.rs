@@ -24,8 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::thread;
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
@@ -60,7 +59,42 @@ pub(crate) struct Shared {
     pub(crate) parked: Option<ClientCommand>,
 }
 
-pub(crate) type Slot = Arc<Mutex<Shared>>;
+/// Mutex + Condvar pair backing one app's integration slot so waiters (both HTTP `respond`
+/// holds and Port 23116 dialog waits) wake immediately when a dialog is answered or aborted.
+pub(crate) struct SlotState {
+    inner: Mutex<Shared>,
+    changed: Condvar,
+}
+
+impl SlotState {
+    pub(crate) fn new(shared: Shared) -> Self {
+        Self {
+            inner: Mutex::new(shared),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, Shared>> {
+        self.inner.lock()
+    }
+
+    pub(crate) fn notify_all(&self) {
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn wait_timeout<'a>(
+        &self,
+        guard: MutexGuard<'a, Shared>,
+        dur: Duration,
+    ) -> MutexGuard<'a, Shared> {
+        match self.changed.wait_timeout(guard, dur) {
+            Ok((g, _)) => g,
+            Err(poisoned) => poisoned.into_inner().0,
+        }
+    }
+}
+
+pub(crate) type Slot = Arc<SlotState>;
 
 /// One slot per `UiSelectionState` (both listeners of an app share it; each test server has its
 /// own). Slots of dropped states are removed on the next lookup.
@@ -75,7 +109,7 @@ pub(crate) fn slot_for(ui: &Arc<UiSelectionState>) -> Slot {
     {
         return Arc::clone(slot);
     }
-    let slot = Arc::new(Mutex::new(Shared {
+    let slot = Arc::new(SlotState::new(Shared {
         state: IntegrationState::new(),
         parked: None,
     }));
@@ -135,6 +169,7 @@ pub(super) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse
                 if res.status == 200 {
                     // a new transaction: nothing of the last one is wanted any more
                     shared.parked = None;
+                    slot.notify_all();
                 }
                 return Some(res);
             }
@@ -175,6 +210,7 @@ pub(super) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse
                     {
                         Ok(next) => {
                             shared.parked = next;
+                            slot.notify_all();
                             json_response(200, &json!({ "ok": true }))
                         }
                         Err((status, value)) => json_response(status, &value),
@@ -203,8 +239,9 @@ pub(super) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse
 const HOLD_MS: u64 = 25_000;
 #[cfg(test)]
 const HOLD_MS: u64 = 200;
-/// Pause between two looks at the shared state while a request is held.
-const HOLD_POLL_MS: u64 = 50;
+/// Maximum Condvar wait slice while holding a `respond` request so dialog expiry is still
+/// checked periodically even when no answer notification arrives.
+const HOLD_WAIT_SLICE_MS: u64 = 250;
 
 /// What a held `respond` ends with.
 enum Held {
@@ -217,38 +254,35 @@ enum Held {
 }
 
 /// The official Word and Google Docs plugins expect `respond` to answer only once the person has
-/// used the dialog, as the old server did. This holds the request on the listener thread, looking
-/// at the shared state every [`HOLD_POLL_MS`] (the lock is taken for each look, never kept while
-/// sleeping) until the dialog is answered, cancelled or timed out, or `hold_ms` has passed. The
-/// answer has to come from the other listener (the app window talks to port 23120, Word to
-/// 23119) because this listener is busy. `tick` runs at every look (dialog expiry).
+/// used the dialog, as the old server did. This holds the request on the listener thread using the
+/// slot's `Condvar` (waking immediately when answered or aborted, and re-checking expiry at most
+/// every [`HOLD_WAIT_SLICE_MS`]) until the dialog is answered, cancelled or timed out, or `hold_ms`
+/// has passed.
 fn hold_for_dialog(
-    slot: &Mutex<Shared>,
+    slot: &SlotState,
     hold_ms: u64,
     mut tick: impl FnMut(&mut Shared, i64),
 ) -> Held {
     let start = Instant::now();
     let limit = Duration::from_millis(hold_ms);
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
-        let open = {
-            let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-            let shared = &mut *guard;
-            let now = now_ms();
-            tick(shared, now);
-            shared.state.tick_timeouts(now);
-            if let Some(cmd) = shared.parked.take() {
-                return Held::Command(cmd);
-            }
-            match &shared.state.pending_dialog {
-                Some(dialog) => dialog.id.clone(),
-                None => return Held::Gone,
-            }
+        let now = now_ms();
+        tick(&mut guard, now);
+        guard.state.tick_timeouts(now);
+        if let Some(cmd) = guard.parked.take() {
+            return Held::Command(cmd);
+        }
+        let open = match &guard.state.pending_dialog {
+            Some(dialog) => dialog.id.clone(),
+            None => return Held::Gone,
         };
         let spent = start.elapsed();
         if spent >= limit {
             return Held::Waiting(open);
         }
-        thread::sleep(Duration::from_millis(HOLD_POLL_MS).min(limit - spent));
+        let wait = Duration::from_millis(HOLD_WAIT_SLICE_MS).min(limit - spent);
+        guard = slot.wait_timeout(guard, wait);
     }
 }
 
@@ -1166,7 +1200,7 @@ mod tests {
         assert_eq!(exec(&srv, "refresh").status, 200);
     }
 
-    fn shared_with_dialog(id: &str) -> Mutex<Shared> {
+    fn shared_with_dialog(id: &str) -> SlotState {
         let mut state = IntegrationState::new();
         state.pending_dialog = Some(zn_zport::integration::PendingDialogInfo {
             id: id.to_owned(),
@@ -1175,7 +1209,7 @@ mod tests {
             secret: "s".repeat(24),
             created_at_ms: now_ms(),
         });
-        Mutex::new(Shared {
+        SlotState::new(Shared {
             state,
             parked: None,
         })
@@ -1186,14 +1220,15 @@ mod tests {
         let slot = Arc::new(shared_with_dialog("dlg1"));
         let answerer = {
             let slot = Arc::clone(&slot);
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(120));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
                 let mut shared = slot.lock().unwrap();
                 shared.state.pending_dialog = None;
                 shared.parked = Some(ClientCommand {
                     command: "Field.setCode".to_owned(),
                     arguments: vec![json!("doc1")],
                 });
+                slot.notify_all();
             })
         };
         let started = Instant::now();
