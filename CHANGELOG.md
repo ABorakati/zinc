@@ -9,6 +9,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-08
+
+### Added
+- **Restored Word add-in & Browser Connector install buttons in Settings > Integrations:** direct **Install** / **Reinstall** / **Uninstall** controls for the Microsoft Word COM add-in and Browser Connector native-messaging host, with a close-Word safety guard and packaged Velopack path discovery alongside dev layouts.
+- **Startup missing-connector reminder:** shows an unobtrusive bottom-right card on launch when the Word add-in or Browser Connector is not installed, with one-click install actions, **Integrations Settings**, and **Never ask again**.
+- **Settings toggle for startup connector prompts:** **Notify on startup if connectors are not installed** in Settings > Integrations (`promptMissingConnectors`, on by default).
+- **Documentation screenshots:** added floating citation picker (compact & expanded) and Document Preferences screenshots to the user guides and README.
+
+### Fixed
+- **Local Zotero sync worker races:** captured post-sync file and outbox stamps before publishing idle state, stopped clearing pending `push_due`/`pull_due` timers when only the other side fires, and included the SQLite header file change counter in file stamps so rapid same-size commits are never missed.
+- **CI build cache sizing:** bumped `kache` `max-size` to `4GiB` in `gpui-rs.yml` to prevent mid-build cache evictions.
+
 ## [0.4.3] - 2026-12-07
 
 ### Added
@@ -615,7 +627,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.3...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/ABorakati/zinc/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/ABorakati/zinc/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ABorakati/zinc/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/ABorakati/zinc/compare/v0.4.0...v0.4.1
