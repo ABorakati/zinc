@@ -2010,75 +2010,59 @@ fn style_category_label(cat: &str) -> &'static str {
 }
 
 pub(crate) fn parse_citation_payload(json: &str) -> CitationPayload {
-    let Some(root) = parse_mini_json(json) else {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
         return CitationPayload::default();
     };
     let is_note = root
         .get("isNote")
-        .and_then(MiniJson::as_bool)
+        .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let unsorted = root
         .get("unsorted")
-        .and_then(MiniJson::as_bool)
+        .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let style = root
         .get("style")
-        .and_then(MiniJson::as_str)
+        .and_then(serde_json::Value::as_str)
         .map(normalize_style_id)
         .unwrap_or_default();
 
+    let flex_str = |entry: &serde_json::Value, key: &str| -> String {
+        match entry.get(key) {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        }
+    };
+
     let mut items = Vec::new();
-    if let Some(arr) = root.get("items").and_then(MiniJson::as_array) {
+    if let Some(arr) = root.get("items").and_then(serde_json::Value::as_array) {
         for (idx, entry) in arr.iter().enumerate() {
             let key = entry
                 .get("key")
-                .and_then(MiniJson::as_str)
+                .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let title = entry
-                .get("title")
-                .and_then(MiniJson::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let creators = entry
-                .get("creators")
-                .and_then(MiniJson::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let year = entry
-                .get("year")
-                .and_then(MiniJson::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let locator = entry
-                .get("locator")
-                .and_then(MiniJson::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let title = flex_str(entry, "title");
+            let creators = flex_str(entry, "creators");
+            let year = flex_str(entry, "year");
+            let locator = flex_str(entry, "locator");
             let label = entry
                 .get("label")
-                .and_then(MiniJson::as_str)
+                .and_then(serde_json::Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("page")
                 .to_owned();
-            let prefix = entry
-                .get("prefix")
-                .and_then(MiniJson::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let suffix = entry
-                .get("suffix")
-                .and_then(MiniJson::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let prefix = flex_str(entry, "prefix");
+            let suffix = flex_str(entry, "suffix");
             let suppress_author = entry
                 .get("suppressAuthor")
-                .and_then(MiniJson::as_bool)
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             let author_only = entry
                 .get("authorOnly")
-                .and_then(MiniJson::as_bool)
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
 
             items.push(ClusterItem {

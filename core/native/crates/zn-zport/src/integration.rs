@@ -157,60 +157,565 @@ fn strip_word_switches(code: &str) -> &str {
     c
 }
 
-pub fn parse_field_code(code: &str) -> Option<ParsedFieldCode> {
-    let c = strip_word_switches(code.trim());
-    if let Some(after_addin) = c.strip_prefix("ADDIN") {
-        let after_ws = after_addin.trim_start();
-        if !after_ws.is_empty() && after_ws.len() < after_addin.len() {
-            if let Some(after_item) = after_ws.strip_prefix("ZOTERO_ITEM") {
-                let next_ok = after_item
-                    .chars()
-                    .next()
-                    .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
-                if next_ok {
-                    let mut rest = after_item.trim_start();
-                    if let Some(after_csl) = rest.strip_prefix("CSL_CITATION")
-                        && after_csl.chars().next().is_none_or(char::is_whitespace)
-                    {
-                        rest = after_csl.trim_start();
-                    }
-                    let val: Value = serde_json::from_str(rest.trim()).ok()?;
-                    let obj = val.as_object()?;
-                    if !obj.get("citationItems").is_some_and(Value::is_array) {
-                        return None;
-                    }
-                    let mut data: CitationData = serde_json::from_value(val).ok()?;
-                    for ci in &data.citation_items {
-                        let _ = ci;
-                    }
-                    if data.extra.contains_key("citationID") {
-                        data.extra.remove("citationID");
-                    }
-                    return Some(ParsedFieldCode::Item(data));
-                }
-            }
-            if let Some(after_bibl) = after_ws.strip_prefix("ZOTERO_BIBL") {
-                let next_ok = after_bibl
-                    .chars()
-                    .next()
-                    .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
-                if next_ok {
-                    let mut rest = after_bibl.trim();
-                    if let Some(before) = rest.strip_suffix("CSL_BIBLIOGRAPHY") {
-                        rest = before.trim();
-                    }
-                    let json_str = if rest.is_empty() { "{}" } else { rest };
-                    let val: Value = serde_json::from_str(json_str).ok()?;
-                    if !val.is_object() {
-                        return None;
-                    }
-                    let data: BibliographyData = serde_json::from_value(val).ok()?;
-                    return Some(ParsedFieldCode::Bibl(data));
-                }
-            }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawFieldKind {
+    Item,
+    Bibl,
+}
+
+const LOCATOR_TYPE_TERMS: &[&str] = &[
+    "page",
+    "book",
+    "chapter",
+    "column",
+    "figure",
+    "folio",
+    "issue",
+    "line",
+    "note",
+    "opus",
+    "paragraph",
+    "part",
+    "section",
+    "sub verbo",
+    "volume",
+    "verse",
+];
+
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() >= suffix.len() {
+        let split = s.len() - suffix.len();
+        if s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix) {
+            return Some(&s[..split]);
         }
     }
     None
+}
+
+fn token_boundary_ok(rest: &str) -> bool {
+    rest.chars()
+        .next()
+        .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+}
+
+/// Strip leading `"ADDIN ZOTERO_"` or `"ZOTERO_"` prefix (ASCII case-insensitive), returning the
+/// inner wire code (`"ITEM ..."`, `"CITATION ..."`, `"BIBL ..."`, `"TEMP"`, etc.).
+fn strip_addin_zotero_prefix(code: &str) -> &str {
+    let trimmed = code.trim();
+    if let Some(after_addin) = strip_ascii_prefix_ci(trimmed, "ADDIN") {
+        let after_ws = after_addin.trim_start();
+        if !after_ws.is_empty()
+            && after_ws.len() < after_addin.len()
+            && let Some(after_zotero) = strip_ascii_prefix_ci(after_ws, "ZOTERO_")
+        {
+            return after_zotero.trim_start();
+        }
+    }
+    if let Some(after_zotero) = strip_ascii_prefix_ci(trimmed, "ZOTERO_") {
+        return after_zotero.trim_start();
+    }
+    trimmed
+}
+
+/// Classify a full stored field code (`ADDIN ZOTERO_ITEM ...`, `ADDIN ZOTERO_CITATION ...`,
+/// `ADDIN ZOTERO_BIBL ...`) following upstream Zotero's `Field.loadExisting` (`ITEM`, `CITATION`,
+/// `BIBL`). Non-Zotero `ADDIN` fields (e.g. `ADDIN EN.CITE`) return `None`.
+fn classify_full_field_code(code: &str) -> Option<(RawFieldKind, &str)> {
+    let c = strip_word_switches(code.trim());
+    let after_addin = strip_ascii_prefix_ci(c, "ADDIN")?;
+    let after_ws = after_addin.trim_start();
+    if after_ws.is_empty() || after_ws.len() == after_addin.len() {
+        return None;
+    }
+    let after_zotero = strip_ascii_prefix_ci(after_ws, "ZOTERO_")?;
+    classify_inner_field_code(after_zotero)
+}
+
+/// Classify a wire field code (with or without `ADDIN ZOTERO_` / `ZOTERO_` prefix).
+fn classify_wire_field_kind(wire_code: &str) -> Option<RawFieldKind> {
+    let c = strip_word_switches(wire_code.trim());
+    let inner = strip_addin_zotero_prefix(c);
+    classify_inner_field_code(inner).map(|(kind, _)| kind)
+}
+
+fn classify_inner_field_code(inner: &str) -> Option<(RawFieldKind, &str)> {
+    let inner = inner.trim_start();
+    for kw in ["ITEM", "CITATION"] {
+        if let Some(rest) = strip_ascii_prefix_ci(inner, kw)
+            && token_boundary_ok(rest)
+        {
+            return Some((RawFieldKind::Item, rest.trim_start()));
+        }
+    }
+    if let Some(rest) = strip_ascii_prefix_ci(inner, "BIBL")
+        && token_boundary_ok(rest)
+    {
+        return Some((RawFieldKind::Bibl, rest.trim_start()));
+    }
+    None
+}
+
+/// Extract the outer `{ ... }` JSON slice from a field body, mirroring upstream Zotero's
+/// `Field.prototype.getCode()` (`code.substring(code.indexOf('{'), code.lastIndexOf('}') + 1)`).
+/// This automatically tolerates `CSL_CITATION`, `CSL_ITEM`, LibreOffice `RND...` suffixes, and
+/// Word field switches.
+fn extract_json_object_slice(rest: &str) -> Option<&str> {
+    let start = rest.find('{')?;
+    let end = rest.rfind('}')?;
+    if end > start {
+        Some(&rest[start..=end])
+    } else {
+        None
+    }
+}
+
+/// Parse JSON from a citation field, applying upstream Zotero's 2.1b1 double-brace repair if a
+/// direct parse fails (`{{...}}` -> `{...}`).
+fn parse_json_lenient(json_slice: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(json_slice) {
+        return Some(v);
+    }
+    if json_slice.starts_with("{{") && json_slice.ends_with("}}") {
+        let repaired = &json_slice[1..json_slice.len() - 1];
+        if let Ok(v) = serde_json::from_str::<Value>(repaired) {
+            return Some(v);
+        }
+    }
+    if json_slice.contains("{{") && json_slice.contains("}}") {
+        let repaired = json_slice.replace("{{", "{").replace("}}", "}");
+        if let Ok(v) = serde_json::from_str::<Value>(&repaired) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn value_as_flexible_bool(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n.as_f64().map(|f| f != 0.0 && !f.is_nan()),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn value_as_flexible_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn value_as_flexible_usize(v: &Value) -> Option<usize> {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|u| usize::try_from(u).ok())
+            .or_else(|| n.as_i64().map(|i| usize::try_from(i.max(0)).unwrap_or(0)))
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.max(0.0) as usize)),
+        Value::String(s) => s.trim().parse::<i64>().ok().map(|i| usize::try_from(i.max(0)).unwrap_or(0)),
+        _ => None,
+    }
+}
+
+fn parse_locator_label(v: &Value) -> Option<String> {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|idx| LOCATOR_TYPE_TERMS.get(idx as usize))
+            .map(|s| (*s).to_owned()),
+        Value::String(s) => {
+            let t = s.trim();
+            if let Ok(idx) = t.parse::<usize>()
+                && let Some(term) = LOCATOR_TYPE_TERMS.get(idx)
+            {
+                return Some((*term).to_owned());
+            }
+            if t.is_empty() {
+                None
+            } else {
+                Some(s.clone())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_uris_from_value(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Array(arr) => {
+            for entry in arr {
+                if let Some(s) = entry.as_str()
+                    && !s.is_empty()
+                    && !out.iter().any(|u| u == s)
+                {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+        Value::String(s) if !s.is_empty() => {
+            if !out.iter().any(|u| u == s) {
+                out.push(s.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Convert a parsed JSON `Value` into `CitationData`, mirroring upstream Zotero's
+/// `CitationField.prototype.unserialize()` + `upgradeCruft()` so real-world citations from any
+/// Zotero/Word/LibreOffice version parse without silently dropping items.
+fn parse_citation_data_value(val: Value) -> Option<CitationData> {
+    let Value::Object(mut obj) = val else {
+        return None;
+    };
+
+    // Upstream upgradeCruft(): recover uppercase Zotero 2.x `CITATIONITEMS` and Mac Word
+    // "All Caps" formatting (`CITATIONID` / `PROPERTIES` / `SCHEMA`).
+    if !obj.contains_key("citationItems")
+        && let Some(Value::Array(upper_items)) = obj.remove("CITATIONITEMS")
+    {
+        let mut normalized = Vec::with_capacity(upper_items.len());
+        for entry in upper_items {
+            if let Value::Object(map) = entry {
+                let mut m = Map::new();
+                for (k, v) in map {
+                    let nk = if k == "ITEMID" {
+                        "itemID".to_owned()
+                    } else {
+                        k.to_ascii_lowercase()
+                    };
+                    m.insert(nk, v);
+                }
+                normalized.push(Value::Object(m));
+            }
+        }
+        obj.insert("citationItems".to_owned(), Value::Array(normalized));
+    }
+
+    let mut all_caps_corrupted = false;
+    if !obj.contains_key("citationID")
+        && let Some(cid) = obj.remove("CITATIONID")
+    {
+        all_caps_corrupted = true;
+        obj.insert("citationID".to_owned(), cid);
+        if let Some(Value::Object(upper_props)) = obj.remove("PROPERTIES") {
+            let props_entry = obj
+                .entry("properties".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(pm) = props_entry {
+                if let Some(ni) = upper_props.get("NOTEINDEX") {
+                    pm.insert("noteIndex".to_owned(), ni.clone());
+                }
+                if let Some(un) = upper_props.get("UNSORTED") {
+                    pm.insert("unsorted".to_owned(), un.clone());
+                }
+            }
+        }
+        obj.remove("SCHEMA");
+    }
+
+    let raw_items = match obj.remove("citationItems") {
+        Some(Value::Array(arr)) => arr,
+        _ => return None,
+    };
+
+    let citation_id = obj
+        .remove("citationID")
+        .and_then(|v| value_as_flexible_string(&v))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(new_citation_id);
+
+    let schema = obj
+        .remove("schema")
+        .and_then(|v| match v {
+            Value::String(s) => Some(s),
+            _ => None,
+        });
+
+    let top_sort = obj.remove("sort");
+    let top_custom = obj.remove("custom");
+
+    let mut properties = CitationProperties::default();
+    if let Some(Value::Object(mut pm)) = obj.remove("properties") {
+        if let Some(v) = pm.remove("formattedCitation") {
+            properties.formatted_citation = value_as_flexible_string(&v);
+        }
+        if let Some(v) = pm.remove("plainCitation") {
+            properties.plain_citation = value_as_flexible_string(&v);
+        }
+        if let Some(v) = pm.remove("noteIndex") {
+            properties.note_index = value_as_flexible_usize(&v);
+        }
+        if let Some(v) = pm.remove("dontUpdate") {
+            properties.dont_update = value_as_flexible_bool(&v);
+        }
+        if let Some(v) = pm.remove("custom") {
+            properties.custom = value_as_flexible_string(&v);
+        }
+        if let Some(v) = pm.remove("unsorted") {
+            properties.unsorted = value_as_flexible_bool(&v);
+        }
+        properties.extra = pm;
+    }
+    if properties.unsorted.is_none()
+        && let Some(ref s) = top_sort
+        && let Some(sort_bool) = value_as_flexible_bool(s)
+    {
+        properties.unsorted = Some(!sort_bool);
+    }
+    if properties.custom.is_none()
+        && let Some(ref c) = top_custom
+        && let Some(cust_str) = value_as_flexible_string(c)
+    {
+        properties.custom = Some(cust_str);
+    }
+
+    let mut citation_items = Vec::with_capacity(raw_items.len());
+    for entry in raw_items {
+        let Value::Object(mut im) = entry else {
+            continue;
+        };
+        if all_caps_corrupted {
+            im.remove("uris");
+            im.remove("uri");
+            im.remove("itemdata");
+            im.remove("itemData");
+        }
+        let id = im
+            .remove("id")
+            .or_else(|| im.get("itemID").cloned())
+            .or_else(|| im.get("key").cloned())
+            .unwrap_or_else(|| Value::from(0));
+
+        let mut uris = Vec::new();
+        if let Some(v) = im.remove("uris") {
+            collect_uris_from_value(&v, &mut uris);
+        }
+        if let Some(v) = im.remove("uri") {
+            collect_uris_from_value(&v, &mut uris);
+        }
+
+        let item_data = im
+            .remove("itemData")
+            .or_else(|| im.remove("itemdata"))
+            .and_then(|v| match v {
+                Value::Object(mut m) => {
+                    if !m.contains_key("title-short")
+                        && let Some(st) = m.remove("shortTitle")
+                    {
+                        m.insert("title-short".to_owned(), st);
+                    }
+                    Some(m)
+                }
+                _ => None,
+            });
+
+        let locator = im
+            .remove("locator")
+            .and_then(|v| value_as_flexible_string(&v));
+
+        let label = im
+            .remove("label")
+            .or_else(|| im.remove("locatorType"))
+            .and_then(|v| parse_locator_label(&v));
+
+        let prefix = im
+            .remove("prefix")
+            .and_then(|v| value_as_flexible_string(&v));
+
+        let suffix = im
+            .remove("suffix")
+            .and_then(|v| value_as_flexible_string(&v));
+
+        let suppress_author = im
+            .remove("suppress-author")
+            .or_else(|| im.remove("suppressAuthor"))
+            .and_then(|v| value_as_flexible_bool(&v));
+
+        let author_only = im
+            .remove("author-only")
+            .or_else(|| im.remove("authorOnly"))
+            .and_then(|v| value_as_flexible_bool(&v));
+
+        citation_items.push(CitationItem {
+            id,
+            uris,
+            item_data,
+            locator,
+            label,
+            prefix,
+            suffix,
+            suppress_author,
+            author_only,
+            extra: im,
+        });
+    }
+
+    Some(CitationData {
+        citation_id,
+        properties,
+        citation_items,
+        schema,
+        extra: obj,
+    })
+}
+
+/// Parse legacy pre-Zotero-1.0 citation field codes (`id1|id2_p12|g3_`), matching upstream
+/// `CitationField.unserializePreZotero1_0`.
+fn parse_pre_zotero_1_0_citation(rest: &str) -> Option<CitationData> {
+    let trimmed = rest.trim();
+    if !trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let underscore_idx = trimmed.find('_')?;
+    let last_idx = trimmed.rfind('_')?;
+    let item_ids: Vec<&str> = trimmed[..underscore_idx]
+        .split('|')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if item_ids.is_empty() {
+        return None;
+    }
+    let locators: Option<Vec<&str>> = if last_idx > underscore_idx + 1 {
+        Some(trimmed[underscore_idx + 1..last_idx].split('|').collect())
+    } else {
+        None
+    };
+    let mut items = Vec::with_capacity(item_ids.len());
+    for (i, raw_id) in item_ids.iter().enumerate() {
+        let mut locator = None;
+        let mut label = None;
+        if let Some(ref locs) = locators
+            && let Some(raw_loc) = locs.get(i)
+            && !raw_loc.is_empty()
+        {
+            let mut chars = raw_loc.chars();
+            let prefix_ch = chars.next();
+            let loc_val = chars.as_str();
+            if !loc_val.is_empty() {
+                locator = Some(loc_val.to_owned());
+            }
+            label = match prefix_ch {
+                Some('p') => Some("page".to_owned()),
+                Some('g') => Some("paragraph".to_owned()),
+                Some('l') => Some("line".to_owned()),
+                _ => None,
+            };
+        }
+        items.push(CitationItem {
+            id: Value::String((*raw_id).to_owned()),
+            uris: Vec::new(),
+            item_data: None,
+            locator,
+            label,
+            prefix: None,
+            suffix: None,
+            suppress_author: None,
+            author_only: None,
+            extra: Map::new(),
+        });
+    }
+    Some(CitationData {
+        citation_id: new_citation_id(),
+        properties: CitationProperties::default(),
+        citation_items: items,
+        schema: None,
+        extra: Map::new(),
+    })
+}
+
+fn parse_bibliography_data_value(val: Value) -> Option<BibliographyData> {
+    let Value::Object(mut obj) = val else {
+        return None;
+    };
+    let uncited = match obj.remove("uncited") {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
+    let omitted = match obj.remove("omitted") {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
+    let custom = match obj.remove("custom") {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
+    Some(BibliographyData {
+        uncited,
+        omitted,
+        custom,
+        extra: obj,
+    })
+}
+
+fn parse_classified_field(kind: RawFieldKind, rest: &str) -> Option<ParsedFieldCode> {
+    match kind {
+        RawFieldKind::Item => {
+            if let Some(json_slice) = extract_json_object_slice(rest) {
+                let val = parse_json_lenient(json_slice)?;
+                let data = parse_citation_data_value(val)?;
+                return Some(ParsedFieldCode::Item(data));
+            }
+            if !rest.contains('{')
+                && let Some(data) = parse_pre_zotero_1_0_citation(rest)
+            {
+                return Some(ParsedFieldCode::Item(data));
+            }
+            None
+        }
+        RawFieldKind::Bibl => {
+            if let Some(json_slice) = extract_json_object_slice(rest) {
+                let val: Value = serde_json::from_str(json_slice).ok()?;
+                let data = parse_bibliography_data_value(val)?;
+                return Some(ParsedFieldCode::Bibl(data));
+            }
+            // Bare bibliography field with no JSON object (`ADDIN ZOTERO_BIBL CSL_BIBLIOGRAPHY`)
+            let mut stripped = rest.trim();
+            if let Some(rnd_pos) = stripped.rfind(" RND") {
+                stripped = stripped[..rnd_pos].trim_end();
+            }
+            if let Some(before) = strip_ascii_suffix_ci(stripped, "CSL_BIBLIOGRAPHY") {
+                stripped = before.trim();
+            }
+            if stripped.is_empty() {
+                Some(ParsedFieldCode::Bibl(BibliographyData::default()))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn parse_field_code(code: &str) -> Option<ParsedFieldCode> {
+    let (kind, rest) = classify_full_field_code(code)?;
+    parse_classified_field(kind, rest)
+}
+
+/// Parse a wire field code (as returned by `Document.cursorInField` or `Document.getFields`),
+/// accepting both stripped (`ITEM CSL_CITATION {...}`) and full (`ADDIN ZOTERO_ITEM ...`) forms
+/// without ever double-prefixing.
+fn parse_wire_field_code(wire_code: &str) -> Option<ParsedFieldCode> {
+    let c = strip_word_switches(wire_code.trim());
+    let inner = strip_addin_zotero_prefix(c);
+    let (kind, rest) = classify_inner_field_code(inner)?;
+    parse_classified_field(kind, rest)
 }
 
 pub fn build_item_code(data: &CitationData) -> String {
@@ -1636,6 +2141,7 @@ enum AfterAction {
     CiteAfterCanInsert { note: bool },
     CiteAfterInsert { note: bool },
     CiteAfterHandEditCheck { field: WireField, old: Option<CitationData>, is_new: bool, note: bool },
+    CiteAfterCorruptFieldAlert,
     UpdateLoop,
     UpdateAfterHandEditAlert { active_idx: usize },
     BibAfterEditConfirm { old_field: Option<WireField> },
@@ -2661,7 +3167,7 @@ impl IntegrationState {
                             );
                         }
                     };
-                    let parsed = parse_field_code(&format!("{FIELD_PREFIX}{}", wf.code));
+                    let parsed = parse_wire_field_code(&wf.code);
                     match parsed {
                         Some(ParsedFieldCode::Bibl(_)) => {
                             return self.trigger_alert_or_finish(
@@ -2701,12 +3207,57 @@ impl IntegrationState {
                             return self.open_citation_dialog(db, fmt, ui, wf, Some(c), false, false, now_ms);
                         }
                         None => {
-                            return self.open_citation_dialog(db, fmt, ui, wf, None, true, false, now_ms);
+                            // Mirror upstream Zotero (`Field.loadExisting` + `CitationField.resolveCorrupt`):
+                            // - A `BIBL` field alerts that the cursor is in a bibliography.
+                            // - An existing `ITEM`/`CITATION` field whose JSON is corrupt asks the
+                            //   user before replacing it and never deletes it on Cancel.
+                            // - Any other field (e.g. leftover `TEMP` placeholder from an aborted
+                            //   command) opens a fresh citation dialog with `is_new = true`.
+                            match classify_wire_field_kind(&wf.code) {
+                                Some(RawFieldKind::Bibl) => {
+                                    return self.trigger_alert_or_finish(
+                                        "The cursor is in a bibliography. Use Add/Edit Bibliography instead.".to_owned(),
+                                        now_ms,
+                                    );
+                                }
+                                Some(RawFieldKind::Item) => {
+                                    let doc_id = tx.info.document_id.clone();
+                                    let tx_m = self.tx.as_mut().unwrap();
+                                    tx_m.cite_field = Some(wf);
+                                    tx_m.cite_old = None;
+                                    tx_m.cite_is_new = false;
+                                    tx_m.cite_note = false;
+                                    tx_m.pending_after = AfterAction::CiteAfterCorruptFieldAlert;
+                                    tx_m.last_command_sent_ms = now_ms;
+                                    return StepOutput::ClientCommand(ClientCommand {
+                                        command: "Document.displayAlert".to_owned(),
+                                        arguments: vec![
+                                            Value::String(doc_id),
+                                            Value::String(
+                                                "This citation field is corrupted and cannot be read. Do you want to replace it with a new citation?".to_owned(),
+                                            ),
+                                            Value::from(ICON_CAUTION),
+                                            Value::from(BTN_OK_CANCEL),
+                                        ],
+                                    });
+                                }
+                                None => {
+                                    return self.open_citation_dialog(db, fmt, ui, wf, None, true, false, now_ms);
+                                }
+                            }
                         }
                     }
                 }
                 // Response to `Field.setCode(TEMP)`
                 self.open_citation_dialog(db, fmt, ui, field, old, is_new, note, now_ms)
+            }
+            AfterAction::CiteAfterCorruptFieldAlert => {
+                if !truthy_number(&data) {
+                    return self.save_and_finish(now_ms);
+                }
+                let tx = self.tx.as_mut().unwrap();
+                let wf = tx.cite_field.clone().unwrap();
+                self.open_citation_dialog(db, fmt, ui, wf, None, false, false, now_ms)
             }
             AfterAction::UpdateAfterHandEditAlert { active_idx: usize::MAX } => {
                 if !truthy_number(&data) {
@@ -4135,8 +4686,7 @@ fn parse_wire_fields(wires: Vec<WireField>) -> Vec<ParsedField> {
         .into_iter()
         .enumerate()
         .map(|(index, wire)| {
-            let full = format!("{FIELD_PREFIX}{}", wire.code);
-            let parsed = parse_field_code(&full);
+            let parsed = parse_wire_field_code(&wire.code);
             let in_note = wire.note_type.unwrap_or(0) > 0 || wire.note_index.unwrap_or(0) > 0;
             if in_note {
                 note_ordinal += 1;
@@ -4217,14 +4767,15 @@ fn build_dialog_items(
                 .map(|r| r.csl.clone())
                 .or_else(|| ci.item_data.clone())
                 .unwrap_or_default();
-            let authors: Vec<String> = csl
-                .get("author")
-                .and_then(Value::as_array)
+            let authors: Vec<String> = ["author", "editor", "container-author"]
+                .iter()
+                .find_map(|field| csl.get(*field).and_then(Value::as_array).filter(|a| !a.is_empty()))
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|a| {
                             a.get("family")
                                 .or_else(|| a.get("literal"))
+                                .or_else(|| a.get("given"))
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_owned)
@@ -4235,13 +4786,36 @@ fn build_dialog_items(
                 .unwrap_or_default();
             let year = csl
                 .get("issued")
-                .and_then(|i| i.get("date-parts"))
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(Value::as_i64)
-                .map(|y| y.to_string())
+                .and_then(|issued| {
+                    issued
+                        .get("date-parts")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(|v| match v {
+                            Value::Number(n) => n.as_i64().map(|y| y.to_string()),
+                            Value::String(s) => {
+                                let t = s.trim();
+                                (!t.is_empty()).then(|| t.to_owned())
+                            }
+                            _ => None,
+                        })
+                        .or_else(|| {
+                            issued
+                                .get("raw")
+                                .or_else(|| issued.get("literal"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| {
+                                    s.split(|c: char| !c.is_ascii_digit())
+                                        .find(|tok| tok.len() == 4)
+                                        .unwrap_or(s)
+                                        .to_owned()
+                                })
+                        })
+                })
                 .unwrap_or_default();
             CitationDialogItem {
                 key: resolved.and_then(|r| r.key),
@@ -4279,12 +4853,29 @@ fn build_citation_data(
                 .get(db, k)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("The item {k} is not in the library."))?;
-            let nid = numeric_id(k);
+            let old_ci = c
+                .existing
+                .and_then(|idx| old.and_then(|o| o.citation_items.get(idx)));
+            let nid = old_ci
+                .and_then(|o| o.id.is_number().then(|| o.id.clone()))
+                .unwrap_or_else(|| Value::from(numeric_id(k)));
             let mut csl = item_to_csl(&d);
-            csl.insert("id".into(), Value::from(nid));
+            csl.insert("id".into(), nid.clone());
+            // Mirror upstream Zotero (`uriMap.getZoteroItemForURIs`): preserve existing synced
+            // URIs from the field and append the local URI only if missing.
+            let mut uris = old_ci.map(|o| o.uris.clone()).unwrap_or_default();
+            let local = item_uri(&lib.uri_base, k);
+            if !uris.contains(&local)
+                && !old_ci.is_some_and(|o| keys_of_citation_item(o).contains(k))
+            {
+                uris.push(local);
+            }
+            if uris.is_empty() {
+                uris.push(item_uri(&lib.uri_base, k));
+            }
             ci = Some(CitationItem {
-                id: Value::from(nid),
-                uris: vec![item_uri(&lib.uri_base, k)],
+                id: nid,
+                uris,
                 item_data: Some(csl),
                 locator: None,
                 label: None,
@@ -4292,7 +4883,7 @@ fn build_citation_data(
                 suffix: None,
                 suppress_author: None,
                 author_only: None,
-                extra: Map::new(),
+                extra: old_ci.map(|o| o.extra.clone()).unwrap_or_default(),
             });
         } else if let Some(idx) = c.existing
             && let Some(old_ci) = old.and_then(|o| o.citation_items.get(idx))
@@ -5028,6 +5619,231 @@ mod tests {
         }
         assert_eq!(word.fields.len(), 1);
         assert_eq!(word.fields[0].text, "(1)");
+    }
+
+    #[test]
+    fn parse_field_code_matches_upstream_zotero_variants() {
+        // 1. CITATION keyword + LibreOffice RND suffix + numeric locator/label + legacy uri + bool coercion
+        let lo_citation = concat!(
+            r#"ADDIN ZOTERO_CITATION CSL_ITEM {"#,
+            r#""citationID":12345,"#,
+            r#""properties":{"noteIndex":"0","dontUpdate":0,"unsorted":1,"plainCitation":"(Smith, 2020)"},"#,
+            r#""citationItems":[{"#,
+            r#""id":99,"#,
+            r#""uris":null,"#,
+            r#""uri":"http://zotero.org/users/12345/items/ABCD1234","#,
+            r#""locator":42,"#,
+            r#""label":0,"#,
+            r#""suppressAuthor":true,"#,
+            r#""author-only":1,"#,
+            r#""itemData":{"title":"Real World Paper","shortTitle":"Short","issued":{"date-parts":[["2020"]]}}"#,
+            r#"}]"#,
+            r#"} RNDa1b2c3d4e5"#
+        );
+        let ParsedFieldCode::Item(data) = parse_field_code(lo_citation).expect("parse LO citation")
+        else {
+            panic!("expected Item");
+        };
+        assert_eq!(data.citation_id, "12345");
+        assert_eq!(data.properties.note_index, Some(0));
+        assert_eq!(data.properties.dont_update, Some(false));
+        assert_eq!(data.properties.unsorted, Some(true));
+        assert_eq!(data.citation_items.len(), 1);
+        let ci = &data.citation_items[0];
+        assert_eq!(ci.uris, vec!["http://zotero.org/users/12345/items/ABCD1234"]);
+        assert_eq!(ci.locator.as_deref(), Some("42"));
+        assert_eq!(ci.label.as_deref(), Some("page"));
+        assert_eq!(ci.suppress_author, Some(true));
+        assert_eq!(ci.author_only, Some(true));
+        assert_eq!(
+            ci.item_data
+                .as_ref()
+                .and_then(|m| m.get("title-short"))
+                .and_then(Value::as_str),
+            Some("Short")
+        );
+
+        // 2. Lowercase prefix + missing citationID + properties: null + numeric suppress-author
+        let lower = r#"addin zotero_item csl_citation {"properties":null,"citationItems":[{"itemID":7,"suppress-author":1,"locatorType":"chapter","locator":"3"}]}"#;
+        let ParsedFieldCode::Item(data2) = parse_field_code(lower).expect("parse lowercase") else {
+            panic!("expected Item");
+        };
+        assert!(!data2.citation_id.is_empty());
+        assert_eq!(data2.citation_items[0].id, json!(7));
+        assert_eq!(data2.citation_items[0].label.as_deref(), Some("chapter"));
+        assert_eq!(data2.citation_items[0].locator.as_deref(), Some("3"));
+        assert_eq!(data2.citation_items[0].suppress_author, Some(true));
+
+        // 3. Mac Word All Caps corruption recovery (`CITATIONID` / `CITATIONITEMS` / `PROPERTIES`)
+        let all_caps = r#"ADDIN ZOTERO_ITEM CSL_CITATION {"CITATIONID":"C1","PROPERTIES":{"NOTEINDEX":2,"UNSORTED":true},"CITATIONITEMS":[{"ID":55,"URIS":["CORRUPTED"],"ITEMDATA":{"TITLE":"BAD"}}],"SCHEMA":"HTTPS://..."}"#;
+        let ParsedFieldCode::Item(data3) = parse_field_code(all_caps).expect("parse all-caps")
+        else {
+            panic!("expected Item");
+        };
+        assert_eq!(data3.citation_id, "C1");
+        assert_eq!(data3.properties.note_index, Some(2));
+        assert_eq!(data3.properties.unsorted, Some(true));
+        assert_eq!(data3.citation_items[0].id, json!(55));
+        assert!(data3.citation_items[0].uris.is_empty());
+        assert!(data3.citation_items[0].item_data.is_none());
+
+        // 4. Zotero 2.1b1 double-brace repair
+        let dbl = r#"ADDIN ZOTERO_ITEM CSL_CITATION {{"citationID":"x1","properties":{},"citationItems":[{"id":1}]}}"#;
+        assert!(matches!(parse_field_code(dbl), Some(ParsedFieldCode::Item(_))));
+
+        // 5. Wire code that already includes `ADDIN ZOTERO_` must never double-prefix
+        assert!(matches!(
+            parse_wire_field_code(lo_citation),
+            Some(ParsedFieldCode::Item(_))
+        ));
+
+        // 6. Bibliography with LibreOffice RND suffix
+        let bibl = r#"ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY RNDabc1234567"#;
+        assert!(matches!(parse_field_code(bibl), Some(ParsedFieldCode::Bibl(_))));
+    }
+
+    #[test]
+    fn edit_existing_citation_populates_string_year_and_preserves_synced_uris() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        create_item(
+            &db,
+            json!({
+                "itemType": "journalArticle",
+                "title": "Clinical Outcomes Study",
+                "creators": [{"creatorType": "author", "firstName": "Ada", "lastName": "Lovelace"}],
+                "date": "2023"
+            })
+            .as_object()
+            .unwrap(),
+            None,
+            CreateItemOptions {
+                key: Some("AAAAAAA1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut state = IntegrationState::new();
+        let fmt = MockFormatter;
+        let mut word = FakeWord::new();
+        word.doc_data = build_prefs_xml(&default_prefs("vancouver", "en-US"), None);
+        // Existing field created by official Zotero with a synced user URI, numeric locator,
+        // string date-parts year, and an embedded-only second item not in the local library.
+        let existing_code = concat!(
+            r#"ITEM CSL_CITATION {"#,
+            r#""citationID":"zot12345","#,
+            r#""properties":{"formattedCitation":"(1,2)","plainCitation":"(1,2)","noteIndex":0},"#,
+            r#""citationItems":["#,
+            r#"{"id":401,"uris":["http://zotero.org/users/987654/items/AAAAAAA1"],"locator":15,"label":0,"itemData":{"id":401,"title":"Clinical Outcomes Study","author":[{"family":"Lovelace","given":"Ada"}],"issued":{"date-parts":[["2023"]]}}},"#,
+            r#"{"id":402,"uris":["http://zotero.org/users/987654/items/EMBEDDED"],"itemData":{"id":402,"title":"Coauthor Embedded Ref","editor":[{"family":"Turing","given":"Alan"}],"issued":{"date-parts":[["2021"]]}}}"#,
+            r#"]}"#
+        );
+        word.fields.push(WireField {
+            id: "f1".to_owned(),
+            code: existing_code.to_owned(),
+            text: "(1,2)".to_owned(),
+            note_index: Some(0),
+            note_type: Some(0),
+            adjacent: None,
+        });
+        word.cursor = Some("f1".to_owned());
+
+        let _ = state.poll_dialogs(1000);
+        let mut cmd = state.exec_command("addEditCitation", 1000).unwrap();
+        let dlg = loop {
+            let ans = word.handle(&cmd.command, &cmd.arguments);
+            match state.respond(&db, &fmt, None, ans, 1000).unwrap() {
+                StepOutput::ClientCommand(next) => cmd = next,
+                StepOutput::WaitingForDialog(d) => break d,
+                StepOutput::Completed => panic!("expected citation dialog"),
+            }
+        };
+        assert_eq!(dlg.kind, DialogKind::Citation);
+        let items = dlg.payload["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 2, "both existing cited items must appear in dialog");
+        assert_eq!(items[0]["key"], json!("AAAAAAA1"));
+        assert_eq!(items[0]["title"], json!("Clinical Outcomes Study"));
+        assert_eq!(items[0]["creators"], json!("Lovelace"));
+        assert_eq!(items[0]["year"], json!("2023"));
+        assert_eq!(items[0]["locator"], json!("15"));
+        assert_eq!(items[0]["label"], json!("page"));
+        assert_eq!(items[1]["key"], Value::Null);
+        assert_eq!(items[1]["title"], json!("Coauthor Embedded Ref"));
+        assert_eq!(items[1]["creators"], json!("Turing"));
+        assert_eq!(items[1]["year"], json!("2021"));
+
+        // Submit edited locator on item 0 while keeping embedded item 1.
+        let mut cmd = state
+            .answer_dialog(
+                &db,
+                &fmt,
+                &dlg.id,
+                &dlg.secret,
+                Some(json!({
+                    "items": [
+                        { "key": "AAAAAAA1", "existing": 0, "locator": "20-22", "label": "page" },
+                        { "existing": 1 }
+                    ]
+                })),
+                1000,
+            )
+            .unwrap()
+            .unwrap();
+        loop {
+            if cmd.command == "Document.complete" {
+                break;
+            }
+            let ans = word.handle(&cmd.command, &cmd.arguments);
+            match state.respond(&db, &fmt, None, ans, 1000).unwrap() {
+                StepOutput::ClientCommand(n) => cmd = n,
+                _ => break,
+            }
+        }
+        assert_eq!(word.fields.len(), 1, "must edit in place without duplicating field");
+        let ParsedFieldCode::Item(updated) =
+            parse_wire_field_code(&word.fields[0].code).expect("updated code parses")
+        else {
+            panic!("expected Item");
+        };
+        assert_eq!(updated.citation_id, "zot12345");
+        assert_eq!(updated.citation_items.len(), 2);
+        assert_eq!(updated.citation_items[0].locator.as_deref(), Some("20-22"));
+        assert!(
+            updated.citation_items[0]
+                .uris
+                .contains(&"http://zotero.org/users/987654/items/AAAAAAA1".to_owned()),
+            "synced Zotero URI must be preserved: {:?}",
+            updated.citation_items[0].uris
+        );
+    }
+
+    #[test]
+    fn corrupt_existing_citation_prompts_and_cancel_preserves_field() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let mut state = IntegrationState::new();
+        let fmt = MockFormatter;
+        let mut word = FakeWord::new();
+        word.doc_data = build_prefs_xml(&default_prefs("vancouver", "en-US"), None);
+        word.fields.push(WireField {
+            id: "f1".to_owned(),
+            code: "ITEM CSL_CITATION {corrupted json".to_owned(),
+            text: "(1)".to_owned(),
+            note_index: Some(0),
+            note_type: Some(0),
+            adjacent: None,
+        });
+        word.cursor = Some("f1".to_owned());
+        word.alert_answer = 0; // Cancel
+
+        let mut ui = ScriptedUi {
+            doc_prefs_q: Vec::new(),
+            citation_q: Vec::new(),
+        };
+        word.run(&mut state, &db, &fmt, Some(&mut ui), "addEditCitation");
+        assert_eq!(word.alerts.len(), 1, "corrupt ITEM field should prompt user");
+        assert!(word.alerts[0].contains("corrupted"));
+        assert_eq!(word.fields.len(), 1, "Cancel must NOT delete existing corrupt field");
+        assert!(!word.log.iter().any(|c| c == "Field.delete"));
     }
 
     include!("integration_parity_tests.rs");

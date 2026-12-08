@@ -277,13 +277,30 @@ pub struct ZincApp {
 /// Preferences, Edit Bibliography) without linking it as transient to the main library window,
 /// so the main Zinc desktop app never pops up behind the picker.
 #[cfg(not(target_arch = "wasm32"))]
+fn integration_dialog_payload_flags(payload: &serde_json::Value) -> (bool, bool) {
+    let editing_existing = payload
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    let is_note = payload
+        .get("isNote")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    (editing_existing, is_note)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_integration_dialog_window(
     state: Entity<AppState>,
     kind: &str,
     quit_on_close: Option<Arc<AtomicBool>>,
     cx: &mut App,
 ) -> anyhow::Result<gpui::WindowHandle<IntegrationDialogView>> {
-    let (title, width, height) = integration_dialog_window_spec(kind, false, false);
+    let (editing_existing, is_note) = match &state.read(cx).open_dialog {
+        Some(ActiveDialog::IntegrationDialog(p)) => integration_dialog_payload_flags(&p.payload),
+        _ => (false, false),
+    };
+    let (title, width, height) = integration_dialog_window_spec(kind, editing_existing, is_note);
     let bounds = gpui::WindowBounds::Windowed(gpui::Bounds::centered(
         None,
         gpui::size(px(width), px(height)),
@@ -2741,13 +2758,18 @@ impl ZincApp {
             let kind_changed =
                 self.integration_dialog_last_kind.as_deref() != Some(pending.kind.as_str());
 
+            let (editing_existing, is_note) = integration_dialog_payload_flags(&pending.payload);
+
             if let Some(handle) = self.integration_dialog_window {
                 let updated = handle.update(cx, |view, win, cx| {
                     if !same_id {
-                        if kind_changed {
-                            let (title, w, h) =
-                                integration_dialog_window_spec(&pending.kind, false, false);
-                            win.set_window_title(title);
+                        let (title, w, h) = integration_dialog_window_spec(
+                            &pending.kind,
+                            editing_existing,
+                            is_note,
+                        );
+                        win.set_window_title(title);
+                        if kind_changed || pending.kind == "citation" {
                             win.resize(gpui::size(px(w), px(h)));
                         }
                         let fh = view.input_focus_handle(cx);

@@ -806,15 +806,25 @@ fn main() {
                                     if changed {
                                         last_id = Some(pending.id.clone());
                                         last_kind = Some(pending.kind.clone());
+                                        let editing_existing = pending
+                                            .payload
+                                            .get("items")
+                                            .and_then(serde_json::Value::as_array)
+                                            .is_some_and(|items| !items.is_empty());
+                                        let is_note = pending
+                                            .payload
+                                            .get("isNote")
+                                            .and_then(serde_json::Value::as_bool)
+                                            .unwrap_or(false);
                                         let _ = dialog_win.update(cx, |view, win, cx| {
-                                            if kind_changed {
-                                                let (title, w, h) =
-                                                    zn_ui_chrome::integration_dialog_window_spec(
-                                                        &pending.kind,
-                                                        false,
-                                                        false,
-                                                    );
-                                                win.set_window_title(title);
+                                            let (title, w, h) =
+                                                zn_ui_chrome::integration_dialog_window_spec(
+                                                    &pending.kind,
+                                                    editing_existing,
+                                                    is_note,
+                                                );
+                                            win.set_window_title(title);
+                                            if kind_changed || pending.kind == "citation" {
                                                 win.resize(size(px(w), px(h)));
                                             }
                                             let fh = view.input_focus_handle(cx);

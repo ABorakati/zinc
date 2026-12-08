@@ -541,21 +541,32 @@ mod native_impl {
         }
     }
 
-    /// Strip optional `"ADDIN ZOTERO_"` or `"ZOTERO_"` prefix so `zn_zport::integration`
-    /// (which prepends `"ADDIN ZOTERO_"` before parsing) accepts field codes from any client.
+    fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+        if s.len() >= prefix.len()
+            && s.is_char_boundary(prefix.len())
+            && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            Some(&s[prefix.len()..])
+        } else {
+            None
+        }
+    }
+
+    /// Strip optional `"ADDIN ZOTERO_"` or `"ZOTERO_"` prefix (ASCII case-insensitive) so
+    /// `zn_zport::integration` accepts field codes from any client (Word, LibreOffice, WordCraft).
     pub(super) fn strip_zotero_field_prefix(code: &str) -> String {
         let trimmed = code.trim();
-        if let Some(after_addin) = trimmed.strip_prefix("ADDIN") {
+        if let Some(after_addin) = strip_ascii_prefix_ci(trimmed, "ADDIN") {
             let after_ws = after_addin.trim_start();
             if !after_ws.is_empty()
                 && after_ws.len() < after_addin.len()
-                && let Some(after_zotero) = after_ws.strip_prefix("ZOTERO_")
+                && let Some(after_zotero) = strip_ascii_prefix_ci(after_ws, "ZOTERO_")
             {
-                return after_zotero.to_owned();
+                return after_zotero.trim_start().to_owned();
             }
         }
-        if let Some(after_zotero) = trimmed.strip_prefix("ZOTERO_") {
-            return after_zotero.to_owned();
+        if let Some(after_zotero) = strip_ascii_prefix_ci(trimmed, "ZOTERO_") {
+            return after_zotero.trim_start().to_owned();
         }
         trimmed.to_owned()
     }
@@ -1062,10 +1073,12 @@ mod native_impl {
                 }
                 "Document.cursorInField" => {
                     if reply.is_null() {
+                        log::debug!("zn-services(wp): Document_cursorInField returned null");
                         return Ok(Value::Null);
                     }
                     if let Some(arr) = reply.as_array() {
                         if arr.is_empty() {
+                            log::debug!("zn-services(wp): Document_cursorInField returned []");
                             return Ok(Value::Null);
                         }
                         let raw_id = arr[0].clone();
@@ -1085,6 +1098,11 @@ mod native_impl {
                                 rpc_timeout,
                             )?
                         };
+                        log::debug!(
+                            "zn-services(wp): Document_cursorInField hit id={id_str} note_index={note_index} code_len={} text_len={}",
+                            code.len(),
+                            text.len()
+                        );
                         return Ok(json!({
                             "id": id_str,
                             "code": code,
@@ -2646,6 +2664,143 @@ mod native_impl {
                 unlink_client.get_text_ids
             );
             assert_eq!(unlink_client.unlinked_ids.len(), 2);
+
+            srv.stop();
+        }
+
+        #[test]
+        fn e2e_edit_existing_citation_shows_items_and_updates_in_place() {
+            let lib = TempLibrary::new("edit-existing-cite");
+            let ui = ui_with_vancouver();
+            let mut srv = WordProcessorServerHandle::start_with_shared(
+                WordProcessorServerConfig {
+                    port: 0,
+                    fallback_ephemeral: true,
+                    retry_preferred: false,
+                    db_path: Some(lib.db_path.clone()),
+                    on_dialog_wake: None,
+                },
+                Arc::clone(&ui),
+            )
+            .expect("start wp server");
+
+            let ui_answer = Arc::clone(&ui);
+            let db_path_answer = lib.db_path.clone();
+            let seen_items = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let seen_items_bg = Arc::clone(&seen_items);
+            let answerer = thread::spawn(move || {
+                let db = RusqliteBackend::open_library(&db_path_answer).expect("open db");
+                let http = DisabledHttpBackend;
+                let route_ctx = RouteCtx {
+                    db: &db,
+                    db_path: Some(&db_path_answer),
+                    ui_selection: &ui_answer,
+                    http: &http,
+                };
+                let fmt = AppFormatter::for_request(&route_ctx);
+                let slot = slot_for(&ui_answer);
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    {
+                        let mut shared = slot.lock().unwrap();
+                        let _ = shared.state.poll_dialogs(now_ms());
+                        if let Some(dlg) = shared.state.pending_dialog.clone() {
+                            assert_eq!(dlg.kind, DialogKind::Citation);
+                            let items = dlg.payload["items"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default();
+                            *seen_items_bg.lock().unwrap() = items;
+                            let next = shared
+                                .state
+                                .answer_dialog(
+                                    &db,
+                                    &fmt,
+                                    &dlg.id,
+                                    &dlg.secret,
+                                    Some(json!({
+                                        "items": [
+                                            { "key": "AAAAAAA1", "existing": 0, "locator": "77", "label": "page" },
+                                            { "key": "BBBBBBB2" }
+                                        ]
+                                    })),
+                                    now_ms(),
+                                )
+                                .expect("answer citation dialog");
+                            shared.parked = next;
+                            drop(shared);
+                            slot.notify_all();
+                            break;
+                        }
+                    }
+                    assert!(Instant::now() < deadline, "timed out waiting for edit citation dialog");
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+
+            // Existing citation with upstream Zotero quirks (CITATION keyword, numeric locator,
+            // string date-parts year, synced user URI, embedded-only coauthor ref, LibreOffice RND suffix).
+            let mut client = MockWordProcessorClient::new(vancouver_refmark_doc(false));
+            let existing_code = concat!(
+                r#"CITATION CSL_CITATION {"#,
+                r#""citationID":"editme01","#,
+                r#""properties":{"formattedCitation":"(1,2)","plainCitation":"(1,2)","noteIndex":0},"#,
+                r#""citationItems":["#,
+                r#"{"id":101,"uris":["http://zotero.org/users/55555/items/AAAAAAA1"],"locator":12,"label":0,"itemData":{"id":101,"title":"Alpha Paper","author":[{"family":"Alpha","given":"Ann"}],"issued":{"date-parts":[["2020"]]}}},"#,
+                r#"{"id":102,"uris":["http://zotero.org/users/55555/items/EMBEDDED"],"itemData":{"id":102,"title":"Coauthor Embedded Ref","editor":[{"family":"Turing","given":"Alan"}],"issued":{"date-parts":[["2021"]]}}}"#,
+                r#"]}"#,
+                r#" RNDxyz987654"#
+            );
+            client.fields.push(MockField {
+                id: 501,
+                code: existing_code.to_owned(),
+                text: "(1,2)".to_owned(),
+                note_index: 0,
+            });
+            client.cursor = Some(501);
+            client.run(
+                srv.port(),
+                r#"{"command":"addEditCitation","templateVersion":1}"#,
+            );
+
+            answerer.join().expect("dialog answerer thread");
+
+            assert!(client.completed, "expected Document_complete; log={:?}", client.rpc_log);
+            assert!(
+                !client.rpc_log.iter().any(|m| m == "Document_insertField"),
+                "editing existing citation must NOT insert a new field; log={:?}",
+                client.rpc_log
+            );
+            assert_eq!(client.fields.len(), 1, "field count must stay 1");
+            assert!(
+                client.fields[0].code.contains("AAAAAAA1") && client.fields[0].code.contains("BBBBBBB2"),
+                "updated field code should contain both items: {}",
+                client.fields[0].code
+            );
+            assert!(
+                client.fields[0].code.contains("\"locator\":\"77\""),
+                "updated locator should be written: {}",
+                client.fields[0].code
+            );
+            assert!(
+                client.fields[0]
+                    .code
+                    .contains("http://zotero.org/users/55555/items/AAAAAAA1"),
+                "synced Zotero URI should be preserved: {}",
+                client.fields[0].code
+            );
+
+            let shown = seen_items.lock().unwrap();
+            assert_eq!(shown.len(), 2, "dialog must show both existing cited items");
+            assert_eq!(shown[0]["key"], json!("AAAAAAA1"));
+            assert_eq!(shown[0]["locator"], json!("12"));
+            assert_eq!(shown[0]["label"], json!("page"));
+            assert_eq!(shown[0]["year"], json!("2020"));
+            assert_eq!(shown[1]["key"], Value::Null);
+            assert_eq!(shown[1]["title"], json!("Coauthor Embedded Ref"));
+            assert_eq!(shown[1]["creators"], json!("Turing"));
+            assert_eq!(shown[1]["year"], json!("2021"));
 
             srv.stop();
         }
