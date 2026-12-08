@@ -170,6 +170,8 @@ Built in, no plugin to install:
 | PDF reader with the annotations panel | The same, dark page tint |
 | ![Reading view showing a table](docs/screenshots/reading-view-table.png) | ![Reader settings](docs/screenshots/settings-reader-dark.png) |
 | Reading view with a table as a card | Settings, Reader section |
+| ![Floating Add Citation picker over WordCraft](docs/screenshots/citation-picker-expanded.png) | ![Floating Document Preferences over WordCraft](docs/screenshots/document-preferences-floating.png) |
+| Standalone floating citation picker (LibreOffice / WordCraft) | Floating Document Preferences dialog |
 
 The sidebar in the first screenshot shows coloured collections with icons, a pinned group and user-made sections.
 

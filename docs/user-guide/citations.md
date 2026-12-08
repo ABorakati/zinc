@@ -85,7 +85,11 @@ The dialog shows a live preview and has these controls:
 
 ## Citing in Word
 
-For live citations that you can edit and refresh, use the Word add-in rather than copy and paste. It inserts citations as fields, keeps a bibliography up to date, and has its own style picker. See [Word add-in](word.md).
+For live citations that you can edit and refresh in Microsoft Word on Windows, use the Word add-in rather than copy and paste. It inserts citations as fields, keeps a bibliography up to date, and has its own style picker. See [Word add-in](word.md).
+
+In **LibreOffice Writer** (via the official Zotero LibreOffice plugin) and **WordCraft** on Windows, Linux and macOS, Zinc opens a standalone floating citation picker directly over your document—see [Existing Zotero plugins & tools](zotero-plugins.md#libreoffice-writer-and-wordcraft).
+
+![Floating Add Citation picker over WordCraft with two selected citations and locator, prefix, suffix and suppress-author options](../screenshots/citation-picker-expanded.png)
 
 ## Dragging items out of the app
 

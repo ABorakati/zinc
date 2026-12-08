@@ -45,8 +45,8 @@ Open **Settings** (**Ctrl+,**) > **Integrations** to see live port status and co
 By default, closing Zinc stops its local ports. Under **Settings > Integrations > When Zinc closes**, you can keep your Zotero plugins working even with the main window closed:
 
 - **Quit completely** (default): Closes Zinc and frees ports 23119 and 23116 immediately.
-- **Background daemon**: Closes the desktop window and keeps a lightweight headless service running in the background. Browser saves, Local API reads, Better BibTeX exports and word-processor refreshes keep working without a window on screen. If LibreOffice or WordCraft asks for a citation picker or Document Preferences dialog, Zinc automatically opens its window to show the dialog and returns your choice to the document. Reopening Zinc takes the ports back from the daemon cleanly (waiting for any in-progress citation update to finish first).
-- **System tray**: Keeps Zinc tucked in your taskbar tray (Windows), menu bar (macOS) or desktop panel tray (Linux GNOME, KDE and COSMIC) for instant reopening and interactive citation dialogs. Hovering the tray icon shows which ports are active; its menu offers **Show Zinc**, **Integrations Settings** and **Quit**.
+- **Background daemon**: Closes the desktop window and keeps a lightweight headless service running in the background. Browser saves, Local API reads, Better BibTeX exports and word-processor refreshes keep working without a window on screen. If LibreOffice or WordCraft asks for a citation picker or Document Preferences dialog, Zinc opens only a compact floating picker window—leaving the main library closed—and exits the picker cleanly once your citation is inserted while the background daemon stays running. Reopening Zinc takes the ports back from the daemon cleanly (waiting for any in-progress citation update to finish first).
+- **System tray**: Keeps Zinc tucked in your taskbar tray (Windows), menu bar (macOS) or desktop panel tray (Linux GNOME, KDE and COSMIC) for instant reopening and interactive citation dialogs. Triggering a citation opens only the standalone floating picker window while the main library stays minimized in the tray. Hovering the tray icon shows which ports are active; its menu offers **Open Zinc**, **Integrations Settings…** and **Quit Zinc**.
 
 Turn on **Start background service at login** to launch your chosen background mode automatically when you sign in to your computer:
 
@@ -67,9 +67,21 @@ Both the official **LibreOffice Zotero plugin** and **WordCraft** communicate wi
 
 Click any Zotero toolbar action in LibreOffice Writer or WordCraft:
 
-- **Add/Edit Citation:** Opens Zinc's native **Add Citation** dialog. Search your library by title, author, year or citation key, pick one or more references, and press **Insert Citation**.
-- **Document Preferences:** Opens Zinc's native **Document Preferences** dialog to pick a CSL citation style (APA, Vancouver, IEEE, Chicago, Nature and any installed style), choose a language, pick **Footnotes** or **Endnotes** for note styles, and toggle automatic citation updates.
+- **Add/Edit Citation:** Opens Zinc's standalone floating **Add Citation** picker directly over your document without raising the main library window. Search your library by title, author, year or citation key; press **Enter** (or click items) to build a multi-citation cluster, optionally add a page/locator, prefix, suffix or suppress author, and click **Insert Citation** (or press **Enter** on an empty search box).
+- **Document Preferences:** Opens Zinc's standalone floating **Document Preferences** dialog to pick a CSL citation style (APA, Vancouver, IEEE, Chicago, Nature and any installed style), choose a language, pick **Footnotes** or **Endnotes** for note styles, and toggle automatic citation updates.
 - **Add/Edit Bibliography**, **Refresh**, **Unlink Citations (Remove Codes)** and **Add Note:** Run directly against your document.
+
+![Compact floating Add Citation picker over WordCraft searching the library](../screenshots/citation-picker-compact.png)
+
+*The standalone floating Add Citation picker opens compactly over your editor—without lifting the main Zinc library window behind it—whether Zinc is open, minimized to the system tray, or running as a background daemon.*
+
+![Expanded floating Add Citation picker with two selected references and locator, prefix, suffix and suppress-author options](../screenshots/citation-picker-expanded.png)
+
+*Selecting references expands the floating picker smoothly to show the citation cluster chips and per-item locator, prefix, suffix and suppress-author controls.*
+
+![Floating Document Preferences dialog over WordCraft showing CSL style filter, language selector and footnote/endnote options](../screenshots/document-preferences-floating.png)
+
+*Document Preferences lets you choose a citation style, locale and note/update options directly over your document.*
 
 Citations use the same Zotero field format and the citation formatter you chose under **Settings > Cite** ([Formatting mode](citations.md#formatting-mode)), so documents move cleanly back and forth between Zinc and Zotero.
 
