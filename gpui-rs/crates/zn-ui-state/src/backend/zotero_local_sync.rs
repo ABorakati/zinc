@@ -492,6 +492,22 @@ impl Shared {
 struct Stamp {
     len: u64,
     modified_ns: u128,
+    /// SQLite header's file change counter (bytes 24..28) when present, so two rapid commits
+    /// within the same filesystem mtime tick and page count still produce a distinct stamp.
+    change_counter: Option<u32>,
+}
+
+fn sqlite_change_counter(path: &Path) -> Option<u32> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 28];
+    file.read_exact(&mut header).ok()?;
+    if &header[..16] != b"SQLite format 3\0" {
+        return None;
+    }
+    Some(u32::from_be_bytes([
+        header[24], header[25], header[26], header[27],
+    ]))
 }
 
 fn stamp(path: &Path) -> Option<Stamp> {
@@ -500,6 +516,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
     Some(Stamp {
         len: meta.len(),
         modified_ns,
+        change_counter: sqlite_change_counter(path),
     })
 }
 
@@ -635,25 +652,46 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
             Ok(Command::SyncNow) => {
                 shared.set_busy(true);
                 let result = svc.sync_now(&db).map(|_| ());
-                shared.note_error(result.err().map(|e| friendly_error(&e.to_string())));
-                shared.publish(&svc, &db, false);
-                pulled_files = last_read_was_clean(&db).then(|| zotero_stamps(&cfg.data_dir));
-                seen_files = zotero_stamps(&cfg.data_dir);
-                seen_outbox = outbox_stamp(&db);
+                let running = run_probe(cfg.probe);
+                let files = zotero_stamps(&cfg.data_dir);
+                let outbox = outbox_stamp(&db);
+                // Capture post-sync stamps BEFORE publishing idle status so an edit or Zotero
+                // write triggered immediately after the caller observes completion is never
+                // swallowed into `seen_outbox` / `seen_files`.
+                pulled_files = last_read_was_clean(&db).then_some(files);
+                seen_files = files;
+                seen_outbox = outbox;
                 pull_due = None;
-                push_due = None;
+                push_due = (result.is_ok()
+                    && !running
+                    && svc.enabled(&db).unwrap_or(false)
+                    && outbox.1 > 0)
+                    .then(|| Instant::now() + CHANGE_DEBOUNCE);
                 last_push_try = Instant::now();
                 next_poll = Instant::now() + POLL_INTERVAL;
+                shared.note_error(result.err().map(|e| friendly_error(&e.to_string())));
+                shared.publish(&svc, &db, false);
                 continue;
             }
             Ok(Command::SetWrite(on)) => {
                 shared.set_busy(true);
                 let result = svc.set_enabled(&db, on).map(|_| ());
+                let running = run_probe(cfg.probe);
+                if on {
+                    let files = zotero_stamps(&cfg.data_dir);
+                    let outbox = outbox_stamp(&db);
+                    pulled_files = last_read_was_clean(&db).then_some(files);
+                    seen_files = files;
+                    seen_outbox = outbox;
+                    pull_due = None;
+                    push_due = (result.is_ok() && !running && outbox.1 > 0)
+                        .then(|| Instant::now() + CHANGE_DEBOUNCE);
+                    last_push_try = Instant::now();
+                } else {
+                    push_due = None;
+                }
                 shared.note_error(result.err().map(|e| friendly_error(&e.to_string())));
                 shared.publish(&svc, &db, false);
-                pulled_files = last_read_was_clean(&db).then(|| zotero_stamps(&cfg.data_dir));
-                seen_files = zotero_stamps(&cfg.data_dir);
-                seen_outbox = outbox_stamp(&db);
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -679,8 +717,12 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
         if !(pulling || pushing) {
             continue;
         }
-        pull_due = None;
-        push_due = None;
+        if pulling {
+            pull_due = None;
+        }
+        if pushing {
+            push_due = None;
+        }
         if poll_due {
             next_poll = now + POLL_INTERVAL;
         }
@@ -691,12 +733,15 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
         }
 
         shared.set_busy(true);
+        let files_before = zotero_stamps(&cfg.data_dir);
+        let mut pushed = false;
+        let mut running_now = false;
         let result = (|| -> CoreResult<()> {
-            let files = zotero_stamps(&cfg.data_dir);
             let running = run_probe(cfg.probe);
-            if pulling && pulled_files != Some(files) {
+            running_now = running;
+            if pulling && pulled_files != Some(files_before) {
                 svc.pull(&db)?;
-                pulled_files = last_read_was_clean(&db).then_some(files);
+                pulled_files = last_read_was_clean(&db).then_some(files_before);
             }
             // Zotero closing is a reason to try writing again; so is an edit and the retry timer.
             let closed_now = last_running == Some(true) && !running;
@@ -707,13 +752,26 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
             if try_push && !running && svc.enabled(&db)? && pending_count(&db, 1)? > 0 {
                 last_push_try = Instant::now();
                 svc.push(&db)?;
+                pushed = true;
             }
             Ok(())
         })();
+        if pushed {
+            let files_after = zotero_stamps(&cfg.data_dir);
+            seen_files = files_after;
+            if pull_due.is_none() && pulled_files == Some(files_before) {
+                pulled_files = Some(files_after);
+            }
+            let outbox_after = outbox_stamp(&db);
+            seen_outbox = outbox_after;
+            if result.is_ok() && !running_now && outbox_after.1 > 0 && push_due.is_none() {
+                push_due = Some(Instant::now() + CHANGE_DEBOUNCE);
+            }
+        } else if pulling {
+            seen_files = files_before;
+        }
         shared.note_error(result.err().map(|e| friendly_error(&e.to_string())));
         shared.publish(&svc, &db, false);
-        seen_files = zotero_stamps(&cfg.data_dir);
-        seen_outbox = outbox_stamp(&db);
     }
     shared.stopped.store(true, Ordering::Release);
 }
@@ -1403,5 +1461,30 @@ mod tests {
         assert!(status.write_enabled);
         assert_eq!((status.pending, status.conflicts, status.changes_brought_in), (3, 2, 5));
         assert_eq!(ZoteroLocalStatus::off("D").state, ZoteroLocalState::Off);
+    }
+
+    #[test]
+    fn sqlite_stamp_tracks_change_counter_across_rapid_same_size_commits() {
+        let dir = std::env::temp_dir().join(format!(
+            "zn-sqlite-stamp-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("zotero.sqlite");
+        let db = RusqliteBackend::open_file(&path.to_string_lossy()).unwrap();
+        db.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('aaaa');")
+            .unwrap();
+        let s1 = stamp(&path).expect("first stamp");
+        assert!(s1.change_counter.is_some());
+        db.execute_batch("UPDATE t SET v = 'bbbb';").unwrap();
+        let s2 = stamp(&path).expect("second stamp");
+        assert_ne!(
+            s1.change_counter, s2.change_counter,
+            "SQLite file change counter must advance even when size and coarse mtime match"
+        );
+        assert_ne!(s1, s2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1284,7 +1284,10 @@ fn the_app_reads_on_start_writes_after_edits_and_remembers_its_settings() {
         edit_title(&db, "PAPER001", "Edited again", None);
         wait_for("the second edit to reach Zotero", || {
             poll(cx);
+            let status = state.read(cx).zotero_local_view().status;
             z.title("PAPER001").as_deref() == Some("Edited again")
+                && status.pending == 0
+                && !status.busy
         });
 
         // Zotero's own change arrives by itself as well and the lists reload
