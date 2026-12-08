@@ -313,8 +313,8 @@ mod native_impl {
     use zn_connector::connector::handlers::DisabledHttpBackend;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_zport::integration::{
-        ClientCommand, FIELD_PREFIX, IntegrationFormatter, ParsedFieldCode, Run, StepOutput,
-        parse_field_code, runs_to_rtf,
+        ClientCommand, FIELD_PREFIX, GetFieldsTextMode, IntegrationFormatter, ParsedFieldCode, Run,
+        StepOutput, parse_field_code, runs_to_rtf,
     };
 
     use super::MAX_FRAME_BYTES;
@@ -567,8 +567,27 @@ mod native_impl {
         }
     }
 
+    /// Decide whether a field in `Document_getFields` needs a live `Field_getText` RPC.
+    fn should_fetch_field_text(mode: GetFieldsTextMode, normalized_code: &str) -> bool {
+        match mode {
+            GetFieldsTextMode::None => false,
+            GetFieldsTextMode::BibliographyOnly => normalized_code.starts_with("BIBL"),
+            GetFieldsTextMode::AllEditable => {
+                if normalized_code.starts_with("BIBL") {
+                    return true;
+                }
+                let full = format!("{FIELD_PREFIX}{normalized_code}");
+                match parse_field_code(&full) {
+                    Some(ParsedFieldCode::Item(cite)) => cite.properties.dont_update != Some(true),
+                    Some(ParsedFieldCode::Bibl(_)) => true,
+                    None => true,
+                }
+            }
+        }
+    }
+
     /// Best-effort fallback text derived from a field's code when a client does not implement
-    /// `Field_getText`.
+    /// `Field_getText` or the current step does not inspect visible field text.
     fn fallback_text_from_code(normalized_code: &str) -> String {
         let full = format!("{FIELD_PREFIX}{normalized_code}");
         match parse_field_code(&full) {
@@ -914,10 +933,12 @@ mod native_impl {
 
         /// Translate a client RPC reply from Port 23116 shape into the JSON value expected by
         /// `IntegrationState::respond`.
+        #[allow(clippy::too_many_arguments)]
         fn decode_reply(
             &mut self,
             cmd: &ClientCommand,
             reply: Value,
+            get_fields_text_mode: GetFieldsTextMode,
             stream: &mut TcpStream,
             next_txid: &mut u32,
             stop: &AtomicBool,
@@ -979,7 +1000,7 @@ mod native_impl {
                                 texts.and_then(|ts| ts.get(i)).and_then(Value::as_str)
                             {
                                 t.to_owned()
-                            } else {
+                            } else if should_fetch_field_text(get_fields_text_mode, &code) {
                                 self.fetch_field_text(
                                     raw_id,
                                     &code,
@@ -988,6 +1009,8 @@ mod native_impl {
                                     stop,
                                     rpc_timeout,
                                 )?
+                            } else {
+                                fallback_text_from_code(&code)
                             };
                             out.push(json!({
                                 "id": id_str,
@@ -1011,7 +1034,7 @@ mod native_impl {
                                 obj.get("noteIndex").and_then(Value::as_u64).unwrap_or(0);
                             let text = if let Some(t) = obj.get("text").and_then(Value::as_str) {
                                 t.to_owned()
-                            } else {
+                            } else if should_fetch_field_text(get_fields_text_mode, &code) {
                                 self.fetch_field_text(
                                     &raw_id,
                                     &code,
@@ -1020,6 +1043,8 @@ mod native_impl {
                                     stop,
                                     rpc_timeout,
                                 )?
+                            } else {
+                                fallback_text_from_code(&code)
                             };
                             out.push(json!({
                                 "id": id_str,
@@ -1380,10 +1405,17 @@ mod native_impl {
                     })
                 }
             } else {
+                let get_fields_text_mode = if current_cmd.command == "Document.getFields" {
+                    let guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.state.get_fields_text_mode()
+                } else {
+                    GetFieldsTextMode::AllEditable
+                };
                 let parsed = parse_reply_json(&reply_payload);
                 match wire.decode_reply(
                     &current_cmd,
                     parsed,
+                    get_fields_text_mode,
                     &mut stream,
                     &mut next_txid,
                     stop,
@@ -1887,6 +1919,8 @@ mod native_impl {
             bib_styles: Vec<Vec<Value>>,
             unlinked_ids: Vec<i64>,
             rpc_log: Vec<String>,
+            get_text_ids: Vec<i64>,
+            set_text_calls: Vec<(i64, String, bool)>,
             completed: bool,
             support_get_text: bool,
             support_cleanup: bool,
@@ -1905,6 +1939,8 @@ mod native_impl {
                     bib_styles: Vec::new(),
                     unlinked_ids: Vec::new(),
                     rpc_log: Vec::new(),
+                    get_text_ids: Vec::new(),
+                    set_text_calls: Vec::new(),
                     completed: false,
                     support_get_text: true,
                     support_cleanup: true,
@@ -1984,6 +2020,7 @@ mod native_impl {
                             .get(1)
                             .and_then(Value::as_i64)
                             .expect("integer field_id");
+                        self.get_text_ids.push(fid);
                         let text = self
                             .fields
                             .iter()
@@ -2018,6 +2055,7 @@ mod native_impl {
                             .expect("integer field_id");
                         let raw = args.get(2).and_then(Value::as_str).unwrap_or("");
                         let is_rich = args.get(3).and_then(Value::as_bool).unwrap_or(false);
+                        self.set_text_calls.push((fid, raw.to_owned(), is_rich));
                         let visible = if is_rich {
                             let inner = raw
                                 .strip_prefix("{\\rtf ")
@@ -2397,6 +2435,211 @@ mod native_impl {
                 "citation text should be updated even without Field_getText: {:?}",
                 client.fields[0].text
             );
+
+            srv.stop();
+        }
+
+        #[test]
+        fn e2e_set_doc_prefs_minimizes_rpcs_and_uses_plain_set_text() {
+            let lib = TempLibrary::new("set-doc-prefs-opt");
+            let ui = ui_with_vancouver();
+            {
+                let slot = slot_for(&ui);
+                let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = guard.state.poll_dialogs(now_ms());
+            }
+
+            let mut srv = WordProcessorServerHandle::start_with_shared(
+                WordProcessorServerConfig {
+                    port: 0,
+                    fallback_ephemeral: true,
+                    retry_preferred: false,
+                    db_path: Some(lib.db_path.clone()),
+                    on_dialog_wake: None,
+                },
+                Arc::clone(&ui),
+            )
+            .expect("start wp server");
+
+            let answer_ui = Arc::clone(&ui);
+            let answer_db_path = lib.db_path.clone();
+            let answerer = thread::spawn(move || {
+                let slot = slot_for(&answer_ui);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    let pending = {
+                        let guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.state.pending_dialog.clone()
+                    };
+                    if let Some(dlg) = pending {
+                        assert_eq!(dlg.kind, DialogKind::DocPrefs);
+                        let db = RusqliteBackend::open_library(&answer_db_path)
+                            .expect("open temp db in answerer");
+                        let http = DisabledHttpBackend;
+                        let ctx = RouteCtx {
+                            db: &db,
+                            db_path: Some(&answer_db_path),
+                            ui_selection: &answer_ui,
+                            http: &http,
+                        };
+                        let fmt = AppFormatter::for_request(&ctx);
+                        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        let next = guard
+                            .state
+                            .answer_dialog(
+                                &db,
+                                &fmt,
+                                &dlg.id,
+                                &dlg.secret,
+                                Some(json!({
+                                    "style": "apa",
+                                    "locale": "en-US",
+                                    "fieldType": "ReferenceMark"
+                                })),
+                                now_ms(),
+                            )
+                            .expect("answer DocPrefs dialog");
+                        guard.parked = next;
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                panic!("timed out waiting for pending DocPrefs dialog");
+            });
+
+            let mut client = MockWordProcessorClient::new(vancouver_refmark_doc(true));
+            client.fields.push(citation_field(101, "AAAAAAA1", "(1)"));
+            client.fields.push(citation_field(102, "BBBBBBB2", "(2)"));
+            client.fields.push(MockField {
+                id: 103,
+                code: "BIBL {} CSL_BIBLIOGRAPHY".to_owned(),
+                text: "1. Existing bib".to_owned(),
+                note_index: 0,
+            });
+
+            client.run(
+                srv.port(),
+                r#"{"command":"setDocPrefs","templateVersion":1}"#,
+            );
+
+            answerer.join().expect("doc prefs answerer");
+
+            assert!(client.completed, "expected Document_complete; log={:?}", client.rpc_log);
+            assert!(client.alerts.is_empty(), "unexpected alerts: {:?}", client.alerts);
+
+            // In-text -> in-text style switch should only call Document_getFields once (not 3x)
+            let get_fields_count = client
+                .rpc_log
+                .iter()
+                .filter(|m| m.as_str() == "Document_getFields")
+                .count();
+            assert_eq!(
+                get_fields_count, 1,
+                "expected 1 Document_getFields call, got {get_fields_count}; log={:?}",
+                client.rpc_log
+            );
+
+            // Field_getText should ONLY be queried for the bibliography field (103), never citations
+            assert_eq!(
+                client.get_text_ids,
+                vec![103],
+                "expected Field_getText only for bibliography field 103, got {:?}",
+                client.get_text_ids
+            );
+
+            // Plain APA citations should be written with is_rich = false (no RTF wrapper)
+            for cite_id in [101i64, 102i64] {
+                let (_, raw, is_rich) = client
+                    .set_text_calls
+                    .iter()
+                    .find(|(id, _, _)| *id == cite_id)
+                    .expect("citation Field_setText call");
+                assert!(
+                    !is_rich,
+                    "expected plain APA citation {cite_id} to send isRich=false, got raw={raw:?}"
+                );
+                assert!(
+                    !raw.starts_with("{\\rtf"),
+                    "plain citation {cite_id} should not be wrapped in RTF: {raw:?}"
+                );
+            }
+            // Bibliography still uses rich text
+            let (_, bib_raw, bib_rich) = client
+                .set_text_calls
+                .iter()
+                .find(|(id, _, _)| *id == 103)
+                .expect("bib Field_setText call");
+            assert!(*bib_rich, "bibliography should use isRich=true; raw={bib_raw:?}");
+
+            srv.stop();
+        }
+
+        #[test]
+        fn e2e_refresh_and_remove_codes_call_get_fields_once() {
+            let lib = TempLibrary::new("single-get-fields");
+            let ui = ui_with_vancouver();
+            let mut srv = WordProcessorServerHandle::start_with_shared(
+                WordProcessorServerConfig {
+                    port: 0,
+                    fallback_ephemeral: true,
+                    retry_preferred: false,
+                    db_path: Some(lib.db_path.clone()),
+                    on_dialog_wake: None,
+                },
+                Arc::clone(&ui),
+            )
+            .expect("start wp server");
+
+            // 1. Refresh: 1 Document_getFields total, Field_getText called for editable citations
+            let mut client = MockWordProcessorClient::new(vancouver_refmark_doc(false));
+            client.fields.push(citation_field(201, "AAAAAAA1", "(old)"));
+            client.fields.push(citation_field(202, "BBBBBBB2", "(old2)"));
+            client.run(srv.port(), "refresh");
+
+            assert!(client.completed, "refresh should complete; log={:?}", client.rpc_log);
+            assert_eq!(
+                client
+                    .rpc_log
+                    .iter()
+                    .filter(|m| m.as_str() == "Document_getFields")
+                    .count(),
+                1,
+                "refresh should call Document_getFields once; log={:?}",
+                client.rpc_log
+            );
+            assert_eq!(
+                client.get_text_ids,
+                vec![201, 202],
+                "refresh should still query Field_getText for editable citations"
+            );
+
+            // 2. removeCodes: 1 Document_getFields total and 0 Field_getText calls
+            let mut unlink_client = MockWordProcessorClient::new(vancouver_refmark_doc(false));
+            unlink_client.fields.push(citation_field(301, "AAAAAAA1", "(1)"));
+            unlink_client.fields.push(citation_field(302, "BBBBBBB2", "(2)"));
+            unlink_client.run(srv.port(), "removeCodes");
+
+            assert!(
+                unlink_client.completed,
+                "removeCodes should complete; log={:?}",
+                unlink_client.rpc_log
+            );
+            assert_eq!(
+                unlink_client
+                    .rpc_log
+                    .iter()
+                    .filter(|m| m.as_str() == "Document_getFields")
+                    .count(),
+                1,
+                "removeCodes should call Document_getFields once; log={:?}",
+                unlink_client.rpc_log
+            );
+            assert!(
+                unlink_client.get_text_ids.is_empty(),
+                "removeCodes should not call Field_getText; got {:?}",
+                unlink_client.get_text_ids
+            );
+            assert_eq!(unlink_client.unlinked_ids.len(), 2);
 
             srv.stop();
         }

@@ -437,11 +437,11 @@ impl IntegrationFormatter for AppFormatter<'_> {
 
     fn resolve_style(&self, style_id: &str) -> CoreResult<StyleInfo> {
         let id = engine_style_id(style_id);
-        let summary = self.rt.style_summary(id, None).map_err(|_| {
+        let (summary, xml) = self.rt.style_summary_and_xml(id, None).map_err(|_| {
             CoreError::InvalidInput(format!("the citation style \"{id}\" is not installed"))
         })?;
         Ok(StyleInfo {
-            xml: zn_cite_runtime::resolve_style_xml(id).unwrap_or_default(),
+            xml,
             default_locale: summary.default_locale,
             xclass: summary.class,
             title: summary.title,
@@ -461,8 +461,11 @@ impl IntegrationFormatter for AppFormatter<'_> {
         omitted: &[String],
         custom: &BTreeMap<String, Vec<Run>>,
     ) -> CoreResult<FormatDocumentOutput> {
-        let style = self.resolve_style(style_id)?;
-        let want_bibliography = style.has_bibliography;
+        let id = engine_style_id(style_id);
+        let summary = self.rt.style_summary(id, None).map_err(|_| {
+            CoreError::InvalidInput(format!("the citation style \"{id}\" is not installed"))
+        })?;
+        let want_bibliography = summary.has_bibliography;
         let clusters = clusters_of(citations, csl_by_id);
         let mut seen = BTreeSet::new();
         let uncited_ids: Vec<String> = if want_bibliography {

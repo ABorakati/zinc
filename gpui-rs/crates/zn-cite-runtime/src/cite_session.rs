@@ -252,6 +252,17 @@ impl CiteRuntime {
     /// Class, title, bibliography and locale of a style (an id, or raw CSL XML), resolved the
     /// way a document session resolves it (a dependent style runs as its independent parent).
     pub fn style_summary(&self, style_id: &str, locale: Option<&str>) -> Result<CiteStyleSummary> {
+        self.style_summary_and_xml(style_id, locale)
+            .map(|(summary, _)| summary)
+    }
+
+    /// Same as [`CiteRuntime::style_summary`], also returning the resolved CSL XML from this
+    /// runtime's in-memory `StyleRegistry` without re-scanning style directories on disk.
+    pub fn style_summary_and_xml(
+        &self,
+        style_id: &str,
+        locale: Option<&str>,
+    ) -> Result<(CiteStyleSummary, String)> {
         let (xml, default_locale) = self.styles.resolve_style(style_id)?;
         let style_tag_default = xml_attr(&xml, "style", "default-locale");
         let class = match xml_attr(&xml, "style", "class").as_deref() {
@@ -263,7 +274,7 @@ impl CiteRuntime {
             .filter(|l| !l.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| default_locale.clone());
-        Ok(CiteStyleSummary {
+        let summary = CiteStyleSummary {
             class: class.to_owned(),
             title: xml_title(&xml).unwrap_or_else(|| style_id.to_owned()),
             has_bibliography: xml.contains("<bibliography"),
@@ -274,7 +285,8 @@ impl CiteRuntime {
                 None
             },
             locale,
-        })
+        };
+        Ok((summary, xml))
     }
 }
 

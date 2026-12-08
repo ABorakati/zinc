@@ -851,6 +851,19 @@ pub fn runs_to_plain(runs: &[Run]) -> String {
     runs.iter().map(|r| r.t.as_str()).collect()
 }
 
+/// True when `runs` carries inline formatting or control whitespace that requires
+/// rich-text (`isRich = true`, RTF/HTML) handling on `Field.setText`.
+pub fn runs_need_rich(runs: &[Run]) -> bool {
+    runs.iter().any(|r| {
+        r.i == Some(1)
+            || r.b == Some(1)
+            || r.sup == Some(1)
+            || r.sub == Some(1)
+            || r.sc == Some(1)
+            || r.t.contains(['\n', '\r', '\t'])
+    })
+}
+
 pub fn runs_to_rtf(runs: &[Run]) -> String {
     let mut out = String::new();
     for r in runs {
@@ -1145,6 +1158,9 @@ pub struct ResolvedCitedItem {
 
 pub struct IntegrationLibrary {
     pub uri_base: String,
+    /// Per-transaction cache mapping item key -> `Some(csl_map)` or `None` (missing/deleted),
+    /// populated in bulk by [`IntegrationLibrary::prefetch_keys`] or lazily on lookup.
+    csl_cache: std::cell::RefCell<BTreeMap<String, Option<Map<String, Value>>>>,
 }
 
 impl IntegrationLibrary {
@@ -1156,7 +1172,59 @@ impl IntegrationLibrary {
             .unwrap_or_else(|| "znlocal0".to_owned());
         Self {
             uri_base: format!("http://zotero.org/users/local/{k}"),
+            csl_cache: std::cell::RefCell::new(BTreeMap::new()),
         }
+    }
+
+    /// Batch-fetch and convert all uncached item keys in chunked `IN (...)` queries so
+    /// multi-citation refreshes avoid N+1 SQLite queries and redundant `item_to_csl` work.
+    pub fn prefetch_keys(
+        &self,
+        db: &dyn SqlBackend,
+        keys: impl IntoIterator<Item = String>,
+    ) -> CoreResult<()> {
+        let mut cache = self.csl_cache.borrow_mut();
+        let mut missing: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for k in keys {
+            if !k.is_empty() && !cache.contains_key(&k) && seen.insert(k.clone()) {
+                missing.push(k);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        for chunk in missing.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!("SELECT key, data, deleted FROM items WHERE key IN ({placeholders})");
+            let params: Vec<zn_base::traits::SqlValue> = chunk
+                .iter()
+                .map(|k| zn_base::traits::SqlValue::Text(k.clone()))
+                .collect();
+            let rows = db.query_rows(&sql, &params)?;
+            let mut found = BTreeSet::new();
+            for row in rows {
+                let Some(key) = row.get_str("key").map(str::to_owned) else {
+                    continue;
+                };
+                found.insert(key.clone());
+                if row.get_i64("deleted").unwrap_or(0) != 0 {
+                    cache.insert(key, None);
+                    continue;
+                }
+                let mut val: Value = serde_json::from_str(row.get_str("data").unwrap_or("{}"))?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("key".into(), Value::String(key.clone()));
+                }
+                cache.insert(key, Some(item_to_csl(&val)));
+            }
+            for k in chunk {
+                if !found.contains(k) {
+                    cache.insert(k.clone(), None);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn get(&self, db: &dyn SqlBackend, key: &str) -> CoreResult<Option<Value>> {
@@ -1186,13 +1254,28 @@ impl IntegrationLibrary {
         ci: &CitationItem,
     ) -> CoreResult<Option<ResolvedCitedItem>> {
         for k in keys_of_citation_item(ci) {
+            if let Some(cached) = self.csl_cache.borrow().get(&k).cloned() {
+                if let Some(csl) = cached {
+                    return Ok(Some(ResolvedCitedItem {
+                        csl_id: k.clone(),
+                        csl,
+                        key: Some(k),
+                    }));
+                }
+                continue;
+            }
             if let Some(d) = self.get(db, &k)? {
                 let csl = item_to_csl(&d);
+                self.csl_cache
+                    .borrow_mut()
+                    .insert(k.clone(), Some(csl.clone()));
                 return Ok(Some(ResolvedCitedItem {
                     csl_id: k.clone(),
                     csl,
                     key: Some(k),
                 }));
+            } else {
+                self.csl_cache.borrow_mut().insert(k, None);
             }
         }
         if let Some(ref item_data) = ci.item_data {
@@ -1578,6 +1661,7 @@ struct UpdateState {
     doc_citations: Vec<DocCitationInput>,
     formatted_citations: BTreeMap<String, Vec<Run>>,
     bibliography: Option<FormattedBibliography>,
+    lib: Option<IntegrationLibrary>,
     // Reverse iteration cursors:
     item_rev_pos: usize,
     bibl_rev_pos: usize,
@@ -1620,6 +1704,7 @@ struct ActiveTransaction {
     // Context across steps:
     old_prefs_for_set: Option<DocPrefs>,
     have_fields_for_set: bool,
+    prefetched_fields: Option<Vec<WireField>>,
     cite_field: Option<WireField>,
     cite_old: Option<CitationData>,
     cite_is_new: bool,
@@ -1642,6 +1727,18 @@ enum WaitKind {
 enum UpdateReturnTarget {
     SaveAndFinish,
     BibEditor { bf_id_idx: usize },
+}
+
+/// Which fields need their visible text (`Field_getText`) read when a transport adapter
+/// (such as Port 23116) translates a `Document.getFields` reply that omits inline text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GetFieldsTextMode {
+    /// Visible field text is unused by the current step.
+    None,
+    /// Only bibliography (`BIBL`) fields need their visible text (e.g. `setDocPrefs` Reset).
+    BibliographyOnly,
+    /// Bibliography fields and editable (`dontUpdate != true`) citation fields need text.
+    AllEditable,
 }
 
 pub enum StepOutput {
@@ -1736,6 +1833,7 @@ impl IntegrationState {
             pending_after: AfterAction::Finish, // handled specially on !opened
             old_prefs_for_set: None,
             have_fields_for_set: false,
+            prefetched_fields: None,
             cite_field: None,
             cite_old: None,
             cite_is_new: false,
@@ -1770,6 +1868,37 @@ impl IntegrationState {
             "pending": list,
             "inProgress": self.tx.is_some(),
         })
+    }
+
+    /// Hint for transport adapters (such as the Port 23116 socket server) indicating which
+    /// fields need their visible text (`Field_getText`) read for the currently pending
+    /// `Document.getFields` command.
+    pub fn get_fields_text_mode(&self) -> GetFieldsTextMode {
+        let Some(tx) = self.tx.as_ref() else {
+            return GetFieldsTextMode::AllEditable;
+        };
+        if let Some(ref st) = tx.update_state {
+            return match st.mode {
+                UpdateMode::Reset => GetFieldsTextMode::BibliographyOnly,
+                UpdateMode::Refresh | UpdateMode::Normal => GetFieldsTextMode::AllEditable,
+            };
+        }
+        match tx.pending_after {
+            AfterAction::AfterSetDocPrefs => {
+                // `refresh` reuses the `requires_fields` response directly inside `start_update`,
+                // so fetch editable field texts once up front.
+                if tx.command == "refresh" {
+                    GetFieldsTextMode::AllEditable
+                } else {
+                    GetFieldsTextMode::None
+                }
+            }
+            AfterAction::BibAfterInsert
+            | AfterAction::AfterRemoveCodesConfirm
+            | AfterAction::BibAfterEditConfirm { .. }
+            | AfterAction::BibEditorAfterFields => GetFieldsTextMode::None,
+            _ => GetFieldsTextMode::AllEditable,
+        }
     }
 
     pub fn answer_dialog(
@@ -1951,20 +2080,6 @@ impl IntegrationState {
         let doc_id = tx.info.document_id.clone();
 
         if command == "setDocPrefs" {
-            if !tx.is_new {
-                let ft = if tx.prefs.field_type.is_empty() {
-                    "Field".to_owned()
-                } else {
-                    tx.prefs.field_type.clone()
-                };
-                let tx_m = self.tx.as_mut().unwrap();
-                tx_m.pending_after = AfterAction::AfterSetDocPrefs;
-                tx_m.last_command_sent_ms = now_ms;
-                return StepOutput::ClientCommand(ClientCommand {
-                    command: "Document.getFields".to_owned(),
-                    arguments: vec![Value::String(doc_id), Value::String(ft)],
-                });
-            }
             return self.ask_doc_prefs_dialog(db, fmt, ui, now_ms);
         }
 
@@ -2037,6 +2152,9 @@ impl IntegrationState {
         ui: Option<&mut dyn IntegrationUi>,
         now_ms: i64,
     ) -> StepOutput {
+        // Clear any prefetched fields before showing an interactive dialog so the document is
+        // re-read fresh if the user takes time in the dialog.
+        self.tx.as_mut().unwrap().prefetched_fields = None;
         let tx = self.tx.as_ref().unwrap();
         let (qc_style, qc_locale) = fmt.quick_copy_settings(db);
         let cur_style = style_url_to_id(&tx.prefs.style_id);
@@ -2145,21 +2263,32 @@ impl IntegrationState {
         tx.is_new = false;
 
         if tx.command == "setDocPrefs" {
-            if let Some(old_p) = old
-                && tx.have_fields_for_set
-            {
-                let old_ft = if old_p.field_type.is_empty() {
-                    "Field".to_owned()
-                } else {
-                    old_p.field_type.clone()
-                };
-                let doc_id = tx.info.document_id.clone();
-                tx.pending_after = AfterAction::BibAfterInsert; // marker for setDocPrefs readFields
-                tx.last_command_sent_ms = now_ms;
-                return StepOutput::ClientCommand(ClientCommand {
-                    command: "Document.getFields".to_owned(),
-                    arguments: vec![Value::String(doc_id), Value::String(old_ft)],
-                });
+            if let Some(old_p) = old {
+                let convert = old_p.note_type != tx.prefs.note_type
+                    || old_p.field_type != tx.prefs.field_type;
+                if convert {
+                    let old_ft = if old_p.field_type.is_empty() {
+                        "Field".to_owned()
+                    } else {
+                        old_p.field_type.clone()
+                    };
+                    let doc_id = tx.info.document_id.clone();
+                    tx.pending_after = AfterAction::BibAfterInsert; // marker for setDocPrefs readFields
+                    tx.last_command_sent_ms = now_ms;
+                    return StepOutput::ClientCommand(ClientCommand {
+                        command: "Document.getFields".to_owned(),
+                        arguments: vec![Value::String(doc_id), Value::String(old_ft)],
+                    });
+                }
+                return self.start_update(
+                    db,
+                    fmt,
+                    UpdateMode::Reset,
+                    true,
+                    true,
+                    UpdateReturnTarget::SaveAndFinish,
+                    now_ms,
+                );
             }
             return self.save_and_finish(now_ms);
         }
@@ -2223,6 +2352,7 @@ impl IntegrationState {
             }
             "addBibliography" | "editBibliography" | "addEditBibliography" => {
                 let style_id = style_url_to_id(&tx.prefs.style_id);
+                let prefetched = tx.prefetched_fields.take();
                 match fmt.resolve_style(&style_id) {
                     Ok(s) if !s.has_bibliography => self.trigger_alert_or_finish(
                         "The selected citation style does not define a bibliography.".to_owned(),
@@ -2233,6 +2363,9 @@ impl IntegrationState {
                         now_ms,
                     ),
                     Ok(_) => {
+                        if let Some(wires) = prefetched {
+                            return self.handle_bib_after_fields(db, fmt, wires, now_ms);
+                        }
                         let tx_m = self.tx.as_mut().unwrap();
                         tx_m.pending_after = AfterAction::BibAfterEditConfirm { old_field: None };
                         tx_m.last_command_sent_ms = now_ms;
@@ -2243,16 +2376,34 @@ impl IntegrationState {
                     }
                 }
             }
-            "refresh" => self.start_update(
-                db,
-                fmt,
-                UpdateMode::Refresh,
-                true,
-                false,
-                UpdateReturnTarget::SaveAndFinish,
-                now_ms,
-            ),
+            "refresh" => {
+                if let Some(wires) = tx.prefetched_fields.take() {
+                    return self.start_update_with_wires(
+                        db,
+                        fmt,
+                        ui,
+                        UpdateMode::Refresh,
+                        true,
+                        false,
+                        UpdateReturnTarget::SaveAndFinish,
+                        wires,
+                        now_ms,
+                    );
+                }
+                self.start_update(
+                    db,
+                    fmt,
+                    UpdateMode::Refresh,
+                    true,
+                    false,
+                    UpdateReturnTarget::SaveAndFinish,
+                    now_ms,
+                )
+            }
             "removeCodes" => {
+                if let Some(wires) = tx.prefetched_fields.take() {
+                    return self.queue_remove_codes_and_confirm(wires, now_ms);
+                }
                 tx.pending_after = AfterAction::AfterRemoveCodesConfirm;
                 tx.last_command_sent_ms = now_ms;
                 StepOutput::ClientCommand(ClientCommand {
@@ -2297,15 +2448,20 @@ impl IntegrationState {
                             now_ms,
                         );
                     }
+                    tx.prefetched_fields = Some(fields);
                     return self.after_require_check(db, fmt, ui, now_ms);
                 }
                 tx.have_fields_for_set = !fields.is_empty();
                 self.ask_doc_prefs_dialog(db, fmt, ui, now_ms)
             }
             AfterAction::BibAfterInsert => {
-                // `setDocPrefs` just got fields using old.field_type
+                // `setDocPrefs` just got fields using old.field_type for `Document.convert`.
                 let wires: Vec<WireField> = serde_json::from_value(data).unwrap_or_default();
                 let parsed = parse_wire_fields(wires);
+                if parsed.is_empty() {
+                    self.tx.as_mut().unwrap().old_prefs_for_set = None;
+                    return self.save_and_finish(now_ms);
+                }
                 let tx = self.tx.as_mut().unwrap();
                 let old = tx.old_prefs_for_set.take().unwrap();
                 let convert = old.note_type != tx.prefs.note_type
@@ -2386,26 +2542,7 @@ impl IntegrationState {
                 let tx = self.tx.as_mut().unwrap();
                 if tx.queue.is_empty() && data.is_array() {
                     let wires: Vec<WireField> = serde_json::from_value(data).unwrap_or_default();
-                    let doc_id = tx.info.document_id.clone();
-                    for w in wires.into_iter().rev() {
-                        tx.queue.push((
-                            ClientCommand {
-                                command: "Field.removeCode".to_owned(),
-                                arguments: vec![Value::String(doc_id.clone()), Value::String(w.id)],
-                            },
-                            AfterAction::Finish,
-                        ));
-                    }
-                    tx.last_command_sent_ms = now_ms;
-                    return StepOutput::ClientCommand(ClientCommand {
-                        command: "Document.displayAlert".to_owned(),
-                        arguments: vec![
-                            Value::String(doc_id),
-                            Value::String("Are you sure you want to unlink citations? This prevents Zotero from updating citations and bibliographies in this document.".to_owned()),
-                            Value::from(ICON_WARNING),
-                            Value::from(BTN_OK_CANCEL),
-                        ],
-                    });
+                    return self.queue_remove_codes_and_confirm(wires, now_ms);
                 }
                 // Response to displayAlert
                 let ok = truthy_number(&data);
@@ -2584,44 +2721,7 @@ impl IntegrationState {
             }
             AfterAction::BibAfterEditConfirm { .. } => {
                 let wires: Vec<WireField> = serde_json::from_value(data).unwrap_or_default();
-                let parsed = parse_wire_fields(wires);
-                let existing = parsed
-                    .iter()
-                    .rev()
-                    .find(|f| f.kind == FieldKind::Bibl)
-                    .map(|f| f.wire.clone());
-                let command = self.tx.as_ref().unwrap().command.clone();
-                let mode_edit = command == "editBibliography" || command == "addEditBibliography";
-                let mode_create = command == "addBibliography" || command == "addEditBibliography";
-                if let Some(ref bf) = existing
-                    && mode_edit
-                {
-                    self.bib_editor_field_id = bf.id.clone();
-                    return self.start_update(
-                        db,
-                        fmt,
-                        UpdateMode::Normal,
-                        false,
-                        true,
-                        UpdateReturnTarget::BibEditor { bf_id_idx: 0 },
-                        now_ms,
-                    );
-                }
-                if existing.is_none() && !mode_create {
-                    return self.trigger_alert_or_finish(
-                        "To edit a bibliography, you must first insert one.".to_owned(),
-                        now_ms,
-                    );
-                }
-                let tx = self.tx.as_mut().unwrap();
-                let doc_id = tx.info.document_id.clone();
-                let ft = tx.prefs.field_type.clone();
-                tx.pending_after = AfterAction::BibAfterCheckCanInsert;
-                tx.last_command_sent_ms = now_ms;
-                StepOutput::ClientCommand(ClientCommand {
-                    command: "Document.canInsertField".to_owned(),
-                    arguments: vec![Value::String(doc_id), Value::String(ft)],
-                })
+                self.handle_bib_after_fields(db, fmt, wires, now_ms)
             }
             AfterAction::BibAfterCheckCanInsert => {
                 if !data.as_bool().unwrap_or(false) {
@@ -3075,13 +3175,21 @@ impl IntegrationState {
             } else {
                 runs_to_html(&runs)
             };
-            let wire_text = if tx.info.output_format == "rtf" {
-                format!("{{\\rtf {formatted}}}")
+            let plain = runs_to_plain(&runs);
+            let is_rich = runs_need_rich(&runs);
+            let (wire_text, wire_is_rich) = if tx.info.output_format == "rtf" {
+                if is_rich {
+                    (format!("{{\\rtf {formatted}}}"), true)
+                } else {
+                    (plain.clone(), false)
+                }
+            } else if is_rich || plain.contains(['<', '>', '&']) {
+                (formatted.clone(), true)
             } else {
-                formatted.clone()
+                (plain.clone(), false)
             };
             data.properties.formatted_citation = Some(formatted);
-            data.properties.plain_citation = Some(runs_to_plain(&runs));
+            data.properties.plain_citation = Some(plain);
             let code = format!(
                 "ITEM CSL_CITATION {}",
                 serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_owned())
@@ -3093,7 +3201,7 @@ impl IntegrationState {
                         Value::String(doc_id.clone()),
                         Value::String(field.id.clone()),
                         Value::String(wire_text),
-                        Value::Bool(true),
+                        Value::Bool(wire_is_rich),
                     ],
                 },
                 AfterAction::Finish,
@@ -3156,18 +3264,92 @@ impl IntegrationState {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn start_update(
+    fn queue_remove_codes_and_confirm(
         &mut self,
-        _db: &dyn SqlBackend,
-        _fmt: &dyn IntegrationFormatter,
+        wires: Vec<WireField>,
+        now_ms: i64,
+    ) -> StepOutput {
+        let tx = self.tx.as_mut().unwrap();
+        let doc_id = tx.info.document_id.clone();
+        for w in wires.into_iter().rev() {
+            tx.queue.push((
+                ClientCommand {
+                    command: "Field.removeCode".to_owned(),
+                    arguments: vec![Value::String(doc_id.clone()), Value::String(w.id)],
+                },
+                AfterAction::Finish,
+            ));
+        }
+        tx.pending_after = AfterAction::AfterRemoveCodesConfirm;
+        tx.last_command_sent_ms = now_ms;
+        StepOutput::ClientCommand(ClientCommand {
+            command: "Document.displayAlert".to_owned(),
+            arguments: vec![
+                Value::String(doc_id),
+                Value::String("Are you sure you want to unlink citations? This prevents Zotero from updating citations and bibliographies in this document.".to_owned()),
+                Value::from(ICON_WARNING),
+                Value::from(BTN_OK_CANCEL),
+            ],
+        })
+    }
+
+    fn handle_bib_after_fields(
+        &mut self,
+        db: &dyn SqlBackend,
+        fmt: &dyn IntegrationFormatter,
+        wires: Vec<WireField>,
+        now_ms: i64,
+    ) -> StepOutput {
+        let parsed = parse_wire_fields(wires);
+        let existing = parsed
+            .iter()
+            .rev()
+            .find(|f| f.kind == FieldKind::Bibl)
+            .map(|f| f.wire.clone());
+        let command = self.tx.as_ref().unwrap().command.clone();
+        let mode_edit = command == "editBibliography" || command == "addEditBibliography";
+        let mode_create = command == "addBibliography" || command == "addEditBibliography";
+        if let Some(ref bf) = existing
+            && mode_edit
+        {
+            self.bib_editor_field_id = bf.id.clone();
+            return self.start_update(
+                db,
+                fmt,
+                UpdateMode::Normal,
+                false,
+                true,
+                UpdateReturnTarget::BibEditor { bf_id_idx: 0 },
+                now_ms,
+            );
+        }
+        if existing.is_none() && !mode_create {
+            return self.trigger_alert_or_finish(
+                "To edit a bibliography, you must first insert one.".to_owned(),
+                now_ms,
+            );
+        }
+        let tx = self.tx.as_mut().unwrap();
+        let doc_id = tx.info.document_id.clone();
+        let ft = tx.prefs.field_type.clone();
+        tx.pending_after = AfterAction::BibAfterCheckCanInsert;
+        tx.last_command_sent_ms = now_ms;
+        StepOutput::ClientCommand(ClientCommand {
+            command: "Document.canInsertField".to_owned(),
+            arguments: vec![Value::String(doc_id), Value::String(ft)],
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init_update_state(
+        &mut self,
         mode: UpdateMode,
         force_bibliography: bool,
         ignore_edits: bool,
         ret: UpdateReturnTarget,
-        now_ms: i64,
-    ) -> StepOutput {
+    ) {
         let tx = self.tx.as_mut().unwrap();
+        tx.pending_after = AfterAction::UpdateLoop;
         tx.update_return = ret;
         tx.update_state = Some(UpdateState {
             mode,
@@ -3181,6 +3363,7 @@ impl IntegrationState {
             doc_citations: Vec::new(),
             formatted_citations: BTreeMap::new(),
             bibliography: None,
+            lib: None,
             item_rev_pos: 0,
             bibl_rev_pos: 0,
             remove_list: Vec::new(),
@@ -3192,6 +3375,38 @@ impl IntegrationState {
             pending_edited: false,
             pending_set_text_only: false,
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_update_with_wires(
+        &mut self,
+        db: &dyn SqlBackend,
+        fmt: &dyn IntegrationFormatter,
+        ui: Option<&mut dyn IntegrationUi>,
+        mode: UpdateMode,
+        force_bibliography: bool,
+        ignore_edits: bool,
+        ret: UpdateReturnTarget,
+        wires: Vec<WireField>,
+        now_ms: i64,
+    ) -> StepOutput {
+        self.init_update_state(mode, force_bibliography, ignore_edits, ret);
+        self.process_initial_update_wires(db, fmt, ui, wires, now_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_update(
+        &mut self,
+        _db: &dyn SqlBackend,
+        _fmt: &dyn IntegrationFormatter,
+        mode: UpdateMode,
+        force_bibliography: bool,
+        ignore_edits: bool,
+        ret: UpdateReturnTarget,
+        now_ms: i64,
+    ) -> StepOutput {
+        self.init_update_state(mode, force_bibliography, ignore_edits, ret);
+        let tx = self.tx.as_mut().unwrap();
         let doc_id = tx.info.document_id.clone();
         let ft = if tx.prefs.field_type.is_empty() {
             "Field".to_owned()
@@ -3234,120 +3449,131 @@ impl IntegrationState {
 
         if is_initial {
             let wires: Vec<WireField> = serde_json::from_value(data).unwrap_or_default();
-            let mut fields = parse_wire_fields(wires);
-            let mut item_indices = Vec::new();
-            let mut bibl_indices = Vec::new();
-            for (idx, f) in fields.iter().enumerate() {
-                match f.kind {
-                    FieldKind::Item => item_indices.push(idx),
-                    FieldKind::Bibl => bibl_indices.push(idx),
-                    FieldKind::Other => {}
-                }
-            }
-            if item_indices.is_empty() && bibl_indices.is_empty() {
-                self.tx.as_mut().unwrap().update_state = None;
-                return self.finish_update_return(db, fmt, ui, now_ms);
-            }
-
-            let st = self.tx.as_mut().unwrap().update_state.as_mut().unwrap();
-            let mut live_bibl_indices = Vec::new();
-            for &bi in &bibl_indices {
-                if st.mode != UpdateMode::Normal && fields[bi].wire.text.trim().is_empty() {
-                    st.to_remove_code.insert(bi);
-                } else {
-                    live_bibl_indices.push(bi);
-                }
-            }
-
-            if st.mode == UpdateMode::Refresh {
-                let mut run: Vec<usize> = Vec::new();
-                for &ii in &item_indices {
-                    if fields[ii]
-                        .cite
-                        .as_ref()
-                        .is_some_and(|c| c.properties.dont_update == Some(true))
-                    {
-                        for &r in &run {
-                            st.to_delete.remove(&r);
-                        }
-                        run.clear();
-                        continue;
-                    }
-                    if fields[ii].wire.is_adjacent() {
-                        run.push(ii);
-                        st.to_delete.insert(ii);
-                        continue;
-                    }
-                    if !run.is_empty() {
-                        let others: Vec<CitationData> = run
-                            .iter()
-                            .filter_map(|&ri| fields[ri].cite.clone())
-                            .collect();
-                        let other_refs: Vec<&CitationData> = others.iter().collect();
-                        if let Some(ref mut cur_cite) = fields[ii].cite {
-                            let merged = merge_citation_data(cur_cite, &other_refs);
-                            cur_cite.citation_items = merged.citation_items;
-                        }
-                        run.clear();
-                    }
-                }
-                for r in run {
-                    st.to_delete.remove(&r);
-                }
-            }
-
-            let active_indices: Vec<usize> = item_indices
-                .into_iter()
-                .filter(|i| !st.to_delete.contains(i))
-                .collect();
-            let bd = live_bibl_indices
-                .first()
-                .and_then(|&bi| fields[bi].bibl.as_ref());
-            let lib = IntegrationLibrary::new(db);
-            let style_id = style_url_to_id(&self.tx.as_ref().unwrap().prefs.style_id);
-            let locale = self.tx.as_ref().unwrap().prefs.locale.clone();
-            let doc_id = self.tx.as_ref().unwrap().info.document_id.clone();
-
-            let (style_info, doc_citations, fmt_out) = match prepare_and_format(
-                db,
-                fmt,
-                &lib,
-                &doc_id,
-                &style_id,
-                &locale,
-                &fields,
-                &active_indices,
-                bd,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.tx.as_mut().unwrap().update_state = None;
-                    return self.trigger_alert_or_finish(
-                        format!("Zinc could not complete the command. {e}"),
-                        now_ms,
-                    );
-                }
-            };
-
-            let tx = self.tx.as_mut().unwrap();
-            tx.prefs.has_bibliography =
-                style_info.has_bibliography && !live_bibl_indices.is_empty();
-            let st = tx.update_state.as_mut().unwrap();
-            st.fields = fields;
-            st.active_indices = active_indices;
-            st.live_bibl_indices = live_bibl_indices;
-            st.doc_citations = doc_citations;
-            st.formatted_citations = fmt_out.citations;
-            st.bibliography = fmt_out.bibliography;
-            st.item_rev_pos = st.active_indices.len();
-            st.bibl_rev_pos = st.live_bibl_indices.len();
-            st.remove_list = st.to_remove_code.iter().copied().rev().collect();
-            st.delete_list = st.to_delete.iter().copied().rev().collect();
-            st.stage = UpdateStage::ItemsCheckEdit;
-            return self.advance_update_loop(db, fmt, ui, None, now_ms);
+            return self.process_initial_update_wires(db, fmt, ui, wires, now_ms);
         }
 
         self.advance_update_loop(db, fmt, ui, Some(data), now_ms)
+    }
+
+    fn process_initial_update_wires(
+        &mut self,
+        db: &dyn SqlBackend,
+        fmt: &dyn IntegrationFormatter,
+        ui: Option<&mut dyn IntegrationUi>,
+        wires: Vec<WireField>,
+        now_ms: i64,
+    ) -> StepOutput {
+        let mut fields = parse_wire_fields(wires);
+        let mut item_indices = Vec::new();
+        let mut bibl_indices = Vec::new();
+        for (idx, f) in fields.iter().enumerate() {
+            match f.kind {
+                FieldKind::Item => item_indices.push(idx),
+                FieldKind::Bibl => bibl_indices.push(idx),
+                FieldKind::Other => {}
+            }
+        }
+        if item_indices.is_empty() && bibl_indices.is_empty() {
+            self.tx.as_mut().unwrap().update_state = None;
+            return self.finish_update_return(db, fmt, ui, now_ms);
+        }
+
+        let st = self.tx.as_mut().unwrap().update_state.as_mut().unwrap();
+        let mut live_bibl_indices = Vec::new();
+        for &bi in &bibl_indices {
+            if st.mode != UpdateMode::Normal && fields[bi].wire.text.trim().is_empty() {
+                st.to_remove_code.insert(bi);
+            } else {
+                live_bibl_indices.push(bi);
+            }
+        }
+
+        if st.mode == UpdateMode::Refresh {
+            let mut run: Vec<usize> = Vec::new();
+            for &ii in &item_indices {
+                if fields[ii]
+                    .cite
+                    .as_ref()
+                    .is_some_and(|c| c.properties.dont_update == Some(true))
+                {
+                    for &r in &run {
+                        st.to_delete.remove(&r);
+                    }
+                    run.clear();
+                    continue;
+                }
+                if fields[ii].wire.is_adjacent() {
+                    run.push(ii);
+                    st.to_delete.insert(ii);
+                    continue;
+                }
+                if !run.is_empty() {
+                    let others: Vec<CitationData> = run
+                        .iter()
+                        .filter_map(|&ri| fields[ri].cite.clone())
+                        .collect();
+                    let other_refs: Vec<&CitationData> = others.iter().collect();
+                    if let Some(ref mut cur_cite) = fields[ii].cite {
+                        let merged = merge_citation_data(cur_cite, &other_refs);
+                        cur_cite.citation_items = merged.citation_items;
+                    }
+                    run.clear();
+                }
+            }
+            for r in run {
+                st.to_delete.remove(&r);
+            }
+        }
+
+        let active_indices: Vec<usize> = item_indices
+            .into_iter()
+            .filter(|i| !st.to_delete.contains(i))
+            .collect();
+        let bd = live_bibl_indices
+            .first()
+            .and_then(|&bi| fields[bi].bibl.as_ref());
+        let lib = IntegrationLibrary::new(db);
+        let style_id = style_url_to_id(&self.tx.as_ref().unwrap().prefs.style_id);
+        let locale = self.tx.as_ref().unwrap().prefs.locale.clone();
+        let doc_id = self.tx.as_ref().unwrap().info.document_id.clone();
+
+        let (style_info, doc_citations, fmt_out) = match prepare_and_format(
+            db,
+            fmt,
+            &lib,
+            &doc_id,
+            &style_id,
+            &locale,
+            &fields,
+            &active_indices,
+            bd,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.tx.as_mut().unwrap().update_state = None;
+                return self.trigger_alert_or_finish(
+                    format!("Zinc could not complete the command. {e}"),
+                    now_ms,
+                );
+            }
+        };
+
+        let tx = self.tx.as_mut().unwrap();
+        tx.prefs.has_bibliography = style_info.has_bibliography && !live_bibl_indices.is_empty();
+        let st = tx.update_state.as_mut().unwrap();
+        st.fields = fields;
+        st.active_indices = active_indices;
+        st.live_bibl_indices = live_bibl_indices;
+        st.doc_citations = doc_citations;
+        st.formatted_citations = fmt_out.citations;
+        st.bibliography = fmt_out.bibliography;
+        st.lib = Some(lib);
+        st.item_rev_pos = st.active_indices.len();
+        st.bibl_rev_pos = st.live_bibl_indices.len();
+        st.remove_list = st.to_remove_code.iter().copied().rev().collect();
+        st.delete_list = st.to_delete.iter().copied().rev().collect();
+        st.stage = UpdateStage::ItemsCheckEdit;
+        self.advance_update_loop(db, fmt, ui, None, now_ms)
     }
 
     fn advance_update_loop(
@@ -3434,7 +3660,7 @@ impl IntegrationState {
                     let dc = &st.doc_citations[pos];
                     let mut props = st.pending_props.take().unwrap();
                     let mut text_changed = false;
-                    let mut wire_text_to_send: Option<String> = None;
+                    let mut wire_text_to_send: Option<(String, bool)> = None;
 
                     if props.dont_update != Some(true) {
                         let custom_runs = props
@@ -3455,13 +3681,22 @@ impl IntegrationState {
                                 || Some(formatted.as_str()) != props.formatted_citation.as_deref()
                                 || st.pending_edited;
                             if text_changed {
-                                wire_text_to_send = Some(if output_format == "rtf" {
-                                    format!("{{\\rtf {formatted}}}")
+                                let plain = runs_to_plain(r);
+                                let is_rich = runs_need_rich(r);
+                                let payload = if output_format == "rtf" {
+                                    if is_rich {
+                                        (format!("{{\\rtf {formatted}}}"), true)
+                                    } else {
+                                        (plain.clone(), false)
+                                    }
+                                } else if is_rich || plain.contains(['<', '>', '&']) {
+                                    (formatted.clone(), true)
                                 } else {
-                                    formatted.clone()
-                                });
+                                    (plain.clone(), false)
+                                };
+                                wire_text_to_send = Some(payload);
                                 props.formatted_citation = Some(formatted);
-                                props.plain_citation = Some(runs_to_plain(r));
+                                props.plain_citation = Some(plain);
                             }
                         }
                     }
@@ -3469,7 +3704,7 @@ impl IntegrationState {
                     props.note_index = Some(dc.note_index);
                     let mut data_out = f.cite.clone().unwrap();
                     data_out.properties = props;
-                    let lib = IntegrationLibrary::new(db);
+                    let lib = st.lib.get_or_insert_with(|| IntegrationLibrary::new(db));
                     for ci in &mut data_out.citation_items {
                         if let Ok(Some(r)) = lib.resolve(db, ci)
                             && let Some(ref rkey) = r.key
@@ -3503,7 +3738,7 @@ impl IntegrationState {
                     st.pending_set_text_only = text_changed && !code_changed;
                     st.stage = UpdateStage::ItemsSetCode;
 
-                    if let Some(wt) = wire_text_to_send {
+                    if let Some((wt, wire_is_rich)) = wire_text_to_send {
                         tx.last_command_sent_ms = now_ms;
                         return StepOutput::ClientCommand(ClientCommand {
                             command: "Field.setText".to_owned(),
@@ -3511,7 +3746,7 @@ impl IntegrationState {
                                 Value::String(doc_id),
                                 Value::String(fid),
                                 Value::String(wt),
-                                Value::Bool(true),
+                                Value::Bool(wire_is_rich),
                             ],
                         });
                     }
@@ -3594,7 +3829,7 @@ impl IntegrationState {
                 UpdateStage::BiblsSetText => {
                     let bi = st.live_bibl_indices[st.bibl_rev_pos - 1];
                     let fid = st.fields[bi].wire.id.clone();
-                    let text = if let Some(ref bib) = st.bibliography {
+                    let (text, bib_is_rich) = if let Some(ref bib) = st.bibliography {
                         if output_format == "rtf" {
                             let entries: Vec<String> = bib
                                 .all
@@ -3603,9 +3838,9 @@ impl IntegrationState {
                                 .map(|e| runs_to_rtf(&e.runs))
                                 .collect();
                             if entries.is_empty() {
-                                "{Bibliography}".to_owned()
+                                ("{Bibliography}".to_owned(), false)
                             } else {
-                                format!("{{\\rtf {}}}", entries.join("\\par "))
+                                (format!("{{\\rtf {}}}", entries.join("\\par ")), true)
                             }
                         } else {
                             let html: String = bib
@@ -3615,13 +3850,13 @@ impl IntegrationState {
                                 .map(|e| format!("<div class=\"csl-entry\">{}</div>", runs_to_html(&e.runs)))
                                 .collect();
                             if html.is_empty() {
-                                "{Bibliography}".to_owned()
+                                ("{Bibliography}".to_owned(), false)
                             } else {
-                                html
+                                (html, true)
                             }
                         }
                     } else {
-                        "{Bibliography}".to_owned()
+                        ("{Bibliography}".to_owned(), false)
                     };
                     st.bibl_rev_pos -= 1;
                     st.stage = UpdateStage::BiblsSetCode;
@@ -3632,7 +3867,7 @@ impl IntegrationState {
                             Value::String(doc_id),
                             Value::String(fid),
                             Value::String(text),
-                            Value::Bool(true),
+                            Value::Bool(bib_is_rich),
                         ],
                     });
                 }
@@ -4148,6 +4383,39 @@ fn prepare_and_format(
 ) -> CoreResult<(StyleInfo, Vec<DocCitationInput>, FormatDocumentOutput)> {
     let style_info = fmt.resolve_style(style_id)?;
     let is_note = style_info.xclass == "note";
+
+    // Prefetch all referenced library item keys in one batched `IN (...)` query so neither
+    // `prepare_and_format` nor `UpdateStage::ItemsSetText` triggers N+1 SQLite queries.
+    let mut all_keys: Vec<String> = Vec::new();
+    for &fi in active_indices {
+        if let Some(ref cite) = fields[fi].cite {
+            for ci in &cite.citation_items {
+                all_keys.extend(keys_of_citation_item(ci));
+            }
+        }
+    }
+    if let Some(b) = bd {
+        for u in b.uncited.iter().chain(b.omitted.iter()) {
+            for uri in uri_list(u) {
+                if let Some(k) = uri_to_key(&uri) {
+                    all_keys.push(k);
+                }
+            }
+        }
+        for c in &b.custom {
+            if let Some(arr) = c.as_array()
+                && let Some(first) = arr.first()
+            {
+                for uri in uri_list(first) {
+                    if let Some(k) = uri_to_key(&uri) {
+                        all_keys.push(k);
+                    }
+                }
+            }
+        }
+    }
+    lib.prefetch_keys(db, all_keys)?;
+
     let mut csl_by_id: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     let mut doc_citations: Vec<DocCitationInput> = Vec::with_capacity(active_indices.len());
 
