@@ -63,8 +63,10 @@ pub use fulltext_finder::{
 };
 pub use http_client::UreqHttpBackend;
 pub use integrations::{
-    CONNECTOR_EXTENSION_ID, ChromeIntegrationStatus, IntegrationsStatus, WordIntegrationStatus,
-    handle_integrations_api, integrations_status, integrations_status_for_repo,
+    CONNECTOR_EXTENSION_ID, ChromeIntegrationStatus, ConnectorSetupNotice, IntegrationsStatus,
+    WordIntegrationStatus, detect_missing_connectors, detect_missing_connectors_for_host,
+    handle_integrations_api, install_browser_connector, install_word_addin, integrations_status,
+    integrations_status_for_repo, uninstall_browser_connector, uninstall_word_addin,
 };
 pub use oauth_and_mendeley::{
     MendeleyImportReport, OAuthCallbackHandle, OAuthCallbackPayload, ZoteroOAuthConfig,

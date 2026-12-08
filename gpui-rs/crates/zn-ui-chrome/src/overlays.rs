@@ -922,7 +922,15 @@ impl OverlayHostView {
 
         let theme = cx.global::<ThemeTokens>().clone();
 
-        let (open_menu, raw_open_dialog, toasts, notifications, tray_open) = {
+        let (
+            open_menu,
+            raw_open_dialog,
+            toasts,
+            notifications,
+            tray_open,
+            connector_notice,
+            integrations_busy,
+        ) = {
             let st = self.state.read(cx);
             (
                 st.open_menu.clone(),
@@ -930,6 +938,8 @@ impl OverlayHostView {
                 st.visible_toasts().to_vec(),
                 st.notifications.clone(),
                 st.notification_tray_open,
+                st.connector_setup_notice.clone(),
+                st.integrations_busy.clone(),
             )
         };
         let open_dialog = match raw_open_dialog {
@@ -948,6 +958,7 @@ impl OverlayHostView {
         if open_menu.is_none()
             && open_dialog.is_none()
             && toasts.is_empty()
+            && connector_notice.is_none()
             && !tray_open
             && !plugin_install_open
         {
@@ -980,8 +991,14 @@ impl OverlayHostView {
         if tray_open {
             root = root.child(self.render_notification_tray(&notifications, &theme, cx));
         }
-        if !toasts.is_empty() {
-            root = root.child(self.render_toasts(&toasts, &theme, cx));
+        if !toasts.is_empty() || connector_notice.is_some() {
+            root = root.child(self.render_toasts(
+                &toasts,
+                connector_notice.as_ref(),
+                integrations_busy.as_deref(),
+                &theme,
+                cx,
+            ));
         }
 
         root
@@ -6820,6 +6837,8 @@ impl OverlayHostView {
     fn render_toasts(
         &self,
         toasts: &[ToastMessage],
+        connector_notice: Option<&zn_ui_state::ConnectorSetupNotice>,
+        integrations_busy: Option<&str>,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -6830,7 +6849,16 @@ impl OverlayHostView {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .max_w(px(360.));
+            .max_w(px(390.));
+
+        if let Some(notice) = connector_notice {
+            stack = stack.child(self.render_connector_setup_notice(
+                notice,
+                integrations_busy,
+                theme,
+                cx,
+            ));
+        }
 
         for (slot, toast) in toasts.iter().take(TOAST_VISIBLE_LIMIT).enumerate() {
             let (ic_name, ic_color, border_color): (&'static str, Hsla, Hsla) = match toast.kind {
@@ -6898,6 +6926,190 @@ impl OverlayHostView {
         }
 
         stack
+    }
+
+    fn render_connector_setup_notice(
+        &self,
+        notice: &zn_ui_state::ConnectorSetupNotice,
+        integrations_busy: Option<&str>,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let any_busy = integrations_busy.is_some();
+        let busy_word = integrations_busy == Some("word");
+        let busy_chrome = integrations_busy == Some("chrome");
+        let close_hover = with_alpha(theme.foreground, 0.08);
+
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .pt(px(4.));
+
+        if notice.word_missing && notice.word_available {
+            let label = if busy_word {
+                "Installing Word…"
+            } else {
+                "Install Word add-in"
+            };
+            actions = actions.child(
+                button(
+                    "startup-notice-install-word",
+                    label,
+                    Some("download"),
+                    ButtonVariant::Primary,
+                    24.,
+                    theme,
+                )
+                .when(any_busy, |d| d.opacity(0.55))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !any_busy {
+                        this.state
+                            .update(cx, |st, cx| st.run_word_addin_action(true, cx));
+                    }
+                })),
+            );
+        }
+
+        if notice.browser_missing && notice.browser_available && cfg!(target_os = "windows") {
+            let label = if busy_chrome {
+                "Installing Connector…"
+            } else {
+                "Install Browser connector"
+            };
+            let variant = if notice.word_missing && notice.word_available {
+                ButtonVariant::Outline
+            } else {
+                ButtonVariant::Primary
+            };
+            actions = actions.child(
+                button(
+                    "startup-notice-install-browser",
+                    label,
+                    Some("download"),
+                    variant,
+                    24.,
+                    theme,
+                )
+                .when(any_busy, |d| d.opacity(0.55))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !any_busy {
+                        this.state
+                            .update(cx, |st, cx| st.run_browser_connector_action(true, cx));
+                    }
+                })),
+            );
+        }
+
+        let open_variant =
+            if (notice.word_missing && notice.word_available)
+                || (notice.browser_missing
+                    && notice.browser_available
+                    && cfg!(target_os = "windows"))
+            {
+                ButtonVariant::Outline
+            } else {
+                ButtonVariant::Primary
+            };
+        actions = actions
+            .child(
+                button(
+                    "startup-notice-open-settings",
+                    "Integrations Settings",
+                    Some("settings"),
+                    open_variant,
+                    24.,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.dismiss_connector_setup_notice(false, cx);
+                        st.open_settings(Some("integrations"), cx);
+                    });
+                })),
+            )
+            .child(
+                button(
+                    "startup-notice-never-ask",
+                    "Never ask again",
+                    None,
+                    ButtonVariant::Ghost,
+                    24.,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.dismiss_connector_setup_notice(true, cx);
+                    });
+                })),
+            );
+
+        div()
+            .id("overlay-connector-setup-notice")
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .min_w(px(300.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .px(px(14.))
+            .py(px(12.))
+            .shadow(theme.raised_shadow())
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .mt(px(2.))
+                            .child(icon("puzzle", 15., theme.primary)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13. * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.popover_foreground)
+                                    .child(notice.title()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(notice.description()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("startup-notice-dismiss")
+                            .flex()
+                            .size(px(20.))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(close_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |st, cx| {
+                                    st.dismiss_connector_setup_notice(false, cx);
+                                });
+                            }))
+                            .child(icon("x", 12., theme.muted_foreground)),
+                    ),
+            )
+            .child(actions)
     }
 
     /// Notification tray: the history above the status bar, newest first, with "Clear all" and a

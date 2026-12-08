@@ -719,6 +719,10 @@ pub(crate) struct SettingsSnapshot {
     pub(crate) zotero_sync: zn_ui_state::ZoteroSyncAccount,
     plugins: Vec<InstalledPluginInfo>,
     service_status: ServiceStatus,
+    integrations_status: zn_services::IntegrationsStatus,
+    integrations_loaded: bool,
+    integrations_busy: Option<String>,
+    prompt_missing_connectors: bool,
     #[cfg(not(target_arch = "wasm32"))]
     proxy_config: ProxyConfig,
 }
@@ -779,6 +783,10 @@ impl SettingsSnapshot {
             zotero_sync: s.zotero_sync_account(),
             plugins: s.plugins.plugins.clone(),
             service_status: s.service_status.clone(),
+            integrations_status: s.integrations_status.clone(),
+            integrations_loaded: s.integrations_loaded,
+            integrations_busy: s.integrations_busy.clone(),
+            prompt_missing_connectors: s.zotero_compat_settings().prompt_missing_connectors,
             #[cfg(not(target_arch = "wasm32"))]
             proxy_config: s.proxy_config().clone(),
         }
@@ -2266,6 +2274,10 @@ impl SettingsView {
             settings_pane_width(vp_w)
         };
         let snap = SettingsSnapshot::from_state(self.state.read(cx));
+        if snap.settings_section == SectionId::Integrations && !snap.integrations_loaded {
+            self.state
+                .update(cx, |s, cx| s.refresh_integrations_status(false, cx));
+        }
         let tokens = query_tokens(&snap.settings_query);
         let searching = !tokens.is_empty();
         let total_matches = if searching {
@@ -7941,142 +7953,257 @@ impl SettingsView {
         let connector_url = format!("http://127.0.0.1:{port}");
         let connector_url_copy = connector_url.clone();
 
-        let (word_badge, word_tone, word_desc) = if cfg!(target_os = "windows") {
+        let int_status = &snap.integrations_status;
+        let busy_word = snap.integrations_busy.as_deref() == Some("word");
+        let busy_chrome = snap.integrations_busy.as_deref() == Some("chrome");
+        let any_busy = snap.integrations_busy.is_some();
+
+        let chrome_installed = int_status.chrome.host_installed;
+        let chrome_available = int_status.chrome.available;
+        let (chrome_badge, chrome_tone, chrome_desc) = if cfg!(target_arch = "wasm32") {
             (
-                "Ready",
-                BadgeTone::Success,
-                "Insert and format citations directly in Microsoft Word on Windows.".to_owned(),
+                "Desktop only",
+                BadgeTone::Muted,
+                "Install the desktop app to connect browser extensions directly to your local library.".to_owned(),
             )
-        } else if cfg!(target_os = "macos") {
+        } else if chrome_installed {
             (
-                "Ready",
+                "Installed",
                 BadgeTone::Success,
-                "Insert and format citations directly in Microsoft Word on macOS.".to_owned(),
+                if running {
+                    format!("Native messaging host registered · listening on 127.0.0.1:{port}.")
+                } else {
+                    "Native messaging host registered.".to_owned()
+                },
+            )
+        } else if !snap.integrations_loaded {
+            (
+                "Checking…",
+                BadgeTone::Muted,
+                "Checking Browser Connector host registration…".to_owned(),
+            )
+        } else if running {
+            (
+                "Not installed",
+                BadgeTone::Warning,
+                format!(
+                    "Local port :{port} is active for the official Zotero Connector; install the Zinc Browser Connector host to also save while Zinc is closed."
+                ),
             )
         } else {
             (
-                "Available",
-                BadgeTone::Primary,
-                "Insert and format citations in Word for the web and LibreOffice.".to_owned(),
+                "Not installed",
+                BadgeTone::Warning,
+                "Browser Connector host is not registered yet.".to_owned(),
             )
         };
 
-        div()
+        let word_installed = int_status.word.installed;
+        let word_available = int_status.word.available;
+        let word_running = int_status.word.word_running;
+        let (word_badge, word_tone, word_desc) = if cfg!(target_arch = "wasm32") {
+            (
+                "Desktop only",
+                BadgeTone::Muted,
+                "Desktop word processor integrations require the native Zinc app.".to_owned(),
+            )
+        } else if cfg!(target_os = "windows") {
+            if !snap.integrations_loaded {
+                (
+                    "Checking…",
+                    BadgeTone::Muted,
+                    "Checking Microsoft Word add-in installation…".to_owned(),
+                )
+            } else if word_installed {
+                (
+                    "Installed",
+                    BadgeTone::Success,
+                    if word_running {
+                        "Installed in Microsoft Word. Close Word before reinstalling or uninstalling.".to_owned()
+                    } else {
+                        "Installed in Microsoft Word — look for the Zinc tab on the ribbon.".to_owned()
+                    },
+                )
+            } else if word_running {
+                (
+                    "Not installed",
+                    BadgeTone::Warning,
+                    "Close Microsoft Word first, then click Install Microsoft Word add-in.".to_owned(),
+                )
+            } else {
+                (
+                    "Not installed",
+                    BadgeTone::Warning,
+                    "Insert Zotero-compatible citations and bibliographies directly in Microsoft Word.".to_owned(),
+                )
+            }
+        } else {
+            let (wp_label, wp_tone) = crate::zotero_port_section::word_processor_integration_badge(
+                snap.service_status.word_processor_port_state,
+            );
+            (
+                wp_label,
+                wp_tone,
+                "LibreOffice Writer (official Zotero plugin) and WordCraft connect automatically over port 23116. The native Microsoft Word COM add-in is Windows-only.".to_owned(),
+            )
+        };
+
+        let mut browser_actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.));
+
+        #[cfg(target_os = "windows")]
+        {
+            if !chrome_installed {
+                let label = if busy_chrome {
+                    "Installing…"
+                } else {
+                    "Install Browser Connector"
+                };
+                let can_click = !any_busy && chrome_available;
+                browser_actions = browser_actions.child(
+                    button(
+                        "settings-connector-install",
+                        label,
+                        Some("download"),
+                        if can_click {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Outline
+                        },
+                        26.,
+                        theme,
+                    )
+                    .when(!can_click, |d| d.opacity(0.55))
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        if can_click {
+                            this.state
+                                .update(cx, |s, cx| s.run_browser_connector_action(true, cx));
+                        }
+                    })),
+                );
+            } else {
+                let reinstall_label = if busy_chrome { "Working…" } else { "Reinstall" };
+                let uninstall_label = if busy_chrome { "Working…" } else { "Uninstall" };
+                let can_reinstall = !any_busy && chrome_available;
+                let can_uninstall = !any_busy;
+                browser_actions = browser_actions
+                    .child(
+                        button(
+                            "settings-connector-reinstall",
+                            reinstall_label,
+                            Some("refresh-cw"),
+                            ButtonVariant::Outline,
+                            26.,
+                            theme,
+                        )
+                        .when(!can_reinstall, |d| d.opacity(0.55))
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            if can_reinstall {
+                                this.state
+                                    .update(cx, |s, cx| s.run_browser_connector_action(true, cx));
+                            }
+                        })),
+                    )
+                    .child(
+                        button(
+                            "settings-connector-uninstall",
+                            uninstall_label,
+                            Some("trash-2"),
+                            ButtonVariant::Outline,
+                            26.,
+                            theme,
+                        )
+                        .when(!can_uninstall, |d| d.opacity(0.55))
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            if can_uninstall {
+                                this.state
+                                    .update(cx, |s, cx| s.run_browser_connector_action(false, cx));
+                            }
+                        })),
+                    );
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = (busy_chrome, chrome_available);
+
+        browser_actions = browser_actions
+            .child(
+                button(
+                    "settings-connector-open-extensions",
+                    "Browser Extensions",
+                    Some("external-link"),
+                    if cfg!(target_os = "windows") || chrome_installed {
+                        ButtonVariant::Outline
+                    } else {
+                        ButtonVariant::Primary
+                    },
+                    26.,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.open_extensions_target(cx);
+                })),
+            )
+            .child(
+                button(
+                    "settings-connector-copy-url",
+                    "Copy Connection Address",
+                    Some("copy"),
+                    ButtonVariant::Outline,
+                    26.,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(connector_url_copy.clone()));
+                    this.state.update(cx, |s, cx| {
+                        s.toast(
+                            "Copied connection address",
+                            Some(connector_url_copy.clone()),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    });
+                })),
+            )
+            .child(
+                button(
+                    "settings-connector-refresh",
+                    "Refresh",
+                    Some("refresh-cw"),
+                    ButtonVariant::Outline,
+                    26.,
+                    theme,
+                )
+                .when(any_busy, |d| d.opacity(0.55))
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    if !any_busy {
+                        this.state
+                            .update(cx, |s, cx| s.refresh_integrations_status(false, cx));
+                    }
+                })),
+            );
+
+        let mut browser_card = div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(theme.border_soft)
-                    .bg(theme.background)
-                    .px(px(10.))
-                    .py(px(9.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5 * theme.scale))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.foreground)
-                                            .child("Browser Connector (Chrome / Edge / Firefox)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5 * theme.scale))
-                                            .text_color(theme.muted_foreground)
-                                            .child(if running {
-                                                "Local service active — ready to save papers from your web browser."
-                                            } else {
-                                                "Local service is currently offline."
-                                            }),
-                                    ),
-                            )
-                            .child(status_badge(
-                                if running { "Connected" } else { "Offline" },
-                                if running {
-                                    BadgeTone::Success
-                                } else {
-                                    BadgeTone::Muted
-                                },
-                                theme,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                button(
-                                    "settings-connector-copy-url",
-                                    "Copy Connection Address",
-                                    Some("copy"),
-                                    ButtonVariant::Outline,
-                                    26.,
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        connector_url_copy.clone(),
-                                    ));
-                                    this.state.update(cx, |s, cx| {
-                                        s.toast(
-                                            "Copied connection address",
-                                            Some(connector_url_copy.clone()),
-                                            ToastKind::Success,
-                                            cx,
-                                        );
-                                    });
-                                })),
-                            )
-                            .child(
-                                button(
-                                    "settings-connector-open-extensions",
-                                    "Browser Extensions",
-                                    Some("external-link"),
-                                    ButtonVariant::Outline,
-                                    26.,
-                                    theme,
-                                )
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.open_extensions_target(cx);
-                                })),
-                            ),
-                    ),
-            )
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(theme.background)
+            .px(px(10.))
+            .py(px(9.))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(theme.border_soft)
-                    .bg(theme.background)
-                    .px(px(10.))
-                    .py(px(9.))
+                    .gap(px(10.))
                     .child(
                         div()
                             .flex()
@@ -8089,7 +8216,65 @@ impl SettingsView {
                                     .text_size(px(12.5 * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
-                                    .child("Word Processor Add-in"),
+                                    .child("Browser Connector (Chrome / Edge / Firefox)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(chrome_desc),
+                            ),
+                    )
+                    .child(status_badge(chrome_badge, chrome_tone, theme)),
+            )
+            .child(browser_actions);
+
+        if cfg!(target_os = "windows")
+            && !chrome_installed
+            && let Some(ref problem) = int_status.chrome.problem
+        {
+            browser_card = browser_card.child(
+                div()
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(problem.clone()),
+            );
+        }
+
+        let mut word_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(theme.background)
+            .px(px(10.))
+            .py(px(9.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(if cfg!(target_os = "windows") {
+                                        "Microsoft Word Add-in"
+                                    } else {
+                                        "Word Processor Integration"
+                                    }),
                             )
                             .child(
                                 div()
@@ -8099,7 +8284,207 @@ impl SettingsView {
                             ),
                     )
                     .child(status_badge(word_badge, word_tone, theme)),
+            );
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut word_actions = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.));
+
+            if !word_installed {
+                let label = if busy_word {
+                    "Installing…"
+                } else {
+                    "Install Microsoft Word add-in"
+                };
+                let can_click = !any_busy && word_available && !word_running;
+                word_actions = word_actions.child(
+                    button(
+                        "settings-word-install",
+                        label,
+                        Some("download"),
+                        if can_click {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Outline
+                        },
+                        26.,
+                        theme,
+                    )
+                    .when(!can_click, |d| d.opacity(0.55))
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        if can_click {
+                            this.state
+                                .update(cx, |s, cx| s.run_word_addin_action(true, cx));
+                        }
+                    })),
+                );
+            } else {
+                let reinstall_label = if busy_word { "Working…" } else { "Reinstall" };
+                let uninstall_label = if busy_word { "Working…" } else { "Uninstall" };
+                let can_reinstall = !any_busy && word_available && !word_running;
+                let can_uninstall = !any_busy && !word_running;
+                word_actions = word_actions
+                    .child(
+                        button(
+                            "settings-word-reinstall",
+                            reinstall_label,
+                            Some("refresh-cw"),
+                            ButtonVariant::Outline,
+                            26.,
+                            theme,
+                        )
+                        .when(!can_reinstall, |d| d.opacity(0.55))
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            if can_reinstall {
+                                this.state
+                                    .update(cx, |s, cx| s.run_word_addin_action(true, cx));
+                            }
+                        })),
+                    )
+                    .child(
+                        button(
+                            "settings-word-uninstall",
+                            uninstall_label,
+                            Some("trash-2"),
+                            ButtonVariant::Outline,
+                            26.,
+                            theme,
+                        )
+                        .when(!can_uninstall, |d| d.opacity(0.55))
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            if can_uninstall {
+                                this.state
+                                    .update(cx, |s, cx| s.run_word_addin_action(false, cx));
+                            }
+                        })),
+                    );
+            }
+
+            word_actions = word_actions.child(
+                button(
+                    "settings-word-refresh",
+                    "Refresh",
+                    Some("refresh-cw"),
+                    ButtonVariant::Outline,
+                    26.,
+                    theme,
+                )
+                .when(any_busy, |d| d.opacity(0.55))
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    if !any_busy {
+                        this.state
+                            .update(cx, |s, cx| s.refresh_integrations_status(false, cx));
+                    }
+                })),
+            );
+            word_card = word_card.child(word_actions);
+
+            if !word_installed
+                && let Some(ref problem) = int_status.word.problem
+            {
+                word_card = word_card.child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(problem.clone()),
+                );
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (busy_word, word_installed, word_available, word_running);
+            word_card = word_card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "settings-word-setup-guide",
+                            "LibreOffice & WordCraft Guide",
+                            Some("external-link"),
+                            ButtonVariant::Outline,
+                            26.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            let url = "https://aborakati.github.io/zinc/user-guide/zotero-plugins/";
+                            if let Err(err) = open_external_url(url) {
+                                this.state.update(cx, |s, cx| {
+                                    s.toast(
+                                        "Could not open setup guide",
+                                        Some(err.to_string()),
+                                        ToastKind::Error,
+                                        cx,
+                                    );
+                                });
+                            }
+                        })),
+                    ),
+            );
+        }
+
+        let prompt_on = snap.prompt_missing_connectors;
+        let reminder_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(theme.background)
+            .px(px(10.))
+            .py(px(9.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(12.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Notify on startup if connectors are not installed"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "Show a reminder when the Word add-in or Browser connector is missing. Re-enable here if you previously clicked Never ask again.",
+                            ),
+                    ),
             )
+            .child(
+                toggle_switch("settings-connectors-startup-prompt", prompt_on, theme).on_click(
+                    cx.listener(move |this, _ev, _window, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.set_prompt_missing_connectors(!prompt_on, cx);
+                        });
+                    }),
+                ),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .w_full()
+            .child(word_card)
+            .child(browser_card)
+            .child(reminder_row)
     }
 
     fn render_engines_list(&self, theme: &ThemeTokens) -> Div {
@@ -8308,6 +8693,7 @@ fn discover_extensions_dir() -> Option<PathBuf> {
         if let Ok(exe) = env::current_exe() {
             if let Some(exe_dir) = exe.parent() {
                 for rel in [
+                    "connector/extension",
                     "../Resources/extensions",
                     "../share/zinc/extensions",
                     "../share/zinc-gpui/extensions",

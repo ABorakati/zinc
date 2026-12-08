@@ -338,6 +338,16 @@ pub struct AppState {
     oauth_listener: Option<OAuthCallbackHandle>,
     pub plugins: PluginUiRegistry,
     pub service_status: ServiceStatus,
+    /// Last probed Microsoft Word add-in & Browser connector installation status.
+    pub integrations_status: zn_services::IntegrationsStatus,
+    /// True once at least one background `integrations_status()` probe has finished.
+    pub integrations_loaded: bool,
+    /// In-flight connector install/uninstall target (`"word"` or `"chrome"`).
+    pub integrations_busy: Option<String>,
+    /// Active startup reminder banner when Word add-in and/or Browser connector is not installed.
+    pub connector_setup_notice: Option<zn_services::ConnectorSetupNotice>,
+    /// Ensures the automatic startup connector probe runs at most once per session.
+    connector_probe_started: bool,
     /// Set when a word processor requests an interactive dialog so the desktop window raises itself.
     pub pending_window_activate: bool,
     /// Dialog ID currently being relayed from a `--serve` daemon still finishing an active
@@ -864,6 +874,11 @@ impl AppState {
                 webdav_url: None,
             },
             pending_window_activate: false,
+            integrations_status: zn_services::IntegrationsStatus::default(),
+            integrations_loaded: false,
+            integrations_busy: None,
+            connector_setup_notice: None,
+            connector_probe_started: false,
             remote_daemon_dialog_id: None,
             duplicate_groups: Vec::new(),
             duplicate_merge: None,
@@ -3807,7 +3822,236 @@ impl AppState {
             );
         }
         let _ = self.refresh_service_status();
+        if !settings.prompt_missing_connectors {
+            self.connector_setup_notice = None;
+        }
         cx.notify();
+    }
+
+    /// Toggle whether Zinc notifies at startup if the Word add-in or Browser connector is missing.
+    pub fn set_prompt_missing_connectors(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut settings = self.zotero_compat_settings();
+        if settings.prompt_missing_connectors == enabled {
+            return;
+        }
+        settings.prompt_missing_connectors = enabled;
+        self.set_zotero_compat_settings(settings, cx);
+    }
+
+    /// Dismiss the startup connector reminder for this session, or permanently ("Never ask again").
+    pub fn dismiss_connector_setup_notice(
+        &mut self,
+        never_ask_again: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.connector_setup_notice = None;
+        if never_ask_again {
+            self.set_prompt_missing_connectors(false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Prevent the automatic startup connector reminder from firing (e.g. standalone `--focus-dialog`).
+    pub fn suppress_startup_connector_prompt(&mut self) {
+        self.connector_probe_started = true;
+        self.connector_setup_notice = None;
+    }
+
+    /// Probe Word add-in & Browser connector installation status on a background thread.
+    /// When `check_startup_notice` is `true`, populates `connector_setup_notice` if any applicable
+    /// connector is missing and `prompt_missing_connectors` is enabled.
+    pub fn refresh_integrations_status(
+        &mut self,
+        check_startup_notice: bool,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = check_startup_notice;
+            self.integrations_status = zn_services::integrations_status();
+            self.integrations_loaded = true;
+            cx.notify();
+            return;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let probed = cx
+                    .background_executor()
+                    .spawn(async move { zn_services::integrations_status() })
+                    .await;
+                let _ = this.update(cx, |st, cx| {
+                    st.integrations_status = probed;
+                    st.integrations_loaded = true;
+                    let missing =
+                        zn_services::detect_missing_connectors_for_host(&st.integrations_status);
+                    if check_startup_notice {
+                        if st.zotero_compat_settings().prompt_missing_connectors
+                            && !matches!(st.open_dialog, Some(ActiveDialog::FirstRun))
+                        {
+                            st.connector_setup_notice = missing;
+                        }
+                    } else if st.connector_setup_notice.is_some() {
+                        // Keep an already-visible notice in sync (or clear it once installed).
+                        st.connector_setup_notice = missing;
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Install (or reinstall) or uninstall the Microsoft Word COM add-in on a background thread.
+    pub fn run_word_addin_action(&mut self, install: bool, cx: &mut Context<Self>) {
+        if self.integrations_busy.is_some() {
+            return;
+        }
+        self.integrations_busy = Some("word".to_owned());
+        cx.notify();
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.integrations_busy = None;
+            let _ = install;
+            self.toast(
+                "Desktop only",
+                Some("Installing the Microsoft Word add-in requires the desktop app.".to_owned()),
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if install {
+                            zn_services::install_word_addin()
+                        } else {
+                            zn_services::uninstall_word_addin()
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |st, cx| {
+                    st.integrations_busy = None;
+                    match res {
+                        Ok(updated) => {
+                            st.integrations_status = updated;
+                            st.integrations_loaded = true;
+                            if st.connector_setup_notice.is_some() {
+                                st.connector_setup_notice =
+                                    zn_services::detect_missing_connectors_for_host(
+                                        &st.integrations_status,
+                                    );
+                            }
+                            let (title, desc) = if install {
+                                (
+                                    "Microsoft Word add-in installed",
+                                    "Open Word and look for the Zinc tab on the ribbon.",
+                                )
+                            } else {
+                                (
+                                    "Microsoft Word add-in uninstalled",
+                                    "Removed from Microsoft Word. Your library and documents were not touched.",
+                                )
+                            };
+                            st.toast(title, Some(desc.to_owned()), ToastKind::Success, cx);
+                        }
+                        Err(err) => {
+                            let title = if install {
+                                "Could not install Word add-in"
+                            } else {
+                                "Could not uninstall Word add-in"
+                            };
+                            st.toast(title, Some(err), ToastKind::Error, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Install (or reinstall) or uninstall the Browser Connector native messaging host in background.
+    pub fn run_browser_connector_action(&mut self, install: bool, cx: &mut Context<Self>) {
+        if self.integrations_busy.is_some() {
+            return;
+        }
+        self.integrations_busy = Some("chrome".to_owned());
+        cx.notify();
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.integrations_busy = None;
+            let _ = install;
+            self.toast(
+                "Desktop only",
+                Some("Installing the Browser Connector host requires the desktop app.".to_owned()),
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if install {
+                            zn_services::install_browser_connector()
+                        } else {
+                            zn_services::uninstall_browser_connector()
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |st, cx| {
+                    st.integrations_busy = None;
+                    match res {
+                        Ok(updated) => {
+                            st.integrations_status = updated;
+                            st.integrations_loaded = true;
+                            if st.connector_setup_notice.is_some() {
+                                st.connector_setup_notice =
+                                    zn_services::detect_missing_connectors_for_host(
+                                        &st.integrations_status,
+                                    );
+                            }
+                            let (title, desc) = if install {
+                                (
+                                    "Browser Connector host installed",
+                                    "Registered native messaging host for Chrome and Edge.",
+                                )
+                            } else {
+                                (
+                                    "Browser Connector host uninstalled",
+                                    "Removed native messaging host registration.",
+                                )
+                            };
+                            st.toast(title, Some(desc.to_owned()), ToastKind::Success, cx);
+                        }
+                        Err(err) => {
+                            let title = if install {
+                                "Could not install Browser Connector"
+                            } else {
+                                "Could not uninstall Browser Connector"
+                            };
+                            st.toast(title, Some(err), ToastKind::Error, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     /// Seed an active integration dialog discovered from a running headless `--serve` daemon
@@ -3969,6 +4213,16 @@ impl AppState {
         // and incoming interactive word-processor dialogs (LibreOffice / WordCraft / Word).
         if self.refresh_service_status() {
             should_notify = true;
+        }
+        // 1d. One-time startup probe for Word add-in & Browser connector installation status.
+        if !self.connector_probe_started
+            && !self.is_demo
+            && cfg!(not(test))
+            && std::env::var_os("ZN_AUTOMATION").is_none()
+            && !matches!(self.open_dialog, Some(ActiveDialog::FirstRun))
+        {
+            self.connector_probe_started = true;
+            self.refresh_integrations_status(true, cx);
         }
         if let Some(pending_dlg) = self.services.poll_pending_integration_dialog() {
             self.remote_daemon_dialog_id = None;

@@ -741,6 +741,7 @@ fn main() {
             // (never the main desktop library) and exits cleanly once the interaction finishes,
             // leaving `--serve` running quietly in the background.
             if launch.focus_dialog && !first_run {
+                app_state.update(cx, |st, _| st.suppress_startup_connector_prompt());
                 let shortcuts = app_state.read(cx).shortcuts.clone();
                 zn_gpui_app::apply_app_shortcuts(cx, &shortcuts);
                 let api_port = zn_services::configured_api_port();

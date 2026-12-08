@@ -69,6 +69,77 @@ pub struct IntegrationsStatus {
     pub chrome: ChromeIntegrationStatus,
 }
 
+/// Actionable startup reminder when the Word add-in and/or Browser connector is not yet installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorSetupNotice {
+    /// True on Windows when the Microsoft Word COM add-in is not registered.
+    pub word_missing: bool,
+    /// True when the Browser Connector native messaging host is not installed.
+    pub browser_missing: bool,
+    /// True when the Word add-in installer & DLL are present for 1-click installation.
+    pub word_available: bool,
+    /// True when the Browser Connector installer/extension files are present for 1-click installation.
+    pub browser_available: bool,
+}
+
+impl ConnectorSetupNotice {
+    pub fn title(&self) -> &'static str {
+        match (self.word_missing, self.browser_missing) {
+            (true, true) => "Word add-in & Browser connector not installed",
+            (true, false) => "Microsoft Word add-in not installed",
+            (false, true) => "Browser connector not installed",
+            (false, false) => "Connectors ready",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match (self.word_missing, self.browser_missing) {
+            (true, true) => {
+                "Install the Microsoft Word add-in and Browser connector to cite while writing and save papers from your browser."
+            }
+            (true, false) => {
+                "Install the Microsoft Word add-in to insert Zotero-compatible citations and bibliographies directly in Word."
+            }
+            (false, true) => {
+                "Set up the Browser connector to save articles and PDFs from Chrome, Edge, or Firefox straight into Zinc."
+            }
+            (false, false) => "",
+        }
+    }
+}
+
+/// Evaluate whether a startup reminder should be displayed for the given [`IntegrationsStatus`].
+///
+/// On Windows, checks both the Microsoft Word COM add-in and Browser connector host.
+/// On Linux and macOS (where LibreOffice/WordCraft connect directly over `:23116` without a Word
+/// COM add-in), checks the Browser connector.
+pub fn detect_missing_connectors(
+    status: &IntegrationsStatus,
+    is_windows: bool,
+) -> Option<ConnectorSetupNotice> {
+    if status.unsupported == Some(true) {
+        return None;
+    }
+    let word_missing = is_windows && !status.word.installed;
+    let browser_missing = !status.chrome.host_installed;
+    if !word_missing && !browser_missing {
+        return None;
+    }
+    Some(ConnectorSetupNotice {
+        word_missing,
+        browser_missing,
+        word_available: is_windows && status.word.available,
+        browser_available: status.chrome.available,
+    })
+}
+
+/// Host-platform wrapper around [`detect_missing_connectors`].
+pub fn detect_missing_connectors_for_host(
+    status: &IntegrationsStatus,
+) -> Option<ConnectorSetupNotice> {
+    detect_missing_connectors(status, cfg!(target_os = "windows"))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native_impl {
     use super::*;
@@ -96,19 +167,22 @@ pub fn default_integrations_repo() -> PathBuf {
 
     let has_scripts = |dir: &Path| {
         dir.join("word").join("install.ps1").is_file()
+            || dir.join("connector").join("install.ps1").is_file()
             || dir.join("connector-host").join("install.ps1").is_file()
     };
 
-    if let Ok(cwd) = std::env::current_dir() {
-        for anc in cwd.ancestors().take(6) {
+    // Prefer the installed app directory (Velopack / packaged builds place `word/` and `connector/`
+    // right beside `zinc-gpui.exe`) before falling back to dev checkouts.
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(6) {
             if has_scripts(anc) {
                 return anc.to_path_buf();
             }
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().take(6) {
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors().take(6) {
             if has_scripts(anc) {
                 return anc.to_path_buf();
             }
@@ -134,13 +208,18 @@ pub fn default_integrations_repo() -> PathBuf {
 }
 
 fn integration_paths(repo: &Path) -> IntegrationPaths {
+    let packaged_ext = repo.join("connector").join("extension");
     let sibling_ext = repo
         .join("..")
         .join("zotero-next-connector")
         .join("build")
         .join("manifestv3");
     let local_ext = repo.join("connector").join("build").join("manifestv3");
-    let extension_dir = if sibling_ext.exists() || !local_ext.exists() {
+    let extension_dir = if packaged_ext.join("manifest.json").is_file() {
+        packaged_ext
+    } else if local_ext.join("manifest.json").is_file() {
+        local_ext
+    } else if sibling_ext.exists() || !local_ext.exists() {
         sibling_ext
     } else {
         local_ext
@@ -152,17 +231,45 @@ fn integration_paths(repo: &Path) -> IntegrationPaths {
         "zotero-next-host"
     };
 
+    // Support both the packaged Velopack layout (`word/addin/ZoteroNextWord.dll`,
+    // `connector/{install.ps1,uninstall.ps1,zotero-next-host.exe}`) and the dev repo layout.
+    let packaged_word_dll = repo.join("word").join("addin").join("ZoteroNextWord.dll");
+    let dev_word_dll = repo
+        .join("word")
+        .join("dist")
+        .join("addin")
+        .join("ZoteroNextWord.dll");
+    let word_built = if packaged_word_dll.is_file() {
+        packaged_word_dll
+    } else {
+        dev_word_dll
+    };
+
+    let packaged_host_dir = repo.join("connector");
+    let dev_host_dir = repo.join("connector-host");
+    let use_packaged_host = packaged_host_dir.join("install.ps1").is_file()
+        || packaged_host_dir.join(host_bin).is_file();
+    let (host_install, host_uninstall, host_exe) = if use_packaged_host {
+        (
+            packaged_host_dir.join("install.ps1"),
+            packaged_host_dir.join("uninstall.ps1"),
+            packaged_host_dir.join(host_bin),
+        )
+    } else {
+        (
+            dev_host_dir.join("install.ps1"),
+            dev_host_dir.join("uninstall.ps1"),
+            dev_host_dir.join("dist").join(host_bin),
+        )
+    };
+
     IntegrationPaths {
         word_install: repo.join("word").join("install.ps1"),
         word_uninstall: repo.join("word").join("uninstall.ps1"),
-        word_built: repo
-            .join("word")
-            .join("dist")
-            .join("addin")
-            .join("ZoteroNextWord.dll"),
-        host_install: repo.join("connector-host").join("install.ps1"),
-        host_uninstall: repo.join("connector-host").join("uninstall.ps1"),
-        host_exe: repo.join("connector-host").join("dist").join(host_bin),
+        word_built,
+        host_install,
+        host_uninstall,
+        host_exe,
         extension_dir,
     }
 }
@@ -600,13 +707,92 @@ fn handle_chrome_open(req: &ApiRequest, p: &IntegrationPaths) -> Option<ApiRespo
         }),
     ))
 }
+/// Install or reinstall the Microsoft Word add-in directly (Windows) and return refreshed status.
+pub fn install_word_addin() -> Result<IntegrationsStatus, String> {
+    let p = integration_paths(&default_integrations_repo());
+    run_word_action_direct("install", &p)
+}
+
+/// Uninstall the Microsoft Word add-in directly (Windows) and return refreshed status.
+pub fn uninstall_word_addin() -> Result<IntegrationsStatus, String> {
+    let p = integration_paths(&default_integrations_repo());
+    run_word_action_direct("uninstall", &p)
+}
+
+/// Install or reinstall the Browser Connector native messaging host (Windows) and return refreshed status.
+pub fn install_browser_connector() -> Result<IntegrationsStatus, String> {
+    let p = integration_paths(&default_integrations_repo());
+    run_chrome_action_direct("install", &p)
+}
+
+/// Uninstall the Browser Connector native messaging host (Windows) and return refreshed status.
+pub fn uninstall_browser_connector() -> Result<IntegrationsStatus, String> {
+    let p = integration_paths(&default_integrations_repo());
+    run_chrome_action_direct("uninstall", &p)
+}
+
+fn run_word_action_direct(action: &str, p: &IntegrationPaths) -> Result<IntegrationsStatus, String> {
+    let Some(resp) = handle_word_action(action, p) else {
+        return Err("Word add-in action returned no response.".to_owned());
+    };
+    if resp.status == 200 {
+        Ok(integrations_status())
+    } else {
+        let msg = serde_json::from_slice::<Value>(&resp.body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| format!("Word add-in {action} failed (HTTP {}).", resp.status));
+        Err(msg)
+    }
+}
+
+fn run_chrome_action_direct(
+    action: &str,
+    p: &IntegrationPaths,
+) -> Result<IntegrationsStatus, String> {
+    let Some(resp) = handle_chrome_action(action, p) else {
+        return Err("Browser connector action returned no response.".to_owned());
+    };
+    if resp.status == 200 {
+        Ok(integrations_status())
+    } else {
+        let msg = serde_json::from_slice::<Value>(&resp.body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| {
+                format!("Browser connector {action} failed (HTTP {}).", resp.status)
+            });
+        Err(msg)
+    }
+}
 } // mod native_impl
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_impl::{
-    default_integrations_repo, handle_integrations_api, integrations_status,
-    integrations_status_for_repo,
+    default_integrations_repo, handle_integrations_api, install_browser_connector,
+    install_word_addin, integrations_status, integrations_status_for_repo,
+    uninstall_browser_connector, uninstall_word_addin,
 };
+
+#[cfg(target_arch = "wasm32")]
+pub fn install_word_addin() -> Result<IntegrationsStatus, String> {
+    Err("Desktop integrations are not available in browser WASM builds.".to_owned())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn uninstall_word_addin() -> Result<IntegrationsStatus, String> {
+    Err("Desktop integrations are not available in browser WASM builds.".to_owned())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn install_browser_connector() -> Result<IntegrationsStatus, String> {
+    Err("Desktop integrations are not available in browser WASM builds.".to_owned())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn uninstall_browser_connector() -> Result<IntegrationsStatus, String> {
+    Err("Desktop integrations are not available in browser WASM builds.".to_owned())
+}
 
 #[cfg(target_arch = "wasm32")]
 pub fn default_integrations_repo() -> PathBuf {
@@ -676,4 +862,61 @@ fn json_resp<T: Serialize>(status: u16, value: &T) -> ApiResponse {
 /// Parse an [`IntegrationsStatus`] from raw JSON (helper for clients/tests).
 pub fn parse_integrations_status(val: &Value) -> Result<IntegrationsStatus, serde_json::Error> {
     serde_json::from_value(val.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(word_installed: bool, word_avail: bool, host_installed: bool, chrome_avail: bool) -> IntegrationsStatus {
+        IntegrationsStatus {
+            unsupported: None,
+            word: WordIntegrationStatus {
+                installed: word_installed,
+                available: word_avail,
+                word_running: false,
+                problem: None,
+            },
+            chrome: ChromeIntegrationStatus {
+                host_installed,
+                available: chrome_avail,
+                extension_dir: String::new(),
+                problem: None,
+                chrome_found: true,
+                edge_found: false,
+                chrome_host: host_installed,
+                edge_host: false,
+            },
+        }
+    }
+
+    #[test]
+    fn detect_missing_connectors_covers_windows_and_unix() {
+        let both_missing = detect_missing_connectors(&status(false, true, false, true), true)
+            .expect("both missing on Windows");
+        assert!(both_missing.word_missing && both_missing.browser_missing);
+        assert!(both_missing.word_available && both_missing.browser_available);
+        assert_eq!(
+            both_missing.title(),
+            "Word add-in & Browser connector not installed"
+        );
+
+        let word_only = detect_missing_connectors(&status(false, true, true, true), true)
+            .expect("word missing on Windows");
+        assert!(word_only.word_missing && !word_only.browser_missing);
+        assert_eq!(word_only.title(), "Microsoft Word add-in not installed");
+
+        let browser_only = detect_missing_connectors(&status(true, true, false, true), true)
+            .expect("browser missing on Windows");
+        assert!(!browser_only.word_missing && browser_only.browser_missing);
+        assert_eq!(browser_only.title(), "Browser connector not installed");
+
+        assert!(detect_missing_connectors(&status(true, true, true, true), true).is_none());
+
+        // Non-Windows ignores the Windows-only Word COM add-in.
+        let unix_browser = detect_missing_connectors(&status(false, false, false, false), false)
+            .expect("browser missing on Linux/macOS");
+        assert!(!unix_browser.word_missing && unix_browser.browser_missing);
+        assert!(detect_missing_connectors(&status(false, false, true, false), false).is_none());
+    }
 }

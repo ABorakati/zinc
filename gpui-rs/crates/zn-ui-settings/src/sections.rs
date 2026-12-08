@@ -883,10 +883,11 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::Integrations,
         group: Some("Browser & Word Integrations"),
         label: "Browser & Word Integrations",
-        description: Some("Connect your web browser, Word processor, and AI tools."),
+        description: Some("Install or remove the Microsoft Word add-in and Browser Connector, and choose whether Zinc reminds you on startup if either is missing."),
         keywords: &[
-            "word", "browser", "connector", "chrome", "edge", "firefox",
-            "extensions", "add-in", "url",
+            "word", "microsoft word", "browser", "connector", "chrome", "edge", "firefox",
+            "extensions", "add-in", "install", "reinstall", "uninstall", "startup",
+            "notification", "notify", "remind", "never ask", "url",
         ],
     },
     SettingMeta {

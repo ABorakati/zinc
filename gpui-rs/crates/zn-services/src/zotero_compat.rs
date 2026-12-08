@@ -74,6 +74,8 @@ pub struct ZoteroCompatSettings {
     pub background_mode: BackgroundServiceMode,
     /// Register Zinc background service to start automatically at OS login.
     pub start_at_login: bool,
+    /// Show a startup notification when the Word add-in or Browser connector is not installed.
+    pub prompt_missing_connectors: bool,
 }
 
 impl Default for ZoteroCompatSettings {
@@ -84,6 +86,7 @@ impl Default for ZoteroCompatSettings {
             word_processor_port_enabled: true,
             background_mode: BackgroundServiceMode::Off,
             start_at_login: false,
+            prompt_missing_connectors: true,
         }
     }
 }
@@ -999,6 +1002,7 @@ mod tests {
             word_processor_port_enabled: false,
             background_mode: BackgroundServiceMode::SystemTray,
             start_at_login: true,
+            prompt_missing_connectors: false,
         };
         let json = serde_json::to_string(&custom).expect("serialize settings");
         assert!(json.contains("\"zoteroPortEnabled\":false"));
@@ -1031,6 +1035,7 @@ mod tests {
             word_processor_port_enabled: true,
             background_mode: BackgroundServiceMode::HeadlessDaemon,
             start_at_login: true,
+            prompt_missing_connectors: false,
         };
         save_zotero_compat_settings_in(&nested, &saved).expect("save settings");
         assert!(nested.join(ZOTERO_COMPAT_SETTINGS_FILE).is_file());
