@@ -69,50 +69,54 @@ pub struct IntegrationsStatus {
     pub chrome: ChromeIntegrationStatus,
 }
 
-/// Actionable startup reminder when the Word add-in and/or Browser connector is not yet installed.
+/// Actionable startup reminder when Zinc's Word add-in and/or Zinc Browser Connector is not yet installed.
+///
+/// Never prompts for the official Zotero web connector — users who prefer the official Zotero
+/// Connector can use it directly over port `:23119` without installing Zinc's host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectorSetupNotice {
-    /// True on Windows when the Microsoft Word COM add-in is not registered.
+    /// True on Windows when Zinc's Microsoft Word COM add-in is not registered.
     pub word_missing: bool,
-    /// True when the Browser Connector native messaging host is not installed.
+    /// True when the Zinc Browser Connector native messaging host is not installed.
     pub browser_missing: bool,
-    /// True when the Word add-in installer & DLL are present for 1-click installation.
+    /// True when Zinc's Word add-in installer & DLL are present for 1-click installation.
     pub word_available: bool,
-    /// True when the Browser Connector installer/extension files are present for 1-click installation.
+    /// True when the Zinc Browser Connector installer/extension files are present for 1-click installation.
     pub browser_available: bool,
 }
 
 impl ConnectorSetupNotice {
     pub fn title(&self) -> &'static str {
         match (self.word_missing, self.browser_missing) {
-            (true, true) => "Word add-in & Browser connector not installed",
-            (true, false) => "Microsoft Word add-in not installed",
-            (false, true) => "Browser connector not installed",
-            (false, false) => "Connectors ready",
+            (true, true) => "Zinc Word add-in & Zinc Browser Connector not installed",
+            (true, false) => "Zinc Microsoft Word add-in not installed",
+            (false, true) => "Zinc Browser Connector not installed",
+            (false, false) => "Zinc connectors ready",
         }
     }
 
     pub fn description(&self) -> &'static str {
         match (self.word_missing, self.browser_missing) {
             (true, true) => {
-                "Install the Microsoft Word add-in and Browser connector to cite while writing and save papers from your browser."
+                "Install Zinc's Microsoft Word add-in and Zinc Browser Connector to cite while writing and save papers even while Zinc is closed."
             }
             (true, false) => {
-                "Install the Microsoft Word add-in to insert Zotero-compatible citations and bibliographies directly in Word."
+                "Install Zinc's Microsoft Word add-in to insert Zotero-compatible citations and bibliographies directly in Word."
             }
             (false, true) => {
-                "Set up the Browser connector to save articles and PDFs from Chrome, Edge, or Firefox straight into Zinc."
+                "Install the Zinc Browser Connector to save articles and PDFs from Chrome, Edge, or Firefox straight into Zinc — even while Zinc is closed."
             }
             (false, false) => "",
         }
     }
 }
 
-/// Evaluate whether a startup reminder should be displayed for the given [`IntegrationsStatus`].
+/// Evaluate whether a startup reminder should be displayed for missing **Zinc** connectors
+/// (never prompts to install the official Zotero web connector).
 ///
-/// On Windows, checks both the Microsoft Word COM add-in and Browser connector host.
+/// On Windows, checks both Zinc's Microsoft Word COM add-in and the Zinc Browser Connector host.
 /// On Linux and macOS (where LibreOffice/WordCraft connect directly over `:23116` without a Word
-/// COM add-in), checks the Browser connector.
+/// COM add-in), checks the Zinc Browser Connector.
 pub fn detect_missing_connectors(
     status: &IntegrationsStatus,
     is_windows: bool,
@@ -898,18 +902,18 @@ mod tests {
         assert!(both_missing.word_available && both_missing.browser_available);
         assert_eq!(
             both_missing.title(),
-            "Word add-in & Browser connector not installed"
+            "Zinc Word add-in & Zinc Browser Connector not installed"
         );
 
         let word_only = detect_missing_connectors(&status(false, true, true, true), true)
             .expect("word missing on Windows");
         assert!(word_only.word_missing && !word_only.browser_missing);
-        assert_eq!(word_only.title(), "Microsoft Word add-in not installed");
+        assert_eq!(word_only.title(), "Zinc Microsoft Word add-in not installed");
 
         let browser_only = detect_missing_connectors(&status(true, true, false, true), true)
             .expect("browser missing on Windows");
         assert!(!browser_only.word_missing && browser_only.browser_missing);
-        assert_eq!(browser_only.title(), "Browser connector not installed");
+        assert_eq!(browser_only.title(), "Zinc Browser Connector not installed");
 
         assert!(detect_missing_connectors(&status(true, true, true, true), true).is_none());
 

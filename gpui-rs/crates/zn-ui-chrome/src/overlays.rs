@@ -6975,9 +6975,9 @@ impl OverlayHostView {
 
         if notice.browser_missing && notice.browser_available && cfg!(target_os = "windows") {
             let label = if busy_chrome {
-                "Installing Connector…"
+                "Installing Zinc Connector…"
             } else {
-                "Install Browser connector"
+                "Install Zinc Connector"
             };
             let variant = if notice.word_missing && notice.word_available {
                 ButtonVariant::Outline

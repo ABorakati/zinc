@@ -2129,13 +2129,13 @@ impl SettingsView {
         }
     }
 
-    fn open_extensions_target(&mut self, cx: &mut Context<Self>) {
+    fn open_zinc_extension_target(&mut self, cx: &mut Context<Self>) {
         if let Some(dir) = discover_extensions_dir() {
             match open_directory_in_file_manager(&dir) {
                 Ok(_) => {
                     self.state.update(cx, |s, cx| {
                         s.toast(
-                            "Opened extensions directory",
+                            "Opened Zinc extensions directory",
                             Some(dir.display().to_string()),
                             ToastKind::Info,
                             cx,
@@ -2156,12 +2156,12 @@ impl SettingsView {
             return;
         }
 
-        let url = "https://www.zotero.org/download/connectors";
+        let url = "https://github.com/ABorakati/zinc/releases/latest";
         match open_external_url(url) {
             Ok(_) => {
                 self.state.update(cx, |s, cx| {
                     s.toast(
-                        "Opened browser connectors page",
+                        "Opened Zinc extension downloads",
                         Some(url.to_owned()),
                         ToastKind::Info,
                         cx,
@@ -2171,7 +2171,33 @@ impl SettingsView {
             Err(err) => {
                 self.state.update(cx, |s, cx| {
                     s.toast(
-                        "Could not open extensions page",
+                        "Could not open Zinc releases page",
+                        Some(err.to_string()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                });
+            }
+        }
+    }
+
+    fn open_official_zotero_connector_page(&mut self, cx: &mut Context<Self>) {
+        let url = "https://www.zotero.org/download/connectors";
+        match open_external_url(url) {
+            Ok(_) => {
+                self.state.update(cx, |s, cx| {
+                    s.toast(
+                        "Opened official Zotero Connector page",
+                        Some(url.to_owned()),
+                        ToastKind::Info,
+                        cx,
+                    );
+                });
+            }
+            Err(err) => {
+                self.state.update(cx, |s, cx| {
+                    s.toast(
+                        "Could not open Zotero Connector page",
                         Some(err.to_string()),
                         ToastKind::Error,
                         cx,
@@ -4424,16 +4450,17 @@ impl SettingsView {
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
             "integrations.browser" => {
+                let (_, badge_label, badge_tone) = if cfg!(target_arch = "wasm32") {
+                    (String::new(), "Desktop only".to_owned(), BadgeTone::Muted)
+                } else {
+                    crate::zotero_port_section::connector_service_row_summary(&snap.service_status)
+                };
                 let ctrl = div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .child(if snap.service_status.connector_running {
-                        status_badge("Connected", BadgeTone::Success, theme)
-                    } else {
-                        status_badge("Offline", BadgeTone::Muted, theme)
-                    })
+                    .child(status_badge(badge_label, badge_tone, theme))
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
@@ -7831,7 +7858,7 @@ impl SettingsView {
 
         let rows: Vec<(&str, String, String, BadgeTone)> = vec![
             (
-                "Browser Connector",
+                "Browser Connector Port (Official Zotero & Zinc)",
                 connector_desc,
                 connector_badge,
                 connector_tone,
@@ -7964,39 +7991,57 @@ impl SettingsView {
             (
                 "Desktop only",
                 BadgeTone::Muted,
-                "Install the desktop app to connect browser extensions directly to your local library.".to_owned(),
+                "Install the desktop app to connect Zinc's browser extension directly to your local library.".to_owned(),
             )
         } else if chrome_installed {
             (
                 "Installed",
                 BadgeTone::Success,
                 if running {
-                    format!("Native messaging host registered · listening on 127.0.0.1:{port}.")
+                    format!("Zinc native messaging host registered · local port :{port} is also active.")
                 } else {
-                    "Native messaging host registered.".to_owned()
+                    "Zinc native messaging host registered — saves work even while Zinc is closed.".to_owned()
                 },
             )
         } else if !snap.integrations_loaded {
             (
                 "Checking…",
                 BadgeTone::Muted,
-                "Checking Browser Connector host registration…".to_owned(),
+                "Checking Zinc Browser Connector host registration…".to_owned(),
             )
-        } else if running {
+        } else if cfg!(target_os = "windows") {
             (
                 "Not installed",
                 BadgeTone::Warning,
-                format!(
-                    "Local port :{port} is active for the official Zotero Connector; install the Zinc Browser Connector host to also save while Zinc is closed."
-                ),
+                "Zinc's own browser extension and native messaging host. Saves papers straight into Zinc — even while Zinc is closed.".to_owned(),
             )
         } else {
             (
                 "Not installed",
                 BadgeTone::Warning,
-                "Browser Connector host is not registered yet.".to_owned(),
+                "Zinc's own browser extension (native host not registered). Download Zinc's extension from GitHub Releases to use Zinc-specific features.".to_owned(),
             )
         };
+
+        let (official_zotero_badge, official_zotero_tone, official_zotero_desc) =
+            if cfg!(target_arch = "wasm32") {
+                (
+                    "Desktop only".to_owned(),
+                    BadgeTone::Muted,
+                    "Install the desktop app to connect the official Zotero Connector extension.".to_owned(),
+                )
+            } else {
+                let (_, badge, tone) =
+                    crate::zotero_port_section::connector_service_row_summary(&snap.service_status);
+                let desc = if running {
+                    format!(
+                        "Works out of the box over local port :{port} — no Zinc native host needed while Zinc (or its background service) is running."
+                    )
+                } else {
+                    "Enable Zotero's HTTP port (23119) above to let the official Zotero Connector save straight into Zinc.".to_owned()
+                };
+                (badge, tone, desc)
+            };
 
         let word_installed = int_status.word.installed;
         let word_available = int_status.word.available;
@@ -8061,7 +8106,7 @@ impl SettingsView {
                 let label = if busy_chrome {
                     "Installing…"
                 } else {
-                    "Install Browser Connector"
+                    "Install Zinc Connector"
                 };
                 let can_click = !any_busy && chrome_available;
                 browser_actions = browser_actions.child(
@@ -8134,7 +8179,7 @@ impl SettingsView {
             .child(
                 button(
                     "settings-connector-open-extensions",
-                    "Browser Extensions",
+                    "Get Zinc Extension",
                     Some("external-link"),
                     if cfg!(target_os = "windows") || chrome_installed {
                         ButtonVariant::Outline
@@ -8145,28 +8190,7 @@ impl SettingsView {
                     theme,
                 )
                 .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.open_extensions_target(cx);
-                })),
-            )
-            .child(
-                button(
-                    "settings-connector-copy-url",
-                    "Copy Connection Address",
-                    Some("copy"),
-                    ButtonVariant::Outline,
-                    26.,
-                    theme,
-                )
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(connector_url_copy.clone()));
-                    this.state.update(cx, |s, cx| {
-                        s.toast(
-                            "Copied connection address",
-                            Some(connector_url_copy.clone()),
-                            ToastKind::Success,
-                            cx,
-                        );
-                    });
+                    this.open_zinc_extension_target(cx);
                 })),
             )
             .child(
@@ -8216,7 +8240,7 @@ impl SettingsView {
                                     .text_size(px(12.5 * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
-                                    .child("Browser Connector (Chrome / Edge / Firefox)"),
+                                    .child("Zinc Browser Connector (Chrome / Edge / Firefox)"),
                             )
                             .child(
                                 div()
@@ -8228,6 +8252,95 @@ impl SettingsView {
                     .child(status_badge(chrome_badge, chrome_tone, theme)),
             )
             .child(browser_actions);
+
+        let official_zotero_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(theme.background)
+            .px(px(10.))
+            .py(px(9.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child("Official Zotero Connector (Chrome / Edge / Firefox / Safari)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(official_zotero_desc),
+                            ),
+                    )
+                    .child(status_badge(
+                        official_zotero_badge,
+                        official_zotero_tone,
+                        theme,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "settings-zotero-connector-download",
+                            "Zotero Connector Page",
+                            Some("external-link"),
+                            ButtonVariant::Outline,
+                            26.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.open_official_zotero_connector_page(cx);
+                        })),
+                    )
+                    .child(
+                        button(
+                            "settings-connector-copy-url",
+                            "Copy Connection Address",
+                            Some("copy"),
+                            ButtonVariant::Outline,
+                            26.,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                connector_url_copy.clone(),
+                            ));
+                            this.state.update(cx, |s, cx| {
+                                s.toast(
+                                    "Copied connection address",
+                                    Some(connector_url_copy.clone()),
+                                    ToastKind::Success,
+                                    cx,
+                                );
+                            });
+                        })),
+                    ),
+            );
 
         if cfg!(target_os = "windows")
             && !chrome_installed
@@ -8456,14 +8569,14 @@ impl SettingsView {
                             .text_size(px(12.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("Notify on startup if connectors are not installed"),
+                            .child("Notify on startup if Zinc connectors are not installed"),
                     )
                     .child(
                         div()
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .child(
-                                "Show a reminder when the Word add-in or Browser connector is missing. Re-enable here if you previously clicked Never ask again.",
+                                "Show a reminder when Zinc's Word add-in or Zinc Browser Connector is missing (never prompts for the official Zotero Connector). Re-enable here if you previously clicked Never ask again.",
                             ),
                     ),
             )
@@ -8484,6 +8597,7 @@ impl SettingsView {
             .w_full()
             .child(word_card)
             .child(browser_card)
+            .child(official_zotero_card)
             .child(reminder_row)
     }
 
