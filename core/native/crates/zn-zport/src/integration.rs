@@ -340,24 +340,12 @@ fn parse_locator_label(v: &Value) -> Option<String> {
             .as_u64()
             .and_then(|idx| LOCATOR_TYPE_TERMS.get(idx as usize))
             .map(|s| (*s).to_owned()),
-        Value::String(s) => {
-            let t = s.trim();
-            if let Ok(idx) = t.parse::<usize>()
-                && let Some(term) = LOCATOR_TYPE_TERMS.get(idx)
-            {
-                return Some((*term).to_owned());
-            }
-            if t.is_empty() {
-                None
-            } else {
-                Some(s.clone())
-            }
-        }
+        Value::String(s) => Some(s.clone()),
         _ => None,
     }
 }
 
-fn collect_uris_from_value(v: &Value, out: &mut Vec<String>) {
+fn collect_legacy_uri_value(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::Array(arr) => {
             for entry in arr {
@@ -453,26 +441,30 @@ fn parse_citation_data_value(val: Value) -> Option<CitationData> {
     let top_custom = obj.remove("custom");
 
     let mut properties = CitationProperties::default();
-    if let Some(Value::Object(mut pm)) = obj.remove("properties") {
-        if let Some(v) = pm.remove("formattedCitation") {
-            properties.formatted_citation = value_as_flexible_string(&v);
+    match obj.remove("properties") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(mut pm)) => {
+            if let Some(v) = pm.remove("formattedCitation") {
+                properties.formatted_citation = value_as_flexible_string(&v);
+            }
+            if let Some(v) = pm.remove("plainCitation") {
+                properties.plain_citation = value_as_flexible_string(&v);
+            }
+            if let Some(v) = pm.remove("noteIndex") {
+                properties.note_index = value_as_flexible_usize(&v);
+            }
+            if let Some(v) = pm.remove("dontUpdate") {
+                properties.dont_update = value_as_flexible_bool(&v);
+            }
+            if let Some(v) = pm.remove("custom") {
+                properties.custom = value_as_flexible_string(&v);
+            }
+            if let Some(v) = pm.remove("unsorted") {
+                properties.unsorted = value_as_flexible_bool(&v);
+            }
+            properties.extra = pm;
         }
-        if let Some(v) = pm.remove("plainCitation") {
-            properties.plain_citation = value_as_flexible_string(&v);
-        }
-        if let Some(v) = pm.remove("noteIndex") {
-            properties.note_index = value_as_flexible_usize(&v);
-        }
-        if let Some(v) = pm.remove("dontUpdate") {
-            properties.dont_update = value_as_flexible_bool(&v);
-        }
-        if let Some(v) = pm.remove("custom") {
-            properties.custom = value_as_flexible_string(&v);
-        }
-        if let Some(v) = pm.remove("unsorted") {
-            properties.unsorted = value_as_flexible_bool(&v);
-        }
-        properties.extra = pm;
+        Some(_) => return None,
     }
     if properties.unsorted.is_none()
         && let Some(ref s) = top_sort
@@ -490,7 +482,7 @@ fn parse_citation_data_value(val: Value) -> Option<CitationData> {
     let mut citation_items = Vec::with_capacity(raw_items.len());
     for entry in raw_items {
         let Value::Object(mut im) = entry else {
-            continue;
+            return None;
         };
         if all_caps_corrupted {
             im.remove("uris");
@@ -504,12 +496,22 @@ fn parse_citation_data_value(val: Value) -> Option<CitationData> {
             .or_else(|| im.get("key").cloned())
             .unwrap_or_else(|| Value::from(0));
 
-        let mut uris = Vec::new();
-        if let Some(v) = im.remove("uris") {
-            collect_uris_from_value(&v, &mut uris);
-        }
+        let mut uris = match im.remove("uris") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => {
+                let mut v = Vec::with_capacity(arr.len());
+                for u in arr {
+                    let Value::String(s) = u else {
+                        return None;
+                    };
+                    v.push(s);
+                }
+                v
+            }
+            Some(_) => return None,
+        };
         if let Some(v) = im.remove("uri") {
-            collect_uris_from_value(&v, &mut uris);
+            collect_legacy_uri_value(&v, &mut uris);
         }
 
         let item_data = im
@@ -5700,6 +5702,24 @@ mod tests {
         // 6. Bibliography with LibreOffice RND suffix
         let bibl = r#"ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY RNDabc1234567"#;
         assert!(matches!(parse_field_code(bibl), Some(ParsedFieldCode::Bibl(_))));
+
+        // 7. Malformed structural shapes must still be rejected (docfields fuzz regressions)
+        for bad in [
+            r#"ADDIN ZOTERO_ITEM CSL_CITATION {"citationItems":[null],"properties":{}}"#,
+            r#"ADDIN ZOTERO_ITEM CSL_CITATION {"citationItems":[],"properties":"x"}"#,
+            r#"ADDIN ZOTERO_ITEM CSL_CITATION {"citationItems":[{"id":1,"uris":"u"}]}"#,
+            "ADDIN ZOTERO_BIBL null CSL_BIBLIOGRAPHY",
+        ] {
+            assert!(parse_field_code(bad).is_none(), "must reject: {bad}");
+        }
+
+        // 8. Exact round-trip of empty strings in uris and label
+        let rt = r#"ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"idmxvicy","properties":{},"citationItems":[{"id":"","uris":["","; a"],"label":""}]}"#;
+        let ParsedFieldCode::Item(rt_data) = parse_field_code(rt).expect("parse roundtrip") else {
+            panic!("expected Item");
+        };
+        assert_eq!(rt_data.citation_items[0].uris, vec!["", "; a"]);
+        assert_eq!(rt_data.citation_items[0].label.as_deref(), Some(""));
     }
 
     #[test]
