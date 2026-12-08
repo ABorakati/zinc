@@ -2672,6 +2672,15 @@ mod native_impl {
         fn e2e_edit_existing_citation_shows_items_and_updates_in_place() {
             let lib = TempLibrary::new("edit-existing-cite");
             let ui = ui_with_vancouver();
+
+            // Mark UI present BEFORE starting the client so `IntegrationState::ui_available`
+            // reliably queues the interactive citation dialog instead of racing with the answerer.
+            {
+                let slot = slot_for(&ui);
+                let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = guard.state.poll_dialogs(now_ms());
+            }
+
             let mut srv = WordProcessorServerHandle::start_with_shared(
                 WordProcessorServerConfig {
                     port: 0,
@@ -2700,7 +2709,7 @@ mod native_impl {
                 let fmt = AppFormatter::for_request(&route_ctx);
                 let slot = slot_for(&ui_answer);
 
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(10);
                 loop {
                     {
                         let mut shared = slot.lock().unwrap();
