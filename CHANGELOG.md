@@ -6,6 +6,26 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-09
+
+### Changed
+- **Dual `MIT OR Apache-2.0` license:** relicensed Zinc's source tree, crates, website, packaging metadata, and About UI from AGPL-3.0 to dual **MIT OR Apache-2.0** (`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`). Removed deprecated TypeScript `core/`, `gpui-ui/`, `reader-host/`, and vendored copyleft scripts; `citeproc-js` (`CPAL-1.0 / AGPL-3.0`) and Zotero translators (`AGPL-3.0`) remain supported as optional, user-supplied extensions.
+- **Clean-room `zn-base` schema, localization, date parser, and particle parser:** shrank `schema.json` by 91.3% (393 KB → 34 KB) for 16.8× faster cold parse with 100% API parity, added 17 original clean-room UI localization packs (`locales/*.json`) with lazy loading and RTL support, and replaced `date.rs`, `parse_particles`, `commit-lint`, and compatibility test suites with original implementations.
+
+### Added
+- **Pure-Rust HTML metadata extractor (`zn-connector`):** built-in, zero-JS URL capture supporting Highwire / Google Scholar (`citation_*`), PRISM, Schema.org JSON-LD and microdata (`VideoObject`, `VisualArtwork`, `Book`, `Report`, `DefinedTerm`, `Preprint`), COinS (with Wikipedia footnote-COinS filtering), Dublin Core, OpenGraph, `<link rel=alternate>`, and automatic DOI/PMID/PMCID/arXiv/ISBN enrichment + PDF attachment promotion.
+- **Clean-room MV3 browser extension (`extension/`):** zero-dependency `MIT OR Apache-2.0` extension for Chrome, Edge, and Firefox with a 3-tier transport waterfall (Desktop HTTP → optional Native Messaging Host → embedded browser WASM library), Quiet Paper popup and options UI, and built-in EPUB & sanitized web-snapshot reader.
+- **Shared pure-Rust `zn-epub` crate:** `#![forbid(unsafe_code)]`, `wasm32`-compatible ZIP/ZIP64, EPUB 2/3, and HTML snapshot sanitizer crate wired into both Desktop Zinc (`/reader/epub`, `/reader/snapshot`) and `zn-core-wasm`.
+- **Sandboxed WASM web-extractor plugin API (`zinc:plugin/web-extractor@0.1.0`):** added the data-only `plugin-extractor` WIT world, Rust/JS SDK bindings, unified priority-sorted dispatch in `add_identifier.rs`, and a sample MIT/Apache YouTube extractor plugin (`plugin-api/samples/youtube-extractor/`).
+- **Settings > Plugins > Web Extractors & Site Translators:** new settings panel showing installed WASM extractors, one-click download/update/remove for optional upstream Zotero site translators (with hot-reload and commit metadata), and a **Prefer installed Zotero site translators** priority toggle.
+- **`citeproc-rs` WASM Word demo:** wired the standalone Word sidebar demo and tests to pure-Rust `zn_cite_runtime.wasm` (making `citeproc-js` optional everywhere).
+- **Updated website and documentation:** refreshed the home page with an interactive `citeproc-rs` vs `citeproc-js` citation speed race, everyday capture/Word speed strip, all-native stack summary, and updated user/developer guides.
+
+### Fixed
+- **15–40× faster `citeproc-rs` APA disambiguation & faster WordCraft/LibreOffice dialogs:** bumped `citeproc-rs`, replaced dialog polling with `Condvar` wakeups, and cut redundant Zotero protocol RPCs, SQLite N+1 queries, and rich-text writes.
+- **Zotero translator compatibility:** added a clean-room `Zotero.RDF` triple-store shim for `Embedded Metadata → RDF.js` chains and fixed forwarding of nested translator `exports` and `itemDone` handlers.
+- **UTF-8 safety & Zotero protocol edge cases:** prevented UTF-8 byte-slice panics on non-ASCII author names in `html_meta.rs`, matched upstream Zotero edit-citation parsing and dialog state, rejected invalid citation shapes, and separated Zinc Browser Connector from official Zotero Connector settings.
+
 ## [0.4.4] - 2026-12-08
 
 ### Added
@@ -624,7 +644,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.4...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.5...HEAD
+[0.4.5]: https://github.com/ABorakati/zinc/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/ABorakati/zinc/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/ABorakati/zinc/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ABorakati/zinc/compare/v0.4.1...v0.4.2
