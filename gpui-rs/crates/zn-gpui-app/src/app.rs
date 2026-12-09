@@ -333,11 +333,25 @@ pub fn open_integration_dialog_window(
     )?;
 
     let state_close = state.clone();
+    let is_standalone_picker_process = quit_on_close.is_some();
     let _ = handle.update(cx, |view, window, cx| {
         let fh = view.input_focus_handle(cx);
         window.focus(&fh, cx);
         window.activate_window();
-        cx.activate(true);
+        // On macOS, `cx.activate(true)` invokes `NSApp.activateIgnoringOtherApps(true)`, which
+        // raises every Zinc window (lifting the main library window behind the floating picker).
+        // Only activate the whole app on macOS when running as a standalone `--cite-picker`
+        // process with no main library window; otherwise `window.activate_window()` focuses only
+        // the floating picker window.
+        #[cfg(target_os = "macos")]
+        if is_standalone_picker_process {
+            cx.activate(true);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = is_standalone_picker_process;
+            cx.activate(true);
+        }
         window.on_window_should_close(cx, move |_window, cx| {
             hot_call(|| {
                 state_close.update(cx, |st, cx| {
@@ -2798,6 +2812,10 @@ impl ZincApp {
                         let fh = view.input_focus_handle(cx);
                         win.focus(&fh, cx);
                         win.activate_window();
+                        // On macOS, avoid `cx.activate(true)` when reusing the floating picker so
+                        // the main library window stays behind; `win.activate_window()` focuses
+                        // only this floating window.
+                        #[cfg(not(target_os = "macos"))]
                         cx.activate(true);
                         cx.notify();
                     }

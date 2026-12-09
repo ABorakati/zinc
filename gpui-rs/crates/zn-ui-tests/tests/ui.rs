@@ -44,6 +44,7 @@ mod open_snapshot;
 mod overscroll;
 mod panel_borders;
 mod panel_corners;
+mod parity_dialogs_ui;
 mod pdf_citation_jump;
 mod plugin_events;
 mod plugin_permissions;

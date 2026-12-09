@@ -7,10 +7,48 @@
 //!
 //! - **Windows**: Pure Win32 `OpenClipboard` + `CF_UNICODETEXT` + `CF_HTML` (`build_cf_html`).
 //! - **macOS**: Native `NSPasteboard` (`public.utf8-plain-text` + `public.html`).
+//! - **Linux Wayland**: `wl-copy` with proper child reaping and plain-text primary-selection
+//!   fallback, checked before `DISPLAY` so Wayland sessions with XWayland use Wayland natively.
 //! - **Linux X11**: Native `x11rb` multi-target selection owner serving `UTF8_STRING`,
 //!   `text/plain;charset=utf-8`, and `text/html` simultaneously.
-//! - **Linux Wayland**: `wl-copy --type text/html` fallback when X11 is unavailable.
 //! - **wasm32 / headless**: No-op (`false`), leaving GPUI's built-in plain-text clipboard active.
+
+use std::ffi::OsStr;
+
+/// Native Linux clipboard backend selected from display environment variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxClipboardBackend {
+    Wayland,
+    X11,
+    None,
+}
+
+/// Select the Linux clipboard backend from `WAYLAND_DISPLAY` and `DISPLAY`.
+///
+/// Always checks `WAYLAND_DISPLAY` BEFORE `DISPLAY` so Wayland sessions that also expose
+/// XWayland (`DISPLAY` set) write directly to the Wayland clipboard first.
+pub fn select_linux_clipboard_backend(
+    wayland_display: Option<&OsStr>,
+    x11_display: Option<&OsStr>,
+) -> LinuxClipboardBackend {
+    if wayland_display.is_some_and(|v| !v.is_empty()) {
+        LinuxClipboardBackend::Wayland
+    } else if x11_display.is_some_and(|v| !v.is_empty()) {
+        LinuxClipboardBackend::X11
+    } else {
+        LinuxClipboardBackend::None
+    }
+}
+
+/// Choose the primary MIME type for `wl-copy` based on whether `html` carries rich markup.
+pub fn wayland_clipboard_mime(html: &str) -> &'static str {
+    let trimmed = html.trim();
+    if !trimmed.is_empty() && trimmed.contains('<') {
+        "text/html"
+    } else {
+        "text/plain;charset=utf-8"
+    }
+}
 
 /// Write BOTH `plain` text and `html` fragment to the OS clipboard.
 /// Returns `true` if the native rich clipboard write succeeded.
@@ -164,34 +202,94 @@ mod linux {
     use x11rb::rust_connection::RustConnection;
     use x11rb::wrapper::ConnectionExt as _;
 
+    use super::{LinuxClipboardBackend, select_linux_clipboard_backend, wayland_clipboard_mime};
+
     static OWNER_GEN: AtomicU64 = AtomicU64::new(0);
 
     pub(super) fn write(plain: &str, html: &str) -> bool {
         if std::env::var_os("ZN_AUTOMATION").is_some() || cfg!(test) {
             return false;
         }
-        // Prefer X11 multi-target selection owner when DISPLAY is available so both `text/html`
-        // and `UTF8_STRING` / `text/plain;charset=utf-8` are offered simultaneously.
-        if std::env::var_os("DISPLAY").is_some() && spawn_x11_rich_owner(plain, html) {
-            return true;
-        }
-        // Fallback on pure Wayland: pipe rich HTML to `wl-copy --type text/html` if installed.
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            if let Ok(mut child) = std::process::Command::new("wl-copy")
-                .args(["--type", "text/html"])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    let _ = stdin.write_all(html.as_bytes());
+        let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
+        let x11_display = std::env::var_os("DISPLAY");
+        match select_linux_clipboard_backend(wayland_display.as_deref(), x11_display.as_deref()) {
+            LinuxClipboardBackend::Wayland => {
+                if write_wayland(plain, html) {
+                    return true;
                 }
-                return true;
+                // If `wl-copy` is unavailable on a Wayland session with XWayland, fall back to
+                // the X11 multi-target owner so both `text/html` and `text/plain` are offered.
+                if x11_display.as_deref().is_some_and(|v| !v.is_empty()) {
+                    return spawn_x11_rich_owner(plain, html);
+                }
+                false
+            }
+            LinuxClipboardBackend::X11 => spawn_x11_rich_owner(plain, html),
+            LinuxClipboardBackend::None => false,
+        }
+    }
+
+    fn run_wl_copy(args: &[&str], payload: &[u8]) -> bool {
+        let Ok(mut child) = std::process::Command::new("wl-copy")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            if stdin.write_all(payload).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            // Dropping `stdin` closes the pipe so `wl-copy` sees EOF, forks, and exits.
+        }
+        // Reap the short-lived `wl-copy` parent process so we never leak zombie children.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        // Defensive fallback if a wrapper stays in the foreground: reap on a
+                        // background thread so we neither freeze the UI nor leak a zombie.
+                        let _ = std::thread::Builder::new()
+                            .name("zinc-wl-copy-reap".to_owned())
+                            .spawn(move || {
+                                let _ = child.wait();
+                            });
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return false,
             }
         }
-        false
+    }
+
+    fn write_wayland(plain: &str, html: &str) -> bool {
+        let mime = wayland_clipboard_mime(html);
+        if mime == "text/html" {
+            if !run_wl_copy(&["--type", "text/html"], html.as_bytes()) {
+                return false;
+            }
+            // `wl-copy` advertises a single MIME type per selection on the regular clipboard, so
+            // also publish the plain-text fallback to the Wayland primary selection (best-effort)
+            // so terminals and plain-text editors can still paste clean text cleanly.
+            if !plain.is_empty() {
+                let _ = run_wl_copy(
+                    &["--primary", "--type", "text/plain;charset=utf-8"],
+                    plain.as_bytes(),
+                );
+            }
+            true
+        } else {
+            run_wl_copy(&["--type", "text/plain;charset=utf-8"], plain.as_bytes())
+        }
     }
 
     fn intern(conn: &RustConnection, name: &[u8]) -> Option<u32> {
@@ -343,5 +441,51 @@ mod linux {
             return false;
         }
         rx.recv_timeout(Duration::from_millis(250)).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::{LinuxClipboardBackend, select_linux_clipboard_backend, wayland_clipboard_mime};
+
+    #[test]
+    fn selects_wayland_before_x11_when_both_displays_are_set() {
+        assert_eq!(
+            select_linux_clipboard_backend(Some(OsStr::new("wayland-0")), Some(OsStr::new(":0"))),
+            LinuxClipboardBackend::Wayland,
+            "WAYLAND_DISPLAY must take priority over XWayland DISPLAY"
+        );
+        assert_eq!(
+            select_linux_clipboard_backend(Some(OsStr::new("wayland-1")), None),
+            LinuxClipboardBackend::Wayland
+        );
+        assert_eq!(
+            select_linux_clipboard_backend(None, Some(OsStr::new(":0"))),
+            LinuxClipboardBackend::X11
+        );
+        assert_eq!(
+            select_linux_clipboard_backend(Some(OsStr::new("")), Some(OsStr::new(":0"))),
+            LinuxClipboardBackend::X11,
+            "empty WAYLAND_DISPLAY should fall back to X11"
+        );
+        assert_eq!(
+            select_linux_clipboard_backend(None, None),
+            LinuxClipboardBackend::None
+        );
+    }
+
+    #[test]
+    fn wayland_mime_uses_html_only_for_rich_markup() {
+        assert_eq!(
+            wayland_clipboard_mime("<i>Smith</i> et al., 2026"),
+            "text/html"
+        );
+        assert_eq!(
+            wayland_clipboard_mime("Smith et al., 2026"),
+            "text/plain;charset=utf-8"
+        );
+        assert_eq!(wayland_clipboard_mime(""), "text/plain;charset=utf-8");
     }
 }

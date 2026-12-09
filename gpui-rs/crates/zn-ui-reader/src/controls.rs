@@ -991,6 +991,31 @@ pub struct PrintCommand {
     pub description: &'static str,
 }
 
+impl PrintCommand {
+    /// Build a `std::process::Command` configured to suppress any console window on Windows.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn to_command(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new(self.program);
+        cmd.args(&self.args);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    }
+
+    /// Spawn this print command without blocking the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn spawn(&self) -> Result<(), String> {
+        self.to_command()
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+}
+
 /// The print command for `path`, or `None` for the sample document (which has
 /// no file to print).
 pub fn print_command(path: Option<&str>, is_demo: bool) -> Option<PrintCommand> {
@@ -1001,12 +1026,17 @@ pub fn print_command(path: Option<&str>, is_demo: bool) -> Option<PrintCommand> 
     #[cfg(target_os = "windows")]
     {
         // The default PDF app's Print verb shows its own print dialog.
+        // `-WindowStyle Hidden` avoids a PowerShell console flash when spawned
+        // directly; callers should also prefer `PrintCommand::spawn()` which sets
+        // `CREATE_NO_WINDOW` (`0x0800_0000`).
         let quoted = path.replace('\'', "''");
         Some(PrintCommand {
             program: "powershell",
             args: vec![
                 "-NoProfile".to_owned(),
                 "-NonInteractive".to_owned(),
+                "-WindowStyle".to_owned(),
+                "Hidden".to_owned(),
                 "-Command".to_owned(),
                 format!("Start-Process -FilePath '{quoted}' -Verb Print"),
             ],

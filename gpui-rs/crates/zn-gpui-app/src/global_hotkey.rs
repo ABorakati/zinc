@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Parsed cross-platform global hotkey specification (e.g. `Ctrl+Shift+C`, `Cmd+Shift+C`).
+/// Parsed cross-platform global hotkey specification (e.g. `Ctrl+Alt+K`, `Cmd+Shift+Y`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalHotkeySpec {
     pub ctrl: bool,
@@ -24,7 +24,7 @@ pub struct GlobalHotkeySpec {
 }
 
 impl GlobalHotkeySpec {
-    /// Parse a user-facing shortcut string like `"Ctrl+Shift+C"`, `"Cmd+Shift+C"`, or `"Alt+F9"`.
+    /// Parse a user-facing shortcut string like `"Ctrl+Alt+K"`, `"Cmd+Shift+Y"`, or `"Alt+F9"`.
     /// Requires at least one modifier key so plain typing is never captured globally.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
@@ -80,7 +80,7 @@ impl GlobalHotkeySpec {
         })
     }
 
-    /// Format as a canonical display string (e.g. `"Ctrl+Shift+C"` or `"Cmd+Shift+C"`).
+    /// Format as a canonical display string (e.g. `"Ctrl+Alt+K"` or `"Cmd+Shift+Y"`).
     pub fn display(&self) -> String {
         let mut parts: Vec<&str> = Vec::new();
         if self.ctrl {
@@ -131,6 +131,7 @@ impl GlobalHotkeySpec {
 pub enum GlobalHotkeyStatus {
     Disabled,
     Active { shortcut: String, backend: String },
+    Limited { shortcut: String, detail: String },
     Unavailable { reason: String },
 }
 
@@ -139,7 +140,27 @@ impl GlobalHotkeyStatus {
         match self {
             Self::Disabled => "Disabled".to_owned(),
             Self::Active { shortcut, backend } => format!("Active ({shortcut} via {backend})"),
+            Self::Limited { shortcut, detail } => format!("{detail} ({shortcut})"),
             Self::Unavailable { reason } => format!("Unavailable — {reason}"),
+        }
+    }
+}
+
+/// Compute the live status for an X11 `GrabKey` registration.
+///
+/// Inside a Wayland session (`on_wayland == true`), X11 `GrabKey` only works for XWayland
+/// clients and cannot capture keys globally across native Wayland windows, so we report a
+/// clear warning status instead of falsely reporting `"Active"`.
+pub fn x11_grab_status(spec: &GlobalHotkeySpec, on_wayland: bool) -> GlobalHotkeyStatus {
+    if on_wayland {
+        GlobalHotkeyStatus::Limited {
+            shortcut: spec.display(),
+            detail: "XWayland only (limited on Wayland)".to_owned(),
+        }
+    } else {
+        GlobalHotkeyStatus::Active {
+            shortcut: spec.display(),
+            backend: "X11 GrabKey".to_owned(),
         }
     }
 }
@@ -174,7 +195,7 @@ impl SharedHotkeyState {
     }
 }
 
-/// Handle to the active global hotkey listener thread.
+/// Handle to the active global hotkey listener.
 pub struct GlobalHotkeyHandle {
     shortcut: String,
     shared: Arc<SharedHotkeyState>,
@@ -182,10 +203,14 @@ pub struct GlobalHotkeyHandle {
     thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
     win_thread_id: Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    wayland_session: Arc<Mutex<Option<String>>>,
+    #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+    mac_state: Option<Arc<macos::MacHotkeyState>>,
 }
 
 impl GlobalHotkeyHandle {
-    /// Start listening for `shortcut_str` globally on a dedicated background thread.
+    /// Start listening for `shortcut_str` globally.
     pub fn start(shortcut_str: &str) -> Self {
         let spec = match GlobalHotkeySpec::parse(shortcut_str) {
             Ok(s) => s,
@@ -199,6 +224,10 @@ impl GlobalHotkeyHandle {
                     thread: None,
                     #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
                     win_thread_id: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+                    wayland_session: Arc::new(Mutex::new(None)),
+                    #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+                    mac_state: None,
                 };
             }
         };
@@ -208,13 +237,17 @@ impl GlobalHotkeyHandle {
         }));
 
         #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
-        let thread = linux::spawn(spec, Arc::clone(&shared));
+        let (thread, wayland_session) = {
+            let session = Arc::new(Mutex::new(None));
+            let handle = linux::spawn(spec, Arc::clone(&shared), Arc::clone(&session));
+            (handle, session)
+        };
 
         #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
         let (thread, win_thread_id) = windows::spawn(spec, Arc::clone(&shared));
 
         #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
-        let thread = macos::spawn(spec, Arc::clone(&shared));
+        let (thread, mac_state) = (None, Some(macos::start(spec, Arc::clone(&shared))));
 
         #[cfg(not(any(
             all(target_os = "linux", not(target_arch = "wasm32")),
@@ -245,6 +278,10 @@ impl GlobalHotkeyHandle {
             thread,
             #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
             win_thread_id,
+            #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+            wayland_session,
+            #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+            mac_state,
         }
     }
 
@@ -263,7 +300,7 @@ impl GlobalHotkeyHandle {
         self.shared.triggered.swap(false, Ordering::AcqRel)
     }
 
-    /// Stop the listener thread cleanly.
+    /// Stop the listener cleanly.
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
@@ -272,6 +309,12 @@ impl GlobalHotkeyHandle {
             if tid != 0 {
                 windows::post_quit(tid);
             }
+        }
+        #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+        linux::close_wayland_session(&self.wayland_session);
+        #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+        if let Some(mac) = self.mac_state.take() {
+            macos::stop(mac);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(handle) = self.thread.take()
@@ -295,8 +338,8 @@ impl Drop for GlobalHotkeyHandle {
 #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
 mod linux {
     use std::collections::HashMap;
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::Duration;
 
@@ -304,35 +347,81 @@ mod linux {
     use x11rb::protocol::Event;
     use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, ModMask};
     use x11rb::rust_connection::RustConnection;
-    use zbus::zvariant::{OwnedObjectPath, Value};
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-    use super::{GlobalHotkeySpec, GlobalHotkeyStatus, SharedHotkeyState};
+    use super::{GlobalHotkeySpec, GlobalHotkeyStatus, SharedHotkeyState, x11_grab_status};
+
+    static PORTAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
     pub(super) fn spawn(
         spec: GlobalHotkeySpec,
         shared: Arc<SharedHotkeyState>,
+        wayland_session: Arc<Mutex<Option<String>>>,
     ) -> Option<JoinHandle<()>> {
         std::thread::Builder::new()
             .name("zinc-global-hotkey".to_owned())
-            .spawn(move || run_linux(spec, shared))
+            .spawn(move || run_linux(spec, shared, wayland_session))
             .ok()
     }
 
-    fn run_linux(spec: GlobalHotkeySpec, shared: Arc<SharedHotkeyState>) {
-        let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    pub(super) fn close_wayland_session(wayland_session: &Arc<Mutex<Option<String>>>) {
+        let session_path = wayland_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(path) = session_path else {
+            return;
+        };
+        if let Ok(conn) = zbus::blocking::Connection::session() {
+            close_session_path(&conn, &path);
+        }
+    }
+
+    fn close_wayland_session_on(
+        conn: &zbus::blocking::Connection,
+        wayland_session: &Arc<Mutex<Option<String>>>,
+    ) {
+        let session_path = wayland_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(path) = session_path {
+            close_session_path(conn, &path);
+        }
+    }
+
+    fn close_session_path(conn: &zbus::blocking::Connection, session_path: &str) {
+        if let Ok(session_proxy) = zbus::blocking::Proxy::new(
+            conn,
+            "org.freedesktop.portal.Desktop",
+            session_path,
+            "org.freedesktop.portal.Session",
+        ) {
+            let _ = session_proxy.call::<_, _, ()>("Close", &());
+        }
+    }
+
+    fn run_linux(
+        spec: GlobalHotkeySpec,
+        shared: Arc<SharedHotkeyState>,
+        wayland_session: Arc<Mutex<Option<String>>>,
+    ) {
+        let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
 
         // 1. On Wayland, try XDG Desktop Portal GlobalShortcuts first.
         if on_wayland {
-            match run_wayland_portal(&spec, &shared) {
+            match run_wayland_portal(&spec, &shared, &wayland_session) {
                 Ok(()) => return,
                 Err(portal_err) => {
-                    log::debug!("zinc global-hotkey: Wayland GlobalShortcuts portal unavailable: {portal_err}");
+                    log::debug!(
+                        "zinc global-hotkey: Wayland GlobalShortcuts portal unavailable: {portal_err}"
+                    );
                 }
             }
         }
 
         // 2. On X11 (or XWayland if DISPLAY is present), try native X11 GrabKey via x11rb.
-        if std::env::var_os("DISPLAY").is_some() {
+        if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
             match run_x11_grab(&spec, &shared, on_wayland) {
                 Ok(()) => return,
                 Err(x11_err) => {
@@ -351,9 +440,54 @@ mod linux {
         shared.set_status(GlobalHotkeyStatus::Unavailable { reason });
     }
 
+    fn wait_for_portal_response(
+        mut iter: zbus::blocking::proxy::SignalIterator<'_>,
+        shared: &Arc<SharedHotkeyState>,
+    ) -> Result<HashMap<String, OwnedValue>, String> {
+        let Some(msg) = iter.next() else {
+            return Err("Wayland portal closed before responding".to_owned());
+        };
+        if shared.stop.load(Ordering::Acquire) {
+            return Err("Global hotkey listener stopped".to_owned());
+        }
+        let (response_code, results) = msg
+            .body()
+            .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+            .map_err(|e| format!("Invalid portal Request::Response payload: {e}"))?;
+        match response_code {
+            0 => Ok(results),
+            1 => Err("Wayland GlobalShortcuts request was cancelled by user".to_owned()),
+            other => Err(format!(
+                "Wayland GlobalShortcuts portal rejected request (code {other})"
+            )),
+        }
+    }
+
+    fn extract_session_handle(
+        mut results: HashMap<String, OwnedValue>,
+        fallback: &str,
+    ) -> String {
+        if let Some(val) = results.remove("session_handle") {
+            if let Ok(cloned) = val.try_clone()
+                && let Ok(s) = String::try_from(cloned)
+                && !s.is_empty()
+            {
+                return s;
+            }
+            if let Ok(p) = OwnedObjectPath::try_from(val) {
+                let s = p.as_str();
+                if !s.is_empty() {
+                    return s.to_owned();
+                }
+            }
+        }
+        fallback.to_owned()
+    }
+
     fn run_wayland_portal(
         spec: &GlobalHotkeySpec,
         shared: &Arc<SharedHotkeyState>,
+        wayland_session: &Arc<Mutex<Option<String>>>,
     ) -> Result<(), String> {
         let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
         let proxy = zbus::blocking::Proxy::new(
@@ -367,29 +501,90 @@ mod linux {
         // Probe version property to confirm the compositor implements GlobalShortcuts.
         let _version: u32 = proxy.get_property("version").map_err(|e| e.to_string())?;
 
-        let token = format!("zinc_sc_{}", std::process::id());
-        let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        create_opts.insert("handle_token", Value::from(format!("{token}_create")));
-        create_opts.insert("session_handle_token", Value::from(token.clone()));
-
-        let _req_path: OwnedObjectPath = proxy
-            .call("CreateSession", &(create_opts,))
-            .map_err(|e| e.to_string())?;
-
         let unique_name = conn
             .unique_name()
             .ok_or_else(|| "no D-Bus unique name".to_owned())?
             .as_str()
             .trim_start_matches(':')
             .replace('.', "_");
-        let session_path_str = format!(
-            "/org/freedesktop/portal/desktop/session/{unique_name}/{token}"
-        );
-        let session_path =
-            zbus::zvariant::ObjectPath::try_from(session_path_str.as_str()).map_err(|e| e.to_string())?;
+        let seq = PORTAL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let token = format!("zinc_sc_{}_{}", std::process::id(), seq);
 
-        // Wait briefly for the portal to register the session object, then bind shortcut.
-        std::thread::sleep(Duration::from_millis(120));
+        // Subscribe to `org.freedesktop.portal.Request::Response` on the predictable request
+        // path BEFORE calling `CreateSession` so the signal cannot race ahead of subscription.
+        let create_token = format!("{token}_create");
+        let expected_create_req =
+            format!("/org/freedesktop/portal/desktop/request/{unique_name}/{create_token}");
+        let create_req_proxy = zbus::blocking::Proxy::new(
+            &conn,
+            "org.freedesktop.portal.Desktop",
+            expected_create_req.as_str(),
+            "org.freedesktop.portal.Request",
+        )
+        .map_err(|e| e.to_string())?;
+        let create_resp_iter = create_req_proxy
+            .receive_signal("Response")
+            .map_err(|e| e.to_string())?;
+
+        let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        create_opts.insert("handle_token", Value::from(create_token.as_str()));
+        create_opts.insert("session_handle_token", Value::from(token.as_str()));
+
+        let create_req_path: OwnedObjectPath = proxy
+            .call("CreateSession", &(create_opts,))
+            .map_err(|e| e.to_string())?;
+
+        let create_results = if create_req_path.as_str() == expected_create_req {
+            wait_for_portal_response(create_resp_iter, shared)?
+        } else {
+            drop(create_resp_iter);
+            let alt_proxy = zbus::blocking::Proxy::new(
+                &conn,
+                "org.freedesktop.portal.Desktop",
+                create_req_path.as_str(),
+                "org.freedesktop.portal.Request",
+            )
+            .map_err(|e| e.to_string())?;
+            let alt_iter = alt_proxy
+                .receive_signal("Response")
+                .map_err(|e| e.to_string())?;
+            wait_for_portal_response(alt_iter, shared)?
+        };
+
+        let fallback_session_path =
+            format!("/org/freedesktop/portal/desktop/session/{unique_name}/{token}");
+        let session_path_str = extract_session_handle(create_results, &fallback_session_path);
+        let session_path = zbus::zvariant::ObjectPath::try_from(session_path_str.as_str())
+            .map_err(|e| e.to_string())?;
+
+        {
+            let mut guard = wayland_session.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(session_path_str.clone());
+        }
+        if shared.stop.load(Ordering::Acquire) {
+            close_wayland_session_on(&conn, wayland_session);
+            return Ok(());
+        }
+
+        // Subscribe to `org.freedesktop.portal.Request::Response` for `BindShortcuts` BEFORE
+        // invoking it, so user cancellation or portal denial is handled explicitly.
+        let bind_token = format!("{token}_bind");
+        let expected_bind_req =
+            format!("/org/freedesktop/portal/desktop/request/{unique_name}/{bind_token}");
+        let bind_req_proxy = zbus::blocking::Proxy::new(
+            &conn,
+            "org.freedesktop.portal.Desktop",
+            expected_bind_req.as_str(),
+            "org.freedesktop.portal.Request",
+        )
+        .map_err(|e| {
+            close_wayland_session_on(&conn, wayland_session);
+            e.to_string()
+        })?;
+        let bind_resp_iter = bind_req_proxy.receive_signal("Response").map_err(|e| {
+            close_wayland_session_on(&conn, wayland_session);
+            e.to_string()
+        })?;
 
         let mut sc_props: HashMap<&str, Value<'_>> = HashMap::new();
         sc_props.insert("description", Value::from("Open Zinc Quick Cite Picker"));
@@ -397,11 +592,39 @@ mod linux {
         let shortcuts = vec![("open-cite-picker", sc_props)];
 
         let mut bind_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        bind_opts.insert("handle_token", Value::from(format!("{token}_bind")));
+        bind_opts.insert("handle_token", Value::from(bind_token.as_str()));
 
-        let _bind_req: OwnedObjectPath = proxy
+        let bind_req_path: OwnedObjectPath = proxy
             .call("BindShortcuts", &(session_path, shortcuts, "", bind_opts))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                close_wayland_session_on(&conn, wayland_session);
+                e.to_string()
+            })?;
+
+        let bind_result = if bind_req_path.as_str() == expected_bind_req {
+            wait_for_portal_response(bind_resp_iter, shared)
+        } else {
+            drop(bind_resp_iter);
+            let alt_proxy = zbus::blocking::Proxy::new(
+                &conn,
+                "org.freedesktop.portal.Desktop",
+                bind_req_path.as_str(),
+                "org.freedesktop.portal.Request",
+            )
+            .map_err(|e| {
+                close_wayland_session_on(&conn, wayland_session);
+                e.to_string()
+            })?;
+            let alt_iter = alt_proxy.receive_signal("Response").map_err(|e| {
+                close_wayland_session_on(&conn, wayland_session);
+                e.to_string()
+            })?;
+            wait_for_portal_response(alt_iter, shared)
+        };
+        if let Err(err) = bind_result {
+            close_wayland_session_on(&conn, wayland_session);
+            return Err(err);
+        }
 
         shared.detached_listener.store(true, Ordering::Release);
         shared.set_status(GlobalHotkeyStatus::Active {
@@ -409,11 +632,12 @@ mod linux {
             backend: "Wayland GlobalShortcuts portal".to_owned(),
         });
 
-        let mut iter = proxy
-            .receive_signal("Activated")
-            .map_err(|e| e.to_string())?;
+        let mut iter = proxy.receive_signal("Activated").map_err(|e| {
+            close_wayland_session_on(&conn, wayland_session);
+            e.to_string()
+        })?;
 
-        // Poll D-Bus signal stream until stop requested.
+        // Poll D-Bus signal stream until stop requested or portal disconnects.
         while !shared.stop.load(Ordering::Acquire) {
             if let Some(msg) = iter.next() {
                 if shared.stop.load(Ordering::Acquire) {
@@ -421,7 +645,7 @@ mod linux {
                 }
                 if let Ok((_session, shortcut_id, _ts, _opts)) = msg
                     .body()
-                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, zbus::zvariant::OwnedValue>)>()
+                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
                     && shortcut_id == "open-cite-picker"
                 {
                     shared.triggered.store(true, Ordering::Release);
@@ -430,6 +654,7 @@ mod linux {
                 break;
             }
         }
+        close_wayland_session_on(&conn, wayland_session);
         Ok(())
     }
 
@@ -520,15 +745,7 @@ mod linux {
         }
         let _ = conn.flush();
 
-        let backend = if on_wayland {
-            "XWayland X11 GrabKey"
-        } else {
-            "X11 GrabKey"
-        };
-        shared.set_status(GlobalHotkeyStatus::Active {
-            shortcut: spec.display(),
-            backend: backend.to_owned(),
-        });
+        shared.set_status(x11_grab_status(spec, on_wayland));
 
         while !shared.stop.load(Ordering::Acquire) {
             match conn.poll_for_event() {
@@ -709,11 +926,9 @@ mod windows {
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
 mod macos {
     use std::ffi::c_void;
-    use std::ptr::null_mut;
-    use std::sync::Arc;
+    use std::ptr::{addr_of, null_mut};
     use std::sync::atomic::Ordering;
-    use std::thread::JoinHandle;
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex};
 
     use super::{GlobalHotkeySpec, GlobalHotkeyStatus, SharedHotkeyState};
 
@@ -723,6 +938,11 @@ mod macos {
     const SHIFT_KEY: u32 = 1 << 9;
     const OPTION_KEY: u32 = 1 << 11;
     const CONTROL_KEY: u32 = 1 << 12;
+
+    #[repr(C)]
+    struct DispatchQueue {
+        _private: [u8; 0],
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -740,6 +960,17 @@ mod macos {
 
     type EventHandlerUPP =
         unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
+
+    #[link(name = "System")]
+    unsafe extern "C" {
+        static _dispatch_main_q: DispatchQueue;
+        fn dispatch_async_f(
+            queue: *const DispatchQueue,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+        fn pthread_main_np() -> i32;
+    }
 
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
@@ -762,6 +993,31 @@ mod macos {
             out_ref: *mut *mut c_void,
         ) -> i32;
         fn UnregisterEventHotKey(in_hot_key: *mut c_void) -> i32;
+    }
+
+    struct MacHotkeyRegs {
+        handler_ref: *mut c_void,
+        hotkey_ref: *mut c_void,
+        /// Owned raw `Arc<SharedHotkeyState>` refcount kept alive until `RemoveEventHandler`
+        /// completes on the macOS main thread.
+        callback_ctx: *const SharedHotkeyState,
+    }
+
+    // SAFETY: All Carbon HIToolbox calls that read or mutate these pointers are serialized
+    // exclusively onto the macOS main thread (inline when `pthread_main_np() != 0`, or via
+    // `dispatch_async_f(&_dispatch_main_q, ...)`).
+    unsafe impl Send for MacHotkeyRegs {}
+
+    pub(super) struct MacHotkeyState {
+        regs: Mutex<Option<MacHotkeyRegs>>,
+        shared: Arc<SharedHotkeyState>,
+    }
+
+    struct RegisterTask {
+        mac_state: Arc<MacHotkeyState>,
+        spec: GlobalHotkeySpec,
+        keycode: u32,
+        mods: u32,
     }
 
     fn key_to_mac_keycode(key: &str) -> Option<u32> {
@@ -824,114 +1080,210 @@ mod macos {
         user_data: *mut c_void,
     ) -> i32 {
         if !user_data.is_null() {
-            // SAFETY: user_data points to a live Arc<SharedHotkeyState> kept alive until
-            // RemoveEventHandler completes in the owning thread.
+            // SAFETY: `user_data` is an `Arc::into_raw` pointer to `SharedHotkeyState` whose
+            // refcount is only reclaimed on the main thread after `RemoveEventHandler` returns.
             let state = unsafe { &*(user_data as *const SharedHotkeyState) };
             state.triggered.store(true, Ordering::Release);
         }
         0
     }
 
-    pub(super) fn spawn(
+    fn register_on_main(task: RegisterTask) {
+        if task.mac_state.shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let event_type = EventTypeSpec {
+            event_class: K_EVENT_CLASS_KEYBOARD,
+            event_kind: K_EVENT_HOT_KEY_PRESSED,
+        };
+        let mut handler_ref: *mut c_void = null_mut();
+        let mut hotkey_ref: *mut c_void = null_mut();
+        let callback_ctx = Arc::into_raw(Arc::clone(&task.mac_state.shared));
+
+        // SAFETY: Called exclusively on the macOS main thread; Carbon event handler and hotkey
+        // registration are paired with `UnregisterEventHotKey` + `RemoveEventHandler` before
+        // `callback_ctx` is reclaimed.
+        let status = unsafe {
+            let target = GetEventDispatcherTarget();
+            let s1 = InstallEventHandler(
+                target,
+                hotkey_callback,
+                1,
+                &event_type,
+                callback_ctx as *mut c_void,
+                &mut handler_ref,
+            );
+            if s1 != 0 {
+                s1
+            } else {
+                RegisterEventHotKey(
+                    task.keycode,
+                    task.mods,
+                    EventHotKeyID {
+                        signature: u32::from_be_bytes(*b"ZINC"),
+                        id: 1,
+                    },
+                    target,
+                    0,
+                    &mut hotkey_ref,
+                )
+            }
+        };
+
+        if status != 0 {
+            // SAFETY: On failure, remove any partially installed handler on the main thread
+            // before reclaiming the owned `Arc` refcount.
+            unsafe {
+                if !handler_ref.is_null() {
+                    RemoveEventHandler(handler_ref);
+                }
+                drop(Arc::from_raw(callback_ctx));
+            }
+            task.mac_state
+                .shared
+                .set_status(GlobalHotkeyStatus::Unavailable {
+                    reason: format!(
+                        "macOS could not register {} (error {status})",
+                        task.spec.display()
+                    ),
+                });
+            return;
+        }
+
+        if task.mac_state.shared.stop.load(Ordering::Acquire) {
+            // SAFETY: Listener was stopped before registration completed; tear down immediately
+            // on the main thread and reclaim `callback_ctx`.
+            unsafe {
+                if !hotkey_ref.is_null() {
+                    UnregisterEventHotKey(hotkey_ref);
+                }
+                if !handler_ref.is_null() {
+                    RemoveEventHandler(handler_ref);
+                }
+                drop(Arc::from_raw(callback_ctx));
+            }
+            return;
+        }
+
+        {
+            let mut guard = task
+                .mac_state
+                .regs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(MacHotkeyRegs {
+                handler_ref,
+                hotkey_ref,
+                callback_ctx,
+            });
+        }
+
+        task.mac_state.shared.set_status(GlobalHotkeyStatus::Active {
+            shortcut: task.spec.display(),
+            backend: "macOS Carbon".to_owned(),
+        });
+    }
+
+    fn unregister_on_main(mac_state: Arc<MacHotkeyState>) {
+        let regs = mac_state.regs.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(regs) = regs {
+            // SAFETY: Executed exclusively on the macOS main thread; both Carbon refs were
+            // registered by `register_on_main`, and `callback_ctx` is reclaimed only after
+            // `RemoveEventHandler` completes so `hotkey_callback` can no longer fire.
+            unsafe {
+                if !regs.hotkey_ref.is_null() {
+                    UnregisterEventHotKey(regs.hotkey_ref);
+                }
+                if !regs.handler_ref.is_null() {
+                    RemoveEventHandler(regs.handler_ref);
+                }
+                drop(Arc::from_raw(regs.callback_ctx));
+            }
+        }
+    }
+
+    unsafe extern "C" fn register_trampoline(ctx: *mut c_void) {
+        if ctx.is_null() {
+            return;
+        }
+        // SAFETY: `ctx` was allocated via `Box::into_raw(Box::new(task))` in `start()`.
+        let task = unsafe { Box::from_raw(ctx as *mut RegisterTask) };
+        register_on_main(*task);
+    }
+
+    unsafe extern "C" fn unregister_trampoline(ctx: *mut c_void) {
+        if ctx.is_null() {
+            return;
+        }
+        // SAFETY: `ctx` was created via `Arc::into_raw` in `stop()`.
+        let mac_state = unsafe { Arc::from_raw(ctx as *const MacHotkeyState) };
+        unregister_on_main(mac_state);
+    }
+
+    pub(super) fn start(
         spec: GlobalHotkeySpec,
         shared: Arc<SharedHotkeyState>,
-    ) -> Option<JoinHandle<()>> {
-        std::thread::Builder::new()
-            .name("zinc-global-hotkey".to_owned())
-            .spawn(move || {
-                let Some(kc) = key_to_mac_keycode(&spec.key) else {
-                    shared.set_status(GlobalHotkeyStatus::Unavailable {
-                        reason: format!("Unsupported macOS key: {}", spec.key),
-                    });
-                    return;
-                };
-                let mut mods = 0u32;
-                if spec.super_key {
-                    mods |= CMD_KEY;
-                }
-                if spec.shift {
-                    mods |= SHIFT_KEY;
-                }
-                if spec.alt {
-                    mods |= OPTION_KEY;
-                }
-                if spec.ctrl {
-                    mods |= CONTROL_KEY;
-                }
+    ) -> Arc<MacHotkeyState> {
+        let mac_state = Arc::new(MacHotkeyState {
+            regs: Mutex::new(None),
+            shared: Arc::clone(&shared),
+        });
+        let Some(keycode) = key_to_mac_keycode(&spec.key) else {
+            shared.set_status(GlobalHotkeyStatus::Unavailable {
+                reason: format!("Unsupported macOS key: {}", spec.key),
+            });
+            return mac_state;
+        };
+        let mut mods = 0u32;
+        if spec.super_key {
+            mods |= CMD_KEY;
+        }
+        if spec.shift {
+            mods |= SHIFT_KEY;
+        }
+        if spec.alt {
+            mods |= OPTION_KEY;
+        }
+        if spec.ctrl {
+            mods |= CONTROL_KEY;
+        }
 
-                let event_type = EventTypeSpec {
-                    event_class: K_EVENT_CLASS_KEYBOARD,
-                    event_kind: K_EVENT_HOT_KEY_PRESSED,
-                };
-                let mut handler_ref: *mut c_void = null_mut();
-                let mut hotkey_ref: *mut c_void = null_mut();
-                let user_ptr = Arc::as_ptr(&shared) as *mut c_void;
+        let task = RegisterTask {
+            mac_state: Arc::clone(&mac_state),
+            spec,
+            keycode,
+            mods,
+        };
 
-                // SAFETY: Carbon event handler and hotkey registration are paired with
-                // UnregisterEventHotKey + RemoveEventHandler before `shared` is dropped.
-                let status = unsafe {
-                    let target = GetEventDispatcherTarget();
-                    let s1 = InstallEventHandler(
-                        target,
-                        hotkey_callback,
-                        1,
-                        &event_type,
-                        user_ptr,
-                        &mut handler_ref,
-                    );
-                    if s1 != 0 {
-                        s1
-                    } else {
-                        RegisterEventHotKey(
-                            kc,
-                            mods,
-                            EventHotKeyID {
-                                signature: u32::from_be_bytes(*b"ZINC"),
-                                id: 1,
-                            },
-                            target,
-                            0,
-                            &mut hotkey_ref,
-                        )
-                    }
-                };
+        // SAFETY: `pthread_main_np()` is a thread-safe libSystem query returning non-zero on
+        // the macOS main thread.
+        let on_main = unsafe { pthread_main_np() != 0 };
+        if on_main {
+            register_on_main(task);
+        } else {
+            let ctx = Box::into_raw(Box::new(task)) as *mut c_void;
+            // SAFETY: `_dispatch_main_q` is libSystem's static main queue; `register_trampoline`
+            // takes ownership of `ctx` and invokes Carbon HIToolbox strictly on the main thread.
+            unsafe {
+                dispatch_async_f(addr_of!(_dispatch_main_q), ctx, register_trampoline);
+            }
+        }
+        mac_state
+    }
 
-                if status != 0 {
-                    if !handler_ref.is_null() {
-                        // SAFETY: handler_ref was initialized by InstallEventHandler above.
-                        unsafe {
-                            RemoveEventHandler(handler_ref);
-                        }
-                    }
-                    shared.set_status(GlobalHotkeyStatus::Unavailable {
-                        reason: format!(
-                            "macOS could not register {} (error {status})",
-                            spec.display()
-                        ),
-                    });
-                    return;
-                }
-
-                shared.set_status(GlobalHotkeyStatus::Active {
-                    shortcut: spec.display(),
-                    backend: "macOS Carbon".to_owned(),
-                });
-
-                while !shared.stop.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(80));
-                }
-
-                // SAFETY: Both refs were registered above and are removed before `shared` drops.
-                unsafe {
-                    if !hotkey_ref.is_null() {
-                        UnregisterEventHotKey(hotkey_ref);
-                    }
-                    if !handler_ref.is_null() {
-                        RemoveEventHandler(handler_ref);
-                    }
-                }
-            })
-            .ok()
+    pub(super) fn stop(mac_state: Arc<MacHotkeyState>) {
+        // SAFETY: `pthread_main_np()` is a thread-safe libSystem query.
+        let on_main = unsafe { pthread_main_np() != 0 };
+        if on_main {
+            unregister_on_main(mac_state);
+        } else {
+            let ctx = Arc::into_raw(mac_state) as *mut c_void;
+            // SAFETY: `_dispatch_main_q` is libSystem's static main queue; `unregister_trampoline`
+            // reclaims the `Arc` and tears down Carbon HIToolbox handles on the main thread.
+            unsafe {
+                dispatch_async_f(addr_of!(_dispatch_main_q), ctx, unregister_trampoline);
+            }
+        }
     }
 }
 
@@ -958,5 +1310,46 @@ mod tests {
         assert!(GlobalHotkeySpec::parse("C").is_err());
         assert!(GlobalHotkeySpec::parse("Ctrl+Shift").is_err());
         assert!(GlobalHotkeySpec::parse("Ctrl+Shift+F99").is_err());
+    }
+
+    #[test]
+    fn default_universal_hotkey_is_non_colliding_and_parses_cleanly() {
+        let default = zn_ui_state::default_universal_picker_hotkey();
+        assert_ne!(
+            default, "Ctrl+Shift+C",
+            "default hotkey must not collide with copy_citation or DevTools"
+        );
+        assert_ne!(
+            default, "Cmd+Shift+C",
+            "default hotkey must not collide with copy_citation or DevTools"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(default, "Cmd+Shift+Y");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(default, "Ctrl+Alt+K");
+
+        let spec = GlobalHotkeySpec::parse(&default).expect("default hotkey must parse");
+        assert_eq!(spec.display(), default);
+    }
+
+    #[test]
+    fn wayland_x11_fallback_reports_limited_warning_not_active() {
+        let spec = GlobalHotkeySpec::parse("Ctrl+Alt+K").expect("parse Ctrl+Alt+K");
+
+        let wayland_status = x11_grab_status(&spec, true);
+        assert!(matches!(wayland_status, GlobalHotkeyStatus::Limited { .. }));
+        let wayland_summary = wayland_status.summary();
+        assert!(
+            !wayland_summary.starts_with("Active"),
+            "XWayland fallback must not falsely report Active: {wayland_summary}"
+        );
+        assert!(
+            wayland_summary.contains("XWayland only") && wayland_summary.contains("Wayland"),
+            "unexpected XWayland warning summary: {wayland_summary}"
+        );
+
+        let x11_status = x11_grab_status(&spec, false);
+        assert!(matches!(x11_status, GlobalHotkeyStatus::Active { .. }));
+        assert!(x11_status.summary().starts_with("Active"));
     }
 }

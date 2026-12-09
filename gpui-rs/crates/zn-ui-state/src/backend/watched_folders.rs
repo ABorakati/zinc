@@ -277,7 +277,9 @@ fn move_file_to_os_trash(src: &Path, fallback_root: &Path) -> std::io::Result<St
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let escaped = src.to_string_lossy().replace('\'', "''");
         let script = format!(
             "Add-Type -AssemblyName Microsoft.VisualBasic; \
@@ -288,6 +290,7 @@ fn move_file_to_os_trash(src: &Path, fallback_root: &Path) -> std::io::Result<St
         );
         let status = Command::new("powershell")
             .args(["-NoProfile", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

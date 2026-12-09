@@ -812,6 +812,23 @@ pub enum ActiveDialog {
     IntegrationDialog(zn_services::PendingIntegrationDialog),
     ReferenceUpdates,
     DocumentScanner,
+    /// Cross-platform in-app modal to rename one attachment file in place.
+    RenameAttachmentFile {
+        keys: Vec<String>,
+        current_name: String,
+    },
+    /// Cross-platform in-app confirmation modal before moving or copying attachment files.
+    ConfirmMoveAttachments {
+        keys: Vec<String>,
+        target_dir: String,
+        is_copy: bool,
+        summary: String,
+    },
+    /// Cross-platform in-app confirmation modal before converting linked files to stored files.
+    ConfirmConvertToStored {
+        keys: Vec<String>,
+        summary: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -1033,11 +1050,11 @@ impl Default for PersistedPrefs {
 pub fn default_universal_picker_hotkey() -> String {
     #[cfg(target_os = "macos")]
     {
-        "Cmd+Shift+C".into()
+        "Cmd+Shift+Y".into()
     }
     #[cfg(not(target_os = "macos"))]
     {
-        "Ctrl+Shift+C".into()
+        "Ctrl+Alt+K".into()
     }
 }
 

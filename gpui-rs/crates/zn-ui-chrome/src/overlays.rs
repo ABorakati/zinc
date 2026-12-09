@@ -149,6 +149,7 @@ pub struct OverlayHostView {
     plugin_dialog_toggles: HashMap<String, bool>,
     plugin_dialog_sliders: HashMap<String, f32>,
     confirm_uninstall_plugin: Option<String>,
+    force_split_plugin_picker: bool,
     #[cfg(not(target_arch = "wasm32"))]
     plugin_install: Option<PluginInstallPrompt>,
     /// The popup menu's scroll position (a long menu scrolls inside the window).
@@ -325,6 +326,13 @@ impl OverlayHostView {
                             });
                             this.needs_input_focus = true;
                         }
+                        Some(ActiveDialog::RenameAttachmentFile { current_name, .. }) => {
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("New file name", cx);
+                                inp.set_text(current_name, cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
                         Some(ActiveDialog::DuplicateMerge) => {
                             this.selected_dup_group = 0;
                             this.selected_dup_master = dup_first_master;
@@ -496,6 +504,7 @@ impl OverlayHostView {
             plugin_dialog_toggles: HashMap::new(),
             plugin_dialog_sliders: HashMap::new(),
             confirm_uninstall_plugin: None,
+            force_split_plugin_picker: false,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_install: None,
             menu_scroll: gpui::ScrollHandle::new(),
@@ -524,6 +533,14 @@ impl OverlayHostView {
         self
     }
 
+    /// Force separate `.znplugin`/`.zip` file and folder browse buttons in the Plugin Manager
+    /// dialog (used automatically when `!cx.can_select_mixed_files_and_dirs()` on Windows/Linux,
+    /// and exposed for headless GPUI parity tests).
+    pub fn with_split_plugin_picker(mut self, enabled: bool) -> Self {
+        self.force_split_plugin_picker = enabled;
+        self
+    }
+
     pub(crate) fn close_dialog(&mut self, cx: &mut Context<Self>) {
         self.confirm_uninstall_plugin = None;
         self.state.update(cx, |st, cx| {
@@ -540,14 +557,17 @@ impl OverlayHostView {
         });
     }
 
-    fn browse_install_plugin(&mut self, cx: &mut Context<Self>) {
+    fn browse_install_plugin(&mut self, files: bool, directories: bool, cx: &mut Context<Self>) {
+        let prompt = match (files, directories) {
+            (true, false) => "Select a Zinc plugin package (.znplugin, .zip)",
+            (false, true) => "Select a Zinc plugin folder",
+            _ => "Select a Zinc plugin package (.znplugin, .zip) or plugin folder",
+        };
         let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
+            files,
+            directories,
             multiple: false,
-            prompt: Some(
-                "Select a Zinc plugin package (.znplugin, .zip) or plugin folder".into(),
-            ),
+            prompt: Some(prompt.into()),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -810,6 +830,18 @@ impl OverlayHostView {
                     st.open_dialog = None;
                     if !text.is_empty() && text != name {
                         st.rename_collection_section(&name, &text, cx);
+                    } else {
+                        cx.notify();
+                    }
+                });
+            }
+            Some(ActiveDialog::RenameAttachmentFile { keys, current_name }) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    if text.is_empty() {
+                        st.toast("Rename cancelled", None, ToastKind::Info, cx);
+                    } else if text != current_name {
+                        st.execute_rename_attachment_file(keys, text, cx);
                     } else {
                         cx.notify();
                     }
@@ -1577,7 +1609,11 @@ impl OverlayHostView {
             ActiveDialog::TagColorPicker { .. } => 360.,
             ActiveDialog::CustomizeCards => 400.,
             ActiveDialog::MergeTag { .. } => 430.,
-            ActiveDialog::NewItem { .. } | ActiveDialog::AddByIdentifier => 440.,
+            ActiveDialog::NewItem { .. }
+            | ActiveDialog::AddByIdentifier
+            | ActiveDialog::RenameAttachmentFile { .. }
+            | ActiveDialog::ConfirmMoveAttachments { .. }
+            | ActiveDialog::ConfirmConvertToStored { .. } => 440.,
             ActiveDialog::ImportFile
             | ActiveDialog::ExportLibrary { .. }
             | ActiveDialog::CollectionStylePicker { .. } => 480.,
@@ -1835,6 +1871,65 @@ impl OverlayHostView {
             ActiveDialog::ReferenceUpdates => {
                 self.render_reference_update_dialog(theme, cx)
             }
+            ActiveDialog::RenameAttachmentFile { .. } => div()
+                .debug_selector(|| "dialog-rename-attachment-file".into())
+                .w_full()
+                .child(self.render_input_dialog(
+                    "Rename Attachment File",
+                    Some("Enter a new file name for this attachment."),
+                    "Rename",
+                    theme,
+                    cx,
+                ))
+                .into_any_element(),
+            ActiveDialog::ConfirmMoveAttachments {
+                keys,
+                target_dir,
+                is_copy,
+                summary,
+            } => {
+                let keys = keys.clone();
+                let target_dir = target_dir.clone();
+                let is_copy = *is_copy;
+                let title = if is_copy { "Copy Files" } else { "Move Files" };
+                let confirm_label = if is_copy { "Copy" } else { "Move" };
+                self.render_attachment_confirm_dialog(
+                    "dialog-confirm-move-attachments",
+                    title,
+                    summary.clone(),
+                    confirm_label,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        let keys = keys.clone();
+                        let target_dir = target_dir.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.open_dialog = None;
+                            st.execute_move_attachment_files(keys, target_dir, is_copy, cx);
+                        });
+                    }),
+                    cx,
+                )
+                .into_any_element()
+            }
+            ActiveDialog::ConfirmConvertToStored { keys, summary } => {
+                let keys = keys.clone();
+                self.render_attachment_confirm_dialog(
+                    "dialog-confirm-convert-to-stored",
+                    "Convert Linked Files to Stored Files",
+                    summary.clone(),
+                    "Convert",
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        let keys = keys.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.open_dialog = None;
+                            st.execute_convert_attachments_to_stored(keys, cx);
+                        });
+                    }),
+                    cx,
+                )
+                .into_any_element()
+            }
         };
 
         div()
@@ -1913,6 +2008,7 @@ impl OverlayHostView {
                         30.,
                         theme,
                     )
+                    .debug_selector(|| "dialog-cancel-btn".into())
                     .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
                 )
                 .child(
@@ -1924,6 +2020,7 @@ impl OverlayHostView {
                         30.,
                         theme,
                     )
+                    .debug_selector(|| "dialog-confirm-btn".into())
                     .on_click(cx.listener(|this, _, _, cx| this.submit_active_dialog(cx))),
                 ),
         );
@@ -2214,6 +2311,58 @@ impl OverlayHostView {
                             30.,
                             theme,
                         )
+                        .on_click(on_confirm),
+                    ),
+            )
+    }
+
+    fn render_attachment_confirm_dialog(
+        &self,
+        selector: &'static str,
+        title: &str,
+        body: String,
+        confirm_label: &str,
+        theme: &ThemeTokens,
+        on_confirm: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .debug_selector(move || selector.to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title(title, theme))
+            .child(dialog_description(&body, theme))
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "dialog-attachment-cancel",
+                            "Cancel",
+                            None,
+                            ButtonVariant::Outline,
+                            30.,
+                            theme,
+                        )
+                        .debug_selector(|| "dialog-attachment-cancel-btn".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    )
+                    .child(
+                        button(
+                            "dialog-attachment-confirm",
+                            confirm_label.to_owned(),
+                            None,
+                            ButtonVariant::Primary,
+                            30.,
+                            theme,
+                        )
+                        .debug_selector(|| "dialog-attachment-confirm-btn".into())
                         .on_click(on_confirm),
                     ),
             )
@@ -4718,7 +4867,57 @@ impl OverlayHostView {
             .max_h(px(340.))
             .overflow_y_scroll();
 
+        let split_picker = !cx.can_select_mixed_files_and_dirs() || self.force_split_plugin_picker;
+
         if plugins.is_empty() {
+            let empty_actions = if split_picker {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "dialog-plugins-empty-install-file",
+                            "Choose .znplugin / .zip…",
+                            Some("plus"),
+                            ButtonVariant::Outline,
+                            28.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.browse_install_plugin(true, false, cx);
+                        })),
+                    )
+                    .child(
+                        button(
+                            "dialog-plugins-empty-install-folder",
+                            "Choose Folder…",
+                            Some("folder-open"),
+                            ButtonVariant::Outline,
+                            28.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.browse_install_plugin(false, true, cx);
+                        })),
+                    )
+                    .into_any_element()
+            } else {
+                button(
+                    "dialog-plugins-empty-install",
+                    "Install Plugin…",
+                    Some("plus"),
+                    ButtonVariant::Outline,
+                    28.,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.browse_install_plugin(true, true, cx);
+                }))
+                .into_any_element()
+            };
             list = list.child(
                 div()
                     .flex()
@@ -4745,17 +4944,7 @@ impl OverlayHostView {
                             .text_color(theme.muted_foreground)
                             .child("Install a plugin package (.znplugin, .zip) or folder to extend Zinc."),
                     )
-                    .child(
-                        button(
-                            "dialog-plugins-empty-install",
-                            "Install Plugin…",
-                            Some("plus"),
-                            ButtonVariant::Outline,
-                            28.,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.browse_install_plugin(cx))),
-                    ),
+                    .child(empty_actions),
             );
         } else {
             for (idx, plugin) in plugins.iter().enumerate() {
@@ -4997,7 +5186,42 @@ impl OverlayHostView {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .child(
+                    .child(if split_picker {
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                button(
+                                    "dialog-plugins-install-file",
+                                    "Choose .znplugin / .zip…",
+                                    Some("plus"),
+                                    ButtonVariant::Outline,
+                                    30.,
+                                    theme,
+                                )
+                                .debug_selector(|| "install-plugin-browse-file".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.browse_install_plugin(true, false, cx);
+                                })),
+                            )
+                            .child(
+                                button(
+                                    "dialog-plugins-install-folder",
+                                    "Choose Folder…",
+                                    Some("folder-open"),
+                                    ButtonVariant::Outline,
+                                    30.,
+                                    theme,
+                                )
+                                .debug_selector(|| "install-plugin-browse-folder".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.browse_install_plugin(false, true, cx);
+                                })),
+                            )
+                            .into_any_element()
+                    } else {
                         button(
                             "dialog-plugins-install",
                             "Install Plugin…",
@@ -5006,8 +5230,12 @@ impl OverlayHostView {
                             30.,
                             theme,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.browse_install_plugin(cx))),
-                    )
+                        .debug_selector(|| "install-plugin-browse-mixed".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.browse_install_plugin(true, true, cx);
+                        }))
+                        .into_any_element()
+                    })
                     .child(
                         button(
                             "dialog-plugins-done",
@@ -6323,7 +6551,7 @@ impl OverlayHostView {
                                 theme,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Err(err) = open_browser_url(&href) {
+                                if let Err(err) = open_browser_url(&href, cx) {
                                     this.state.update(cx, |st, cx| {
                                         st.toast(
                                             "Could not open page",
@@ -6600,7 +6828,7 @@ impl OverlayHostView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(ref href) = url {
                             if mj_is_safe_http_url(href) {
-                                let _ = open_browser_url(href);
+                                let _ = open_browser_url(href, cx);
                             } else {
                                 this.state.update(cx, |st, cx| {
                                     st.toast(
@@ -6742,7 +6970,7 @@ impl OverlayHostView {
                                             theme,
                                         )
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            match open_browser_url(ZOTERO_OAUTH_KEY_URL) {
+                                            match open_browser_url(ZOTERO_OAUTH_KEY_URL, cx) {
                                                 Ok(()) => {
                                                     let fh = this.dialog_input.read(cx).focus_handle(cx);
                                                     window.focus(&fh, cx);
@@ -7451,6 +7679,21 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         }
         ActiveDialog::ReferenceUpdates => "reference-updates".into(),
         ActiveDialog::DocumentScanner => "document-scanner".into(),
+        ActiveDialog::RenameAttachmentFile { keys, current_name } => {
+            format!("rename-attachment-file:{}:{current_name}", keys.join(","))
+        }
+        ActiveDialog::ConfirmMoveAttachments {
+            keys,
+            target_dir,
+            is_copy,
+            ..
+        } => format!(
+            "confirm-move-attachments:{}:{is_copy}:{target_dir}",
+            keys.join(",")
+        ),
+        ActiveDialog::ConfirmConvertToStored { keys, .. } => {
+            format!("confirm-convert-to-stored:{}", keys.join(","))
+        }
     }
 }
 
@@ -7487,7 +7730,7 @@ fn mendeley_location_hint() -> &'static str {
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        "~/.local/share/data/Mendeley Ltd/Mendeley Desktop/*.sqlite"
+        "~/.local/share/data/Mendeley Ltd./Mendeley Desktop/*.sqlite"
     }
 }
 
@@ -7686,42 +7929,29 @@ fn resolve_import_path(raw: &str, format: &str) -> String {
     }
 }
 
-fn open_browser_url(url: &str) -> Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("Empty URL".into());
-    }
+fn open_browser_url(url: &str, cx: &gpui::App) -> Result<(), String> {
+    let valid = zn_ui_theme::platform::validate_external_url(url)?;
     #[cfg(target_arch = "wasm32")]
     {
-        zn_ui_theme::platform::open_external_url(trimmed)
+        cx.open_url(valid);
+        Ok(())
     }
     #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = cx;
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", valid])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
     {
-        std::process::Command::new("open")
-            .arg(trimmed)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(all(
-        not(target_arch = "wasm32"),
-        not(target_os = "windows"),
-        not(target_os = "macos")
-    ))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(trimmed)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let _ = cx;
+        zn_ui_theme::platform::open_external_url(valid)
     }
 }
 

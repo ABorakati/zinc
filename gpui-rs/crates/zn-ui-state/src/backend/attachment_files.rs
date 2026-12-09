@@ -7,14 +7,13 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::path::Path;
-    use std::process::{Command, Stdio};
 
     use gpui::SharedString;
 
     use super::{AttachmentFilesJob, AttachmentFilesOutcome};
 
     use gpui::{AsyncApp, Context, WeakEntity};
-    use zn_base::error::{CoreError, CoreResult};
+    use zn_base::error::CoreResult;
     use zn_db::db::libraries::USER_LIBRARY;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_db::files::storage::{
@@ -22,11 +21,11 @@ mod native {
         read_config, set_base_dir, set_storage, storage_view, storage_view_with, zotero_base_pref,
     };
     use zn_db::files::zotmoov::{
-        AttachNewestRequest, OrganizeAction, OrganizeRequest, attach_newest, plan_organize,
-        run_organize, run_rename,
+        AttachNewestRequest, MovePlan, OrganizeAction, OrganizeRequest, attach_newest,
+        plan_organize, run_organize, run_rename,
     };
 
-    use crate::types::ToastKind;
+    use crate::types::{ActiveDialog, ToastKind};
 
     use super::super::AppState;
 
@@ -112,45 +111,37 @@ mod native {
         }
     }
 
-    /// A yes/no question listing what is about to change. `false` when it failed.
-    fn confirm_move(title: &str, message: &str) -> bool {
-        if !cfg!(target_os = "windows") {
-            return false;
+    /// Build the human-readable confirmation summary shown in the cross-platform
+    /// GPUI modal before moving, copying, or converting attachment files.
+    fn format_organize_confirm_summary(action: OrganizeAction, plan: &MovePlan) -> String {
+        let mut message = match action {
+            OrganizeAction::Copy => format!(
+                "Copy {} ({}) to {}",
+                files_label(plan.count),
+                human_bytes(plan.total_bytes),
+                plan.target.dir
+            ),
+            OrganizeAction::Move => format!(
+                "Move {} ({}) to {}",
+                files_label(plan.count),
+                human_bytes(plan.total_bytes),
+                plan.target.dir
+            ),
+            OrganizeAction::ToStored => format!(
+                "Convert {} ({}) to stored files in {}",
+                files_label(plan.count),
+                human_bytes(plan.total_bytes),
+                plan.target.dir
+            ),
+        };
+        if !plan.skipped.is_empty() {
+            message.push_str(&format!(
+                "\n{} skipped: {}",
+                plan.skipped.len(),
+                plan.skipped[0].reason
+            ));
         }
-        let message = message.replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             [System.Windows.Forms.MessageBox]::Show('{message}', '{title}', 'OKCancel', 'Question')"
-        );
-        powershell(&script).as_deref() == Some("OK")
-    }
-
-    /// Ask for a new file name, starting from `current`. `None` when cancelled.
-    fn prompt_for_name(current: &str) -> Option<String> {
-        if !cfg!(target_os = "windows") {
-            return None;
-        }
-        let current = current.replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName Microsoft.VisualBasic; \
-             [Microsoft.VisualBasic.Interaction]::InputBox('New file name', 'Rename File', '{current}')"
-        );
-        powershell(&script).filter(|s| !s.trim().is_empty())
-    }
-
-    /// Run one PowerShell script and return its trimmed output.
-    fn powershell(script: &str) -> Option<String> {
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        message
     }
 
     fn open_file_folder(path: &str) -> Result<(), String> {
@@ -175,11 +166,7 @@ mod native {
         Ok(summary)
     }
 
-    fn job_organize(
-        db_path: String,
-        req: OrganizeRequest,
-        confirm: bool,
-    ) -> CoreResult<FilesSummary> {
+    fn job_organize(db_path: String, req: OrganizeRequest) -> CoreResult<FilesSummary> {
         let db = RusqliteBackend::open_existing(&db_path)?;
         let plan = plan_organize(&db, Some(&db_path), None, &req)?;
         if plan.items.is_empty() {
@@ -188,30 +175,6 @@ mod native {
                 online_only: plan.online_only,
                 ..Default::default()
             });
-        }
-        if confirm {
-            let verb = if req.action == OrganizeAction::Copy {
-                "Copy"
-            } else {
-                "Move"
-            };
-            let mut message = format!(
-                "{verb} {} ({}) to\n{}\n\n",
-                files_label(plan.count),
-                human_bytes(plan.total_bytes),
-                plan.target.dir
-            );
-            if !plan.skipped.is_empty() {
-                message.push_str(&format!(
-                    "{} skipped: {}\n",
-                    plan.skipped.len(),
-                    plan.skipped[0].reason
-                ));
-            }
-            message.push_str("\nContinue?");
-            if !confirm_move(&format!("{verb} files"), &message) {
-                return Err(CoreError::http(400, "the file action was cancelled"));
-            }
         }
         let report = run_organize(&db, Some(&db_path), None, &req)?;
         Ok(FilesSummary::from_report(
@@ -571,39 +534,105 @@ mod native {
             );
         }
 
-        /// "Rename File…": ask for a new name, then rename one file in place.
+        /// "Rename File…": open the cross-platform in-app modal to ask for a new name.
         pub fn rename_attachment_file(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
             if !self.guard_writable(cx) {
+                return;
+            }
+            if self.attachment_db_file().is_none() {
+                self.toast("Open a library to rename files", None, ToastKind::Error, cx);
+                return;
+            }
+            let current_name = self
+                .attachment_current_path(&keys)
+                .unwrap_or_else(|| "file".to_owned());
+            self.open_dialog = Some(ActiveDialog::RenameAttachmentFile { keys, current_name });
+            cx.notify();
+        }
+
+        /// Execute a confirmed rename of one attachment file in place (called by the GPUI modal).
+        pub fn execute_rename_attachment_file(
+            &mut self,
+            keys: Vec<String>,
+            new_name: String,
+            cx: &mut Context<Self>,
+        ) {
+            if !self.guard_writable(cx) {
+                return;
+            }
+            let trimmed = new_name.trim().to_owned();
+            if trimmed.is_empty() {
+                self.toast("Rename cancelled", None, ToastKind::Info, cx);
                 return;
             }
             let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
                 self.toast("Open a library to rename files", None, ToastKind::Error, cx);
                 return;
             };
-            let current = self
-                .attachment_current_path(&keys)
-                .unwrap_or_else(|| "file".to_owned());
-            let ask = cx
-                .background_executor()
-                .spawn(async move { prompt_for_name(&current) });
-            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let name = ask.await;
-                let _ = this.update(cx, |state, cx| {
-                    let Some(name) = name else {
-                        state.toast("Rename cancelled", None, ToastKind::Info, cx);
-                        return;
-                    };
-                    state.run_attachment_job(
-                        "Renamed files".to_owned(),
-                        move || job_rename(db_path, keys, Some(name)),
-                        cx,
-                    );
-                });
-            })
-            .detach();
+            self.run_attachment_job(
+                "Renamed files".to_owned(),
+                move || job_rename(db_path, keys, Some(trimmed)),
+                cx,
+            );
         }
 
-        /// "Move Files to Folder…" (or "Copy Files to Folder…"): confirm, then act.
+        fn open_move_confirm_dialog(
+            &mut self,
+            keys: Vec<String>,
+            copy: bool,
+            dir: String,
+            cx: &mut Context<Self>,
+        ) {
+            let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
+                self.toast("Open a library to move files", None, ToastKind::Error, cx);
+                return;
+            };
+            let action = if copy {
+                OrganizeAction::Copy
+            } else {
+                OrganizeAction::Move
+            };
+            let request = OrganizeRequest {
+                action,
+                keys: keys.clone(),
+                dir: Some(dir),
+                collection_key: None,
+            };
+            let title = if copy { "Copied files" } else { "Moved files" };
+            match plan_organize(&*self.db, Some(&db_path), None, &request) {
+                Ok(plan) => {
+                    if plan.items.is_empty() {
+                        let summary = FilesSummary {
+                            skipped: plan.skipped.iter().map(|s| s.reason.clone()).collect(),
+                            online_only: plan.online_only,
+                            ..Default::default()
+                        };
+                        let notes = summary.notes();
+                        let reason = if notes.is_empty() {
+                            "nothing to do".to_owned()
+                        } else {
+                            notes.join(" ")
+                        };
+                        self.toast(title, Some(reason), ToastKind::Info, cx);
+                        return;
+                    }
+                    let summary = format_organize_confirm_summary(action, &plan);
+                    self.open_dialog = Some(ActiveDialog::ConfirmMoveAttachments {
+                        keys,
+                        target_dir: plan.target.dir,
+                        is_copy: copy,
+                        summary,
+                    });
+                    cx.notify();
+                }
+                Err(e) => {
+                    self.toast(title, Some(e.to_string()), ToastKind::Error, cx);
+                }
+            }
+        }
+
+        /// "Move Files to Folder…" (or "Copy Files to Folder…"): choose folder if needed, then
+        /// open the cross-platform in-app confirmation modal.
         pub fn move_attachment_files(
             &mut self,
             keys: Vec<String>,
@@ -614,41 +643,33 @@ mod native {
             if !self.guard_writable(cx) {
                 return;
             }
-            let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
+            if self.attachment_db_file().is_none() {
                 self.toast("Open a library to move files", None, ToastKind::Error, cx);
                 return;
-            };
-            let start = dir.clone().or_else(|| self.attachment_storage().dir);
-            let asking = if dir.is_some() {
-                None
-            } else {
-                Some(
-                    cx.prompt_for_paths(gpui::PathPromptOptions {
-                        files: false,
-                        directories: true,
-                        multiple: false,
-                        prompt: Some(SharedString::from(
-                            start
-                                .as_deref()
-                                .map(|d| format!("Choose the folder for the files (now {d})"))
-                                .unwrap_or_else(|| "Choose the folder for the files".to_owned()),
-                        )),
-                    }),
-                )
-            };
+            }
+            if let Some(target_dir) = dir {
+                self.open_move_confirm_dialog(keys, copy, target_dir, cx);
+                return;
+            }
+            let start = self.attachment_storage().dir;
+            let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some(SharedString::from(
+                    start
+                        .as_deref()
+                        .map(|d| format!("Choose the folder for the files (now {d})"))
+                        .unwrap_or_else(|| "Choose the folder for the files".to_owned()),
+                )),
+            });
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let chosen = match dir {
-                    Some(dir) => Some(dir),
-                    None => match asking {
-                        Some(rx) => match rx.await {
-                            Ok(Ok(Some(paths))) => paths
-                                .into_iter()
-                                .next()
-                                .map(|p| p.to_string_lossy().into_owned()),
-                            _ => None,
-                        },
-                        None => None,
-                    },
+                let chosen = match rx.await {
+                    Ok(Ok(Some(paths))) => paths
+                        .into_iter()
+                        .next()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    _ => None,
                 };
                 let _ = this.update(cx, |state, cx| {
                     let Some(dir) = chosen else {
@@ -660,32 +681,101 @@ mod native {
                         );
                         return;
                     };
-                    let request = OrganizeRequest {
-                        action: if copy {
-                            OrganizeAction::Copy
-                        } else {
-                            OrganizeAction::Move
-                        },
-                        keys,
-                        dir: Some(dir),
-                        collection_key: None,
-                    };
-                    state.run_attachment_job(
-                        if copy {
-                            "Copied files".into()
-                        } else {
-                            "Moved files".into()
-                        },
-                        move || job_organize(db_path, request, true),
-                        cx,
-                    );
+                    state.open_move_confirm_dialog(keys, copy, dir, cx);
                 });
             })
             .detach();
         }
 
-        /// "Convert Linked Files to Stored Files": copy them into the library's own storage.
+        /// Execute a confirmed move or copy of attachment files (called by the GPUI modal).
+        pub fn execute_move_attachment_files(
+            &mut self,
+            keys: Vec<String>,
+            target_dir: String,
+            is_copy: bool,
+            cx: &mut Context<Self>,
+        ) {
+            if !self.guard_writable(cx) {
+                return;
+            }
+            let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
+                self.toast("Open a library to move files", None, ToastKind::Error, cx);
+                return;
+            };
+            let request = OrganizeRequest {
+                action: if is_copy {
+                    OrganizeAction::Copy
+                } else {
+                    OrganizeAction::Move
+                },
+                keys,
+                dir: Some(target_dir),
+                collection_key: None,
+            };
+            self.run_attachment_job(
+                if is_copy {
+                    "Copied files".into()
+                } else {
+                    "Moved files".into()
+                },
+                move || job_organize(db_path, request),
+                cx,
+            );
+        }
+
+        /// "Convert Linked Files to Stored Files": plan and open the cross-platform confirmation modal.
         pub fn convert_attachments_to_stored(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
+            if !self.guard_writable(cx) {
+                return;
+            }
+            let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
+                self.toast(
+                    "Open a library to convert files",
+                    None,
+                    ToastKind::Error,
+                    cx,
+                );
+                return;
+            };
+            let request = OrganizeRequest {
+                action: OrganizeAction::ToStored,
+                keys: keys.clone(),
+                dir: None,
+                collection_key: None,
+            };
+            match plan_organize(&*self.db, Some(&db_path), None, &request) {
+                Ok(plan) => {
+                    if plan.items.is_empty() {
+                        let summary = FilesSummary {
+                            skipped: plan.skipped.iter().map(|s| s.reason.clone()).collect(),
+                            online_only: plan.online_only,
+                            ..Default::default()
+                        };
+                        let notes = summary.notes();
+                        let reason = if notes.is_empty() {
+                            "nothing to do".to_owned()
+                        } else {
+                            notes.join(" ")
+                        };
+                        self.toast("Converted files", Some(reason), ToastKind::Info, cx);
+                        return;
+                    }
+                    let summary = format_organize_confirm_summary(OrganizeAction::ToStored, &plan);
+                    self.open_dialog = Some(ActiveDialog::ConfirmConvertToStored { keys, summary });
+                    cx.notify();
+                }
+                Err(e) => {
+                    self.toast("Converted files", Some(e.to_string()), ToastKind::Error, cx);
+                }
+            }
+        }
+
+        /// Execute a confirmed conversion of linked files to stored files (called by the GPUI modal).
+        pub fn execute_convert_attachments_to_stored(
+            &mut self,
+            keys: Vec<String>,
+            cx: &mut Context<Self>,
+        ) {
             if !self.guard_writable(cx) {
                 return;
             }
@@ -706,7 +796,7 @@ mod native {
             };
             self.run_attachment_job(
                 "Converted files".to_owned(),
-                move || job_organize(db_path, request, true),
+                move || job_organize(db_path, request),
                 cx,
             );
         }
@@ -846,7 +936,6 @@ mod native {
                     dir,
                     collection_key,
                 },
-                false,
             )?,
             AttachmentFilesJob::ToStored {
                 keys,
@@ -859,7 +948,6 @@ mod native {
                     dir: None,
                     collection_key,
                 },
-                false,
             )?,
             AttachmentFilesJob::AttachNewest { parent_keys } => {
                 job_attach_newest(db_path.to_owned(), parent_keys)?
@@ -917,3 +1005,193 @@ pub struct AttachmentFilesOutcome {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{attachment_files_job, attachment_files_writable, attachment_storage_view};
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use zn_base::traits::{SqlBackend as _, SqlValue};
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use zn_db::files::zotmoov::{OrganizeAction, OrganizeRequest, plan_organize};
+
+    use super::{AttachmentFilesJob, attachment_files_job};
+
+    fn make_temp_library(label: &str) -> (std::path::PathBuf, String) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "zinc-att-parity-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        let db_path = dir.join("library.sqlite");
+        let db_str = db_path.to_string_lossy().into_owned();
+        let db = RusqliteBackend::open_library(&db_str).expect("create temp sqlite db");
+        let parent_json = serde_json::json!({
+            "key": "PAR00001",
+            "itemType": "journalArticle",
+            "title": "Cross-platform attachment dialogs",
+            "creators": [{"creatorType": "author", "firstName": "Grace", "lastName": "Hopper"}],
+            "date": "2026-01-01"
+        });
+        db.execute(
+            "INSERT INTO items(key, item_type, title, creators_summary, year, data, date_added, date_modified)
+             VALUES('PAR00001', 'journalArticle', 'Cross-platform attachment dialogs', 'Hopper', 2026, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            &[SqlValue::Text(parent_json.to_string())],
+        )
+        .expect("insert parent item");
+        (dir, db_str)
+    }
+
+    fn seed_stored_attachment(dir: &Path, db_str: &str, key: &str, name: &str) -> std::path::PathBuf {
+        let storage_dir = dir.join("storage").join(key);
+        fs::create_dir_all(&storage_dir).expect("create storage dir");
+        let file_path = storage_dir.join(name);
+        fs::write(&file_path, b"%PDF-1.4 parity test payload").expect("write pdf");
+        let db = RusqliteBackend::open_existing(db_str).expect("reopen db");
+        let att_json = serde_json::json!({
+            "key": key,
+            "itemType": "attachment",
+            "linkMode": "imported_file",
+            "title": name
+        });
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified, library_id)
+             VALUES(?, 'attachment', 'PAR00001', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1)",
+            &[
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(name.to_owned()),
+                SqlValue::Text(att_json.to_string()),
+            ],
+        )
+        .expect("insert attachment item");
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path)
+             VALUES(?, 'imported_file', 'application/pdf', ?)",
+            &[
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(file_path.to_string_lossy().into_owned()),
+            ],
+        )
+        .expect("insert attachment row");
+        file_path
+    }
+
+    #[test]
+    fn rename_move_and_convert_work_cross_platform_without_os_shell_dialogs() {
+        let (dir, db_str) = make_temp_library("ops");
+        let orig = seed_stored_attachment(&dir, &db_str, "ATT00001", "draft.pdf");
+
+        // 1. Custom rename (previously blocked on non-Windows by PowerShell InputBox).
+        let renamed_outcome = attachment_files_job(
+            &db_str,
+            AttachmentFilesJob::Rename {
+                keys: vec!["PAR00001".to_owned()],
+                new_name: Some("Hopper-2026-final.pdf".to_owned()),
+            },
+        )
+        .expect("cross-platform rename must succeed");
+        assert_eq!(renamed_outcome.done, 1);
+        let renamed_path = orig.with_file_name("Hopper-2026-final.pdf");
+        assert!(renamed_path.exists());
+        assert!(!orig.exists());
+
+        // 2. Plan & move to linked folder (previously blocked on non-Windows by PowerShell MessageBox).
+        let linked_dir = dir.join("linked");
+        fs::create_dir_all(&linked_dir).expect("create linked dir");
+        let db = RusqliteBackend::open_existing(&db_str).expect("open db for plan");
+        let move_req = OrganizeRequest {
+            action: OrganizeAction::Move,
+            keys: vec!["PAR00001".to_owned()],
+            dir: Some(linked_dir.to_string_lossy().into_owned()),
+            collection_key: None,
+        };
+        let move_plan = plan_organize(&db, Some(&db_str), None, &move_req).expect("plan move");
+        assert_eq!(move_plan.count, 1);
+
+        let move_outcome = attachment_files_job(
+            &db_str,
+            AttachmentFilesJob::Move {
+                keys: vec!["PAR00001".to_owned()],
+                copy: false,
+                dir: Some(linked_dir.to_string_lossy().into_owned()),
+                collection_key: None,
+            },
+        )
+        .expect("cross-platform move must succeed");
+        assert_eq!(move_outcome.done, 1);
+        assert!(linked_dir.join("Hopper-2026-final.pdf").exists());
+        assert!(!renamed_path.exists());
+
+        // 3. Convert linked file back to stored file.
+        let convert_outcome = attachment_files_job(
+            &db_str,
+            AttachmentFilesJob::ToStored {
+                keys: vec!["PAR00001".to_owned()],
+                collection_key: None,
+            },
+        )
+        .expect("cross-platform convert to stored must succeed");
+        assert_eq!(convert_outcome.done, 1);
+        assert!(!linked_dir.join("Hopper-2026-final.pdf").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_stubs {
+    use gpui::Context;
+
+    use crate::types::ToastKind;
+
+    use super::super::AppState;
+
+    impl AppState {
+        pub fn execute_rename_attachment_file(
+            &mut self,
+            _keys: Vec<String>,
+            _new_name: String,
+            cx: &mut Context<Self>,
+        ) {
+            self.toast(
+                "Renaming local files is not available in the browser",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+        }
+
+        pub fn execute_move_attachment_files(
+            &mut self,
+            _keys: Vec<String>,
+            _target_dir: String,
+            _is_copy: bool,
+            cx: &mut Context<Self>,
+        ) {
+            self.toast(
+                "Moving local files is not available in the browser",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+        }
+
+        pub fn execute_convert_attachments_to_stored(
+            &mut self,
+            _keys: Vec<String>,
+            cx: &mut Context<Self>,
+        ) {
+            self.toast(
+                "Converting local files is not available in the browser",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+        }
+    }
+}

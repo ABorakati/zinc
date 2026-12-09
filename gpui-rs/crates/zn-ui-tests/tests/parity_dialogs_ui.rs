@@ -1,0 +1,327 @@
+//! Headless GPUI UI parity tests for cross-platform ZotMoov attachment modals
+//! (Rename Attachment File, Move/Copy Confirmation, Convert to Stored Confirmation)
+//! and split Install Plugin file/folder browse controls on Windows & Linux.
+//!
+//! All tests use isolated throwaway temp libraries (`TempLibraryFixture`) and
+//! `EnvIsolationGuard` so `data/library.sqlite` and real user prefs are never touched.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use gpui::{
+    AppContext as _, Entity, IntoElement, Modifiers, TestAppContext, VisualTestContext, point, px,
+    size,
+};
+use zn_base::traits::{SqlBackend as _, SqlValue};
+use zn_ui_chrome::OverlayHostView;
+use zn_ui_state::{ActiveDialog, AppState, MenuAction};
+use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_ui_theme::bind_text_input_keys;
+
+const PARENT: &str = "PARITY01";
+const ATT: &str = "PARATT01";
+
+fn seed_parent_and_attachment(fixture: &TempLibraryFixture, file_name: &str) -> PathBuf {
+    let storage_dir = fixture
+        .db_path
+        .parent()
+        .expect("library folder")
+        .join("storage")
+        .join(ATT);
+    fs::create_dir_all(&storage_dir).expect("create storage dir");
+    let file_path = storage_dir.join(file_name);
+    fs::write(&file_path, b"%PDF-1.4 parity modal test").expect("write attachment pdf");
+
+    let db = fixture.open_db().expect("open fixture db");
+    let parent_json = serde_json::json!({
+        "key": PARENT,
+        "itemType": "journalArticle",
+        "title": "Cross-Platform Reference Parity",
+        "creators": [{"creatorType": "author", "firstName": "Ada", "lastName": "Lovelace"}],
+        "date": "2026-04-01"
+    });
+    db.execute(
+        "INSERT INTO items(key, item_type, title, creators_summary, year, data, date_added, date_modified)
+         VALUES(?, 'journalArticle', 'Cross-Platform Reference Parity', 'Lovelace', 2026, ?, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+        &[
+            SqlValue::Text(PARENT.to_owned()),
+            SqlValue::Text(parent_json.to_string()),
+        ],
+    )
+    .expect("insert parent item");
+
+    let att_json = serde_json::json!({
+        "key": ATT,
+        "itemType": "attachment",
+        "linkMode": "imported_file",
+        "title": file_name
+    });
+    db.execute(
+        "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified, library_id)
+         VALUES(?, 'attachment', ?, ?, ?, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z', 1)",
+        &[
+            SqlValue::Text(ATT.to_owned()),
+            SqlValue::Text(PARENT.to_owned()),
+            SqlValue::Text(file_name.to_owned()),
+            SqlValue::Text(att_json.to_string()),
+        ],
+    )
+    .expect("insert attachment item");
+    db.execute(
+        "INSERT INTO attachments(item_key, link_mode, content_type, path)
+         VALUES(?, 'imported_file', 'application/pdf', ?)",
+        &[
+            SqlValue::Text(ATT.to_owned()),
+            SqlValue::Text(file_path.to_string_lossy().into_owned()),
+        ],
+    )
+    .expect("insert attachment row");
+
+    file_path
+}
+
+fn attachment_row(fixture: &TempLibraryFixture, key: &str) -> (String, String) {
+    let db = fixture.open_db().expect("open fixture db");
+    let rows = db
+        .query_rows(
+            "SELECT link_mode, path FROM attachments WHERE item_key = ?",
+            &[SqlValue::Text(key.to_owned())],
+        )
+        .expect("query attachment row");
+    let row = rows.first().expect("attachment row must exist");
+    (
+        row.get_str("link_mode").unwrap_or("").to_owned(),
+        row.get_str("path").unwrap_or("").to_owned(),
+    )
+}
+
+fn open_state_with_fixture(
+    cx: &mut TestAppContext,
+    fixture: &TempLibraryFixture,
+) -> (Entity<AppState>, EnvIsolationGuard) {
+    let env = EnvIsolationGuard::enter(Some(fixture));
+    let app_state = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open temp library");
+    cx.update(|cx| {
+        bind_text_input_keys(cx);
+        cx.set_global(app_state.build_theme_tokens());
+    });
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    cx.run_until_parked();
+    (state, env)
+}
+
+fn draw_view<V: gpui::Render + 'static>(
+    vcx: &mut VisualTestContext,
+    view: &Entity<V>,
+    w: f32,
+    h: f32,
+) {
+    let v = view.clone();
+    vcx.draw(point(px(0.), px(0.)), size(px(w), px(h)), move |_, _| {
+        v.into_element()
+    });
+    vcx.run_until_parked();
+}
+
+fn click_selector<V: gpui::Render + 'static>(
+    vcx: &mut VisualTestContext,
+    view: &Entity<V>,
+    selector: &'static str,
+    w: f32,
+    h: f32,
+) {
+    draw_view(vcx, view, w, h);
+    let bounds = vcx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("expected element `{selector}` to be rendered"));
+    vcx.simulate_click(bounds.center(), Modifiers::default());
+    vcx.run_until_parked();
+    draw_view(vcx, view, w, h);
+}
+
+#[gpui::test]
+fn zotmoov_rename_attachment_modal_renames_file_cross_platform(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("parity-rename-modal").expect("fixture");
+    let orig_path = seed_parent_and_attachment(&fixture, "original.pdf");
+    let (state, _env) = open_state_with_fixture(cx, &fixture);
+
+    let st = state.clone();
+    let (overlay, vcx) = cx.add_window_view(move |_, cx| OverlayHostView::new(st, cx));
+
+    state.update(vcx, |s, cx| {
+        s.rename_attachment_file(vec![PARENT.to_owned()], cx);
+    });
+    draw_view(vcx, &overlay, 1024., 760.);
+
+    vcx.read(|cx| match &state.read(cx).open_dialog {
+        Some(ActiveDialog::RenameAttachmentFile { current_name, .. }) => {
+            assert_eq!(current_name, "original.pdf");
+        }
+        other => panic!("expected RenameAttachmentFile modal, got {other:?}"),
+    });
+    assert!(
+        vcx.debug_bounds("dialog-rename-attachment-file").is_some(),
+        "Rename Attachment File modal must render via OverlayHostView"
+    );
+
+    // Replace pre-filled filename with a new name and confirm via the GPUI modal button.
+    vcx.simulate_keystrokes("ctrl-a backspace");
+    vcx.simulate_input("Lovelace-2026-Renamed.pdf");
+    draw_view(vcx, &overlay, 1024., 760.);
+    click_selector(vcx, &overlay, "dialog-confirm-btn", 1024., 760.);
+    vcx.run_until_parked();
+
+    vcx.read(|cx| {
+        assert!(
+            state.read(cx).open_dialog.is_none(),
+            "Rename modal should close after submit"
+        );
+    });
+
+    let expected_path = orig_path.with_file_name("Lovelace-2026-Renamed.pdf");
+    assert!(
+        expected_path.exists(),
+        "renamed file must exist at {}",
+        expected_path.display()
+    );
+    assert!(!orig_path.exists(), "original filename must be replaced");
+
+    let (link_mode, db_path) = attachment_row(&fixture, ATT);
+    assert_eq!(link_mode, "imported_file");
+    assert_eq!(db_path, expected_path.to_string_lossy());
+}
+
+#[gpui::test]
+fn zotmoov_move_and_convert_confirmation_modals_work_via_overlay_host(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("parity-move-convert-modal").expect("fixture");
+    let orig_path = seed_parent_and_attachment(&fixture, "paper.pdf");
+    let linked_dir = fixture.dir.join("linked_library");
+    fs::create_dir_all(&linked_dir).expect("create linked dir");
+    let linked_dir_str = linked_dir.to_string_lossy().into_owned();
+
+    let (state, _env) = open_state_with_fixture(cx, &fixture);
+    let st = state.clone();
+    let (overlay, vcx) = cx.add_window_view(move |_, cx| OverlayHostView::new(st, cx));
+
+    // 1. Move stored attachment to custom folder via in-app GPUI confirmation modal.
+    state.update(vcx, |s, cx| {
+        s.move_attachment_files(
+            vec![PARENT.to_owned()],
+            false,
+            Some(linked_dir_str.clone()),
+            cx,
+        );
+    });
+    draw_view(vcx, &overlay, 1024., 760.);
+
+    vcx.read(|cx| match &state.read(cx).open_dialog {
+        Some(ActiveDialog::ConfirmMoveAttachments {
+            is_copy,
+            target_dir,
+            summary,
+            ..
+        }) => {
+            assert!(!is_copy);
+            assert_eq!(target_dir, &linked_dir_str);
+            assert!(summary.contains("Move 1 file"), "unexpected summary: {summary}");
+        }
+        other => panic!("expected ConfirmMoveAttachments modal, got {other:?}"),
+    });
+    assert!(
+        vcx.debug_bounds("dialog-confirm-move-attachments").is_some(),
+        "ConfirmMoveAttachments modal must render"
+    );
+
+    click_selector(vcx, &overlay, "dialog-attachment-confirm-btn", 1024., 760.);
+    vcx.run_until_parked();
+
+    let moved_path = linked_dir.join("paper.pdf");
+    assert!(moved_path.exists(), "moved file must exist in target folder");
+    assert!(!orig_path.exists(), "original stored file must be moved");
+    let (mode_after_move, path_after_move) = attachment_row(&fixture, ATT);
+    assert_eq!(mode_after_move, "linked_file");
+    assert_eq!(path_after_move, moved_path.to_string_lossy());
+
+    // 2. Convert linked file back to stored file via in-app GPUI confirmation modal.
+    state.update(vcx, |s, cx| {
+        s.convert_attachments_to_stored(vec![PARENT.to_owned()], cx);
+    });
+    draw_view(vcx, &overlay, 1024., 760.);
+
+    vcx.read(|cx| match &state.read(cx).open_dialog {
+        Some(ActiveDialog::ConfirmConvertToStored { summary, .. }) => {
+            assert!(
+                summary.contains("Convert 1 file"),
+                "unexpected convert summary: {summary}"
+            );
+        }
+        other => panic!("expected ConfirmConvertToStored modal, got {other:?}"),
+    });
+    assert!(
+        vcx.debug_bounds("dialog-confirm-convert-to-stored").is_some(),
+        "ConfirmConvertToStored modal must render"
+    );
+
+    click_selector(vcx, &overlay, "dialog-attachment-confirm-btn", 1024., 760.);
+    vcx.run_until_parked();
+
+    assert!(
+        !moved_path.exists(),
+        "linked source should be moved back to library storage"
+    );
+    let (mode_after_convert, path_after_convert) = attachment_row(&fixture, ATT);
+    assert_eq!(mode_after_convert, "imported_file");
+    assert!(
+        Path::new(&path_after_convert).exists(),
+        "converted stored file must exist at {path_after_convert}"
+    );
+}
+
+#[gpui::test]
+fn install_plugin_dialog_renders_split_file_and_folder_browse_controls(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("parity-plugin-picker").expect("fixture");
+    let (state, _env) = open_state_with_fixture(cx, &fixture);
+
+    // 1. Windows/Linux split picker mode (!can_select_mixed_files_and_dirs()):
+    //    must expose separate file (.znplugin/.zip) and folder browse buttons.
+    let st_split = state.clone();
+    let (split_overlay, vcx) = cx.add_window_view(move |_, cx| {
+        OverlayHostView::new(st_split, cx).with_split_plugin_picker(true)
+    });
+
+    state.update(vcx, |s, cx| {
+        s.run_menu_action(MenuAction::OpenPluginManager, cx);
+    });
+    draw_view(vcx, &split_overlay, 1024., 760.);
+
+    vcx.read(|cx| {
+        assert!(matches!(
+            state.read(cx).open_dialog,
+            Some(ActiveDialog::PluginManager)
+        ));
+    });
+    assert!(
+        vcx.debug_bounds("install-plugin-browse-file").is_some(),
+        "split Install Plugin dialog must render Choose .znplugin / .zip button"
+    );
+    assert!(
+        vcx.debug_bounds("install-plugin-browse-folder").is_some(),
+        "split Install Plugin dialog must render Choose Folder button"
+    );
+    assert!(
+        vcx.debug_bounds("install-plugin-browse-mixed").is_none(),
+        "mixed button should not render in split picker mode"
+    );
+
+    // 2. macOS mixed picker mode (TestPlatform::can_select_mixed_files_and_dirs() == true):
+    //    renders the unified Install Plugin button.
+    let st_mixed = state.clone();
+    let (mixed_overlay, vcx_mixed) =
+        cx.add_window_view(move |_, cx| OverlayHostView::new(st_mixed, cx));
+    draw_view(vcx_mixed, &mixed_overlay, 1024., 760.);
+    assert!(
+        vcx_mixed.debug_bounds("install-plugin-browse-mixed").is_some(),
+        "mixed picker platform should render unified Install Plugin button"
+    );
+}
