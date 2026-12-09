@@ -6,6 +6,19 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-09
+
+### Added
+- **Find Reference Updates & Preprint → Published Upgrade:** right-click any regular item (or multi-selection) and choose **Find Reference Updates…** to re-query Crossref (`relation["is-preprint-of"]`, `is-version-of`, `has-version`), OpenAlex (`publishedVersion`), arXiv, PubMed, Europe PMC, and Open Library — upgrading preprints to published journal articles while preserving `Preprint-DOI:` / `arXiv:` in `extra`, reviewing field-by-field diffs in a Quiet Paper modal, and keeping collections, tags, notes, PDF attachments, and citation keys intact.
+- **Watched Folders + Auto-Match PDFs:** configure one or more watched folders in **Settings > Files & Storage > Watched Folders** (with recursive scanning, target collection, post-import file actions — Keep in place, Move to Zinc storage, Move to `"Imported"` subfolder, or Trash original — and **Scan Now**). Debounced settle checks ignore in-progress downloads (`.crdownload`, `.part`, `.tmp`), validate `%PDF-` / `PK` headers, deduplicate by SHA-256 across restarts, and run automatic off-UI-thread `pdf_metadata` DOI/ISBN/arXiv matching plus ZotMoov storage organization.
+- **Universal Floating Citation Picker ("SmartCite Anywhere") & Document Citation Scanner:** trigger Zinc's frosted-translucent floating citation picker over any writing app via configurable global hotkey (`Ctrl+Shift+C` / `Cmd+Shift+C` with native Win32, macOS Carbon, Linux X11, and Wayland GlobalShortcuts portal support), system tray (**Quick Cite Picker…**), or CLI (`--cite-picker`). Switch between **Formatted** (plain + rich HTML via `citeproc-rs`), **Bibliography**, **LaTeX** (`\cite`, `\parencite`, `\textcite`, `\autocite`), **Pandoc / Markdown** (`[@key]`), and **Scannable** (`{Author, Year #key}`) output modes, and scan `.md` or `.rtf` manuscripts via **Tools > Scan Document Citations (RTF / Markdown)…** to export formatted citations and bibliographies without overwriting the source file.
+- **Expanded test suites:** added 5 headless GPUI UI harness test suites (`reference_updates.rs`, `watched_folders_ui.rs`, `universal_cite_scanner_ui.rs`, `dec_settings_integrations.rs`, `dec_dialogs_reader_ui.rs`) plus comprehensive `zn-epub` (27 tests) and MV3 browser extension (82 tests) unit suites.
+
+### Fixed
+- **Headless daemon concurrent startup safety:** retried `open_server_db` with short backoff on transient `SQLITE_BUSY` when `:23120`, `:23119`, and `:23116` open a fresh library simultaneously at startup instead of silently falling back to an in-memory database.
+- **Embedded Universal Citation Picker focus:** fixed input auto-focus when opening the Universal Citation Picker inside `OverlayHostView`.
+- **CI build caching:** bumped `kache` `max-size` to `6GiB` in `gpui-rs.yml` to prevent large-crate cache evictions across runs.
+
 ## [0.4.5] - 2026-12-09
 
 ### Changed
@@ -644,7 +657,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.5...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.6...HEAD
+[0.4.6]: https://github.com/ABorakati/zinc/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/ABorakati/zinc/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/ABorakati/zinc/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/ABorakati/zinc/compare/v0.4.2...v0.4.3
