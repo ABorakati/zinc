@@ -20,30 +20,41 @@ The format is detected automatically from the text, so you do not choose one. If
 
 | Format | Typical file | Notes |
 | --- | --- | --- |
-| BibTeX / BibLaTeX | `.bib` | |
-| RIS | `.ris` | EndNote, Mendeley, Zotero and most databases export it |
-| CSL JSON | `.json` | |
-| EndNote XML | `.xml` | |
-| PubMed (nbib / MEDLINE) | `.nbib` | |
-| Zotero RDF | `.rdf` | Items, notes, collections and attachment files |
+| BibTeX / BibLaTeX | `.bib` | Includes JabRef (`file`, `groups`, `jabref-meta`), Mendeley (`mendeley-groups`), and BibDesk (`Local-Url`, `Bdsk-File-N`, static groups) |
+| RIS | `.ris` | EndNote, Mendeley, ReadCube Papers, Bookends, and most databases (including `L1` local PDF links) |
+| CSL JSON | `.json` | Standard & Better CSL JSON |
+| EndNote XML | `.xml` | Includes `<pdf-urls>` (`internal-pdf://` resolved against sibling `.Data/PDF/`) |
+| Refer / EndNote Tagged | `.enw` | Standard `%0`/`%T`/`%A`/`%>` tagged format |
+| CSV | `.csv` | Zotero, ReadCube Papers, and standard bibliographic CSV exports |
+| PubMed (nbib / MEDLINE) | `.nbib` | Includes MeSH & author keywords |
+| Zotero RDF | `.rdf` | Items, notes, nested collections, and attachment files |
 | MODS | `.xml` | Library catalogue format |
 
-For Zotero RDF, relative attachment paths are resolved against the folder the file came from, so keep the `files` folder next to the `.rdf` file.
+### Direct reference manager library imports
 
-### More formats through Zotero translators
+| Reference Manager | Files accepted | What is imported |
+| --- | --- | --- |
+| **Zotero 7 / 10** | `zotero.sqlite` + `storage/` | Items, nested collections, tags + colors, notes, stored & linked PDFs, PDF/EPUB annotations |
+| **Mendeley Desktop** (≤1.19.8) | `*.sqlite` (unencrypted & AES-256-OFB encrypted) | Items, folders, tags/keywords, notes, PDFs, and PDF highlights & sticky notes |
+| **EndNote 20 / 21 / 25** | `.enl` + `.Data/`, `sdb.eni`, or `.enlx` archive | Items, Custom Groups & Group Sets, notes, tags, PDFs (embedded PDF annotations read automatically). EndNote ≤X9 users should export **EndNote XML** alongside `.Data/PDF/`. |
+| **Citavi 5 / 6 / 7** | `.ctv6` / `.ctv5`, project folder, or `.ctv6bak` ZIP backup | Items, hierarchical categories & groups, keywords, PDFs (`Citavi Attachments/`), knowledge items (notes), and PDF highlight annotations |
+| **Papers 3 (legacy)** | `.papers3` bundle or `Database.papersdb` | Publications, nested collections, keywords, PDFs (`Files/`), notes, and reader annotations |
 
-If none of the native readers recognises the text (or they find nothing in it), Zinc hands it to Zotero's import translators. These are the same translators Zotero uses, vendored with the app and updatable (see [Translators](../developer-guide/translators.md)). They cover many formats not listed above, for example MARC, Refer/BibIX and CSV, provided the matching translator is present in your translators folder. Which formats are available therefore depends on the translators installed; a file the translators cannot recognise gives an "unrecognised format" error.
+*ReadCube Papers* and *Mendeley Reference Manager* are cloud-only products: export RIS/BibTeX (plus exported annotated PDFs from ReadCube, or bridge Mendeley Reference Manager via Zotero) to import into Zinc.
+
+### More formats through optional Zotero translators
+
+If none of the native readers recognises a text file (or they find nothing in it), Zinc can hand it to optional user-installed Zotero import translators (configured in **Settings > Plugins > Web Extractors & Site Translators**; see [Translators](../developer-guide/translators.md)).
 
 ### What happens on import
 
-- Items whose **DOI** is already in the library are skipped, and the result tells you how many ("N already in the library").
-- Attachments mentioned in the file (for example in Zotero RDF) are added as linked or stored files when the file exists on disk.
+- Items whose **DOI** or **ISBN** is already in the library are skipped by default, and the summary reports how many duplicates were skipped.
+- Attachments mentioned in the file (Zotero RDF, BibTeX/JabRef/BibDesk, RIS `L1`, EndNote XML `internal-pdf://`) are copied or linked when present on disk.
 - If **Automatically tag items with keywords and subject headings** is on in Settings > General, tags are added from keywords and subject headings in the file. If **Automatically attach associated PDFs when adding items** is on, a Find Full Text run starts for the new items. Both are on by default. See [Settings](settings.md#general) and [Find Full Text](find-full-text.md).
-- After an import into a new collection, the view switches to that collection.
 
-### Mendeley
+### Mendeley Desktop
 
-The Mendeley import reads a **Mendeley Desktop** library file from Mendeley's data folder (see [Folders](first-run.md#folders)). The file is copied before it is read and the original is never modified. It brings in references, collections and attachments, and reports files it could not find on disk. Encrypted databases cannot be read. The online Mendeley Reference Manager is a different product and is not supported.
+The Mendeley import reads both unencrypted and AES-256-OFB encrypted **Mendeley Desktop** SQLite library files directly in pure Rust (copying before reading so the original is never modified). It brings in references, folders, tags/keywords, notes, PDFs, and PDF highlights/sticky notes, and reports any files missing on disk. The cloud-only Mendeley Reference Manager is a separate product.
 
 ## Export
 

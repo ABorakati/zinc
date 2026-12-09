@@ -68,11 +68,16 @@ const IMPORT_FORMATS: &[(&str, &str)] = &[
     ("ris", "RIS"),
     ("csljson", "CSL-JSON"),
     ("endnote-xml", "EndNote XML"),
+    ("enw", "EndNote (.enw)"),
+    ("csv", "CSV"),
     ("rdf", "Zotero RDF"),
     ("pubmed-nbib", "PubMed (.nbib)"),
     ("mods", "MODS"),
     ("sqlite", "Zotero Library"),
     ("mendeley", "Mendeley Desktop"),
+    ("endnote", "EndNote (.enl/.enlx)"),
+    ("citavi", "Citavi (.ctv6)"),
+    ("papers3", "Papers 3 (.papers3)"),
 ];
 
 const ZOTERO_OAUTH_KEY_URL: &str =
@@ -698,7 +703,7 @@ impl OverlayHostView {
                         st.toast(
                             "Enter a file path to import",
                             Some(
-                                "Supports BibTeX, RIS, CSL-JSON, EndNote XML, Zotero RDF, PubMed (.nbib), MODS, Zotero, and Mendeley Desktop."
+                                "Supports BibTeX, RIS, CSL-JSON, EndNote XML/.enw/.enl/.enlx, CSV, Zotero RDF, PubMed (.nbib), MODS, Zotero, Mendeley Desktop, Citavi, and Papers 3."
                                     .into(),
                             ),
                             ToastKind::Error,
@@ -7490,14 +7495,19 @@ fn import_placeholder_for_format(fmt: &str) -> &'static str {
     match fmt {
         "mendeley" => mendeley_location_hint(),
         "sqlite" => "Path to your Zotero library file (zotero.sqlite)",
-        "bibtex" => "Path to references.bib",
+        "endnote" => "Path to library.enl, library.enlx, or library.Data",
+        "citavi" => "Path to project.ctv6, project.ctv6bak, or project folder",
+        "papers3" => "Path to Library.papers3 or Database.papersdb",
+        "bibtex" => "Path to references.bib (BibTeX / JabRef / BibDesk)",
         "ris" => "Path to references.ris",
         "csljson" => "Path to library.json (CSL-JSON)",
         "endnote-xml" => "Path to library.xml (EndNote XML)",
+        "enw" => "Path to references.enw (Refer / EndNote Tagged)",
+        "csv" => "Path to library.csv (Zotero / ReadCube CSV)",
         "rdf" => "Path to library.rdf (Zotero RDF)",
         "pubmed-nbib" => "Path to pubmed.nbib (PubMed MEDLINE)",
         "mods" => "Path to library.xml (MODS)",
-        _ => "Path to a .bib, .ris, .json, .xml, .rdf, .nbib, Zotero, or Mendeley Desktop file",
+        _ => "Path to .bib, .ris, .enw, .csv, .json, .xml, .rdf, .nbib, .enl/.enlx, .ctv6, .papers3, Zotero, or Mendeley",
     }
 }
 
@@ -7515,10 +7525,15 @@ fn detect_import_format_from_path(path: &Path, current_fmt: &str) -> &'static st
     match ext.as_str() {
         "bib" | "bibtex" | "biblatex" => "bibtex",
         "ris" => "ris",
+        "enw" | "refer" => "enw",
+        "csv" => "csv",
         "json" | "csljson" => "csljson",
         "rdf" => "rdf",
         "nbib" | "medline" => "pubmed-nbib",
         "mods" => "mods",
+        "enl" | "enlx" | "data" | "eni" => "endnote",
+        "ctv6" | "ctv5" | "ctv6bak" => "citavi",
+        "papers3" | "papersdb" => "papers3",
         "xml" => {
             if current_fmt == "mods" {
                 "mods"

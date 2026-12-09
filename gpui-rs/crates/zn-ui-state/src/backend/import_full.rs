@@ -10,7 +10,13 @@ use zn_db::db::items::{CreateItemOptions, create_item};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ops::{ImportDuplicatePolicy, ImportTextRequest, ImportTextResult, import_text_into_library};
 #[cfg(not(target_arch = "wasm32"))]
+use zn_sync::import::citavi::{CitaviImportOptions, CitaviImportReport, import_citavi};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_sync::import::endnote::{EndnoteImportOptions, EndnoteImportReport, import_endnote};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_sync::import::mendeley::MendeleyImportResult;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_sync::import::papers3::{Papers3ImportOptions, Papers3ImportReport, import_papers3};
 
 use crate::types::ToastKind;
 
@@ -44,6 +50,92 @@ fn format_mendeley_import_toast(report: &MendeleyImportResult) -> (String, Strin
         )
     } else {
         format!("Imported {} item(s) from Mendeley", report.created)
+    };
+    (title, detail)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_endnote_import_toast(report: &EndnoteImportReport) -> (String, String) {
+    let mut parts = vec![
+        format!("{} collection(s)", report.collections),
+        format!("{} PDF/attachment(s)", report.attachments),
+    ];
+    if report.notes > 0 {
+        parts.push(format!("{} note(s)", report.notes));
+    }
+    if report.missing_files > 0 {
+        parts.push(format!("{} missing file(s)", report.missing_files));
+    }
+    let mut detail = parts.join(" · ");
+    if !report.errors.is_empty() {
+        detail.push('\n');
+        detail.push_str(&report.errors.join("\n"));
+    }
+    let title = if report.skipped > 0 {
+        format!(
+            "Imported {} item(s) from EndNote ({} skipped)",
+            report.created, report.skipped
+        )
+    } else {
+        format!("Imported {} item(s) from EndNote", report.created)
+    };
+    (title, detail)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_citavi_import_toast(report: &CitaviImportReport) -> (String, String) {
+    let mut parts = vec![
+        format!("{} collection(s)", report.collections),
+        format!("{} PDF/attachment(s)", report.attachments),
+        format!("{} annotation(s)", report.annotations),
+    ];
+    if report.notes > 0 {
+        parts.push(format!("{} note(s)", report.notes));
+    }
+    if report.missing_files > 0 {
+        parts.push(format!("{} missing file(s)", report.missing_files));
+    }
+    let mut detail = parts.join(" · ");
+    if !report.errors.is_empty() {
+        detail.push('\n');
+        detail.push_str(&report.errors.join("\n"));
+    }
+    let title = if report.skipped > 0 {
+        format!(
+            "Imported {} item(s) from Citavi ({} skipped)",
+            report.created, report.skipped
+        )
+    } else {
+        format!("Imported {} item(s) from Citavi", report.created)
+    };
+    (title, detail)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_papers3_import_toast(report: &Papers3ImportReport) -> (String, String) {
+    let mut parts = vec![
+        format!("{} collection(s)", report.collections),
+        format!("{} PDF/attachment(s)", report.attachments),
+        format!("{} annotation(s)", report.annotations),
+    ];
+    if report.notes > 0 {
+        parts.push(format!("{} note(s)", report.notes));
+    }
+    if report.missing_files > 0 {
+        parts.push(format!("{} missing file(s)", report.missing_files));
+    }
+    let mut detail = parts.join(" · ");
+    if !report.errors.is_empty() {
+        detail.push('\n');
+        detail.push_str(&report.errors.join("\n"));
+    }
+    let title = if report.skipped > 0 {
+        format!(
+            "Imported {} item(s) from Papers 3 ({} skipped)",
+            report.created, report.skipped
+        )
+    } else {
+        format!("Imported {} item(s) from Papers 3", report.created)
     };
     (title, detail)
 }
@@ -83,17 +175,27 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let path = Path::new(path.trim());
-        let is_sqlite = path
+        let is_database_ext = path
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("sqlite") || ext.eq_ignore_ascii_case("db")
+                ext.eq_ignore_ascii_case("sqlite")
+                    || ext.eq_ignore_ascii_case("db")
+                    || ext.eq_ignore_ascii_case("enl")
+                    || ext.eq_ignore_ascii_case("enlx")
+                    || ext.eq_ignore_ascii_case("data")
+                    || ext.eq_ignore_ascii_case("eni")
+                    || ext.eq_ignore_ascii_case("ctv6")
+                    || ext.eq_ignore_ascii_case("ctv5")
+                    || ext.eq_ignore_ascii_case("ctv6bak")
+                    || ext.eq_ignore_ascii_case("papers3")
+                    || ext.eq_ignore_ascii_case("papersdb")
             });
         let explicitly_selected_database = matches!(
             format.to_ascii_lowercase().as_str(),
-            "sqlite" | "zotero_sqlite" | "mendeley"
+            "sqlite" | "zotero_sqlite" | "mendeley" | "endnote" | "citavi" | "papers3"
         );
-        if is_sqlite || explicitly_selected_database {
+        if is_database_ext || explicitly_selected_database {
             self.import_from_path(&path.to_string_lossy(), format, cx);
             return;
         }
@@ -168,6 +270,99 @@ impl AppState {
         let report = self.run_mendeley_import_sync(path)?;
         self.queue_missing_file_index(cx);
         let (title, detail) = format_mendeley_import_toast(&report);
+        self.toast(
+            title,
+            Some(detail),
+            if report.errors.is_empty() {
+                ToastKind::Success
+            } else {
+                ToastKind::Info
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn active_target_db_file(&self) -> Option<String> {
+        (!self.is_demo && !self.db_path.trim().is_empty() && self.db_path != ":memory:")
+            .then(|| self.db_path.clone())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_endnote_path(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let opts = EndnoteImportOptions {
+            db_file: self.active_target_db_file(),
+            ..Default::default()
+        };
+        let report = import_endnote(&*self.db, path, &opts).map_err(|e| e.to_string())?;
+        self.services.acknowledge_db_self_write();
+        self.reload_all_sync();
+        self.load_selected_detail_sync();
+        self.queue_missing_file_index(cx);
+        let (title, detail) = format_endnote_import_toast(&report);
+        self.toast(
+            title,
+            Some(detail),
+            if report.errors.is_empty() {
+                ToastKind::Success
+            } else {
+                ToastKind::Info
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_citavi_path(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let opts = CitaviImportOptions {
+            target_db_file: self.active_target_db_file(),
+            ..Default::default()
+        };
+        let report = import_citavi(&*self.db, path, &opts).map_err(|e| e.to_string())?;
+        self.services.acknowledge_db_self_write();
+        self.reload_all_sync();
+        self.load_selected_detail_sync();
+        self.queue_missing_file_index(cx);
+        let (title, detail) = format_citavi_import_toast(&report);
+        self.toast(
+            title,
+            Some(detail),
+            if report.errors.is_empty() {
+                ToastKind::Success
+            } else {
+                ToastKind::Info
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_papers3_path(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let opts = Papers3ImportOptions {
+            target_db_file: self.active_target_db_file(),
+            ..Default::default()
+        };
+        let report = import_papers3(&*self.db, path, &opts).map_err(|e| e.to_string())?;
+        self.services.acknowledge_db_self_write();
+        self.reload_all_sync();
+        self.load_selected_detail_sync();
+        self.queue_missing_file_index(cx);
+        let (title, detail) = format_papers3_import_toast(&report);
         self.toast(
             title,
             Some(detail),

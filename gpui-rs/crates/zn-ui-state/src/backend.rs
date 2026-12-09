@@ -5566,10 +5566,56 @@ impl AppState {
                 return;
             }
             let fmt_low = format_hint.trim().to_ascii_lowercase();
-            let is_sqlite_ext = p
+            let ext_low = p
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db"));
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+
+            let is_endnote_native = fmt_low == "endnote"
+                || (fmt_low == "auto"
+                    && matches!(ext_low.as_str(), "enl" | "enlx" | "data" | "eni"));
+            if is_endnote_native {
+                if let Err(e) = self.import_endnote_path(&p, cx) {
+                    self.toast(
+                        "EndNote library import failed",
+                        Some(e),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+                return;
+            }
+
+            let is_citavi_native = fmt_low == "citavi"
+                || (fmt_low == "auto" && matches!(ext_low.as_str(), "ctv6" | "ctv5" | "ctv6bak"));
+            if is_citavi_native {
+                if let Err(e) = self.import_citavi_path(&p, cx) {
+                    self.toast(
+                        "Citavi project import failed",
+                        Some(e),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+                return;
+            }
+
+            let is_papers3_native = fmt_low == "papers3"
+                || (fmt_low == "auto" && matches!(ext_low.as_str(), "papers3" | "papersdb"));
+            if is_papers3_native {
+                if let Err(e) = self.import_papers3_path(&p, cx) {
+                    self.toast(
+                        "Papers 3 library import failed",
+                        Some(e),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+                return;
+            }
+
+            let is_sqlite_ext = matches!(ext_low.as_str(), "sqlite" | "db");
             let looks_mendeley = p
                 .file_name()
                 .and_then(|n| n.to_str())
