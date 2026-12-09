@@ -13,10 +13,9 @@ Detailed Rust workspace rules live in [`.agents/rules/rust-policy.md`](.agents/r
   - `crates/zn-ui-tests`, `zn-bench` — Headless E2E tests, Word/connector tests, pure-Rust property fuzz suite (`fuzz_rust`), and `--release` benchmarks.
 - `core/native/` — Shared 20-crate pure-Rust core (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-pdf` on `hayro 0.8`, `zn-pdf-annot`, `zn-cite`, `zn-notes`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-onnx`, `zn-core`, `zn-core-napi`, `zn-core-wasm`, `zn-connector-host`).
 - `word/` — Microsoft Word COM add-in (`word/addin`, `word/sidebar`, `word/harness`) and Office.js task-pane add-in (`word/officejs`).
-- `connector/` & `connector-host/` — Chrome/Edge MV3 browser connector and pure-Rust native-messaging host.
+- `connector-host/` — Windows native-messaging host registration scripts (`install.ps1`, `uninstall.ps1`) for the pure-Rust `zn-connector-host` binary.
 - `website/` & `docs/` — Astro documentation site (GitHub Pages at `https://aborakati.github.io/zinc/`) and user/developer guides.
-- `tools/plugin-kit/` — Plugin author tooling (build, manifest validation, permission prompt text, `.zplugin` packing, and a client for the `plugin_run` example of `zn-wasm-runtime` that runs built plugins in the real runtime). Used by the plugin skills, `plugin-api/`, and the website; depends only on `plugin-api/`. The old `plugin-host/` re-exports from it.
-- `core/` & `gpui-ui/` — Earlier TypeScript/Bun reference implementation, fuzz/compatibility tests, and legacy GPUIX frontend (kept alongside `gpui-rs/`).
+- `tools/plugin-kit/` — Plugin author tooling (build, manifest validation, permission prompt text, `.zplugin` packing, and a client for the `plugin_run` example of `zn-wasm-runtime` that runs built plugins in the real runtime). Used by the plugin skills, `plugin-api/`, and the website; depends only on `plugin-api/`.
 
 ## Common Commands
 Use **Cargo** and **Bun** only (never Node, npm, or npx). Typecheck TypeScript packages with `bun check` (never `tsc`).
@@ -52,7 +51,7 @@ cd word/sidebar && bun test/run-word-e2e.ts   # every real-Word suite, one hidde
 
 ## Non-Negotiable Invariants
 - **Never open or modify `data/library.sqlite`** in tests, scripts, or benchmarks; always use `:memory:` or throwaway temp directories.
-- **Keep `gpui-rs/` decoupled from `gpui-ui/`** — shared fonts, SVGs, demo PDF, and `sqlite-wasm` live in `gpui-rs/assets/`.
+- **Keep `gpui-rs/` self-contained** — shared fonts, SVGs, demo PDF, and `sqlite-wasm` live in `gpui-rs/assets/`.
 - **Preserve single-threaded stable `wasm32-unknown-unknown`** — do not introduce nightly `wasm_thread` or require COOP/COEP headers; keep `wasm-bindgen = "=0.2.127"`.
 - **Plain-language user-facing copy** — avoid internal crate or architecture jargon in UI strings and user docs.
 - **Conventional Commits** — `type(scope): subject`, <= 80 characters on the first line, no trailing period (see `CONTRIBUTING.md`).

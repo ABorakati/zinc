@@ -40,21 +40,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-
-      - name: Cache bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('core/bun.lock', 'connector-host/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-
-      - name: Install core
-        working-directory: core
-        run: bun install --frozen-lockfile
-
       # core/vendor is git-ignored. zinc-vendor (Rust) downloads the commits pinned in its PINS table, so the cache key is its source file.
       - name: Cache vendored Zotero translation code
         id: vendor
@@ -65,14 +50,6 @@ jobs:
       - name: Fetch vendored Zotero translation code
         if: steps.vendor.outputs.cache-hit != 'true'
         run: bash scripts/zinc-vendor.sh fetch
-
-      # core/src/fulltext/wasm.ts imports core/vendor/fulltext-wasm/fulltext.wasm, which is built in a separate private repo and is
-      # not available here. A zero-byte placeholder lets the module graph resolve; the tests that need the real engine skip
-      # (core/test/needs.ts: HAVE_FULLTEXT_WASM).
-      - name: Placeholder for the fulltext wasm
-        run: |
-          mkdir -p core/vendor/fulltext-wasm
-          [ -s core/vendor/fulltext-wasm/fulltext.wasm ] || : > core/vendor/fulltext-wasm/fulltext.wasm
 
       - name: Install mold linker (Linux)
         if: matrix.os == 'ubuntu-latest'
@@ -138,14 +115,10 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-rest-${{ hashFiles('core/bun.lock', 'word/shared/bun.lock', 'word/sidebar/bun.lock') }}
+          key: bun-${{ runner.os }}-rest-${{ hashFiles('word/shared/bun.lock', 'word/sidebar/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-rest-
 
-      # word/sidebar and word/officejs import word/shared (citeproc comes from its packages); a few sidebar tests build a test
-      # library with core's own code, so core is installed too.
-      - name: Install core
-        working-directory: core
-        run: bun install --frozen-lockfile
+      # word/sidebar and word/officejs import word/shared (citeproc comes from its packages).
       - name: Install word/shared
         working-directory: word/shared
         run: bun install --frozen-lockfile
@@ -178,20 +151,18 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - name: Test the rules
+      - name: Run commit-lint unit tests
         run: bun test scripts/commit-lint.test.ts
-      # The workflows' own rules (pinned actions, read-only tokens, the release hand-off): scripts/workflows.test.ts
-      - name: Test the workflows
+      - name: Run workflow policy tests
         run: bun test scripts/workflows.test.ts
-      # The title and the shas go through env: a title is text anyone opening a pull request can choose.
-      - name: Check the pull request's title and commits
+      - name: Validate PR title and commits
         if: github.event_name == 'pull_request'
         env:
-          TITLE: ${{ github.event.pull_request.title }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          status=0
-          bun scripts/commit-lint.ts --message "$TITLE" || status=1
-          bun scripts/commit-lint.ts "$BASE..$HEAD" || status=1
-          exit $status
+          failed=0
+          bun scripts/commit-lint.ts --message "$PR_TITLE" || failed=1
+          bun scripts/commit-lint.ts "$BASE_SHA..$HEAD_SHA" || failed=1
+          exit $failed
