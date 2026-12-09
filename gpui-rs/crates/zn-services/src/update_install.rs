@@ -826,6 +826,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeOps {
         spawns: Rc<RefCell<Vec<(String, Vec<String>)>>>,
+        binary_name: Option<String>,
     }
 
     impl FakeOps {
@@ -879,7 +880,8 @@ mod tests {
                 let stage = std::path::Path::new(args[3]);
                 let macos = stage.join("Fresh.app").join("Contents").join("MacOS");
                 let _ = fs::create_dir_all(&macos);
-                let _ = fs::write(macos.join("zotero-next-gpui"), b"#!new");
+                let bin = self.binary_name.as_deref().unwrap_or("zinc-gpui");
+                let _ = fs::write(macos.join(bin), b"#!new");
             }
             0
         }
@@ -936,6 +938,38 @@ mod tests {
         assert_eq!(spawns[0].1[0], replace.script());
         assert_eq!(spawns[0].1[1], "4242");
         assert_eq!(spawns[0].1[2], "1", "Restart to Update asks for a relaunch");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mac_app_swap_rejects_archive_with_stale_binary_name() {
+        let dir = temp_dir("mac-stale-bin");
+        let app = dir.join("Zinc.app");
+        fs::create_dir_all(app.join("Contents").join("MacOS")).expect("old bundle");
+        let updates = dir.join("updates");
+        fs::create_dir_all(&updates).expect("updates folder");
+        let file = dir.join("Zinc-0.3.0-arm64.app.zip");
+        fs::write(&file, b"zip bytes").expect("write download");
+        let manifest = sample_manifest(b"zip bytes", "0.3.0");
+
+        let ops = FakeOps {
+            binary_name: Some("zotero-next-gpui".to_owned()),
+            ..FakeOps::default()
+        };
+        let replace = MacAppReplace::new(
+            app.to_string_lossy().into_owned(),
+            updates.to_string_lossy().into_owned(),
+            UpdatePlatform::DarwinArm64,
+            ops,
+        );
+        let err = replace
+            .prepare(&file.to_string_lossy(), &platform_manifest(&manifest))
+            .expect_err("stale zotero-next-gpui binary must fail prepare");
+        assert!(
+            err.message.contains("Contents/MacOS/zinc-gpui"),
+            "unexpected error: {err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

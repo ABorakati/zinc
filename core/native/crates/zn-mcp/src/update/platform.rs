@@ -564,12 +564,12 @@ impl<O: ReplaceOps> SelfReplace for MacAppReplace<O> {
             ));
         }
         let fresh = join_str(&stage, &[&apps[0]]);
-        let exe = join_str(&fresh, &["Contents", "MacOS", "zotero-next-gpui"]);
+        let exe = join_str(&fresh, &["Contents", "MacOS", "zinc-gpui"]);
         if !self.ops.exists(&exe) {
             return Err(UpdateError::new(
                 UpdateErrorCode::Installer,
                 format!(
-                    "the update archive's {} has no Contents/MacOS/zotero-next-gpui",
+                    "the update archive's {} has no Contents/MacOS/zinc-gpui",
                     apps[0]
                 ),
             ));
@@ -1103,7 +1103,7 @@ mod tests {
             "darwin",
             "arm64",
             &empty,
-            Some("/Applications/Zinc.app/Contents/MacOS/zotero-next-gpui"),
+            Some("/Applications/Zinc.app/Contents/MacOS/zinc-gpui"),
         )
         .unwrap();
         assert!(matches!(
@@ -1226,8 +1226,13 @@ mod tests {
                         .insert(format!("{stage}/Zinc.app/Contents/MacOS"));
                     if !self.bad_archive {
                         self.files.borrow_mut().insert(
-                            format!("{stage}/Zinc.app/Contents/MacOS/zotero-next-gpui"),
+                            format!("{stage}/Zinc.app/Contents/MacOS/zinc-gpui"),
                             "new".into(),
+                        );
+                    } else {
+                        self.files.borrow_mut().insert(
+                            format!("{stage}/Zinc.app/Contents/MacOS/zotero-next-gpui"),
+                            "stale".into(),
                         );
                     }
                     self.files.borrow_mut().insert(
@@ -1323,5 +1328,29 @@ mod tests {
         trans.app = "/Applications/Zinc.app".into();
         trans.ops.can_write = false;
         assert!(trans.manual_reason().unwrap().contains("cannot write"));
+
+        // Archive containing only the stale `zotero-next-gpui` binary must be rejected.
+        let stale = MacAppReplace::new(
+            "/Applications/Zinc.app",
+            "/updates-stale",
+            UpdatePlatform::DarwinArm64,
+            MockOps {
+                files: RefCell::new(BTreeMap::new()),
+                dirs: RefCell::new(HashSet::new()),
+                can_write: true,
+                verify_codes: RefCell::new(vec![0]),
+                calls: RefCell::new(Vec::new()),
+                spawned: RefCell::new(Vec::new()),
+                bad_archive: true,
+            },
+        );
+        let err = stale
+            .prepare("/updates-stale/z.zip", &m)
+            .expect_err("stale binary name must be rejected");
+        assert_eq!(err.code, UpdateErrorCode::Installer);
+        assert!(
+            err.message.contains("Contents/MacOS/zinc-gpui"),
+            "unexpected error: {err}"
+        );
     }
 }
