@@ -389,6 +389,7 @@ impl Render for DocumentScannerDialog {
             );
             let mut rows = div()
                 .id("doc-scan-preview-list")
+                .occlude()
                 .flex()
                 .flex_col()
                 .gap(px(4.))

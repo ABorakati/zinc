@@ -574,6 +574,7 @@ pub enum MenuAction {
     /// "Merge Items…" on a hand-picked selection: open the merge pane for those items.
     OpenMergeItems(Vec<String>),
     OpenPluginManager,
+    OpenCustomizeCards,
     OpenZoteroSignIn,
     FindFullText(String),
     #[cfg(not(target_arch = "wasm32"))]
@@ -897,6 +898,8 @@ pub struct PersistedPrefs {
     pub show_card_citekey: bool,
     #[serde(default = "default_true")]
     pub show_card_actions: bool,
+    #[serde(default = "default_true")]
+    pub show_list_checkboxes: bool,
     #[serde(default = "default_visible_columns")]
     pub visible_columns: Vec<String>,
     #[serde(default = "default_column_widths")]
@@ -1013,6 +1016,7 @@ impl Default for PersistedPrefs {
             show_card_doi: false,
             show_card_citekey: false,
             show_card_actions: true,
+            show_list_checkboxes: true,
             visible_columns: default_visible_columns(),
             column_widths: default_column_widths(),
             native_note_editor: true,

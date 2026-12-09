@@ -251,6 +251,7 @@ pub struct AppState {
     pub show_card_doi: bool,
     pub show_card_citekey: bool,
     pub show_card_actions: bool,
+    pub show_list_checkboxes: bool,
     pub show_unread_dots: bool,
     pub group_by: GroupBy,
     pub sort_levels: Vec<SortLevel>,
@@ -814,6 +815,7 @@ impl AppState {
             show_card_doi: prefs.show_card_doi,
             show_card_citekey: prefs.show_card_citekey,
             show_card_actions: prefs.show_card_actions,
+            show_list_checkboxes: prefs.show_list_checkboxes,
             show_unread_dots: prefs.show_unread_dots,
             group_by: prefs.group_by,
             sort_levels: prefs.sort_levels,
@@ -1109,6 +1111,7 @@ impl AppState {
                 show_card_doi: self.show_card_doi,
                 show_card_citekey: self.show_card_citekey,
                 show_card_actions: self.show_card_actions,
+                show_list_checkboxes: self.show_list_checkboxes,
                 visible_columns: self.visible_columns.clone(),
                 column_widths: self.column_widths.clone(),
                 native_note_editor: self.native_note_editor,
@@ -2561,6 +2564,88 @@ impl AppState {
         cx.notify();
     }
 
+    /// Toggle an item's checkbox selection without clearing other selected items.
+    /// Holding Shift selects the contiguous range from `focus_index` to `index` and merges it.
+    pub fn toggle_select_item(
+        &mut self,
+        key: String,
+        index: usize,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if shift && !self.items.is_empty() {
+            let lo = self.focus_index.min(index);
+            let hi = self.focus_index.max(index).min(self.items.len() - 1);
+            for item in &self.items[lo..=hi] {
+                if !self.selected_keys.iter().any(|k| k == &item.key) {
+                    self.selected_keys.push(item.key.clone());
+                }
+            }
+            self.primary_selected = Some(key);
+        } else if let Some(pos) = self.selected_keys.iter().position(|k| k == &key) {
+            self.selected_keys.remove(pos);
+            if self.primary_selected.as_deref() == Some(key.as_str()) {
+                self.primary_selected = self.selected_keys.last().cloned();
+            }
+        } else {
+            self.selected_keys.push(key.clone());
+            self.primary_selected = Some(key);
+        }
+        self.focus_index = index;
+        self.editing_field = None;
+        self.editing_note_key = None;
+        self.load_selected_detail_sync();
+        self.sync_services_selection();
+        if !self.plugins.sections.is_empty() {
+            self.refresh_plugin_sections();
+        }
+        cx.notify();
+    }
+
+    /// Select all loaded items in the current list, or clear the selection if all are already selected.
+    pub fn toggle_select_all_items(&mut self, cx: &mut Context<Self>) {
+        if self.items.is_empty() {
+            return;
+        }
+        let all_selected = self.selected_keys.len() >= self.items.len()
+            && self
+                .items
+                .iter()
+                .all(|it| self.selected_keys.iter().any(|k| k == &it.key));
+        if all_selected {
+            self.selected_keys.clear();
+            self.primary_selected = None;
+        } else {
+            self.selected_keys = self.items.iter().map(|it| it.key.clone()).collect();
+            self.primary_selected = self.selected_keys.first().cloned();
+        }
+        self.editing_field = None;
+        self.editing_note_key = None;
+        self.load_selected_detail_sync();
+        self.sync_services_selection();
+        if !self.plugins.sections.is_empty() {
+            self.refresh_plugin_sections();
+        }
+        cx.notify();
+    }
+
+    /// Deselect all items in the current list.
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selected_keys.is_empty() && self.primary_selected.is_none() {
+            return;
+        }
+        self.selected_keys.clear();
+        self.primary_selected = None;
+        self.editing_field = None;
+        self.editing_note_key = None;
+        self.load_selected_detail_sync();
+        self.sync_services_selection();
+        if !self.plugins.sections.is_empty() {
+            self.refresh_plugin_sections();
+        }
+        cx.notify();
+    }
+
     pub fn save_read_state_now(&self) {
         if self.is_demo {
             return;
@@ -3556,6 +3641,7 @@ impl AppState {
         self.show_card_doi = false;
         self.show_card_citekey = false;
         self.show_card_actions = true;
+        self.show_list_checkboxes = true;
         self.show_unread_dots = true;
         self.save_prefs_now();
         cx.notify();
@@ -5256,6 +5342,10 @@ impl AppState {
             MenuAction::OpenMergeItems(keys) => self.open_merge_items(keys, cx),
             MenuAction::OpenPluginManager => {
                 self.open_dialog = Some(ActiveDialog::PluginManager);
+                cx.notify();
+            }
+            MenuAction::OpenCustomizeCards => {
+                self.open_dialog = Some(ActiveDialog::CustomizeCards);
                 cx.notify();
             }
             MenuAction::OpenZoteroSignIn => {

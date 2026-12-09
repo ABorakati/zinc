@@ -688,6 +688,7 @@ pub(crate) struct SettingsSnapshot {
     show_card_tags: bool,
     show_card_star: bool,
     show_card_icons: bool,
+    show_list_checkboxes: bool,
     show_unread_dots: bool,
     group_by: GroupBy,
 
@@ -769,6 +770,7 @@ impl SettingsSnapshot {
             show_card_tags: s.show_card_tags,
             show_card_star: s.show_card_star,
             show_card_icons: s.show_card_icons,
+            show_list_checkboxes: s.show_list_checkboxes,
             show_unread_dots: s.show_unread_dots,
             group_by: s.group_by,
             settings_section: SectionId::from_str_or_default(&s.settings_section),
@@ -3435,6 +3437,19 @@ impl SettingsView {
                     .on_click(move |_ev, _window, cx| {
                         state.update(cx, |s, cx| {
                             s.show_card_icons = !s.show_card_icons;
+                            s.save_prefs_now();
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "layout.list_checkboxes" => {
+                let ctrl = toggle_switch("settings-list-checkboxes", snap.show_list_checkboxes, theme)
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.show_list_checkboxes = !s.show_list_checkboxes;
+                            s.save_prefs_now();
                             cx.notify();
                         });
                     })
@@ -3462,6 +3477,7 @@ impl SettingsView {
                         s.show_card_tags = true;
                         s.show_card_star = true;
                         s.show_card_icons = true;
+                        s.show_list_checkboxes = true;
                         s.save_prefs_now();
                         s.toast("Layout reset", None, ToastKind::Success, cx);
                     });
@@ -6339,6 +6355,7 @@ impl SettingsView {
 
         let mut list = div()
             .id("settings-csl-scroll")
+            .occlude()
             .flex()
             .flex_col()
             .w_full()

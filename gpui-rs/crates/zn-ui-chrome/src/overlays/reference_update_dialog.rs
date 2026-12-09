@@ -482,6 +482,7 @@ impl OverlayHostView {
         let hover_bg = with_alpha(theme.primary, 0.05);
         let mut list = div()
             .id("ref-updates-diff-list")
+            .occlude()
             .flex()
             .flex_col()
             .gap(px(4.))

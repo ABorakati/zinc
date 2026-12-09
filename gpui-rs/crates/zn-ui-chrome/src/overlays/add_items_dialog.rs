@@ -142,6 +142,7 @@ impl OverlayHostView {
 
         let mut list = div()
             .id("add-items-choice-list")
+            .occlude()
             .flex()
             .flex_col()
             .gap(px(2.))

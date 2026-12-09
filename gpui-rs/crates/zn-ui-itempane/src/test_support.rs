@@ -330,6 +330,15 @@ impl ItemPaneView {
         self.type_picker_open
     }
 
+    /// How far down the item type dropdown list is currently scrolled, in pixels.
+    pub fn test_type_picker_scroll_y(&self) -> f32 {
+        f32::from(-self.type_picker_scroll.offset().y)
+    }
+
+    pub fn test_type_picker_bounds(&self) -> gpui::Bounds<gpui::Pixels> {
+        self.type_picker_scroll.bounds()
+    }
+
     /// Choose an item type in the list under the Item Type row.
     pub fn test_choose_item_type(&mut self, item_key: &str, to: &str, cx: &mut Context<Self>) {
         self.request_item_type_change(item_key, to, cx);

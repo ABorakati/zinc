@@ -17,8 +17,8 @@ use zn_ui_theme::bidi::{
     Dir, auto_bidi, bidi_isolate, field_direction, is_rtl, safe_truncate_chars,
 };
 use zn_ui_theme::{
-    ThemeTokens, collection_folder_color, count_badge, icon, icon_button, item_type_icon,
-    item_type_label, glow_layer_rounded, parse_hex_color, with_alpha,
+    ThemeTokens, collection_folder_color, count_badge, glow_layer_rounded, icon, icon_button,
+    item_type_icon, item_type_label, parse_hex_color, scroll_thumb_overlay, with_alpha,
 };
 
 use crate::plugin_view::render_plugin_section;
@@ -1204,16 +1204,19 @@ pub fn render_info_section(
                 if type_picker_open {
                     let mut list = div()
                         .id("ip-item-type-list")
+                        .occlude()
                         .flex()
                         .flex_col()
                         .w_full()
                         .max_h(px(240.))
                         .overflow_y_scroll()
+                        .track_scroll(&view.type_picker_scroll)
                         .rounded(px(6.))
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.popover)
-                        .p(px(3.));
+                        .p(px(3.))
+                        .pr(px(9.));
                     for (type_id, label) in item_type_options(&item_type_id) {
                         let is_current = type_id == item_type_id;
                         let key = item_key.clone();
@@ -1222,6 +1225,7 @@ pub fn render_info_section(
                             div()
                                 .id(SharedString::from(format!("ip-item-type-opt-{type_id}")))
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .gap(px(6.))
                                 .rounded(px(4.))
@@ -1250,7 +1254,11 @@ pub fn render_info_section(
                                 ),
                         );
                     }
-                    stack = stack.child(list);
+                    let mut list_wrap = div().relative().w_full().child(list);
+                    if let Some(thumb) = scroll_thumb_overlay(&view.type_picker_scroll, theme) {
+                        list_wrap = list_wrap.child(thumb);
+                    }
+                    stack = stack.child(list_wrap);
                 }
                 stack.into_any_element()
             } else {
@@ -2943,12 +2951,15 @@ pub fn render_collections_section(
                 } else {
                     let mut results = div()
                         .id("ip-col-pick-list")
+                        .occlude()
                         .flex()
                         .flex_col()
                         .w_full()
                         .gap(px(2.))
                         .max_h(px(220.))
-                        .overflow_y_scroll();
+                        .overflow_y_scroll()
+                        .track_scroll(&view.col_picker_scroll)
+                        .pr(px(8.));
                     for choice in choices {
                         let pick_item = item_key.clone();
                         let pick_key = choice.key.clone();
@@ -2957,6 +2968,7 @@ pub fn render_collections_section(
                             div()
                                 .id(SharedString::from(format!("ip-col-pick-{}", choice.key)))
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .w_full()
                                 .gap(px(6.))
@@ -2983,7 +2995,11 @@ pub fn render_collections_section(
                                 .child(icon("plus", 12., theme.primary_deep)),
                         );
                     }
-                    picker = picker.child(results);
+                    let mut results_wrap = div().relative().w_full().child(results);
+                    if let Some(thumb) = scroll_thumb_overlay(&view.col_picker_scroll, theme) {
+                        results_wrap = results_wrap.child(thumb);
+                    }
+                    picker = picker.child(results_wrap);
                 }
                 col = col.child(picker);
             } else {

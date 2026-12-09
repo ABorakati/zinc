@@ -46,6 +46,10 @@ impl ItemPaneView {
     /// Open or close the list of item types under the Item Type row.
     pub(crate) fn toggle_type_picker(&mut self, cx: &mut Context<Self>) {
         self.type_picker_open = !self.type_picker_open;
+        if self.type_picker_open {
+            self.type_picker_scroll
+                .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+        }
         cx.notify();
     }
 

@@ -561,6 +561,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["icons", "item type", "pdf", "cards"],
     },
     SettingMeta {
+        id: "layout.list_checkboxes",
+        section: SectionId::Layout,
+        group: Some("Item cards"),
+        label: "Show selection checkboxes",
+        description: Some("Display checkboxes and a Select All toggle on the item list for quick multi-selection."),
+        keywords: &["checkbox", "checkboxes", "select all", "multi-select", "cards", "table"],
+    },
+    SettingMeta {
         id: "layout.reset",
         section: SectionId::Layout,
         group: Some("Reset"),

@@ -1330,6 +1330,7 @@ impl OverlayHostView {
         let view_h = (place.height - 2.0 - footer_box).max(0.0);
         let mut scroller = div()
             .id("overlay-menu-scroll")
+            .occlude()
             .flex()
             .flex_col()
             .w_full()
@@ -2442,6 +2443,7 @@ impl OverlayHostView {
             show_icons,
             show_actions,
             show_unread,
+            show_checkboxes,
         ) = {
             let st = self.state.read(cx);
             (
@@ -2455,6 +2457,7 @@ impl OverlayHostView {
                 st.show_card_icons,
                 st.show_card_actions,
                 st.show_unread_dots,
+                st.show_list_checkboxes,
             )
         };
 
@@ -2670,6 +2673,19 @@ impl OverlayHostView {
                 cx.listener(|this, _, _, cx| {
                     this.state.update(cx, |st, cx| {
                         st.show_unread_dots = !st.show_unread_dots;
+                        st.save_prefs_now();
+                        cx.notify();
+                    });
+                }),
+            ))
+            .child(customize_toggle_row(
+                "card-opt-checkboxes",
+                "Show selection checkboxes",
+                show_checkboxes,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.show_list_checkboxes = !st.show_list_checkboxes;
                         st.save_prefs_now();
                         cx.notify();
                     });
@@ -3287,6 +3303,7 @@ impl OverlayHostView {
             "icon" => {
                 let mut grid = div()
                     .id("col-icon-grid")
+                    .occlude()
                     .flex()
                     .flex_wrap()
                     .gap(px(6.))
@@ -4235,6 +4252,7 @@ impl OverlayHostView {
         let conflict_body = if !sync_conflicts.is_empty() {
             let mut list = div()
                 .id("sync-conflicts-scroll")
+                .occlude()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
@@ -4800,6 +4818,7 @@ impl OverlayHostView {
         let hover_bg = with_alpha(theme.foreground, 0.04);
         let mut group_list = div()
             .id("dup-groups-scroll")
+            .occlude()
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -4919,6 +4938,7 @@ impl OverlayHostView {
 
         let mut list = div()
             .id("plugin-manager-scroll")
+            .occlude()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -5402,6 +5422,7 @@ impl OverlayHostView {
         col.child(
             div()
                 .id("plugin-dialog-body-scroll")
+                .occlude()
                 .flex()
                 .flex_col()
                 .w_full()
@@ -7597,6 +7618,7 @@ impl OverlayHostView {
             .child(
                 div()
                     .id("plugin-permission-rows")
+                    .occlude()
                     .flex()
                     .flex_col()
                     .max_h(px(300.))

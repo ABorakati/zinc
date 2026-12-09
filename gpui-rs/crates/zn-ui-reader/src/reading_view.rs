@@ -3847,6 +3847,7 @@ pub fn render_reading_view(
             panel = panel.child(
                 div()
                     .id("reading-lightbox-caption")
+                    .occlude()
                     .flex_none()
                     .max_h(px(130.))
                     .overflow_y_scroll()

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use gpui::{
-    Div, ElementId, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString,
+    Div, ElementId, FontWeight, Hsla, InteractiveElement, ParentElement, ScrollHandle, SharedString,
     Stateful, Styled, Svg, TimedTransformation, Transformation, div, px,
 };
 
@@ -236,6 +236,81 @@ pub fn button(
             .text_color(fg)
             .whitespace_nowrap()
             .child(label.into()),
+    )
+}
+
+/// Compact Quiet Paper selection checkbox (supports unchecked, checked, and indeterminate).
+pub fn list_checkbox(
+    id: impl Into<ElementId>,
+    checked: bool,
+    indeterminate: bool,
+    theme: &ThemeTokens,
+) -> Stateful<Div> {
+    let active = checked || indeterminate;
+    let border_col = if active {
+        theme.primary
+    } else {
+        with_alpha(theme.muted_foreground, 0.55)
+    };
+    let hover_border = theme.primary;
+    let hover_bg = if active {
+        with_alpha(theme.primary, 0.88)
+    } else {
+        with_alpha(theme.primary, 0.10)
+    };
+    let mut box_el = div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .size(px(16.))
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(border_col)
+        .bg(if active {
+            theme.primary
+        } else {
+            Hsla::transparent_black()
+        })
+        .cursor_pointer()
+        .hover(move |s| s.border_color(hover_border).bg(hover_bg));
+    if checked {
+        box_el = box_el.child(icon("check", 11., theme.primary_foreground));
+    } else if indeterminate {
+        box_el = box_el.child(icon("minus", 11., theme.primary_foreground));
+    }
+    box_el
+}
+
+/// Thin right-edge scrollbar thumb indicator for scrollable popovers and nested lists.
+/// Renders nothing when the list fits without vertical scrolling.
+pub fn scroll_thumb_overlay(handle: &ScrollHandle, theme: &ThemeTokens) -> Option<Div> {
+    let max_y = f32::from(handle.max_offset().y);
+    if max_y <= 1.0 {
+        return None;
+    }
+    let viewport_h = f32::from(handle.bounds().size.height);
+    if viewport_h <= 8.0 {
+        return None;
+    }
+    let track_pad = 3.0_f32;
+    let track_h = (viewport_h - track_pad * 2.0).max(8.0);
+    let content_h = viewport_h + max_y;
+    let thumb_h = ((viewport_h / content_h) * track_h).clamp(22.0, track_h);
+    let scroll_y = (-f32::from(handle.offset().y)).clamp(0.0, max_y);
+    let frac = (scroll_y / max_y).clamp(0.0, 1.0);
+    let thumb_top = track_pad + frac * (track_h - thumb_h);
+
+    Some(
+        div()
+            .absolute()
+            .top(px(thumb_top))
+            .right(px(2.))
+            .w(px(4.))
+            .h(px(thumb_h))
+            .rounded_full()
+            .bg(with_alpha(theme.muted_foreground, 0.42)),
     )
 }
 

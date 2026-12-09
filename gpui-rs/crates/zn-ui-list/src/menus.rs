@@ -199,13 +199,13 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
             MenuAction::IndexMissingFiles,
         ),
         action_item(
-            "Customize Cards",
+            "Customize Cards…",
             Some("sliders-horizontal"),
             None,
             false,
             false,
             false,
-            MenuAction::OpenSettingsSection("appearance".into()),
+            MenuAction::OpenCustomizeCards,
         ),
     ];
 
@@ -973,4 +973,25 @@ pub fn column_picker_menu(
         MenuAction::RestoreColumnOrder,
     ));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_menu_customize_cards_dispatches_open_customize_cards() {
+        let st = AppState::open(None, true).expect("demo state");
+        let items = tools_menu(&st);
+        let found = items.iter().find_map(|item| match item {
+            PopupMenuItem::Action { label, action, .. } if label.contains("Customize Cards") => {
+                Some(action.clone())
+            }
+            _ => None,
+        });
+        assert!(
+            matches!(found, Some(MenuAction::OpenCustomizeCards)),
+            "expected MenuAction::OpenCustomizeCards, got {found:?}"
+        );
+    }
 }

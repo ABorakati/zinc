@@ -117,10 +117,12 @@ pub struct ItemPaneView {
     pub(crate) related_results: Vec<zn_ui_state::RelatedItem>,
     /// The list of item types under the Item Type row is open.
     pub(crate) type_picker_open: bool,
+    pub(crate) type_picker_scroll: ScrollHandle,
     /// An item type change that loses text and waits for the user to confirm.
     pub(crate) pending_type_change: Option<info_actions::PendingTypeChange>,
     /// The "Add to collection" picker is open.
     pub(crate) adding_collection: bool,
+    pub(crate) col_picker_scroll: ScrollHandle,
     pub(crate) collection_search_input: Entity<ZnTextInput>,
     /// The tag suggestion the arrow keys moved to.
     pub(crate) tag_suggest_index: Option<usize>,
@@ -283,8 +285,10 @@ impl ItemPaneView {
             adding_related: false,
             related_results: Vec::new(),
             type_picker_open: false,
+            type_picker_scroll: ScrollHandle::new(),
             pending_type_change: None,
             adding_collection: false,
+            col_picker_scroll: ScrollHandle::new(),
             collection_search_input,
             tag_suggest_index: None,
             bulk_collection_picker_open: false,

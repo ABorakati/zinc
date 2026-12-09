@@ -1802,6 +1802,7 @@ fn render_citation_card(
 
     let mut body = div()
         .id("reader-citation-popover-body")
+        .occlude()
         .flex()
         .flex_col()
         .max_h(px(420.))

@@ -388,6 +388,7 @@ fn scroll_box(
 ) -> impl IntoElement {
     let mut boxed = div()
         .id(id)
+        .occlude()
         .flex()
         .flex_wrap()
         .gap(px(4.))
@@ -664,6 +665,7 @@ fn results_block(
 
     let mut rows = div()
         .id("ss-results")
+        .occlude()
         .flex()
         .flex_col()
         .max_h(px(150.))
@@ -924,6 +926,7 @@ pub fn render(
 
     let mut rows_list = div()
         .id("ss-rows-scroll")
+        .occlude()
         .flex()
         .flex_col()
         .gap(px(6.))

@@ -12,8 +12,9 @@ use zn_ui_state::{
 };
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, safe_truncate_chars, Dir};
 use zn_ui_theme::{
-    elastic_listener, format_number, icon, item_type_icon, item_type_label, mix_hsla,
-    glow_layer_rounded, parse_hex_color, pressable, stretch_layer, with_alpha, ScrollEdges, ThemeTokens, WhenExt,
+    elastic_listener, format_number, glow_layer_rounded, icon, item_type_icon, item_type_label,
+    list_checkbox, mix_hsla, parse_hex_color, pressable, stretch_layer, with_alpha, ScrollEdges,
+    ThemeTokens, WhenExt,
 };
 
 use crate::drag::{build_drag_payload, DragGhostView};
@@ -1805,6 +1806,32 @@ fn render_card_row(
         )
         // The glow follows the pointer on every card, selected or not; selection adds the outline.
         .child(glow_layer_rounded(theme, 10.))
+        .when(st.show_list_checkboxes, |d| {
+            let state_cb = state.clone();
+            let key_cb = key.clone();
+            let focus_cb = focus_handle.clone();
+            d.child(
+                div()
+                    .id(("card-checkbox-wrap", row_idx))
+                    .flex()
+                    .flex_none()
+                    .items_start()
+                    .justify_center()
+                    .pt(px(3.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        focus_cb.focus(window, cx);
+                        let shift = ev.modifiers().shift;
+                        state_cb.update(cx, |st, cx| {
+                            st.toggle_select_item(key_cb.clone(), index, shift, cx);
+                        });
+                    })
+                    .child(list_checkbox(("card-checkbox", row_idx), selected, false, theme)),
+            )
+        })
         .child(left_col)
         .child(right_col);
 

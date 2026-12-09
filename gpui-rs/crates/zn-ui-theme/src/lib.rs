@@ -25,7 +25,7 @@ pub use overscroll::{
 };
 pub use primitives::{
     ButtonVariant, CARD_BORDER_WIDTH, CARD_INNER_RADIUS, CARD_RADIUS, WhenExt, button, card_surface, count_badge, divider, format_number,
-    icon_button, spinner, toggle_switch, v_divider,
+    icon_button, list_checkbox, scroll_thumb_overlay, spinner, toggle_switch, v_divider,
 };
 pub use text_input::{TextInputEvent, ZnTextInput, bind_text_input_keys};
 pub use tokens::{

@@ -31,6 +31,7 @@ mod fulltext_proxy;
 mod grouped_list_full_library;
 mod import_wiring_ui;
 mod item_layout_overflow;
+mod item_list_and_scroll_ui;
 mod item_pane_fields;
 mod item_pane_header;
 mod item_pane_sections;

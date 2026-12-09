@@ -6,8 +6,8 @@ use zn_ui_state::{
     ActiveDialog, AppState, GroupBy, LibraryView, MenuAction, QuickSearchMode, SortLevel, ViewMode,
 };
 use zn_ui_theme::{
-    ThemeTokens, WhenExt, auto_bidi, format_number, icon, is_rtl, mix_hsla, parse_hex_color,
-    pressable, spinner, v_divider, with_alpha,
+    ThemeTokens, WhenExt, auto_bidi, format_number, icon, is_rtl, list_checkbox, mix_hsla,
+    parse_hex_color, pressable, spinner, v_divider, with_alpha,
 };
 
 use crate::ItemsPaneView;
@@ -597,7 +597,16 @@ pub fn render_sort_bar(
     let group_by = st.group_by;
     let sort_levels = st.sort_levels.clone();
     let total = st.total_items;
+    let loaded_count = st.items.len();
     let selected_count = st.selected_keys.len();
+    let all_selected = loaded_count > 0
+        && selected_count >= loaded_count
+        && st
+            .items
+            .iter()
+            .all(|it| st.selected_keys.iter().any(|k| k == &it.key));
+    let some_selected = selected_count > 0 && !all_selected;
+    let show_checkboxes = st.show_list_checkboxes;
     let is_cards = st.view_mode == ViewMode::Cards;
 
     let pane_width = effective_pane_width(this, window);
@@ -672,14 +681,49 @@ pub fn render_sort_bar(
     let gap_x = if full { 8. } else { 6. };
     let pad_x = if full { 20. } else { 12. };
 
-    // Left controls (Group + Sort + Level chips + Add level); wraps cleanly when narrow.
+    // Left controls (optional Select All in Cards view + Group + Sort + Level chips + Add level); wraps cleanly when narrow.
     let mut left_controls = div()
         .flex()
         .flex_wrap()
         .min_w_0()
         .items_center()
         .gap_x(px(gap_x))
-        .gap_y(px(4.))
+        .gap_y(px(4.));
+
+    if is_cards && show_checkboxes && loaded_count > 0 {
+        let state_sel_all = state.clone();
+        let tip = if all_selected {
+            "Deselect all"
+        } else {
+            "Select all"
+        };
+        left_controls = left_controls.child(
+            div()
+                .id("sortbar-select-all")
+                .debug_selector(|| "sortbar-select-all".into())
+                .flex()
+                .flex_none()
+                .h(px(26.))
+                .items_center()
+                .gap(px(6.))
+                .px(px(4.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .tooltip(tag_tooltip(tip))
+                .hover(move |s| s.bg(hover_wash))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    state_sel_all.update(cx, |st, cx| st.toggle_select_all_items(cx));
+                })
+                .child(list_checkbox(
+                    "sortbar-select-all-box",
+                    all_selected,
+                    some_selected,
+                    theme,
+                )),
+        );
+    }
+
+    left_controls = left_controls
         // Group label / icon
         .child(
             div()
@@ -898,6 +942,33 @@ pub fn render_sort_bar(
                 .whitespace_nowrap()
                 .child(count_text),
         );
+
+    if selected_count > 1 {
+        let state_clr = state.clone();
+        right_controls = right_controls.child(
+            div()
+                .id("sortbar-clear-selection")
+                .debug_selector(|| "sortbar-clear-selection".into())
+                .flex()
+                .flex_none()
+                .h(px(22.))
+                .items_center()
+                .rounded(px(5.))
+                .px(px(6.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_wash))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    state_clr.update(cx, |st, cx| st.clear_selection(cx));
+                })
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .text_color(theme.primary)
+                        .whitespace_nowrap()
+                        .child("Clear"),
+                ),
+        );
+    }
 
     // Customise ghost button (Cards view)
     if is_cards {

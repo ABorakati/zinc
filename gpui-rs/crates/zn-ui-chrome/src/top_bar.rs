@@ -425,7 +425,7 @@ impl TopBarView {
                         false,
                         false,
                         false,
-                        MenuAction::Noop,
+                        MenuAction::OpenCustomizeCards,
                     ),
                     PopupMenuItem::Separator,
                     menu_action(

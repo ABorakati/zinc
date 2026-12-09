@@ -1279,6 +1279,7 @@ impl IntegrationDialogView {
         let hover_bg = with_alpha(theme.primary, 0.08);
         let mut list = div()
             .id("integration-citation-results")
+            .occlude()
             .flex()
             .flex_col()
             .gap(px(2.))
@@ -1617,6 +1618,7 @@ impl IntegrationDialogView {
         let hover_bg = with_alpha(theme.primary, 0.08);
         let mut style_list = div()
             .id("integration-prefs-style-list")
+            .occlude()
             .flex()
             .flex_col()
             .gap(px(2.))
@@ -2009,6 +2011,7 @@ impl IntegrationDialogView {
         if total > 0 {
             let mut list = div()
                 .id("integration-bib-entries")
+                .occlude()
                 .flex()
                 .flex_col()
                 .gap(px(2.))

@@ -18,8 +18,8 @@ use zn_ui_state::{
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
     ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener, format_number,
-    glow_layer_rounded, icon, item_type_icon, item_type_label, mix_hsla, parse_hex_color, stretch_layer,
-    with_alpha,
+    glow_layer_rounded, icon, item_type_icon, item_type_label, list_checkbox, mix_hsla,
+    parse_hex_color, stretch_layer, with_alpha,
 };
 
 use crate::ItemsPaneView;
@@ -33,6 +33,7 @@ use crate::menus::{
 
 const HEADER_H: f32 = 32.0;
 const ROW_H: f32 = 30.0;
+const CHECKBOX_COL_W: f32 = 32.0;
 pub const MIN_COL_WIDTH: f32 = 48.0;
 pub const MAX_COL_WIDTH: f32 = 640.0;
 
@@ -1216,7 +1217,17 @@ pub(crate) fn render_table_view(
         this.apply_table_column_action(action, theme, window, cx);
     }
 
-    let (cols, row_key, is_empty, empty_msg, footer_text, sort_levels) = {
+    let (
+        cols,
+        row_key,
+        is_empty,
+        empty_msg,
+        footer_text,
+        sort_levels,
+        show_checkboxes,
+        all_selected,
+        some_selected,
+    ) = {
         let st = this.state.read(cx);
         let cols = resolve_columns(st);
         let key = crate::RowCacheKey::from_state(this.state_gen, st);
@@ -1225,6 +1236,14 @@ pub(crate) fn render_table_view(
             this.table_rows_key = Some(key);
         }
         let is_empty = st.items.is_empty() || this.table_rows.is_empty();
+        let loaded_count = st.items.len();
+        let all_selected = loaded_count > 0
+            && st.selected_keys.len() >= loaded_count
+            && st
+                .items
+                .iter()
+                .all(|it| st.selected_keys.iter().any(|k| k == &it.key));
+        let some_selected = !st.selected_keys.is_empty() && !all_selected;
         let empty_msg = match st.view {
             LibraryView::Publications => "No items in My Publications",
             LibraryView::Trash => "Trash is empty",
@@ -1251,10 +1270,14 @@ pub(crate) fn render_table_view(
             empty_msg,
             footer_text,
             st.sort_levels.clone(),
+            st.show_list_checkboxes,
+            all_selected,
+            some_selected,
         )
     };
 
-    let total_col_width: f32 = cols.iter().map(|c| c.width).sum::<f32>().max(1.0);
+    let cb_w = if show_checkboxes { CHECKBOX_COL_W } else { 0.0 };
+    let total_col_width: f32 = (cols.iter().map(|c| c.width).sum::<f32>() + cb_w).max(1.0);
     this.table_total_width = total_col_width;
 
     let (viewport_w, raw_scroll_x) = {
@@ -1288,6 +1311,9 @@ pub(crate) fn render_table_view(
         total_col_width,
         scroll_x,
         active_resize_col.as_deref(),
+        show_checkboxes,
+        all_selected,
+        some_selected,
         this.table_header_cell_bounds.clone(),
         theme,
         cx,
@@ -1484,6 +1510,7 @@ fn render_table_range(
                 child,
                 row_idx,
                 total_width,
+                st.show_list_checkboxes,
                 &this.focus_handle,
                 &theme,
             )
@@ -1503,6 +1530,9 @@ fn render_table_header(
     total_width: f32,
     scroll_x: f32,
     active_resize_col: Option<&str>,
+    show_checkboxes: bool,
+    all_selected: bool,
+    some_selected: bool,
     header_cell_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     theme: &ThemeTokens,
     cx: &mut Context<ItemsPaneView>,
@@ -1514,14 +1544,9 @@ fn render_table_header(
     let resize_active = theme.primary;
     let state_ctx = state.clone();
 
-    let mut strip = div()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left(px(scroll_x))
-        .w(px(total_width))
-        .min_w(relative(1.))
+    let mut cols_strip = div()
         .flex()
+        .h_full()
         .items_center()
         .on_children_prepainted(move |children_bounds, _window, _cx| {
             *header_cell_bounds.borrow_mut() = children_bounds;
@@ -1676,8 +1701,48 @@ fn render_table_header(
                 }),
         );
 
-        strip = strip.child(cell);
+        cols_strip = cols_strip.child(cell);
     }
+
+    let mut strip = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(scroll_x))
+        .w(px(total_width))
+        .min_w(relative(1.))
+        .flex()
+        .items_center();
+
+    if show_checkboxes {
+        let state_all = state.clone();
+        strip = strip.child(
+            div()
+                .id("table-select-all-hdr")
+                .debug_selector(|| "table-select-all-hdr".into())
+                .flex()
+                .flex_none()
+                .w(px(CHECKBOX_COL_W))
+                .h_full()
+                .items_center()
+                .justify_center()
+                .border_r_1()
+                .border_color(with_alpha(theme.border, 0.40))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    state_all.update(cx, |st, cx| st.toggle_select_all_items(cx));
+                })
+                .child(list_checkbox(
+                    "table-select-all-box",
+                    all_selected,
+                    some_selected,
+                    theme,
+                )),
+        );
+    }
+
+    strip = strip.child(cols_strip);
 
     div()
         .id("table-header")
@@ -1978,6 +2043,34 @@ fn render_table_row(
             },
         )
         .child(glow_layer_rounded(theme, 0.));
+
+    if st.show_list_checkboxes {
+        let state_cb = state.clone();
+        let key_cb = key.clone();
+        let focus_cb = focus_handle.clone();
+        row = row.child(
+            div()
+                .id(("table-row-cb-cell", row_idx))
+                .flex()
+                .flex_none()
+                .w(px(CHECKBOX_COL_W))
+                .h_full()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    focus_cb.focus(window, cx);
+                    let shift = ev.modifiers().shift;
+                    state_cb.update(cx, |st, cx| {
+                        st.toggle_select_item(key_cb.clone(), item_index, shift, cx);
+                    });
+                })
+                .child(list_checkbox(("table-row-cb", row_idx), selected, false, theme)),
+        );
+    }
 
     let item_lang = field_str(item, "language");
     let item_lang_opt = item_lang.as_deref();
@@ -2283,6 +2376,7 @@ fn render_table_child_row(
     child: &ChildSummary,
     row_idx: usize,
     total_width: f32,
+    show_checkboxes: bool,
     focus_handle: &FocusHandle,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
@@ -2307,7 +2401,7 @@ fn render_table_child_row(
         .min_w(relative(1.))
         .items_center()
         .gap(px(6.))
-        .pl(px(36.))
+        .pl(px(36. + if show_checkboxes { CHECKBOX_COL_W } else { 0. }))
         .pr(px(12.))
         .border_b_1()
         .border_color(with_alpha(theme.border, 0.40))
