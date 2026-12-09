@@ -22,6 +22,7 @@ zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+flate2 = "1"
 rquickjs.workspace = true
 wasmtime.workspace = true
 ureq.workspace = true

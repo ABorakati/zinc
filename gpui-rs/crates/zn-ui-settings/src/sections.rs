@@ -165,8 +165,11 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         id: SectionId::Plugins,
         label: "Plugins",
         icon: "puzzle",
-        description: "Install, manage, and remove plugins and their permissions.",
-        keywords: &["plugins", "extensions", "install", "uninstall", "remove", "sandbox", "security", "permissions"],
+        description: "Install and manage sandboxed WASM plugins, web extractors, and optional Zotero site translators.",
+        keywords: &[
+            "plugins", "extensions", "install", "uninstall", "remove", "sandbox", "security",
+            "permissions", "wasm", "extractors", "translators", "zotero", "sync", "capture",
+        ],
     },
     SectionMeta {
         id: SectionId::Integrations,
@@ -856,6 +859,28 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         label: "Installed plugins",
         description: Some("Install new plugins, turn them on or off, review permissions, or remove them."),
         keywords: &["installed", "plugins", "extensions", "install", "uninstall", "remove", "permissions", "toggle"],
+    },
+    SettingMeta {
+        id: "plugins.web_extractors",
+        section: SectionId::Plugins,
+        group: Some("Web Extractors & Site Translators"),
+        label: "WASM web extractors",
+        description: Some("Sandboxed, data-only .znplugin extractors (zinc:plugin/web-extractor) that parse specific websites before built-in extraction."),
+        keywords: &[
+            "web", "extractor", "extractors", "wasm", "znplugin", "youtube", "site", "capture",
+            "metadata", "scraper", "priority", "plugins",
+        ],
+    },
+    SettingMeta {
+        id: "plugins.zotero_translators",
+        section: SectionId::Plugins,
+        group: Some("Web Extractors & Site Translators"),
+        label: "Optional Zotero site translators",
+        description: Some("Download or update Zotero's community site translators (AGPL-3.0, unbundled) into your local data folder for bespoke websites."),
+        keywords: &[
+            "zotero", "translators", "sync", "download", "update", "agpl", "site", "extractors",
+            "web", "capture", "prefer", "parity", "quickjs",
+        ],
     },
     // ---- Integrations
     SettingMeta {

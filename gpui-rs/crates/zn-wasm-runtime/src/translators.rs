@@ -1036,10 +1036,12 @@ fn candidate_translator_dirs() -> Vec<PathBuf> {
             dirs.push(PathBuf::from(env_dir));
         }
     }
-    // `zinc-vendor update-translators` writes the newest translators to `<data folder>/translators`;
-    // they win over the copy that ships with the app.
+    // `zinc-vendor update-translators` and Settings > Plugins write optional Zotero translators
+    // to `<data folder>/translators`; they win over any bundled copy.
     if let Some(data) = zn_base::util::platform_dirs::data_dir_override() {
         dirs.push(data.join("translators"));
+    } else {
+        dirs.push(crate::translator_sync::default_user_translators_dir());
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {

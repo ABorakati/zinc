@@ -718,6 +718,7 @@ pub(crate) struct SettingsSnapshot {
     /// The zotero.org account this library is linked to, and its sync settings.
     pub(crate) zotero_sync: zn_ui_state::ZoteroSyncAccount,
     plugins: Vec<InstalledPluginInfo>,
+    web_extractors: zn_ui_state::WebExtractorsStatus,
     service_status: ServiceStatus,
     integrations_status: zn_services::IntegrationsStatus,
     integrations_loaded: bool,
@@ -782,6 +783,7 @@ impl SettingsSnapshot {
             sync_status: s.sync_status.clone(),
             zotero_sync: s.zotero_sync_account(),
             plugins: s.plugins.plugins.clone(),
+            web_extractors: s.web_extractors_status(),
             service_status: s.service_status.clone(),
             integrations_status: s.integrations_status.clone(),
             integrations_loaded: s.integrations_loaded,
@@ -1347,7 +1349,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn browse_install_plugin(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn browse_install_plugin(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: true,
@@ -4426,6 +4428,23 @@ impl SettingsView {
             "plugins.installed" => {
                 let ctrl = self.render_plugins_list(snap, theme, cx).into_any_element();
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
+            "plugins.web_extractors" => crate::extractors_section::render_wasm_extractors_row(
+                meta,
+                last,
+                &snap.web_extractors,
+                theme,
+                cx,
+            ),
+            "plugins.zotero_translators" => {
+                crate::extractors_section::render_zotero_translators_row(
+                    &state,
+                    meta,
+                    last,
+                    &snap.web_extractors,
+                    theme,
+                    cx,
+                )
             }
 
             // ======================== INTEGRATIONS ========================

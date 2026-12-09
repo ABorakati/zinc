@@ -474,6 +474,7 @@ fn resolve_web_url_with(
     url: &str,
     net_opts: &NetOptions,
     allow_translator_network: bool,
+    prefer_site_translators: bool,
 ) -> Lookup {
     let mut registry = WebExtractorRegistry::new();
     let matched_plugins = plugin_host.map_or(0, |host| {
@@ -487,6 +488,7 @@ fn resolve_web_url_with(
         url,
         net_opts,
         allow_translator_network,
+        prefer_site_translators,
     )
 }
 
@@ -499,8 +501,15 @@ fn resolve_web_url_with_registry(
     url: &str,
     net_opts: &NetOptions,
     allow_translator_network: bool,
+    prefer_site_translators: bool,
 ) -> Lookup {
-    let catalog_adapter = CatalogWebExtractorAdapter::new(catalog.clone(), allow_translator_network);
+    let zotero_priority_offset = if prefer_site_translators {
+        0
+    } else {
+        ZOTERO_TRANSLATOR_PRIORITY_OFFSET
+    };
+    let catalog_adapter = CatalogWebExtractorAdapter::new(catalog.clone(), allow_translator_network)
+        .with_priority_offset(zotero_priority_offset);
     let has_site_translators = catalog_adapter.has_matching_translators(url);
 
     // Default fast path: no installed WASM web-extractor plugin and no optional user-installed
@@ -534,7 +543,7 @@ fn resolve_web_url_with_registry(
                     ZOTERO_CATALOG_EXTRACTOR_ID,
                     "Zotero Site Translators",
                     Vec::new(),
-                    ZOTERO_TRANSLATOR_PRIORITY_OFFSET,
+                    zotero_priority_offset,
                     true,
                     Box::new(catalog_adapter),
                 );
@@ -580,6 +589,7 @@ fn resolve_online(
     identifier: &Identifier,
     net_opts: &NetOptions,
     allow_translator_network: bool,
+    prefer_site_translators: bool,
 ) -> Lookup {
     match identifier {
         Identifier::Bibliographic(parsed) => match resolve_identifier_online(&parsed.raw) {
@@ -593,6 +603,7 @@ fn resolve_online(
             url,
             net_opts,
             allow_translator_network,
+            prefer_site_translators,
         ),
     }
 }
@@ -654,6 +665,7 @@ impl AppState {
         {
             let plugin_host = self.plugin_host.clone();
             let catalog = self.translators.clone();
+            let prefer_site_translators = self.prefer_site_translators;
             let using_hook = self.metadata_http_hook.is_some();
             let http: Arc<dyn HttpBackend + Send + Sync> = self
                 .metadata_http_hook
@@ -679,6 +691,7 @@ impl AppState {
                         id,
                         &net_opts,
                         !using_hook,
+                        prefer_site_translators,
                     )
                 },
                 Self::find_and_attach_pdf_quiet,
@@ -1060,7 +1073,7 @@ mod tests {
                 .with_json(crossref_url, crossref_body),
         );
 
-        let lookup = resolve_web_url_with(None, &catalog, http, page_url, &fast_net_opts(), false);
+        let lookup = resolve_web_url_with(None, &catalog, http, page_url, &fast_net_opts(), false, false);
         let Lookup::Found(items) = lookup else {
             panic!("expected Lookup::Found from native html_meta, got {lookup:?}");
         };
@@ -1121,6 +1134,7 @@ mod tests {
             blog_url,
             &fast_net_opts(),
             false,
+            false,
         ) else {
             panic!("expected plain webpage to resolve via native html_meta");
         };
@@ -1139,11 +1153,12 @@ mod tests {
                 empty_url,
                 &fast_net_opts(),
                 false,
+                false,
             ),
             Lookup::UnsupportedUrl
         ));
         assert!(matches!(
-            resolve_web_url_with(None, &catalog, http, missing_url, &fast_net_opts(), false),
+            resolve_web_url_with(None, &catalog, http, missing_url, &fast_net_opts(), false, false),
             Lookup::NotFound
         ));
     }
@@ -1207,6 +1222,7 @@ mod tests {
             sparse_url,
             &fast_net_opts(),
             false,
+            false,
         ) else {
             panic!("expected optional user-installed site translator to produce a case item");
         };
@@ -1214,13 +1230,14 @@ mod tests {
         assert_eq!(case_items[0].get("itemType").and_then(Value::as_str), Some("case"));
         assert_eq!(case_items[0].get("court").and_then(Value::as_str), Some("UKSC"));
 
-        // 2. Page with scholarly Highwire metadata resolves directly via built-in native Rust extraction.
+        // 2. Page with scholarly Highwire metadata resolves directly via built-in native Rust extraction when prefer_site_translators is false.
         let Lookup::Found(article_items) = resolve_web_url_with(
             None,
             &catalog,
-            http,
+            Arc::clone(&http),
             scholarly_url,
             &fast_net_opts(),
+            false,
             false,
         ) else {
             panic!("expected built-in native html_meta to resolve scholarly page");
@@ -1233,6 +1250,28 @@ mod tests {
         assert_eq!(
             article_items[0].get("title").and_then(Value::as_str),
             Some("Structured Scholarly Case Note")
+        );
+
+        // 3. When prefer_site_translators is true, the installed Zotero site translator runs before built-in native html_meta.
+        let Lookup::Found(preferred_items) = resolve_web_url_with(
+            None,
+            &catalog,
+            http,
+            scholarly_url,
+            &fast_net_opts(),
+            false,
+            true,
+        ) else {
+            panic!("expected preferred site translator to resolve scholarly page");
+        };
+        assert_eq!(preferred_items.len(), 1);
+        assert_eq!(
+            preferred_items[0].get("itemType").and_then(Value::as_str),
+            Some("case")
+        );
+        assert_eq!(
+            preferred_items[0].get("court").and_then(Value::as_str),
+            Some("UKSC")
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1400,6 +1439,7 @@ mod tests {
             yt_url,
             &fast_net_opts(),
             false,
+            false,
         ) else {
             panic!("expected installed WASM web-extractor to resolve YouTube page");
         };
@@ -1506,6 +1546,7 @@ mod tests {
             scholarly_url,
             &fast_net_opts(),
             false,
+            false,
         ) else {
             panic!("expected fallback to native html_meta after WASM trap");
         };
@@ -1525,6 +1566,7 @@ mod tests {
             http,
             sparse_url,
             &fast_net_opts(),
+            false,
             false,
         ) else {
             panic!("expected fallback to optional Zotero site translator after WASM trap");
@@ -1610,6 +1652,7 @@ mod tests {
             rich_url,
             &fast_net_opts(),
             false,
+            false,
         ) else {
             panic!("expected rich native article");
         };
@@ -1625,6 +1668,7 @@ mod tests {
             http,
             sparse_url,
             &fast_net_opts(),
+            false,
             false,
         ) else {
             panic!("expected low-priority WASM plugin report");

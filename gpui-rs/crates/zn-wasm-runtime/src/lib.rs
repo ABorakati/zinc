@@ -46,6 +46,7 @@ pub mod sandbox;
 
 pub mod translator_js;
 pub mod translator_metadata;
+pub mod translator_sync;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod translator_vendor;
 pub mod translators;
@@ -119,6 +120,15 @@ pub use translator_js::{CachedHttpResponse, HttpSessionState, SessionCookie};
 pub use translator_metadata::{
     extract_coins_metadata, extract_json_ld_metadata, extract_url_identifiers,
     parse_context_object_kev, UrlIdentifiers,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use translator_sync::{
+    default_user_translators_base_dir, default_user_translators_dir, read_translator_source_info,
+    remove_synced_translators, sync_zotero_translators,
+};
+pub use translator_sync::{
+    TranslatorSourceInfo, TranslatorSyncResult, DEFAULT_MIN_TRANSLATORS_FOR_SYNC,
+    DEFAULT_ZOTERO_TRANSLATORS_TARBALL_URL,
 };
 pub use translators::{
     extract_leading_json_object, parse_translator_file, parse_translator_header, TranslatorCatalog,

@@ -325,6 +325,9 @@ pub struct AppState {
     pub shortcuts_revision: u64,
     pub auto_attach_pdfs: bool,
     pub auto_tag: bool,
+    pub prefer_site_translators: bool,
+    pub translator_sync_busy: bool,
+    pub translator_sync_error: Option<String>,
     pub openurl_resolver: String,
     pub fulltext_settings: zn_services::fulltext_sources::FullTextSettings,
     pub sync_status: SyncState,
@@ -844,6 +847,9 @@ impl AppState {
             shortcuts_revision: 0,
             auto_attach_pdfs: prefs.auto_attach_pdfs,
             auto_tag: prefs.auto_tag,
+            prefer_site_translators: prefs.prefer_site_translators,
+            translator_sync_busy: false,
+            translator_sync_error: None,
             openurl_resolver: prefs.openurl_resolver,
             fulltext_settings,
             sync_status: SyncState::Idle,
@@ -1076,6 +1082,7 @@ impl AppState {
                 reader_open_reading_view: self.reader_open_reading_view,
                 auto_attach_pdfs: self.auto_attach_pdfs,
                 auto_tag: self.auto_tag,
+                prefer_site_translators: self.prefer_site_translators,
                 openurl_resolver: self.openurl_resolver.clone(),
                 fulltext_settings: Some(self.fulltext_settings.clone()),
                 item_menu_order: self.item_menu.to_prefs().0,
@@ -1101,6 +1108,199 @@ impl AppState {
         self.refresh_cite_preview(cx);
         self.save_prefs_now();
         cx.notify();
+    }
+
+    /// Snapshot of installed WASM web-extractor plugins and optional Zotero site translators for
+    /// Settings > Plugins. Non-blocking so it is safe to call on every UI render.
+    pub fn web_extractors_status(&self) -> WebExtractorsStatus {
+        let wasm_extractors = self
+            .plugin_host
+            .lock()
+            .map(|ph| ph.list_web_extractors())
+            .unwrap_or_default();
+
+        let (translator_count, web_translator_count, translator_dir, translator_commit, translator_fetched_at, is_user_synced_dir) =
+            if self.translators.is_ready() {
+                let count = self.translators.count();
+                let web_count = self.translators.list_web().len();
+                #[cfg(not(target_arch = "wasm32"))]
+                let (dir_str, commit, fetched_at, is_user_dir) = {
+                    let user_dir = zn_wasm_runtime::default_user_translators_dir();
+                    if let Some(dir) = self.translators.source_dir() {
+                        let info = zn_wasm_runtime::read_translator_source_info(dir);
+                        let is_user = dir == user_dir.as_path();
+                        (
+                            Some(dir.display().to_string()),
+                            info.as_ref().and_then(|i| i.commit.clone()),
+                            info.as_ref().and_then(|i| i.fetched_at.clone()),
+                            is_user,
+                        )
+                    } else {
+                        (None, None, None, false)
+                    }
+                };
+                #[cfg(target_arch = "wasm32")]
+                let (dir_str, commit, fetched_at, is_user_dir): (
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    bool,
+                ) = (None, None, None, false);
+                (count, web_count, dir_str, commit, fetched_at, is_user_dir)
+            } else {
+                (self.translators.count(), 0, None, None, None, false)
+            };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let default_translators_dir = Some(
+            zn_wasm_runtime::default_user_translators_dir()
+                .display()
+                .to_string(),
+        );
+        #[cfg(target_arch = "wasm32")]
+        let default_translators_dir: Option<String> = None;
+
+        WebExtractorsStatus {
+            translator_count,
+            web_translator_count,
+            translator_dir,
+            default_translators_dir,
+            translator_commit,
+            translator_fetched_at,
+            is_user_synced_dir,
+            sync_busy: self.translator_sync_busy,
+            last_sync_error: self.translator_sync_error.clone(),
+            prefer_site_translators: self.prefer_site_translators,
+            wasm_extractors,
+        }
+    }
+
+    /// Toggle whether optional installed Zotero site translators run before Zinc's built-in Rust
+    /// HTML metadata extractor when capturing a web URL.
+    pub fn set_prefer_site_translators(&mut self, prefer: bool, cx: &mut Context<Self>) {
+        if self.prefer_site_translators == prefer {
+            return;
+        }
+        self.prefer_site_translators = prefer;
+        self.save_prefs_now();
+        cx.notify();
+    }
+
+    /// Download or refresh optional upstream Zotero translators (`zotero/translators`, AGPL-3.0)
+    /// into Zinc's per-user data directory and reload the live `TranslatorCatalog` in place.
+    pub fn sync_optional_zotero_translators(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.translator_sync_busy {
+                return;
+            }
+            self.translator_sync_busy = true;
+            self.translator_sync_error = None;
+            cx.notify();
+
+            let base_dir = zn_wasm_runtime::default_user_translators_base_dir();
+            let source_url = zn_wasm_runtime::DEFAULT_ZOTERO_TRANSLATORS_TARBALL_URL.to_owned();
+            let min_translators = zn_wasm_runtime::DEFAULT_MIN_TRANSLATORS_FOR_SYNC;
+
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let synced = zn_wasm_runtime::sync_zotero_translators(
+                            &base_dir,
+                            &source_url,
+                            min_translators,
+                        )?;
+                        let catalog = TranslatorCatalog::from_dir(&synced.dir);
+                        Ok::<_, anyhow::Error>((synced, catalog))
+                    })
+                    .await;
+
+                let _ = this.update(cx, |st, cx| {
+                    st.translator_sync_busy = false;
+                    match res {
+                        Ok((synced, catalog)) => {
+                            st.translators = catalog;
+                            st.service_status.translator_count = synced.count;
+                            st.translator_sync_error = None;
+                            let detail = match &synced.commit {
+                                Some(sha) => format!(
+                                    "{} web translators synced ({})",
+                                    synced.web_count,
+                                    &sha[..sha.len().min(7)]
+                                ),
+                                None => format!("{} web translators synced", synced.web_count),
+                            };
+                            st.toast(
+                                format!("Synced {} Zotero translators", synced.count),
+                                Some(detail),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            st.translator_sync_error = Some(msg.clone());
+                            st.toast(
+                                "Translator sync failed",
+                                Some(msg),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.toast(
+                "Zotero translator sync is only available in Zinc Desktop",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+        }
+    }
+
+    /// Remove user-synced optional Zotero translators from `<data_dir>/translators` and refresh
+    /// the live catalog so Zinc falls back to its built-in MIT/Apache Rust extractor.
+    pub fn remove_optional_zotero_translators(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.translator_sync_busy {
+                return;
+            }
+            let base_dir = zn_wasm_runtime::default_user_translators_base_dir();
+            match zn_wasm_runtime::remove_synced_translators(&base_dir) {
+                Ok(removed) => {
+                    self.translators = TranslatorCatalog::discover_background();
+                    self.service_status.translator_count = self.translators.count();
+                    self.translator_sync_error = None;
+                    if removed {
+                        self.toast(
+                            "Removed synced Zotero translators",
+                            Some("URL capture now uses Zinc's built-in Rust extractor and any installed WASM plugins.".into()),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.translator_sync_error = Some(msg.clone());
+                    self.toast("Could not remove translators", Some(msg), ToastKind::Error, cx);
+                    cx.notify();
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cx;
+        }
     }
 
     /// Change a shortcut and save it. `replace` lets the new keys take over from another command

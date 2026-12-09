@@ -327,6 +327,23 @@ pub struct ServiceStatus {
     pub webdav_url: Option<String>,
 }
 
+/// Live snapshot of Zinc's web-capture pipeline for Settings > Plugins:
+/// installed `.znplugin` WASM web-extractors + optional user-synced Zotero site translators.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebExtractorsStatus {
+    pub translator_count: usize,
+    pub web_translator_count: usize,
+    pub translator_dir: Option<String>,
+    pub default_translators_dir: Option<String>,
+    pub translator_commit: Option<String>,
+    pub translator_fetched_at: Option<String>,
+    pub is_user_synced_dir: bool,
+    pub sync_busy: bool,
+    pub last_sync_error: Option<String>,
+    pub prefer_site_translators: bool,
+    pub wasm_extractors: Vec<zn_wasm_runtime::WebExtractorRegistration>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DragItemsPayload {
     pub keys: Vec<String>,
@@ -904,6 +921,11 @@ pub struct PersistedPrefs {
     pub auto_attach_pdfs: bool,
     #[serde(default = "default_true")]
     pub auto_tag: bool,
+    /// When optional Zotero site translators are installed, run matching site translators before
+    /// Zinc's built-in HTML metadata extractor (highest Zotero compatibility, still behind
+    /// dedicated WASM web-extractor plugins and falling back to built-in Rust extraction).
+    #[serde(default)]
+    pub prefer_site_translators: bool,
     #[serde(default)]
     pub openurl_resolver: String,
     #[serde(default)]
@@ -972,6 +994,7 @@ impl Default for PersistedPrefs {
             reader_open_reading_view: false,
             auto_attach_pdfs: true,
             auto_tag: true,
+            prefer_site_translators: false,
             openurl_resolver: String::new(),
             fulltext_settings: None,
             item_menu_order: Vec::new(),

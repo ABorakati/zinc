@@ -1,6 +1,7 @@
 mod about_section;
 mod bbt_section;
 mod controls;
+mod extractors_section;
 #[cfg(not(target_arch = "wasm32"))]
 mod fulltext_section;
 #[cfg(not(target_arch = "wasm32"))]

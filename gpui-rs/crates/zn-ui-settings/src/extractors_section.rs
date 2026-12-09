@@ -1,0 +1,537 @@
+//! Settings > Plugins > Web Extractors & Site Translators.
+//!
+//! Displays:
+//! 1. Installed `.znplugin` WASM `web-extractor` plugins (`zinc:plugin/web-extractor@0.1.0`) with
+//!    their priority, active state, and URL pattern counts, plus an install shortcut.
+//! 2. Optional user-synced Zotero site translators (`AGPL-3.0`, not bundled with Zinc) with
+//!    one-click Download / Update, Open Folder, Remove, and the "Prefer installed site
+//!    translators" priority toggle.
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
+
+use gpui::{
+    Context, Div, Entity, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, div, px,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_ui_state::ToastKind;
+use zn_ui_state::{AppState, WebExtractorsStatus};
+use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon, toggle_switch};
+
+use crate::controls::{BadgeTone, setting_row_block, status_badge};
+use crate::sections::SettingMeta;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::view::open_directory_in_file_manager;
+use crate::view::SettingsView;
+
+/// Visual status summary for the optional Zotero translators card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TranslatorStatusPresentation {
+    pub badge_label: String,
+    pub badge_tone: BadgeTone,
+    pub summary_line: String,
+    pub primary_button_label: &'static str,
+}
+
+/// Computes user-facing status labels for the optional Zotero site translators card.
+pub(crate) fn translator_status_presentation(
+    status: &WebExtractorsStatus,
+) -> TranslatorStatusPresentation {
+    if status.sync_busy {
+        return TranslatorStatusPresentation {
+            badge_label: "Syncing…".to_owned(),
+            badge_tone: BadgeTone::Primary,
+            summary_line: "Downloading latest upstream zotero/translators archive…".to_owned(),
+            primary_button_label: "Syncing…",
+        };
+    }
+
+    if status.translator_count == 0 {
+        return TranslatorStatusPresentation {
+            badge_label: "Not Installed".to_owned(),
+            badge_tone: BadgeTone::Muted,
+            summary_line: "Using Zinc's built-in Rust HTML metadata extractor (MIT OR Apache-2.0) and any installed WASM extractor plugins.".to_owned(),
+            primary_button_label: "Download Zotero Translators",
+        };
+    }
+
+    let badge_label = if status.web_translator_count > 0 {
+        format!("{} web · {} total", status.web_translator_count, status.translator_count)
+    } else {
+        format!("{} installed", status.translator_count)
+    };
+
+    let mut parts = Vec::new();
+    if let Some(sha) = status.translator_commit.as_deref().filter(|s| !s.is_empty()) {
+        let short: String = sha.chars().take(7).collect();
+        parts.push(format!("Commit {short}"));
+    }
+    if let Some(ts) = status.translator_fetched_at.as_deref().filter(|s| !s.is_empty()) {
+        let date_part = ts.split('T').next().unwrap_or(ts);
+        parts.push(format!("Synced {date_part}"));
+    }
+    let summary_line = if parts.is_empty() {
+        "Loaded from local translators folder.".to_owned()
+    } else {
+        parts.join(" · ")
+    };
+
+    TranslatorStatusPresentation {
+        badge_label,
+        badge_tone: BadgeTone::Success,
+        summary_line,
+        primary_button_label: "Update Translators",
+    }
+}
+
+/// Short human-readable summary of the active URL capture priority order.
+pub(crate) fn pipeline_order_caption(prefer_site_translators: bool) -> &'static str {
+    if prefer_site_translators {
+        "Order: Installed WASM extractors → Installed Zotero site translators → Built-in Rust HTML extractor (fallback)"
+    } else {
+        "Order: Installed WASM extractors → Built-in Rust HTML extractor → Optional Zotero site translators (sparse pages)"
+    }
+}
+
+/// Renders the `plugins.web_extractors` settings block in Settings > Plugins.
+pub(crate) fn render_wasm_extractors_row(
+    meta: &SettingMeta,
+    last: bool,
+    status: &WebExtractorsStatus,
+    theme: &ThemeTokens,
+    cx: &mut Context<SettingsView>,
+) -> Div {
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .w_full()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme.border_soft)
+        .bg(theme.card)
+        .p(px(12.));
+
+    // Header row: pipeline caption + Install button
+    card = card.child(
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(icon("globe", 14., theme.muted_foreground))
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(pipeline_order_caption(status.prefer_site_translators)),
+                    ),
+            )
+            .child(
+                button(
+                    "settings-install-wasm-extractor",
+                    "Install Extractor Plugin…",
+                    Some("plus"),
+                    ButtonVariant::Outline,
+                    26.,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.browse_install_plugin(cx);
+                })),
+            ),
+    );
+
+    if status.wasm_extractors.is_empty() {
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(theme.muted)
+                .px(px(10.))
+                .py(px(8.))
+                .child(icon("puzzle", 13., theme.muted_foreground))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            "No WASM web-extractor plugins installed yet. Install a .znplugin targeting the data-only plugin-extractor world (for example, youtube-extractor) to add sandboxed site extractors.",
+                        ),
+                ),
+        );
+    } else {
+        let mut list = div().flex().flex_col().gap(px(6.)).w_full();
+        for ext in &status.wasm_extractors {
+            let pattern_label = match ext.url_patterns.len() {
+                0 => "All URLs".to_owned(),
+                1 => "1 URL rule".to_owned(),
+                n => format!("{n} URL rules"),
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.muted)
+                    .px(px(10.))
+                    .py(px(7.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(ext.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme.font_mono.clone())
+                                    .text_size(px(11. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{} · {pattern_label}", ext.plugin_id)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(status_badge(
+                                format!("Priority {}", ext.default_priority),
+                                BadgeTone::Muted,
+                                theme,
+                            ))
+                            .child(if ext.active {
+                                status_badge("Active", BadgeTone::Success, theme)
+                            } else {
+                                status_badge("Declared", BadgeTone::Muted, theme)
+                            }),
+                    ),
+            );
+        }
+        card = card.child(list);
+    }
+
+    setting_row_block(meta.label, meta.description, last, card.into_any_element(), theme)
+}
+
+/// Renders the `plugins.zotero_translators` settings block in Settings > Plugins.
+pub(crate) fn render_zotero_translators_row(
+    state: &Entity<AppState>,
+    meta: &SettingMeta,
+    last: bool,
+    status: &WebExtractorsStatus,
+    theme: &ThemeTokens,
+    _cx: &mut Context<SettingsView>,
+) -> Div {
+    let pres = translator_status_presentation(status);
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .w_full()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme.border_soft)
+        .bg(theme.card)
+        .p(px(12.));
+
+    // Top status header
+    let st_sync = state.clone();
+    let sync_busy = status.sync_busy;
+    let mut action_buttons = div().flex().flex_row().flex_wrap().items_center().gap(px(6.));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        action_buttons = action_buttons.child(
+            button(
+                "settings-sync-zotero-translators",
+                pres.primary_button_label,
+                Some("refresh-cw"),
+                ButtonVariant::Primary,
+                26.,
+                theme,
+            )
+            .on_click(move |_ev, _window, cx| {
+                if sync_busy {
+                    return;
+                }
+                st_sync.update(cx, |s, cx| s.sync_optional_zotero_translators(cx));
+            }),
+        );
+
+        let folder_to_open: Option<PathBuf> = status
+            .translator_dir
+            .as_deref()
+            .or(status.default_translators_dir.as_deref())
+            .map(PathBuf::from);
+        if let Some(folder_to_open) = folder_to_open {
+            let st_open = state.clone();
+            action_buttons = action_buttons.child(
+                button(
+                    "settings-open-translators-dir",
+                    "Open Folder",
+                    Some("folder-open"),
+                    ButtonVariant::Outline,
+                    26.,
+                    theme,
+                )
+                .on_click(move |_ev, _window, cx| {
+                    let _ = std::fs::create_dir_all(&folder_to_open);
+                    let res = open_directory_in_file_manager(&folder_to_open);
+                    let dir_display = folder_to_open.display().to_string();
+                    st_open.update(cx, |s, cx| match res {
+                        Ok(_) => s.toast(
+                            "Opened translators folder",
+                            Some(dir_display),
+                            ToastKind::Info,
+                            cx,
+                        ),
+                        Err(err) => s.toast(
+                            "Could not open translators folder",
+                            Some(err),
+                            ToastKind::Error,
+                            cx,
+                        ),
+                    });
+                }),
+            );
+        }
+
+        if status.is_user_synced_dir && status.translator_count > 0 {
+            let st_remove = state.clone();
+            action_buttons = action_buttons.child(
+                button(
+                    "settings-remove-zotero-translators",
+                    "Remove",
+                    Some("trash-2"),
+                    ButtonVariant::Danger,
+                    26.,
+                    theme,
+                )
+                .on_click(move |_ev, _window, cx| {
+                    st_remove.update(cx, |s, cx| s.remove_optional_zotero_translators(cx));
+                }),
+            );
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (st_sync, sync_busy);
+        action_buttons = action_buttons.child(status_badge(
+            "Desktop only",
+            BadgeTone::Muted,
+            theme,
+        ));
+    }
+
+    card = card.child(
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(status_badge(pres.badge_label, pres.badge_tone, theme))
+                            .child(status_badge(
+                                "Optional · AGPL-3.0 · Not bundled",
+                                BadgeTone::Muted,
+                                theme,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(pres.summary_line),
+                    ),
+            )
+            .child(action_buttons),
+    );
+
+    if let Some(dir) = status.translator_dir.as_deref() {
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(6.))
+                .bg(theme.muted)
+                .px(px(10.))
+                .py(px(6.))
+                .child(icon("folder", 12., theme.muted_foreground))
+                .child(
+                    div()
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(dir.to_owned()),
+                ),
+        );
+    }
+
+    if let Some(err) = status.last_sync_error.as_deref() {
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.muted)
+                .px(px(10.))
+                .py(px(7.))
+                .child(icon("alert-triangle", 13., theme.foreground))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .text_color(theme.foreground)
+                        .child(format!("Last sync failed: {err}")),
+                ),
+        );
+    }
+
+    // Divider + "Prefer installed site translators" toggle
+    let st_prefer = state.clone();
+    let prefer_now = status.prefer_site_translators;
+    let prefer_toggle = toggle_switch(
+        "settings-prefer-site-translators",
+        prefer_now,
+        theme,
+    )
+    .on_click(move |_ev, _window, cx| {
+        st_prefer.update(cx, |s, cx| {
+            s.set_prefer_site_translators(!prefer_now, cx);
+        });
+    });
+
+    card = card.child(divider(theme)).child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(px(12.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Prefer installed Zotero site translators over built-in HTML extractor"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "When off, Zinc's fast built-in Rust extractor handles scholarly pages first and uses installed Zotero translators on sparse/bespoke sites. Turn on for maximum Zotero item-type parity (still behind dedicated WASM plugins, falling back to Rust if a translator declines).",
+                            ),
+                    ),
+            )
+            .child(prefer_toggle),
+    );
+
+    setting_row_block(meta.label, meta.description, last, card.into_any_element(), theme)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presentation_handles_empty_syncing_and_synced_states() {
+        let empty = WebExtractorsStatus::default();
+        let p_empty = translator_status_presentation(&empty);
+        assert_eq!(p_empty.badge_label, "Not Installed");
+        assert_eq!(p_empty.badge_tone, BadgeTone::Muted);
+        assert_eq!(p_empty.primary_button_label, "Download Zotero Translators");
+
+        let syncing = WebExtractorsStatus {
+            sync_busy: true,
+            ..Default::default()
+        };
+        let p_syncing = translator_status_presentation(&syncing);
+        assert_eq!(p_syncing.badge_label, "Syncing…");
+        assert_eq!(p_syncing.badge_tone, BadgeTone::Primary);
+
+        let synced = WebExtractorsStatus {
+            translator_count: 753,
+            web_translator_count: 705,
+            translator_commit: Some("9d04f4b123456789".into()),
+            translator_fetched_at: Some("2026-12-09T02:10:00Z".into()),
+            is_user_synced_dir: true,
+            ..Default::default()
+        };
+        let p_synced = translator_status_presentation(&synced);
+        assert_eq!(p_synced.badge_label, "705 web · 753 total");
+        assert_eq!(p_synced.badge_tone, BadgeTone::Success);
+        assert_eq!(p_synced.summary_line, "Commit 9d04f4b · Synced 2026-12-09");
+        assert_eq!(p_synced.primary_button_label, "Update Translators");
+    }
+
+    #[test]
+    fn pipeline_order_caption_reflects_preference() {
+        let default_cap = pipeline_order_caption(false);
+        assert!(default_cap.contains("Built-in Rust HTML extractor → Optional Zotero"));
+        let prefer_cap = pipeline_order_caption(true);
+        assert!(prefer_cap.contains("Installed Zotero site translators → Built-in Rust"));
+    }
+}
