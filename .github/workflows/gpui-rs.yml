@@ -111,9 +111,11 @@ jobs:
           manifest-key: gpui-test-${{ runner.os }}
           cache-key-prefix: kache-gpui-test
           cache-dir: ${{ runner.os == 'Windows' && format('{0}/kache-store', runner.temp) || '' }}
-          max-size: ${{ secrets.KACHE_S3_BUCKET != '' && '6GiB' || '1.5GiB' }}
+          max-size: ${{ secrets.KACHE_S3_BUCKET != '' && '4GiB' || '1.5GiB' }}
           pr-comment: false
-          save-cache: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
+          # When S3 is configured, our explicit `working-directory: gpui-rs` step below saves the
+          # sharded manifest (needs gpui-rs/Cargo.lock) and pushes artifacts (`kache sync --push --all`).
+          save-cache: ${{ secrets.KACHE_S3_BUCKET == '' && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
@@ -147,6 +149,18 @@ jobs:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
         run: cargo test --manifest-path gpui-rs/Cargo.toml --workspace --locked --doc --no-fail-fast --target-dir gpui-rs/target
 
+      - name: Push kache artifacts and sharded manifest to S3
+        if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
+        working-directory: gpui-rs
+        shell: bash
+        env:
+          KACHE_HAS_S3: ${{ secrets.KACHE_S3_BUCKET != '' }}
+        run: |
+          if [ "$KACHE_HAS_S3" = "true" ] && [ -n "${RUSTC_WRAPPER:-}" ]; then
+            "$RUSTC_WRAPPER" save-manifest --manifest-key "gpui-test-${{ runner.os }}" --namespace "gpui-test-${{ runner.os }}"
+            "$RUSTC_WRAPPER" sync --push --all --allow-partial
+          fi
+
   wasm32:
     name: wasm32 check
     env:
@@ -176,7 +190,7 @@ jobs:
           cache-key-prefix: kache-wasm32
           max-size: 1GiB
           pr-comment: false
-          save-cache: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
+          save-cache: ${{ secrets.KACHE_S3_BUCKET == '' && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
 
       - name: Check gpui-rs zn-gpui-web for wasm32-unknown-unknown
         shell: bash
@@ -185,6 +199,18 @@ jobs:
       - name: Check core/native zn-core-wasm for wasm32-unknown-unknown
         shell: bash
         run: cargo check --manifest-path core/native/Cargo.toml -p zn-core-wasm --target wasm32-unknown-unknown --locked --target-dir core/native/target
+
+      - name: Push kache wasm32 artifacts and sharded manifest to S3
+        if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
+        working-directory: gpui-rs
+        shell: bash
+        env:
+          KACHE_HAS_S3: ${{ secrets.KACHE_S3_BUCKET != '' }}
+        run: |
+          if [ "$KACHE_HAS_S3" = "true" ] && [ -n "${RUSTC_WRAPPER:-}" ]; then
+            "$RUSTC_WRAPPER" save-manifest --manifest-key gpui-wasm32 --namespace gpui-wasm32
+            "$RUSTC_WRAPPER" sync --push --all --allow-partial
+          fi
 
   # Windows & Linux packaging run in parallel with `test`; macOS packaging runs in `package-macos`
   # right after `test` so it never collides on GitHub's single macOS runner and auto-cancels.
@@ -267,9 +293,11 @@ jobs:
           manifest-key: gpui-pkg-${{ runner.os }}
           cache-key-prefix: kache-gpui-pkg
           cache-dir: ${{ runner.os == 'Windows' && format('{0}/kache-store', runner.temp) || '' }}
-          max-size: ${{ secrets.KACHE_S3_BUCKET != '' && '6GiB' || '1.5GiB' }}
+          max-size: ${{ secrets.KACHE_S3_BUCKET != '' && '4GiB' || '1.5GiB' }}
           pr-comment: false
-          save-cache: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
+          # When S3 is configured, our explicit `working-directory: gpui-rs` step below saves the
+          # sharded manifest (needs gpui-rs/Cargo.lock) and pushes artifacts (`kache sync --push --all`).
+          save-cache: ${{ secrets.KACHE_S3_BUCKET == '' && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
 
       # Lucide SVGs are checked into gpui-rs/assets/icons; citeproc-rs and native Rust HTML
       # metadata extraction are compiled in so default release bundles do not fetch or ship
@@ -334,6 +362,18 @@ jobs:
         shell: bash
         run: test -d gpui-rs/dist/zinc/vendor && test ! -d gpui-rs/dist/zinc/vendor/translators
 
+      - name: Push kache release artifacts and sharded manifest to S3
+        if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
+        working-directory: gpui-rs
+        shell: bash
+        env:
+          KACHE_HAS_S3: ${{ secrets.KACHE_S3_BUCKET != '' }}
+        run: |
+          if [ "$KACHE_HAS_S3" = "true" ] && [ -n "${RUSTC_WRAPPER:-}" ]; then
+            "$RUSTC_WRAPPER" save-manifest --manifest-key "gpui-pkg-${{ runner.os }}" --namespace "gpui-pkg-${{ runner.os }}"
+            "$RUSTC_WRAPPER" sync --push --all --allow-partial
+          fi
+
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -378,9 +418,11 @@ jobs:
           s3-secret-access-key: ${{ secrets.KACHE_S3_SECRET_ACCESS_KEY }}
           manifest-key: gpui-pkg-macOS
           cache-key-prefix: kache-gpui-pkg
-          max-size: ${{ secrets.KACHE_S3_BUCKET != '' && '6GiB' || '1.5GiB' }}
+          max-size: ${{ secrets.KACHE_S3_BUCKET != '' && '4GiB' || '1.5GiB' }}
           pr-comment: false
-          save-cache: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
+          # When S3 is configured, our explicit `working-directory: gpui-rs` step below saves the
+          # sharded manifest (needs gpui-rs/Cargo.lock) and pushes artifacts (`kache sync --push --all`).
+          save-cache: ${{ secrets.KACHE_S3_BUCKET == '' && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
 
       - name: Verify static vendor assets (icons from gpui-rs/assets/icons)
         shell: bash
@@ -414,6 +456,18 @@ jobs:
         if: env.ZN_BUNDLE_ZOTERO_TRANSLATORS != '1'
         shell: bash
         run: test -d gpui-rs/dist/zinc/vendor && test ! -d gpui-rs/dist/zinc/vendor/translators
+
+      - name: Push kache release artifacts and sharded manifest to S3
+        if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
+        working-directory: gpui-rs
+        shell: bash
+        env:
+          KACHE_HAS_S3: ${{ secrets.KACHE_S3_BUCKET != '' }}
+        run: |
+          if [ "$KACHE_HAS_S3" = "true" ] && [ -n "${RUSTC_WRAPPER:-}" ]; then
+            "$RUSTC_WRAPPER" save-manifest --manifest-key "gpui-pkg-${{ runner.os }}" --namespace "gpui-pkg-${{ runner.os }}"
+            "$RUSTC_WRAPPER" sync --push --all --allow-partial
+          fi
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
