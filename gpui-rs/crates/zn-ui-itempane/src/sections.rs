@@ -26,7 +26,7 @@ use crate::rich_note::{NoteBlock, NoteInline, parse_zotero_note_html};
 use crate::util::{
     attachment_icon_and_color, canonical_attachment_filename, collection_path,
     data_str, file_manager_button_label, file_manager_name, first_note_title, fmt_timestamp,
-    open_external_url, parse_css_color, reveal_in_file_manager,
+    open_external_url_in_app, parse_css_color, reveal_in_file_manager,
 };
 use crate::schema_fields::{
     FieldEditor, InfoField, TypeChangePlan, date_parts_hint, field_link, info_fields,
@@ -2536,7 +2536,7 @@ pub fn render_attachments_section(
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     if is_url {
                                         if let Some(ref u) = open_url {
-                                            let _ = open_external_url(u);
+                                            let _ = open_external_url_in_app(u, cx);
                                             this.state.update(cx, |s, cx| {
                                                 s.toast(
                                                     "Opened URL",
@@ -2646,7 +2646,7 @@ pub fn render_attachments_section(
                                             cx.stop_propagation();
                                             if is_url {
                                                 if let Some(ref u) = open_btn_url {
-                                                    match open_external_url(u) {
+                                                    match open_external_url_in_app(u, cx) {
                                                         Ok(()) => {
                                                             this.state.update(cx, |s, cx| {
                                                                 s.toast(

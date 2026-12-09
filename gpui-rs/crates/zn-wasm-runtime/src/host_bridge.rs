@@ -1689,7 +1689,7 @@ fn handle_shell(
                 handler(&safe_url)
                     .map_err(|e| ComponentImportError::wit("internal", format!("shell open failed: {e}")))?;
             } else {
-                open_external_url_os(&safe_url)
+                zn_base::util::os_open::open_external_url(&safe_url)
                     .map_err(|e| ComponentImportError::wit("internal", format!("shell open failed: {e}")))?;
             }
             Ok(json!({ "opened": true, "url": safe_url }))
@@ -1697,33 +1697,6 @@ fn handle_shell(
         other => Err(ComponentImportError::unavailable(format!(
             "unsupported shell function '{other}'"
         ))),
-    }
-}
-
-fn open_external_url_os(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(url)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
     }
 }
 

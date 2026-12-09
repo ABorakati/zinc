@@ -40,7 +40,7 @@ use crate::ItemPaneView;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sections::resolve_attachment_path_and_url;
 use crate::note_toolbar::{NotePanel, cited_item_key, normalize_link_target};
-use crate::util::open_external_url;
+use crate::util::open_external_url_in_app;
 
 /// How long after the last edit the note is saved.
 pub(crate) const NATIVE_SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
@@ -533,7 +533,7 @@ impl ItemPaneView {
     }
 
     fn open_note_link(&mut self, url: &str, cx: &mut Context<Self>) {
-        match open_external_url(url) {
+        match open_external_url_in_app(url, cx) {
             Ok(()) => self.state.update(cx, |s, cx| {
                 s.toast("Opened link", Some(url.to_owned()), ToastKind::Info, cx);
             }),

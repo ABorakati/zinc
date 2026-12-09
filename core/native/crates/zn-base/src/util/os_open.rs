@@ -41,6 +41,65 @@ pub fn is_absolute(platform: &str, path: &str) -> bool {
     }
 }
 
+/// Validate an external URL before handing it to the OS launcher.
+///
+/// Permits `http://`, `https://`, `mailto:`, and `zinc://` URLs with a non-empty target,
+/// and rejects whitespace, control characters (`\r`, `\n`, `\0`, etc.), and raw shell/HTML
+/// metacharacters.
+pub fn validate_external_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Empty URL".to_owned());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || c == '\u{FEFF}'
+            || matches!(c, '"' | '<' | '>' | '|' | '^' | '`')
+    }) {
+        return Err(format!("Invalid characters in URL: {trimmed}"));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("mailto:") {
+        r
+    } else if let Some(r) = lower.strip_prefix("zinc://") {
+        r
+    } else {
+        return Err(format!(
+            "Unsupported URL scheme (allowed: http, https, mailto, zinc): {trimmed}"
+        ));
+    };
+
+    if rest.is_empty() {
+        return Err(format!("Incomplete URL: {trimmed}"));
+    }
+
+    Ok(trimmed)
+}
+
+/// Build the direct OS process argv (never invoking a shell) to open a validated external URL.
+///
+/// - Windows (`win32` / `windows`): `rundll32.exe url.dll,FileProtocolHandler <url>`
+/// - macOS (`darwin` / `macos`): `open <url>`
+/// - Linux / other Unix: `xdg-open <url>`
+pub fn external_url_opener_argv(platform: &str, url: &str) -> Result<Vec<String>, String> {
+    let valid = validate_external_url(url)?;
+    Ok(match platform {
+        "win32" | "windows" => vec![
+            "rundll32.exe".into(),
+            "url.dll,FileProtocolHandler".into(),
+            valid.into(),
+        ],
+        "darwin" | "macos" => vec!["open".into(), valid.into()],
+        _ => vec!["xdg-open".into(), valid.into()],
+    })
+}
+
 fn is_valid_http_url(target: &str) -> bool {
     let b = target.as_bytes();
     let has_scheme = (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
@@ -135,11 +194,19 @@ pub fn default_spawn(cmd: &[String]) -> CoreResult<()> {
     let Some((exe, args)) = cmd.split_first() else {
         return Err(CoreError::http(400, "nothing to open"));
     };
-    Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
         .spawn()
         .map(|_| ())
         .map_err(|_| CoreError::http(501, format!("this system has no \"{exe}\" to open it with")))
@@ -148,6 +215,20 @@ pub fn default_spawn(cmd: &[String]) -> CoreResult<()> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_with_system(action: OpenAction, target: &str) -> CoreResult<()> {
     open_with_system_using(action, target, host_platform(), default_spawn)
+}
+
+/// Open a validated external URL (`http://`, `https://`, `mailto:`, `zinc://`) in the user's
+/// default OS handler without invoking a shell.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let argv = external_url_opener_argv(host_platform(), url)?;
+    default_spawn(&argv).map_err(|e| e.to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let _ = validate_external_url(url)?;
+    Err("Opening external URLs is not supported on this platform".to_owned())
 }
 
 #[cfg(test)]
@@ -282,5 +363,45 @@ mod tests {
             .is_err()
         );
         assert!(refused_seen.is_empty());
+    }
+
+    #[test]
+    fn external_url_opener_never_uses_cmd_and_preserves_oauth_query() {
+        let oauth_url = "https://www.zotero.org/oauth/authorize?oauth_token=tok123&library_access=1&notes_access=1&write_access=1&all_groups=write";
+        let win_argv = external_url_opener_argv("win32", oauth_url).unwrap();
+        assert_ne!(win_argv[0].to_ascii_lowercase(), "cmd");
+        assert_ne!(win_argv[0].to_ascii_lowercase(), "cmd.exe");
+        assert_eq!(
+            win_argv,
+            vec![
+                "rundll32.exe",
+                "url.dll,FileProtocolHandler",
+                oauth_url,
+            ]
+        );
+        assert_eq!(
+            external_url_opener_argv("darwin", "mailto:author@example.org").unwrap(),
+            vec!["open", "mailto:author@example.org"]
+        );
+        assert_eq!(
+            external_url_opener_argv("linux", "zinc://select/library/items/ABCD1234").unwrap(),
+            vec!["xdg-open", "zinc://select/library/items/ABCD1234"]
+        );
+
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://example.org/a\r\nb",
+            "https://example.org/a\nb",
+            "https://example.org/a\0b",
+            "zinc://",
+        ] {
+            for p in ["win32", "darwin", "linux"] {
+                assert!(
+                    external_url_opener_argv(p, bad).is_err(),
+                    "expected rejection for {p} {bad:?}"
+                );
+            }
+        }
     }
 }

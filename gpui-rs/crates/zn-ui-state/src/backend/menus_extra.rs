@@ -635,7 +635,7 @@ impl AppState {
     pub fn open_link(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
         let result = match &self.extra.url_open_hook {
             Some(hook) => hook(url),
-            None => zn_ui_theme::platform::open_external_url(url),
+            None => zn_ui_theme::platform::open_external_url_in_app(url, cx),
         };
         match result {
             Ok(()) => true,

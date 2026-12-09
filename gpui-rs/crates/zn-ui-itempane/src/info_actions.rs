@@ -14,7 +14,7 @@ use crate::schema_fields::{
     COLLECTION_CHOICE_LIMIT, CollectionChoice, TypeChangePlan, collection_choices,
     plan_item_type_change,
 };
-use crate::util::{data_str, open_external_url};
+use crate::util::{data_str, open_external_url_in_app};
 
 /// Items listed in the "Add Related" picker while the user types.
 pub(crate) const RELATED_RESULT_LIMIT: usize = 8;
@@ -287,7 +287,7 @@ impl ItemPaneView {
 
     /// Open a DOI page or web address from an Info row.
     pub(crate) fn open_field_link(&mut self, url: &str, cx: &mut Context<Self>) {
-        if let Err(e) = open_external_url(url) {
+        if let Err(e) = open_external_url_in_app(url, cx) {
             self.state.update(cx, |s, cx| {
                 s.toast("Could not open the link", Some(e), ToastKind::Error, cx);
             });

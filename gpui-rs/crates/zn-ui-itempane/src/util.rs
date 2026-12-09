@@ -794,42 +794,11 @@ pub fn normalize_doi(raw: &str) -> String {
 }
 
 pub fn open_external_url(url: &str) -> Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("Empty URL".into());
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        zn_ui_theme::platform::open_external_url(trimmed)
-    }
-    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
-    {
-        std::process::Command::new("open")
-            .arg(trimmed)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(all(
-        not(target_arch = "wasm32"),
-        not(target_os = "windows"),
-        not(target_os = "macos")
-    ))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(trimmed)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
+    zn_ui_theme::platform::open_external_url(url)
+}
+
+pub fn open_external_url_in_app(url: &str, cx: &gpui::App) -> Result<(), String> {
+    zn_ui_theme::platform::open_external_url_in_app(url, cx)
 }
 
 /// Platform-appropriate compact button label for revealing an attachment on disk.

@@ -195,17 +195,20 @@ pub fn app_data_dir() -> PathBuf {
 
 /// Validate an external URL before handing it to the OS launcher.
 ///
-/// Permits `http://`, `https://`, and `mailto:` URLs with a non-empty target,
-/// and rejects whitespace, control characters, and raw shell/HTML metacharacters.
+/// Permits `http://`, `https://`, `mailto:`, and `zinc://` URLs with a non-empty target,
+/// and rejects whitespace, control characters (`\r`, `\n`, `\0`, etc.), and raw shell/HTML
+/// metacharacters.
 pub fn validate_external_url(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("Empty URL".to_owned());
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '^' | '`'))
-    {
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || c == '\u{FEFF}'
+            || matches!(c, '"' | '<' | '>' | '|' | '^' | '`')
+    }) {
         return Err(format!("Invalid characters in URL: {trimmed}"));
     }
 
@@ -216,9 +219,11 @@ pub fn validate_external_url(url: &str) -> Result<&str, String> {
         r
     } else if let Some(r) = lower.strip_prefix("mailto:") {
         r
+    } else if let Some(r) = lower.strip_prefix("zinc://") {
+        r
     } else {
         return Err(format!(
-            "Unsupported URL scheme (allowed: http, https, mailto): {trimmed}"
+            "Unsupported URL scheme (allowed: http, https, mailto, zinc): {trimmed}"
         ));
     };
 
@@ -229,16 +234,36 @@ pub fn validate_external_url(url: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-/// Open a validated external URL (`http://`, `https://`, `mailto:`) in the user's default handler.
+/// Build the direct OS process argv (never invoking a shell) to open a validated external URL.
+///
+/// - Windows (`windows` / `win32`): `rundll32.exe url.dll,FileProtocolHandler <url>`
+/// - macOS (`macos` / `darwin`): `open <url>`
+/// - Linux / other Unix: `xdg-open <url>`
+pub fn external_url_opener_argv(platform: &str, url: &str) -> Result<Vec<String>, String> {
+    let valid = validate_external_url(url)?;
+    Ok(match platform {
+        "windows" | "win32" => vec![
+            "rundll32.exe".to_owned(),
+            "url.dll,FileProtocolHandler".to_owned(),
+            valid.to_owned(),
+        ],
+        "macos" | "darwin" => vec!["open".to_owned(), valid.to_owned()],
+        _ => vec!["xdg-open".to_owned(), valid.to_owned()],
+    })
+}
+
+/// Open a validated external URL (`http://`, `https://`, `mailto:`, `zinc://`) in the user's
+/// default handler without invoking a shell.
 pub fn open_external_url(url: &str) -> Result<(), String> {
     let valid = validate_external_url(url)?;
 
     #[cfg(target_os = "windows")]
     {
-        // Escape `&` so `cmd /C start` preserves query parameters instead of chaining commands.
-        let safe_for_cmd = valid.replace('&', "^&");
-        Command::new("cmd")
-            .args(["/C", "start", "", &safe_for_cmd])
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", valid])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("Failed to open URL: {e}"))
@@ -263,6 +288,25 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     {
         let _ = valid;
         Err("Opening external URLs is not supported on this platform".to_owned())
+    }
+}
+
+/// Open a validated external URL from a GPUI UI handler where `cx: &gpui::App` (or `&Context<_>`)
+/// is available.
+///
+/// On `wasm32` (browser / MV3 extension), delegates to `cx.open_url(valid)` so links open browser
+/// tabs. On native desktop, delegates to [`open_external_url`] (direct OS launcher, never a shell).
+pub fn open_external_url_in_app(url: &str, cx: &gpui::App) -> Result<(), String> {
+    let valid = validate_external_url(url)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        cx.open_url(valid);
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = cx;
+        open_external_url(valid)
     }
 }
 
@@ -750,6 +794,10 @@ mod tests {
             validate_external_url("HTTPS://EXAMPLE.COM/paper"),
             Ok("HTTPS://EXAMPLE.COM/paper")
         );
+        assert_eq!(
+            validate_external_url("zinc://select/library/items/ABCD1234"),
+            Ok("zinc://select/library/items/ABCD1234")
+        );
 
         // Invalid / unsafe URLs are rejected before spawning any process
         for bad in [
@@ -758,10 +806,12 @@ mod tests {
             "https://",
             "http://",
             "mailto:",
+            "zinc://",
             "javascript:alert(1)",
             "file:///etc/passwd",
             "data:text/html,<script>alert(1)</script>",
             "https://example.com/path with spaces",
+            "https://example.com/a\rb",
             "https://example.com/a\nb",
             "https://example.com/a\0b",
             "https://example.com/\"quoted\"",
@@ -778,7 +828,40 @@ mod tests {
                 open_external_url(bad).is_err(),
                 "expected open_external_url to reject {bad:?}"
             );
+            assert!(
+                external_url_opener_argv("windows", bad).is_err(),
+                "expected external_url_opener_argv to reject {bad:?}"
+            );
         }
+    }
+
+    #[test]
+    fn windows_url_opener_argv_never_invokes_cmd_and_preserves_oauth_ampersands() {
+        let oauth_url = "https://www.zotero.org/oauth/authorize?oauth_token=abc123&library_access=1&notes_access=1&write_access=1&all_groups=write";
+        let win = external_url_opener_argv("windows", oauth_url).unwrap();
+        assert_ne!(win[0].to_ascii_lowercase(), "cmd");
+        assert_ne!(win[0].to_ascii_lowercase(), "cmd.exe");
+        assert_eq!(
+            win,
+            vec![
+                "rundll32.exe",
+                "url.dll,FileProtocolHandler",
+                oauth_url,
+            ]
+        );
+        assert!(
+            !win[2].contains("^&"),
+            "rundll32 argv must pass '&' verbatim without cmd caret-escaping: {}",
+            win[2]
+        );
+        assert_eq!(
+            external_url_opener_argv("macos", oauth_url).unwrap(),
+            vec!["open", oauth_url]
+        );
+        assert_eq!(
+            external_url_opener_argv("linux", oauth_url).unwrap(),
+            vec!["xdg-open", oauth_url]
+        );
     }
 
     #[test]

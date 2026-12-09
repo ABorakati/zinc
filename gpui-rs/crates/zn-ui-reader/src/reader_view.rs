@@ -2427,54 +2427,24 @@ impl ReaderView {
     }
 
     fn open_external_url(&mut self, url: &str, cx: &mut Context<Self>) {
-        let trimmed = url.trim();
-        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        let Ok(valid) = zn_ui_theme::platform::validate_external_url(url) else {
             return;
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            cx.write_to_clipboard(ClipboardItem::new_string(trimmed.to_owned()));
-            self.state.update(cx, |s, cx| {
-                s.toast(
-                    "Copied link URL",
-                    Some(trimmed.to_owned()),
-                    ToastKind::Info,
-                    cx,
-                );
-            });
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(target_os = "windows")]
-            let spawn_res = std::process::Command::new("cmd")
-                .args(["/C", "start", "", trimmed])
-                .spawn();
-            #[cfg(target_os = "macos")]
-            let spawn_res = std::process::Command::new("open").arg(trimmed).spawn();
-            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-            let spawn_res = std::process::Command::new("xdg-open").arg(trimmed).spawn();
-
-            match spawn_res {
-                Ok(_) => {
-                    self.state.update(cx, |s, cx| {
-                        s.toast(
-                            "Opened link in browser",
-                            Some(trimmed.to_owned()),
-                            ToastKind::Info,
-                            cx,
-                        );
-                    });
-                }
-                Err(err) => {
-                    self.state.update(cx, |s, cx| {
-                        s.toast(
-                            "Could not open URL",
-                            Some(err.to_string()),
-                            ToastKind::Error,
-                            cx,
-                        );
-                    });
-                }
+        };
+        match zn_ui_theme::platform::open_external_url_in_app(valid, cx) {
+            Ok(()) => {
+                self.state.update(cx, |s, cx| {
+                    s.toast(
+                        "Opened link in browser",
+                        Some(valid.to_owned()),
+                        ToastKind::Info,
+                        cx,
+                    );
+                });
+            }
+            Err(err) => {
+                self.state.update(cx, |s, cx| {
+                    s.toast("Could not open URL", Some(err), ToastKind::Error, cx);
+                });
             }
         }
     }

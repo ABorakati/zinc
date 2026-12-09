@@ -4869,7 +4869,7 @@ impl AppState {
                 })
                 .detach();
 
-                match open_browser_url(&auth_url) {
+                match zn_ui_theme::platform::open_external_url_in_app(&auth_url, cx) {
                     Ok(()) => {
                         self.toast(
                             "Opened Zotero authorization in browser",
@@ -5995,42 +5995,7 @@ fn augment_plugin_ui_node_json(val: &mut Value) {
 
 /// Opens a URL in the user's default system browser across Windows, macOS, and Linux.
 pub fn open_browser_url(url: &str) -> Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("Empty URL".into());
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Err("Opening external URLs via shell is unavailable on wasm32".into())
-    }
-    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
-    {
-        std::process::Command::new("open")
-            .arg(trimmed)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(all(
-        not(target_arch = "wasm32"),
-        not(target_os = "windows"),
-        not(target_os = "macos")
-    ))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(trimmed)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
+    zn_ui_theme::platform::open_external_url(url)
 }
 
 fn html_escape(s: &str) -> String {

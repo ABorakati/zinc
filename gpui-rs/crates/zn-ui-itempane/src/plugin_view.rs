@@ -9,7 +9,7 @@ use zn_ui_state::{MenuAction, PluginSectionDef, ToastKind};
 use zn_ui_theme::{ThemeTokens, icon, parse_hex_color, toggle_switch, with_alpha};
 
 use crate::ItemPaneView;
-use crate::util::open_external_url;
+use crate::util::open_external_url_in_app;
 
 // ---------------------------------------------------------------------------
 // Local interactive UI state for plugin widgets (tabs, accordions, controls)
@@ -2017,7 +2017,7 @@ fn render_ui_node(
                             });
                             return;
                         }
-                        match open_external_url(href) {
+                        match open_external_url_in_app(href, cx) {
                             Ok(()) => {
                                 this.state.update(cx, |st, cx| {
                                     st.toast(
@@ -2975,7 +2975,7 @@ fn render_ui_node(
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                match open_external_url(&href) {
+                                match open_external_url_in_app(&href, cx) {
                                     Ok(()) => {
                                         this.state.update(cx, |st, cx| {
                                             st.toast(

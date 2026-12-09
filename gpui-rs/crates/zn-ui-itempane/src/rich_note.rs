@@ -12,7 +12,7 @@ use zn_ui_theme::bidi::{BlockAlign, Dir, bidi_isolate, block_align, block_dir};
 use zn_ui_theme::{ThemeTokens, icon, with_alpha};
 
 use crate::ItemPaneView;
-use crate::util::{open_external_url, parse_css_color, percent_encode_component};
+use crate::util::{open_external_url_in_app, parse_css_color, percent_encode_component};
 
 // ---------------------------------------------------------------------------
 // Zotero-Schema v9 Rich Note AST
@@ -2327,7 +2327,7 @@ fn render_inline_runs(
                         .text_color(link_fg)
                         .hover(move |s| s.text_color(link_hover))
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            match open_external_url(&href_click) {
+                            match open_external_url_in_app(&href_click, cx) {
                                 Ok(()) => {
                                     this.state.update(cx, |s, cx| {
                                         s.toast(
