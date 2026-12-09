@@ -3630,6 +3630,9 @@ impl SettingsView {
                                             snap.universal_picker_hotkey_enabled,
                                             theme,
                                         )
+                                        .debug_selector(|| {
+                                            "settings-cite-universal-hotkey-enabled".into()
+                                        })
                                         .on_click(move |_ev, _window, cx| {
                                             state_toggle.update(cx, |s, cx| {
                                                 let next = !s.universal_picker_hotkey_enabled;
@@ -3648,6 +3651,7 @@ impl SettingsView {
                                     28.,
                                     theme,
                                 )
+                                .debug_selector(|| "settings-cite-universal-open-now".into())
                                 .on_click(move |_ev, _window, cx| {
                                     state_open.update(cx, |s, cx| {
                                         s.open_universal_cite_picker(cx);
@@ -3689,6 +3693,9 @@ impl SettingsView {
                             26.,
                             theme,
                         )
+                        .debug_selector(move || {
+                            format!("settings-cite-universal-hk-preset-{idx}")
+                        })
                         .on_click(move |_ev, _window, cx| {
                             let val = preset_owned.clone();
                             inp_p.update(cx, |inp, cx| inp.set_text(val.clone(), cx));
@@ -3771,6 +3778,7 @@ impl SettingsView {
                             28.,
                             theme,
                         )
+                        .debug_selector(move || format!("settings-cite-universal-fmt-{idx}"))
                         .on_click(move |_ev, _window, cx| {
                             st_f.update(cx, |s, cx| {
                                 s.set_universal_picker_default_format(fmt, cx);
@@ -3812,6 +3820,7 @@ impl SettingsView {
                             28.,
                             theme,
                         )
+                        .debug_selector(move || format!("settings-cite-universal-latex-{idx}"))
                         .on_click(move |_ev, _window, cx| {
                             st_c.update(cx, |s, cx| {
                                 s.set_universal_picker_latex_command(cmd_owned.clone(), cx);
@@ -9593,6 +9602,21 @@ mod tests {
             assert!(!lower.contains("http"));
             assert!(!lower.contains("manifest"));
             assert!(!lower.contains("dns"));
+        }
+    }
+
+    #[test]
+    fn universal_citation_picker_settings_are_searchable_in_cite_section() {
+        for query in ["universal", "SmartCite", "hotkey", "latex"] {
+            let tokens = query_tokens(query);
+            let matches = matching_settings_for_section(SectionId::Cite, &tokens);
+            assert!(
+                matches
+                    .iter()
+                    .any(|m| m.id.starts_with("cite.universal.")),
+                "expected Cite section search for {query:?} to find Universal Citation Picker settings, got: {:?}",
+                matches.iter().map(|m| m.id).collect::<Vec<_>>()
+            );
         }
     }
 }

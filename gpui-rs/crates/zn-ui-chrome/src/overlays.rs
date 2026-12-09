@@ -364,7 +364,7 @@ impl OverlayHostView {
                         Some(ActiveDialog::IntegrationDialog(pending_dlg)) => {
                             if !this.suppress_integration_dialog {
                                 this.needs_input_focus =
-                                    matches!(pending_dlg.kind.as_str(), "citation" | "prefs");
+                                    matches!(pending_dlg.kind.as_str(), "citation" | zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND | "prefs");
                             } else {
                                 this.needs_input_focus = false;
                             }
@@ -448,7 +448,7 @@ impl OverlayHostView {
         let (last_dialog_tag, needs_input_focus) =
             if let Some(ActiveDialog::IntegrationDialog(ref pending_dlg)) = initial_dialog {
                 let tag = initial_dialog.as_ref().map(dialog_identity_tag);
-                let focus = matches!(pending_dlg.kind.as_str(), "citation" | "prefs");
+                let focus = matches!(pending_dlg.kind.as_str(), "citation" | zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND | "prefs");
                 (tag, focus)
             } else {
                 (None, false)

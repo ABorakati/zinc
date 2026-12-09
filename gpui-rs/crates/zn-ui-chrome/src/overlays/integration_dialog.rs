@@ -320,6 +320,44 @@ impl IntegrationDialogView {
         self.integration_dialog.focus_handle(cx)
     }
 
+    pub fn locator_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.integration_dialog.locator_input.read(cx).focus_handle(cx)
+    }
+
+    pub fn universal_format(&self) -> UniversalCiteFormat {
+        self.integration_dialog.universal_format
+    }
+
+    pub fn cluster_len(&self) -> usize {
+        self.integration_dialog.cluster.len()
+    }
+
+    pub fn universal_live_preview(&self) -> Option<String> {
+        if !self.integration_dialog.is_universal() || self.integration_dialog.cluster.is_empty() {
+            return None;
+        }
+        let preview_items = self.integration_dialog.to_universal_items();
+        let style_label = if self.integration_dialog.citation_style_label.is_empty() {
+            "APA"
+        } else {
+            self.integration_dialog.citation_style_label.as_str()
+        };
+        Some(match self.integration_dialog.universal_format {
+            UniversalCiteFormat::Latex => format_latex_cluster(
+                &preview_items,
+                &self.integration_dialog.universal_latex_command,
+            ),
+            UniversalCiteFormat::Pandoc => format_pandoc_cluster(&preview_items),
+            UniversalCiteFormat::Scannable => format_scannable_cluster(&preview_items),
+            UniversalCiteFormat::Formatted => {
+                format!("Rich HTML + plain text in-text citation ({style_label} style)")
+            }
+            UniversalCiteFormat::Bibliography => {
+                format!("Rich HTML + plain text bibliography entry ({style_label} style)")
+            }
+        })
+    }
+
     fn sync_from_state_if_needed(&mut self, cx: &mut Context<Self>) {
         if let Some(ActiveDialog::IntegrationDialog(pending_dlg)) =
             self.state.read(cx).open_dialog.clone()
@@ -1066,6 +1104,7 @@ impl IntegrationDialogView {
                 pills = pills.child(
                     div()
                         .id(("universal-format-pill", idx))
+                        .debug_selector(move || format!("universal-format-pill-{idx}"))
                         .flex()
                         .flex_1()
                         .items_center()
@@ -1114,6 +1153,7 @@ impl IntegrationDialogView {
             if let Some(ref copied_preview) = self.integration_dialog.universal_copied_flash {
                 col = col.child(
                     div()
+                        .debug_selector(|| "universal-copied-flash".into())
                         .flex()
                         .items_center()
                         .gap(px(8.))
@@ -1292,6 +1332,7 @@ impl IntegrationDialogView {
                 list = list.child(
                     div()
                         .id(("integration-result", idx))
+                        .debug_selector(move || format!("integration-result-{idx}"))
                         .flex()
                         .items_center()
                         .gap(px(8.))
@@ -1427,6 +1468,7 @@ impl IntegrationDialogView {
                                         suppress_author,
                                         theme,
                                     )
+                                    .debug_selector(|| "integration-suppress-author".into())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(idx) = this.integration_dialog.active_cluster_idx {
                                             if let Some(item) =
@@ -1445,34 +1487,14 @@ impl IntegrationDialogView {
 
         let count = self.integration_dialog.cluster.len();
         let can_submit = count > 0;
-        if is_universal && can_submit && self.integration_dialog.universal_copied_flash.is_none() {
-            let preview_items = self.integration_dialog.to_universal_items();
-            let preview_line = match self.integration_dialog.universal_format {
-                UniversalCiteFormat::Latex => format_latex_cluster(
-                    &preview_items,
-                    &self.integration_dialog.universal_latex_command,
-                ),
-                UniversalCiteFormat::Pandoc => format_pandoc_cluster(&preview_items),
-                UniversalCiteFormat::Scannable => format_scannable_cluster(&preview_items),
-                UniversalCiteFormat::Formatted => format!(
-                    "Rich HTML + plain text in-text citation ({} style)",
-                    if self.integration_dialog.citation_style_label.is_empty() {
-                        "APA"
-                    } else {
-                        self.integration_dialog.citation_style_label.as_str()
-                    }
-                ),
-                UniversalCiteFormat::Bibliography => format!(
-                    "Rich HTML + plain text bibliography entry ({} style)",
-                    if self.integration_dialog.citation_style_label.is_empty() {
-                        "APA"
-                    } else {
-                        self.integration_dialog.citation_style_label.as_str()
-                    }
-                ),
-            };
+        if is_universal
+            && can_submit
+            && self.integration_dialog.universal_copied_flash.is_none()
+            && let Some(preview_line) = self.universal_live_preview()
+        {
             col = col.child(
                 div()
+                    .debug_selector(|| "universal-live-preview".into())
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -1558,6 +1580,7 @@ impl IntegrationDialogView {
                                 30.,
                                 theme,
                             )
+                            .debug_selector(|| "integration-citation-submit".into())
                             .when(!can_submit, |d| d.opacity(0.55))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if !this.integration_dialog.cluster.is_empty() {

@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, Context, Entity, Focusable, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::ToastKind;
@@ -35,6 +35,7 @@ const SCAN_STYLE_PRESETS: &[(&str, &str)] = &[
 pub struct DocumentScannerDialog {
     state: Entity<AppState>,
     path_input: Entity<ZnTextInput>,
+    needs_input_focus: bool,
     selected_style: String,
     preview: Option<ScanPreviewResult>,
     preview_error: Option<String>,
@@ -66,6 +67,7 @@ impl DocumentScannerDialog {
         Self {
             state,
             path_input,
+            needs_input_focus: true,
             selected_style: if initial_style.trim().is_empty() {
                 "apa".to_owned()
             } else {
@@ -193,7 +195,12 @@ impl DocumentScannerDialog {
 }
 
 impl Render for DocumentScannerDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.needs_input_focus {
+            self.needs_input_focus = false;
+            let fh = self.path_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
         let theme = cx.global::<ThemeTokens>().clone();
         let raw_path = self.path_input.read(cx).text().trim().to_owned();
         let out_preview = if raw_path.is_empty() {
@@ -225,6 +232,7 @@ impl Render for DocumentScannerDialog {
             style_pills = style_pills.child(
                 div()
                     .id(("doc-scan-style", idx))
+                    .debug_selector(move || format!("doc-scan-style-{idx}"))
                     .flex()
                     .h(px(25.))
                     .items_center()
@@ -264,6 +272,7 @@ impl Render for DocumentScannerDialog {
         }
 
         let mut col = div()
+            .debug_selector(|| "doc-scanner-dialog".into())
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -288,7 +297,12 @@ impl Render for DocumentScannerDialog {
             .items_center()
             .gap(px(6.))
             .w_full()
-            .child(div().flex_1().child(self.path_input.clone()));
+            .child(
+                div()
+                    .debug_selector(|| "doc-scan-path-input".into())
+                    .flex_1()
+                    .child(self.path_input.clone()),
+            );
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -313,6 +327,7 @@ impl Render for DocumentScannerDialog {
                 30.,
                 &theme,
             )
+            .debug_selector(|| "doc-scan-preview".into())
             .on_click(cx.listener(|this, _, _, cx| this.refresh_preview(cx))),
         );
         col = col.child(
@@ -411,6 +426,7 @@ impl Render for DocumentScannerDialog {
                     rows = rows.child(
                         div()
                             .id(("doc-scan-row", idx))
+                            .debug_selector(move || format!("doc-scan-row-{idx}"))
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -471,6 +487,7 @@ impl Render for DocumentScannerDialog {
                     .gap(px(4.))
                     .child(
                         div()
+                            .debug_selector(|| "doc-scan-summary".into())
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.secondary_foreground)
@@ -530,6 +547,7 @@ impl Render for DocumentScannerDialog {
                         30.,
                         &theme,
                     )
+                    .debug_selector(|| "doc-scan-export".into())
                     .when(!can_export, |d| d.opacity(0.55))
                     .on_click(cx.listener(|this, _, _, cx| this.export_formatted(cx))),
                 ),

@@ -63,6 +63,7 @@ mod tag_display_automatic;
 mod tag_filter_bar;
 mod trash_files;
 mod ui_harness;
+mod universal_cite_scanner_ui;
 mod watched_folders_ui;
 mod web_sync;
 mod webview_open_reentrancy;
