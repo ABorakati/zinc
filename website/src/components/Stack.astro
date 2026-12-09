@@ -29,7 +29,7 @@ const layers: { title: string; parts: Part[] }[] = [
 		parts: [
 			{ name: "MCP", role: "A standard connection that lets AI assistants search and edit your library. Zinc has one for the library and one for the Word document you have open.", logo: L("siModelcontextprotocol") },
 			{ name: ".NET", role: "The Word add-in runs on Microsoft's .NET Framework 4.8 and shows its sidebar in Word through WebView2. A second version uses Office.js.", logo: L("siDotnet") },
-			{ name: "Chrome and Edge", role: "The browser connector saves through a small helper program, so it works with Zinc closed, and it opens your library in a browser tab.", logo: L("siGooglechrome") },
+			{ name: "Browser extension", role: "Zinc's clean-room MV3 extension for Chrome, Edge and Firefox saves directly to Desktop Zinc or its built-in browser WASM library with no helper program required, and opens your library in a tab. On Windows, an optional native-messaging helper also lets it write straight to your desktop library while Zinc is closed.", logo: L("siGooglechrome") },
 		],
 	},
 ];

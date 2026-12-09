@@ -71,12 +71,12 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 		<div class="wrap volume" style="align-items: start">
 			<div class="prose">
 				<h2 class="h2" style="margin-bottom: 1.1rem">The browser connector</h2>
-				<p>On Windows, the installer registers the helper program. Browsers do not let an installer add an extension, so load it once yourself. It takes about thirty seconds, and afterwards pages save even when Zinc is closed.</p>
+				<p>Zinc's clean-room MV3 browser extension works without any helper program: it talks to Desktop Zinc directly when open and falls back to its built-in browser WASM library when closed. On Windows, the installer also registers an optional native-messaging helper if you want saves to write straight to your desktop library file while Zinc is closed. Load the extension once (about thirty seconds).</p>
 				<p>Click the button to save. A popup opens under it, where you choose the collection, cancel or remove the save, or open the item in Zinc. Right-click the button and choose <strong>Open Zinc library</strong> to browse and edit your library in a browser tab: items, collections, tags and notes. Sync, and anything that opens files on this computer, stay in the app.</p>
 				<figure class="slide-popup-shot" style="max-width: 300px; margin: 1.25rem 0">
 					<img src={`${base}screenshots/connector-popup-picker-light.png`} width="720" height="916" loading="lazy" alt="The save popup with the collection search open: My Library and its collections, with a search field" />
 				</figure>
-				<p>The official Zotero Connector also works, but only while the app is open. Keep one connector per browser, or every page shows two Save buttons.</p>
+				<p>The official Zotero Connector also works unchanged on port 23119 (while Zinc or its background tray daemon is running). Keep one connector per browser, or every page shows two Save buttons.</p>
 			</div>
 			<div class="card">
 				<div class="card-head"><span>ZN {version}</span><span>Connector</span></div>

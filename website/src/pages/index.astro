@@ -23,12 +23,12 @@ const items = [
 		tags: ["Word on Windows", "2.7 s insert (200-cite doc)", "Any citation style", "Zinc can stay closed"],
 	},
 	{
-		id: "browser" as const, icon: "globe", title: "Save from Chrome and Edge",
+		id: "browser" as const, icon: "globe", title: "Save from Chrome, Edge and Firefox",
 		body: [
-			"Click the Zinc button on a journal page. Zinc's pure-Rust metadata extractor parses Highwire, PRISM, JSON-LD, COinS and Dublin Core in under 2 ms — with zero JavaScript startup — and saves the paper, its PDF and its details directly into your library even when Zinc is closed.",
+			"Click the Zinc button on a journal page. Zinc's pure-Rust metadata extractor parses Highwire, PRISM, JSON-LD, COinS and Dublin Core in under 2 ms — with zero JavaScript startup — and saves straight to Desktop Zinc or its built-in browser WASM library with no helper program needed (or directly to your desktop library while Zinc is closed via the optional Windows helper).",
 			"Right-click the same button to open your whole library in a browser tab. You can search it, edit items and read PDFs or EPUBs there.",
 		],
-		tags: ["< 2 ms Rust page parse", "Saves the PDF too", "Pick the collection", "Zinc can stay closed"],
+		tags: ["< 2 ms Rust page parse", "No helper required", "Saves the PDF too", "Works with Zinc closed"],
 	},
 	{
 		id: "agent" as const, icon: "bot", title: "Ask an AI assistant",
@@ -103,7 +103,7 @@ const why = bullets(section("## Why Zinc"));
 				<div class="cite-stat">
 					<span class="cite-stat-label">Add from browser (app closed)</span>
 					<span class="cite-stat-value mono">&lt; 2 ms</span>
-					<span class="cite-stat-note">native Rust page metadata parse; saves via Native Messaging with zero app launch wait</span>
+					<span class="cite-stat-note">native Rust page metadata parse; saves directly to browser WASM or desktop with zero app launch wait</span>
 				</div>
 			</div>
 		</div>
