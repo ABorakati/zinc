@@ -1,0 +1,227 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zinc Reader</title>
+  <link rel="stylesheet" href="reader.css">
+</head>
+<body>
+  <div class="reader-shell">
+    <header class="reader-toolbar" role="banner">
+      <div class="toolbar-left">
+        <button
+          id="btn-toc"
+          class="icon-btn"
+          type="button"
+          title="Table of contents (T)"
+          aria-label="Toggle table of contents"
+          aria-expanded="false"
+          hidden
+        >
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <line x1="2.5" y1="4" x2="13.5" y2="4" />
+            <line x1="2.5" y1="8" x2="11" y2="8" />
+            <line x1="2.5" y1="12" x2="13.5" y2="12" />
+          </svg>
+        </button>
+
+        <span id="doc-badge" class="doc-badge" hidden>DOC</span>
+
+        <div class="doc-heading">
+          <h1 id="doc-title" class="doc-title">Zinc Reader</h1>
+          <span id="doc-subtitle" class="doc-subtitle" hidden></span>
+        </div>
+      </div>
+
+      <div id="epub-nav" class="toolbar-center" hidden>
+        <button
+          id="btn-prev"
+          class="icon-btn"
+          type="button"
+          title="Previous chapter (Left arrow)"
+          aria-label="Previous chapter"
+        >
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="10,3.5 5.5,8 10,12.5" />
+          </svg>
+        </button>
+        <span id="chapter-indicator" class="chapter-indicator" aria-live="polite">1 / 1</span>
+        <button
+          id="btn-next"
+          class="icon-btn"
+          type="button"
+          title="Next chapter (Right arrow)"
+          aria-label="Next chapter"
+        >
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="6,3.5 10.5,8 6,12.5" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="toolbar-right">
+        <button
+          id="btn-find"
+          class="icon-btn"
+          type="button"
+          title="Find in page (Ctrl+F)"
+          aria-label="Find in page"
+          aria-expanded="false"
+          hidden
+        >
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.5" />
+            <line x1="10.4" y1="10.4" x2="13.8" y2="13.8" />
+          </svg>
+        </button>
+
+        <div id="font-controls" class="control-group" role="group" aria-label="Text size" hidden>
+          <button id="btn-font-dec" class="seg-btn" type="button" title="Decrease font size (-)" aria-label="Decrease font size">A−</button>
+          <span id="font-size-label" class="font-size-label">100%</span>
+          <button id="btn-font-inc" class="seg-btn" type="button" title="Increase font size (+)" aria-label="Increase font size">A+</button>
+        </div>
+
+        <div class="control-group theme-group" role="radiogroup" aria-label="Reading theme">
+          <button class="seg-btn" type="button" data-theme-btn="light" aria-pressed="true" title="Light theme">Light</button>
+          <button class="seg-btn" type="button" data-theme-btn="sepia" aria-pressed="false" title="Sepia theme">Sepia</button>
+          <button class="seg-btn" type="button" data-theme-btn="dark" aria-pressed="false" title="Dark theme">Dark</button>
+        </div>
+
+        <a
+          id="btn-open-url"
+          class="icon-btn"
+          href="#"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Open original URL"
+          aria-label="Open original URL"
+          hidden
+        >
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9.5 2.5h4v4" />
+            <line x1="7" y1="9" x2="13.5" y2="2.5" />
+            <path d="M12.5 9.5v3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3" />
+          </svg>
+        </a>
+
+        <button
+          id="btn-download"
+          class="icon-btn"
+          type="button"
+          title="Download file"
+          aria-label="Download file"
+          hidden
+        >
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="8" y1="2.5" x2="8" y2="10.5" />
+            <polyline points="4.8,7.5 8,10.8 11.2,7.5" />
+            <path d="M2.5 12.5v1a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="find-bar" class="find-bar" role="search" hidden>
+      <input
+        id="find-input"
+        class="find-input"
+        type="search"
+        placeholder="Find in chapter…"
+        autocomplete="off"
+        spellcheck="false"
+        aria-label="Find text"
+      >
+      <span id="find-count" class="find-count" aria-live="polite"></span>
+      <button id="btn-find-prev" class="icon-btn small" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="3.5,10 8,5.5 12.5,10" />
+        </svg>
+      </button>
+      <button id="btn-find-next" class="icon-btn small" type="button" title="Next match (Enter)" aria-label="Next match">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="3.5,6 8,10.5 12.5,6" />
+        </svg>
+      </button>
+      <button id="btn-find-close" class="icon-btn small" type="button" title="Close find bar (Esc)" aria-label="Close find bar">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+          <line x1="4" y1="4" x2="12" y2="12" />
+          <line x1="12" y1="4" x2="4" y2="12" />
+        </svg>
+      </button>
+    </div>
+
+    <div class="reader-body">
+      <aside id="toc-sidebar" class="toc-sidebar" aria-label="Table of contents" hidden>
+        <div class="toc-header">
+          <div class="toc-meta">
+            <div id="toc-book-title" class="toc-book-title">Contents</div>
+            <div id="toc-book-author" class="toc-book-author" hidden></div>
+          </div>
+          <button id="btn-toc-close" class="icon-btn small" type="button" title="Close sidebar" aria-label="Close table of contents">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+              <line x1="4" y1="4" x2="12" y2="12" />
+              <line x1="12" y1="4" x2="4" y2="12" />
+            </svg>
+          </button>
+        </div>
+        <nav id="toc-list" class="toc-list"></nav>
+      </aside>
+
+      <main id="reader-stage" class="reader-stage">
+        <section id="state-loading" class="status-panel" aria-live="polite">
+          <div class="spinner" aria-hidden="true"></div>
+          <p id="loading-label" class="status-text">Loading attachment…</p>
+        </section>
+
+        <section id="state-error" class="status-panel" hidden>
+          <div class="status-card error-card">
+            <h2 id="error-title" class="card-title">Unable to open attachment</h2>
+            <p id="error-message" class="card-body"></p>
+            <pre id="error-detail" class="error-detail" hidden></pre>
+            <div class="card-actions">
+              <button id="btn-retry" class="primary-btn" type="button">Try again</button>
+            </div>
+          </div>
+        </section>
+
+        <iframe
+          id="doc-frame"
+          class="doc-frame"
+          title="Document content"
+          sandbox="allow-same-origin"
+          hidden
+        ></iframe>
+
+        <div id="pdf-container" class="pdf-container" hidden>
+          <iframe id="pdf-frame" class="pdf-frame" title="PDF document"></iframe>
+        </div>
+
+        <section id="state-fallback" class="status-panel" hidden>
+          <div class="status-card">
+            <div class="fallback-badge" id="fallback-type">FILE</div>
+            <h2 id="fallback-filename" class="card-title">Attachment</h2>
+            <p id="fallback-meta" class="card-body"></p>
+            <p id="fallback-url" class="card-url" hidden></p>
+            <div class="card-actions">
+              <button id="btn-fallback-download" class="primary-btn" type="button">Download file</button>
+              <a
+                id="btn-fallback-open"
+                class="secondary-btn"
+                href="#"
+                target="_blank"
+                rel="noopener noreferrer"
+                hidden
+              >Open original URL</a>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script src="zn-bridge.js"></script>
+  <script type="module" src="reader.js"></script>
+</body>
+</html>

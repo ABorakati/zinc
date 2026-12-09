@@ -86,19 +86,13 @@ if [ -z "$OUT_DIR" ]; then
 fi
 CITEPROC_JS_DIR="$GPUI_RS_ROOT/crates/zn-cite-runtime/js"
 
-# citeproc-js ships with the web build (found the same way as the desktop bundle). Fail early.
+# citeproc-js is optional in the web build (citeproc-rs is compiled into WASM by default).
+# Only bundle citeproc_commonjs.js when explicitly opted in via ZN_CITEPROC_JS or ZN_BUNDLE_CITEPROC_JS=1.
 CITEPROC_SRC=""
-for candidate in \
-  "${ZN_CITEPROC_JS:-}" \
-  "$GPUI_RS_ROOT/assets/vendor/citeproc/citeproc_commonjs.js"; do
-  if [ -n "$candidate" ] && [ -f "$candidate" ]; then
-    CITEPROC_SRC="$candidate"
-    break
-  fi
-done
-if [ -z "$CITEPROC_SRC" ]; then
-  echo "Error: could not find citeproc_commonjs.js (set ZN_CITEPROC_JS, or restore gpui-rs/assets/vendor/citeproc/)." >&2
-  exit 1
+if [ -n "${ZN_CITEPROC_JS:-}" ] && [ -f "${ZN_CITEPROC_JS}" ]; then
+  CITEPROC_SRC="${ZN_CITEPROC_JS}"
+elif [ "${ZN_BUNDLE_CITEPROC_JS:-0}" = "1" ] && [ -f "$GPUI_RS_ROOT/assets/vendor/citeproc/citeproc_commonjs.js" ]; then
+  CITEPROC_SRC="$GPUI_RS_ROOT/assets/vendor/citeproc/citeproc_commonjs.js"
 fi
 PKG_DIR="$OUT_DIR/pkg"
 SQLITE_OUT_DIR="$OUT_DIR/sqlite"
@@ -156,19 +150,23 @@ for asset in index.html bootstrap.js extension-bridge.js; do
   cp "$WEB_CRATE_DIR/$asset" "$OUT_DIR/$asset"
 done
 
-# citeproc-web.js = CommonJS wrapper + citeproc_commonjs.js + shared glue (defines CSL without
-# module/require and installs __znFormatItems / __znFormatDocument, plus __znSession for
-# per-document sessions). Same text as the desktop.
-cat "$CITEPROC_JS_DIR/citeproc_wrap_head.js" "$CITEPROC_SRC" \
-  "$CITEPROC_JS_DIR/citeproc_wrap_tail.js" "$CITEPROC_JS_DIR/citeproc_helpers.js" \
-  "$CITEPROC_JS_DIR/citeproc_session.js" \
-  > "$OUT_DIR/citeproc-web.js"
-echo "[build-wasm-app] Staged citeproc-web.js ($(wc -c < "$OUT_DIR/citeproc-web.js" | tr -d '[:space:]') bytes)"
+# citeproc-web.js: when citeproc-js is explicitly opted in, concatenate the wrapper + citeproc_commonjs.js + glue.
+# Otherwise emit a tiny no-op stub so index.html loads cleanly without 404s and Zinc uses built-in citeproc-rs.
+if [ -n "$CITEPROC_SRC" ]; then
+  cat "$CITEPROC_JS_DIR/citeproc_wrap_head.js" "$CITEPROC_SRC" \
+    "$CITEPROC_JS_DIR/citeproc_wrap_tail.js" "$CITEPROC_JS_DIR/citeproc_helpers.js" \
+    "$CITEPROC_JS_DIR/citeproc_session.js" \
+    > "$OUT_DIR/citeproc-web.js"
+  echo "[build-wasm-app] Staged optional citeproc-web.js ($(wc -c < "$OUT_DIR/citeproc-web.js" | tr -d '[:space:]') bytes)"
+else
+  printf '%s\n' "// Optional citeproc-js is not bundled in this build; Zinc uses built-in citeproc-rs." > "$OUT_DIR/citeproc-web.js"
+  echo "[build-wasm-app] Skipping optional citeproc-js (built-in citeproc-rs is active; set ZN_CITEPROC_JS to bundle citeproc-web.js)"
+fi
 
 if [ "$TARGET" = "extension" ]; then
-  # The Zinc Connector's library page. Everything comes from gpui-rs (crates/zn-gpui-web/extension, assets/sqlite-wasm) and
-  # core/native (zn-core-wasm), plus the Zotero reader from reader-host/dist when it has been built. The connector (a separate
-  # repository) packs this folder with `scripts/package.ts --library <OUT_DIR>`.
+  # The Zinc browser extension's library page. Everything comes from gpui-rs (crates/zn-gpui-web/extension, assets/sqlite-wasm),
+  # core/native (zn-core-wasm), and the in-repo clean-room reader (extension/dist/reader). Pack this folder into the
+  # extension with `bun extension/build.ts --library <OUT_DIR>`.
   EXT_SRC_DIR="$WEB_CRATE_DIR/extension"
 
   # MV3: the page of the full-tab library has no inline script, and index.html is the same page under the name the connector uses.
@@ -204,42 +202,58 @@ if [ "$TARGET" = "extension" ]; then
   mkdir -p "$OUT_DIR/core-wasm"
   wasm-bindgen --target web --no-typescript --out-dir "$OUT_DIR/core-wasm" "$CORE_WASM"
 
-  # Zotero's reader for EPUBs and web snapshots (reader-host), a page of its own: library/reader/index.html?attachment=<key>&host=<name>
-  # opens in a new tab. Copied from reader-host/dist (ZN_READER_DIST picks another build), minus the document worker (30 MB, layout
-  # analysis of PDFs), pdf/ (PDF.js, only for PDFs, which open in the app's own reader) and host.js, which is rebuilt as one
-  # classic script. zn-bridge.js is loaded first: it sends host.js's /api requests over the connector's native messaging.
-  READER_DIST="${ZN_READER_DIST:-$REPO_ROOT/reader-host/dist}"
+  # Clean-room reader for EPUBs and web snapshots (extension/reader), a page of its own: library/reader/index.html?attachment=<key>&host=<name>
+  # opens in a new tab. Built via `bun extension/build.ts --reader-only` when extension/dist/reader is absent (ZN_READER_DIST picks another
+  # build). zn-bridge.js is loaded before reader.js: it sends /api requests over the extension's native-host or browser-library bridge.
+  READER_DIST="${ZN_READER_DIST:-$REPO_ROOT/extension/dist/reader}"
   READER_OUT="$OUT_DIR/reader"
   rm -rf "$READER_OUT"
+  if [ -z "${ZN_READER_DIST:-}" ] && [ ! -f "$READER_DIST/reader.js" ] && [ -f "$REPO_ROOT/extension/reader/reader.ts" ]; then
+    if command -v bun >/dev/null 2>&1; then
+      echo "[build-wasm-app] Building clean-room reader via bun extension/build.ts --reader-only"
+      bun "$REPO_ROOT/extension/build.ts" --reader-only
+    else
+      echo "Warning: bun not found; cannot build extension/dist/reader automatically." >&2
+    fi
+  fi
   if [ -f "$READER_DIST/reader.js" ]; then
     mkdir -p "$READER_OUT"
     for entry in "$READER_DIST"/* "$READER_DIST"/.[!.]*; do
       [ -e "$entry" ] || continue
-      case "$(basename "$entry")" in
-        document-worker|pdf|reader.html|index.html|host.js) continue ;;
-      esac
       cp -R "$entry" "$READER_OUT/"
     done
 
-    if command -v bun >/dev/null 2>&1; then
-      bun build "$REPO_ROOT/reader-host/src/host.js" --outfile "$READER_OUT/host.js" --minify --target browser --format iife
-    else
-      cp "$READER_DIST/host.js" "$READER_OUT/host.js"
-    fi
-
     cp "$EXT_SRC_DIR/zn-bridge.js" "$READER_OUT/zn-bridge.js"
-    READER_SCRIPT='<script src="reader.js"></script>'
-    if ! grep -qF "$READER_SCRIPT" "$REPO_ROOT/reader-host/src/index.html"; then
-      echo "Error: reader-host/src/index.html changed: put zn-bridge.js before reader.js" >&2
+    if [ ! -f "$READER_OUT/index.html" ]; then
+      echo "Error: expected reader index.html not found at: $READER_OUT/index.html" >&2
       exit 1
     fi
-    awk -v needle="$READER_SCRIPT" -v bridge='<script src="zn-bridge.js"></script>' '
-      { i = index($0, needle) }
-      i { print substr($0, 1, i - 1) bridge; print "\t" needle substr($0, i + length(needle)); next }
-      { print }
-    ' "$REPO_ROOT/reader-host/src/index.html" > "$READER_OUT/index.html"
+    if ! grep -qF 'zn-bridge.js' "$READER_OUT/index.html"; then
+      if ! grep -qE '<script[^>]*src=["'"'"'](\./)?reader\.js["'"'"'][^>]*>' "$READER_OUT/index.html"; then
+        echo "Error: $READER_DIST/index.html does not reference reader.js: cannot inject zn-bridge.js before it" >&2
+        exit 1
+      fi
+      awk '
+        BEGIN { inserted = 0 }
+        !inserted && match($0, /<script[^>]*src=["'\''](\.\/)?reader\.js["'\''][^>]*>/) {
+          prefix = substr($0, 1, RSTART - 1)
+          rest = substr($0, RSTART)
+          if (prefix ~ /^[ \t]*$/) {
+            print prefix "<script src=\"zn-bridge.js\"></script>"
+            print prefix rest
+          } else {
+            print prefix "<script src=\"zn-bridge.js\"></script>" rest
+          }
+          inserted = 1
+          next
+        }
+        { print }
+        END { if (!inserted) exit 1 }
+      ' "$READER_OUT/index.html" > "$READER_OUT/index.html.tmp"
+      mv -f "$READER_OUT/index.html.tmp" "$READER_OUT/index.html"
+    fi
   else
-    echo "Warning: reader-host/dist not found (build it with reader-host/build.sh, or set ZN_READER_DIST): EPUBs and snapshots will not open in a tab." >&2
+    echo "Warning: extension/dist/reader not found (build it with bun extension/build.ts --reader-only, or set ZN_READER_DIST): EPUBs and snapshots will not open in a tab." >&2
   fi
 fi
 

@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Zinc Connector</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div id="popup-root" class="popup">
+      <header class="topbar">
+        <div class="brand">
+          <svg
+            class="brand-icon"
+            xmlns="http://www.w3.org/2000/svg"
+            viewBox="0 0 256 256"
+            width="20"
+            height="20"
+            aria-hidden="true"
+          >
+            <defs>
+              <linearGradient id="zn-bg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#E5484D" />
+                <stop offset="1" stop-color="#B4232C" />
+              </linearGradient>
+              <linearGradient id="zn-shine" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22" />
+                <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0" />
+              </linearGradient>
+            </defs>
+            <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#zn-bg)" />
+            <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#zn-shine)" />
+            <g fill="#FFFFFF" transform="translate(-7 0)">
+              <path d="M38 66 H152 L70 172 H152 V194 H38 V172 L120 88 H38 Z" />
+              <path d="M164 194 V126 H184 V136 C190 128 199 124 209 124 C224 124 232 134 232 151 V194 H212 V155 C212 146 207 141 200 141 C191 141 184 148 184 157 V194 Z" />
+            </g>
+          </svg>
+          <h1 class="brand-title">Zinc</h1>
+          <span
+            id="status-badge"
+            class="status-badge status-offline"
+            role="status"
+            aria-live="polite"
+            title="Checking connection…"
+          >
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="status-label">Offline</span>
+          </span>
+        </div>
+
+        <div class="topbar-actions">
+          <button
+            id="open-library-btn"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            title="Open Zinc Library"
+          >
+            <svg
+              class="icon"
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20" />
+            </svg>
+            <span>Open Library</span>
+          </button>
+
+          <button
+            id="open-options-btn"
+            type="button"
+            class="btn btn-ghost btn-icon"
+            title="Extension settings"
+            aria-label="Extension settings"
+          >
+            <svg
+              class="icon"
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <main class="content">
+        <section class="card page-card" aria-label="Current page">
+          <div class="page-meta">
+            <h2 id="page-title" class="page-title">Loading current page…</h2>
+            <div class="page-subrow">
+              <span id="page-host" class="page-host"></span>
+              <span id="pdf-pill" class="pill pill-pdf hidden">PDF Document</span>
+            </div>
+          </div>
+
+          <form id="save-page-form" class="save-form" novalidate>
+            <div class="field">
+              <label class="field-label" for="collection-select">Collection</label>
+              <select id="collection-select" class="control select" name="collectionKey">
+                <option value="">My Library</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="tags-input">Tags</label>
+              <input
+                id="tags-input"
+                class="control input"
+                type="text"
+                name="tags"
+                placeholder="clinical, review, methods"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+
+            <label class="checkbox-row" for="include-pdf-checkbox">
+              <input id="include-pdf-checkbox" type="checkbox" checked />
+              <span>Attach PDF when available</span>
+            </label>
+
+            <button id="save-btn" type="submit" class="btn btn-primary btn-full">
+              <span id="save-btn-spinner" class="spinner hidden" aria-hidden="true"></span>
+              <svg
+                id="save-btn-icon"
+                class="icon"
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />
+              </svg>
+              <span id="save-btn-label">Save to Zinc</span>
+              <kbd class="key-hint" aria-hidden="true">↵</kbd>
+            </button>
+          </form>
+
+          <div
+            id="save-feedback"
+            class="feedback hidden"
+            role="status"
+            aria-live="polite"
+          ></div>
+        </section>
+
+        <section class="card identifier-card" aria-label="Quick add by identifier">
+          <div class="section-head">
+            <span class="section-caps">Quick Add by Identifier</span>
+          </div>
+          <form id="identifier-form" class="identifier-row" novalidate>
+            <input
+              id="identifier-input"
+              class="control input input-mono"
+              type="text"
+              name="identifier"
+              placeholder="DOI, PMID, arXiv, or ISBN…"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="DOI, PMID, arXiv, or ISBN"
+            />
+            <button id="identifier-btn" type="submit" class="btn btn-outline">
+              <span id="identifier-spinner" class="spinner spinner-dark hidden" aria-hidden="true"></span>
+              <span id="identifier-btn-label">Add</span>
+            </button>
+          </form>
+          <div
+            id="identifier-feedback"
+            class="feedback hidden"
+            role="status"
+            aria-live="polite"
+          ></div>
+        </section>
+
+        <section class="recent-section" aria-label="Recent saves">
+          <div class="section-head">
+            <span class="section-caps">Recent Saves</span>
+            <span id="recent-count" class="count-pill hidden">0</span>
+          </div>
+          <ul id="recent-list" class="recent-list"></ul>
+          <p id="recent-empty" class="recent-empty">
+            No recent saves yet. Save this page or enter an identifier above.
+          </p>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

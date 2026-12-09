@@ -1,4 +1,4 @@
-# Upstream Zotero repos, cloned and built by scripts/build-docworker.sh, reader-host/build.sh and note-host/build.sh
+# Optional user-fetched upstream Zotero repositories (e.g. via `zinc-vendor fetch`)
 vendor/
 # ...except native/pdf/vendor: the PDFium fetch script and PDFium's licence files are committed (the fetched library itself is
 # ignored by gpui-ui/native/pdf/.gitignore)
@@ -42,3 +42,6 @@ website/public/app-demo/
 /.agent
 /.omp/skills
 /.omp/rules
+
+# Built MV3 browser extension
+extension/dist/

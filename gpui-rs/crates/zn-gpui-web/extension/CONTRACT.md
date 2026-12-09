@@ -3,19 +3,19 @@
 Moved here from `gpui-ui/web/browser-db/CONTRACT.md` (the old TypeScript browser edition) and trimmed to what the Rust build
 (`gpui-rs/crates/zn-gpui-web`) does. Design background: `docs/design/browser-edition.md`. Change this file only together with
 everyone who depends on it: the library page (`../extension-bridge.js`), the offscreen document and worker in this folder, and the
-Zinc Connector (a separate repository, `ABorakati/zinc-connector`).
+in-repo MV3 browser extension (`extension/`).
 
 ## What is in `gpui-rs/dist/extension`
 
-Built by `gpui-rs/scripts/build-wasm-app.{ps1,sh}` with `-Target extension`. The connector packs the folder into its `library/`
-(`scripts/package.ts --library gpui-rs/dist/extension`).
+Built by `gpui-rs/scripts/build-wasm-app.{ps1,sh}` with `-Target extension`. The extension bundler packs the folder into `library/`
+(`bun extension/build.ts --library gpui-rs/dist/extension`).
 
 | File | From | Role |
 | --- | --- | --- |
 | `library.html`, `bootstrap.js`, `extension-bridge.js`, `citeproc-web.js`, `pkg/`, `sqlite/` | `crates/zn-gpui-web`, `assets/sqlite-wasm` | The library tab: the Zinc app (WebAssembly) and its SQLite |
 | `offscreen.html`, `offscreen.js` | `extension/` here | The offscreen document: the one door to the database worker |
 | `db-worker.js`, `core-wasm/` | `extension/` here, `core/native/crates/zn-core-wasm` | The database owner: SQLite on OPFS and the Rust core |
-| `reader/` | `reader-host/dist` + `extension/zn-bridge.js` | Zotero's reader for EPUBs and web snapshots, a page of its own (`reader/index.html?attachment=<key>&host=<name>`) |
+| `reader/` | `extension/dist/reader` + `extension/zn-bridge.js` | Clean-room reader for EPUBs and web snapshots, a page of its own (`reader/index.html?attachment=<key>&host=<name>`) |
 
 `extension/test-background.js` is a reference for the service-worker half (below). `extension/dnr-rules.json` is the
 declarativeNetRequest rule for zotero.org sync (strips `Zotero-API-Key` from every request except those to `api.zotero.org`); nothing

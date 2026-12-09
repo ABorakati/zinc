@@ -28,14 +28,16 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 }
 $CiteprocJsDir = Join-Path $GpuiRsRoot "crates\zn-cite-runtime\js"
 
-# citeproc-js ships with the web build (found the same way as the desktop bundle). Fail early.
-$CiteprocCandidates = @(
-    $env:ZN_CITEPROC_JS,
-    (Join-Path $GpuiRsRoot "assets\vendor\citeproc\citeproc_commonjs.js")
-) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) }
-$CiteprocSrc = $CiteprocCandidates | Select-Object -First 1
-if (-not $CiteprocSrc) {
-    throw "Could not find citeproc_commonjs.js (set ZN_CITEPROC_JS, or restore gpui-rs/assets/vendor/citeproc/)."
+# citeproc-js is optional in the web build (citeproc-rs is compiled into WASM by default).
+# Only bundle citeproc_commonjs.js when explicitly opted in via ZN_CITEPROC_JS or ZN_BUNDLE_CITEPROC_JS=1.
+$CiteprocSrc = $null
+if ($env:ZN_CITEPROC_JS -and (Test-Path -LiteralPath $env:ZN_CITEPROC_JS -PathType Leaf)) {
+    $CiteprocSrc = $env:ZN_CITEPROC_JS
+} elseif ($env:ZN_BUNDLE_CITEPROC_JS -eq "1") {
+    $vendored = Join-Path $GpuiRsRoot "assets\vendor\citeproc\citeproc_commonjs.js"
+    if (Test-Path -LiteralPath $vendored -PathType Leaf) {
+        $CiteprocSrc = $vendored
+    }
 }
 $PkgDir = Join-Path $OutDir "pkg"
 $SqliteOutDir = Join-Path $OutDir "sqlite"
@@ -88,25 +90,29 @@ foreach ($asset in @("index.html", "bootstrap.js", "extension-bridge.js")) {
     Copy-Item -LiteralPath $srcAsset -Destination (Join-Path $OutDir $asset) -Force
 }
 
-# citeproc-web.js = CommonJS wrapper + citeproc_commonjs.js + shared glue (defines CSL without
-# module/require and installs __znFormatItems / __znFormatDocument, plus __znSession for
-# per-document sessions). Same text as the desktop.
+# citeproc-web.js: when citeproc-js is explicitly opted in, concatenate the wrapper + citeproc_commonjs.js + glue.
+# Otherwise emit a tiny no-op stub so index.html loads cleanly without 404s and Zinc uses built-in citeproc-rs.
 $utf8 = New-Object System.Text.UTF8Encoding($false)
-$citeprocWeb = (
-    [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_wrap_head.js")) +
-    [System.IO.File]::ReadAllText($CiteprocSrc) +
-    [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_wrap_tail.js")) +
-    [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_helpers.js")) +
-    [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_session.js"))
-)
 $citeprocWebPath = Join-Path $OutDir "citeproc-web.js"
-[System.IO.File]::WriteAllText($citeprocWebPath, $citeprocWeb, $utf8)
-Write-Host "[build-wasm-app] Staged citeproc-web.js ($((Get-Item -LiteralPath $citeprocWebPath).Length) bytes)"
+if ($CiteprocSrc) {
+    $citeprocWeb = (
+        [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_wrap_head.js")) +
+        [System.IO.File]::ReadAllText($CiteprocSrc) +
+        [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_wrap_tail.js")) +
+        [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_helpers.js")) +
+        [System.IO.File]::ReadAllText((Join-Path $CiteprocJsDir "citeproc_session.js"))
+    )
+    [System.IO.File]::WriteAllText($citeprocWebPath, $citeprocWeb, $utf8)
+    Write-Host "[build-wasm-app] Staged optional citeproc-web.js ($((Get-Item -LiteralPath $citeprocWebPath).Length) bytes)"
+} else {
+    [System.IO.File]::WriteAllText($citeprocWebPath, "// Optional citeproc-js is not bundled in this build; Zinc uses built-in citeproc-rs.`n", $utf8)
+    Write-Host "[build-wasm-app] Skipping optional citeproc-js (built-in citeproc-rs is active; set ZN_CITEPROC_JS to bundle citeproc-web.js)"
+}
 
 if ($Target -eq "extension") {
-    # The Zinc Connector's library page. Everything comes from gpui-rs (crates/zn-gpui-web/extension, assets/sqlite-wasm) and
-    # core/native (zn-core-wasm), plus the Zotero reader from reader-host/dist when it has been built. The connector (a separate
-    # repository) packs this folder with `scripts/package.ts --library <OutDir>`.
+    # The Zinc browser extension's library page. Everything comes from gpui-rs (crates/zn-gpui-web/extension, assets/sqlite-wasm),
+    # core/native (zn-core-wasm), and the in-repo clean-room reader (extension/dist/reader). Pack this folder into the
+    # extension with `bun extension/build.ts --library <OutDir>`.
     $ExtSrcDir = Join-Path $WebCrateDir "extension"
 
     # MV3: the page of the full-tab library has no inline script, and index.html is the same page under the name the connector uses.
@@ -144,40 +150,44 @@ if ($Target -eq "extension") {
         throw "wasm-bindgen for zn-core-wasm failed with exit code $LASTEXITCODE"
     }
 
-    # Zotero's reader for EPUBs and web snapshots (reader-host), a page of its own: library/reader/index.html?attachment=<key>&host=<name>
-    # opens in a new tab. Copied from reader-host/dist (ZN_READER_DIST picks another build), minus the document worker (30 MB, layout
-    # analysis of PDFs), pdf/ (PDF.js, only for PDFs, which open in the app's own reader) and host.js, which is rebuilt as one
-    # classic script. zn-bridge.js is loaded first: it sends host.js's /api requests over the connector's native messaging.
-    $ReaderDist = if ($env:ZN_READER_DIST) { $env:ZN_READER_DIST } else { Join-Path $RepoRoot "reader-host\dist" }
+    # Clean-room reader for EPUBs and web snapshots (extension/reader), a page of its own: library/reader/index.html?attachment=<key>&host=<name>
+    # opens in a new tab. Built via `bun extension/build.ts --reader-only` when extension/dist/reader is absent (ZN_READER_DIST picks another
+    # build). zn-bridge.js is loaded before reader.js: it sends /api requests over the extension's native-host or browser-library bridge.
+    $ReaderDist = if ($env:ZN_READER_DIST) { $env:ZN_READER_DIST } else { Join-Path $RepoRoot "extension\dist\reader" }
     $readerOut = Join-Path $OutDir "reader"
     if (Test-Path -LiteralPath $readerOut) { Remove-Item -LiteralPath $readerOut -Recurse -Force }
-    if (Test-Path -LiteralPath (Join-Path $ReaderDist "reader.js") -PathType Leaf) {
-        New-Item -ItemType Directory -Path $readerOut -Force | Out-Null
-        $readerSkip = @("document-worker", "pdf", "reader.html", "index.html", "host.js")
-        Get-ChildItem -LiteralPath $ReaderDist -Force |
-            Where-Object { $readerSkip -notcontains $_.Name } |
-            Copy-Item -Destination $readerOut -Recurse -Force
-
-        $hostSrc = Join-Path $RepoRoot "reader-host\src\host.js"
+    if (-not $env:ZN_READER_DIST -and -not (Test-Path -LiteralPath (Join-Path $ReaderDist "reader.js") -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $RepoRoot "extension\reader\reader.ts") -PathType Leaf)) {
         if (Get-Command bun -ErrorAction SilentlyContinue) {
-            & bun build $hostSrc --outfile (Join-Path $readerOut "host.js") --minify --target browser --format iife
+            Write-Host "[build-wasm-app] Building clean-room reader via bun extension/build.ts --reader-only" -ForegroundColor Cyan
+            & bun (Join-Path $RepoRoot "extension\build.ts") --reader-only
             if ($LASTEXITCODE -ne 0) {
-                throw "bun build of reader-host/src/host.js failed with exit code $LASTEXITCODE"
+                throw "bun extension/build.ts --reader-only failed with exit code $LASTEXITCODE"
             }
         } else {
-            Copy-Item -LiteralPath (Join-Path $ReaderDist "host.js") -Destination (Join-Path $readerOut "host.js") -Force
+            Write-Warning "[build-wasm-app] bun not found; cannot build extension/dist/reader automatically."
         }
+    }
+    if (Test-Path -LiteralPath (Join-Path $ReaderDist "reader.js") -PathType Leaf) {
+        New-Item -ItemType Directory -Path $readerOut -Force | Out-Null
+        Get-ChildItem -LiteralPath $ReaderDist -Force |
+            Copy-Item -Destination $readerOut -Recurse -Force
 
         Copy-Item -LiteralPath (Join-Path $ExtSrcDir "zn-bridge.js") -Destination (Join-Path $readerOut "zn-bridge.js") -Force
-        $readerPage = [System.IO.File]::ReadAllText((Join-Path $RepoRoot "reader-host\src\index.html"))
-        $readerScript = '<script src="reader.js"></script>'
-        if (-not $readerPage.Contains($readerScript)) {
-            throw "reader-host/src/index.html changed: put zn-bridge.js before reader.js"
+        $readerIndexPath = Join-Path $readerOut "index.html"
+        if (-not (Test-Path -LiteralPath $readerIndexPath -PathType Leaf)) {
+            throw "Expected reader index.html not found at: $readerIndexPath"
         }
-        $readerPage = $readerPage.Replace($readerScript, "<script src=`"zn-bridge.js`"></script>`n`t$readerScript")
-        [System.IO.File]::WriteAllText((Join-Path $readerOut "index.html"), $readerPage, $utf8)
+        $readerPage = [System.IO.File]::ReadAllText($readerIndexPath)
+        if (-not $readerPage.Contains("zn-bridge.js")) {
+            $scriptRegex = [regex]'(<script\b[^>]*\bsrc=["''](?:\./)?reader\.js["''][^>]*>)'
+            if (-not $scriptRegex.IsMatch($readerPage)) {
+                throw "extension/dist/reader/index.html does not reference reader.js: cannot inject zn-bridge.js before it"
+            }
+            $readerPage = $scriptRegex.Replace($readerPage, "<script src=`"zn-bridge.js`"></script>`n`t`$1", 1)
+            [System.IO.File]::WriteAllText($readerIndexPath, $readerPage, $utf8)
+        }
     } else {
-        Write-Warning "[build-wasm-app] reader-host/dist not found (build it with reader-host/build.sh, or set ZN_READER_DIST): EPUBs and snapshots will not open in a tab."
+        Write-Warning "[build-wasm-app] extension/dist/reader not found (build it with bun extension/build.ts --reader-only, or set ZN_READER_DIST): EPUBs and snapshots will not open in a tab."
     }
 }
 

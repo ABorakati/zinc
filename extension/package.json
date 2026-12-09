@@ -1,0 +1,13 @@
+{
+	"name": "zinc-connector",
+	"version": "0.1.0",
+	"private": true,
+	"license": "MIT OR Apache-2.0",
+	"description": "Clean-room MV3 browser extension for Zinc.",
+	"type": "module",
+	"scripts": {
+		"build": "bun build.ts",
+		"test": "bun test",
+		"typecheck": "bun check"
+	}
+}

@@ -1,0 +1,327 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+import {
+  buildCollectionOptions,
+  extractHost,
+  formatItemType,
+  formatRelativeTime,
+  getStatusBadgeInfo,
+  isSavableUrl,
+  normalizeIdentifier,
+  parseTags,
+} from "../src/popup/popup";
+import { DEFAULT_SETTINGS, validateSettings } from "../src/options/options";
+
+const EXT_ROOT = resolve(import.meta.dir, "..");
+
+describe("buildCollectionOptions", () => {
+  test("flattens nested collections with alphabetical sibling order and indentation", () => {
+    const result = buildCollectionOptions([
+      { key: "sub2", name: "Protocols", parentKey: "rootA" },
+      { key: "rootB", name: "Surgery" },
+      { key: "rootA", name: "Clinical Trials" },
+      { key: "sub1", name: "Phase III", parentKey: "rootA" },
+      { key: "deep", name: "Randomization", parentKey: "sub1" },
+    ]);
+
+    expect(result).toEqual([
+      { key: "rootA", name: "Clinical Trials", depth: 0, label: "Clinical Trials" },
+      { key: "sub1", name: "Phase III", depth: 1, label: "\u00A0\u00A0└ Phase III" },
+      {
+        key: "deep",
+        name: "Randomization",
+        depth: 2,
+        label: "\u00A0\u00A0\u00A0\u00A0└ Randomization",
+      },
+      { key: "sub2", name: "Protocols", depth: 1, label: "\u00A0\u00A0└ Protocols" },
+      { key: "rootB", name: "Surgery", depth: 0, label: "Surgery" },
+    ]);
+  });
+
+  test("treats dangling or null parents as top-level roots", () => {
+    const result = buildCollectionOptions([
+      { key: "orphan", name: "Orphan Folder", parentKey: "missing-key" },
+      { key: "nullParent", name: "Null Parent", parentKey: null },
+    ]);
+    expect(result).toEqual([
+      { key: "nullParent", name: "Null Parent", depth: 0, label: "Null Parent" },
+      { key: "orphan", name: "Orphan Folder", depth: 0, label: "Orphan Folder" },
+    ]);
+  });
+
+  test("handles self-references and mutual cycles without looping infinitely", () => {
+    const result = buildCollectionOptions([
+      { key: "self", name: "Self", parentKey: "self" },
+      { key: "a", name: "Alpha", parentKey: "b" },
+      { key: "b", name: "Beta", parentKey: "a" },
+    ]);
+    expect(result.map((c) => c.key).sort()).toEqual(["a", "b", "self"]);
+  });
+
+  test("returns empty array for empty input", () => {
+    expect(buildCollectionOptions([])).toEqual([]);
+  });
+});
+
+describe("parseTags", () => {
+  test("splits commas, trims/collapses spaces, skips blanks, and deduplicates case-insensitively", () => {
+    expect(parseTags("  clinical ,  Review, , clinical ,  meta   analysis , REVIEW ")).toEqual([
+      "clinical",
+      "Review",
+      "meta analysis",
+    ]);
+  });
+
+  test("returns empty list for blank string", () => {
+    expect(parseTags("   , , ")).toEqual([]);
+    expect(parseTags("")).toEqual([]);
+  });
+});
+
+describe("normalizeIdentifier", () => {
+  test("normalizes DOI formats", () => {
+    expect(normalizeIdentifier("10.1038/s41586-020-2649-2")).toEqual({
+      valid: true,
+      normalized: "10.1038/s41586-020-2649-2",
+      kind: "doi",
+    });
+    expect(normalizeIdentifier("DOI: 10.1056/NEJMoa2034577.")).toEqual({
+      valid: true,
+      normalized: "10.1056/NEJMoa2034577",
+      kind: "doi",
+    });
+    expect(normalizeIdentifier("https://doi.org/10.1126/science.abc1234;")).toEqual({
+      valid: true,
+      normalized: "10.1126/science.abc1234",
+      kind: "doi",
+    });
+    expect(normalizeIdentifier("http://dx.doi.org/10.1016/j.cell.2021.01.001")).toEqual({
+      valid: true,
+      normalized: "10.1016/j.cell.2021.01.001",
+      kind: "doi",
+    });
+  });
+
+  test("normalizes arXiv formats", () => {
+    expect(normalizeIdentifier("2401.12345v2")).toEqual({
+      valid: true,
+      normalized: "2401.12345v2",
+      kind: "arxiv",
+    });
+    expect(normalizeIdentifier("arXiv:2305.01234")).toEqual({
+      valid: true,
+      normalized: "2305.01234",
+      kind: "arxiv",
+    });
+    expect(normalizeIdentifier("https://arxiv.org/pdf/2402.09999v1.pdf")).toEqual({
+      valid: true,
+      normalized: "2402.09999v1",
+      kind: "arxiv",
+    });
+    expect(normalizeIdentifier("hep-th/9901001")).toEqual({
+      valid: true,
+      normalized: "hep-th/9901001",
+      kind: "arxiv",
+    });
+  });
+
+  test("normalizes PMID and PMCID formats", () => {
+    expect(normalizeIdentifier("PMID: 33301246")).toEqual({
+      valid: true,
+      normalized: "33301246",
+      kind: "pmid",
+    });
+    expect(normalizeIdentifier("https://pubmed.ncbi.nlm.nih.gov/33301246/")).toEqual({
+      valid: true,
+      normalized: "33301246",
+      kind: "pmid",
+    });
+    expect(normalizeIdentifier("33301246")).toEqual({
+      valid: true,
+      normalized: "33301246",
+      kind: "pmid",
+    });
+    expect(normalizeIdentifier("pmc7745181")).toEqual({
+      valid: true,
+      normalized: "PMC7745181",
+      kind: "pmcid",
+    });
+  });
+
+  test("normalizes ISBN-13 and ISBN-10 formats", () => {
+    expect(normalizeIdentifier("ISBN-13: 978-0-14-044913-6")).toEqual({
+      valid: true,
+      normalized: "9780140449136",
+      kind: "isbn",
+    });
+    expect(normalizeIdentifier("0-306-40615-2")).toEqual({
+      valid: true,
+      normalized: "0306406152",
+      kind: "isbn",
+    });
+    expect(normalizeIdentifier("ISBN: 0-8044-2957-x")).toEqual({
+      valid: true,
+      normalized: "080442957X",
+      kind: "isbn",
+    });
+  });
+
+  test("rejects blank identifier", () => {
+    const res = normalizeIdentifier("   ");
+    expect(res.valid).toBe(false);
+    expect(res.error).toBeTruthy();
+  });
+});
+
+describe("formatRelativeTime", () => {
+  const now = Date.parse("2026-12-09T12:00:00Z");
+
+  test("formats seconds, minutes, hours, days, weeks, and older dates", () => {
+    expect(formatRelativeTime("2026-12-09T11:59:30Z", now)).toBe("Just now");
+    expect(formatRelativeTime("2026-12-09T11:55:00Z", now)).toBe("5m ago");
+    expect(formatRelativeTime("2026-12-09T09:00:00Z", now)).toBe("3h ago");
+    expect(formatRelativeTime("2026-12-08T11:00:00Z", now)).toBe("Yesterday");
+    expect(formatRelativeTime("2026-12-05T12:00:00Z", now)).toBe("4d ago");
+    expect(formatRelativeTime("2026-11-25T12:00:00Z", now)).toBe("2w ago");
+    expect(formatRelativeTime("2026-10-14T12:00:00Z", now)).toBe("Oct 14");
+    expect(formatRelativeTime("2025-07-04T12:00:00Z", now)).toBe("Jul 4, 2025");
+  });
+
+  test("accepts numeric Unix epoch timestamps and returns empty string on invalid timestamps", () => {
+    expect(formatRelativeTime(now - 2 * 60 * 1000, now)).toBe("2m ago");
+    expect(formatRelativeTime("not-a-date", now)).toBe("");
+    expect(formatRelativeTime(Number.NaN, now)).toBe("");
+  });
+});
+
+describe("getStatusBadgeInfo", () => {
+  test("maps all connection modes cleanly", () => {
+    expect(getStatusBadgeInfo("desktop", "0.9.4")).toEqual({
+      label: "Desktop",
+      tone: "desktop",
+      className: "status-badge status-desktop",
+      title: "Connected to Zinc Desktop v0.9.4",
+    });
+    expect(getStatusBadgeInfo("desktop")).toEqual({
+      label: "Desktop",
+      tone: "desktop",
+      className: "status-badge status-desktop",
+      title: "Connected to Zinc Desktop",
+    });
+    expect(getStatusBadgeInfo("native")).toEqual({
+      label: "Native Host",
+      tone: "native",
+      className: "status-badge status-native",
+      title: "Connected via Zinc Native Host",
+    });
+    expect(getStatusBadgeInfo("browser")).toEqual({
+      label: "Browser Library",
+      tone: "browser",
+      className: "status-badge status-browser",
+      title: "Saving locally to Browser Library",
+    });
+    expect(getStatusBadgeInfo("offline")).toEqual({
+      label: "Offline",
+      tone: "offline",
+      className: "status-badge status-offline",
+      title: "Not connected to Zinc",
+    });
+  });
+});
+
+describe("formatItemType, extractHost, and isSavableUrl", () => {
+  test("formats known and fallback item types", () => {
+    expect(formatItemType("journalArticle")).toBe("Article");
+    expect(formatItemType("bookSection")).toBe("Chapter");
+    expect(formatItemType("preprint")).toBe("Preprint");
+    expect(formatItemType("customCaseReport")).toBe("Custom Case Report");
+    expect(formatItemType("")).toBe("Reference");
+    expect(formatItemType(undefined, "10.1038/s41586")).toBe("Identifier");
+  });
+
+  test("extracts hostnames and identifies savable URLs", () => {
+    expect(extractHost("https://www.nature.com/articles/s41586")).toBe("nature.com");
+    expect(extractHost("file:///tmp/paper.pdf")).toBe("Local file");
+    expect(extractHost("chrome://extensions")).toBe("chrome");
+    expect(extractHost("")).toBe("");
+
+    expect(isSavableUrl("https://pubmed.ncbi.nlm.nih.gov/12345")).toBe(true);
+    expect(isSavableUrl("file:///home/user/study.pdf")).toBe(true);
+    expect(isSavableUrl("chrome://settings")).toBe(false);
+    expect(isSavableUrl("about:blank")).toBe(false);
+    expect(isSavableUrl(undefined)).toBe(false);
+  });
+});
+
+describe("validateSettings", () => {
+  test("accepts defaults and valid overrides", () => {
+    const res = validateSettings({
+      mode: "native",
+      desktopPort: 23120,
+      nativeHostName: "com.zotero_next.connector_host",
+      defaultCollectionKey: "COL123",
+      autoAttachPdf: false,
+      showPageToast: true,
+    });
+    expect(res).toEqual({
+      ok: true,
+      settings: {
+        mode: "native",
+        desktopPort: 23120,
+        nativeHostName: "com.zotero_next.connector_host",
+        defaultCollectionKey: "COL123",
+        autoAttachPdf: false,
+        showPageToast: true,
+      },
+    });
+
+    expect(validateSettings({})).toEqual({
+      ok: true,
+      settings: DEFAULT_SETTINGS,
+    });
+  });
+
+  test("rejects out-of-range ports and invalid host names", () => {
+    expect(validateSettings({ desktopPort: 80 }).ok).toBe(false);
+    expect(validateSettings({ desktopPort: 70000 }).ok).toBe(false);
+    expect(validateSettings({ desktopPort: 23119.5 }).ok).toBe(false);
+    expect(validateSettings({ nativeHostName: "   " }).ok).toBe(false);
+    expect(validateSettings({ nativeHostName: "bad host name!" }).ok).toBe(false);
+    expect(validateSettings({ mode: "invalid" as never }).ok).toBe(false);
+  });
+});
+
+describe("MV3 CSP compliance & icon assets", () => {
+  for (const [relPath, expectedScript] of [
+    ["src/popup/popup.html", "popup.js"],
+    ["src/options/options.html", "options.js"],
+  ] as const) {
+    test(`${relPath} has zero inline scripts or inline event handlers`, () => {
+      const html = readFileSync(resolve(EXT_ROOT, relPath), "utf8");
+      // No inline event handlers like onclick=, onchange=, onload=
+      expect(html).not.toMatch(/\son[a-z]+\s*=/i);
+
+      // Every <script> tag must reference an external src and have empty inline content
+      const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+      expect(scripts.length).toBe(1);
+      expect(scripts[0][1]).toContain(`type="module"`);
+      expect(scripts[0][1]).toContain(`src="${expectedScript}"`);
+      expect(scripts[0][2].trim()).toBe("");
+    });
+  }
+
+  for (const size of [16, 32, 48, 128] as const) {
+    test(`assets/icon-${size}.png is a valid ${size}x${size} PNG`, () => {
+      const buf = readFileSync(resolve(EXT_ROOT, `assets/icon-${size}.png`));
+      // PNG signature
+      expect(buf.subarray(0, 8)).toEqual(
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      );
+      // IHDR width & height (big-endian u32 at offsets 16 and 20)
+      expect(buf.readUInt32BE(16)).toBe(size);
+      expect(buf.readUInt32BE(20)).toBe(size);
+    });
+  }
+});

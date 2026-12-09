@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Zinc Connector Settings</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <div id="options-root" class="page">
+      <header class="masthead">
+        <div class="masthead-inner">
+          <div class="brand">
+            <svg
+              class="brand-icon"
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 256 256"
+              width="26"
+              height="26"
+              aria-hidden="true"
+            >
+              <defs>
+                <linearGradient id="zn-opt-bg" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0" stop-color="#E5484D" />
+                  <stop offset="1" stop-color="#B4232C" />
+                </linearGradient>
+                <linearGradient id="zn-opt-shine" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22" />
+                  <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0" />
+                </linearGradient>
+              </defs>
+              <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#zn-opt-bg)" />
+              <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#zn-opt-shine)" />
+              <g fill="#FFFFFF" transform="translate(-7 0)">
+                <path d="M38 66 H152 L70 172 H152 V194 H38 V172 L120 88 H38 Z" />
+                <path d="M164 194 V126 H184 V136 C190 128 199 124 209 124 C224 124 232 134 232 151 V194 H212 V155 C212 146 207 141 200 141 C191 141 184 148 184 157 V194 Z" />
+              </g>
+            </svg>
+            <div>
+              <h1 class="page-title">Zinc Connector</h1>
+              <p class="page-subtitle">Connection, library target, and capture preferences</p>
+            </div>
+          </div>
+
+          <div class="masthead-actions">
+            <span
+              id="status-badge"
+              class="status-badge status-offline"
+              role="status"
+              aria-live="polite"
+            >
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="status-label">Offline</span>
+            </span>
+            <button id="check-connection-btn" type="button" class="btn btn-outline btn-sm">
+              Check connection
+            </button>
+            <button id="open-library-btn" type="button" class="btn btn-secondary btn-sm">
+              Open Library
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main class="container">
+        <form id="options-form" class="options-form" novalidate>
+          <section class="card" aria-labelledby="connection-heading">
+            <div class="card-head">
+              <h2 id="connection-heading" class="card-title">Connection</h2>
+              <p class="card-desc">
+                Choose how the extension saves references when you click the Zinc button.
+              </p>
+            </div>
+
+            <fieldset class="mode-fieldset">
+              <legend class="field-label">Connection mode</legend>
+              <div class="mode-grid">
+                <label class="mode-card">
+                  <input type="radio" name="mode" value="auto" checked />
+                  <span class="mode-card-body">
+                    <span class="mode-card-title">Automatic</span>
+                    <span class="mode-card-desc">
+                      Uses Zinc Desktop when open, falling back to Native Host or Browser Library.
+                    </span>
+                  </span>
+                </label>
+
+                <label class="mode-card">
+                  <input type="radio" name="mode" value="desktop" />
+                  <span class="mode-card-body">
+                    <span class="mode-card-title">Zinc Desktop</span>
+                    <span class="mode-card-desc">
+                      Connect directly to the running Zinc Desktop app over localhost.
+                    </span>
+                  </span>
+                </label>
+
+                <label class="mode-card">
+                  <input type="radio" name="mode" value="native" />
+                  <span class="mode-card-body">
+                    <span class="mode-card-title">Native Host</span>
+                    <span class="mode-card-desc">
+                      Write straight to your local library through the native connector host.
+                    </span>
+                  </span>
+                </label>
+
+                <label class="mode-card">
+                  <input type="radio" name="mode" value="browser" />
+                  <span class="mode-card-body">
+                    <span class="mode-card-title">Browser Library</span>
+                    <span class="mode-card-desc">
+                      Save items into the built-in browser library without a desktop app.
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
+            <div class="field-row">
+              <div class="field">
+                <label class="field-label" for="desktop-port-input">Desktop port</label>
+                <input
+                  id="desktop-port-input"
+                  class="control input-mono"
+                  type="number"
+                  name="desktopPort"
+                  min="1024"
+                  max="65535"
+                  step="1"
+                  value="23120"
+                />
+                <span class="field-hint">Local connector port (default 23120).</span>
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="native-host-input">Native host name</label>
+                <input
+                  id="native-host-input"
+                  class="control input-mono"
+                  type="text"
+                  name="nativeHostName"
+                  placeholder="com.zotero_next.connector_host"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <span class="field-hint">Registered native messaging host identifier.</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="card" aria-labelledby="saving-heading">
+            <div class="card-head">
+              <h2 id="saving-heading" class="card-title">Saving &amp; Library</h2>
+              <p class="card-desc">
+                Defaults applied whenever you save a webpage, PDF, or identifier.
+              </p>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="default-collection-select">Default collection</label>
+              <select
+                id="default-collection-select"
+                class="control select"
+                name="defaultCollectionKey"
+              >
+                <option value="">My Library (root)</option>
+              </select>
+              <span class="field-hint">
+                Pre-selected collection in the action popup.
+              </span>
+            </div>
+
+            <div class="toggle-list">
+              <label class="toggle-row" for="auto-attach-pdf-toggle">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Automatically attach PDFs</span>
+                  <span class="toggle-desc">
+                    Download and attach open or linked PDFs alongside citation metadata.
+                  </span>
+                </span>
+                <span class="switch">
+                  <input id="auto-attach-pdf-toggle" type="checkbox" name="autoAttachPdf" checked />
+                  <span class="switch-track" aria-hidden="true"></span>
+                </span>
+              </label>
+
+              <label class="toggle-row" for="show-page-toast-toggle">
+                <span class="toggle-copy">
+                  <span class="toggle-title">Show confirmation toast on page</span>
+                  <span class="toggle-desc">
+                    Display a brief Quiet Paper confirmation banner after saving from a tab.
+                  </span>
+                </span>
+                <span class="switch">
+                  <input id="show-page-toast-toggle" type="checkbox" name="showPageToast" checked />
+                  <span class="switch-track" aria-hidden="true"></span>
+                </span>
+              </label>
+            </div>
+          </section>
+
+          <div class="actions-bar">
+            <div id="options-feedback" class="feedback hidden" role="status" aria-live="polite"></div>
+            <div class="actions-buttons">
+              <button id="reset-defaults-btn" type="button" class="btn btn-secondary">
+                Reset defaults
+              </button>
+              <button id="save-settings-btn" type="submit" class="btn btn-primary">
+                Save settings
+              </button>
+            </div>
+          </div>
+        </form>
+      </main>
+    </div>
+
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

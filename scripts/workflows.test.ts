@@ -31,7 +31,7 @@ const writes = (p?: Record<string, string>) => Object.values(p ?? {}).some((v) =
 
 describe("workflows", () => {
 	test("there are workflows to check", () => {
-		expect(files.length).toBeGreaterThanOrEqual(7);
+		expect(files.length).toBeGreaterThanOrEqual(6);
 	});
 
 	test("every action is pinned to a full commit with a version comment", () => {
@@ -119,30 +119,32 @@ describe("workflows", () => {
 	});
 
 	test("the upload steps of the build jobs send exactly what the release jobs read", () => {
-		// web.yml: the zip, flat; extension.yml: the zips; desktop-packages.yml: package, checksum and stamp files
+		// web.yml: the zip, flat; extension.yml: the zips
 		const web = parse("web.yml");
 		const up = web.jobs.build!.steps!.find((s) => s.with?.name === "zinc-web-zip")!;
 		expect(up.with!.path).toBe("gpui-rs/dist/release/Zinc-Web-*.zip");
 		expect(up.if).toBe("github.event_name == 'release' || inputs.release_tag != ''");
 		const ext = parse("extension.yml");
-		expect(ext.jobs.extension!.steps!.find((s) => s.with?.name === "zinc-connector-zips")!.with!.path).toBe("ext-out/*.zip");
-		expect(parse("desktop-packages.yml").jobs["release-appimage"]!.needs).toBe("appimage");
-		expect(parse("desktop-packages.yml").jobs["release-dmg"]!.needs).toBe("dmg");
+		expect(ext.jobs.extension!.steps!.find((s) => s.with?.name === "zinc-extension-unpacked")!.with!.path).toBe("extension/dist");
+		expect(ext.jobs.extension!.steps!.find((s) => s.with?.name === "zinc-extension-zips")!.with!.path).toBe("ext-out/*.zip");
 	});
 
-	test("the document worker is built from one commit, which is in the cache key through the script", () => {
-		const script = readFileSync(join(import.meta.dir, "build-docworker.sh"), "utf8");
-		expect(script).toMatch(/^DOCWORKER_COMMIT=[0-9a-f]{40}$/m);
-		expect(script).not.toMatch(/git clone/);
-		// the Rust browser build (web.yml) has no document worker; the extension and the legacy desktop packages still build it
-		for (const f of ["desktop-packages.yml", "extension.yml"]) expect(text(f)).toContain("scripts/build-docworker.sh");
-		expect(text("desktop-packages.yml")).toContain("docworker-${{ hashFiles('scripts/build-docworker.sh') }}");
-		expect(text("extension.yml")).toContain("hashFiles('zotero-next/reader-host/build.sh', 'zotero-next/scripts/build-docworker.sh')");
-	});
-
-	test("the Zotero reader is a full commit", () => {
-		for (const f of ["extension.yml", "desktop-packages.yml"]) {
-			expect(text(f)).toMatch(/READER_COMMIT: [0-9a-f]{40}\b/);
-		}
+	test("extension.yml builds cleanly in-repo with zero Zotero or AGPL clones", () => {
+		const raw = text("extension.yml");
+		const ext = parse("extension.yml");
+		expect(raw).not.toContain("ABorakati/zinc-connector");
+		expect(raw).not.toContain("zotero/reader");
+		expect(raw).not.toContain("zotero/document-worker");
+		expect(raw).not.toContain("build-docworker.sh");
+		expect(raw).not.toContain("reader-host");
+		expect(raw).not.toContain("READER_COMMIT");
+		expect(raw).not.toContain("citeproc-2.4.63.tgz");
+		expect(raw).toContain("bun test extension/test/");
+		expect(raw).toContain("gpui-rs/scripts/build-wasm-app.sh --target extension --release");
+		expect(raw).toContain("bun extension/build.ts");
+		// Only a single in-repo checkout (no second repository checkout)
+		const checkouts = (ext.jobs.extension!.steps ?? []).filter((s) => s.uses?.startsWith("actions/checkout@"));
+		expect(checkouts.length).toBe(1);
+		expect(checkouts[0]!.with?.repository).toBeUndefined();
 	});
 });
