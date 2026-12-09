@@ -11435,6 +11435,7 @@ dependencies = [
  "zn-base",
  "zn-core-workspace-hack",
  "zn-db",
+ "zn-epub",
  "zn-search",
 ]
 
@@ -11600,11 +11601,13 @@ name = "zn-ui-theme"
 version = "0.1.0"
 dependencies = [
  "gpui-unofficial",
+ "js-sys",
  "log",
  "regex",
  "serde",
  "serde_json",
  "subsecond",
+ "wasm-bindgen",
  "web-time",
  "zn-gpui-workspace-hack",
 ]
