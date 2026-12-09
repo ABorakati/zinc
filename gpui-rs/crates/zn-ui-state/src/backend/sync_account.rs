@@ -316,7 +316,7 @@ impl ZoteroKeyStore for KeychainZoteroKeyStore {
 /// A build without a keychain library keeps the key in one file only this user can read.
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(any(target_os = "windows", target_os = "macos"))
+    any(test, not(any(target_os = "windows", target_os = "macos")))
 ))]
 #[derive(Debug, Clone)]
 struct FileZoteroKeyStore {
@@ -325,7 +325,7 @@ struct FileZoteroKeyStore {
 
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(any(target_os = "windows", target_os = "macos"))
+    any(test, not(any(target_os = "windows", target_os = "macos")))
 ))]
 impl ZoteroKeyStore for FileZoteroKeyStore {
     fn get(&self) -> Result<Option<String>, String> {
@@ -340,15 +340,50 @@ impl ZoteroKeyStore for FileZoteroKeyStore {
     }
 
     fn set(&self, key: &str) -> Result<(), String> {
+        use std::io::Write as _;
+
         if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("the settings folder could not be created: {e}"))?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("the settings folder could not be created: {e}"))?;
+            }
         }
-        std::fs::write(&self.path, key).map_err(|e| format!("the key could not be saved: {e}"))?;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("zotero-api-key");
+        let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+        let tmp_path = match self.path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => std::path::PathBuf::from(tmp_name),
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("the key could not be saved: {e}"))?;
+        let write_res = file.write_all(key.as_bytes()).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("the key could not be saved: {e}"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &self.path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("the key could not be saved: {e}"));
         }
         Ok(())
     }
@@ -1070,5 +1105,62 @@ mod tests {
         assert_eq!(store.get().unwrap().as_deref(), Some("secret-key"));
         store.delete().unwrap();
         assert_eq!(store.get().unwrap(), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn file_store_saves_with_owner_only_permissions_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "zinc-sync-key-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("nested").join("zotero-api-key");
+        let store = FileZoteroKeyStore { path: path.clone() };
+
+        assert_eq!(store.get().unwrap(), None);
+        store.set("zotero-secret-key-1").unwrap();
+        assert_eq!(store.get().unwrap().as_deref(), Some("zotero-secret-key-1"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "saved API key file must be mode 0600, got {mode:o}"
+            );
+        }
+
+        // Overwriting replaces atomically and preserves 0600 permissions.
+        store.set("zotero-secret-key-2").unwrap();
+        assert_eq!(store.get().unwrap().as_deref(), Some("zotero-secret-key-2"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "overwritten API key file must stay mode 0600, got {mode:o}"
+            );
+        }
+
+        // No stray temp files left behind.
+        let entries: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["zotero-api-key".to_owned()]);
+
+        store.delete().unwrap();
+        assert_eq!(store.get().unwrap(), None);
+        store.delete().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

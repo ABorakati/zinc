@@ -12,9 +12,10 @@
 //!   master key. The plugin id and the secret name are the associated data, so moving a value
 //!   to another plugin or name makes it fail to open instead of opening the wrong secret.
 //! - The 32-byte master key is kept in the operating system's credential store
-//!   (`keyring`: Windows Credential Manager, DPAPI-protected). When that store is not
-//!   available it is a `master.key` file next to the secrets (mode 0600 on Unix), and the
-//!   `protection` field says which of the two is in use.
+//!   (`keyring`: Windows Credential Manager and macOS Keychain). When that store is not
+//!   available (including Linux, where no native keyring backend is linked) it is a `master.key`
+//!   file next to the secrets (created with mode 0600 on Unix), and the `protection` field says
+//!   which of the two is in use.
 //! - `ZN_PLUGIN_SECRETS_KEY` (64 hex characters) overrides the master key, for tests and for
 //!   recovering a store whose key was lost.
 //!
@@ -43,10 +44,10 @@ const NONCE_LEN: usize = 24;
 /// File format version of `secrets/<id>.json`.
 const FILE_VERSION: u64 = 2;
 /// Service name of the master key in the operating system's credential store.
-#[cfg(not(test))]
+#[cfg(all(not(test), any(target_os = "windows", target_os = "macos")))]
 const KEYRING_SERVICE: &str = "zinc-plugin-secrets";
 /// User name of the master key in the operating system's credential store.
-#[cfg(not(test))]
+#[cfg(all(not(test), any(target_os = "windows", target_os = "macos")))]
 const KEYRING_USER: &str = "master-key";
 /// HKDF salt that domain-separates these keys from any other use.
 const HKDF_SALT: &[u8] = b"zinc-plugin-secrets";
@@ -235,13 +236,9 @@ pub fn save(
             })?;
         }
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, raw.as_bytes())
-        .map_err(|e| SecretError::Internal(format!("cannot write {}: {e}", tmp.display())))?;
-    restrict_to_owner(&tmp);
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        SecretError::Internal(format!("cannot replace {}: {e}", path.display()))
+    let tmp = unique_tmp_path(&path, "json");
+    write_owner_only_atomic(&path, &tmp, raw.as_bytes()).map_err(|e| {
+        SecretError::Internal(format!("cannot write {}: {e}", path.display()))
     })?;
     Ok(())
 }
@@ -379,7 +376,7 @@ fn env_key() -> Option<[u8; KEY_LEN]> {
 
 /// The master key from the operating system's credential store; created on first use. `None`
 /// when the store is unavailable (no keyring on this system, or it refused the write).
-#[cfg(not(test))]
+#[cfg(all(not(test), any(target_os = "windows", target_os = "macos")))]
 fn os_key() -> Option<[u8; KEY_LEN]> {
     use keyring::Entry;
     let entry = Entry::new(KEYRING_SERVICE, KEYRING_USER).ok()?;
@@ -403,9 +400,10 @@ fn os_key() -> Option<[u8; KEY_LEN]> {
     }
 }
 
-/// Tests never touch the operating system credential store: they set
-/// `ZN_PLUGIN_SECRETS_KEY` or use the key file.
-#[cfg(test)]
+/// Tests and platforms without a native OS keyring backend (e.g. Linux, where `keyring` would
+/// otherwise fall back to an ephemeral in-memory mock store) deterministically use the `0600`
+/// `master.key` file (or `ZN_PLUGIN_SECRETS_KEY`).
+#[cfg(any(test, not(any(target_os = "windows", target_os = "macos"))))]
 fn os_key() -> Option<[u8; KEY_LEN]> {
     None
 }
@@ -431,14 +429,45 @@ fn file_key(dir: &Path) -> [u8; KEY_LEN] {
         log::warn!("cannot create {}: {err}", dir.display());
         return key;
     }
-    let tmp = path.with_extension("key.tmp");
-    if std::fs::write(&tmp, key).is_ok() {
-        restrict_to_owner(&tmp);
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+    let tmp = unique_tmp_path(&path, "key");
+    if let Err(err) = write_owner_only_atomic(&path, &tmp, &key) {
+        log::warn!("cannot persist {}: {err}", path.display());
     }
     key
+}
+
+fn unique_tmp_path(path: &Path, ext: &str) -> PathBuf {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_extension(format!("{ext}.{}.{seq}.tmp", std::process::id()))
+}
+
+/// Atomically writes `data` to `path` via `tmp`, creating `tmp` with mode `0o600` on Unix so
+/// there is never a TOCTOU window where the file is group- or world-readable.
+fn write_owner_only_atomic(path: &Path, tmp: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let _ = std::fs::remove_file(tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(tmp)?;
+    let write_res = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(tmp);
+        return Err(err);
+    }
+    restrict_to_owner(tmp);
+    if let Err(err) = std::fs::rename(tmp, path) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Keeps a key file readable only by this user (mode 0600 on Unix; Windows uses the profile
@@ -654,5 +683,84 @@ mod tests {
         assert_eq!(hex_decode("000fa5ff"), Some(bytes.to_vec()));
         assert_eq!(hex_decode("000fa5f"), None, "an odd length is not hex");
         assert_eq!(hex_decode("zz"), None);
+    }
+
+    #[test]
+    fn sealed_secrets_survive_fresh_reload_without_in_memory_cache() {
+        let dir = temp_dir("reload");
+        let plugin = "persist@zinc.test";
+        let written = map_of(&[
+            ("oauth.token", "tok_live_987654321"),
+            ("api.key", "k-secret-value"),
+        ]);
+        save(&dir, plugin, &written).unwrap();
+
+        let (key_before, prot_before) = master_key(&dir);
+        if env_key().is_none() {
+            assert_eq!(prot_before, Protection::KeyFile);
+            assert!(
+                dir.join("master.key").is_file(),
+                "file-key backend must persist master.key on disk"
+            );
+        }
+
+        // Simulate a fresh process restart by evicting this directory from the in-memory key cache.
+        if let Ok(mut cache) = KEY_CACHE.lock() {
+            cache.remove(&dir);
+            if let Ok(canon) = std::fs::canonicalize(&dir) {
+                cache.remove(&canon);
+            }
+        }
+
+        let (key_after, prot_after) = master_key(&dir);
+        assert_eq!(key_after, key_before, "reloaded master key must match");
+        assert_eq!(prot_after, prot_before);
+
+        let reloaded = load(&dir, plugin);
+        assert_eq!(
+            reloaded, written,
+            "secrets must survive a fresh reload without being wiped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_file_and_sealed_store_are_created_with_0600_on_unix() {
+        let dir = temp_dir("perms");
+        let key_first = file_key(&dir);
+        let key_second = file_key(&dir);
+        assert_eq!(
+            key_first, key_second,
+            "file_key must reload the persisted master.key instead of regenerating"
+        );
+
+        let key_path = dir.join("master.key");
+        assert!(key_path.is_file());
+
+        let plugin = "perms@zinc.test";
+        save(&dir, plugin, &map_of(&[("api.key", "secret")])).unwrap();
+        let secrets_path = file_for(&dir, plugin);
+        assert!(secrets_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                key_mode, 0o600,
+                "master.key must be created with mode 0600, got {key_mode:o}"
+            );
+            let secrets_mode = std::fs::metadata(&secrets_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                secrets_mode, 0o600,
+                "sealed secrets file must be created with mode 0600, got {secrets_mode:o}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

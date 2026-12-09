@@ -31,9 +31,14 @@ chacha20poly1305 = "0.10"
 hkdf = "0.12"
 sha2 = "0.10"
 getrandom = "0.3"
-# Per-user master key in the operating system's credential store (Windows Credential Manager;
-# the mock backend elsewhere, which is why the key file fallback exists).
-keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+# Per-user master key in the operating system's credential store (Windows Credential Manager
+# and macOS Keychain; Linux falls back deterministically to the 0600 `master.key` file so it
+# never hits `keyring`'s ephemeral in-memory mock backend).
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
 
 [lints]
 workspace = true
