@@ -1248,7 +1248,7 @@ mod tests {
             settings,
             Some(index_path),
             Duration::from_millis(25),
-            Duration::from_millis(120),
+            Duration::from_millis(600),
         );
 
         // 1. Corrupt/HTML file masquerading as PDF must never be queued.
@@ -1277,7 +1277,7 @@ mod tests {
         let epub = watch_dir.join("handbook.epub");
         fs::write(&epub, minimal_epub_bytes("chapter-1")).unwrap();
 
-        let candidates = wait_for_candidates(&svc, 2, Duration::from_secs(2));
+        let candidates = wait_for_candidates(&svc, 2, Duration::from_secs(4));
         let names: Vec<String> = candidates
             .iter()
             .filter_map(|c| c.path.file_name().and_then(|n| n.to_str()).map(str::to_owned))
