@@ -81,3 +81,8 @@ const races = [
 	))}
 	<p class="race-note">Single measurements on a 200-citation Word document (120 items, Windows 11, hidden Word) and <code style="font-size: 0.9em">zinc-cite-bench</code> (1,000 citations). Times play in real time. <a href={`${base}user-guide/word/#speed`}>Full Word timings</a> · <a href={`${base}user-guide/citations/#formatting-mode`}>How the formatters differ</a>.</p>
 </div>
+
+<script>
+	import { initRaces } from "../lib/race";
+	initRaces();
+</script>
