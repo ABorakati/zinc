@@ -793,6 +793,7 @@ pub fn normalize_doi(raw: &str) -> String {
     s.to_owned()
 }
 
+#[allow(dead_code)]
 pub fn open_external_url(url: &str) -> Result<(), String> {
     zn_ui_theme::platform::open_external_url(url)
 }

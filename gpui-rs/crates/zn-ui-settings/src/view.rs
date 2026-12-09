@@ -3782,9 +3782,9 @@ impl SettingsView {
                     let hk_input_apply = self.universal_hotkey_input.clone();
                     let hk_input_reset = self.universal_hotkey_input.clone();
                     let presets: &[&str] = if zn_ui_state::shortcuts::is_macos_platform() {
-                        &["Cmd+Shift+C", "Cmd+Alt+C", "Ctrl+Shift+C"]
+                        &["Cmd+Shift+Y", "Cmd+Alt+K", "Cmd+Shift+C"]
                     } else {
-                        &["Ctrl+Shift+C", "Ctrl+Alt+C", "Alt+Shift+C"]
+                        &["Ctrl+Alt+K", "Ctrl+Shift+Y", "Alt+Shift+C"]
                     };
                     let current_hk = snap.universal_picker_hotkey.clone();
                     let mut preset_row = div().flex().flex_wrap().gap(px(6.));
@@ -8992,6 +8992,7 @@ impl SettingsView {
             )
             .child(browser_actions);
 
+        #[allow(unused_mut)]
         let mut official_zotero_actions = div()
             .flex()
             .flex_row()

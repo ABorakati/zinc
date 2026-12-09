@@ -17,12 +17,13 @@ mod native {
     use zn_db::db::libraries::USER_LIBRARY;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_db::files::storage::{
-        BaseDirInfo, BaseDirMode, FilesConfig, MoveReport, StoragePatch, StorageView, base_dir_info,
-        read_config, set_base_dir, set_storage, storage_view, storage_view_with, zotero_base_pref,
+        BaseDirInfo, BaseDirMode, FilesConfig, MovePlan, MoveReport, StoragePatch, StorageView,
+        base_dir_info, read_config, set_base_dir, set_storage, storage_view, storage_view_with,
+        zotero_base_pref,
     };
     use zn_db::files::zotmoov::{
-        AttachNewestRequest, MovePlan, OrganizeAction, OrganizeRequest, attach_newest,
-        plan_organize, run_organize, run_rename,
+        AttachNewestRequest, OrganizeAction, OrganizeRequest, attach_newest, plan_organize,
+        run_organize, run_rename,
     };
 
     use crate::types::{ActiveDialog, ToastKind};

@@ -89,7 +89,6 @@ mod add_identifier;
 pub(crate) mod add_items_full;
 mod bulk_edit;
 mod tag_visibility;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod attachment_files;
 #[cfg(not(target_arch = "wasm32"))]
 mod drop_files;

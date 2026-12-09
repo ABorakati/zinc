@@ -690,7 +690,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::Cite,
         group: Some("Universal Citation Picker"),
         label: "Shortcut key",
-        description: Some("Keyboard shortcut that summons the floating citation picker globally (default Ctrl+Shift+C on Windows/Linux, Cmd+Shift+C on macOS)."),
+        description: Some("Keyboard shortcut that summons the floating citation picker globally (default Ctrl+Alt+K on Windows/Linux, Cmd+Shift+Y on macOS)."),
         keywords: &[
             "hotkey", "shortcut", "keybinding", "ctrl+shift+c", "cmd+shift+c", "universal",
             "global", "picker", "anywhere",
