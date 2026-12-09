@@ -920,13 +920,23 @@ mod native_impl {
 fn open_server_db(db_path: Option<&str>) -> Option<RusqliteBackend> {
     match db_path {
         Some(path) if !path.trim().is_empty() && path != ":memory:" => {
-            match RusqliteBackend::open_library(path) {
-                Ok(db) => Some(db),
-                Err(e) => {
-                    log::error!("zn-services: failed to open SQLite library at {path}: {e}");
-                    RusqliteBackend::open_library(":memory:").ok()
+            // Multiple local listeners (:23120, :23119, :23116) open the same SQLite file
+            // concurrently at daemon/app startup; retry briefly on transient SQLITE_BUSY /
+            // schema-initialization lock contention rather than silently falling back to :memory:.
+            let mut last_err = None;
+            for attempt in 0..6u64 {
+                match RusqliteBackend::open_library(path) {
+                    Ok(db) => return Some(db),
+                    Err(e) => {
+                        last_err = Some(e);
+                        std::thread::sleep(Duration::from_millis(50 * (attempt + 1)));
+                    }
                 }
             }
+            if let Some(e) = last_err {
+                log::error!("zn-services: failed to open SQLite library at {path} after retries: {e}");
+            }
+            RusqliteBackend::open_library(":memory:").ok()
         }
         _ => RusqliteBackend::open_library(":memory:").ok(),
     }
