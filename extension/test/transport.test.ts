@@ -480,4 +480,143 @@ describe("ZincTransport 3-tier waterfall", () => {
 		expect(elapsed).toBeLessThan(500);
 		transport.dispose();
 	});
+
+	test("handles Desktop HTTP error statuses, plain-text errors, snake_case collections, and canonical/PDF flags", async () => {
+		const seenBodies: Record<string, unknown> = {};
+		let tagCallCount = 0;
+
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const path = new URL(url).pathname;
+			if (typeof init?.body === "string") {
+				seenBodies[path] = JSON.parse(init.body);
+			}
+			if (path === "/api/health") return jsonResponse({ ok: true, version: "0.8.0" });
+			if (path === "/api/collections") {
+				return jsonResponse({
+					collections: [
+						{ key: "C1", name: "Wrapped", parent_key: null, item_count: 5, library_id: 1 },
+						{ key: "C2", name: "", parent_key: "C1" },
+						{ name: "Missing Key" },
+					],
+				});
+			}
+			if (path === "/api/add/url") {
+				return jsonResponse({ item: { key: "K1", title: "Saved" }, tagsApplied: true }, 201);
+			}
+			if (path.endsWith("/tags")) {
+				tagCallCount++;
+				return jsonResponse({ ok: true });
+			}
+			return new Response("Internal failure", { status: 500 });
+		}) as typeof fetch;
+
+		const transport = new ZincTransport({ fetch: mockFetch });
+		const settings: ExtensionSettings = { ...DEFAULT_SETTINGS, mode: "desktop" };
+
+		const cols = await transport.listCollections(settings);
+		expect(cols.collections).toEqual([
+			{ key: "C1", name: "Wrapped", parentKey: null, itemCount: 5, libraryId: 1 },
+			{ key: "C2", name: "C2", parentKey: "C1", itemCount: undefined, libraryId: undefined },
+		]);
+
+		// canonicalUrl overrides url, includePdf: false omits pdfUrl, tagsApplied: true skips extra tag POST
+		const saved = await transport.savePage(
+			settings,
+			{
+				url: "https://example.org/raw?utm=1",
+				canonicalUrl: "https://example.org/canonical",
+				title: "Paper",
+				isPdf: false,
+				pdfUrl: "https://example.org/paper.pdf",
+			},
+			{ tags: ["a", "a", " b "], includePdf: false },
+		);
+		expect(saved).toEqual({ ok: true, key: "K1", title: "Saved", duplicate: undefined, mode: "desktop" });
+		expect(seenBodies["/api/add/url"]).toEqual({
+			url: "https://example.org/canonical",
+			html: undefined,
+			collectionKey: undefined,
+			tags: ["a", "b"],
+			enrich: true,
+		});
+		expect(tagCallCount).toBe(0);
+
+		// Plain-text HTTP 500 error propagation
+		const idErr = await transport.saveIdentifier(settings, "10.1000/err");
+		expect(idErr).toEqual({ ok: false, mode: "desktop", error: "Internal failure" });
+	});
+
+	test("saveIdentifier validates blank input, handles 3-route 404 fallback, existing[], and failed[]", async () => {
+		const hitPaths: string[] = [];
+		let mode: "fallback" | "existing" | "failed" = "fallback";
+
+		const mockFetch = (async (input: string | URL | Request) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const path = new URL(url).pathname;
+			hitPaths.push(path);
+			if (path === "/api/health") return jsonResponse({ ok: true });
+			if (mode === "fallback") {
+				if (path === "/api/add/identifier" || path === "/api/add/identifiers") {
+					return jsonResponse({ error: "not found" }, 404);
+				}
+				if (path === "/api/add") {
+					return jsonResponse({ key: "LEGACY1", title: "Legacy Route Item" });
+				}
+			}
+			if (mode === "existing") {
+				return jsonResponse({
+					added: [],
+					existing: [{ key: "EX1", title: "Existing Paper" }],
+					failed: [],
+				});
+			}
+			if (mode === "failed") {
+				return jsonResponse({
+					added: [],
+					existing: [],
+					failed: [{ error: "DOI not found" }, { error: "Crossref timeout" }],
+				});
+			}
+			return jsonResponse({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		const transport = new ZincTransport({ fetch: mockFetch });
+		const settings: ExtensionSettings = { ...DEFAULT_SETTINGS, mode: "desktop" };
+
+		// Blank identifier rejected before hitting backend
+		const blank = await transport.saveIdentifier(settings, "   ");
+		expect(blank.ok).toBe(false);
+		expect(hitPaths).toHaveLength(0);
+
+		const viaAdd = await transport.saveIdentifier(settings, "10.1000/legacy");
+		expect(viaAdd).toEqual({
+			ok: true,
+			key: "LEGACY1",
+			title: "Legacy Route Item",
+			duplicate: undefined,
+			mode: "desktop",
+		});
+		expect(hitPaths).toContain("/api/add/identifier");
+		expect(hitPaths).toContain("/api/add/identifiers");
+		expect(hitPaths).toContain("/api/add");
+
+		mode = "existing";
+		const dup = await transport.saveIdentifier(settings, "10.1000/dup");
+		expect(dup).toEqual({
+			ok: true,
+			key: "EX1",
+			title: "Existing Paper",
+			duplicate: true,
+			mode: "desktop",
+		});
+
+		mode = "failed";
+		const failed = await transport.saveIdentifier(settings, "10.1000/bad");
+		expect(failed).toEqual({
+			ok: false,
+			error: "DOI not found; Crossref timeout",
+			mode: "desktop",
+		});
+	});
 });

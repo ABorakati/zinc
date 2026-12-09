@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+	ensureOffscreenDocument,
+	installBackgroundListeners,
+	loadRecentSaves,
+	loadSettings,
+	recordRecentSave,
+	saveSettings,
+} from "../src/background.ts";
+import {
+	DEFAULT_SETTINGS,
+	MAX_RECENT_SAVES,
+	STORAGE_KEY_SETTINGS,
+	type ChromeApi,
+	type ChromeContextMenuInfo,
+	type ChromeMessageSender,
+	type ChromeTab,
+} from "../src/types.ts";
+
+type OnMessageListener = (
+	message: unknown,
+	sender: ChromeMessageSender,
+	sendResponse: (response?: unknown) => void,
+) => boolean | void;
+
+interface MockChromeHarness {
+	chrome: ChromeApi;
+	storageData: Record<string, unknown>;
+	messageListeners: OnMessageListener[];
+	installedListeners: Array<(details: { reason: string }) => void>;
+	contextMenuClickListeners: Array<(info: ChromeContextMenuInfo, tab?: ChromeTab) => void>;
+	createdMenus: Array<{ id: string; title: string; contexts: string[] }>;
+	badgeCalls: Array<{ fn: string; details: Record<string, unknown> }>;
+	tabMessages: Array<{ tabId: number; message: unknown }>;
+	createdTabs: Array<{ url: string; active?: boolean }>;
+	updatedTabs: Array<{ tabId: number; props: { active?: boolean } }>;
+	updatedWindows: Array<{ windowId: number; info: { focused?: boolean } }>;
+	offscreenState: {
+		available: boolean;
+		hasDoc: boolean;
+		createCalls: number;
+		createImpl?: () => Promise<void>;
+	};
+	tabsById: Map<number, ChromeTab>;
+	activeTab?: ChromeTab;
+	libraryTabs: ChromeTab[];
+	scriptInjectSucceeds: boolean;
+	captureResponse?: { ok: boolean; page?: unknown };
+	dispatchMessage(
+		msg: unknown,
+		sender?: ChromeMessageSender,
+	): Promise<{ handled: boolean; response: unknown }>;
+}
+
+const EXT_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+function createMockChrome(): MockChromeHarness {
+	const storageData: Record<string, unknown> = {};
+	const messageListeners: OnMessageListener[] = [];
+	const installedListeners: Array<(details: { reason: string }) => void> = [];
+	const contextMenuClickListeners: Array<(info: ChromeContextMenuInfo, tab?: ChromeTab) => void> =
+		[];
+	const createdMenus: Array<{ id: string; title: string; contexts: string[] }> = [];
+	const badgeCalls: Array<{ fn: string; details: Record<string, unknown> }> = [];
+	const tabMessages: Array<{ tabId: number; message: unknown }> = [];
+	const createdTabs: Array<{ url: string; active?: boolean }> = [];
+	const updatedTabs: Array<{ tabId: number; props: { active?: boolean } }> = [];
+	const updatedWindows: Array<{ windowId: number; info: { focused?: boolean } }> = [];
+	const tabsById = new Map<number, ChromeTab>();
+
+	const harness: MockChromeHarness = {
+		chrome: undefined as unknown as ChromeApi,
+		storageData,
+		messageListeners,
+		installedListeners,
+		contextMenuClickListeners,
+		createdMenus,
+		badgeCalls,
+		tabMessages,
+		createdTabs,
+		updatedTabs,
+		updatedWindows,
+		offscreenState: {
+			available: true,
+			hasDoc: false,
+			createCalls: 0,
+		},
+		tabsById,
+		activeTab: undefined,
+		libraryTabs: [],
+		scriptInjectSucceeds: true,
+		captureResponse: undefined,
+		dispatchMessage(msg: unknown, sender: ChromeMessageSender = { id: EXT_ID }) {
+			return new Promise((resolve) => {
+				const listener = messageListeners[messageListeners.length - 1]!;
+				let responded = false;
+				const ret = listener(msg, sender, (response) => {
+					responded = true;
+					resolve({ handled: true, response });
+				});
+				if (!ret && !responded) {
+					resolve({ handled: false, response: undefined });
+				}
+			});
+		},
+	};
+
+	const api: ChromeApi = {
+		runtime: {
+			id: EXT_ID,
+			getURL: (path: string) => `chrome-extension://${EXT_ID}/${path.replace(/^\/+/, "")}`,
+			connect: () => {
+				throw new Error("connect not mocked");
+			},
+			connectNative: () => {
+				throw new Error("connectNative not mocked");
+			},
+			sendMessage: async () => ({ ok: true }),
+			onMessage: {
+				addListener: (cb) => {
+					messageListeners.push(cb);
+				},
+				removeListener: (cb) => {
+					const idx = messageListeners.indexOf(cb);
+					if (idx >= 0) messageListeners.splice(idx, 1);
+				},
+			},
+			onInstalled: {
+				addListener: (cb) => {
+					installedListeners.push(cb);
+				},
+				removeListener: () => {},
+			},
+		},
+		storage: {
+			local: {
+				async get(keys) {
+					if (typeof keys === "string") {
+						return { [keys]: storageData[keys] };
+					}
+					if (Array.isArray(keys)) {
+						const out: Record<string, unknown> = {};
+						for (const k of keys) out[k] = storageData[k];
+						return out;
+					}
+					return { ...storageData };
+				},
+				async set(items) {
+					Object.assign(storageData, items);
+				},
+				async remove(keys) {
+					const list = Array.isArray(keys) ? keys : [keys];
+					for (const k of list) delete storageData[k];
+				},
+			},
+		},
+		get offscreen() {
+			if (!harness.offscreenState.available) return undefined;
+			return {
+				hasDocument: async () => harness.offscreenState.hasDoc,
+				createDocument: async () => {
+					harness.offscreenState.createCalls++;
+					if (harness.offscreenState.createImpl) {
+						await harness.offscreenState.createImpl();
+						return;
+					}
+					harness.offscreenState.hasDoc = true;
+				},
+			};
+		},
+		tabs: {
+			async query(q) {
+				if (q.url) return harness.libraryTabs;
+				return harness.activeTab ? [harness.activeTab] : [];
+			},
+			async get(tabId) {
+				const found = tabsById.get(tabId);
+				if (!found) throw new Error(`No tab ${tabId}`);
+				return found;
+			},
+			async create(props) {
+				createdTabs.push(props);
+				return { id: 777, url: props.url, active: props.active };
+			},
+			async update(tabId, props) {
+				updatedTabs.push({ tabId, props });
+				return { id: tabId, active: props.active };
+			},
+			async sendMessage(tabId, message) {
+				tabMessages.push({ tabId, message });
+				const m = message as { type?: string };
+				if (m.type === "zinc:capturePage") {
+					if (harness.captureResponse) return harness.captureResponse as never;
+					throw new Error("no capture response");
+				}
+				return { ok: true } as never;
+			},
+		},
+		windows: {
+			async update(windowId, info) {
+				updatedWindows.push({ windowId, info });
+				return {};
+			},
+		},
+		scripting: {
+			async executeScript() {
+				if (!harness.scriptInjectSucceeds) {
+					throw new Error("Cannot access contents of url");
+				}
+				return [{}];
+			},
+		},
+		contextMenus: {
+			removeAll(cb) {
+				createdMenus.length = 0;
+				cb?.();
+			},
+			create(props) {
+				createdMenus.push(props);
+			},
+			onClicked: {
+				addListener: (cb) => {
+					contextMenuClickListeners.push(cb);
+				},
+				removeListener: () => {},
+			},
+		},
+		action: {
+			setBadgeText(details) {
+				badgeCalls.push({ fn: "setBadgeText", details });
+			},
+			setBadgeBackgroundColor(details) {
+				badgeCalls.push({ fn: "setBadgeBackgroundColor", details });
+			},
+			setBadgeTextColor(details) {
+				badgeCalls.push({ fn: "setBadgeTextColor", details });
+			},
+		},
+	};
+
+	harness.chrome = api;
+	return harness;
+}
+
+function jsonResp(body: unknown, status = 200): Response {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: { "Content-Type": "application/json" },
+	});
+}
+
+const originalChrome = globalThis.chrome;
+const originalFetch = globalThis.fetch;
+let mock: MockChromeHarness;
+
+beforeEach(() => {
+	mock = createMockChrome();
+	globalThis.chrome = mock.chrome;
+	installBackgroundListeners();
+});
+
+afterEach(() => {
+	globalThis.chrome = originalChrome;
+	globalThis.fetch = originalFetch;
+});
+
+describe("background.ts — offscreen lifecycle, settings sanitization, and recent saves", () => {
+	test("ensureOffscreenDocument skips when present, deduplicates concurrent calls, and handles races", async () => {
+		let release!: () => void;
+		mock.offscreenState.createImpl = () =>
+			new Promise<void>((res) => {
+				release = () => {
+					mock.offscreenState.hasDoc = true;
+					res();
+				};
+			});
+
+		const p1 = ensureOffscreenDocument();
+		const p2 = ensureOffscreenDocument();
+		await Promise.resolve();
+		release();
+		await Promise.all([p1, p2]);
+		expect(mock.offscreenState.createCalls).toBe(1);
+
+		// Already exists -> no additional call
+		await ensureOffscreenDocument();
+		expect(mock.offscreenState.createCalls).toBe(1);
+
+		// Swallows "single offscreen document" race error
+		mock.offscreenState.hasDoc = false;
+		mock.offscreenState.createImpl = async () => {
+			throw new Error("Only a single offscreen document may be created.");
+		};
+		await expect(ensureOffscreenDocument()).resolves.toBeUndefined();
+
+		// Propagates unexpected errors
+		mock.offscreenState.createImpl = async () => {
+			throw new Error("Disk full");
+		};
+		await expect(ensureOffscreenDocument()).rejects.toThrow("Disk full");
+
+		// Throws when offscreen API is unavailable
+		mock.offscreenState.available = false;
+		await expect(ensureOffscreenDocument()).rejects.toThrow("Offscreen API is not available");
+	});
+
+	test("loadSettings & saveSettings sanitize corrupt stored data and merge patches", async () => {
+		// Empty storage -> defaults
+		expect(await loadSettings()).toEqual(DEFAULT_SETTINGS);
+
+		// Corrupt stored data falls back safely per field
+		mock.storageData[STORAGE_KEY_SETTINGS] = {
+			mode: "bogus",
+			desktopPort: 99999,
+			nativeHostName: "   ",
+			defaultCollectionKey: "  COL9  ",
+			autoAttachPdf: "yes",
+			showPageToast: false,
+		};
+		expect(await loadSettings()).toEqual({
+			mode: DEFAULT_SETTINGS.mode,
+			desktopPort: DEFAULT_SETTINGS.desktopPort,
+			nativeHostName: DEFAULT_SETTINGS.nativeHostName,
+			defaultCollectionKey: "COL9",
+			autoAttachPdf: DEFAULT_SETTINGS.autoAttachPdf,
+			showPageToast: false,
+		});
+
+		const updated = await saveSettings({ mode: "desktop", desktopPort: 24000 });
+		expect(updated.mode).toBe("desktop");
+		expect(updated.desktopPort).toBe(24000);
+		expect(updated.defaultCollectionKey).toBe("COL9");
+		expect((await loadSettings()).desktopPort).toBe(24000);
+	});
+
+	test("recordRecentSave deduplicates by key and caps at MAX_RECENT_SAVES", async () => {
+		for (let i = 0; i < MAX_RECENT_SAVES + 3; i++) {
+			await recordRecentSave({
+				key: `K${i}`,
+				title: `Item ${i}`,
+				mode: "desktop",
+				savedAt: 1000 + i,
+			});
+		}
+
+		let list = await loadRecentSaves();
+		expect(list).toHaveLength(MAX_RECENT_SAVES);
+		expect(list[0]!.key).toBe(`K${MAX_RECENT_SAVES + 2}`);
+
+		// Re-recording an existing key moves it to the front without duplicating
+		await recordRecentSave({
+			key: "K10",
+			title: "Item 10 Updated",
+			mode: "desktop",
+			savedAt: 9999,
+		});
+		list = await loadRecentSaves();
+		expect(list).toHaveLength(MAX_RECENT_SAVES);
+		expect(list[0]!.key).toBe("K10");
+		expect(list[0]!.title).toBe("Item 10 Updated");
+		expect(list.filter((x) => x.key === "K10")).toHaveLength(1);
+	});
+});
+
+describe("background.ts — service worker message routing & storage proxy security", () => {
+	test("ignores foreign extension senders and unknown message payloads", async () => {
+		const foreign = await mock.dispatchMessage(
+			{ type: "zinc:getSettings" },
+			{ id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+		);
+		expect(foreign.handled).toBe(false);
+
+		const nonObject = await mock.dispatchMessage("hello");
+		expect(nonObject.handled).toBe(false);
+
+		const unknown = await mock.dispatchMessage({ type: "zinc:doesNotExist" });
+		expect(unknown.handled).toBe(false);
+	});
+
+	test("handles { zincEnsureDb: true } contract message", async () => {
+		const ok = await mock.dispatchMessage({ zincEnsureDb: true });
+		expect(ok).toEqual({ handled: true, response: { ok: true } });
+		expect(mock.offscreenState.createCalls).toBe(1);
+
+		mock.offscreenState.available = false;
+		const fail = await mock.dispatchMessage({ zincEnsureDb: true });
+		expect(fail.handled).toBe(true);
+		expect(fail.response).toMatchObject({ ok: false });
+	});
+
+	test("enforces strict offscreen-only allowlist on { zincStorage } proxy", async () => {
+		const offscreenSender: ChromeMessageSender = {
+			id: EXT_ID,
+			url: `chrome-extension://${EXT_ID}/library/offscreen.html?v=1`,
+		};
+		const popupSender: ChromeMessageSender = {
+			id: EXT_ID,
+			url: `chrome-extension://${EXT_ID}/popup/popup.html`,
+		};
+
+		// Offscreen can set/get/remove zincZoteroApiKey
+		expect(
+			(await mock.dispatchMessage(
+				{ zincStorage: { op: "set", name: "zincZoteroApiKey", value: "secret-key" } },
+				offscreenSender,
+			)).response,
+		).toEqual({ ok: true });
+		expect(
+			(await mock.dispatchMessage(
+				{ zincStorage: { op: "get", name: "zincZoteroApiKey" } },
+				offscreenSender,
+			)).response,
+		).toEqual({ ok: true, value: "secret-key" });
+		expect(
+			(await mock.dispatchMessage(
+				{ zincStorage: { op: "remove", name: "zincZoteroApiKey" } },
+				offscreenSender,
+			)).response,
+		).toEqual({ ok: true });
+
+		// zincTestZoteroApiBase is read-only
+		mock.storageData.zincTestZoteroApiBase = "http://127.0.0.1:9999";
+		expect(
+			(await mock.dispatchMessage(
+				{ zincStorage: { op: "get", name: "zincTestZoteroApiBase" } },
+				offscreenSender,
+			)).response,
+		).toEqual({ ok: true, value: "http://127.0.0.1:9999" });
+		expect(
+			(await mock.dispatchMessage(
+				{ zincStorage: { op: "set", name: "zincTestZoteroApiBase", value: "evil" } },
+				offscreenSender,
+			)).response,
+		).toEqual({ ok: false, error: "refused" });
+
+		// Non-allowlisted key or non-offscreen sender is refused
+		expect(
+			(await mock.dispatchMessage(
+				{ zincStorage: { op: "get", name: STORAGE_KEY_SETTINGS } },
+				offscreenSender,
+			)).response,
+		).toEqual({ ok: false, error: "refused" });
+		expect(
+			(await mock.dispatchMessage(
+				{ zincStorage: { op: "get", name: "zincZoteroApiKey" } },
+				popupSender,
+			)).response,
+		).toEqual({ ok: false, error: "refused" });
+	});
+
+	test("routes zinc:getSettings, zinc:saveSettings, and zinc:openLibrary", async () => {
+		const saved = await mock.dispatchMessage({
+			type: "zinc:saveSettings",
+			settings: { mode: "desktop", desktopPort: 23120 },
+		});
+		expect(saved.response).toMatchObject({
+			ok: true,
+			settings: { mode: "desktop", desktopPort: 23120 },
+		});
+
+		const fetched = await mock.dispatchMessage({ type: "zinc:getSettings" });
+		expect(fetched.response).toMatchObject({
+			ok: true,
+			settings: { mode: "desktop", desktopPort: 23120 },
+		});
+
+		// Opens new library tab when none exists
+		const openNew = await mock.dispatchMessage({ type: "zinc:openLibrary" });
+		expect(openNew.response).toEqual({ ok: true, tabId: 777 });
+		expect(mock.createdTabs[0]?.url).toBe(`chrome-extension://${EXT_ID}/library/library.html`);
+
+		// Focuses existing library tab and window when already open
+		mock.libraryTabs = [
+			{ id: 42, windowId: 9, url: `chrome-extension://${EXT_ID}/library/library.html` },
+		];
+		const focusExisting = await mock.dispatchMessage({ type: "zinc:openLibrary" });
+		expect(focusExisting.response).toEqual({ ok: true, tabId: 42 });
+		expect(mock.updatedTabs).toEqual([{ tabId: 42, props: { active: true } }]);
+		expect(mock.updatedWindows).toEqual([{ windowId: 9, info: { focused: true } }]);
+	});
+
+	test("routes zinc:getState, zinc:saveCurrentTab (rejects internal URLs & saves valid pages), and zinc:saveIdentifier", async () => {
+		await saveSettings({ mode: "desktop", desktopPort: 23120 });
+
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (url.endsWith("/api/health")) return jsonResp({ ok: true, version: "0.9.0" });
+			if (url.endsWith("/api/collections")) {
+				return jsonResp([{ key: "C1", name: "Reads", parentKey: null }]);
+			}
+			if (url.endsWith("/api/add/url")) {
+				return jsonResp({ item: { data: { key: "SAVED1", title: "Clinical Study" } } }, 201);
+			}
+			if (url.endsWith("/api/add/identifier")) {
+				return jsonResp({ added: [{ data: { key: "DOI1", title: "DOI Paper" } }] }, 201);
+			}
+			return jsonResp({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		// Rejects browser internal page (chrome://)
+		mock.tabsById.set(1, { id: 1, url: "chrome://extensions", title: "Extensions" });
+		const badSave = await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 1 });
+		expect(badSave.response).toEqual({
+			ok: false,
+			error: "Cannot save browser internal or empty pages.",
+		});
+		expect(
+			mock.badgeCalls.some((c) => c.fn === "setBadgeText" && c.details.text === "!"),
+		).toBe(true);
+
+		// Saves a valid https tab via content script capture
+		mock.tabsById.set(2, {
+			id: 2,
+			url: "https://journal.example/study.pdf",
+			title: "Study PDF",
+		});
+		mock.activeTab = mock.tabsById.get(2);
+		mock.scriptInjectSucceeds = false; // forces fallback to basic tab metadata (like built-in PDF viewer)
+
+		const state = await mock.dispatchMessage({ type: "zinc:getState", tabId: 2 });
+		expect(state.response).toMatchObject({
+			ok: true,
+			mode: "desktop",
+			desktopVersion: "0.9.0",
+			collections: [{ key: "C1", name: "Reads" }],
+			activeTab: { id: 2, isPdf: true },
+		});
+
+		const saveOk = await mock.dispatchMessage({
+			type: "zinc:saveCurrentTab",
+			tabId: 2,
+			collectionKey: "C1",
+		});
+		expect(saveOk.response).toMatchObject({
+			ok: true,
+			key: "SAVED1",
+			title: "Clinical Study",
+			mode: "desktop",
+		});
+		expect(
+			mock.badgeCalls.some((c) => c.fn === "setBadgeText" && c.details.text === "✓"),
+		).toBe(true);
+		expect(mock.tabMessages.some((m) => (m.message as { status?: string }).status === "saving")).toBe(
+			true,
+		);
+		expect(
+			mock.tabMessages.some((m) => (m.message as { status?: string }).status === "success"),
+		).toBe(true);
+
+		// Saves an identifier and records it in recent saves
+		const idSave = await mock.dispatchMessage({
+			type: "zinc:saveIdentifier",
+			identifier: "10.1038/s41586-020-2649-2",
+		});
+		expect(idSave.response).toMatchObject({
+			ok: true,
+			key: "DOI1",
+			title: "DOI Paper",
+			mode: "desktop",
+		});
+
+		const recents = await loadRecentSaves();
+		expect(recents.map((r) => r.key)).toEqual(["DOI1", "SAVED1"]);
+	});
+
+	test("registers 3 context menus on install and handles link & selection clicks", async () => {
+		await saveSettings({ mode: "desktop", desktopPort: 23120 });
+
+		const calledPaths: string[] = [];
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const url = typeof input === "string" ? input : input.toString();
+			calledPaths.push(new URL(url).pathname);
+			if (url.endsWith("/api/health")) return jsonResp({ ok: true, version: "0.9.0" });
+			if (url.endsWith("/api/add/url")) {
+				return jsonResp({ item: { data: { key: "LINK1", title: "Linked Paper" } } }, 201);
+			}
+			if (url.endsWith("/api/add/identifier")) {
+				return jsonResp({ added: [{ data: { key: "SEL1", title: "Selected DOI" } }] }, 201);
+			}
+			return jsonResp({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		mock.installedListeners[mock.installedListeners.length - 1]!({ reason: "install" });
+		expect(mock.createdMenus.map((m) => m.id)).toEqual([
+			"zinc-save-page",
+			"zinc-save-link",
+			"zinc-save-selection",
+		]);
+
+		const clickHandler = mock.contextMenuClickListeners[mock.contextMenuClickListeners.length - 1]!;
+		clickHandler(
+			{ menuItemId: "zinc-save-link", linkUrl: "https://example.org/linked.pdf" },
+			{ id: 10 },
+		);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(calledPaths).toContain("/api/add/url");
+
+		clickHandler(
+			{ menuItemId: "zinc-save-selection", selectionText: "10.1056/NEJMoa2034577" },
+			{ id: 10 },
+		);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(calledPaths).toContain("/api/add/identifier");
+	});
+});

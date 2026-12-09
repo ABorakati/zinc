@@ -338,4 +338,117 @@ describe("FramedPortClient", () => {
 		lastError = undefined;
 		await expect(client.hello()).rejects.toMatchObject({ code: "DISCONNECTED" });
 	});
+
+	test("rejects malformed protocol frames (invalid chunk count, out-of-bounds seq, corrupt base64, invalid JSON)", async () => {
+		const port = new MockPort("native");
+		const client = new FramedPortClient(port);
+
+		// 1. Negative chunk count n
+		port.onPostMessage = (raw) => {
+			const msg = raw as { t: string; id: string };
+			if (msg.t === "req") {
+				queueMicrotask(() => {
+					port.emitMessage({ t: "res", id: msg.id, status: 200, headers: {}, n: -1 });
+				});
+			}
+		};
+		await expect(client.request({ method: "api", path: "/a" })).rejects.toMatchObject({
+			name: "ProtocolError",
+			code: "PROTOCOL",
+		});
+
+		// 2. Out-of-bounds chunk seq
+		port.onPostMessage = (raw) => {
+			const msg = raw as { t: string; id: string };
+			if (msg.t === "req") {
+				queueMicrotask(() => {
+					port.emitMessage({ t: "res", id: msg.id, status: 200, headers: {}, n: 1 });
+					port.emitMessage({ t: "rc", id: msg.id, seq: 5, data: encodeBase64(encodeUtf8("x")) });
+				});
+			}
+		};
+		await expect(client.request({ method: "api", path: "/b" })).rejects.toMatchObject({
+			name: "ProtocolError",
+			code: "PROTOCOL",
+		});
+
+		// 3. Corrupt base64 in rc chunk
+		port.onPostMessage = (raw) => {
+			const msg = raw as { t: string; id: string };
+			if (msg.t === "req") {
+				queueMicrotask(() => {
+					port.emitMessage({ t: "res", id: msg.id, status: 200, headers: {}, n: 1 });
+					port.emitMessage({ t: "rc", id: msg.id, seq: 0, data: "not!valid!b64" });
+				});
+			}
+		};
+		await expect(client.request({ method: "api", path: "/c" })).rejects.toMatchObject({
+			name: "ProtocolError",
+			code: "PROTOCOL",
+		});
+
+		// 4. Invalid JSON in requestJson
+		port.onPostMessage = (raw) => {
+			const msg = raw as { t: string; id: string };
+			if (msg.t === "req") {
+				queueMicrotask(() => {
+					port.emitMessage({ t: "res", id: msg.id, status: 200, headers: {}, n: 1 });
+					port.emitMessage({
+						t: "rc",
+						id: msg.id,
+						seq: 0,
+						data: encodeBase64(encodeUtf8("{not json")),
+					});
+				});
+			}
+		};
+		await expect(client.requestJson({ method: "api", path: "/d" })).rejects.toMatchObject({
+			name: "ProtocolError",
+			code: "INVALID_RESPONSE",
+		});
+
+		client.close();
+	});
+
+	test("supports binary Uint8Array uploads (small b64 and chunked > threshold)", async () => {
+		const port = new MockPort("native");
+		const client = new FramedPortClient(port, {
+			uploadThresholdBytes: 16,
+			uploadChunkBytes: 8,
+		});
+
+		port.onPostMessage = (raw) => {
+			const msg = raw as { t: string; id?: string };
+			if (msg.t === "req" && msg.id) {
+				queueMicrotask(() => {
+					port.emitMessage({ t: "res", id: msg.id, status: 204, headers: {}, n: 0 });
+				});
+			}
+		};
+
+		// Small binary -> inline { kind: "b64" }
+		const smallRes = await client.requestJson({
+			method: "api",
+			http: "POST",
+			path: "/small",
+			body: new Uint8Array([1, 2, 3, 4]),
+		});
+		expect(smallRes.data).toBeNull();
+		expect((port.sent[0] as { body: { kind: string } }).body.kind).toBe("b64");
+
+		// Large binary (> 16 bytes) -> 3 upload chunks (8, 8, 4) + req { kind: "upload" }
+		port.sent.length = 0;
+		await client.request({
+			method: "api",
+			http: "POST",
+			path: "/large",
+			body: new Uint8Array(20).fill(0xab),
+		});
+		const ups = port.sent.filter((f) => (f as { t?: string }).t === "up");
+		expect(ups).toHaveLength(3);
+		expect((port.sent[port.sent.length - 1] as { body: { kind: string } }).body.kind).toBe(
+			"upload",
+		);
+		client.close();
+	});
 });
