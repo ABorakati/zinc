@@ -4,11 +4,72 @@ use std::path::Path;
 
 use gpui::Context;
 #[cfg(not(target_arch = "wasm32"))]
-use zn_ops::{import_text_into_library, ImportDuplicatePolicy, ImportTextRequest};
+use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::items::{CreateItemOptions, create_item};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_ops::{ImportDuplicatePolicy, ImportTextRequest, ImportTextResult, import_text_into_library};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_sync::import::mendeley::MendeleyImportResult;
 
 use crate::types::ToastKind;
 
 use super::AppState;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum TextImportOutcome {
+    Native(ImportTextResult),
+    TranslatorFallback(usize),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_mendeley_import_toast(report: &MendeleyImportResult) -> (String, String) {
+    let mut parts = vec![
+        format!("{} collection(s)", report.collections),
+        format!("{} PDF/attachment(s)", report.attachments),
+        format!("{} annotation(s)", report.annotations),
+    ];
+    if report.missing_files > 0 {
+        parts.push(format!("{} missing file(s)", report.missing_files));
+    }
+    let mut detail = parts.join(" · ");
+    if !report.errors.is_empty() {
+        detail.push('\n');
+        detail.push_str(&report.errors.join("\n"));
+    }
+    let title = if report.skipped > 0 {
+        format!(
+            "Imported {} item(s) from Mendeley ({} skipped)",
+            report.created, report.skipped
+        )
+    } else {
+        format!("Imported {} item(s) from Mendeley", report.created)
+    };
+    (title, detail)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_text_import_toast(result: &ImportTextResult) -> (String, String) {
+    let mut parts = vec![format!("{} collection(s)", result.collections)];
+    if result.notes > 0 {
+        parts.push(format!("{} note(s)", result.notes));
+    }
+    parts.push(format!("{} attachment(s)", result.attachments));
+    let mut detail = parts.join(" · ");
+    if !result.errors.is_empty() {
+        detail.push('\n');
+        detail.push_str(&result.errors.join("\n"));
+    }
+    let title = if result.skipped > 0 {
+        format!(
+            "Imported {} item(s), skipped {} duplicate(s)",
+            result.created, result.skipped
+        )
+    } else {
+        format!("Imported {} item(s)", result.created)
+    };
+    (title, detail)
+}
 
 impl AppState {
     /// Imports a text format with the choices from the import dialog.
@@ -76,7 +137,89 @@ impl AppState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn import_text_with_options(
+    pub(crate) fn run_mendeley_import_sync(
+        &mut self,
+        path: &Path,
+    ) -> Result<MendeleyImportResult, String> {
+        let db_file = (!self.is_demo
+            && !self.db_path.trim().is_empty()
+            && self.db_path != ":memory:")
+            .then_some(self.db_path.as_str());
+        let opts = zn_sync::import::mendeley::MendeleyImportOptions {
+            path: path.to_string_lossy().into_owned(),
+            collection_name: None,
+            collection_key: None,
+            link_files: false,
+        };
+        let report = zn_sync::import::mendeley::import_mendeley(&*self.db, db_file, None, &opts)
+            .map_err(|e| e.to_string())?;
+        self.services.acknowledge_db_self_write();
+        self.reload_all_sync();
+        self.load_selected_detail_sync();
+        Ok(report)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_mendeley_path(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let report = self.run_mendeley_import_sync(path)?;
+        self.queue_missing_file_index(cx);
+        let (title, detail) = format_mendeley_import_toast(&report);
+        self.toast(
+            title,
+            Some(detail),
+            if report.errors.is_empty() {
+                ToastKind::Success
+            } else {
+                ToastKind::Info
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_translator_fallback_import_sync(&mut self, raw: &str) -> Option<usize> {
+        let tr_res = self.translators.import_text(raw, None).ok()?;
+        if tr_res.items.is_empty() {
+            return None;
+        }
+        let mut count = 0usize;
+        for item in tr_res.items {
+            if let Value::Object(mut map) = item {
+                if !map.contains_key("itemType") {
+                    if let Some(Value::Object(inner)) = map.get("data").cloned() {
+                        map = inner;
+                    }
+                }
+                map.entry("itemType".to_owned())
+                    .or_insert_with(|| Value::String("journalArticle".into()));
+                if create_item(
+                    &*self.db,
+                    &map,
+                    Some(self.library_id),
+                    CreateItemOptions::default(),
+                )
+                .is_ok()
+                {
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        self.services.acknowledge_db_self_write();
+        self.reload_all_sync();
+        self.load_selected_detail_sync();
+        Some(count)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn run_text_import_sync(
         &mut self,
         text: String,
         base_path: Option<&Path>,
@@ -84,11 +227,13 @@ impl AppState {
         auto_tag: bool,
         auto_attach_pdfs: bool,
         import_duplicates: bool,
-        cx: &mut Context<Self>,
-    ) {
+    ) -> Result<TextImportOutcome, String> {
+        let trimmed_fmt = format.trim();
+        let format_opt = (!trimmed_fmt.is_empty() && !trimmed_fmt.eq_ignore_ascii_case("auto"))
+            .then(|| trimmed_fmt.to_owned());
         let request = ImportTextRequest {
-            text,
-            format: (!format.eq_ignore_ascii_case("auto")).then(|| format.to_owned()),
+            text: text.clone(),
+            format: format_opt,
             base_path: base_path.map(Path::to_path_buf),
             collection_key: None,
             collection_name: None,
@@ -102,32 +247,58 @@ impl AppState {
         };
         match import_text_into_library(&*self.db, request) {
             Ok(result) => {
-                #[cfg(not(target_arch = "wasm32"))]
+                if result.created == 0
+                    && result.skipped == 0
+                    && result.errors.is_empty()
+                    && let Some(count) = self.try_translator_fallback_import_sync(&text)
+                {
+                    return Ok(TextImportOutcome::TranslatorFallback(count));
+                }
+                self.services.acknowledge_db_self_write();
+                self.reload_all_sync();
+                self.load_selected_detail_sync();
+                Ok(TextImportOutcome::Native(result))
+            }
+            Err(error) => {
+                if let Some(count) = self.try_translator_fallback_import_sync(&text) {
+                    return Ok(TextImportOutcome::TranslatorFallback(count));
+                }
+                Err(error.to_string())
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_text_with_options(
+        &mut self,
+        text: String,
+        base_path: Option<&Path>,
+        format: &str,
+        auto_tag: bool,
+        auto_attach_pdfs: bool,
+        import_duplicates: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match self.run_text_import_sync(
+            text,
+            base_path,
+            format,
+            auto_tag,
+            auto_attach_pdfs,
+            import_duplicates,
+        ) {
+            Ok(TextImportOutcome::Native(result)) => {
                 if result.attachments > 0 {
                     self.queue_missing_file_index(cx);
                 }
-                #[cfg(not(target_arch = "wasm32"))]
                 if auto_attach_pdfs {
                     for key in &result.item_keys {
                         self.find_and_attach_pdf_quiet(key.clone(), cx);
                     }
                 }
-                self.services.acknowledge_db_self_write();
-                self.reload_all_sync();
-                self.load_selected_detail_sync();
-                let mut detail = format!(
-                    "{} collection(s), {} attachment(s)",
-                    result.collections, result.attachments
-                );
-                if !result.errors.is_empty() {
-                    detail.push_str("\n");
-                    detail.push_str(&result.errors.join("\n"));
-                }
+                let (title, detail) = format_text_import_toast(&result);
                 self.toast(
-                    format!(
-                        "Imported {} item(s), skipped {} duplicate(s)",
-                        result.created, result.skipped
-                    ),
+                    title,
                     Some(detail),
                     if result.errors.is_empty() {
                         ToastKind::Success
@@ -137,12 +308,225 @@ impl AppState {
                     cx,
                 );
             }
-            Err(error) => self.toast(
-                "Import failed",
-                Some(error.to_string()),
-                ToastKind::Error,
-                cx,
-            ),
+            Ok(TextImportOutcome::TranslatorFallback(count)) => {
+                self.queue_missing_file_index(cx);
+                self.toast(
+                    format!("Imported {count} item(s)"),
+                    Some("Imported via translator fallback".to_owned()),
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(error) => self.toast("Import failed", Some(error), ToastKind::Error, cx),
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zn_base::traits::{SqlBackend, SqlValue};
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let id = N.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn text_import_preserves_notes_nested_collections_and_skips_doi_duplicates() {
+        let tmp = TempDir::new("zn-state-text-imp");
+        let db_path = tmp.0.join("library.sqlite");
+        let mut state =
+            AppState::open(Some(db_path.to_string_lossy().into_owned()), false).unwrap();
+        let initial_items = state.items.len();
+
+        let rdf = r##"<?xml version="1.0" encoding="utf-8"?>
+<rdf:RDF
+ xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+ xmlns:z="http://www.zotero.org/namespaces/export#"
+ xmlns:dc="http://purl.org/dc/elements/1.1/"
+ xmlns:dcterms="http://purl.org/dc/terms/"
+ xmlns:bib="http://purl.org/net/biblio#"
+ xmlns:foaf="http://xmlns.com/foaf/0.1/">
+  <bib:Article rdf:about="#item_1">
+    <z:itemType>journalArticle</z:itemType>
+    <dc:title>Import Wiring Preservation Study</dc:title>
+    <dc:identifier>DOI 10.1000/zinc.wiring.1</dc:identifier>
+    <dc:date>2025</dc:date>
+    <dcterms:isReferencedBy rdf:resource="#note_1"/>
+  </bib:Article>
+  <bib:Memo rdf:about="#note_1">
+    <rdf:value>&lt;p&gt;Critical child note from RDF&lt;/p&gt;</rdf:value>
+  </bib:Memo>
+  <z:Collection rdf:about="#col_root">
+    <dc:title>Root Imported Folder</dc:title>
+    <dcterms:hasPart rdf:resource="#col_child"/>
+  </z:Collection>
+  <z:Collection rdf:about="#col_child">
+    <dc:title>Nested Subfolder</dc:title>
+    <dcterms:hasPart rdf:resource="#item_1"/>
+  </z:Collection>
+</rdf:RDF>"##;
+
+        let first = state
+            .run_text_import_sync(rdf.to_owned(), Some(&tmp.0), "rdf", true, false, false)
+            .expect("first RDF import succeeds");
+        let TextImportOutcome::Native(res1) = first else {
+            panic!("expected native import outcome");
+        };
+        assert_eq!(res1.created, 1);
+        assert_eq!(res1.skipped, 0);
+        assert_eq!(res1.notes, 1);
+        assert_eq!(res1.collections, 2);
+        assert_eq!(state.items.len(), initial_items + 1);
+        assert!(
+            state
+                .collections
+                .iter()
+                .any(|c| c.name == "Root Imported Folder")
+        );
+        assert!(
+            state
+                .collections
+                .iter()
+                .any(|c| c.name == "Nested Subfolder")
+        );
+
+        let item_key = &res1.item_keys[0];
+        let notes = state
+            .db
+            .query_rows(
+                "SELECT data FROM items WHERE parent_key = ? AND item_type = 'note'",
+                &[SqlValue::Text(item_key.clone())],
+            )
+            .unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0]
+                .get_str("data")
+                .unwrap()
+                .contains("Critical child note from RDF")
+        );
+
+        let (title, detail) = format_text_import_toast(&res1);
+        assert_eq!(title, "Imported 1 item(s)");
+        assert!(detail.contains("2 collection(s)"));
+        assert!(detail.contains("1 note(s)"));
+
+        // Re-importing the exact same DOI must skip it as a duplicate
+        let second = state
+            .run_text_import_sync(rdf.to_owned(), Some(&tmp.0), "auto", true, false, false)
+            .expect("duplicate import succeeds");
+        let TextImportOutcome::Native(res2) = second else {
+            panic!("expected native import outcome");
+        };
+        assert_eq!(res2.created, 0);
+        assert_eq!(res2.skipped, 1);
+        assert_eq!(state.items.len(), initial_items + 1);
+    }
+
+    #[test]
+    fn mendeley_import_via_zn_sync_imports_pdfs_annotations_and_refreshes_state() {
+        let tmp = TempDir::new("zn-state-mendeley");
+        let db_path = tmp.0.join("library.sqlite");
+        let mut state =
+            AppState::open(Some(db_path.to_string_lossy().into_owned()), false).unwrap();
+
+        let m_dir = tmp.0.join("mendeley");
+        let dl_dir = m_dir.join("Downloaded");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let pdf = dl_dir.join("study.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4 mendeley").unwrap();
+
+        let m_db_path = m_dir.join("alice@www.mendeley.com.sqlite");
+        {
+            let m = RusqliteBackend::open_file(&m_db_path.to_string_lossy()).unwrap();
+            m.execute_batch(
+                "BEGIN;
+                 CREATE TABLE Documents (
+                     id INTEGER PRIMARY KEY, uuid TEXT, type TEXT, title TEXT, abstract TEXT,
+                     year TEXT, month TEXT, day TEXT, publication TEXT, volume TEXT, issue TEXT, pages TEXT,
+                     doi TEXT, isbn TEXT, issn TEXT, publisher TEXT, city TEXT, country TEXT, note TEXT,
+                     added TEXT, modified TEXT, inTrash TEXT, favourite TEXT, citationKey TEXT, pmid TEXT
+                 );
+                 CREATE TABLE DocumentContributors (documentId INTEGER, contribution TEXT, firstNames TEXT, lastName TEXT);
+                 CREATE TABLE DocumentTags (documentId INTEGER, tag TEXT);
+                 CREATE TABLE DocumentKeywords (documentId INTEGER, keyword TEXT);
+                 CREATE TABLE DocumentFolders (documentId INTEGER, folderId INTEGER);
+                 CREATE TABLE Folders (id INTEGER PRIMARY KEY, name TEXT, parentId INTEGER, groupId INTEGER);
+                 CREATE TABLE DocumentFiles (documentId INTEGER, hash TEXT);
+                 CREATE TABLE Files (hash TEXT, localUrl TEXT);
+                 CREATE TABLE FileHighlights (id INTEGER PRIMARY KEY, author TEXT, uuid TEXT, documentId INTEGER, fileHash TEXT, createdTime TEXT, unlinked TEXT, color TEXT);
+                 CREATE TABLE FileHighlightRects (id INTEGER PRIMARY KEY, highlightId INTEGER, page INTEGER, x1 REAL, y1 REAL, x2 REAL, y2 REAL);
+                 CREATE TABLE FileNotes (id INTEGER PRIMARY KEY, author TEXT, uuid TEXT, documentId INTEGER, fileHash TEXT, page INTEGER, x REAL, y REAL, note TEXT, createdTime TEXT, color TEXT, unlinked TEXT);
+                 INSERT INTO Documents VALUES (1, '{DDDDDDDD-1111-2222-3333-444444444444}', 'JournalArticle', 'Mendeley Highlighted Paper', 'Abstract text', '2023', '5', '1', 'BMJ', '381', '', '1-10', '10.1136/bmj.1', NULL, NULL, 'BMJ', 'London', 'UK', '<p>Doc note</p>', '1682899200', '1682899200', 'false', 'true', 'alice2023', '');
+                 INSERT INTO DocumentContributors VALUES (1, 'DocumentAuthor', 'Alice', 'Nguyen');
+                 INSERT INTO DocumentTags VALUES (1, 'clinical');
+                 INSERT INTO Folders VALUES (5, 'Mendeley Folder', -1, 0);
+                 INSERT INTO DocumentFolders VALUES (1, 5);
+                 INSERT INTO FileHighlights VALUES (1, 'Alice Nguyen', 'hl-uuid', 1, 'pdfhash', '2023-05-02T08:00:00Z', 'false', '#ffd400');
+                 INSERT INTO FileHighlightRects VALUES (1, 1, 1, 50.0, 500.0, 220.0, 514.0);
+                 INSERT INTO FileNotes VALUES (1, 'Alice Nguyen', 'fn-uuid', 1, 'pdfhash', 1, 80.0, 480.0, 'Sticky reminder', '2023-05-02T08:05:00Z', 'green', 'false');
+                 COMMIT;",
+            )
+            .unwrap();
+            let norm = pdf.to_string_lossy().replace('\\', "/");
+            let file_url = if norm.starts_with('/') {
+                format!("file://{norm}")
+            } else {
+                format!("file:///{norm}")
+            };
+            m.execute(
+                "INSERT INTO Files VALUES ('pdfhash', ?)",
+                &[SqlValue::Text(file_url)],
+            )
+            .unwrap();
+            m.execute("INSERT INTO DocumentFiles VALUES (1, 'pdfhash')", &[])
+                .unwrap();
+        }
+
+        let report = state
+            .run_mendeley_import_sync(&m_db_path)
+            .expect("mendeley import succeeds");
+        assert_eq!(report.created, 1);
+        assert_eq!(report.collections, 1);
+        assert_eq!(report.attachments, 1);
+        assert_eq!(report.annotations, 2);
+
+        assert!(
+            state
+                .items
+                .iter()
+                .any(|i| i.title == "Mendeley Highlighted Paper")
+        );
+        assert!(state.collections.iter().any(|c| c.name == "Mendeley Folder"));
+
+        let (title, detail) = format_mendeley_import_toast(&report);
+        assert_eq!(title, "Imported 1 item(s) from Mendeley");
+        assert!(detail.contains("1 collection(s)"));
+        assert!(detail.contains("1 PDF/attachment(s)"));
+        assert!(detail.contains("2 annotation(s)"));
+
+        // Second import skips duplicate UUID
+        let report2 = state
+            .run_mendeley_import_sync(&m_db_path)
+            .expect("second mendeley import succeeds");
+        assert_eq!(report2.created, 0);
+        assert_eq!(report2.skipped, 1);
     }
 }

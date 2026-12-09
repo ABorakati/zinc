@@ -1,6 +1,6 @@
 //! Mendeley Desktop SQLite discovery, decryption, and import (`core/src/import/mendeley.ts`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
@@ -532,6 +532,104 @@ fn row_str(r: &SqlRow, col: &str) -> String {
     r.get(col).map(sql_val_string).unwrap_or_default()
 }
 
+fn row_f64(r: &SqlRow, col: &str) -> Option<f64> {
+    match r.get(col)? {
+        SqlValue::Real(f) if f.is_finite() => Some(*f),
+        SqlValue::Integer(i) => Some(*i as f64),
+        SqlValue::Text(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+        _ => None,
+    }
+}
+
+fn is_truthy_flag(r: &SqlRow, col: &str) -> bool {
+    if r.get_i64(col) == Some(1) {
+        return true;
+    }
+    let s = row_str(r, col);
+    let t = s.trim();
+    t.eq_ignore_ascii_case("true") || t == "1"
+}
+
+fn normalize_mendeley_color(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return "#ffd400".to_owned();
+    }
+    if let Some(hex) = t.strip_prefix('#') {
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return format!("#{}", hex.to_ascii_lowercase());
+        }
+        if hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // Qt/Mendeley occasionally stores #AARRGGBB; strip the leading alpha byte.
+            return format!("#{}", hex[2..].to_ascii_lowercase());
+        }
+        if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let b = hex.as_bytes();
+            let expanded = format!(
+                "#{}{}{}{}{}{}",
+                b[0] as char,
+                b[0] as char,
+                b[1] as char,
+                b[1] as char,
+                b[2] as char,
+                b[2] as char,
+            );
+            return expanded.to_ascii_lowercase();
+        }
+    }
+    if t.len() == 6 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return format!("#{}", t.to_ascii_lowercase());
+    }
+    match t.to_ascii_lowercase().as_str() {
+        "yellow" => "#ffd400".to_owned(),
+        "green" => "#5fb236".to_owned(),
+        "blue" => "#2ea8e5".to_owned(),
+        "pink" | "magenta" => "#e56eee".to_owned(),
+        "purple" | "violet" => "#a28ae5".to_owned(),
+        "red" => "#ff6666".to_owned(),
+        "orange" => "#f19837".to_owned(),
+        "gray" | "grey" => "#aaaaaa".to_owned(),
+        _ => "#ffd400".to_owned(),
+    }
+}
+
+fn parse_mendeley_timestamp(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return now_iso_utc();
+    }
+    // ISO-8601 date/time strings such as "2020-05-01T14:22:00Z" or "2020-05-01 14:22:00"
+    let b = t.as_bytes();
+    if b.len() >= 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        let mut iso = t.replace(' ', "T");
+        if iso.len() == 10 {
+            iso.push_str("T00:00:00Z");
+        } else if !iso.ends_with('Z') && !iso.ends_with('z') {
+            let after_t = iso.split_once('T').map(|(_, rest)| rest).unwrap_or("");
+            if !after_t.contains('+') && !after_t.contains('-') {
+                iso.push('Z');
+            }
+        }
+        return iso;
+    }
+    if let Ok(n) = t.parse::<f64>()
+        && n.is_finite()
+        && n > 0.0
+    {
+        if n > 1e12 {
+            return zn_db::files::storage::ms_to_iso_utc(n as i64);
+        }
+        return secs_to_iso_utc(n as i64);
+    }
+    now_iso_utc()
+}
+
 fn unix_date(v: &str) -> String {
     let Ok(n) = v.trim().parse::<f64>() else {
         return String::new();
@@ -684,6 +782,8 @@ pub struct MendeleyImportResult {
     pub format: String,
     pub collections: usize,
     pub attachments: usize,
+    #[serde(default)]
+    pub annotations: usize,
     pub missing_files: usize,
 }
 
@@ -691,7 +791,7 @@ struct DocExtra {
     contributors: Vec<(String, String, String)>,
     tags: Vec<(String, i64)>,
     urls: Vec<String>,
-    files: Vec<(String, String)>,
+    files: Vec<(String, String, String)>,
     collections: Vec<String>,
     uuid: String,
 }
@@ -972,7 +1072,7 @@ fn add_mendeley_file_sql(
     orig_name: &str,
     fs: &dyn FsBackend,
     copy_verified: &dyn Fn(&str, &str) -> CoreResult<()>,
-) -> CoreResult<()> {
+) -> CoreResult<String> {
     let mode = if link_files {
         "linked_file"
     } else {
@@ -1090,7 +1190,88 @@ fn add_mendeley_file_sql(
     if let Some(t) = tag {
         let _ = zn_db::files::storage::add_tags(db, &key, &[t]);
     }
-    Ok(())
+    Ok(key)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_annotation_sql(
+    db: &dyn SqlBackend,
+    attachment_key: &str,
+    ann_type: &str,
+    page_index: usize,
+    mut rects: Vec<[f64; 4]>,
+    color: &str,
+    text: Option<&str>,
+    comment: Option<&str>,
+    author_name: Option<&str>,
+    date_modified: &str,
+) -> CoreResult<String> {
+    let mut key = generate_key();
+    while !db
+        .query_rows(
+            "SELECT 1 FROM annotations WHERE key = ?",
+            &[SqlValue::Text(key.clone())],
+        )?
+        .is_empty()
+    {
+        key = generate_key();
+    }
+
+    // Sort top-to-bottom, left-to-right in PDF user space (larger y = higher on page).
+    rects.sort_by(|a, b| {
+        b[1].total_cmp(&a[1])
+            .then_with(|| a[0].total_cmp(&b[0]))
+    });
+
+    let top_y = rects.first().map(|r| r[3]).unwrap_or(0.0);
+    let sort_offset = ((1000.0 - top_y).clamp(0.0, 9999.0) * 10.0) as u32;
+    let sort_index = format!("{page_index:05}|000000|{sort_offset:05}");
+    let page_label = (page_index + 1).to_string();
+
+    let mut pos = Map::new();
+    pos.insert("pageIndex".to_owned(), Value::from(page_index as u64));
+    pos.insert(
+        "rects".to_owned(),
+        Value::Array(
+            rects
+                .into_iter()
+                .map(|r| Value::Array(r.into_iter().map(Value::from).collect()))
+                .collect(),
+        ),
+    );
+
+    let mut ann = Map::new();
+    ann.insert("id".to_owned(), Value::String(key.clone()));
+    ann.insert("type".to_owned(), Value::String(ann_type.to_owned()));
+    ann.insert("color".to_owned(), Value::String(color.to_owned()));
+    ann.insert("sortIndex".to_owned(), Value::String(sort_index));
+    ann.insert("position".to_owned(), Value::Object(pos));
+    if let Some(t) = text.map(str::trim).filter(|s| !s.is_empty()) {
+        ann.insert("text".to_owned(), Value::String(t.to_owned()));
+    }
+    if let Some(c) = comment.map(str::trim).filter(|s| !s.is_empty()) {
+        ann.insert("comment".to_owned(), Value::String(c.to_owned()));
+    }
+    ann.insert("tags".to_owned(), Value::Array(Vec::new()));
+    ann.insert("pageLabel".to_owned(), Value::String(page_label));
+    ann.insert(
+        "dateModified".to_owned(),
+        Value::String(date_modified.to_owned()),
+    );
+    if let Some(author) = author_name.map(str::trim).filter(|s| !s.is_empty()) {
+        ann.insert("authorName".to_owned(), Value::String(author.to_owned()));
+    }
+
+    db.execute(
+        "INSERT INTO annotations(key, attachment_key, data, date_modified) VALUES(?, ?, ?, ?)",
+        &[
+            SqlValue::Text(key.clone()),
+            SqlValue::Text(attachment_key.to_owned()),
+            SqlValue::Text(Value::Object(ann).to_string()),
+            SqlValue::Text(date_modified.to_owned()),
+        ],
+    )?;
+    Ok(key)
 }
 
 fn is_valid_http_like_url(raw: &str) -> bool {
@@ -1155,7 +1336,7 @@ fn create_document(
     result: &mut MendeleyImportResult,
     fs: &dyn FsBackend,
     copy_verified: &dyn Fn(&str, &str) -> CoreResult<()>,
-) -> CoreResult<String> {
+) -> CoreResult<(String, Vec<(String, String)>)> {
     let item_type = guess_item_type(doc);
     let mut data = Map::new();
     data.insert("itemType".to_owned(), Value::String(item_type.clone()));
@@ -1322,7 +1503,8 @@ fn create_document(
         insert_item_sql(db, ndata, Some(&parent_key), &[])?;
     }
 
-    for (fpath, fname) in extra.files {
+    let mut imported_files: Vec<(String, String)> = Vec::new();
+    for (fhash, fpath, fname) in extra.files {
         match add_mendeley_file_sql(
             db,
             cfg,
@@ -1336,7 +1518,12 @@ fn create_document(
             fs,
             copy_verified,
         ) {
-            Ok(()) => result.attachments += 1,
+            Ok(att_key) => {
+                result.attachments += 1;
+                if !fhash.is_empty() {
+                    imported_files.push((fhash, att_key));
+                }
+            }
             Err(e) => result.errors.push(format!("file {fname}: {e}")),
         }
     }
@@ -1345,7 +1532,7 @@ fn create_document(
             result.attachments += 1;
         }
     }
-    Ok(parent_key)
+    Ok((parent_key, imported_files))
 }
 
 /// Read an already-open Mendeley SQLite database into `db`.
@@ -1431,10 +1618,10 @@ pub fn read_mendeley_library_with(
         }
     }
 
-    let mut files: HashMap<i64, Vec<(String, String)>> = HashMap::new();
+    let mut files: HashMap<i64, Vec<(String, String, String)>> = HashMap::new();
     for r in query_rows_optional(
         src,
-        "SELECT DF.documentId AS documentId, F.localUrl AS localUrl FROM DocumentFiles DF JOIN Files F ON F.hash = DF.hash",
+        "SELECT DF.documentId AS documentId, DF.hash AS hash, F.localUrl AS localUrl FROM DocumentFiles DF JOIN Files F ON F.hash = DF.hash",
     ) {
         let Some(doc_id) = r.get_i64("documentId") else {
             continue;
@@ -1442,6 +1629,7 @@ pub fn read_mendeley_library_with(
         let Some(local_url) = r.get_str("localUrl") else {
             continue;
         };
+        let file_hash = row_str(&r, "hash");
         let mut path = if local_url.starts_with("file:") {
             let Some(p) = file_url_to_path(local_url) else {
                 continue;
@@ -1460,8 +1648,31 @@ pub fn read_mendeley_library_with(
             }
         }
         let name = path_basename(&path).to_owned();
-        files.entry(doc_id).or_default().push((path, name));
+        files.entry(doc_id).or_default().push((file_hash, path, name));
     }
+
+    // PDF highlights, highlight rectangles, and sticky notes (absent in older Mendeley DBs).
+    let mut highlight_rects: HashMap<i64, Vec<(usize, [f64; 4])>> = HashMap::new();
+    for r in query_rows_optional(src, "SELECT * FROM FileHighlightRects") {
+        let Some(hl_id) = r.get_i64("highlightId") else {
+            continue;
+        };
+        let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+            row_f64(&r, "x1"),
+            row_f64(&r, "y1"),
+            row_f64(&r, "x2"),
+            row_f64(&r, "y2"),
+        ) else {
+            continue;
+        };
+        let page_1 = r.get_i64("page").unwrap_or(1).max(1) as usize;
+        let page_index = page_1 - 1;
+        let rect = [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)];
+        highlight_rects.entry(hl_id).or_default().push((page_index, rect));
+    }
+
+    let file_highlights = query_rows_optional(src, "SELECT * FROM FileHighlights");
+    let file_notes = query_rows_optional(src, "SELECT * FROM FileNotes");
 
     let folders = query_rows_optional(
         src,
@@ -1543,6 +1754,8 @@ pub fn read_mendeley_library_with(
     }
 
     let mut created_keys: Vec<String> = Vec::new();
+    let mut att_by_doc_hash: HashMap<(i64, String), String> = HashMap::new();
+    let mut att_by_hash: HashMap<String, String> = HashMap::new();
     db.begin_transaction()?;
     let tx_res = (|| -> CoreResult<()> {
         for doc in &documents {
@@ -1596,9 +1809,13 @@ pub fn read_mendeley_library_with(
                 fs,
                 copy_verified,
             ) {
-                Ok(key) => {
+                Ok((key, imported_files)) => {
                     if !uuid.is_empty() {
                         existing.insert(uuid);
+                    }
+                    for (fhash, att_key) in imported_files {
+                        att_by_doc_hash.insert((doc_id, fhash.clone()), att_key.clone());
+                        att_by_hash.entry(fhash).or_insert(att_key);
                     }
                     result.created += 1;
                     created_keys.push(key);
@@ -1616,6 +1833,118 @@ pub fn read_mendeley_library_with(
                         .push(format!("document {doc_id}{label}: {e}"));
                 }
             }
+        }
+
+        // Import Mendeley PDF highlights onto the corresponding imported attachments.
+        for hl in &file_highlights {
+            if is_truthy_flag(hl, "unlinked") {
+                continue;
+            }
+            let Some(hl_id) = hl.get_i64("id") else {
+                continue;
+            };
+            let file_hash = row_str(hl, "fileHash");
+            if file_hash.is_empty() {
+                continue;
+            }
+            let att_key = hl
+                .get_i64("documentId")
+                .and_then(|did| att_by_doc_hash.get(&(did, file_hash.clone())))
+                .or_else(|| att_by_hash.get(&file_hash));
+            let Some(att_key) = att_key else {
+                continue;
+            };
+            let Some(raw_rects) = highlight_rects.get(&hl_id) else {
+                continue;
+            };
+            if raw_rects.is_empty() {
+                continue;
+            }
+            let color = normalize_mendeley_color(&row_str(hl, "color"));
+            let author = row_str(hl, "author");
+            let text = row_str(hl, "text");
+            let comment = {
+                let n = row_str(hl, "note");
+                if !n.trim().is_empty() {
+                    n
+                } else {
+                    row_str(hl, "comment")
+                }
+            };
+            let date_modified = parse_mendeley_timestamp(&row_str(hl, "createdTime"));
+
+            let mut by_page: BTreeMap<usize, Vec<[f64; 4]>> = BTreeMap::new();
+            for &(page_index, rect) in raw_rects {
+                by_page.entry(page_index).or_default().push(rect);
+            }
+            for (page_index, rects) in by_page {
+                insert_annotation_sql(
+                    db,
+                    att_key,
+                    "highlight",
+                    page_index,
+                    rects,
+                    &color,
+                    Some(&text),
+                    Some(&comment),
+                    Some(&author),
+                    &date_modified,
+                )?;
+                result.annotations += 1;
+            }
+        }
+
+        // Import Mendeley PDF sticky notes onto the corresponding imported attachments.
+        for fn_row in &file_notes {
+            if is_truthy_flag(fn_row, "unlinked") {
+                continue;
+            }
+            let file_hash = row_str(fn_row, "fileHash");
+            if file_hash.is_empty() {
+                continue;
+            }
+            let att_key = fn_row
+                .get_i64("documentId")
+                .and_then(|did| att_by_doc_hash.get(&(did, file_hash.clone())))
+                .or_else(|| att_by_hash.get(&file_hash));
+            let Some(att_key) = att_key else {
+                continue;
+            };
+            let raw_note = row_str(fn_row, "note").replace("<m:linebreak></m:linebreak>", "\n");
+            let note_text = raw_note.trim();
+            if note_text.is_empty() {
+                continue;
+            }
+            let page_1 = fn_row.get_i64("page").unwrap_or(1).max(1) as usize;
+            let page_index = page_1 - 1;
+            let x = row_f64(fn_row, "x").unwrap_or(0.0);
+            let y = row_f64(fn_row, "y").unwrap_or(0.0);
+            let rect = [x, y, x + 20.0, y + 20.0];
+            let color = normalize_mendeley_color(&row_str(fn_row, "color"));
+            let author = row_str(fn_row, "author");
+            let ts_raw = {
+                let m = row_str(fn_row, "modifiedTime");
+                if !m.trim().is_empty() {
+                    m
+                } else {
+                    row_str(fn_row, "createdTime")
+                }
+            };
+            let date_modified = parse_mendeley_timestamp(&ts_raw);
+
+            insert_annotation_sql(
+                db,
+                att_key,
+                "note",
+                page_index,
+                vec![rect],
+                &color,
+                None,
+                Some(note_text),
+                Some(&author),
+                &date_modified,
+            )?;
+            result.annotations += 1;
         }
         Ok(())
     })();
@@ -1662,6 +1991,7 @@ pub fn import_mendeley(
         format: "mendeley".to_owned(),
         collections: 0,
         attachments: 0,
+        annotations: 0,
         missing_files: 0,
     };
 
@@ -1976,6 +2306,7 @@ mod tests {
         assert!(res.errors.is_empty());
         assert_eq!(res.collections, 2);
         assert_eq!(res.attachments, 2);
+        assert_eq!(res.annotations, 0);
         assert_eq!(res.format, "mendeley");
 
         let rows = db
@@ -2165,5 +2496,128 @@ mod tests {
             assert_eq!(share, None);
         }
         assert_eq!(file_url_to_path("/plain/path"), None);
+    }
+
+    #[test]
+    fn import_mendeley_pdf_highlights_rects_and_sticky_notes() {
+        let tmp = TempDir::new("zn-mann");
+        let m_path = build_mendeley_fixture(&tmp.0);
+        {
+            let m = RusqliteBackend::open_file(&m_path).unwrap();
+            m.execute_batch(
+                "BEGIN;
+                 CREATE TABLE FileHighlights (
+                     id INTEGER PRIMARY KEY,
+                     author TEXT,
+                     uuid TEXT,
+                     documentId INTEGER,
+                     fileHash TEXT,
+                     createdTime TEXT,
+                     unlinked TEXT,
+                     color TEXT
+                 );
+                 CREATE TABLE FileHighlightRects (
+                     id INTEGER PRIMARY KEY,
+                     highlightId INTEGER,
+                     page INTEGER,
+                     x1 REAL,
+                     y1 REAL,
+                     x2 REAL,
+                     y2 REAL
+                 );
+                 CREATE TABLE FileNotes (
+                     id INTEGER PRIMARY KEY,
+                     author TEXT,
+                     uuid TEXT,
+                     documentId INTEGER,
+                     fileHash TEXT,
+                     page INTEGER,
+                     x REAL,
+                     y REAL,
+                     note TEXT,
+                     createdTime TEXT,
+                     modifiedTime TEXT,
+                     color TEXT,
+                     unlinked TEXT
+                 );
+                 -- Multi-rect highlight on page 2 with Qt #AARRGGBB color
+                 INSERT INTO FileHighlights VALUES
+                     (101, 'Jane Smith', 'hl-1', 1, 'hash1', '2021-04-12T09:30:00Z', 'false', '#fffff59d'),
+                     (102, 'Jane Smith', 'hl-2', 1, 'hash1', '2021-04-12T09:31:00Z', 'true', '#ffd400'),
+                     (103, 'Jane Smith', 'hl-3', 1, 'missing-hash', '2021-04-12T09:32:00Z', 'false', 'blue');
+                 INSERT INTO FileHighlightRects VALUES
+                     (1, 101, 2, 72.0, 620.0, 240.0, 634.0),
+                     (2, 101, 2, 260.0, 600.0, 72.0, 612.0),
+                     (3, 102, 1, 10.0, 10.0, 50.0, 20.0),
+                     (4, 103, 1, 10.0, 10.0, 50.0, 20.0);
+                 -- Sticky note on page 3 + unlinked sticky note (must be skipped)
+                 INSERT INTO FileNotes VALUES
+                     (201, 'Jane Smith', 'fn-1', 1, 'hash1', 3, 120.5, 450.25, 'Check statistical power<m:linebreak></m:linebreak>in Table 2', '2021-04-12 10:00:00', '2021-04-12 10:15:00', 'blue', 'false'),
+                     (202, 'Jane Smith', 'fn-2', 1, 'hash1', 1, 10.0, 20.0, 'Deleted sticky note', '2021-04-12 10:00:00', NULL, NULL, 'true');
+                 COMMIT;",
+            )
+            .unwrap();
+        }
+
+        let db_file = tmp.0.join("lib.sqlite").to_string_lossy().into_owned();
+        let db = RusqliteBackend::open_library(&db_file).unwrap();
+
+        let res = import_mendeley(
+            &db,
+            Some(&db_file),
+            None,
+            &MendeleyImportOptions {
+                path: m_path,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.created, 2);
+        assert_eq!(res.attachments, 2);
+        assert_eq!(res.annotations, 2, "expected 1 highlight + 1 sticky note");
+        assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
+
+        // Locate the imported PDF attachment key
+        let att_rows = db
+            .query_rows(
+                "SELECT item_key FROM attachments WHERE link_mode = 'imported_file'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(att_rows.len(), 1);
+        let att_key = att_rows[0].get_str("item_key").unwrap().to_owned();
+
+        let anns = zn_db::db::annotations::get_annotations(&db, &att_key).unwrap();
+        assert_eq!(anns.len(), 2);
+
+        let hl = anns
+            .iter()
+            .find(|a| a.get("type").and_then(Value::as_str) == Some("highlight"))
+            .expect("highlight annotation");
+        assert_eq!(hl["color"], "#fff59d");
+        assert_eq!(hl["authorName"], "Jane Smith");
+        assert_eq!(hl["pageLabel"], "2");
+        assert_eq!(hl["dateModified"], "2021-04-12T09:30:00Z");
+        assert_eq!(hl["position"]["pageIndex"], 1);
+        let hl_rects = hl["position"]["rects"].as_array().unwrap();
+        assert_eq!(hl_rects.len(), 2);
+        // Sorted top-to-bottom: y=620..634 first, then normalized [72, 600, 260, 612]
+        assert_eq!(hl_rects[0], serde_json::json!([72.0, 620.0, 240.0, 634.0]));
+        assert_eq!(hl_rects[1], serde_json::json!([72.0, 600.0, 260.0, 612.0]));
+
+        let note = anns
+            .iter()
+            .find(|a| a.get("type").and_then(Value::as_str) == Some("note"))
+            .expect("sticky note annotation");
+        assert_eq!(note["color"], "#2ea8e5");
+        assert_eq!(note["authorName"], "Jane Smith");
+        assert_eq!(note["pageLabel"], "3");
+        assert_eq!(note["dateModified"], "2021-04-12T10:15:00Z");
+        assert_eq!(note["comment"], "Check statistical power\nin Table 2");
+        assert_eq!(note["position"]["pageIndex"], 2);
+        assert_eq!(
+            note["position"]["rects"],
+            serde_json::json!([[120.5, 450.25, 140.5, 470.25]])
+        );
     }
 }

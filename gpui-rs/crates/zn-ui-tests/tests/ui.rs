@@ -28,6 +28,7 @@ mod fulltext_attach;
 mod fulltext_index;
 mod fulltext_proxy;
 mod grouped_list_full_library;
+mod import_wiring_ui;
 mod item_layout_overflow;
 mod item_pane_fields;
 mod item_pane_header;

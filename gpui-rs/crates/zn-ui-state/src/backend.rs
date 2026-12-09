@@ -5575,41 +5575,19 @@ impl AppState {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.to_ascii_lowercase().contains("mendeley"));
 
-            if fmt_low == "mendeley" || (fmt_low == "auto" && is_sqlite_ext && looks_mendeley) {
-                match zn_services::import_mendeley_sqlite(Path::new(&p), &*self.db) {
-                    Ok(report) => {
-                        self.queue_missing_file_index(cx);
-                        self.services.acknowledge_db_self_write();
-                        self.reload_all_sync();
-                        self.load_selected_detail_sync();
-                        let detail = if report.authors_imported > 0 || report.tags_imported > 0 {
-                            Some(format!(
-                                "{} authors · {} tags imported",
-                                report.authors_imported, report.tags_imported
-                            ))
-                        } else if !report.message.is_empty() {
-                            Some(report.message)
-                        } else {
-                            None
-                        };
-                        self.toast(
-                            format!(
-                                "Imported {} items and {} folders from Mendeley",
-                                report.items_imported, report.folders_imported
-                            ),
-                            detail,
-                            ToastKind::Success,
-                            cx,
-                        );
-                    }
-                    Err(e) => {
-                        self.toast(
-                            "Mendeley Desktop import failed",
-                            Some(e),
-                            ToastKind::Error,
-                            cx,
-                        );
-                    }
+            let is_encrypted_mendeley = is_sqlite_ext
+                && zn_sync::import::mendeley::is_encrypted_mendeley_db(&p.to_string_lossy());
+
+            if fmt_low == "mendeley"
+                || (fmt_low == "auto" && is_sqlite_ext && (looks_mendeley || is_encrypted_mendeley))
+            {
+                if let Err(e) = self.import_mendeley_path(&p, cx) {
+                    self.toast(
+                        "Mendeley Desktop import failed",
+                        Some(e),
+                        ToastKind::Error,
+                        cx,
+                    );
                 }
                 return;
             }
@@ -5633,23 +5611,8 @@ impl AppState {
                     }
                     Err(zot_err) => {
                         // In auto mode, gracefully fall back to Mendeley SQLite if the DB has a Documents table.
-                        if fmt_low == "auto" {
-                            if let Ok(report) = zn_services::import_mendeley_sqlite(&p, &*self.db) {
-                                self.queue_missing_file_index(cx);
-                                self.services.acknowledge_db_self_write();
-                                self.reload_all_sync();
-                                self.load_selected_detail_sync();
-                                self.toast(
-                                    format!(
-                                        "Imported {} items and {} folders from Mendeley",
-                                        report.items_imported, report.folders_imported
-                                    ),
-                                    None,
-                                    ToastKind::Success,
-                                    cx,
-                                );
-                                return;
-                            }
+                        if fmt_low == "auto" && self.import_mendeley_path(&p, cx).is_ok() {
+                            return;
                         }
                         self.toast(
                             "Zotero library import failed",
@@ -5670,52 +5633,15 @@ impl AppState {
                 );
                 return;
             };
-            let imported = match zn_wasm_runtime::import_text_auto(&raw) {
-                Ok(items) if !items.is_empty() => Ok(items),
-                native_res => match self.translators.import_text(&raw, None) {
-                    Ok(tr_res) if !tr_res.items.is_empty() => Ok(tr_res.items),
-                    _ => native_res,
-                },
-            };
-            match imported {
-                Ok(items) => {
-                    let mut count = 0usize;
-                    for item in items {
-                        if let Value::Object(mut map) = item {
-                            if !map.contains_key("itemType") {
-                                if let Some(Value::Object(inner)) = map.get("data").cloned() {
-                                    map = inner;
-                                }
-                            }
-                            map.entry("itemType".to_owned())
-                                .or_insert_with(|| Value::String("journalArticle".into()));
-                            if create_item(
-                                &*self.db,
-                                &map,
-                                Some(self.library_id),
-                                CreateItemOptions::default(),
-                            )
-                            .is_ok()
-                            {
-                                count += 1;
-                            }
-                        }
-                    }
-                    self.services.acknowledge_db_self_write();
-                    self.reload_all_sync();
-                    self.load_selected_detail_sync();
-                    self.queue_missing_file_index(cx);
-                    self.toast(
-                        format!("Imported {count} item(s)"),
-                        Some(path_str.to_owned()),
-                        ToastKind::Success,
-                        cx,
-                    );
-                }
-                Err(e) => {
-                    self.toast("Import failed", Some(e.to_string()), ToastKind::Error, cx);
-                }
-            }
+            self.import_text_with_options(
+                raw,
+                p.parent(),
+                format_hint,
+                true,
+                false,
+                false,
+                cx,
+            );
         }
     }
 

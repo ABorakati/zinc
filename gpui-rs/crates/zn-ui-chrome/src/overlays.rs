@@ -67,6 +67,10 @@ const IMPORT_FORMATS: &[(&str, &str)] = &[
     ("bibtex", "BibTeX"),
     ("ris", "RIS"),
     ("csljson", "CSL-JSON"),
+    ("endnote-xml", "EndNote XML"),
+    ("rdf", "Zotero RDF"),
+    ("pubmed-nbib", "PubMed (.nbib)"),
+    ("mods", "MODS"),
     ("sqlite", "Zotero Library"),
     ("mendeley", "Mendeley Desktop"),
 ];
@@ -694,7 +698,7 @@ impl OverlayHostView {
                         st.toast(
                             "Enter a file path to import",
                             Some(
-                                "Supports BibTeX, RIS, CSL-JSON, Zotero, and Mendeley Desktop."
+                                "Supports BibTeX, RIS, CSL-JSON, EndNote XML, Zotero RDF, PubMed (.nbib), MODS, Zotero, and Mendeley Desktop."
                                     .into(),
                             ),
                             ToastKind::Error,
@@ -2638,7 +2642,12 @@ impl OverlayHostView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let hover_border = with_alpha(theme.primary, 0.5);
-        let mut pills = div().flex().flex_wrap().gap(px(6.)).w_full();
+        let mut pills = div()
+            .debug_selector(|| "import-format-pills".into())
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .w_full();
 
         for (idx, &(fmt_id, label)) in IMPORT_FORMATS.iter().enumerate() {
             let active = self.import_format == fmt_id;
@@ -2651,6 +2660,7 @@ impl OverlayHostView {
             pills = pills.child(
                 div()
                     .id(("import-fmt", idx))
+                    .debug_selector(move || format!("import-format-pill-{fmt_id}"))
                     .flex()
                     .h(px(28.))
                     .flex_none()
@@ -2693,13 +2703,14 @@ impl OverlayHostView {
         let is_mendeley = self.import_format == "mendeley";
 
         div()
+            .debug_selector(|| "import-file-dialog".into())
             .flex()
             .flex_col()
             .gap(px(12.))
             .w_full()
             .child(dialog_title("Import References", theme))
             .child(dialog_description(
-                "Import papers from BibTeX, RIS, CSL-JSON, Zotero, or Mendeley Desktop.",
+                "Import references from BibTeX, RIS, CSL-JSON, EndNote XML, Zotero RDF, PubMed, MODS, Zotero, or Mendeley Desktop.",
                 theme,
             ))
             .child(
@@ -2721,7 +2732,13 @@ impl OverlayHostView {
                             .items_center()
                             .gap(px(6.))
                             .w_full()
-                            .child(div().flex_1().min_w_0().child(self.dialog_input.clone()))
+                            .child(
+                                div()
+                                    .debug_selector(|| "import-path-input".into())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.dialog_input.clone()),
+                            )
                             .child(
                                 button(
                                     "dialog-import-browse",
@@ -2731,6 +2748,7 @@ impl OverlayHostView {
                                     30.,
                                     theme,
                                 )
+                                .debug_selector(|| "import-browse-btn".into())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.browse_import_file(cx);
                                 })),
@@ -2815,6 +2833,7 @@ impl OverlayHostView {
                             30.,
                             theme,
                         )
+                        .debug_selector(|| "import-dialog-submit".into())
                         .on_click(cx.listener(|this, _, _, cx| this.submit_active_dialog(cx))),
                     ),
             )
@@ -7474,7 +7493,11 @@ fn import_placeholder_for_format(fmt: &str) -> &'static str {
         "bibtex" => "Path to references.bib",
         "ris" => "Path to references.ris",
         "csljson" => "Path to library.json (CSL-JSON)",
-        _ => "Path to a .bib, .ris, .json, Zotero, or Mendeley Desktop file",
+        "endnote-xml" => "Path to library.xml (EndNote XML)",
+        "rdf" => "Path to library.rdf (Zotero RDF)",
+        "pubmed-nbib" => "Path to pubmed.nbib (PubMed MEDLINE)",
+        "mods" => "Path to library.xml (MODS)",
+        _ => "Path to a .bib, .ris, .json, .xml, .rdf, .nbib, Zotero, or Mendeley Desktop file",
     }
 }
 
@@ -7490,9 +7513,21 @@ fn detect_import_format_from_path(path: &Path, current_fmt: &str) -> &'static st
         .map(|n| n.to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "bib" | "bibtex" => "bibtex",
+        "bib" | "bibtex" | "biblatex" => "bibtex",
         "ris" => "ris",
         "json" | "csljson" => "csljson",
+        "rdf" => "rdf",
+        "nbib" | "medline" => "pubmed-nbib",
+        "mods" => "mods",
+        "xml" => {
+            if current_fmt == "mods" {
+                "mods"
+            } else if current_fmt == "endnote-xml" {
+                "endnote-xml"
+            } else {
+                "auto"
+            }
+        }
         "sqlite" | "db" => {
             if fname.contains("mendeley") || current_fmt == "mendeley" {
                 "mendeley"
@@ -8158,6 +8193,30 @@ mod tests {
                 "auto"
             ),
             "mendeley"
+        );
+        assert_eq!(
+            detect_import_format_from_path(Path::new("library.rdf"), "auto"),
+            "rdf"
+        );
+        assert_eq!(
+            detect_import_format_from_path(Path::new("pubmed.nbib"), "auto"),
+            "pubmed-nbib"
+        );
+        assert_eq!(
+            detect_import_format_from_path(Path::new("records.mods"), "auto"),
+            "mods"
+        );
+        assert_eq!(
+            detect_import_format_from_path(Path::new("library.xml"), "auto"),
+            "auto"
+        );
+        assert_eq!(
+            detect_import_format_from_path(Path::new("library.xml"), "endnote-xml"),
+            "endnote-xml"
+        );
+        assert_eq!(
+            detect_import_format_from_path(Path::new("library.xml"), "mods"),
+            "mods"
         );
         assert_eq!(
             detect_import_format_from_path(Path::new("backup.sqlite"), "mendeley"),
