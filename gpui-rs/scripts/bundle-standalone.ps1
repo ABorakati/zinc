@@ -3,8 +3,9 @@
     Stage a 100% self-contained, Bun-free and Node-free Zinc GPUI standalone distribution.
 .DESCRIPTION
     Builds `zinc-gpui.exe` (unless -SkipBuild is passed) and stages the executable plus all
-    runtime vendor assets (Lucide SVGs, Google Fonts TTFs, citeproc_commonjs.js, CSL styles,
-    translators, and icon.ico) into `gpui-rs/dist/zinc/`. Verifies zero Bun/Node artifacts exist.
+    runtime vendor assets (Lucide SVGs, Google Fonts TTFs, CSL styles, icon.ico, and optional
+    citeproc_commonjs.js / Zotero translators when opted in) into `gpui-rs/dist/zinc/`. Verifies
+    zero Bun/Node artifacts exist.
 #>
 [CmdletBinding()]
 param(
@@ -131,21 +132,28 @@ foreach ($fontName in $RequiredFonts) {
 }
 Write-Host "[bundle-standalone] Staged $StagedFonts TTF fonts from $FontsSrc"
 
-# 6. Copy citeproc_commonjs.js
-$CiteprocCandidates = @(
-    $env:ZN_CITEPROC_JS,
-    (Join-Path $GpuiRsRoot "assets\vendor\citeproc\citeproc_commonjs.js")
-) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) }
-
-$CiteprocSrc = $CiteprocCandidates | Select-Object -First 1
-if (-not $CiteprocSrc) {
-    throw "Could not find citeproc_commonjs.js (set ZN_CITEPROC_JS or check gpui-rs/assets/vendor/citeproc)."
+# 6. Copy optional citeproc_commonjs.js (only when explicitly requested via ZN_CITEPROC_JS or ZN_BUNDLE_CITEPROC_JS=1)
+$CiteprocSrc = $null
+if ($env:ZN_CITEPROC_JS -and (Test-Path -LiteralPath $env:ZN_CITEPROC_JS -PathType Leaf)) {
+    $CiteprocSrc = $env:ZN_CITEPROC_JS
+} elseif ($env:ZN_BUNDLE_CITEPROC_JS -eq "1") {
+    $DefaultCiteproc = Join-Path $GpuiRsRoot "assets\vendor\citeproc\citeproc_commonjs.js"
+    if (Test-Path -LiteralPath $DefaultCiteproc -PathType Leaf) {
+        $CiteprocSrc = $DefaultCiteproc
+    }
 }
-Copy-Item -LiteralPath $CiteprocSrc -Destination (Join-Path $VendorDir "citeproc_commonjs.js") -Force
-Write-Host "[bundle-standalone] Staged citeproc_commonjs.js"
-$CiteprocLicense = Join-Path (Split-Path -Parent $CiteprocSrc) "LICENSE"
-if (Test-Path -LiteralPath $CiteprocLicense -PathType Leaf) {
-    Copy-Item -LiteralPath $CiteprocLicense -Destination (Join-Path $VendorDir "citeproc-LICENSE.txt") -Force
+
+$StagedCiteproc = $false
+if ($CiteprocSrc) {
+    Copy-Item -LiteralPath $CiteprocSrc -Destination (Join-Path $VendorDir "citeproc_commonjs.js") -Force
+    $StagedCiteproc = $true
+    Write-Host "[bundle-standalone] Staged optional citeproc_commonjs.js"
+    $CiteprocLicense = Join-Path (Split-Path -Parent $CiteprocSrc) "LICENSE"
+    if (Test-Path -LiteralPath $CiteprocLicense -PathType Leaf) {
+        Copy-Item -LiteralPath $CiteprocLicense -Destination (Join-Path $VendorDir "citeproc-LICENSE.txt") -Force
+    }
+} else {
+    Write-Host "[bundle-standalone] Skipping optional citeproc_commonjs.js (citeproc-rs is built in)"
 }
 
 # 7. Copy CSL styles (if present)
@@ -164,33 +172,45 @@ if (Test-Path -LiteralPath $StylesSrc -PathType Container) {
 }
 Write-Host "[bundle-standalone] Staged $StagedStyles CSL styles"
 
-# 8. Copy Zotero translators (if present)
+# 8. Optionally copy Zotero translators (default OFF; native Rust HTML metadata extraction is
+#    built in. Only bundle Zotero translators when explicitly opted in via
+#    $env:ZN_BUNDLE_ZOTERO_TRANSLATORS -eq "1").
 $TranslatorsSrc = Join-Path $RepoRoot "core\vendor\zotero\translators"
 $StagedTranslators = 0
-if (Test-Path -LiteralPath $TranslatorsSrc -PathType Container) {
-    $TransFiles = @(Get-ChildItem -LiteralPath $TranslatorsSrc -Filter "*.js" -File)
-    if ($TransFiles.Count -gt 0) {
-        $TranslatorsDst = Join-Path $VendorDir "translators"
-        New-Item -ItemType Directory -Path $TranslatorsDst -Force | Out-Null
-        foreach ($f in $TransFiles) {
-            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $TranslatorsDst $f.Name) -Force
+if ($env:ZN_BUNDLE_ZOTERO_TRANSLATORS -eq "1") {
+    if (Test-Path -LiteralPath $TranslatorsSrc -PathType Container) {
+        $TransFiles = @(Get-ChildItem -LiteralPath $TranslatorsSrc -Filter "*.js" -File)
+        if ($TransFiles.Count -gt 0) {
+            $TranslatorsDst = Join-Path $VendorDir "translators"
+            New-Item -ItemType Directory -Path $TranslatorsDst -Force | Out-Null
+            foreach ($f in $TransFiles) {
+                Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $TranslatorsDst $f.Name) -Force
+            }
+            $StagedTranslators = $TransFiles.Count
         }
-        $StagedTranslators = $TransFiles.Count
+        Write-Host "[bundle-standalone] Staged $StagedTranslators optional Zotero translators from $TranslatorsSrc"
+    } else {
+        Write-Warning "[bundle-standalone] ZN_BUNDLE_ZOTERO_TRANSLATORS=1 set, but translator directory not found: $TranslatorsSrc"
     }
+} else {
+    Write-Host "[bundle-standalone] Skipping optional Zotero translators (native Rust HTML metadata extraction is built in; set ZN_BUNDLE_ZOTERO_TRANSLATORS=1 to bundle)"
 }
-Write-Host "[bundle-standalone] Staged $StagedTranslators translators"
 
-# 8b. Precompile shipped JavaScript (citeproc-js + translators) to QuickJS bytecode with the
-#     freshly built binary. Bytecode must match the linked QuickJS exactly, so it is generated
+# 8b. Precompile any shipped JavaScript (optional citeproc-js and/or optional translators) to QuickJS bytecode
+#     with the freshly built binary. Bytecode must match the linked QuickJS exactly, so it is generated
 #     here on the packaging machine, never checked in. A failure means the binary is broken.
-Write-Host "[bundle-standalone] Precompiling JavaScript to QuickJS bytecode"
-# Release builds are Windows GUI programs: PowerShell waits for one (and sets $LASTEXITCODE) only when its output is piped.
-& (Join-Path $BundleDir "zinc-gpui.exe") --precompile-js $VendorDir | ForEach-Object { Write-Host $_ }
-if ($LASTEXITCODE -ne 0) {
-    throw "'zinc-gpui.exe --precompile-js' failed (exit code $LASTEXITCODE); the built binary cannot precompile its JavaScript. Refusing to package."
-}
-if (-not (Test-Path -LiteralPath (Join-Path $VendorDir "citeproc_commonjs.qbc") -PathType Leaf)) {
-    throw "vendor\citeproc_commonjs.qbc was not produced."
+if ($StagedCiteproc -or $StagedTranslators -gt 0) {
+    Write-Host "[bundle-standalone] Precompiling JavaScript to QuickJS bytecode"
+    # Release builds are Windows GUI programs: PowerShell waits for one (and sets $LASTEXITCODE) only when its output is piped.
+    & (Join-Path $BundleDir "zinc-gpui.exe") --precompile-js $VendorDir | ForEach-Object { Write-Host $_ }
+    if ($LASTEXITCODE -ne 0) {
+        throw "'zinc-gpui.exe --precompile-js' failed (exit code $LASTEXITCODE); the built binary cannot precompile its JavaScript. Refusing to package."
+    }
+    if ($StagedCiteproc -and -not (Test-Path -LiteralPath (Join-Path $VendorDir "citeproc_commonjs.qbc") -PathType Leaf)) {
+        throw "vendor\citeproc_commonjs.qbc was not produced."
+    }
+} else {
+    Write-Host "[bundle-standalone] Skipping QuickJS bytecode precompilation (no shipped JS staged; citeproc-rs and native HTML metadata extraction are built in)"
 }
 
 # 9. Copy window icon (icon.ico)

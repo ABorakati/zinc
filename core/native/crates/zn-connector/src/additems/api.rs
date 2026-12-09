@@ -6,7 +6,8 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::additems::sources::{
-    add_by_identifier, create_parent, retrieve_metadata, CreateParentRequest, RetrieveOptions,
+    add_by_identifier, add_by_url, create_parent, retrieve_metadata, AddByUrlRequest,
+    CreateParentRequest, RetrieveOptions,
 };
 use zn_db::db::attachments::insert_attachment_row;
 use zn_db::db::collections::collection_exists;
@@ -816,7 +817,7 @@ pub fn handle_add_items_api(
     let route = req.path["/api/add/".len()..].trim_end_matches('/');
     if !matches!(
         route,
-        "identifier" | "file" | "link" | "retrieve-metadata" | "create-parent"
+        "identifier" | "file" | "link" | "retrieve-metadata" | "create-parent" | "url"
     ) {
         return Some(json_response(404, &json!({ "error": "not found" })));
     }
@@ -856,6 +857,21 @@ pub fn handle_add_items_api(
                     net_opts,
                 )?;
                 Ok(json_response(200, &r))
+            }
+            "url" => {
+                let b = read_json_object(req)?;
+                let lib = match b.get("library") {
+                    Some(v) if !v.is_null() => Some(resolve_library_value(db, v)?),
+                    _ => None,
+                };
+                let mut parsed: AddByUrlRequest = serde_json::from_value(Value::Object(b))
+                    .map_err(|e| CoreError::http(400, e.to_string()))?;
+                if lib.is_some() {
+                    parsed.library_id = lib;
+                }
+                let r = add_by_url(db, http, &parsed, mailto.as_deref(), net_opts)?;
+                let status = if r.item.is_some() { 201 } else { 200 };
+                Ok(json_response(status, &r))
             }
             "create-parent" => {
                 let b = read_json_object(req)?;
@@ -1290,5 +1306,56 @@ mod tests {
             post(json!({ "name": "a.txt", "dataBase64": "AA==", "parentKey": "NOPE0000" })).status,
             404
         );
+    }
+
+    #[test]
+    fn add_url_route_extracts_html_and_validates_inputs() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let fs = MemFs::new();
+        let env = AddFileEnv::default();
+        let post = |body: Value| {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".to_owned(), "application/json".to_owned());
+            let req = ApiRequest {
+                method: "POST".into(),
+                path: "/api/add/url".into(),
+                query: BTreeMap::new(),
+                headers,
+                body: Some(serde_json::to_vec(&body).unwrap()),
+            };
+            handle_add_items_api(&db, &EmptyHttp, &fs, &req, &env, &NetOptions::default(), None)
+                .unwrap()
+        };
+
+        // Missing url and html -> 400
+        assert_eq!(post(json!({})).status, 400);
+        // Unsupported scheme -> 400
+        assert_eq!(post(json!({ "url": "javascript:alert(1)" })).status, 400);
+
+        // Inline HTML capture -> 201 Created, second capture with same DOI -> 200 existingKey
+        let html = concat!(
+            "<meta name=\"citation_title\" content=\"Clean Room Metadata\">",
+            "<meta name=\"citation_author\" content=\"Ada Lovelace\">",
+            "<meta name=\"citation_doi\" content=\"10.1000/clean.1\">",
+            "<meta name=\"citation_pdf_url\" content=\"/paper.pdf\">"
+        );
+        let r1 = post(json!({
+            "url": "https://journal.example/paper",
+            "html": html,
+            "enrich": false
+        }));
+        assert_eq!(r1.status, 201);
+        let j1: Value = serde_json::from_slice(&r1.body).unwrap();
+        assert_eq!(j1["item"]["data"]["title"], "Clean Room Metadata");
+        assert_eq!(j1["pdfUrl"], "https://journal.example/paper.pdf");
+
+        let r2 = post(json!({
+            "url": "https://journal.example/paper",
+            "html": html,
+            "enrich": false
+        }));
+        assert_eq!(r2.status, 200);
+        let j2: Value = serde_json::from_slice(&r2.body).unwrap();
+        assert_eq!(j2["existingKey"], j1["item"]["data"]["key"]);
     }
 }

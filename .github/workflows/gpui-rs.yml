@@ -155,9 +155,9 @@ jobs:
           tool: nextest@0.9.152
           fallback: none
 
-      # citeproc-js formats citations in the desktop tests and is bundled into the browser build; fetch only
-      # citeproc_commonjs.js (the version core/package.json pins), as the package job does.
-      - name: Fetch citeproc_commonjs.js
+      # Optional citeproc-js runtime: fetch citeproc_commonjs.js for the test job so optional citeproc-js
+      # parity, resilience, and session tests run alongside the default citeproc-rs engine.
+      - name: Fetch optional citeproc_commonjs.js (for citeproc-js tests)
         shell: bash
         # A relative folder: Git Bash's tar reads the drive letter of a Windows path ("D:\...") as a remote host.
         run: |
@@ -291,15 +291,14 @@ jobs:
           pr-comment: false
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
-      # Lucide SVGs are checked into gpui-rs/assets/icons; fetch only citeproc_commonjs.js via curl+tar (zero Bun/Node required).
-      - name: Stage static vendor assets (citeproc_commonjs.js; icons from gpui-rs/assets/icons)
+      # Lucide SVGs are checked into gpui-rs/assets/icons; citeproc-rs and native Rust HTML
+      # metadata extraction are compiled in so default release bundles do not fetch or ship
+      # citeproc-2.4.63.tgz or AGPL Zotero translators (users can still drop in optional
+      # citeproc_commonjs.js or translators at runtime, or opt in via ZN_BUNDLE_CITEPROC_JS=1 /
+      # ZN_BUNDLE_ZOTERO_TRANSLATORS=1).
+      - name: Verify static vendor assets (icons from gpui-rs/assets/icons)
         shell: bash
-        run: |
-          test -d gpui-rs/assets/icons
-          # A relative folder: Git Bash's tar reads the drive letter of a Windows path ("D:\...") as a remote host.
-          mkdir -p gpui-rs/target/citeproc
-          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C gpui-rs/target/citeproc --strip-components=1 package/citeproc_commonjs.js
-          echo "ZN_CITEPROC_JS=$GITHUB_WORKSPACE/gpui-rs/target/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
+        run: test -d gpui-rs/assets/icons
 
       # The Windows installer carries the Word add-in (C# + a Bun-built sidebar that imports
       # core/src/cite, so core's packages are installed too) and the browser connector host.
@@ -307,11 +306,6 @@ jobs:
         if: matrix.os == 'windows-latest'
         with:
           bun-version: 1.4.5
-
-      - name: Install core packages (Word sidebar build)
-        if: matrix.os == 'windows-latest'
-        working-directory: core
-        run: bun install --frozen-lockfile
 
       - name: Set up .NET 10 (for Velopack vpk CLI)
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -375,6 +369,11 @@ jobs:
             PACK_ARGS+=(--download-github "https://github.com/${{ github.repository }}")
           fi
           bash gpui-rs/scripts/package-velopack-unix.sh "${PACK_ARGS[@]}"
+
+      - name: Verify no AGPL Zotero translators were bundled by default
+        if: env.ZN_BUNDLE_ZOTERO_TRANSLATORS != '1'
+        shell: bash
+        run: test -d gpui-rs/dist/zinc/vendor && test ! -d gpui-rs/dist/zinc/vendor/translators
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

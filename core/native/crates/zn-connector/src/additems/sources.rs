@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::additems::api::{reparent_item, AddFileEnv};
+use crate::additems::html_meta::{
+    extract_html_metadata, merge_enriched_with_html, AlternateBibLink, ExtractedPageMetadata,
+};
 use crate::additems::identifiers::{find_arxiv_id, normalize_isbn, parse_identifiers, IdKind, ParsedId};
 use zn_db::db::collections::add_items_to_collection;
 use zn_db::db::items::{create_item, get_item_detail, CreateItemOptions, ItemDetail};
@@ -26,6 +29,7 @@ use crate::references::sources::{
 };
 use zn_search::search::fts::index_item;
 use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
+use zn_base::util::netguard::ParsedUrl;
 
 const EUTILS: &str = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils";
 const HEAD_CHARS: usize = 20_000;
@@ -133,6 +137,53 @@ impl Default for RetrieveOptions {
 pub struct RetrieveResponse {
     pub results: Vec<RetrieveResult>,
     pub items: Vec<ItemDetail>,
+}
+
+/// Output of HTML metadata extraction and optional identifier-based enrichment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UrlMetadataResult {
+    /// Final Zinc item JSON map (enriched with authoritative API metadata when available).
+    pub item: Map<String, Value>,
+    /// Raw clean-room HTML extraction output (identifiers, PDF URL, canonical URL, alternate links).
+    pub extracted: ExtractedPageMetadata,
+    /// Identifier resolver that enriched the page metadata, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enriched_via: Option<IdKind>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddByUrlRequest {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub collection_key: Option<String>,
+    #[serde(default)]
+    pub auto_tag: Option<bool>,
+    #[serde(default)]
+    pub enrich: Option<bool>,
+    #[serde(default)]
+    pub library_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddByUrlResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<ItemDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternate_links: Vec<AlternateBibLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enriched_via: Option<IdKind>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1432,6 +1483,163 @@ pub fn add_by_identifier(
 }
 
 // -----------------------------------------------------------------------------
+// Native URL & HTML metadata capture (html_meta.rs + identifier enrichment)
+// -----------------------------------------------------------------------------
+
+fn validate_fetch_url(raw: &str) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::http(400, "url is required"));
+    }
+    let parsed = ParsedUrl::parse(trimmed).map_err(|_| CoreError::http(400, "invalid url"))?;
+    if (parsed.scheme != "http" && parsed.scheme != "https") || parsed.hostname.is_empty() {
+        return Err(CoreError::http(400, "url must use http or https"));
+    }
+    Ok(parsed.href())
+}
+
+/// Extract metadata from HTML and optionally enrich sparse pages using Zinc's
+/// existing Crossref / PubMed / Europe PMC / arXiv / ISBN resolvers.
+pub fn extract_and_enrich_html(
+    http: &dyn HttpBackend,
+    html: &str,
+    page_url: &str,
+    mailto: Option<&str>,
+    opts: &NetOptions,
+    enrich: bool,
+) -> CoreResult<UrlMetadataResult> {
+    let extracted = extract_html_metadata(html, page_url);
+    let mut item = extracted.item.clone();
+    let mut enriched_via = None;
+
+    if enrich {
+        for pid in extracted.identifiers.to_parsed_ids() {
+            if let Ok(Some(api_item)) = fetch_by_identifier(http, &pid, mailto, opts) {
+                item = merge_enriched_with_html(&api_item, &extracted);
+                enriched_via = Some(pid.kind);
+                break;
+            }
+        }
+    }
+
+    Ok(UrlMetadataResult {
+        item,
+        extracted,
+        enriched_via,
+    })
+}
+
+/// Fetch a web page over HTTP(S), extract its HTML metadata, and optionally enrich it
+/// via discovered scholarly identifiers.
+pub fn fetch_url_metadata(
+    http: &dyn HttpBackend,
+    url: &str,
+    mailto: Option<&str>,
+    opts: &NetOptions,
+    enrich: bool,
+) -> CoreResult<UrlMetadataResult> {
+    let normalized_url = validate_fetch_url(url)?;
+    let Some(bytes) = http_get_bytes(
+        http,
+        &normalized_url,
+        "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8",
+        opts,
+    )?
+    else {
+        return Err(CoreError::http(404, "page not found"));
+    };
+    let raw_html = String::from_utf8_lossy(&bytes);
+    let html = raw_html.strip_prefix('\u{FEFF}').unwrap_or(&raw_html);
+    extract_and_enrich_html(http, html, &normalized_url, mailto, opts, enrich)
+}
+
+/// Capture an item into the library from a web URL and/or pre-fetched HTML document,
+/// with optional identifier-based metadata enrichment and library deduplication.
+pub fn add_by_url(
+    db: &dyn SqlBackend,
+    http: &dyn HttpBackend,
+    req: &AddByUrlRequest,
+    mailto: Option<&str>,
+    opts: &NetOptions,
+) -> CoreResult<AddByUrlResult> {
+    let url = req.url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let html = req.html.as_deref().filter(|s| !s.trim().is_empty());
+    if url.is_none() && html.is_none() {
+        return Err(CoreError::http(400, "url or html is required"));
+    }
+
+    let collection_key = req.collection_key.as_deref().filter(|s| !s.is_empty());
+    let lib = match req.library_id {
+        Some(l) => l,
+        None => match collection_key {
+            Some(ck) => library_of_collection(db, ck)?.unwrap_or(USER_LIBRARY),
+            None => USER_LIBRARY,
+        },
+    };
+    assert_writable(db, lib)?;
+
+    let enrich = req.enrich.unwrap_or(true);
+    let resolved = if let Some(h) = html {
+        let page_url = match url {
+            Some(u) => validate_fetch_url(u)?,
+            None => String::new(),
+        };
+        extract_and_enrich_html(http, h, &page_url, mailto, opts, enrich)?
+    } else {
+        fetch_url_metadata(http, url.unwrap(), mailto, opts, enrich)?
+    };
+
+    let pdf_url = resolved
+        .item
+        .get("pdf_url")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| resolved.extracted.pdf_url.clone());
+
+    let known = load_known(db, lib)?;
+    if let Some(existing_key) = find_existing(&known, &resolved.item) {
+        return Ok(AddByUrlResult {
+            item: None,
+            existing_key: Some(existing_key),
+            pdf_url,
+            alternate_links: resolved.extracted.alternate_links,
+            sources: resolved.extracted.sources,
+            enriched_via: resolved.enriched_via,
+        });
+    }
+
+    let mut data = resolved.item;
+    data.remove("pdf_url");
+    if let Some(ck) = collection_key {
+        data.insert(
+            "collections".into(),
+            Value::Array(vec![Value::String(ck.to_owned())]),
+        );
+    }
+    if req.auto_tag == Some(false) {
+        data.remove("tags");
+    }
+
+    let detail = create_item(db, &data, Some(lib), CreateItemOptions::default())?;
+    let key = detail
+        .data
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let _ = index_item(db, &key);
+
+    Ok(AddByUrlResult {
+        item: Some(detail),
+        existing_key: None,
+        pdf_url,
+        alternate_links: resolved.extracted.alternate_links,
+        sources: resolved.extracted.sources,
+        enriched_via: resolved.enriched_via,
+    })
+}
+
+// -----------------------------------------------------------------------------
 // parent.ts
 // -----------------------------------------------------------------------------
 
@@ -2405,6 +2613,26 @@ mod tests {
                         }]
                     }
                 }))
+            } else if req.url == "https://bmj.example/content/383/bmj-2023-078378" {
+                ok_xml(concat!(
+                    "<!doctype html><html><head>",
+                    "<meta name=\"citation_title\" content=\"Sparse BMJ Landing\">",
+                    "<meta name=\"citation_doi\" content=\"10.1136/bmj-2023-078378\">",
+                    "<meta name=\"citation_abstract\" content=\"HTML abstract preserved across Crossref enrichment.\">",
+                    "<meta name=\"citation_pdf_url\" content=\"/content/383/bmj-2023-078378.full.pdf\">",
+                    "<link rel=\"alternate\" type=\"application/x-bibtex\" href=\"/cite/bmj.bib\">",
+                    "</head></html>"
+                ))
+            } else if req.url == "https://blog.example/posts/rust-metadata" {
+                ok_xml(concat!(
+                    "<!doctype html><html lang=\"en\"><head>",
+                    "<meta property=\"og:type\" content=\"article\">",
+                    "<meta property=\"og:title\" content=\"Native Rust HTML Metadata\">",
+                    "<meta property=\"og:site_name\" content=\"Zinc Engineering\">",
+                    "<meta property=\"article:published_time\" content=\"2026-12-08T00:00:00Z\">",
+                    "<meta property=\"article:author\" content=\"Grace Hopper\">",
+                    "</head></html>"
+                ))
             } else {
                 Ok(HttpResponse {
                     status: 404,
@@ -2828,5 +3056,80 @@ mod tests {
         assert_eq!(r.items[0].data["itemType"], "book");
         assert_eq!(r.items[0].data["title"], "Effective Java");
         assert_eq!(r.items[0].collections, vec!["COLLAAA1"]);
+    }
+
+    #[test]
+    fn add_by_url_fetches_enriches_preserves_pdf_and_deduplicates() {
+        let db = setup();
+        let http = MockHttp::new();
+        let opts = NetOptions {
+            backoff_ms: 0,
+            retries: 0,
+            ..Default::default()
+        };
+
+        // 1. Academic page with DOI -> enriched by Crossref while preserving HTML abstract, pdf_url & BibTeX link
+        let r1 = add_by_url(
+            &db,
+            &http,
+            &AddByUrlRequest {
+                url: Some("https://bmj.example/content/383/bmj-2023-078378".into()),
+                collection_key: Some("COLLAAA1".into()),
+                ..Default::default()
+            },
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(r1.enriched_via, Some(IdKind::Doi));
+        assert_eq!(
+            r1.pdf_url.as_deref(),
+            Some("https://bmj.example/content/383/bmj-2023-078378.full.pdf")
+        );
+        assert_eq!(r1.alternate_links.len(), 1);
+        assert_eq!(r1.alternate_links[0].format, "bibtex");
+        let created = r1.item.expect("item created");
+        assert_eq!(created.data["title"], "Outcomes after liver transplantation");
+        assert_eq!(created.data["publicationTitle"], "BMJ");
+        assert_eq!(
+            created.data["abstractNote"],
+            "HTML abstract preserved across Crossref enrichment."
+        );
+        assert_eq!(created.collections, vec!["COLLAAA1"]);
+        let created_key = created.data["key"].as_str().unwrap().to_owned();
+
+        // 2. Second capture of the same DOI deduplicates cleanly
+        let r2 = add_by_url(
+            &db,
+            &http,
+            &AddByUrlRequest {
+                url: Some("https://bmj.example/content/383/bmj-2023-078378".into()),
+                ..Default::default()
+            },
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert!(r2.item.is_none());
+        assert_eq!(r2.existing_key.as_deref(), Some(created_key.as_str()));
+
+        // 3. Non-scholarly blog page without DOI/ISBN still captures cleanly via OpenGraph
+        let r3 = add_by_url(
+            &db,
+            &http,
+            &AddByUrlRequest {
+                url: Some("https://blog.example/posts/rust-metadata".into()),
+                ..Default::default()
+            },
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(r3.enriched_via, None);
+        let blog = r3.item.expect("blog item created");
+        assert_eq!(blog.data["itemType"], "blogPost");
+        assert_eq!(blog.data["title"], "Native Rust HTML Metadata");
+        assert_eq!(blog.data["date"], "2026-12-08");
+        assert_eq!(blog.data["creators"][0]["lastName"], "Hopper");
     }
 }
