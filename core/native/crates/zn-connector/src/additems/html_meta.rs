@@ -6,8 +6,8 @@
 //!
 //! 1. **Highwire Press / Google Scholar / BEPress** (`citation_*`, `bepress_citation_*`)
 //! 2. **PRISM** (`prism.*`)
-//! 3. **Schema.org JSON-LD** (`<script type="application/ld+json">`, including `@graph` and arrays)
-//! 4. **COinS** (`<span class="Z3988" title="...">`, OpenURL 1.0 & 0.1)
+//! 3. **Schema.org JSON-LD & Microdata** (`<script type="application/ld+json">`, `@graph`, `itemscope`/`itemprop`)
+//! 4. **COinS** (`<span class="Z3988" title="...">`, OpenURL 1.0 & 0.1 — single-item records only)
 //! 5. **Dublin Core** (`DC.*`, `dcterms.*`, case-insensitive)
 //! 6. **OpenGraph & Article/Book meta** (`og:*`, `article:*`, `book:*`, `twitter:*`)
 //! 7. **Standard HTML fallbacks** (`<meta name="author|description|keywords">`, `<link rel="canonical">`, `<title>`, `<html lang>`)
@@ -200,6 +200,33 @@ impl CreatorEntry {
             Self::Single { name, .. } => name.to_ascii_lowercase(),
         }
     }
+
+    /// Map generic `"author"` to `videoRecording`'s primary `"creator"` type in `schema.json`.
+    fn with_video_creator_type(&self) -> Self {
+        match self {
+            Self::Person {
+                creator_type,
+                first_name,
+                last_name,
+            } => Self::Person {
+                creator_type: if *creator_type == "author" {
+                    "creator"
+                } else {
+                    *creator_type
+                },
+                first_name: first_name.clone(),
+                last_name: last_name.clone(),
+            },
+            Self::Single { creator_type, name } => Self::Single {
+                creator_type: if *creator_type == "author" {
+                    "creator"
+                } else {
+                    *creator_type
+                },
+                name: name.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -234,6 +261,7 @@ struct SourceRecord {
     language: Option<String>,
     publisher: Option<String>,
     place: Option<String>,
+    running_time: Option<String>,
     keywords: Vec<String>,
 }
 
@@ -270,6 +298,7 @@ impl SourceRecord {
             language: None,
             publisher: None,
             place: None,
+            running_time: None,
             keywords: Vec::new(),
         }
     }
@@ -301,6 +330,7 @@ impl SourceRecord {
             || self.language.is_some()
             || self.publisher.is_some()
             || self.place.is_some()
+            || self.running_time.is_some()
             || !self.keywords.is_empty()
     }
 
@@ -636,6 +666,194 @@ fn resolve_http_url(raw: &str, base: Option<&ParsedUrl>) -> Option<String> {
         return None;
     }
     Some(resolved.href())
+}
+
+fn is_wikipedia_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h == "wikipedia.org" || h.ends_with(".wikipedia.org")
+}
+
+fn is_wikipedia_host_url(url: Option<&ParsedUrl>) -> bool {
+    url.is_some_and(|u| is_wikipedia_host(&u.hostname))
+}
+
+fn is_wikipedia_article_url(url: Option<&ParsedUrl>) -> bool {
+    url.is_some_and(|u| {
+        is_wikipedia_host(&u.hostname)
+            && (u.path.starts_with("/wiki/") || u.path.starts_with("/w/"))
+    })
+}
+
+fn is_youtube_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h == "youtube.com"
+        || h.ends_with(".youtube.com")
+        || h == "youtu.be"
+        || h == "youtube-nocookie.com"
+        || h.ends_with(".youtube-nocookie.com")
+}
+
+fn is_youtube_host_url(url: Option<&ParsedUrl>) -> bool {
+    url.is_some_and(|u| is_youtube_host(&u.hostname))
+}
+
+fn is_youtube_watch_url(url: Option<&ParsedUrl>) -> bool {
+    let Some(u) = url else {
+        return false;
+    };
+    let h = u.hostname.trim_end_matches('.').to_ascii_lowercase();
+    if h == "youtu.be" {
+        return u.path.len() > 1;
+    }
+    if is_youtube_host(&h) {
+        return u.path == "/watch"
+            || u.path.starts_with("/shorts/")
+            || u.path.starts_with("/embed/")
+            || u.path.starts_with("/live/");
+    }
+    false
+}
+
+fn strip_wikipedia_title_suffix(title: &str) -> String {
+    let trimmed = title.trim();
+    for sep in [" - ", " \u{2013} ", " \u{2014} ", " | "] {
+        if let Some((head, tail)) = trimmed.rsplit_once(sep) {
+            let tail_lower = tail.trim().to_ascii_lowercase();
+            if tail_lower == "wikipedia"
+                || tail_lower.starts_with("wikipedia,")
+                || tail_lower == "wikip\u{00e9}dia"
+                || tail_lower == "wikipedie"
+                || tail_lower == "wikipedija"
+                || tail_lower == "\u{0432}\u{0438}\u{043a}\u{0438}\u{043f}\u{0435}\u{0434}\u{0438}\u{044f}"
+            {
+                let cleaned = head.trim();
+                if !cleaned.is_empty() {
+                    return cleaned.to_owned();
+                }
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn strip_youtube_title_suffix(title: &str) -> String {
+    let trimmed = title.trim();
+    for sep in [" - ", " \u{2013} ", " \u{2014} ", " | "] {
+        if let Some((head, tail)) = trimmed.rsplit_once(sep)
+            && tail.trim().eq_ignore_ascii_case("youtube")
+        {
+            let cleaned = head.trim();
+            if !cleaned.is_empty() {
+                return cleaned.to_owned();
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Normalize ISO-8601 durations (e.g. `PT12M34S`, `PT1H02M05S`, `PT45S`, `P1DT2H3M4S`)
+/// or numeric seconds into a human-readable `H:MM:SS` / `M:SS` running time string.
+fn normalize_duration(raw: &str) -> Option<String> {
+    let s = clean_text(raw);
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let upper = trimmed.to_ascii_uppercase();
+    if let Some(rest) = upper.strip_prefix('P') {
+        let mut days: u64 = 0;
+        let mut hours: u64 = 0;
+        let mut mins: u64 = 0;
+        let mut secs: u64 = 0;
+        let mut in_time = false;
+        let mut num_buf = String::new();
+        let mut saw_unit = false;
+        let mut valid = true;
+
+        for ch in rest.chars() {
+            if ch == 'T' {
+                if !num_buf.is_empty() {
+                    valid = false;
+                    break;
+                }
+                in_time = true;
+                continue;
+            }
+            if ch.is_ascii_digit() || ch == '.' {
+                num_buf.push(ch);
+                continue;
+            }
+            if num_buf.is_empty() {
+                valid = false;
+                break;
+            }
+            let int_part = num_buf.split('.').next().unwrap_or("");
+            let Ok(val) = int_part.parse::<u64>() else {
+                valid = false;
+                break;
+            };
+            num_buf.clear();
+            saw_unit = true;
+            match (in_time, ch) {
+                (false, 'D') => days = days.saturating_add(val),
+                (true, 'H') => hours = hours.saturating_add(val),
+                (true, 'M') => mins = mins.saturating_add(val),
+                (true, 'S') => secs = secs.saturating_add(val),
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+
+        if valid && saw_unit && num_buf.is_empty() {
+            let total_secs = days
+                .saturating_mul(86_400)
+                .saturating_add(hours.saturating_mul(3_600))
+                .saturating_add(mins.saturating_mul(60))
+                .saturating_add(secs);
+            if total_secs == 0 {
+                return None;
+            }
+            return Some(format_seconds_as_running_time(total_secs));
+        }
+    }
+
+    if trimmed.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(total_secs) = trimmed.parse::<u64>()
+    {
+        if total_secs == 0 {
+            return None;
+        }
+        return Some(format_seconds_as_running_time(total_secs));
+    }
+
+    Some(trimmed.to_owned())
+}
+
+fn format_seconds_as_running_time(total_secs: u64) -> String {
+    let h = total_secs / 3_600;
+    let m = (total_secs % 3_600) / 60;
+    let s = total_secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn is_schema_org_type(t: &str) -> bool {
+    matches!(
+        t,
+        "Organization"
+            | "Corporation"
+            | "EducationalOrganization"
+            | "ResearchOrganization"
+            | "GovernmentOrganization"
+            | "NewsMediaOrganization"
+            | "NGO"
+    )
 }
 
 // ============================================================================
@@ -1061,7 +1279,13 @@ fn push_authors_list(target: &mut Vec<CreatorEntry>, raw: &str, creator_type: &'
     }
 }
 
-fn classify_and_record_identifier(rec: &mut SourceRecord, raw: &str, scheme_hint: Option<&str>, base: Option<&ParsedUrl>) {
+fn classify_and_record_identifier(
+    rec: &mut SourceRecord,
+    raw: &str,
+    scheme_hint: Option<&str>,
+    base: Option<&ParsedUrl>,
+    record_url: bool,
+) {
     let val = clean_text(raw);
     if val.is_empty() {
         return;
@@ -1174,7 +1398,8 @@ fn classify_and_record_identifier(rec: &mut SourceRecord, raw: &str, scheme_hint
         }
         return;
     }
-    if (val_lower.starts_with("http://") || val_lower.starts_with("https://"))
+    if record_url
+        && (val_lower.starts_with("http://") || val_lower.starts_with("https://"))
         && rec.url.is_none()
     {
         rec.url = resolve_http_url(&val, base);
@@ -1201,10 +1426,43 @@ fn extract_ids_from_url(url: &str, ids: &mut ExtractedIdentifiers) {
 // Single-Pass Streaming HTML Scanner
 // ============================================================================
 
+#[derive(Debug, Clone)]
+struct MicrodataAuthor {
+    name: String,
+    is_org: bool,
+    creator_type: &'static str,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ScannedMicrodata {
+    item_types: Vec<String>,
+    name: Option<String>,
+    headline: Option<String>,
+    description: Option<String>,
+    date_published: Option<String>,
+    upload_date: Option<String>,
+    date_modified: Option<String>,
+    duration: Option<String>,
+    url: Option<String>,
+    language: Option<String>,
+    keywords: Vec<String>,
+    publisher: Option<String>,
+    authors: Vec<MicrodataAuthor>,
+}
+
+#[derive(Debug, Clone)]
+struct MicrodataScope {
+    tag_name: String,
+    nested_same_tag: usize,
+    item_type: Option<String>,
+    parent_prop: Option<String>,
+}
+
 struct ScannedHtml {
     metas: Vec<MetaTag>,
     jsonld_blocks: Vec<String>,
     coins_titles: Vec<String>,
+    microdata: ScannedMicrodata,
     canonical_url: Option<String>,
     alt_links: Vec<AlternateBibLink>,
     link_pdf_url: Option<String>,
@@ -1302,6 +1560,197 @@ fn find_attr<'a>(attrs: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| *v)
 }
 
+#[inline]
+fn has_attr(attrs: &[(&str, &str)], name: &str) -> bool {
+    attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+}
+
+fn is_ignored_microdata_root(item_type: &str) -> bool {
+    matches!(
+        item_type,
+        "BreadcrumbList"
+            | "ListItem"
+            | "SearchAction"
+            | "WebSite"
+            | "SiteNavigationElement"
+            | "ImageObject"
+            | "InteractionCounter"
+            | "Offer"
+            | "Person"
+            | "Organization"
+    )
+}
+
+fn active_nested_prop<'a>(stack: &'a [MicrodataScope]) -> Option<(&'a str, bool)> {
+    stack.iter().rev().find_map(|s| {
+        s.parent_prop.as_deref().map(|p| {
+            let is_org = s.item_type.as_deref().is_some_and(is_schema_org_type);
+            (p, is_org)
+        })
+    })
+}
+
+fn record_microdata_prop(
+    md: &mut ScannedMicrodata,
+    stack: &[MicrodataScope],
+    prop_raw: &str,
+    val_raw: &str,
+    base: Option<&ParsedUrl>,
+) {
+    let prop = prop_raw.trim().to_ascii_lowercase();
+    if prop.is_empty() {
+        return;
+    }
+    let decoded = decode_html_entities(val_raw);
+    let val = decoded.trim();
+    if val.is_empty() {
+        return;
+    }
+
+    // Ignore non-content root scopes (navigation breadcrumbs, site search, etc.)
+    if let Some(root) = stack.first()
+        && root.parent_prop.is_none()
+        && root
+            .item_type
+            .as_deref()
+            .is_some_and(is_ignored_microdata_root)
+    {
+        return;
+    }
+
+    if let Some((parent_prop, is_org)) = active_nested_prop(stack) {
+        match parent_prop {
+            "author" | "creator" | "director" => {
+                if prop == "name" {
+                    let cleaned = clean_text(val);
+                    if !cleaned.is_empty() {
+                        let creator_type = if parent_prop == "director" {
+                            "director"
+                        } else {
+                            "author"
+                        };
+                        md.authors.push(MicrodataAuthor {
+                            name: cleaned,
+                            is_org,
+                            creator_type,
+                        });
+                    }
+                }
+            }
+            "publisher" => {
+                if prop == "name" && md.publisher.is_none() {
+                    let cleaned = clean_text(val);
+                    if !cleaned.is_empty() {
+                        md.publisher = Some(cleaned);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match prop.as_str() {
+        "name" => {
+            if md.name.is_none() {
+                let t = clean_text(val);
+                if !t.is_empty() {
+                    md.name = Some(t);
+                }
+            }
+        }
+        "headline" => {
+            if md.headline.is_none() {
+                let t = clean_text(val);
+                if !t.is_empty() {
+                    md.headline = Some(t);
+                }
+            }
+        }
+        "description" => {
+            if md.description.is_none() {
+                let t = clean_text(val);
+                if !t.is_empty() {
+                    md.description = Some(t);
+                }
+            }
+        }
+        "datepublished" => {
+            if md.date_published.is_none() {
+                md.date_published = normalize_date(val);
+            }
+        }
+        "uploaddate" => {
+            if md.upload_date.is_none() {
+                md.upload_date = normalize_date(val);
+            }
+        }
+        "datemodified" => {
+            if md.date_modified.is_none() {
+                md.date_modified = normalize_date(val);
+            }
+        }
+        "duration" => {
+            if md.duration.is_none() {
+                md.duration = normalize_duration(val);
+            }
+        }
+        "url" => {
+            if md.url.is_none() {
+                md.url = resolve_http_url(val, base);
+            }
+        }
+        "inlanguage" => {
+            if md.language.is_none() {
+                let t = clean_text(val);
+                if !t.is_empty() {
+                    md.language = Some(t);
+                }
+            }
+        }
+        "keywords" => {
+            if md.keywords.len() < MAX_KEYWORDS {
+                for part in val.split([',', ';']) {
+                    if md.keywords.len() >= MAX_KEYWORDS {
+                        break;
+                    }
+                    let t = clean_text(part);
+                    if !t.is_empty() {
+                        md.keywords.push(t);
+                    }
+                }
+            }
+        }
+        "author" | "creator" | "director" => {
+            let cleaned = clean_text(val);
+            let lower = cleaned.to_ascii_lowercase();
+            if !cleaned.is_empty()
+                && !lower.starts_with("http://")
+                && !lower.starts_with("https://")
+            {
+                md.authors.push(MicrodataAuthor {
+                    name: cleaned,
+                    is_org: false,
+                    creator_type: if prop == "director" {
+                        "director"
+                    } else {
+                        "author"
+                    },
+                });
+            }
+        }
+        "publisher" => {
+            if md.publisher.is_none() {
+                let t = clean_text(val);
+                if !t.is_empty() {
+                    md.publisher = Some(t);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn find_closing_raw_tag(html: &str, start: usize, tag_lower: &str) -> (usize, usize) {
     let bytes = html.as_bytes();
     let len = bytes.len();
@@ -1379,6 +1828,8 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
     let mut metas = Vec::new();
     let mut jsonld_blocks = Vec::new();
     let mut coins_titles = Vec::new();
+    let mut microdata = ScannedMicrodata::default();
+    let mut microdata_stack: Vec<MicrodataScope> = Vec::new();
     let mut canonical_url: Option<String> = None;
     let mut alt_links = Vec::new();
     let mut seen_alt_urls = HashSet::new();
@@ -1454,6 +1905,19 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
                 }
                 title_buf.clear();
             }
+            if !microdata_stack.is_empty() {
+                let close_lower = close_name.to_ascii_lowercase();
+                if let Some(idx) = microdata_stack
+                    .iter()
+                    .rposition(|s| s.tag_name == close_lower)
+                {
+                    if microdata_stack[idx].nested_same_tag > 0 {
+                        microdata_stack[idx].nested_same_tag -= 1;
+                    } else {
+                        microdata_stack.truncate(idx);
+                    }
+                }
+            }
             pos = next_pos;
             continue;
         }
@@ -1477,12 +1941,20 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
         }
         let tag_name = &html[name_start..p];
 
-        let wants_attrs = tag_name.eq_ignore_ascii_case("meta")
+        let is_microdata_container = tag_name.eq_ignore_ascii_case("span")
+            || tag_name.eq_ignore_ascii_case("div")
+            || tag_name.eq_ignore_ascii_case("section")
+            || tag_name.eq_ignore_ascii_case("article")
+            || tag_name.eq_ignore_ascii_case("main")
+            || tag_name.eq_ignore_ascii_case("body");
+
+        let wants_attrs = is_microdata_container
+            || tag_name.eq_ignore_ascii_case("meta")
             || tag_name.eq_ignore_ascii_case("link")
             || tag_name.eq_ignore_ascii_case("script")
-            || tag_name.eq_ignore_ascii_case("span")
             || tag_name.eq_ignore_ascii_case("base")
-            || tag_name.eq_ignore_ascii_case("html");
+            || tag_name.eq_ignore_ascii_case("html")
+            || tag_name.eq_ignore_ascii_case("time");
 
         let (next_pos, is_self_closing) = if wants_attrs {
             scan_tag_attrs(html, p, Some(&mut attrs))
@@ -1561,13 +2033,29 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
         }
 
         if tag_name.eq_ignore_ascii_case("meta") {
-            if metas.len() < MAX_META_TAGS
-                && let Some(content) = find_attr(&attrs, "content")
-            {
-                let key = find_attr(&attrs, "name")
-                    .or_else(|| find_attr(&attrs, "property"))
-                    .or_else(|| find_attr(&attrs, "itemprop"));
-                if let Some(k) = key {
+            if let Some(content) = find_attr(&attrs, "content") {
+                let itemprop = find_attr(&attrs, "itemprop");
+                if let Some(prop) = itemprop {
+                    record_microdata_prop(
+                        &mut microdata,
+                        &microdata_stack,
+                        prop,
+                        content,
+                        base_url.as_ref(),
+                    );
+                }
+                let explicit_key = find_attr(&attrs, "name").or_else(|| find_attr(&attrs, "property"));
+                // Avoid leaking nested microdata properties (e.g. inside itemprop="author") into flat metas.
+                let key = explicit_key.or_else(|| {
+                    if active_nested_prop(&microdata_stack).is_none() {
+                        itemprop
+                    } else {
+                        None
+                    }
+                });
+                if metas.len() < MAX_META_TAGS
+                    && let Some(k) = key
+                {
                     let kt = k.trim();
                     if !kt.is_empty() {
                         metas.push(MetaTag {
@@ -1583,6 +2071,23 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
         }
 
         if tag_name.eq_ignore_ascii_case("link") {
+            if let Some(prop) = find_attr(&attrs, "itemprop") {
+                let prop_trimmed = prop.trim();
+                let val = if prop_trimmed.eq_ignore_ascii_case("url") {
+                    find_attr(&attrs, "href").or_else(|| find_attr(&attrs, "content"))
+                } else {
+                    find_attr(&attrs, "content")
+                };
+                if let Some(v) = val {
+                    record_microdata_prop(
+                        &mut microdata,
+                        &microdata_stack,
+                        prop_trimmed,
+                        v,
+                        base_url.as_ref(),
+                    );
+                }
+            }
             if let Some(rel_attr) = find_attr(&attrs, "rel")
                 && let Some(href) = find_attr(&attrs, "href")
             {
@@ -1631,22 +2136,74 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
             continue;
         }
 
-        if tag_name.eq_ignore_ascii_case("span") {
-            if coins_titles.len() < MAX_COINS_BLOCKS
-                && let Some(class_attr) = find_attr(&attrs, "class")
-                && class_attr
-                    .split_ascii_whitespace()
-                    .any(|tok| tok.eq_ignore_ascii_case("z3988"))
-                && let Some(title_attr) = find_attr(&attrs, "title")
+        if tag_name.eq_ignore_ascii_case("time") {
+            if let Some(prop) = find_attr(&attrs, "itemprop")
+                && let Some(dt) = find_attr(&attrs, "datetime")
             {
-                let decoded = decode_html_entities(title_attr);
-                let t = decoded.trim();
-                if !t.is_empty() {
-                    coins_titles.push(t.to_owned());
-                }
+                record_microdata_prop(
+                    &mut microdata,
+                    &microdata_stack,
+                    prop,
+                    dt,
+                    base_url.as_ref(),
+                );
             }
             pos = next_pos;
             continue;
+        }
+
+        if tag_name.eq_ignore_ascii_case("span")
+            && coins_titles.len() < MAX_COINS_BLOCKS
+            && let Some(class_attr) = find_attr(&attrs, "class")
+            && class_attr
+                .split_ascii_whitespace()
+                .any(|tok| tok.eq_ignore_ascii_case("z3988"))
+            && let Some(title_attr) = find_attr(&attrs, "title")
+        {
+            let decoded = decode_html_entities(title_attr);
+            let t = decoded.trim();
+            if !t.is_empty() {
+                coins_titles.push(t.to_owned());
+            }
+        }
+
+        if is_microdata_container && !is_self_closing {
+            let tag_lower = tag_name.to_ascii_lowercase();
+            if has_attr(&attrs, "itemscope") {
+                let item_type = find_attr(&attrs, "itemtype").and_then(|raw| {
+                    raw.split_ascii_whitespace()
+                        .next()
+                        .map(normalize_schema_type)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
+                let parent_prop = find_attr(&attrs, "itemprop")
+                    .map(|p| p.trim().to_ascii_lowercase())
+                    .filter(|p| !p.is_empty());
+                if microdata_stack.is_empty()
+                    && parent_prop.is_none()
+                    && microdata.item_types.len() < 16
+                    && let Some(ref t) = item_type
+                    && !microdata.item_types.contains(t)
+                {
+                    microdata.item_types.push(t.clone());
+                }
+                if microdata_stack.len() < 16 {
+                    microdata_stack.push(MicrodataScope {
+                        tag_name: tag_lower,
+                        nested_same_tag: 0,
+                        item_type,
+                        parent_prop,
+                    });
+                }
+            } else if !microdata_stack.is_empty()
+                && let Some(scope) = microdata_stack
+                    .iter_mut()
+                    .rev()
+                    .find(|s| s.tag_name == tag_lower)
+            {
+                scope.nested_same_tag += 1;
+            }
         }
 
         pos = next_pos;
@@ -1656,6 +2213,7 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
         metas,
         jsonld_blocks,
         coins_titles,
+        microdata,
         canonical_url,
         alt_links,
         link_pdf_url,
@@ -2074,7 +2632,7 @@ fn extract_dublin_core(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRec
             "date.created" | "created" => rec.set_date(normalize_date(val), 2),
             "date.modified" | "modified" => rec.set_date(normalize_date(val), 1),
             "identifier" => {
-                classify_and_record_identifier(&mut rec, val, m.scheme.as_deref(), base);
+                classify_and_record_identifier(&mut rec, val, m.scheme.as_deref(), base, true);
             }
             "identifier.doi" => {
                 if rec.doi.is_none() {
@@ -2263,10 +2821,12 @@ fn schema_type_rank_and_zinc(types: &[&str], obj: &Map<String, Value>) -> Option
             "Report" => consider(88, "report"),
             "Dataset" => consider(88, "dataset"),
             "SoftwareSourceCode" | "SoftwareApplication" => consider(88, "computerProgram"),
+            "EncyclopediaArticle" => consider(88, "encyclopediaArticle"),
             "NewsArticle" | "ReportageNewsArticle" | "AnalysisNewsArticle" => {
                 consider(80, "newspaperArticle")
             }
             "BlogPosting" => consider(80, "blogPost"),
+            "VideoObject" | "Clip" | "Movie" | "TVEpisode" => consider(75, "videoRecording"),
             "Article" | "TechArticle" | "Review" => {
                 let scholarly_signals = obj.contains_key("pageStart")
                     || obj.contains_key("pageEnd")
@@ -2350,16 +2910,30 @@ fn extract_jsonld_creators(
     val: &Value,
     creator_type: &'static str,
     by_id: &HashMap<&str, &Map<String, Value>>,
+    prefer_single: bool,
     out: &mut Vec<CreatorEntry>,
 ) {
     match val {
         Value::Array(arr) => {
             for item in arr {
-                extract_jsonld_creators(item, creator_type, by_id, out);
+                extract_jsonld_creators(item, creator_type, by_id, prefer_single, out);
             }
         }
         Value::String(s) => {
-            if let Some(c) = parse_author_name(s, creator_type) {
+            let cleaned = clean_text(s);
+            let lower = cleaned.to_ascii_lowercase();
+            if cleaned.is_empty()
+                || lower.starts_with("http://")
+                || lower.starts_with("https://")
+            {
+                return;
+            }
+            if prefer_single {
+                out.push(CreatorEntry::Single {
+                    creator_type,
+                    name: cleaned,
+                });
+            } else if let Some(c) = parse_author_name(&cleaned, creator_type) {
                 out.push(c);
             }
         }
@@ -2368,21 +2942,11 @@ fn extract_jsonld_creators(
                 return;
             };
             let types = node_types(obj);
-            let is_org = types.iter().any(|t| {
-                matches!(
-                    *t,
-                    "Organization"
-                        | "Corporation"
-                        | "EducationalOrganization"
-                        | "ResearchOrganization"
-                        | "GovernmentOrganization"
-                        | "NewsMediaOrganization"
-                        | "NGO"
-                )
-            });
+            let is_org = types.iter().any(|t| is_schema_org_type(t));
             let given = obj.get("givenName").and_then(json_str_or_first);
             let family = obj.get("familyName").and_then(json_str_or_first);
             if !is_org
+                && !prefer_single
                 && let Some(fam) = family
             {
                 out.push(CreatorEntry::Person {
@@ -2397,7 +2961,7 @@ fn extract_jsonld_creators(
                 .or_else(|| obj.get("alternateName"))
                 .and_then(json_str_or_first)
             {
-                if is_org {
+                if is_org || prefer_single {
                     out.push(CreatorEntry::Single { creator_type, name });
                 } else if let Some(c) = parse_author_name(&name, creator_type) {
                     out.push(c);
@@ -2413,15 +2977,16 @@ fn extract_jsonld_identifiers(
     by_id: &HashMap<&str, &Map<String, Value>>,
     rec: &mut SourceRecord,
     base: Option<&ParsedUrl>,
+    record_url: bool,
 ) {
     match val {
         Value::Array(arr) => {
             for item in arr {
-                extract_jsonld_identifiers(item, by_id, rec, base);
+                extract_jsonld_identifiers(item, by_id, rec, base, record_url);
             }
         }
         Value::String(s) => {
-            classify_and_record_identifier(rec, s, None, base);
+            classify_and_record_identifier(rec, s, None, base, record_url);
         }
         Value::Object(_) => {
             let Some(obj) = resolve_node(val, by_id) else {
@@ -2432,14 +2997,66 @@ fn extract_jsonld_identifiers(
                 .or_else(|| obj.get("name"))
                 .and_then(Value::as_str);
             if let Some(value_str) = obj.get("value").and_then(json_str_or_first) {
-                classify_and_record_identifier(rec, &value_str, prop_id, base);
+                classify_and_record_identifier(rec, &value_str, prop_id, base, record_url);
             }
             if let Some(url_str) = obj.get("url").and_then(Value::as_str) {
-                classify_and_record_identifier(rec, url_str, prop_id, base);
+                classify_and_record_identifier(rec, url_str, prop_id, base, record_url);
             }
         }
         _ => {}
     }
+}
+
+fn has_wikidata_entity_ref(obj: &Map<String, Value>) -> bool {
+    for key in ["sameAs", "mainEntity"] {
+        if let Some(val) = obj.get(key) {
+            let found = match val {
+                Value::String(s) => s.to_ascii_lowercase().contains("wikidata.org/entity/"),
+                Value::Array(arr) => arr.iter().any(|v| {
+                    v.as_str()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("wikidata.org/entity/"))
+                }),
+                Value::Object(m) => m
+                    .get("@id")
+                    .or_else(|| m.get("url"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("wikidata.org/entity/")),
+                _ => false,
+            };
+            if found {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn looks_like_wikidata_short_description(
+    headline: &str,
+    name: &str,
+    html_title: Option<&str>,
+    og_title: Option<&str>,
+) -> bool {
+    let first_alpha_lower = headline
+        .chars()
+        .find(|c| c.is_alphabetic())
+        .is_some_and(|c| c.is_lowercase());
+    if !first_alpha_lower {
+        return false;
+    }
+    let name_lower = name.trim().to_ascii_lowercase();
+    if name_lower.is_empty() || name_lower == headline.trim().to_ascii_lowercase() {
+        return false;
+    }
+    let title_matches = |t: &str| {
+        let tl = t.trim().to_ascii_lowercase();
+        tl == name_lower
+            || tl.starts_with(&format!("{name_lower} - "))
+            || tl.starts_with(&format!("{name_lower} \u{2013} "))
+            || tl.starts_with(&format!("{name_lower} \u{2014} "))
+            || tl.starts_with(&format!("{name_lower} | "))
+    };
+    html_title.is_some_and(title_matches) || og_title.is_some_and(title_matches)
 }
 
 fn walk_jsonld_is_part_of(
@@ -2530,7 +3147,14 @@ fn walk_jsonld_is_part_of(
     }
 }
 
-fn extract_jsonld(blocks: &[String], base: Option<&ParsedUrl>) -> SourceRecord {
+fn extract_jsonld(
+    blocks: &[String],
+    base: Option<&ParsedUrl>,
+    is_wikipedia: bool,
+    is_youtube: bool,
+    html_title: Option<&str>,
+    og_title: Option<&str>,
+) -> SourceRecord {
     let mut rec = SourceRecord::new("json-ld");
     let parsed_values: Vec<Value> = blocks.iter().filter_map(|b| parse_jsonld_block(b)).collect();
     if parsed_values.is_empty() {
@@ -2559,40 +3183,113 @@ fn extract_jsonld(blocks: &[String], base: Option<&ParsedUrl>) -> SourceRecord {
         }
     }
 
-    let Some((_, item_type, obj)) = best else {
+    let Some((_, raw_item_type, obj)) = best else {
         return rec;
     };
 
+    let item_type = if is_wikipedia && matches!(raw_item_type, "magazineArticle" | "webpage") {
+        "encyclopediaArticle"
+    } else {
+        raw_item_type
+    };
     rec.item_type = Some(item_type);
 
-    // Title
-    rec.title = obj
-        .get("headline")
-        .and_then(json_str_or_first)
-        .or_else(|| obj.get("name").and_then(json_str_or_first));
+    // Title: Wikipedia's JSON-LD puts the real article title in `name` and a short
+    // lowercase Wikidata description in `headline`.
+    let name_val = obj.get("name").and_then(json_str_or_first);
+    let headline_val = obj.get("headline").and_then(json_str_or_first);
+    let prefer_name = is_wikipedia
+        || has_wikidata_entity_ref(obj)
+        || matches!(
+            (headline_val.as_deref(), name_val.as_deref()),
+            (Some(hl), Some(nm))
+                if looks_like_wikidata_short_description(hl, nm, html_title, og_title)
+        );
+    if prefer_name {
+        rec.title = name_val
+            .clone()
+            .or_else(|| headline_val.clone())
+            .map(|t| {
+                if is_wikipedia {
+                    strip_wikipedia_title_suffix(&t)
+                } else {
+                    t
+                }
+            });
+        if let (Some(hl), Some(nm)) = (&headline_val, &name_val)
+            && !hl.eq_ignore_ascii_case(nm)
+        {
+            rec.set_abstract(Some(hl.clone()), 1);
+        }
+    } else {
+        rec.title = headline_val.or(name_val);
+    }
 
-    // Creators (author, then creator if author empty, plus editor)
+    // Creators (on videoRecording, schema.json's primary creatorType is "creator" + optional "director")
+    let primary_creator_type = if item_type == "videoRecording" {
+        "creator"
+    } else {
+        "author"
+    };
+    let prefer_single_creator = is_youtube && item_type == "videoRecording";
     if let Some(a) = obj.get("author") {
-        extract_jsonld_creators(a, "author", &by_id, &mut rec.creators);
+        extract_jsonld_creators(
+            a,
+            primary_creator_type,
+            &by_id,
+            prefer_single_creator,
+            &mut rec.creators,
+        );
     }
     if rec.creators.is_empty()
         && let Some(c) = obj.get("creator")
     {
-        extract_jsonld_creators(c, "author", &by_id, &mut rec.creators);
+        extract_jsonld_creators(
+            c,
+            primary_creator_type,
+            &by_id,
+            prefer_single_creator,
+            &mut rec.creators,
+        );
+    }
+    if item_type == "videoRecording"
+        && let Some(dir) = obj.get("director")
+    {
+        extract_jsonld_creators(dir, "director", &by_id, false, &mut rec.creators);
     }
     if let Some(e) = obj.get("editor") {
-        extract_jsonld_creators(e, "editor", &by_id, &mut rec.creators);
+        extract_jsonld_creators(e, "editor", &by_id, false, &mut rec.creators);
     }
 
-    // Date
-    if let Some(d) = obj.get("datePublished").and_then(json_str_or_first) {
-        rec.set_date(normalize_date(&d), 3);
+    // Date (on Wikipedia, prefer revision dateModified over page-creation datePublished)
+    if is_wikipedia {
+        if let Some(d) = obj.get("dateModified").and_then(json_str_or_first) {
+            rec.set_date(normalize_date(&d), 5);
+        }
+        if let Some(d) = obj.get("datePublished").and_then(json_str_or_first) {
+            rec.set_date(normalize_date(&d), 4);
+        }
+        if let Some(d) = obj.get("dateCreated").and_then(json_str_or_first) {
+            rec.set_date(normalize_date(&d), 2);
+        }
+    } else {
+        if let Some(d) = obj.get("datePublished").and_then(json_str_or_first) {
+            rec.set_date(normalize_date(&d), 4);
+        }
+        if let Some(d) = obj.get("uploadDate").and_then(json_str_or_first) {
+            rec.set_date(normalize_date(&d), 3);
+        }
+        if let Some(d) = obj.get("dateCreated").and_then(json_str_or_first) {
+            rec.set_date(normalize_date(&d), 2);
+        }
+        if let Some(d) = obj.get("dateModified").and_then(json_str_or_first) {
+            rec.set_date(normalize_date(&d), 1);
+        }
     }
-    if let Some(d) = obj.get("dateCreated").and_then(json_str_or_first) {
-        rec.set_date(normalize_date(&d), 2);
-    }
-    if let Some(d) = obj.get("dateModified").and_then(json_str_or_first) {
-        rec.set_date(normalize_date(&d), 1);
+
+    // VideoObject duration -> runningTime
+    if let Some(dur) = obj.get("duration").and_then(json_str_or_first) {
+        rec.running_time = normalize_duration(&dur);
     }
 
     // Pages / volume / issue
@@ -2653,13 +3350,14 @@ fn extract_jsonld(blocks: &[String], base: Option<&ParsedUrl>) -> SourceRecord {
 
     // Identifiers: identifier, sameAs, @id, isbn, issn
     if let Some(id_val) = obj.get("identifier") {
-        extract_jsonld_identifiers(id_val, &by_id, &mut rec, base);
+        extract_jsonld_identifiers(id_val, &by_id, &mut rec, base, true);
     }
     if let Some(same_as) = obj.get("sameAs") {
-        extract_jsonld_identifiers(same_as, &by_id, &mut rec, base);
+        // sameAs may hold a DOI URL (extract IDs), but should not hijack rec.url (e.g. Wikidata URI).
+        extract_jsonld_identifiers(same_as, &by_id, &mut rec, base, false);
     }
     if let Some(at_id) = obj.get("@id").and_then(Value::as_str) {
-        classify_and_record_identifier(&mut rec, at_id, None, base);
+        classify_and_record_identifier(&mut rec, at_id, None, base, true);
     }
     if let Some(isbn_val) = obj.get("isbn") {
         match isbn_val {
@@ -2681,12 +3379,12 @@ fn extract_jsonld(blocks: &[String], base: Option<&ParsedUrl>) -> SourceRecord {
         rec.issn = normalize_issn(&s);
     }
 
-    // Abstract / description
+    // Abstract / description (priority 3 > 2 > Wikidata headline fallback 1)
     if let Some(abs) = obj.get("abstract").and_then(json_str_or_first) {
-        rec.set_abstract(Some(abs), 2);
+        rec.set_abstract(Some(abs), 3);
     }
     if let Some(desc) = obj.get("description").and_then(json_str_or_first) {
-        rec.set_abstract(Some(desc), 1);
+        rec.set_abstract(Some(desc), 2);
     }
 
     // Language
@@ -2772,6 +3470,103 @@ fn extract_jsonld(blocks: &[String], base: Option<&ParsedUrl>) -> SourceRecord {
 }
 
 // ============================================================================
+// Schema.org Microdata Extractor
+// ============================================================================
+
+fn extract_microdata(md: &ScannedMicrodata, is_youtube: bool) -> SourceRecord {
+    let mut rec = SourceRecord::new("microdata");
+
+    let mut best_type: Option<(u8, &'static str)> = None;
+    for t in &md.item_types {
+        let candidate = match t.as_str() {
+            "ScholarlyArticle" | "MedicalScholarlyArticle" => Some((100, "journalArticle")),
+            "Thesis" => Some((95, "thesis")),
+            "Chapter" => Some((92, "bookSection")),
+            "Book" => Some((90, "book")),
+            "Report" => Some((88, "report")),
+            "Dataset" => Some((88, "dataset")),
+            "SoftwareSourceCode" | "SoftwareApplication" => Some((88, "computerProgram")),
+            "EncyclopediaArticle" => Some((88, "encyclopediaArticle")),
+            "NewsArticle" | "ReportageNewsArticle" | "AnalysisNewsArticle" => {
+                Some((80, "newspaperArticle"))
+            }
+            "BlogPosting" => Some((80, "blogPost")),
+            "VideoObject" | "Clip" | "Movie" | "TVEpisode" => Some((75, "videoRecording")),
+            "Article" | "TechArticle" | "Review" => Some((70, "magazineArticle")),
+            "WebPage" | "ItemPage" | "AboutPage" | "CollectionPage" | "ProfilePage" => {
+                Some((30, "webpage"))
+            }
+            _ => None,
+        };
+        if let Some((rank, ztype)) = candidate
+            && best_type.is_none_or(|(br, _)| rank > br)
+        {
+            best_type = Some((rank, ztype));
+        }
+    }
+    rec.item_type = best_type.map(|(_, zt)| zt);
+    if rec.item_type.is_none() && (md.upload_date.is_some() || md.duration.is_some()) {
+        rec.item_type = Some("videoRecording");
+    }
+
+    let is_video = rec.item_type == Some("videoRecording") || is_youtube;
+
+    rec.title = md.name.clone().or_else(|| md.headline.clone());
+    if let Some(ref d) = md.date_published {
+        rec.set_date(Some(d.clone()), 4);
+    }
+    if let Some(ref d) = md.upload_date {
+        rec.set_date(Some(d.clone()), 3);
+    }
+    if let Some(ref d) = md.date_modified {
+        rec.set_date(Some(d.clone()), 1);
+    }
+    if let Some(ref desc) = md.description {
+        rec.set_abstract(Some(desc.clone()), 1);
+    }
+    if let Some(ref dur) = md.duration {
+        rec.running_time = Some(dur.clone());
+    }
+    if let Some(ref u) = md.url {
+        rec.url = Some(u.clone());
+    }
+    if let Some(ref lang) = md.language {
+        rec.language = Some(lang.clone());
+    }
+    if let Some(ref pub_name) = md.publisher {
+        rec.publisher = Some(pub_name.clone());
+    }
+    for kw in &md.keywords {
+        rec.push_keyword(kw);
+    }
+
+    let mut seen_creators = HashSet::new();
+    for a in &md.authors {
+        let creator_type = if is_video && a.creator_type == "author" {
+            "creator"
+        } else {
+            a.creator_type
+        };
+        let entry = if a.is_org || is_youtube {
+            CreatorEntry::Single {
+                creator_type,
+                name: a.name.clone(),
+            }
+        } else {
+            match parse_author_name(&a.name, creator_type) {
+                Some(c) => c,
+                None => continue,
+            }
+        };
+        if seen_creators.insert(entry.normalized_key()) {
+            rec.creators.push(entry);
+        }
+    }
+
+    rec
+}
+
+// ============================================================================
 // COinS (OpenURL 1.0 / 0.1) Extractor
 // ============================================================================
 
@@ -2813,9 +3608,19 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn extract_coins(coins_titles: &[String], base: Option<&ParsedUrl>) -> SourceRecord {
+fn extract_coins(
+    coins_titles: &[String],
+    base: Option<&ParsedUrl>,
+    is_wikipedia: bool,
+) -> SourceRecord {
     let mut rec = SourceRecord::new("coins");
-    // Use the first non-empty COinS ContextObject that yields metadata.
+    // Multiple COinS spans on a page indicate a list of cited references/footnotes
+    // rather than metadata for the page itself; Wikipedia COinS spans are always
+    // footnote citations inside the References section.
+    if is_wikipedia || coins_titles.len() != 1 {
+        return rec;
+    }
+    // Use the single COinS ContextObject if it yields metadata.
     for raw in coins_titles {
         let mut candidate = SourceRecord::new("coins");
         let mut aulast: Option<String> = None;
@@ -2851,7 +3656,7 @@ fn extract_coins(coins_titles: &[String], base: Option<&ParsedUrl>) -> SourceRec
                 continue;
             }
             if k == "rft_id" || k == "id" {
-                classify_and_record_identifier(&mut candidate, &v, None, base);
+                classify_and_record_identifier(&mut candidate, &v, None, base, true);
                 continue;
             }
 
@@ -3077,7 +3882,11 @@ fn extract_coins(coins_titles: &[String], base: Option<&ParsedUrl>) -> SourceRec
 // OpenGraph & Standard HTML Fallback Extractors
 // ============================================================================
 
-fn extract_opengraph(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRecord {
+fn extract_opengraph(
+    metas: &[MetaTag],
+    base: Option<&ParsedUrl>,
+    is_wikipedia: bool,
+) -> SourceRecord {
     let mut rec = SourceRecord::new("opengraph");
     let mut og_title: Option<String> = None;
     let mut twitter_title: Option<String> = None;
@@ -3135,11 +3944,15 @@ fn extract_opengraph(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRecor
             "og:type" => {
                 if rec.item_type.is_none() {
                     let lower = val.to_ascii_lowercase();
-                    rec.item_type = match lower.as_str() {
-                        "book" | "books.book" => Some("book"),
-                        "article" => Some("blogPost"),
-                        "website" => Some("webpage"),
-                        _ => None,
+                    rec.item_type = if lower == "video" || lower.starts_with("video.") {
+                        Some("videoRecording")
+                    } else {
+                        match lower.as_str() {
+                            "book" | "books.book" => Some("book"),
+                            "article" => Some("blogPost"),
+                            "website" => Some("webpage"),
+                            _ => None,
+                        }
                     };
                 }
             }
@@ -3156,7 +3969,7 @@ fn extract_opengraph(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRecor
                     }
                 }
             }
-            "article:published_time" | "og:published_time" => {
+            "article:published_time" | "og:published_time" | "video:release_date" => {
                 rec.set_date(normalize_date(val), 3);
             }
             "book:release_date" => {
@@ -3165,12 +3978,17 @@ fn extract_opengraph(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRecor
             "article:modified_time" => {
                 rec.set_date(normalize_date(val), 1);
             }
+            "video:duration" | "og:video:duration" => {
+                if rec.running_time.is_none() {
+                    rec.running_time = normalize_duration(val);
+                }
+            }
             "article:author" | "book:author" => {
                 if let Some(c) = parse_author_name(val, "author") {
                     rec.creators.push(c);
                 }
             }
-            "article:tag" | "book:tag" => {
+            "article:tag" | "book:tag" | "video:tag" => {
                 rec.push_keywords_delimited(val);
             }
             "book:isbn" => {
@@ -3180,7 +3998,13 @@ fn extract_opengraph(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRecor
         }
     }
 
-    rec.title = og_title.or(twitter_title);
+    rec.title = og_title.or(twitter_title).map(|t| {
+        if is_wikipedia {
+            strip_wikipedia_title_suffix(&t)
+        } else {
+            t
+        }
+    });
     if let Some(d) = og_desc.or(twitter_desc) {
         rec.set_abstract(Some(d), 1);
     }
@@ -3188,7 +4012,11 @@ fn extract_opengraph(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRecor
     rec
 }
 
-fn extract_html_fallbacks(scanned: &ScannedHtml) -> SourceRecord {
+fn extract_html_fallbacks(
+    scanned: &ScannedHtml,
+    is_wikipedia: bool,
+    is_youtube: bool,
+) -> SourceRecord {
     let mut rec = SourceRecord::new("html");
 
     for m in &scanned.metas {
@@ -3226,7 +4054,15 @@ fn extract_html_fallbacks(scanned: &ScannedHtml) -> SourceRecord {
     }
 
     if rec.title.is_none() {
-        rec.title = scanned.html_title.clone();
+        rec.title = scanned.html_title.as_deref().map(|t| {
+            if is_wikipedia {
+                strip_wikipedia_title_suffix(t)
+            } else if is_youtube {
+                strip_youtube_title_suffix(t)
+            } else {
+                t.to_owned()
+            }
+        });
     }
     if rec.language.is_none() {
         rec.language = scanned.html_lang.clone();
@@ -3284,7 +4120,12 @@ fn merge_pages(records: &[SourceRecord]) -> Option<String> {
     }
 }
 
-fn pick_item_type(records: &[SourceRecord], identifiers: &ExtractedIdentifiers) -> &'static str {
+fn pick_item_type(
+    records: &[SourceRecord],
+    identifiers: &ExtractedIdentifiers,
+    is_wikipedia_article: bool,
+    is_youtube_video: bool,
+) -> &'static str {
     // Prefer any specific bibliographic type over generic "webpage".
     for r in records {
         if let Some(t) = r.item_type
@@ -3292,6 +4133,12 @@ fn pick_item_type(records: &[SourceRecord], identifiers: &ExtractedIdentifiers) 
         {
             return t;
         }
+    }
+    if is_wikipedia_article {
+        return "encyclopediaArticle";
+    }
+    if is_youtube_video {
+        return "videoRecording";
     }
     if identifiers.arxiv_id.is_some()
         && pick_first(records, |r| r.publication_title.as_deref()).is_none()
@@ -3317,22 +4164,46 @@ fn insert_non_empty(map: &mut Map<String, Value>, key: &str, value: Option<Strin
 
 /// Extract clean-room bibliographic metadata from raw HTML and its page URL.
 ///
-/// Combines Highwire/Google Scholar/BEPress, PRISM, Schema.org JSON-LD, COinS,
+/// Combines Highwire/Google Scholar/BEPress, PRISM, Schema.org JSON-LD & Microdata, COinS,
 /// Dublin Core, OpenGraph, and standard HTML fallbacks in priority order, producing
 /// a Zinc-compatible item JSON object along with normalized identifiers, PDF URL,
 /// canonical URL, and alternate BibTeX/RIS/CSL-JSON links.
 pub fn extract_html_metadata(html: &str, page_url: &str) -> ExtractedPageMetadata {
     let scanned = scan_html(html, page_url);
     let base = scanned.base_url.as_ref();
+    let parsed_page = ParsedUrl::parse(page_url).ok();
+    let parsed_canonical = scanned
+        .canonical_url
+        .as_deref()
+        .and_then(|u| ParsedUrl::parse(u).ok());
+    let is_wikipedia =
+        is_wikipedia_host_url(parsed_page.as_ref()) || is_wikipedia_host_url(parsed_canonical.as_ref());
+    let is_wikipedia_article = is_wikipedia_article_url(parsed_page.as_ref())
+        || is_wikipedia_article_url(parsed_canonical.as_ref());
+    let is_youtube =
+        is_youtube_host_url(parsed_page.as_ref()) || is_youtube_host_url(parsed_canonical.as_ref());
+    let is_youtube_video =
+        is_youtube_watch_url(parsed_page.as_ref()) || is_youtube_watch_url(parsed_canonical.as_ref());
+
+    let opengraph = extract_opengraph(&scanned.metas, base, is_wikipedia);
+    let jsonld = extract_jsonld(
+        &scanned.jsonld_blocks,
+        base,
+        is_wikipedia,
+        is_youtube,
+        scanned.html_title.as_deref(),
+        opengraph.title.as_deref(),
+    );
 
     let records = [
         extract_highwire(&scanned.metas, base),
         extract_prism(&scanned.metas, base),
-        extract_jsonld(&scanned.jsonld_blocks, base),
-        extract_coins(&scanned.coins_titles, base),
+        jsonld,
+        extract_microdata(&scanned.microdata, is_youtube),
+        extract_coins(&scanned.coins_titles, base, is_wikipedia),
         extract_dublin_core(&scanned.metas, base),
-        extract_opengraph(&scanned.metas, base),
-        extract_html_fallbacks(&scanned),
+        opengraph,
+        extract_html_fallbacks(&scanned, is_wikipedia, is_youtube),
     ];
 
     let sources: Vec<String> = records
@@ -3371,12 +4242,23 @@ pub fn extract_html_metadata(html: &str, page_url: &str) -> ExtractedPageMetadat
         extract_ids_from_url(page_url, &mut identifiers);
     }
 
-    let item_type = pick_item_type(&records, &identifiers);
+    let item_type = pick_item_type(&records, &identifiers, is_wikipedia_article, is_youtube_video);
     let title = pick_first(&records, |r| r.title.as_deref()).map(str::to_owned);
     let creators: Vec<Value> = records
         .iter()
         .find(|r| !r.creators.is_empty())
-        .map(|r| r.creators.iter().map(CreatorEntry::to_json).collect())
+        .map(|r| {
+            r.creators
+                .iter()
+                .map(|c| {
+                    if item_type == "videoRecording" {
+                        c.with_video_creator_type().to_json()
+                    } else {
+                        c.to_json()
+                    }
+                })
+                .collect()
+        })
         .unwrap_or_default();
     let date = pick_first(&records, |r| r.date.as_deref()).map(str::to_owned);
     let publication_title =
@@ -3394,6 +4276,7 @@ pub fn extract_html_metadata(html: &str, page_url: &str) -> ExtractedPageMetadat
     let language = pick_first(&records, |r| r.language.as_deref()).map(str::to_owned);
     let publisher = pick_first(&records, |r| r.publisher.as_deref()).map(str::to_owned);
     let place = pick_first(&records, |r| r.place.as_deref()).map(str::to_owned);
+    let running_time = pick_first(&records, |r| r.running_time.as_deref()).map(str::to_owned);
     let pdf_url = pick_first(&records, |r| r.pdf_url.as_deref()).map(str::to_owned);
 
     // Item URL prefers explicit metadata URL, then canonical URL, then page_url.
@@ -3503,6 +4386,21 @@ pub fn extract_html_metadata(html: &str, page_url: &str) -> ExtractedPageMetadat
             );
             insert_non_empty(&mut item, "publicationTitle", publication_title);
         }
+        "encyclopediaArticle" => {
+            let enc_title = publication_title
+                .clone()
+                .or_else(|| is_wikipedia.then(|| "Wikipedia".to_owned()));
+            insert_non_empty(&mut item, "encyclopediaTitle", enc_title);
+        }
+        "videoRecording" => {
+            insert_non_empty(&mut item, "runningTime", running_time);
+            let site = publication_title
+                .clone()
+                .or_else(|| is_youtube.then(|| "YouTube".to_owned()));
+            insert_non_empty(&mut item, "websiteTitle", site.clone());
+            insert_non_empty(&mut item, "libraryCatalog", site);
+            insert_non_empty(&mut item, "studio", publisher.clone());
+        }
         _ => {
             insert_non_empty(&mut item, "publicationTitle", publication_title);
             insert_non_empty(&mut item, "journalAbbreviation", journal_abbrev);
@@ -3564,6 +4462,11 @@ pub fn merge_enriched_with_html(
         "date",
         "publicationTitle",
         "journalAbbreviation",
+        "encyclopediaTitle",
+        "websiteTitle",
+        "libraryCatalog",
+        "studio",
+        "runningTime",
         "bookTitle",
         "proceedingsTitle",
         "university",
@@ -3914,6 +4817,7 @@ mod tests {
 
     #[test]
     fn wikipedia_coins_openurl_extraction() {
+        // Single-COinS library/repository record still extracts OpenURL metadata cleanly.
         let html = r#"<!doctype html>
 <html>
 <head><title>Citation Example</title></head>
@@ -3922,7 +4826,7 @@ mod tests {
 </body>
 </html>"#;
 
-        let res = extract_html_metadata(html, "https://en.wikipedia.org/wiki/Dropout");
+        let res = extract_html_metadata(html, "https://repository.example.org/record/dropout");
         assert_eq!(res.item["itemType"], "journalArticle");
         assert_eq!(
             res.item["title"],
@@ -4186,6 +5090,283 @@ mod tests {
     }
 
     #[test]
+    fn wikipedia_article_ignores_footnote_coins_and_prefers_name_over_wikidata_headline() {
+        let html = r#"<!doctype html>
+<html lang="en">
+<head>
+  <title>Rust (programming language) - Wikipedia</title>
+  <link rel="canonical" href="https://en.wikipedia.org/wiki/Rust_(programming_language)" />
+  <meta property="og:title" content="Rust (programming language) - Wikipedia" />
+  <meta property="og:type" content="website" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Article",
+    "name": "Rust (programming language)",
+    "url": "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+    "sameAs": "http://www.wikidata.org/entity/Q575650",
+    "mainEntity": "http://www.wikidata.org/entity/Q575650",
+    "author": {
+      "@type": "Organization",
+      "name": "Contributors to Wikimedia projects"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "Wikimedia Foundation, Inc."
+    },
+    "datePublished": "2010-07-08T17:19:53Z",
+    "dateModified": "2026-04-01T12:34:56Z",
+    "headline": "memory-safe programming language without garbage collection"
+  }
+  </script>
+</head>
+<body>
+  <ol class="references">
+    <li>
+      <span class="Z3988" title="ctx_ver=Z39.88-2004&amp;rft_val_fmt=info%3Aofi%2Ffmt%3Akev%3Amtx%3Ajournal&amp;rft.genre=article&amp;rft.jtitle=Communications+of+the+ACM&amp;rft.atitle=Safe+Systems+Programming+in+Rust&amp;rft.aulast=Jung&amp;rft.aufirst=Ralf&amp;rft.date=2021&amp;rft.volume=64&amp;rft.issue=4&amp;rft.spage=144&amp;rft.epage=152&amp;rft_id=info%3Adoi%2F10.1145%2F3418295"></span>
+    </li>
+    <li>
+      <span class="Z3988" title="ctx_ver=Z39.88-2004&amp;rft_val_fmt=info%3Aofi%2Ffmt%3Akev%3Amtx%3Abook&amp;rft.genre=book&amp;rft.btitle=The+Rust+Programming+Language&amp;rft.aulast=Klabnik&amp;rft.aufirst=Steve&amp;rft.date=2018&amp;rft.isbn=978-1-59327-828-1"></span>
+    </li>
+  </ol>
+</body>
+</html>"#;
+
+        let res = extract_html_metadata(
+            html,
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+        );
+        assert_eq!(res.item["itemType"], "encyclopediaArticle");
+        assert_eq!(res.item["title"], "Rust (programming language)");
+        assert_eq!(res.item["encyclopediaTitle"], "Wikipedia");
+        assert_eq!(res.item["date"], "2026-04-01");
+        assert_eq!(
+            res.item["url"],
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        assert_eq!(res.item["publisher"], "Wikimedia Foundation, Inc.");
+        assert_eq!(res.item["language"], "en");
+        assert_eq!(
+            res.item["abstractNote"],
+            "memory-safe programming language without garbage collection"
+        );
+        let creators = res.item["creators"].as_array().unwrap();
+        assert_eq!(creators.len(), 1);
+        assert_eq!(creators[0]["creatorType"], "author");
+        assert_eq!(creators[0]["name"], "Contributors to Wikimedia projects");
+
+        // Must NOT be polluted by footnote COinS spans!
+        assert!(res.item.get("DOI").is_none());
+        assert!(res.item.get("ISBN").is_none());
+        assert!(res.item.get("volume").is_none());
+        assert!(res.item.get("pages").is_none());
+        assert!(res.item.get("publicationTitle").is_none());
+        assert!(res.identifiers.doi.is_none());
+        assert!(res.identifiers.isbns.is_empty());
+        assert!(!res.sources.iter().any(|s| s == "coins"));
+    }
+
+    #[test]
+    fn wikipedia_title_fallback_and_multi_coins_non_wikipedia_and_wikidata_heuristic() {
+        // 1. Wikipedia article without JSON-LD and even a single footnote COinS span.
+        let wiki_stub = r#"<!doctype html>
+<html lang="en">
+<head><title>Quantum mechanics - Wikipedia</title></head>
+<body>
+  <span class="Z3988" title="ctx_ver=Z39.88-2004&amp;rft.genre=article&amp;rft.atitle=Cited+Paper&amp;rft.jtitle=Phys+Rev&amp;rft_id=info%3Adoi%2F10.1103%2FPhysRev.47.777"></span>
+</body>
+</html>"#;
+        let stub_res =
+            extract_html_metadata(wiki_stub, "https://en.wikipedia.org/wiki/Quantum_mechanics");
+        assert_eq!(stub_res.item["itemType"], "encyclopediaArticle");
+        assert_eq!(stub_res.item["title"], "Quantum mechanics");
+        assert_eq!(stub_res.item["encyclopediaTitle"], "Wikipedia");
+        assert!(stub_res.item.get("DOI").is_none());
+        assert!(stub_res.identifiers.doi.is_none());
+
+        // 2. Non-Wikipedia page with multiple COinS spans (bibliography/reading list):
+        // footnote COinS must not overwrite the page's own metadata.
+        let bib_page = r#"<!doctype html>
+<html>
+<head>
+  <title>Reading List on Type Systems</title>
+  <meta property="og:type" content="article" />
+  <meta property="og:title" content="Reading List on Type Systems" />
+</head>
+<body>
+  <span class="Z3988" title="ctx_ver=Z39.88-2004&amp;rft.genre=book&amp;rft.btitle=Types+and+Programming+Languages&amp;rft.aulast=Pierce"></span>
+  <span class="Z3988" title="ctx_ver=Z39.88-2004&amp;rft.genre=article&amp;rft.atitle=Principal+Type-Schemes&amp;rft.aulast=Damas"></span>
+</body>
+</html>"#;
+        let bib_res = extract_html_metadata(bib_page, "https://blog.example.org/type-systems");
+        assert_eq!(bib_res.item["itemType"], "blogPost");
+        assert_eq!(bib_res.item["title"], "Reading List on Type Systems");
+        assert!(bib_res.item.get("creators").is_none());
+        assert!(!bib_res.sources.iter().any(|s| s == "coins"));
+
+        // 3. Non-Wikipedia page whose JSON-LD has a lowercase Wikidata-style short description
+        // in `headline` while `name` matches `<title>`: prefers `name`.
+        let wd_mirror = r#"<!doctype html>
+<html>
+<head>
+  <title>Ada Lovelace - Encyc</title>
+  <script type="application/ld+json">
+  {
+    "@type": "Article",
+    "name": "Ada Lovelace",
+    "headline": "19th-century English mathematician and writer",
+    "datePublished": "2020-05-01"
+  }
+  </script>
+</head>
+</html>"#;
+        let wd_res = extract_html_metadata(wd_mirror, "https://encyc.example.org/Ada_Lovelace");
+        assert_eq!(wd_res.item["title"], "Ada Lovelace");
+        assert_eq!(wd_res.item["date"], "2020-05-01");
+    }
+
+    #[test]
+    fn youtube_watch_page_videoobject_microdata_extraction() {
+        let html = r#"<!doctype html>
+<html lang="en">
+<head>
+  <title>Crust of Rust: Lifetime Annotations - YouTube</title>
+  <link rel="canonical" href="https://www.youtube.com/watch?v=rAl-9HwD858">
+  <meta name="description" content="Short meta description.">
+  <meta name="keywords" content="rust, lifetimes, programming">
+  <meta property="og:site_name" content="YouTube">
+  <meta property="og:url" content="https://www.youtube.com/watch?v=rAl-9HwD858">
+  <meta property="og:title" content="Crust of Rust: Lifetime Annotations">
+  <meta property="og:type" content="video.other">
+</head>
+<body>
+  <div itemscope itemtype="http://schema.org/BreadcrumbList">
+    <meta itemprop="name" content="Ignored Nav Name">
+  </div>
+  <div id="watch7-content" class="watch-main-col" itemscope itemid="" itemtype="http://schema.org/VideoObject">
+    <link itemprop="url" href="https://www.youtube.com/watch?v=rAl-9HwD858">
+    <div class="inner-wrapper">
+      <span itemprop="author" itemscope itemtype="http://schema.org/Person">
+        <link itemprop="url" href="http://www.youtube.com/@jonhoo">
+        <link itemprop="name" content="Jon Gjengset">
+      </span>
+    </div>
+    <meta itemprop="name" content="Crust of Rust: Lifetime Annotations">
+    <meta itemprop="description" content="A deep dive into Rust lifetimes with practical examples.">
+    <meta itemprop="duration" content="PT1H34M12S">
+    <meta itemprop="datePublished" content="2020-03-14T18:00:00-07:00">
+    <meta itemprop="uploadDate" content="2020-03-14T18:00:00-07:00">
+    <meta itemprop="genre" content="Science &amp; Technology">
+  </div>
+</body>
+</html>"#;
+
+        let res = extract_html_metadata(html, "https://www.youtube.com/watch?v=rAl-9HwD858");
+        assert_eq!(res.item["itemType"], "videoRecording");
+        assert_eq!(res.item["title"], "Crust of Rust: Lifetime Annotations");
+        assert_eq!(res.item["date"], "2020-03-14");
+        assert_eq!(res.item["runningTime"], "1:34:12");
+        assert_eq!(res.item["websiteTitle"], "YouTube");
+        assert_eq!(res.item["libraryCatalog"], "YouTube");
+        assert_eq!(
+            res.item["url"],
+            "https://www.youtube.com/watch?v=rAl-9HwD858"
+        );
+        assert_eq!(
+            res.item["abstractNote"],
+            "A deep dive into Rust lifetimes with practical examples."
+        );
+        assert_eq!(res.item["language"], "en");
+        let creators = res.item["creators"].as_array().unwrap();
+        assert_eq!(creators.len(), 1);
+        assert_eq!(creators[0]["creatorType"], "creator");
+        assert_eq!(creators[0]["name"], "Jon Gjengset");
+    }
+
+    #[test]
+    fn jsonld_videoobject_youtu_be_and_embedded_video_in_news_article() {
+        // 1. General JSON-LD VideoObject page
+        let jsonld_video = r#"<!doctype html>
+<html>
+<head>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "VideoObject",
+    "name": "Memory Safety Without Garbage Collection",
+    "author": { "@type": "Person", "name": "Jane Doe" },
+    "director": { "@type": "Person", "name": "Alan Smithee" },
+    "uploadDate": "2025-09-20T10:15:00Z",
+    "duration": "PT12M5S",
+    "description": "Keynote talk on ownership and borrowing."
+  }
+  </script>
+</head>
+</html>"#;
+        let vid = extract_html_metadata(jsonld_video, "https://talks.example.org/rust-keynote");
+        assert_eq!(vid.item["itemType"], "videoRecording");
+        assert_eq!(vid.item["title"], "Memory Safety Without Garbage Collection");
+        assert_eq!(vid.item["date"], "2025-09-20");
+        assert_eq!(vid.item["runningTime"], "12:05");
+        assert_eq!(
+            vid.item["abstractNote"],
+            "Keynote talk on ownership and borrowing."
+        );
+        let creators = vid.item["creators"].as_array().unwrap();
+        assert_eq!(creators.len(), 2);
+        assert_eq!(creators[0]["creatorType"], "creator");
+        assert_eq!(creators[0]["firstName"], "Jane");
+        assert_eq!(creators[0]["lastName"], "Doe");
+        assert_eq!(creators[1]["creatorType"], "director");
+        assert_eq!(creators[1]["firstName"], "Alan");
+        assert_eq!(creators[1]["lastName"], "Smithee");
+
+        // 2. Short youtu.be URL with OpenGraph og:type="video.other" and <title> fallback
+        let short_yt = r#"<!doctype html>
+<html>
+<head>
+  <title>RustConf Keynote - YouTube</title>
+  <meta property="og:type" content="video.other" />
+  <meta property="video:release_date" content="2024-09-12" />
+  <meta property="video:duration" content="2745" />
+</head>
+</html>"#;
+        let yt_res = extract_html_metadata(short_yt, "https://youtu.be/dQw4w9WgXcQ");
+        assert_eq!(yt_res.item["itemType"], "videoRecording");
+        assert_eq!(yt_res.item["title"], "RustConf Keynote");
+        assert_eq!(yt_res.item["date"], "2024-09-12");
+        assert_eq!(yt_res.item["runningTime"], "45:45");
+        assert_eq!(yt_res.item["websiteTitle"], "YouTube");
+
+        // 3. NewsArticle with an embedded VideoObject in @graph stays newspaperArticle!
+        let news_with_video = r#"<!doctype html>
+<html>
+<head>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "VideoObject",
+        "name": "Embedded Clip",
+        "uploadDate": "2025-01-01"
+      },
+      {
+        "@type": "NewsArticle",
+        "headline": "Major Breakthrough in Fusion Energy",
+        "datePublished": "2025-01-02"
+      }
+    ]
+  }
+  </script>
+</head>
+</html>"#;
+        let news_res = extract_html_metadata(news_with_video, "https://news.example.org/fusion");
+        assert_eq!(news_res.item["itemType"], "newspaperArticle");
+        assert_eq!(news_res.item["title"], "Major Breakthrough in Fusion Energy");
+    }
+
+    #[test]
     fn utf8_and_hostile_input_never_panics() {
         for input in [
             "",
@@ -4196,6 +5377,7 @@ mod tests {
             "<title>unclosed <b>title",
             "<meta name=a content=\"unclosed quote",
             "<span class=\"Z3988\" title=\"%ZZ%2&rft.atitle=+%E0%A4%A\">",
+            "<div itemscope itemtype=\"http://schema.org/VideoObject\"><span itemprop=\"author\" itemscope><link itemprop=\"name\" content=\"X\"><meta itemprop=\"duration\" content=\"P999999999999999999999999999S\"></div>",
         ] {
             let _ = extract_html_metadata(input, "not-a-url");
         }
