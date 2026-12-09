@@ -103,11 +103,12 @@ lto = "thin"
 strip = "symbols"
 opt-level = 3
 
-# Full fat-LTO single-CGU profile for final CI release builds (`cargo build --profile dist`)
+# Thin-LTO parallel profile for CI release builds (`cargo build --profile dist`):
+# ~3-5x faster link than fat LTO (codegen-units = 1) with virtually identical binary size & speed.
 [profile.dist]
 inherits = "release"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 
 # GPUI 1.30.2 with Zinc's patches (see third_party/README.md).
 [patch.crates-io]

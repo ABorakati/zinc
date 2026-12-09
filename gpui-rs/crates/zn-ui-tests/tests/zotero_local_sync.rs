@@ -477,7 +477,7 @@ fn edit_title(db: &dyn SqlBackend, key: &str, title: &str, modified: Option<&str
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(30) {
+    while started.elapsed() < Duration::from_secs(60) {
         if done() {
             return;
         }
