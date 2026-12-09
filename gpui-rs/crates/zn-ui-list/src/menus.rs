@@ -60,6 +60,11 @@ pub fn column_label(id: &str) -> &'static str {
     SortLevel::key_label(canon)
 }
 
+fn shortcut_hint(st: &AppState, id: &str) -> Option<String> {
+    let text = st.shortcuts.display(id);
+    (text != "Not set").then_some(text)
+}
+
 fn action_item(
     label: impl Into<String>,
     icon: Option<&str>,
@@ -105,6 +110,8 @@ pub fn is_plugin_enabled(st: &AppState, plugin_id: &str) -> bool {
 }
 
 pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
+    let adv_search_sc = shortcut_hint(st, "library.advanced_search");
+    let settings_sc = shortcut_hint(st, "app.settings");
     let mut out = vec![
         action_item(
             "Import file (BibTeX, RIS, Zotero, Mendeley)…",
@@ -147,7 +154,7 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
         action_item(
             "Advanced Search…",
             Some("search"),
-            Some("Ctrl+Shift+F"),
+            adv_search_sc.as_deref(),
             false,
             false,
             false,
@@ -231,7 +238,7 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
     out.push(action_item(
         "Settings…",
         Some("settings"),
-        Some("Ctrl+,"),
+        settings_sc.as_deref(),
         false,
         false,
         false,
@@ -552,6 +559,7 @@ fn item_menu_entry_items(
             }
         }
         ItemMenuEntry::FindReferenceUpdates => {
+            #[cfg(not(target_arch = "wasm32"))]
             if !in_trash && is_regular(item) {
                 let target_keys = if keys.len() > 1 {
                     keys.to_vec()
@@ -750,24 +758,30 @@ fn item_menu_entry_items(
                 MenuAction::ToggleStar(item.key.clone()),
             ));
         }
-        ItemMenuEntry::CopyCitation => out.push(action_item(
-            "Copy Citation",
-            Some("copy"),
-            Some("Ctrl+Shift+C"),
-            false,
-            false,
-            false,
-            MenuAction::CopyCitation(item.key.clone()),
-        )),
-        ItemMenuEntry::CopyBibliography => out.push(action_item(
-            "Copy Bibliography",
-            Some("quote"),
-            Some("Ctrl+Shift+A"),
-            false,
-            false,
-            false,
-            MenuAction::CopyBibliography(item.key.clone()),
-        )),
+        ItemMenuEntry::CopyCitation => {
+            let sc = shortcut_hint(st, "library.copy_citation");
+            out.push(action_item(
+                "Copy Citation",
+                Some("copy"),
+                sc.as_deref(),
+                false,
+                false,
+                false,
+                MenuAction::CopyCitation(item.key.clone()),
+            ));
+        }
+        ItemMenuEntry::CopyBibliography => {
+            let sc = shortcut_hint(st, "library.copy_bibliography");
+            out.push(action_item(
+                "Copy Bibliography",
+                Some("quote"),
+                sc.as_deref(),
+                false,
+                false,
+                false,
+                MenuAction::CopyBibliography(item.key.clone()),
+            ));
+        }
         ItemMenuEntry::QuickCopy => out.push(action_item(
             "Drag / Quick Copy Citation",
             Some("clipboard-copy"),

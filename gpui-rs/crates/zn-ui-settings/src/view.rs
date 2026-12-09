@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gpui::{
-    AnyElement, App, AppContext, AsyncApp, ClipboardItem, Context, Div, ElementId, Entity,
-    FontWeight, Hsla, InteractiveElement, IntoElement, Keystroke, ParentElement, PathPromptOptions,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    WeakEntity, Window, div, px, relative, rgb,
+    AnyElement, App, AppContext, AsyncApp, Context, Div, ElementId, Entity, FontWeight, Hsla,
+    InteractiveElement, IntoElement, Keystroke, ParentElement, PathPromptOptions, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity,
+    Window, div, px, relative, rgb,
 };
 use zn_cite_runtime::{
     CiteRuntimeEngine, CiteprocJsSource, CiteprocJsStatus, EnginePreviewOutput, RepoStyleEntry,
@@ -705,10 +705,13 @@ pub(crate) struct SettingsSnapshot {
     citeproc_js_status: CiteprocJsStatus,
     citeproc_js_installing: bool,
     citeproc_js_error: Option<String>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     universal_picker_hotkey_enabled: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     universal_picker_hotkey: String,
     universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
     universal_picker_latex_command: String,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     universal_hotkey_status: String,
     cite_preview_comparison: Option<ThreeEnginePreview>,
     cite_preview_compare_all: bool,
@@ -821,6 +824,7 @@ pub struct SettingsView {
     search_input: Entity<ZnTextInput>,
     accent_input: Entity<ZnTextInput>,
     openurl_input: Entity<ZnTextInput>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     universal_hotkey_input: Entity<ZnTextInput>,
     locate_view: Entity<crate::locate_section::LocateSettingsView>,
     item_menu_view: Entity<crate::item_menu_section::ItemMenuSettingsView>,
@@ -1387,12 +1391,18 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub(crate) fn browse_install_plugin(&mut self, cx: &mut Context<Self>) {
+    fn browse_install_plugin_with_options(
+        &mut self,
+        files: bool,
+        directories: bool,
+        prompt: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
+            files,
+            directories,
             multiple: false,
-            prompt: Some("Select a Zinc plugin package (.znplugin, .zip) or plugin folder".into()),
+            prompt: Some(prompt.into()),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -1408,6 +1418,32 @@ impl SettingsView {
             }
         })
         .detach();
+    }
+
+    pub(crate) fn browse_install_plugin(&mut self, cx: &mut Context<Self>) {
+        if cx.can_select_mixed_files_and_dirs() {
+            self.browse_install_plugin_with_options(
+                true,
+                true,
+                "Select a Zinc plugin package (.znplugin, .zip) or plugin folder",
+                cx,
+            );
+        } else {
+            self.browse_install_plugin_file(cx);
+        }
+    }
+
+    pub(crate) fn browse_install_plugin_file(&mut self, cx: &mut Context<Self>) {
+        self.browse_install_plugin_with_options(
+            true,
+            false,
+            "Select a Zinc plugin package (.znplugin, .zip)",
+            cx,
+        );
+    }
+
+    pub(crate) fn browse_install_plugin_folder(&mut self, cx: &mut Context<Self>) {
+        self.browse_install_plugin_with_options(false, true, "Select a Zinc plugin folder", cx);
     }
 
     fn toggle_dropdown(&mut self, id: &'static str, cx: &mut Context<Self>) {
@@ -1716,7 +1752,7 @@ impl SettingsView {
 
     fn open_zotero_styles_website(&mut self, cx: &mut Context<Self>) {
         let url = "https://www.zotero.org/styles";
-        if let Err(err) = zn_ui_theme::platform::open_external_url(url) {
+        if let Err(err) = open_external_url(url, cx) {
             self.state.update(cx, |s, cx| {
                 s.toast(
                     "Could not open Zotero Style Repository",
@@ -2197,7 +2233,7 @@ impl SettingsView {
         }
 
         let url = "https://github.com/ABorakati/zinc/releases/latest";
-        match open_external_url(url) {
+        match open_external_url(url, cx) {
             Ok(_) => {
                 self.state.update(cx, |s, cx| {
                     s.toast(
@@ -2223,7 +2259,7 @@ impl SettingsView {
 
     fn open_official_zotero_connector_page(&mut self, cx: &mut Context<Self>) {
         let url = "https://www.zotero.org/download/connectors";
-        match open_external_url(url) {
+        match open_external_url(url, cx) {
             Ok(_) => {
                 self.state.update(cx, |s, cx| {
                     s.toast(
@@ -3603,166 +3639,235 @@ impl SettingsView {
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
             "cite.universal.hotkey_enabled" => {
-                let state_toggle = state.clone();
-                let state_open = state.clone();
-                let status_text = snap.universal_hotkey_status.clone();
-                let tone = if !snap.universal_picker_hotkey_enabled {
-                    BadgeTone::Muted
-                } else if status_text.starts_with("Active") {
-                    BadgeTone::Success
-                } else if status_text.starts_with("Unavailable") {
-                    BadgeTone::Error
-                } else {
-                    BadgeTone::Primary
-                };
-                let ctrl = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(10.))
-                                    .child(
-                                        toggle_switch(
-                                            "settings-cite-universal-hotkey-enabled",
-                                            snap.universal_picker_hotkey_enabled,
-                                            theme,
-                                        )
-                                        .debug_selector(|| {
-                                            "settings-cite-universal-hotkey-enabled".into()
-                                        })
-                                        .on_click(move |_ev, _window, cx| {
-                                            state_toggle.update(cx, |s, cx| {
-                                                let next = !s.universal_picker_hotkey_enabled;
-                                                s.set_universal_picker_hotkey_enabled(next, cx);
-                                            });
-                                        }),
-                                    )
-                                    .child(status_badge(status_text, tone, theme)),
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let state_open = state.clone();
+                    let ctrl = div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(status_badge("Desktop only", BadgeTone::Muted, theme))
+                                .child(
+                                    div()
+                                        .text_size(px(12. * theme.scale))
+                                        .text_color(theme.muted_foreground)
+                                        .child("Global system-wide hotkeys are available in the Zinc desktop app."),
+                                ),
+                        )
+                        .child(
+                            button(
+                                "settings-cite-universal-open-now",
+                                "Open Picker Now",
+                                Some("quote"),
+                                ButtonVariant::Outline,
+                                28.,
+                                theme,
                             )
-                            .child(
-                                button(
-                                    "settings-cite-universal-open-now",
-                                    "Open Picker Now",
-                                    Some("quote"),
-                                    ButtonVariant::Outline,
-                                    28.,
-                                    theme,
+                            .debug_selector(|| "settings-cite-universal-open-now".into())
+                            .on_click(move |_ev, _window, cx| {
+                                state_open.update(cx, |s, cx| {
+                                    s.open_universal_cite_picker(cx);
+                                });
+                            }),
+                        )
+                        .into_any_element();
+                    setting_row_block(meta.label, meta.description, last, ctrl, theme)
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let state_toggle = state.clone();
+                    let state_open = state.clone();
+                    let status_text = snap.universal_hotkey_status.clone();
+                    let tone = if !snap.universal_picker_hotkey_enabled {
+                        BadgeTone::Muted
+                    } else if status_text.starts_with("Active") {
+                        BadgeTone::Success
+                    } else if status_text.starts_with("Unavailable") {
+                        BadgeTone::Error
+                    } else {
+                        BadgeTone::Primary
+                    };
+                    let ctrl = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .child(
+                                            toggle_switch(
+                                                "settings-cite-universal-hotkey-enabled",
+                                                snap.universal_picker_hotkey_enabled,
+                                                theme,
+                                            )
+                                            .debug_selector(|| {
+                                                "settings-cite-universal-hotkey-enabled".into()
+                                            })
+                                            .on_click(move |_ev, _window, cx| {
+                                                state_toggle.update(cx, |s, cx| {
+                                                    let next = !s.universal_picker_hotkey_enabled;
+                                                    s.set_universal_picker_hotkey_enabled(next, cx);
+                                                });
+                                            }),
+                                        )
+                                        .child(status_badge(status_text, tone, theme)),
                                 )
-                                .debug_selector(|| "settings-cite-universal-open-now".into())
-                                .on_click(move |_ev, _window, cx| {
-                                    state_open.update(cx, |s, cx| {
-                                        s.open_universal_cite_picker(cx);
-                                    });
-                                }),
-                            ),
-                    )
-                    .into_any_element();
-                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+                                .child(
+                                    button(
+                                        "settings-cite-universal-open-now",
+                                        "Open Picker Now",
+                                        Some("quote"),
+                                        ButtonVariant::Outline,
+                                        28.,
+                                        theme,
+                                    )
+                                    .debug_selector(|| "settings-cite-universal-open-now".into())
+                                    .on_click(move |_ev, _window, cx| {
+                                        state_open.update(cx, |s, cx| {
+                                            s.open_universal_cite_picker(cx);
+                                        });
+                                    }),
+                                ),
+                        )
+                        .into_any_element();
+                    setting_row_block(meta.label, meta.description, last, ctrl, theme)
+                }
             }
             "cite.universal.hotkey" => {
-                let state_apply = state.clone();
-                let state_reset = state.clone();
-                let hk_input = self.universal_hotkey_input.clone();
-                let hk_input_apply = self.universal_hotkey_input.clone();
-                let hk_input_reset = self.universal_hotkey_input.clone();
-                let presets: &[&str] = if cfg!(target_os = "macos") {
-                    &["Cmd+Shift+C", "Cmd+Alt+C", "Ctrl+Shift+C"]
-                } else {
-                    &["Ctrl+Shift+C", "Ctrl+Alt+C", "Alt+Shift+C"]
-                };
-                let current_hk = snap.universal_picker_hotkey.clone();
-                let mut preset_row = div().flex().flex_wrap().gap(px(6.));
-                for (idx, preset) in presets.iter().enumerate() {
-                    let active = current_hk.eq_ignore_ascii_case(preset);
-                    let preset_owned = (*preset).to_owned();
-                    let st_p = state.clone();
-                    let inp_p = self.universal_hotkey_input.clone();
-                    preset_row = preset_row.child(
-                        button(
-                            SharedString::from(format!("settings-cite-universal-hk-preset-{idx}")),
-                            *preset,
-                            None,
-                            if active {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Outline
-                            },
-                            26.,
-                            theme,
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = state;
+                    let ctrl = div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(status_badge("Desktop only", BadgeTone::Muted, theme))
+                        .child(
+                            div()
+                                .text_size(px(12. * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .child("Custom global shortcuts are available in the Zinc desktop app."),
                         )
-                        .debug_selector(move || {
-                            format!("settings-cite-universal-hk-preset-{idx}")
-                        })
-                        .on_click(move |_ev, _window, cx| {
-                            let val = preset_owned.clone();
-                            inp_p.update(cx, |inp, cx| inp.set_text(val.clone(), cx));
-                            st_p.update(cx, |s, cx| s.set_universal_picker_hotkey(val, cx));
-                        }),
-                    );
+                        .into_any_element();
+                    setting_row_block(meta.label, meta.description, last, ctrl, theme)
                 }
-                let ctrl = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().w(px(210.)).child(hk_input))
-                            .child(
-                                button(
-                                    "settings-cite-universal-hk-apply",
-                                    "Apply",
-                                    None,
-                                    ButtonVariant::Primary,
-                                    28.,
-                                    theme,
-                                )
-                                .on_click(move |_ev, _window, cx| {
-                                    let val = hk_input_apply.read(cx).text().trim().to_owned();
-                                    if !val.is_empty() {
-                                        state_apply.update(cx, |s, cx| {
-                                            s.set_universal_picker_hotkey(val, cx);
-                                        });
-                                    }
-                                }),
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let state_apply = state.clone();
+                    let state_reset = state.clone();
+                    let hk_input = self.universal_hotkey_input.clone();
+                    let hk_input_apply = self.universal_hotkey_input.clone();
+                    let hk_input_reset = self.universal_hotkey_input.clone();
+                    let presets: &[&str] = if zn_ui_state::shortcuts::is_macos_platform() {
+                        &["Cmd+Shift+C", "Cmd+Alt+C", "Ctrl+Shift+C"]
+                    } else {
+                        &["Ctrl+Shift+C", "Ctrl+Alt+C", "Alt+Shift+C"]
+                    };
+                    let current_hk = snap.universal_picker_hotkey.clone();
+                    let mut preset_row = div().flex().flex_wrap().gap(px(6.));
+                    for (idx, preset) in presets.iter().enumerate() {
+                        let active = current_hk.eq_ignore_ascii_case(preset);
+                        let preset_owned = (*preset).to_owned();
+                        let st_p = state.clone();
+                        let inp_p = self.universal_hotkey_input.clone();
+                        preset_row = preset_row.child(
+                            button(
+                                SharedString::from(format!("settings-cite-universal-hk-preset-{idx}")),
+                                *preset,
+                                None,
+                                if active {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Outline
+                                },
+                                26.,
+                                theme,
                             )
-                            .child(
-                                button(
-                                    "settings-cite-universal-hk-reset",
-                                    "Reset",
-                                    None,
-                                    ButtonVariant::Outline,
-                                    28.,
-                                    theme,
+                            .debug_selector(move || {
+                                format!("settings-cite-universal-hk-preset-{idx}")
+                            })
+                            .on_click(move |_ev, _window, cx| {
+                                let val = preset_owned.clone();
+                                inp_p.update(cx, |inp, cx| inp.set_text(val.clone(), cx));
+                                st_p.update(cx, |s, cx| s.set_universal_picker_hotkey(val, cx));
+                            }),
+                        );
+                    }
+                    let ctrl = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().w(px(210.)).child(hk_input))
+                                .child(
+                                    button(
+                                        "settings-cite-universal-hk-apply",
+                                        "Apply",
+                                        None,
+                                        ButtonVariant::Primary,
+                                        28.,
+                                        theme,
+                                    )
+                                    .on_click(move |_ev, _window, cx| {
+                                        let val = hk_input_apply.read(cx).text().trim().to_owned();
+                                        if !val.is_empty() {
+                                            state_apply.update(cx, |s, cx| {
+                                                s.set_universal_picker_hotkey(val, cx);
+                                            });
+                                        }
+                                    }),
                                 )
-                                .on_click(move |_ev, _window, cx| {
-                                    let def = zn_ui_state::default_universal_picker_hotkey();
-                                    hk_input_reset
-                                        .update(cx, |inp, cx| inp.set_text(def.clone(), cx));
-                                    state_reset.update(cx, |s, cx| {
-                                        s.set_universal_picker_hotkey(def, cx);
-                                    });
-                                }),
-                            ),
-                    )
-                    .child(preset_row)
-                    .into_any_element();
-                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+                                .child(
+                                    button(
+                                        "settings-cite-universal-hk-reset",
+                                        "Reset",
+                                        None,
+                                        ButtonVariant::Outline,
+                                        28.,
+                                        theme,
+                                    )
+                                    .on_click(move |_ev, _window, cx| {
+                                        let def = zn_ui_state::default_universal_picker_hotkey();
+                                        hk_input_reset
+                                            .update(cx, |inp, cx| inp.set_text(def.clone(), cx));
+                                        state_reset.update(cx, |s, cx| {
+                                            s.set_universal_picker_hotkey(def, cx);
+                                        });
+                                    }),
+                                ),
+                        )
+                        .child(preset_row)
+                        .into_any_element();
+                    setting_row_block(meta.label, meta.description, last, ctrl, theme)
+                }
             }
             "cite.universal.default_format" => {
                 let current_fmt = snap.universal_picker_default_format;
@@ -4669,17 +4774,20 @@ impl SettingsView {
             // ======================== PLUGINS ========================
             "plugins.runtime" => {
                 let aot_ready = snap.service_status.wasmtime_ready;
-                let ctrl = div()
+                let mixed_picker = cx.can_select_mixed_files_and_dirs();
+                let mut ctrl = div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.))
                     .child(if aot_ready {
                         status_badge("Sandbox Active", BadgeTone::Success, theme)
                     } else {
                         status_badge("Sandbox Standby", BadgeTone::Muted, theme)
-                    })
-                    .child(
+                    });
+                if mixed_picker {
+                    ctrl = ctrl.child(
                         button(
                             "settings-install-plugin",
                             "Install Plugin…",
@@ -4691,7 +4799,37 @@ impl SettingsView {
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.browse_install_plugin(cx);
                         })),
-                    )
+                    );
+                } else {
+                    ctrl = ctrl
+                        .child(
+                            button(
+                                "settings-install-plugin",
+                                "Install File…",
+                                Some("plus"),
+                                ButtonVariant::Primary,
+                                28.,
+                                theme,
+                            )
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.browse_install_plugin_file(cx);
+                            })),
+                        )
+                        .child(
+                            button(
+                                "settings-install-plugin-folder",
+                                "Install Folder…",
+                                Some("folder-open"),
+                                ButtonVariant::Outline,
+                                28.,
+                                theme,
+                            )
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.browse_install_plugin_folder(cx);
+                            })),
+                        );
+                }
+                let ctrl = ctrl
                     .child(
                         button(
                             "settings-open-plugin-mgr",
@@ -4769,6 +4907,11 @@ impl SettingsView {
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "integrations.word" => {
+                let word_badge = word_addin_status_badge(
+                    current_settings_platform(),
+                    snap.integrations_loaded,
+                    snap.integrations_status.word.installed,
+                );
                 let (wp_label, wp_tone) = if cfg!(target_arch = "wasm32") {
                     ("Desktop only", BadgeTone::Muted)
                 } else {
@@ -4776,13 +4919,16 @@ impl SettingsView {
                         snap.service_status.word_processor_port_state,
                     )
                 };
-                let ctrl = div()
+                let mut ctrl = div()
                     .flex()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(8.))
-                    .child(status_badge("Word Ready", BadgeTone::Success, theme))
+                    .gap(px(8.));
+                if let Some((label, tone)) = word_badge {
+                    ctrl = ctrl.child(status_badge(label, tone, theme));
+                }
+                let ctrl = ctrl
                     .child(status_badge(wp_label, wp_tone, theme))
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
@@ -5860,7 +6006,7 @@ impl SettingsView {
                             div()
                                 .text_size(px(12. * theme.scale))
                                 .text_color(theme.muted_foreground)
-                                .child("Word, LibreOffice and Google Docs use the formatter chosen here. When Quick preview is chosen they use Recommended instead, so citations in your documents always match Zotero's."),
+                                .child("Microsoft Word and LibreOffice use the formatter chosen here (other editors can paste formatted citations via the clipboard). When Quick preview is chosen they use Recommended instead, so citations in your documents always match Zotero's."),
                         ),
                 )
             })
@@ -6925,84 +7071,106 @@ impl SettingsView {
     }
 
     fn render_csl_install_form(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> Div {
-        let draft_path = self.csl_install_input.read(cx).text().to_owned();
-        let styles_dir = user_csl_styles_dir();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cx;
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child("Installing local .csl style files from disk is available in the Zinc desktop app."),
+                )
+                .child(status_badge("Desktop only", BadgeTone::Muted, theme))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let draft_path = self.csl_install_input.read(cx).text().to_owned();
+            let styles_dir = user_csl_styles_dir();
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .w_full()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.csl_install_input.clone()),
-                    )
-                    .child(
-                        button(
-                            "settings-csl-browse-btn",
-                            "Browse .csl…",
-                            Some("folder-open"),
-                            ButtonVariant::Outline,
-                            28.,
-                            theme,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .w_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.csl_install_input.clone()),
                         )
-                        .on_click(cx.listener(
-                            |_this, _ev, _window, cx| {
-                                let rx = cx.prompt_for_paths(PathPromptOptions {
-                                    files: true,
-                                    directories: false,
-                                    multiple: false,
-                                    prompt: Some("Select a .csl citation style file".into()),
-                                });
-                                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                                    if let Ok(Ok(Some(paths))) = rx.await {
-                                        if let Some(first) = paths.into_iter().next() {
-                                            let path_str = first.to_string_lossy().into_owned();
-                                            let _ = this.update(cx, |view, cx| {
-                                                view.csl_install_input.update(cx, |inp, cx| {
-                                                    inp.set_text(path_str, cx);
+                        .child(
+                            button(
+                                "settings-csl-browse-btn",
+                                "Browse .csl…",
+                                Some("folder-open"),
+                                ButtonVariant::Outline,
+                                28.,
+                                theme,
+                            )
+                            .on_click(cx.listener(
+                                |_this, _ev, _window, cx| {
+                                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                                        files: true,
+                                        directories: false,
+                                        multiple: false,
+                                        prompt: Some("Select a .csl citation style file".into()),
+                                    });
+                                    cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                                        if let Ok(Ok(Some(paths))) = rx.await {
+                                            if let Some(first) = paths.into_iter().next() {
+                                                let path_str = first.to_string_lossy().into_owned();
+                                                let _ = this.update(cx, |view, cx| {
+                                                    view.csl_install_input.update(cx, |inp, cx| {
+                                                        inp.set_text(path_str, cx);
+                                                    });
+                                                    cx.notify();
                                                 });
-                                                cx.notify();
-                                            });
+                                            }
                                         }
-                                    }
-                                })
-                                .detach();
-                            },
-                        )),
-                    )
-                    .child(
-                        button(
-                            "settings-csl-install-btn",
-                            "Install style",
-                            Some("upload"),
-                            ButtonVariant::Outline,
-                            28.,
-                            theme,
+                                    })
+                                    .detach();
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(
-                            move |this, _ev, _window, cx| {
-                                this.install_local_csl(draft_path.clone(), cx);
-                            },
-                        )),
-                    ),
-            )
-            .child(
-                div()
-                    .font_family(theme.font_mono.clone())
-                    .text_size(px(11. * theme.scale))
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Personal styles folder: {}", styles_dir.display())),
-            )
+                        .child(
+                            button(
+                                "settings-csl-install-btn",
+                                "Install style",
+                                Some("upload"),
+                                ButtonVariant::Outline,
+                                28.,
+                                theme,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _ev, _window, cx| {
+                                    this.install_local_csl(draft_path.clone(), cx);
+                                },
+                            )),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Personal styles folder: {}", styles_dir.display())),
+                )
+        }
     }
 
     /// The style list with the live preview beside it (below it in a narrow pane).
@@ -8214,19 +8382,59 @@ impl SettingsView {
                                     ),
                             ),
                     )
-                    .child(
-                        button(
-                            "settings-empty-install-plugin",
-                            "Install Plugin…",
-                            Some("plus"),
-                            ButtonVariant::Outline,
-                            26.,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.browse_install_plugin(cx);
-                        })),
-                    ),
+                    .child(if cx.can_select_mixed_files_and_dirs() {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                button(
+                                    "settings-empty-install-plugin",
+                                    "Install Plugin…",
+                                    Some("plus"),
+                                    ButtonVariant::Outline,
+                                    26.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.browse_install_plugin(cx);
+                                })),
+                            )
+                    } else {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                button(
+                                    "settings-empty-install-plugin",
+                                    "Install File…",
+                                    Some("plus"),
+                                    ButtonVariant::Outline,
+                                    26.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.browse_install_plugin_file(cx);
+                                })),
+                            )
+                            .child(
+                                button(
+                                    "settings-empty-install-plugin-folder",
+                                    "Install Folder…",
+                                    Some("folder-open"),
+                                    ButtonVariant::Outline,
+                                    26.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.browse_install_plugin_folder(cx);
+                                })),
+                            )
+                    }),
             );
         }
 
@@ -8432,20 +8640,16 @@ impl SettingsView {
                     BadgeTone::Muted
                 },
             ),
-            (
-                "Citation Formatter",
-                "Built-in citation and bibliography formatting".into(),
-                if svc.citeproc_ready {
-                    "Ready".into()
-                } else {
-                    "Standby".into()
-                },
-                if svc.citeproc_ready {
-                    BadgeTone::Success
-                } else {
-                    BadgeTone::Muted
-                },
-            ),
+            {
+                let (cite_badge, cite_tone) =
+                    citation_formatter_service_badge(snap.cite_engine, svc.citeproc_ready);
+                (
+                    "Citation Formatter",
+                    "Built-in citation and bibliography formatting".into(),
+                    cite_badge,
+                    cite_tone,
+                )
+            },
             (
                 "Plugin Sandbox",
                 "Isolated security environment for installed plugins".into(),
@@ -8512,8 +8716,8 @@ impl SettingsView {
     ) -> Div {
         let port = snap.service_status.connector_port;
         let running = snap.service_status.connector_running;
-        let connector_url = format!("http://127.0.0.1:{port}");
-        let connector_url_copy = connector_url.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let connector_url_copy = format!("http://127.0.0.1:{port}");
 
         let int_status = &snap.integrations_status;
         let busy_word = snap.integrations_busy.as_deref() == Some("word");
@@ -8788,6 +8992,52 @@ impl SettingsView {
             )
             .child(browser_actions);
 
+        let mut official_zotero_actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                button(
+                    "settings-zotero-connector-download",
+                    "Zotero Connector Page",
+                    Some("external-link"),
+                    ButtonVariant::Outline,
+                    26.,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.open_official_zotero_connector_page(cx);
+                })),
+            );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            official_zotero_actions = official_zotero_actions.child(
+                button(
+                    "settings-connector-copy-url",
+                    "Copy Connection Address",
+                    Some("copy"),
+                    ButtonVariant::Outline,
+                    26.,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                        connector_url_copy.clone(),
+                    ));
+                    this.state.update(cx, |s, cx| {
+                        s.toast(
+                            "Copied connection address",
+                            Some(connector_url_copy.clone()),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    });
+                })),
+            );
+        }
+
         let official_zotero_card = div()
             .flex()
             .flex_col()
@@ -8832,50 +9082,7 @@ impl SettingsView {
                         theme,
                     )),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        button(
-                            "settings-zotero-connector-download",
-                            "Zotero Connector Page",
-                            Some("external-link"),
-                            ButtonVariant::Outline,
-                            26.,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.open_official_zotero_connector_page(cx);
-                        })),
-                    )
-                    .child(
-                        button(
-                            "settings-connector-copy-url",
-                            "Copy Connection Address",
-                            Some("copy"),
-                            ButtonVariant::Outline,
-                            26.,
-                            theme,
-                        )
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                connector_url_copy.clone(),
-                            ));
-                            this.state.update(cx, |s, cx| {
-                                s.toast(
-                                    "Copied connection address",
-                                    Some(connector_url_copy.clone()),
-                                    ToastKind::Success,
-                                    cx,
-                                );
-                            });
-                        })),
-                    ),
-            );
+            .child(official_zotero_actions);
 
         if cfg!(target_os = "windows")
             && !chrome_installed
@@ -9064,7 +9271,7 @@ impl SettingsView {
                         )
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             let url = "https://aborakati.github.io/zinc/user-guide/zotero-plugins/";
-                            if let Err(err) = open_external_url(url) {
+                            if let Err(err) = open_external_url(url, cx) {
                                 this.state.update(cx, |s, cx| {
                                     s.toast(
                                         "Could not open setup guide",
@@ -9297,23 +9504,30 @@ pub(crate) fn open_directory_in_file_manager(dir: &Path) -> Result<(), String> {
     }
 }
 
-fn open_external_url(url: &str) -> Result<(), String> {
+fn open_external_url(url: &str, cx: &mut App) -> Result<(), String> {
+    let valid = zn_ui_theme::platform::validate_external_url(url)?;
     #[cfg(target_arch = "wasm32")]
     {
-        zn_ui_theme::platform::open_external_url(url)
+        cx.open_url(valid);
+        Ok(())
     }
     #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", url])
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = cx;
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", valid])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
     #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
     {
+        let _ = cx;
         Command::new("open")
-            .arg(url)
+            .arg(valid)
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -9324,8 +9538,9 @@ fn open_external_url(url: &str) -> Result<(), String> {
         not(target_os = "macos")
     ))]
     {
+        let _ = cx;
         Command::new("xdg-open")
-            .arg(url)
+            .arg(valid)
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -9916,6 +10131,132 @@ mod tests {
         let (dis_lbl, _, dis_summary) = citeproc_js_status_presentation(&disabled, false);
         assert_eq!(dis_lbl, "Disabled by env");
         assert!(dis_summary.contains("ZN_CITEPROC_JS"));
+        assert!(
+            !ok_summary.contains("Google Docs"),
+            "citeproc-js summary must not falsely claim Google Docs integration"
+        );
+    }
+
+    #[test]
+    fn word_addin_status_badge_is_truthful_across_platforms() {
+        assert_eq!(
+            word_addin_status_badge(SettingsPlatform::Wasm, true, true),
+            None,
+            "WASM must never show a Word Ready badge"
+        );
+        assert_eq!(
+            word_addin_status_badge(SettingsPlatform::MacOs, true, false),
+            Some(("Word (Office.js)", BadgeTone::Muted))
+        );
+        assert_eq!(
+            word_addin_status_badge(SettingsPlatform::Linux, true, false),
+            Some(("Word Unavailable", BadgeTone::Muted))
+        );
+        assert_eq!(
+            word_addin_status_badge(SettingsPlatform::Windows, false, false),
+            Some(("Word Checking…", BadgeTone::Muted))
+        );
+        assert_eq!(
+            word_addin_status_badge(SettingsPlatform::Windows, true, false),
+            Some(("Word Not Installed", BadgeTone::Warning))
+        );
+        assert_eq!(
+            word_addin_status_badge(SettingsPlatform::Windows, true, true),
+            Some(("Word Ready", BadgeTone::Success))
+        );
+    }
+
+    #[test]
+    fn citation_formatter_service_badge_reports_builtin_engine_ready_without_citeproc_js() {
+        assert_eq!(
+            citation_formatter_service_badge(CiteEngine::CiteprocRs, false),
+            ("Ready (citeproc-rs)".to_owned(), BadgeTone::Success)
+        );
+        assert_eq!(
+            citation_formatter_service_badge(CiteEngine::Citeproc, false),
+            ("Ready (citeproc-rs)".to_owned(), BadgeTone::Success)
+        );
+        assert_eq!(
+            citation_formatter_service_badge(CiteEngine::Citeproc, true),
+            ("Ready (citeproc-js)".to_owned(), BadgeTone::Success)
+        );
+        assert_eq!(
+            citation_formatter_service_badge(CiteEngine::Hayagriva, false),
+            ("Ready (Hayagriva)".to_owned(), BadgeTone::Success)
+        );
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsPlatform {
+    Windows,
+    MacOs,
+    Linux,
+    Wasm,
+}
+
+fn current_settings_platform() -> SettingsPlatform {
+    #[cfg(target_arch = "wasm32")]
+    {
+        SettingsPlatform::Wasm
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+    {
+        SettingsPlatform::Windows
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
+    {
+        SettingsPlatform::MacOs
+    }
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "windows"),
+        not(target_os = "macos")
+    ))]
+    {
+        SettingsPlatform::Linux
+    }
+}
+
+/// Truthful Microsoft Word integration badge for the `integrations.word` row.
+/// Returns `None` on Browser/WASM (where the single "Desktop only" badge covers the row).
+fn word_addin_status_badge(
+    platform: SettingsPlatform,
+    integrations_loaded: bool,
+    word_installed: bool,
+) -> Option<(&'static str, BadgeTone)> {
+    match platform {
+        SettingsPlatform::Wasm => None,
+        SettingsPlatform::Windows => {
+            if !integrations_loaded {
+                Some(("Word Checking…", BadgeTone::Muted))
+            } else if word_installed {
+                Some(("Word Ready", BadgeTone::Success))
+            } else {
+                Some(("Word Not Installed", BadgeTone::Warning))
+            }
+        }
+        SettingsPlatform::MacOs => Some(("Word (Office.js)", BadgeTone::Muted)),
+        SettingsPlatform::Linux => Some(("Word Unavailable", BadgeTone::Muted)),
+    }
+}
+
+/// Truthful Citation Formatter status badge for the Local Services card.
+/// Built-in `citeproc-rs` and `Hayagriva` are always ready even when optional `citeproc-js`
+/// is not installed.
+fn citation_formatter_service_badge(
+    engine: CiteEngine,
+    citeproc_js_ready: bool,
+) -> (String, BadgeTone) {
+    match engine {
+        CiteEngine::Citeproc if citeproc_js_ready => {
+            ("Ready (citeproc-js)".to_owned(), BadgeTone::Success)
+        }
+        CiteEngine::Citeproc | CiteEngine::CiteprocRs => {
+            ("Ready (citeproc-rs)".to_owned(), BadgeTone::Success)
+        }
+        CiteEngine::Hayagriva => ("Ready (Hayagriva)".to_owned(), BadgeTone::Success),
     }
 }
 
@@ -9943,7 +10284,7 @@ fn citeproc_js_status_presentation(
             (
                 label,
                 BadgeTone::Success,
-                "Installed in Zinc's user vendor folder. Active immediately across Desktop, Word, LibreOffice, and Google Docs with no restart.".to_owned(),
+                "Installed in Zinc's user vendor folder. Active immediately across Desktop, Word, and LibreOffice (and rich-clipboard citations for other editors) with no restart.".to_owned(),
             )
         }
         CiteprocJsSource::EnvOverride => (

@@ -245,108 +245,115 @@ impl TopBarView {
     fn build_menubar_items(&self, menu_id: &str, cx: &mut Context<Self>) -> Vec<PopupMenuItem> {
         let st = self.state.read(cx);
         match menu_id {
-            "file" => vec![
-                menu_action(
-                    "New Journal Article…",
-                    Some("file-text"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenNewItemDialog("journalArticle".into()),
-                ),
-                menu_action(
-                    "New Book…",
-                    Some("book"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenNewItemDialog("book".into()),
-                ),
-                menu_action(
-                    "New Web Page…",
-                    Some("globe"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenNewItemDialog("webpage".into()),
-                ),
-                menu_action(
-                    "Add Item by Identifier…",
-                    Some("wand-sparkles"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenAddByIdentifierDialog,
-                ),
-                PopupMenuItem::Separator,
-                menu_action(
-                    "New Collection…",
-                    Some("folder-plus"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenNewCollectionDialog(None),
-                ),
-                PopupMenuItem::Separator,
-                menu_action(
-                    "Import (BibTeX / RIS / Zotero / Mendeley)…",
-                    Some("upload"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenImportDialog,
-                ),
-                menu_action(
-                    "Export Library…",
-                    Some("download"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenExportDialog,
-                ),
-                menu_action(
-                    "Scan Document Citations (RTF / Markdown)…",
-                    Some("file-text"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenDocumentScanner,
-                ),
-                PopupMenuItem::Separator,
-                menu_action(
-                    "First-Run Setup…",
-                    Some("sparkles"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenFirstRun,
-                ),
-                menu_action(
-                    "Sync Now",
-                    Some("refresh-cw"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::SyncNow,
-                ),
-            ],
+            "file" => {
+                let add_id_sc = shortcut_hint(&st, "library.add_by_identifier");
+                let sync_sc = shortcut_hint(&st, "app.sync_now");
+                vec![
+                    menu_action(
+                        "New Journal Article…",
+                        Some("file-text"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenNewItemDialog("journalArticle".into()),
+                    ),
+                    menu_action(
+                        "New Book…",
+                        Some("book"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenNewItemDialog("book".into()),
+                    ),
+                    menu_action(
+                        "New Web Page…",
+                        Some("globe"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenNewItemDialog("webpage".into()),
+                    ),
+                    menu_action(
+                        "Add Item by Identifier…",
+                        Some("wand-sparkles"),
+                        add_id_sc.as_deref(),
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenAddByIdentifierDialog,
+                    ),
+                    PopupMenuItem::Separator,
+                    menu_action(
+                        "New Collection…",
+                        Some("folder-plus"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenNewCollectionDialog(None),
+                    ),
+                    PopupMenuItem::Separator,
+                    menu_action(
+                        "Import (BibTeX / RIS / Zotero / Mendeley)…",
+                        Some("upload"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenImportDialog,
+                    ),
+                    menu_action(
+                        "Export Library…",
+                        Some("download"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenExportDialog,
+                    ),
+                    menu_action(
+                        "Scan Document Citations (RTF / Markdown)…",
+                        Some("file-text"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenDocumentScanner,
+                    ),
+                    PopupMenuItem::Separator,
+                    menu_action(
+                        "First-Run Setup…",
+                        Some("sparkles"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenFirstRun,
+                    ),
+                    menu_action(
+                        "Sync Now",
+                        Some("refresh-cw"),
+                        sync_sc.as_deref(),
+                        false,
+                        false,
+                        false,
+                        MenuAction::SyncNow,
+                    ),
+                ]
+            }
             "edit" => {
                 let selected = st.primary_selected.clone();
+                let copy_cite_sc = shortcut_hint(&st, "library.copy_citation");
+                let copy_bib_sc = shortcut_hint(&st, "library.copy_bibliography");
+                let settings_sc = shortcut_hint(&st, "app.settings");
                 vec![
                     menu_action(
                         "Copy Citation",
                         Some("quote"),
-                        Some("Ctrl+Shift+C"),
+                        copy_cite_sc.as_deref(),
                         false,
                         false,
                         selected.is_none(),
@@ -358,7 +365,7 @@ impl TopBarView {
                     menu_action(
                         "Copy Bibliography",
                         Some("book-open"),
-                        Some("Ctrl+Shift+B"),
+                        copy_bib_sc.as_deref(),
                         false,
                         false,
                         selected.is_none(),
@@ -370,7 +377,7 @@ impl TopBarView {
                     menu_action(
                         "Settings…",
                         Some("settings"),
-                        Some("Ctrl+,"),
+                        settings_sc.as_deref(),
                         false,
                         false,
                         false,
@@ -378,93 +385,98 @@ impl TopBarView {
                     ),
                 ]
             }
-            "view" => vec![
-                menu_action(
-                    "Toggle Left Sidebar",
-                    None,
-                    Some("Ctrl+B"),
-                    st.left_open,
-                    false,
-                    false,
-                    MenuAction::ToggleLeftSidebar,
-                ),
-                menu_action(
-                    "Toggle Right Inspector",
-                    None,
-                    Some("Ctrl+I"),
-                    st.right_open,
-                    false,
-                    false,
-                    MenuAction::ToggleRightPane,
-                ),
-                menu_action(
-                    "Menu Bar",
-                    None,
-                    None,
-                    st.show_menubar,
-                    false,
-                    false,
-                    MenuAction::ToggleMenubar,
-                ),
-                PopupMenuItem::Separator,
-                menu_action(
-                    "Customize Cards…",
-                    Some("sliders-horizontal"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::Noop,
-                ),
-                PopupMenuItem::Separator,
-                menu_action(
-                    "List view",
-                    None,
-                    None,
-                    st.view_mode == ViewMode::Cards,
-                    false,
-                    false,
-                    MenuAction::Noop,
-                ),
-                menu_action(
-                    "Classic table",
-                    None,
-                    None,
-                    st.view_mode == ViewMode::Table,
-                    false,
-                    false,
-                    MenuAction::Noop,
-                ),
-                PopupMenuItem::Separator,
-                PopupMenuItem::Heading("Theme".into()),
-                menu_action(
-                    "Light",
-                    None,
-                    None,
-                    st.theme_mode == ThemeMode::Light,
-                    false,
-                    false,
-                    MenuAction::SetThemeMode(ThemeMode::Light),
-                ),
-                menu_action(
-                    "Dark",
-                    None,
-                    None,
-                    st.theme_mode == ThemeMode::Dark,
-                    false,
-                    false,
-                    MenuAction::SetThemeMode(ThemeMode::Dark),
-                ),
-                menu_action(
-                    "System",
-                    None,
-                    None,
-                    st.theme_mode == ThemeMode::System,
-                    false,
-                    false,
-                    MenuAction::SetThemeMode(ThemeMode::System),
-                ),
-            ],
+            "view" => {
+                let left_sc = shortcut_hint(&st, "app.toggle_sidebar");
+                let right_sc = shortcut_hint(&st, "app.toggle_item_pane");
+                let menubar_sc = shortcut_hint(&st, "app.toggle_menubar");
+                vec![
+                    menu_action(
+                        "Toggle Left Sidebar",
+                        None,
+                        left_sc.as_deref(),
+                        st.left_open,
+                        false,
+                        false,
+                        MenuAction::ToggleLeftSidebar,
+                    ),
+                    menu_action(
+                        "Toggle Right Inspector",
+                        None,
+                        right_sc.as_deref(),
+                        st.right_open,
+                        false,
+                        false,
+                        MenuAction::ToggleRightPane,
+                    ),
+                    menu_action(
+                        "Menu Bar",
+                        None,
+                        menubar_sc.as_deref(),
+                        st.show_menubar,
+                        false,
+                        false,
+                        MenuAction::ToggleMenubar,
+                    ),
+                    PopupMenuItem::Separator,
+                    menu_action(
+                        "Customize Cards…",
+                        Some("sliders-horizontal"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::Noop,
+                    ),
+                    PopupMenuItem::Separator,
+                    menu_action(
+                        "List view",
+                        None,
+                        None,
+                        st.view_mode == ViewMode::Cards,
+                        false,
+                        false,
+                        MenuAction::Noop,
+                    ),
+                    menu_action(
+                        "Classic table",
+                        None,
+                        None,
+                        st.view_mode == ViewMode::Table,
+                        false,
+                        false,
+                        MenuAction::Noop,
+                    ),
+                    PopupMenuItem::Separator,
+                    PopupMenuItem::Heading("Theme".into()),
+                    menu_action(
+                        "Light",
+                        None,
+                        None,
+                        st.theme_mode == ThemeMode::Light,
+                        false,
+                        false,
+                        MenuAction::SetThemeMode(ThemeMode::Light),
+                    ),
+                    menu_action(
+                        "Dark",
+                        None,
+                        None,
+                        st.theme_mode == ThemeMode::Dark,
+                        false,
+                        false,
+                        MenuAction::SetThemeMode(ThemeMode::Dark),
+                    ),
+                    menu_action(
+                        "System",
+                        None,
+                        None,
+                        st.theme_mode == ThemeMode::System,
+                        false,
+                        false,
+                        MenuAction::SetThemeMode(ThemeMode::System),
+                    ),
+                ]
+            }
             "go" => vec![
                 menu_action(
                     "Library",
@@ -486,6 +498,9 @@ impl TopBarView {
                 ),
             ],
             "tools" => {
+                let adv_search_sc = shortcut_hint(&st, "library.advanced_search");
+                let sync_sc = shortcut_hint(&st, "app.sync_now");
+                let sync_status_sc = shortcut_hint(&st, "app.sync_status");
                 let mut items = vec![
                     menu_action(
                         "Quick Cite Picker…",
@@ -515,6 +530,7 @@ impl TopBarView {
                         false,
                         MenuAction::OpenDuplicateMerge,
                     ),
+                    #[cfg(not(target_arch = "wasm32"))]
                     menu_action(
                         "Find Reference Updates…",
                         Some("refresh-cw"),
@@ -536,7 +552,7 @@ impl TopBarView {
                     menu_action(
                         "Advanced Search…",
                         Some("search"),
-                        Some("Ctrl+Shift+F"),
+                        adv_search_sc.as_deref(),
                         false,
                         false,
                         false,
@@ -546,7 +562,7 @@ impl TopBarView {
                     menu_action(
                         "Sync Now",
                         Some("refresh-cw"),
-                        None,
+                        sync_sc.as_deref(),
                         false,
                         false,
                         false,
@@ -555,7 +571,7 @@ impl TopBarView {
                     menu_action(
                         "Sync Status & Conflicts…",
                         Some("cloud"),
-                        None,
+                        sync_status_sc.as_deref(),
                         false,
                         false,
                         false,
@@ -610,16 +626,18 @@ impl TopBarView {
                 ));
                 items
             }
-            "help" => vec![
-                menu_action(
-                    "Keyboard Shortcuts…",
-                    Some("keyboard"),
-                    Some("?"),
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenShortcutHelp,
-                ),
+            "help" => {
+                let help_sc = shortcut_hint(&st, "app.shortcut_help");
+                vec![
+                    menu_action(
+                        "Keyboard Shortcuts…",
+                        Some("keyboard"),
+                        help_sc.as_deref(),
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenShortcutHelp,
+                    ),
                 menu_action(
                     "Diagnostic Report…",
                     Some("activity"),
@@ -685,7 +703,8 @@ impl TopBarView {
                     false,
                     MenuAction::OpenSettingsSection("sync".into()),
                 ),
-            ],
+            ]
+            }
             _ => vec![],
         }
     }
@@ -1378,6 +1397,11 @@ fn topbar_tooltip(
 
 fn format_sync_time(iso: &str) -> String {
     iso.get(..16).unwrap_or(iso).replace('T', " ")
+}
+
+fn shortcut_hint(st: &AppState, id: &str) -> Option<String> {
+    let text = st.shortcuts.display(id);
+    (text != "Not set").then_some(text)
 }
 
 fn menu_action(

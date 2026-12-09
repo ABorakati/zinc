@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	ensureOffscreenDocument,
+	hasOffscreenApi,
 	installBackgroundListeners,
 	loadRecentSaves,
 	loadSettings,
@@ -603,5 +604,52 @@ describe("background.ts — service worker message routing & storage proxy secur
 		);
 		await new Promise((r) => setTimeout(r, 20));
 		expect(calledPaths).toContain("/api/add/identifier");
+	});
+
+	test("degrades gracefully without throwing TypeError when chrome.offscreen is absent (Firefox MV3)", async () => {
+		expect(hasOffscreenApi()).toBe(true);
+
+		// Simulate Firefox MV3 where chrome.offscreen does not exist
+		mock.offscreenState.available = false;
+		expect(hasOffscreenApi()).toBe(false);
+
+		await expect(ensureOffscreenDocument()).rejects.toThrow(/Offscreen API is not available.*Firefox/i);
+
+		const ensureReply = await mock.dispatchMessage({ zincEnsureDb: true });
+		expect(ensureReply.handled).toBe(true);
+		expect(ensureReply.response).toMatchObject({
+			ok: false,
+			error: expect.stringMatching(/Offscreen API is not available/i),
+		});
+
+		// Browser-only mode in Firefox reports offline cleanly instead of an uncaught TypeError
+		await saveSettings({ mode: "browser" });
+		mock.tabsById.set(55, {
+			id: 55,
+			url: "https://example.org/paper",
+			title: "Firefox Paper",
+		});
+		const stateRes = await mock.dispatchMessage({ type: "zinc:getState", tabId: 55 });
+		expect(stateRes.handled).toBe(true);
+		expect(stateRes.response).toMatchObject({
+			ok: true,
+			mode: "offline",
+			error: expect.stringMatching(/Offscreen API is not available/i),
+		});
+
+		const saveRes = await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 55 });
+		expect(saveRes.handled).toBe(true);
+		expect(saveRes.response).toMatchObject({
+			ok: false,
+			error: expect.stringMatching(/Offscreen API is not available/i),
+		});
+
+		// Partial/stubbed chrome.offscreen without createDocument also degrades cleanly
+		Object.defineProperty(globalThis.chrome, "offscreen", {
+			configurable: true,
+			value: {},
+		});
+		expect(hasOffscreenApi()).toBe(false);
+		await expect(ensureOffscreenDocument()).rejects.toThrow(/Offscreen API is not available/i);
 	});
 });

@@ -43,6 +43,7 @@ pub fn parse_launch_query(search: &str) -> LaunchQuery {
             "theme" => match val.as_str() {
                 "dark" => out.theme_mode = Some(ThemeMode::Dark),
                 "light" => out.theme_mode = Some(ThemeMode::Light),
+                "system" => out.theme_mode = Some(ThemeMode::System),
                 _ => {}
             },
             "open" => {
@@ -192,7 +193,20 @@ pub fn run_zinc_web() {
                 |_window, cx| cx.new(|cx| ZincApp::new(app_state.clone(), cx)),
             );
             if let Ok(win) = window {
+                // Keep `ThemeMode::System` in sync with the browser's `prefers-color-scheme`,
+                // both at startup and whenever the user switches OS/browser appearance live.
+                let state = app_state.clone();
                 let _ = win.update(cx, |view, window, cx| {
+                    let appearance = window.appearance();
+                    state.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
+                    let state_obs = state.clone();
+                    window
+                        .observe_window_appearance(move |window, cx| {
+                            let appearance = window.appearance();
+                            state_obs.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
+                        })
+                        .detach();
+
                     let fh = view.focus_handle(cx);
                     window.focus(&fh, cx);
                 });
@@ -309,6 +323,14 @@ mod tests {
                 theme_mode: Some(ThemeMode::Dark),
                 open_demo: false,
                 reading_view: true,
+            }
+        );
+        assert_eq!(
+            parse_launch_query("?theme=system"),
+            LaunchQuery {
+                theme_mode: Some(ThemeMode::System),
+                open_demo: false,
+                reading_view: false,
             }
         );
         assert_eq!(parse_launch_query(""), LaunchQuery::default());

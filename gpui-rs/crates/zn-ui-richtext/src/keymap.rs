@@ -96,7 +96,7 @@ pub fn rebind(cx: &mut App) {
 /// elsewhere, so each shortcut is also bound with `ctrl`.
 pub fn bindings() -> Vec<KeyBinding> {
     let c = Some(KEY_CONTEXT);
-    let mac = cfg!(target_os = "macos");
+    let mac = zn_ui_theme::tokens::is_macos_platform();
     // Word movement uses alt on macOS and ctrl elsewhere.
     let word = if mac { "alt" } else { "ctrl" };
     let mut b = vec![

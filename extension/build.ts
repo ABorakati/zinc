@@ -7,6 +7,7 @@
 //
 // Options:
 //   --out <dir>         Output directory (default: extension/dist)
+//   --firefox           Transform staged manifest.json for Firefox MV3 (no offscreen, background.scripts)
 //   --reader-only       Build only the EPUB/snapshot reader into <out>/reader
 //   --library <dir>     Copy compiled WASM browser library into <out>/library
 //   --version <semver>  Stamp manifest.json version / version_name (e.g. 0.4.4-beta.1)
@@ -29,13 +30,54 @@ import { deflateRawSync } from "node:zlib";
 
 const EXT_DIR = import.meta.dir;
 
+export type ExtensionTarget = "chrome" | "firefox";
+
 export interface BuildOptions {
 	outDir: string;
 	readerOnly: boolean;
+	firefox?: boolean;
 	libraryDir?: string;
 	version?: string;
 	zipPath?: string;
 	minify: boolean;
+}
+
+/**
+ * Transform the canonical MV3 manifest for the requested browser target.
+ *
+ * - `"chrome"`: keeps Chrome/Edge MV3 `service_worker` and `"offscreen"` permission.
+ * - `"firefox"`: removes Chrome-only `"offscreen"` from `permissions`, converts
+ *   `background: { service_worker, type }` to Firefox MV3
+ *   `background: { scripts: ["background.js"], type: "module" }`, and preserves
+ *   `browser_specific_settings.gecko`.
+ */
+export function transformManifestForTarget(
+	manifest: Record<string, unknown>,
+	target: ExtensionTarget,
+): Record<string, unknown> {
+	const out = structuredClone(manifest) as Record<string, unknown>;
+	if (target === "firefox") {
+		if (Array.isArray(out.permissions)) {
+			out.permissions = out.permissions.filter((perm) => perm !== "offscreen");
+		}
+		const prevBg =
+			out.background && typeof out.background === "object"
+				? (out.background as Record<string, unknown>)
+				: {};
+		const script =
+			typeof prevBg.service_worker === "string" && prevBg.service_worker.trim().length > 0
+				? prevBg.service_worker.trim()
+				: "background.js";
+		const bgType =
+			typeof prevBg.type === "string" && prevBg.type.trim().length > 0
+				? prevBg.type.trim()
+				: "module";
+		out.background = {
+			scripts: [script],
+			type: bgType,
+		};
+	}
+	return out;
 }
 
 export interface ManifestVersion {
@@ -129,6 +171,7 @@ function usage(): string {
 
 Options:
   --out <dir>         Output directory (default: extension/dist)
+  --firefox           Stage Firefox MV3 manifest (background.scripts, no offscreen permission)
   --reader-only       Build only the reader bundle into <out>/reader
   --library <dir>     Copy compiled WASM browser library into <out>/library
   --version <semver>  Stamp manifest.json version / version_name
@@ -137,9 +180,10 @@ Options:
   -h, --help          Show this help message`;
 }
 
-function parseArgs(argv: string[]): BuildOptions {
+export function parseArgs(argv: string[]): BuildOptions {
 	let outDir = join(EXT_DIR, "dist");
 	let readerOnly = false;
+	let firefox = false;
 	let libraryDir: string | undefined;
 	let version: string | undefined;
 	let zipPath: string | undefined;
@@ -150,6 +194,8 @@ function parseArgs(argv: string[]): BuildOptions {
 		if (arg === "-h" || arg === "--help") {
 			console.log(usage());
 			process.exit(0);
+		} else if (arg === "--firefox") {
+			firefox = true;
 		} else if (arg === "--reader-only") {
 			readerOnly = true;
 		} else if (arg === "--minify") {
@@ -195,7 +241,7 @@ function parseArgs(argv: string[]): BuildOptions {
 		}
 	}
 
-	return { outDir, readerOnly, libraryDir, version, zipPath, minify };
+	return { outDir, readerOnly, firefox, libraryDir, version, zipPath, minify };
 }
 
 function assertExists(filePath: string, kind: "file" | "dir", label: string): void {
@@ -456,6 +502,9 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 		}
 	}
 
+	const target: ExtensionTarget = opts.firefox ? "firefox" : "chrome";
+	manifest = transformManifestForTarget(manifest, target);
+
 	rmSync(opts.outDir, { recursive: true, force: true });
 	mkdirSync(opts.outDir, { recursive: true });
 
@@ -511,7 +560,8 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 	const verNote = manifest.version_name
 		? `${String(manifest.version)} (${String(manifest.version_name)})`
 		: String(manifest.version ?? "unversioned");
-	console.log(`[extension/build] Built Zinc MV3 extension v${verNote} -> ${opts.outDir}`);
+	const targetLabel = target === "firefox" ? "Firefox MV3" : "Chrome MV3";
+	console.log(`[extension/build] Built Zinc ${targetLabel} extension v${verNote} -> ${opts.outDir}`);
 
 	if (opts.zipPath) {
 		const { fileCount, bytes } = createZipArchive(opts.outDir, opts.zipPath);

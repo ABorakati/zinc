@@ -14,6 +14,12 @@ use std::fmt;
 
 use gpui::Keystroke;
 
+/// Returns `true` when running on macOS (compile-time on native macOS, runtime browser
+/// `navigator.platform` / `navigator.userAgent` detection on `wasm32`, `false` on Windows/Linux).
+pub fn is_macos_platform() -> bool {
+    zn_ui_theme::tokens::is_macos_platform()
+}
+
 /// A command whose shortcut can be changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandDef {
@@ -289,11 +295,7 @@ impl Chord {
 
     /// The text GPUI key bindings use on this computer (`cmd-` on macOS, `ctrl-` elsewhere).
     pub fn to_gpui(&self) -> String {
-        self.build(if cfg!(target_os = "macos") {
-            "cmd"
-        } else {
-            "ctrl"
-        })
+        self.build(if is_macos_platform() { "cmd" } else { "ctrl" })
     }
 
     fn build(&self, primary_name: &str) -> String {
@@ -314,7 +316,7 @@ impl Chord {
 
     /// Text for people, such as `Ctrl+Shift+L` (`Cmd+Shift+L` on macOS).
     pub fn display(&self) -> String {
-        self.display_for(cfg!(target_os = "macos"))
+        self.display_for(is_macos_platform())
     }
 
     pub fn display_for(&self, mac: bool) -> String {
@@ -470,7 +472,7 @@ impl ShortcutRegistry {
 
     /// Text for people: `Ctrl+B`, `F1 / Ctrl+/`, or `Not set`.
     pub fn display(&self, id: &str) -> String {
-        self.display_for(id, cfg!(target_os = "macos"))
+        self.display_for(id, is_macos_platform())
     }
 
     /// Like [`display`](Self::display) for a chosen platform (`mac` spells Ctrl as Cmd).
@@ -796,5 +798,44 @@ mod tests {
         assert!(loaded.overrides().get("gone.command").is_none());
         assert!(!loaded.is_customised("app.toggle_sidebar"));
         assert_eq!(loaded.display_for("app.sync_now", false), "Ctrl+Alt+Y");
+    }
+
+    #[test]
+    fn platform_chord_formatting_matches_macos_and_non_macos_conventions() {
+        let reg = ShortcutRegistry::new();
+        assert_eq!(
+            reg.display_for("library.copy_citation", false),
+            "Ctrl+Shift+C"
+        );
+        assert_eq!(
+            reg.display_for("library.copy_citation", true),
+            "Cmd+Shift+C"
+        );
+        assert_eq!(
+            reg.display_for("library.copy_bibliography", false),
+            "Ctrl+Shift+A"
+        );
+        assert_eq!(
+            reg.display_for("library.copy_bibliography", true),
+            "Cmd+Shift+A"
+        );
+        assert_eq!(
+            reg.display_for("app.toggle_item_pane", false),
+            "Ctrl+Alt+R"
+        );
+        assert_eq!(
+            reg.display_for("app.toggle_item_pane", true),
+            "Cmd+Option+R"
+        );
+        assert_eq!(reg.display_for("app.toggle_menubar", false), "Alt+M");
+        assert_eq!(reg.display_for("app.toggle_menubar", true), "Option+M");
+
+        let is_mac = is_macos_platform();
+        assert_eq!(
+            reg.display("app.toggle_item_pane"),
+            reg.display_for("app.toggle_item_pane", is_mac)
+        );
+        let expected_gpui = if is_mac { "cmd-alt-r" } else { "ctrl-alt-r" };
+        assert_eq!(chord("ctrl-alt-r").to_gpui(), expected_gpui);
     }
 }

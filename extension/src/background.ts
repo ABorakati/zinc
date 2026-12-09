@@ -35,16 +35,27 @@ const BADGE_RED = "#B91C1C";
 let creatingOffscreen: Promise<void> | null = null;
 const badgeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+/** Returns true when the Chromium `chrome.offscreen` API is available in this browser. */
+export function hasOffscreenApi(): boolean {
+	const offscreen = globalThis.chrome?.offscreen;
+	return Boolean(offscreen && typeof offscreen.createDocument === "function");
+}
+
 /**
  * Ensure the browser library offscreen document (`library/offscreen.html`) exists.
  * Implements the `{ zincEnsureDb: true }` contract in `CONTRACT.md`.
+ *
+ * Browsers without `chrome.offscreen` (such as Firefox MV3) fail gracefully with a
+ * clear, actionable error instead of throwing an uncaught `TypeError`.
  */
 export async function ensureOffscreenDocument(): Promise<void> {
 	const offscreen = globalThis.chrome?.offscreen;
-	if (!offscreen) {
-		throw new Error("Offscreen API is not available in this browser");
+	if (!offscreen || typeof offscreen.createDocument !== "function") {
+		throw new Error(
+			"Offscreen API is not available in this browser (for example Firefox). Connect to Zinc Desktop or open the Zinc Library tab instead.",
+		);
 	}
-	if (await offscreen.hasDocument?.()) {
+	if (typeof offscreen.hasDocument === "function" && (await offscreen.hasDocument())) {
 		return;
 	}
 	creatingOffscreen ??= offscreen
@@ -453,7 +464,7 @@ function isOffscreenSender(sender: ChromeMessageSender): boolean {
 	) {
 		return true;
 	}
-	return /^chrome-extension:\/\/[a-p]{32}\/library\/offscreen\.html(\?|#|$)/.test(url);
+	return /^(?:chrome|moz)-extension:\/\/[^/]+\/library\/offscreen\.html(\?|#|$)/.test(url);
 }
 
 async function handleStorageProxy(
@@ -634,7 +645,7 @@ export function installBackgroundListeners(): void {
 	const api = globalThis.chrome;
 	if (!api?.runtime) return;
 
-	api.runtime.onInstalled.addListener(() => {
+	api.runtime.onInstalled?.addListener(() => {
 		registerContextMenus();
 	});
 

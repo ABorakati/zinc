@@ -146,6 +146,87 @@ impl FontChoice {
     }
 }
 
+/// Platform-appropriate default monospace font family.
+pub fn default_mono_font() -> &'static str {
+    #[cfg(target_arch = "wasm32")]
+    {
+        "monospace"
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+    {
+        "Cascadia Mono"
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
+    {
+        "SF Mono"
+    }
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "windows"),
+        not(target_os = "macos")
+    ))]
+    {
+        "DejaVu Sans Mono"
+    }
+}
+
+/// Checks whether a browser's `navigator.platform` and `navigator.userAgent` indicate macOS.
+///
+/// Matches macOS (`MacIntel`, `MacARM64`, `Macintosh`, `Mac OS X`) while avoiding false
+/// positives on iOS user agents containing `"like Mac OS X"`.
+pub fn is_macos_browser_agent(platform: &str, user_agent: &str) -> bool {
+    let p = platform.to_ascii_lowercase();
+    if p.contains("mac") {
+        return true;
+    }
+    let ua = user_agent.to_ascii_lowercase();
+    ua.contains("macintosh") || (ua.contains("mac os x") && !ua.contains("like mac os x"))
+}
+
+/// Returns `true` when running on macOS: compile-time `true` on native macOS, runtime
+/// `navigator.platform` / `navigator.userAgent` detection on `wasm32`, and `false` on
+/// Windows and Linux.
+pub fn is_macos_platform() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::sync::OnceLock;
+        static IS_MAC: OnceLock<bool> = OnceLock::new();
+        *IS_MAC.get_or_init(|| {
+            let global = js_sys::global();
+            let nav = match js_sys::Reflect::get(
+                &global,
+                &wasm_bindgen::JsValue::from_str("navigator"),
+            ) {
+                Ok(v) if v.is_object() => v,
+                _ => return false,
+            };
+            let platform = js_sys::Reflect::get(
+                &nav,
+                &wasm_bindgen::JsValue::from_str("platform"),
+            )
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+            let user_agent = js_sys::Reflect::get(
+                &nav,
+                &wasm_bindgen::JsValue::from_str("userAgent"),
+            )
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+            is_macos_browser_agent(&platform, &user_agent)
+        })
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
+    {
+        false
+    }
+}
+
 /// Exact Quiet Paper palette and typography tokens matching `gpui-ui/src/theme.ts`.
 #[derive(Debug, Clone)]
 pub struct ThemeTokens {
@@ -256,10 +337,7 @@ impl ThemeTokens {
                 font_sans: SharedString::from(font_choice.family()),
                 font_title: SharedString::from("Source Serif 4"),
                 font_card_title: SharedString::from("Manrope"),
-                #[cfg(target_arch = "wasm32")]
-                font_mono: SharedString::from("Inter"),
-                #[cfg(not(target_arch = "wasm32"))]
-                font_mono: SharedString::from("Cascadia Mono"),
+                font_mono: SharedString::from(default_mono_font()),
                 canvas: rgb(0xF7F6F3).into(),
                 topbar: rgb(0xF1EFEA).into(),
                 background: rgb(0xFFFFFF).into(),
@@ -309,10 +387,7 @@ impl ThemeTokens {
                 font_sans: SharedString::from(font_choice.family()),
                 font_title: SharedString::from("Source Serif 4"),
                 font_card_title: SharedString::from("Manrope"),
-                #[cfg(target_arch = "wasm32")]
-                font_mono: SharedString::from("Inter"),
-                #[cfg(not(target_arch = "wasm32"))]
-                font_mono: SharedString::from("Cascadia Mono"),
+                font_mono: SharedString::from(default_mono_font()),
                 canvas: rgb(0x141413).into(),
                 topbar: rgb(0x1A1917).into(),
                 background: rgb(0x1E1D1B).into(),
@@ -714,5 +789,65 @@ mod tests {
         assert_eq!(fam, ".AppleSystemUIFont");
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         assert_eq!(fam, "DejaVu Sans");
+    }
+
+    #[test]
+    fn mono_font_uses_platform_native_monospace_font() {
+        let mono = default_mono_font();
+        assert_ne!(
+            mono, "Inter",
+            "monospace font must never fall back to proportional Inter"
+        );
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(mono, "monospace");
+        #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+        assert_eq!(mono, "Cascadia Mono");
+        #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
+        assert_eq!(mono, "SF Mono");
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(target_os = "windows"),
+            not(target_os = "macos")
+        ))]
+        assert_eq!(mono, "DejaVu Sans Mono");
+
+        let light = ThemeTokens::build(
+            ThemeMode::Light,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+        );
+        let dark = ThemeTokens::build(
+            ThemeMode::Dark,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+        );
+        assert_eq!(light.font_mono.as_ref(), mono);
+        assert_eq!(dark.font_mono.as_ref(), mono);
+    }
+
+    #[test]
+    fn macos_browser_agent_detection_distinguishes_macos_from_windows_linux_and_ios() {
+        assert!(is_macos_browser_agent("MacIntel", ""));
+        assert!(is_macos_browser_agent("MacARM64", ""));
+        assert!(is_macos_browser_agent(
+            "",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+        ));
+        assert!(!is_macos_browser_agent(
+            "Win32",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        ));
+        assert!(!is_macos_browser_agent(
+            "Linux x86_64",
+            "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
+        ));
+        assert!(!is_macos_browser_agent(
+            "iPhone",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+        ));
     }
 }

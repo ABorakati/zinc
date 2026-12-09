@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
-import { parseExtensionVersion, writeZip } from "../build.ts";
+import {
+	buildExtension,
+	parseArgs,
+	parseExtensionVersion,
+	transformManifestForTarget,
+	writeZip,
+} from "../build.ts";
 import { readZip } from "../reader/zip.ts";
 
 const EXT_ROOT = resolve(import.meta.dir, "..");
@@ -21,6 +28,7 @@ interface ExtensionManifest {
 	};
 	background?: {
 		service_worker?: string;
+		scripts?: string[];
 		type?: string;
 	};
 	action?: {
@@ -173,5 +181,92 @@ describe("build.ts — version stamping and ZIP packaging helpers", () => {
 		expect(archive.list()).toEqual(["manifest.json", "assets/long.txt"]);
 		expect(await archive.readText("manifest.json")).toBe('{"manifest_version":3}');
 		expect(await archive.readText("assets/long.txt")).toBe(bigText);
+	});
+
+	test("parseArgs parses --firefox flag cleanly", () => {
+		expect(parseArgs([]).firefox).toBe(false);
+		expect(parseArgs(["--firefox"]).firefox).toBe(true);
+		expect(parseArgs(["--firefox", "--minify"]).minify).toBe(true);
+	});
+
+	test("transformManifestForTarget produces valid Chrome MV3 and Firefox MV3 manifests", () => {
+		const base = loadManifest() as unknown as Record<string, unknown>;
+
+		const chromeOut = transformManifestForTarget(base, "chrome") as unknown as ExtensionManifest;
+		expect(chromeOut.manifest_version).toBe(3);
+		expect(chromeOut.permissions).toContain("offscreen");
+		expect(chromeOut.background).toEqual({
+			service_worker: "background.js",
+			type: "module",
+		});
+		expect(chromeOut.browser_specific_settings?.gecko?.id).toBe("zinc-connector@zinc.app");
+
+		const firefoxOut = transformManifestForTarget(
+			base,
+			"firefox",
+		) as unknown as ExtensionManifest;
+		expect(firefoxOut.manifest_version).toBe(3);
+		expect(firefoxOut.permissions).not.toContain("offscreen");
+		expect(firefoxOut.permissions).toContain("activeTab");
+		expect(firefoxOut.permissions).toContain("nativeMessaging");
+		expect(firefoxOut.permissions).toContain("storage");
+		expect(firefoxOut.background).toEqual({
+			scripts: ["background.js"],
+			type: "module",
+		});
+		expect(firefoxOut.background?.service_worker).toBeUndefined();
+		expect(firefoxOut.browser_specific_settings?.gecko).toEqual({
+			id: "zinc-connector@zinc.app",
+			strict_min_version: "121.0",
+		});
+
+		// Base manifest object must not be mutated in place
+		expect((base as unknown as ExtensionManifest).permissions).toContain("offscreen");
+		expect((base as unknown as ExtensionManifest).background?.service_worker).toBe("background.js");
+	});
+
+	test("buildExtension stages valid Chrome MV3 and Firefox MV3 bundles on disk", async () => {
+		const tmpRoot = mkdtempSync(join(tmpdir(), "zinc-ext-parity-"));
+		try {
+			const chromeDir = join(tmpRoot, "chrome");
+			const firefoxDir = join(tmpRoot, "firefox");
+
+			await buildExtension({
+				outDir: chromeDir,
+				readerOnly: false,
+				firefox: false,
+				minify: false,
+			});
+			await buildExtension({
+				outDir: firefoxDir,
+				readerOnly: false,
+				firefox: true,
+				minify: false,
+			});
+
+			const chromeManifest = JSON.parse(
+				readFileSync(join(chromeDir, "manifest.json"), "utf8"),
+			) as ExtensionManifest;
+			expect(chromeManifest.permissions).toContain("offscreen");
+			expect(chromeManifest.background?.service_worker).toBe("background.js");
+			expect(chromeManifest.background?.scripts).toBeUndefined();
+
+			const firefoxManifest = JSON.parse(
+				readFileSync(join(firefoxDir, "manifest.json"), "utf8"),
+			) as ExtensionManifest;
+			expect(firefoxManifest.manifest_version).toBe(3);
+			expect(firefoxManifest.permissions).not.toContain("offscreen");
+			expect(firefoxManifest.background).toEqual({
+				scripts: ["background.js"],
+				type: "module",
+			});
+			expect(firefoxManifest.background?.service_worker).toBeUndefined();
+			expect(firefoxManifest.browser_specific_settings?.gecko?.id).toBe(
+				"zinc-connector@zinc.app",
+			);
+			expect(existsSync(join(firefoxDir, "background.js"))).toBe(true);
+		} finally {
+			rmSync(tmpRoot, { recursive: true, force: true });
+		}
 	});
 });
