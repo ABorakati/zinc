@@ -124,15 +124,20 @@ pub use translators::{
     extract_leading_json_object, parse_translator_file, parse_translator_header, TranslatorCatalog,
     TranslatorMeta, TRANSLATOR_EXPORT, TRANSLATOR_IMPORT, TRANSLATOR_SEARCH, TRANSLATOR_WEB,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use web_extractor::CatalogWebExtractorAdapter;
 pub use web_extractor::{
-    sort_detect_matches, url_patterns_match, wire_error_to_call_error,
-    wire_result_to_detect, wire_result_to_extracted_items, WebDetectMatch, WebDetectReport,
-    WebDetectResult, WebExtractBestReport, WebExtractFailure, WebExtractInput, WebExtractOutcome,
-    WebExtractedItem, WebExtractorCallError, WebExtractorHandler, WebExtractorManifestConfig,
-    WebExtractorRegistration, WebExtractorRegistry, DEFAULT_WEB_EXTRACTOR_PRIORITY,
-    MAX_EXTRACTED_ITEMS, MAX_EXTRACT_HTML_BYTES, MAX_PDF_URLS_PER_ITEM, WEB_EXTRACTOR_DETECT_FN,
+    register_plugin_host_extractors, sort_detect_matches, url_patterns_match,
+    wire_error_to_call_error, wire_result_to_detect, wire_result_to_extracted_items,
+    WebDetectMatch, WebDetectReport, WebDetectResult, WebExtractBestReport, WebExtractFailure,
+    WebExtractInput, WebExtractOutcome, WebExtractedItem, WebExtractorCallError,
+    WebExtractorHandler, WebExtractorManifestConfig, WebExtractorRegistration,
+    WebExtractorRegistry, DEFAULT_WEB_EXTRACTOR_PRIORITY, GENERIC_ZOTERO_TRANSLATOR_IDS,
+    MAX_EXTRACTED_ITEMS, MAX_EXTRACT_HTML_BYTES, MAX_PDF_URLS_PER_ITEM,
+    NATIVE_RICH_EXTRACTOR_PRIORITY, NATIVE_WEBPAGE_FALLBACK_PRIORITY, WEB_EXTRACTOR_DETECT_FN,
     WEB_EXTRACTOR_EXTRACT_FN, WEB_EXTRACTOR_IFACE, WEB_EXTRACT_DEADLINE_MS,
-    WEB_EXTRACT_DETECT_DEADLINE_MS,
+    WEB_EXTRACT_DETECT_DEADLINE_MS, ZOTERO_CATALOG_EXTRACTOR_ID,
+    ZOTERO_TRANSLATOR_PRIORITY_OFFSET,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

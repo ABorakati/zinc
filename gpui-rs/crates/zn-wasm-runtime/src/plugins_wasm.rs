@@ -422,6 +422,23 @@ impl PluginHostRuntime {
         WebDetectReport::default()
     }
 
+    pub fn detect_web_with_plugin(
+        &mut self,
+        _plugin_id: &str,
+        _input: &WebExtractInput,
+    ) -> Result<Option<crate::web_extractor::WebDetectResult>, WebExtractFailure> {
+        Ok(None)
+    }
+
+    pub fn detect_web_with_plugin_timeout(
+        &mut self,
+        plugin_id: &str,
+        input: &WebExtractInput,
+        _deadline_ms: u64,
+    ) -> Result<Option<crate::web_extractor::WebDetectResult>, WebExtractFailure> {
+        self.detect_web_with_plugin(plugin_id, input)
+    }
+
     pub fn extract_web_with_plugin(
         &mut self,
         plugin_id: &str,

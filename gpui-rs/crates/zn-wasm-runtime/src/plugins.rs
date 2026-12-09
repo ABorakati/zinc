@@ -53,7 +53,8 @@ use crate::sandbox::{
 use crate::events::{LifecycleReason, PluginEvent, PluginEventBus, PrefScope, TimerKind};
 use crate::web_extractor::{
     sort_detect_matches, url_patterns_match, wire_result_to_detect,
-    wire_result_to_extracted_items, WebDetectMatch, WebDetectReport, WebExtractBestReport,
+    wire_result_to_extracted_items, WebDetectMatch, WebDetectReport, WebDetectResult,
+    WebExtractBestReport,
     WebExtractFailure, WebExtractInput, WebExtractOutcome, WebExtractedItem,
     WebExtractorHandler, WebExtractorManifestConfig, WebExtractorRegistration,
     DEFAULT_WEB_EXTRACTOR_PRIORITY, MAX_EXTRACTED_ITEMS, WEB_EXTRACTOR_DETECT_FN,
@@ -2537,6 +2538,89 @@ impl PluginHostRuntime {
 
         sort_detect_matches(&mut report.matches);
         report
+    }
+
+    /// Runs `web-extractor.detect` on a single enabled plugin using the default deadline
+    /// ([`WEB_EXTRACT_DETECT_DEADLINE_MS`]). Returns `Ok(None)` when the plugin is disabled,
+    /// does not match the URL pre-filter, does not export `web-extractor`, or declines the page.
+    pub fn detect_web_with_plugin(
+        &mut self,
+        plugin_id: &str,
+        input: &WebExtractInput,
+    ) -> Result<Option<WebDetectResult>, WebExtractFailure> {
+        self.detect_web_with_plugin_timeout(plugin_id, input, WEB_EXTRACT_DETECT_DEADLINE_MS)
+    }
+
+    /// Runs `web-extractor.detect` on a single enabled plugin with an explicit wall-clock
+    /// `deadline_ms`.
+    pub fn detect_web_with_plugin_timeout(
+        &mut self,
+        plugin_id: &str,
+        input: &WebExtractInput,
+        deadline_ms: u64,
+    ) -> Result<Option<WebDetectResult>, WebExtractFailure> {
+        if let Err(msg) = input.validate() {
+            return Err(WebExtractFailure {
+                plugin_id: plugin_id.to_owned(),
+                phase: WEB_EXTRACTOR_DETECT_FN.to_owned(),
+                message: msg,
+                timed_out: false,
+            });
+        }
+        let Some(rec) = self.plugins.get(plugin_id) else {
+            return Ok(None);
+        };
+        if !rec.summary.enabled {
+            return Ok(None);
+        }
+        if let Some(cfg) = &rec.web_extractor {
+            if !url_patterns_match(&cfg.url_patterns, &input.url) {
+                return Ok(None);
+            }
+        }
+
+        let engine = self
+            .is_sandbox_initialized()
+            .then(|| self.sandbox_try().map(|s| s.engine().clone()).ok())
+            .flatten();
+        let call_args = [input.to_wit_json()];
+
+        let component_res = self
+            .plugins
+            .get_mut(plugin_id)
+            .and_then(|rec| rec.component.as_mut())
+            .filter(|h| {
+                h.has_export(WEB_EXTRACTOR_IFACE, WEB_EXTRACTOR_DETECT_FN)
+                    && h.has_export(WEB_EXTRACTOR_IFACE, WEB_EXTRACTOR_EXTRACT_FN)
+            })
+            .map(|handle| match engine.as_ref() {
+                Some(engine) => handle.call_export_within(
+                    WEB_EXTRACTOR_IFACE,
+                    WEB_EXTRACTOR_DETECT_FN,
+                    &call_args,
+                    engine,
+                    deadline_ms,
+                ),
+                None => {
+                    handle.call_export(WEB_EXTRACTOR_IFACE, WEB_EXTRACTOR_DETECT_FN, &call_args)
+                }
+            });
+
+        let parsed = if let Some(wire_res) = component_res {
+            wire_result_to_detect(wire_res)
+        } else if let Some(handler) = self.web_extractor_handlers.get_mut(plugin_id) {
+            handler.detect(input)
+        } else {
+            return Ok(None);
+        };
+
+        match parsed {
+            Ok(opt) => Ok(opt),
+            Err(err) => match err.into_failure(plugin_id, WEB_EXTRACTOR_DETECT_FN) {
+                Some(failure) => Err(failure),
+                None => Ok(None),
+            },
+        }
     }
 
     /// Runs `web-extractor.extract` on a single enabled plugin using the default deadline

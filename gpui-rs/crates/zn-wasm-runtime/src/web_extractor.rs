@@ -12,11 +12,18 @@
 //! [`crate::PluginHostRuntime`] (gated behind `#[cfg(not(target_arch = "wasm32"))]`).
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use zn_plugin_sup::{WireError, WireResult};
+
+use crate::PluginHostRuntime;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::translator_js::TranslatorRunOptions;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::translators::{TranslatorCatalog, TranslatorMeta};
 
 /// Short WIT interface name (`zinc:plugin/web-extractor@0.1.0`).
 pub const WEB_EXTRACTOR_IFACE: &str = "web-extractor";
@@ -27,6 +34,24 @@ pub const WEB_EXTRACTOR_EXTRACT_FN: &str = "extract";
 
 /// Default precedence rank (matches Zotero's standard site-specific translator priority; lower runs first).
 pub const DEFAULT_WEB_EXTRACTOR_PRIORITY: u16 = 100;
+/// Priority tier for Zinc's built-in native Rust HTML metadata extractor when structured/scholarly
+/// metadata or identifier enrichment is found. Installed site WASM plugins (`< 500`) run first.
+pub const NATIVE_RICH_EXTRACTOR_PRIORITY: u16 = 500;
+/// Base priority offset for optional user-installed Zotero JS site translators when run inside a
+/// unified [`WebExtractorRegistry`] (`1000..=1499`, after rich native extraction and before generic
+/// webpage fallback).
+pub const ZOTERO_TRANSLATOR_PRIORITY_OFFSET: u16 = 1_000;
+/// Priority tier for Zinc's built-in native generic `webpage` fallback (runs last).
+pub const NATIVE_WEBPAGE_FALLBACK_PRIORITY: u16 = 1_500;
+/// Registry ID used when registering [`CatalogWebExtractorAdapter`] into a [`WebExtractorRegistry`].
+pub const ZOTERO_CATALOG_EXTRACTOR_ID: &str = "zinc:zotero-translators";
+/// Generic Zotero web translators superseded by Zinc's built-in native Rust HTML metadata extractor
+/// (`Embedded Metadata`, `DOI`, and `COinS`).
+pub const GENERIC_ZOTERO_TRANSLATOR_IDS: &[&str] = &[
+    "951c027d-74ac-47d4-a107-9c3069ab7b48", // Embedded Metadata
+    "c159dcfe-8a53-4301-a499-30f6549c340d", // DOI
+    "05d07af9-105a-4572-99f6-a8e231c0daef", // COinS
+];
 /// Default per-call wall-clock deadline for `web-extractor.detect` (milliseconds).
 pub const WEB_EXTRACT_DETECT_DEADLINE_MS: u64 = 3_000;
 /// Default per-call wall-clock deadline for `web-extractor.extract` (milliseconds).
@@ -876,6 +901,263 @@ impl WebExtractorRegistry {
     }
 }
 
+/// Bridges an individual active plugin in [`PluginHostRuntime`] into a [`WebExtractorRegistry`] so
+/// installed WASM `.znplugin` extractors, built-in native extractors, and optional user-installed
+/// Zotero translators run through one priority-sorted, error-isolated pipeline.
+struct PluginHostSingleExtractor {
+    plugin_id: String,
+    plugin_host: Arc<Mutex<PluginHostRuntime>>,
+}
+
+impl PluginHostSingleExtractor {
+    fn map_failure(failure: WebExtractFailure) -> WebExtractorCallError {
+        if failure.timed_out {
+            WebExtractorCallError::Timeout {
+                ms: if failure.phase == WEB_EXTRACTOR_DETECT_FN {
+                    WEB_EXTRACT_DETECT_DEADLINE_MS
+                } else {
+                    WEB_EXTRACT_DEADLINE_MS
+                },
+            }
+        } else {
+            WebExtractorCallError::Trap(failure.message)
+        }
+    }
+}
+
+impl WebExtractorHandler for PluginHostSingleExtractor {
+    fn detect(
+        &mut self,
+        input: &WebExtractInput,
+    ) -> Result<Option<WebDetectResult>, WebExtractorCallError> {
+        let mut host = self
+            .plugin_host
+            .lock()
+            .map_err(|_| WebExtractorCallError::Trap("plugin host lock poisoned".to_owned()))?;
+        host.detect_web_with_plugin(&self.plugin_id, input)
+            .map_err(Self::map_failure)
+    }
+
+    fn extract(
+        &mut self,
+        input: &WebExtractInput,
+    ) -> Result<Vec<WebExtractedItem>, WebExtractorCallError> {
+        let mut host = self
+            .plugin_host
+            .lock()
+            .map_err(|_| WebExtractorCallError::Trap("plugin host lock poisoned".to_owned()))?;
+        host.extract_web_with_plugin(&self.plugin_id, input)
+            .map_err(Self::map_failure)
+    }
+}
+
+/// Registers every enabled, active, URL-matching `web-extractor` plugin from `plugin_host` into
+/// `registry` using each plugin's configured manifest priority.
+///
+/// Returns the number of matching plugins registered. The mutex is only held briefly to snapshot
+/// registrations and again inside each plugin's `detect`/`extract` call (never across HTTP I/O).
+pub fn register_plugin_host_extractors(
+    registry: &mut WebExtractorRegistry,
+    plugin_host: Arc<Mutex<PluginHostRuntime>>,
+    url: &str,
+) -> usize {
+    let regs = {
+        let Ok(host) = plugin_host.lock() else {
+            return 0;
+        };
+        host.list_web_extractors()
+            .into_iter()
+            .filter(|reg| reg.active && reg.matches_url(url))
+            .collect::<Vec<_>>()
+    };
+
+    let count = regs.len();
+    for reg in regs {
+        let handler = PluginHostSingleExtractor {
+            plugin_id: reg.plugin_id.clone(),
+            plugin_host: Arc::clone(&plugin_host),
+        };
+        registry.register(
+            reg.plugin_id,
+            reg.label,
+            reg.url_patterns,
+            reg.default_priority,
+            true,
+            Box::new(handler),
+        );
+    }
+    count
+}
+
+/// Adapts an optional user-installed [`TranslatorCatalog`] (QuickJS-NG Zotero `.js` site
+/// translators) to the [`WebExtractorHandler`] trait so it participates cleanly in a unified
+/// [`WebExtractorRegistry`] alongside installed WASM `.znplugin` extractors and Zinc's built-in
+/// native Rust HTML metadata extractor.
+///
+/// By default:
+/// - Generic translators (`Embedded Metadata`, `DOI`, `COinS`) are skipped because Zinc's built-in
+///   Rust extractor handles those standards natively.
+/// - `detect` only matches URL target regexes (zero QuickJS execution); JavaScript runs lazily in
+///   `extract` only if no higher-priority extractor (WASM plugin or rich native metadata) succeeds.
+/// - Reported priority is `ZOTERO_TRANSLATOR_PRIORITY_OFFSET + clamped_zotero_priority`
+///   (`1000..=1499`), sitting cleanly between rich native metadata (`500`) and generic webpage
+///   fallback (`1500`).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct CatalogWebExtractorAdapter {
+    catalog: TranslatorCatalog,
+    allow_network: bool,
+    skip_generic: bool,
+    priority_offset: u16,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CatalogWebExtractorAdapter {
+    pub fn new(catalog: TranslatorCatalog, allow_network: bool) -> Self {
+        Self {
+            catalog,
+            allow_network,
+            skip_generic: true,
+            priority_offset: ZOTERO_TRANSLATOR_PRIORITY_OFFSET,
+        }
+    }
+
+    pub fn with_skip_generic(mut self, skip_generic: bool) -> Self {
+        self.skip_generic = skip_generic;
+        self
+    }
+
+    pub fn with_priority_offset(mut self, offset: u16) -> Self {
+        self.priority_offset = offset;
+        self
+    }
+
+    /// Returns URL-matching site translators in priority order (excluding generic translators when
+    /// `skip_generic` is enabled).
+    pub fn matching_translators(&self, url: &str) -> Vec<&TranslatorMeta> {
+        self.catalog
+            .match_url(url)
+            .into_iter()
+            .filter(|meta| {
+                !self.skip_generic
+                    || !GENERIC_ZOTERO_TRANSLATOR_IDS.contains(&meta.translator_id.as_str())
+            })
+            .collect()
+    }
+
+    /// Returns `true` if at least one candidate site translator matches `url`.
+    pub fn has_matching_translators(&self, url: &str) -> bool {
+        !self.matching_translators(url).is_empty()
+    }
+
+    fn effective_priority(&self, raw_priority: i32) -> u16 {
+        if self.priority_offset > 0 {
+            let clamped = raw_priority.clamp(0, 499) as u16;
+            self.priority_offset.saturating_add(clamped)
+        } else {
+            raw_priority.clamp(0, u16::MAX as i32) as u16
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pdf_urls_from_translator_item(item: &Map<String, Value>) -> Vec<String> {
+    let Some(attachments) = item.get("attachments").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    for att in attachments {
+        if urls.len() >= MAX_PDF_URLS_PER_ITEM {
+            break;
+        }
+        let is_pdf = att
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("application/pdf"));
+        if !is_pdf {
+            continue;
+        }
+        if let Some(u) = att
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            urls.push(u.to_owned());
+        }
+    }
+    urls
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WebExtractorHandler for CatalogWebExtractorAdapter {
+    fn detect(
+        &mut self,
+        input: &WebExtractInput,
+    ) -> Result<Option<WebDetectResult>, WebExtractorCallError> {
+        let matches = self.matching_translators(&input.url);
+        let Some(first) = matches.first() else {
+            return Ok(None);
+        };
+        Ok(Some(WebDetectResult {
+            item_type: "webpage".to_owned(),
+            label: Some(first.label.clone()),
+            priority: self.effective_priority(first.priority),
+            multi_item: false,
+        }))
+    }
+
+    fn extract(
+        &mut self,
+        input: &WebExtractInput,
+    ) -> Result<Vec<WebExtractedItem>, WebExtractorCallError> {
+        let matches = self.matching_translators(&input.url);
+        let mut last_err: Option<String> = None;
+
+        for meta in matches {
+            let mut opts = TranslatorRunOptions::default();
+            opts.allow_network = self.allow_network;
+            match self.catalog.run_web_translator_with_options(
+                &meta.translator_id,
+                &input.url,
+                &input.html,
+                opts,
+            ) {
+                Ok(result) => {
+                    let mut out = Vec::new();
+                    for val in result.items {
+                        if out.len() >= MAX_EXTRACTED_ITEMS {
+                            break;
+                        }
+                        if let Value::Object(obj) = val {
+                            let pdf_urls = pdf_urls_from_translator_item(&obj);
+                            if let Ok(item_json) = serde_json::to_string(&Value::Object(obj)) {
+                                out.push(WebExtractedItem {
+                                    item_json,
+                                    pdf_urls,
+                                    snapshot_title: None,
+                                });
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        return Ok(out);
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(format!("{}: {err}", meta.label));
+                }
+            }
+        }
+
+        if let Some(msg) = last_err {
+            Err(WebExtractorCallError::Trap(msg))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1347,5 +1629,262 @@ mod tests {
             items[0].parsed_item().unwrap()["title"],
             "Design Data-Intensive Apps"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn catalog_web_extractor_adapter_integrates_with_registry_and_respects_priority() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zn-web-extractor-catalog-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp translator dir");
+
+        std::fs::write(
+            dir.join("CaseRepo.js"),
+            r#"{
+                "translatorID": "11111111-2222-3333-4444-555555555555",
+                "label": "Case Repo",
+                "target": "^https?://cases\\.example\\.test/",
+                "priority": 100,
+                "translatorType": 4
+            }
+            function detectWeb(doc, url) {
+                return doc.querySelector(".court") ? "case" : false;
+            }
+            function doWeb(doc, url) {
+                var item = new Zotero.Item("case");
+                item.title = doc.querySelector("h1").textContent;
+                item.court = doc.querySelector(".court").textContent;
+                item.url = url;
+                item.complete();
+            }"#,
+        )
+        .expect("write synthetic site translator");
+
+        // Also include Embedded Metadata to verify generic translators are skipped by default.
+        std::fs::write(
+            dir.join("EmbeddedMetadata.js"),
+            r#"{
+                "translatorID": "951c027d-74ac-47d4-a107-9c3069ab7b48",
+                "label": "Embedded Metadata",
+                "target": "",
+                "priority": 310,
+                "translatorType": 4
+            }
+            function detectWeb() { return "webpage"; }
+            function doWeb() {}"#,
+        )
+        .expect("write generic translator");
+
+        let catalog = TranslatorCatalog::from_dir(&dir);
+        let adapter = CatalogWebExtractorAdapter::new(catalog, false);
+        assert!(adapter.has_matching_translators("https://cases.example.test/42"));
+        assert!(!adapter.has_matching_translators("https://other.example.test/42"));
+
+        let input = WebExtractInput::new(
+            "https://cases.example.test/42",
+            "<html><body><h1>Smith v Jones</h1><span class=\"court\">UKSC</span></body></html>",
+        );
+
+        // 1. Healthy high-priority WASM extractor (priority 50) beats Zotero catalog (1100).
+        let mut reg = WebExtractorRegistry::new();
+        reg.register(
+            "wasm-cases@zinc.test",
+            "WASM Cases",
+            vec![r"^https?://cases\.example\.test/".to_owned()],
+            50,
+            true,
+            Box::new(StubExtractor {
+                detect_fn: Box::new(|_| {
+                    Ok(Some(WebDetectResult {
+                        item_type: "case".to_owned(),
+                        label: Some("WASM Cases".to_owned()),
+                        priority: 50,
+                        multi_item: false,
+                    }))
+                }),
+                extract_fn: Box::new(|_| {
+                    Ok(vec![WebExtractedItem {
+                        item_json: json!({
+                            "itemType": "case",
+                            "title": "From WASM Plugin",
+                        })
+                        .to_string(),
+                        pdf_urls: vec![],
+                        snapshot_title: None,
+                    }])
+                }),
+            }),
+        );
+        reg.register(
+            ZOTERO_CATALOG_EXTRACTOR_ID,
+            "Zotero Site Translators",
+            vec![],
+            ZOTERO_TRANSLATOR_PRIORITY_OFFSET,
+            true,
+            Box::new(adapter.clone()),
+        );
+
+        let report = reg.extract_best(&input);
+        let outcome = report.outcome.expect("WASM plugin outcome");
+        assert_eq!(outcome.plugin_id, "wasm-cases@zinc.test");
+        assert_eq!(
+            outcome.items[0].parsed_item().unwrap()["title"],
+            "From WASM Plugin"
+        );
+
+        // 2. If the high-priority WASM extractor traps, WebExtractorRegistry isolates the failure
+        //    and falls back cleanly to CatalogWebExtractorAdapter.
+        let mut fallback_reg = WebExtractorRegistry::new();
+        fallback_reg.register(
+            "broken-wasm@zinc.test",
+            "Broken WASM",
+            vec![r"^https?://cases\.example\.test/".to_owned()],
+            50,
+            true,
+            Box::new(StubExtractor {
+                detect_fn: Box::new(|_| {
+                    Ok(Some(WebDetectResult {
+                        item_type: "case".to_owned(),
+                        label: None,
+                        priority: 50,
+                        multi_item: false,
+                    }))
+                }),
+                extract_fn: Box::new(|_| Err(WebExtractorCallError::Trap("wasm panic".to_owned()))),
+            }),
+        );
+        fallback_reg.register(
+            ZOTERO_CATALOG_EXTRACTOR_ID,
+            "Zotero Site Translators",
+            vec![],
+            ZOTERO_TRANSLATOR_PRIORITY_OFFSET,
+            true,
+            Box::new(adapter),
+        );
+
+        let fallback_report = fallback_reg.extract_best(&input);
+        let fallback_outcome = fallback_report
+            .outcome
+            .expect("Zotero site translator fallback outcome");
+        assert_eq!(fallback_outcome.plugin_id, ZOTERO_CATALOG_EXTRACTOR_ID);
+        assert_eq!(
+            fallback_outcome.items[0].parsed_item().unwrap()["title"],
+            "Smith v Jones"
+        );
+        assert_eq!(
+            fallback_outcome.items[0].parsed_item().unwrap()["court"],
+            "UKSC"
+        );
+        assert_eq!(fallback_report.errors.len(), 1);
+        assert_eq!(fallback_report.errors[0].plugin_id, "broken-wasm@zinc.test");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn register_plugin_host_extractors_dispatches_through_unified_registry() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zn-web-extractor-host-{}-{nanos}",
+            std::process::id()
+        ));
+        let plugin_dir = dir.join("yt-plugin");
+        std::fs::create_dir_all(&plugin_dir).expect("create plugin dir");
+        std::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "manifest_version": 1,
+                "id": "yt-extractor@zinc.test",
+                "name": "YouTube Extractor",
+                "version": "0.1.0",
+                "main": {
+                    "wasm": "plugin.wasm",
+                    "world": "plugin-extractor"
+                },
+                "activation_events": ["onWebExtract"],
+                "permissions": { "capabilities": [] },
+                "web_extractor": {
+                    "label": "YouTube Video Extractor",
+                    "url_patterns": ["^https?://(www\\.)?youtube\\.com/watch"],
+                    "priority": 50
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("write manifest");
+
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(dir.clone(), false)],
+            dir.join("cache"),
+            None,
+        )
+        .expect("discover plugins");
+        host.register_web_extractor_handler(
+            "yt-extractor@zinc.test",
+            Box::new(StubExtractor {
+                detect_fn: Box::new(|_| {
+                    Ok(Some(WebDetectResult {
+                        item_type: "videoRecording".to_owned(),
+                        label: Some("YouTube Video Extractor".to_owned()),
+                        priority: 50,
+                        multi_item: false,
+                    }))
+                }),
+                extract_fn: Box::new(|_| {
+                    Ok(vec![WebExtractedItem {
+                        item_json: json!({
+                            "itemType": "videoRecording",
+                            "title": "Rust Wasm Components",
+                        })
+                        .to_string(),
+                        pdf_urls: vec![],
+                        snapshot_title: None,
+                    }])
+                }),
+            }),
+        );
+
+        let host = Arc::new(Mutex::new(host));
+        let mut reg = WebExtractorRegistry::new();
+        let non_match = register_plugin_host_extractors(
+            &mut reg,
+            Arc::clone(&host),
+            "https://example.org/article",
+        );
+        assert_eq!(non_match, 0);
+
+        let matched = register_plugin_host_extractors(
+            &mut reg,
+            Arc::clone(&host),
+            "https://www.youtube.com/watch?v=abc123",
+        );
+        assert_eq!(matched, 1);
+
+        let report = reg.extract_best(&WebExtractInput::new(
+            "https://www.youtube.com/watch?v=abc123",
+            "<html><head><title>Rust Wasm Components</title></head></html>",
+        ));
+        let outcome = report.outcome.expect("plugin host outcome");
+        assert_eq!(outcome.plugin_id, "yt-extractor@zinc.test");
+        assert_eq!(
+            outcome.items[0].parsed_item().unwrap()["title"],
+            "Rust Wasm Components"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

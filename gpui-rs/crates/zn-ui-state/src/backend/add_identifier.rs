@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
@@ -18,6 +18,8 @@ use zn_base::util::netguard::{
 };
 use zn_connector::additems::identifiers::{ParsedId, parse_identifiers};
 #[cfg(not(target_arch = "wasm32"))]
+use zn_connector::additems::html_meta::{ExtractedPageMetadata, extract_html_metadata};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_connector::additems::sources::{
     UrlMetadataResult, extract_and_enrich_html, fetch_url_metadata,
 };
@@ -30,7 +32,10 @@ use zn_services::UreqHttpBackend;
 use zn_wasm_runtime::is_safe_public_url;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_wasm_runtime::{
-    TranslatorCatalog, TranslatorMeta, TranslatorRunOptions, resolve_identifier_online,
+    CatalogWebExtractorAdapter, NATIVE_RICH_EXTRACTOR_PRIORITY, NATIVE_WEBPAGE_FALLBACK_PRIORITY,
+    PluginHostRuntime, TranslatorCatalog, WebDetectResult, WebExtractInput, WebExtractedItem,
+    WebExtractorCallError, WebExtractorHandler, WebExtractorRegistry, ZOTERO_CATALOG_EXTRACTOR_ID,
+    ZOTERO_TRANSLATOR_PRIORITY_OFFSET, register_plugin_host_extractors, resolve_identifier_online,
     translator_js::translate_public_page,
 };
 
@@ -92,14 +97,9 @@ enum Lookup {
     UnsupportedUrl,
 }
 
-/// Built-in generic Zotero web translators superseded by Zinc's native Rust HTML metadata
-/// extractor (`zn_connector::additems::html_meta`).
+/// Registry ID for Zinc's built-in pure-Rust HTML metadata extractor inside [`WebExtractorRegistry`].
 #[cfg(not(target_arch = "wasm32"))]
-const GENERIC_ZOTERO_TRANSLATOR_IDS: &[&str] = &[
-    "951c027d-74ac-47d4-a107-9c3069ab7b48", // Embedded Metadata
-    "c159dcfe-8a53-4301-a499-30f6549c340d", // DOI
-    "05d07af9-105a-4572-99f6-a8e231c0daef", // COinS
-];
+const NATIVE_HTML_META_EXTRACTOR_ID: &str = "zinc:native-html-meta";
 
 #[cfg(not(target_arch = "wasm32"))]
 const HTML_ACCEPT_HEADER: &str =
@@ -197,19 +197,31 @@ fn send_public_http_request(
     Err(CoreError::Io("Too many HTTP redirects".to_owned()))
 }
 
-/// Optional user-installed site-specific Zotero web translators matching `url`, in priority order.
-/// Generic fallback translators (Embedded Metadata, DOI, COinS) are excluded because Zinc's
-/// built-in native Rust extractor handles those standards natively.
 #[cfg(not(target_arch = "wasm32"))]
-fn matching_site_translators<'a>(
-    catalog: &'a TranslatorCatalog,
-    url: &str,
-) -> Vec<&'a TranslatorMeta> {
-    catalog
-        .match_url(url)
-        .into_iter()
-        .filter(|meta| !GENERIC_ZOTERO_TRANSLATOR_IDS.contains(&meta.translator_id.as_str()))
-        .collect()
+fn has_non_empty_title(item: &ItemData) -> bool {
+    item.get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|title| !title.trim().is_empty())
+}
+
+/// True when pure HTML extraction already found structured/scholarly metadata (non-`webpage`
+/// item type or Highwire/PRISM/COinS/Dublin Core tags) without requiring a network lookup.
+#[cfg(not(target_arch = "wasm32"))]
+fn has_rich_html_metadata(extracted: &ExtractedPageMetadata) -> bool {
+    let item_type = extracted
+        .item
+        .get("itemType")
+        .and_then(Value::as_str)
+        .unwrap_or("webpage");
+    if item_type != "webpage" {
+        return true;
+    }
+    extracted.sources.iter().any(|source| {
+        matches!(
+            source.as_str(),
+            "highwire" | "prism" | "coins" | "dublin-core"
+        )
+    })
 }
 
 /// True when native Rust extraction found authoritative or structured bibliographic metadata
@@ -228,12 +240,7 @@ fn has_rich_native_metadata(resolved: &UrlMetadataResult) -> bool {
     if item_type != "webpage" {
         return true;
     }
-    resolved.extracted.sources.iter().any(|source| {
-        matches!(
-            source.as_str(),
-            "highwire" | "prism" | "coins" | "dublin-core"
-        )
-    })
+    has_rich_html_metadata(&resolved.extracted)
 }
 
 /// Normalize a native `html_meta` item for `add_items_full` / `create_item`:
@@ -247,11 +254,7 @@ fn normalize_native_item(resolved: UrlMetadataResult) -> Option<ItemData> {
         .remove("pdf_url")
         .and_then(|v| v.as_str().map(str::to_owned))
         .or(resolved.extracted.pdf_url);
-    let has_title = item
-        .get("title")
-        .and_then(Value::as_str)
-        .is_some_and(|title| !title.trim().is_empty());
-    if !has_title {
+    if !has_non_empty_title(&item) {
         return None;
     }
     if let Some(pdf_url) = pdf_url
@@ -282,65 +285,228 @@ fn extract_translator_items(items: Vec<Value>) -> Vec<ItemData> {
         .collect()
 }
 
-/// Try optional user-installed site-specific Zotero translators against already-fetched HTML.
+/// Converts [`WebExtractedItem`] records returned from [`WebExtractorRegistry`] into Zinc
+/// [`ItemData`] maps, promoting safe public `pdf_urls` into standard `attachments` entries when
+/// the item does not already define `attachments`.
 #[cfg(not(target_arch = "wasm32"))]
-fn run_optional_site_translators(
-    catalog: &TranslatorCatalog,
-    site_translators: &[&TranslatorMeta],
-    url: &str,
-    html: &str,
-    allow_network: bool,
-) -> Option<Vec<ItemData>> {
-    for meta in site_translators {
-        let mut opts = TranslatorRunOptions::default();
-        opts.allow_network = allow_network;
-        if let Ok(result) =
-            catalog.run_web_translator_with_options(&meta.translator_id, url, html, opts)
-        {
-            let items = extract_translator_items(result.items);
-            if !items.is_empty() {
-                return Some(items);
+fn extracted_items_to_item_data(items: Vec<WebExtractedItem>) -> Vec<ItemData> {
+    let mut out = Vec::with_capacity(items.len());
+    for extracted in items {
+        let Ok(Value::Object(mut item)) = extracted.parsed_item() else {
+            continue;
+        };
+        let extra_pdf = item
+            .remove("pdf_url")
+            .and_then(|v| v.as_str().map(str::to_owned));
+        if !item.contains_key("attachments") {
+            let mut pdfs: Vec<String> = Vec::new();
+            for candidate in extracted.pdf_urls.into_iter().chain(extra_pdf) {
+                if is_safe_public_url(&candidate) && !pdfs.contains(&candidate) {
+                    pdfs.push(candidate);
+                }
+            }
+            if !pdfs.is_empty() {
+                let attachments: Vec<Value> = pdfs
+                    .into_iter()
+                    .map(|url| {
+                        json!({
+                            "title": "Full Text PDF",
+                            "url": url,
+                            "mimeType": "application/pdf",
+                        })
+                    })
+                    .collect();
+                item.insert("attachments".to_owned(), Value::Array(attachments));
             }
         }
+        out.push(item);
     }
-    None
+    out
 }
 
-/// Resolve a public web URL into one or more Zinc items.
+/// Adapts Zinc's built-in pure-Rust HTML metadata extractor + Crossref/PubMed/arXiv/ISBN
+/// enrichment to [`WebExtractorHandler`] so it participates in the same priority-sorted
+/// [`WebExtractorRegistry`] pipeline as installed `.znplugin` WASM extractors and optional
+/// user-installed Zotero translators.
 ///
-/// Priority order:
-/// 1. **Built-in native Rust HTML metadata extraction + identifier enrichment (default)**:
-///    Uses `zn_connector::additems::{html_meta, sources}` (`fetch_url_metadata` /
-///    `extract_and_enrich_html`) to extract Highwire/Google Scholar/BEPress, PRISM, Schema.org
-///    JSON-LD, COinS, Dublin Core, OpenGraph, and HTML fallbacks, and enriches discovered
-///    DOI/PMID/PMCID/arXiv/ISBN identifiers via Crossref/PubMed/Europe PMC/arXiv/Open Library.
-///    - When zero optional Zotero translators are installed (or none match the site), this is
-///      the complete path and succeeds cleanly without running any JavaScript.
-///    - When native extraction produces structured/scholarly metadata (identifier enrichment,
-///      non-`webpage` type, or Highwire/PRISM/COinS/Dublin Core tags), it returns immediately.
-/// 2. **Optional user-installed Zotero site translator fallback (`TranslatorCatalog`)**:
-///    If the user has installed optional Zotero translators (in `<data_dir>/translators`,
-///    Zotero's folder, or `ZN_TRANSLATORS_DIR`) and a non-generic site translator matches the
-///    URL, it runs when native extraction only found a generic `webpage`, found no title, or
-///    could not fetch the page directly (e.g., multi-item search results or sites without
-///    embedded scholarly meta tags).
-/// 3. **Native generic `webpage` fallback**:
-///    If optional site translators produce no items, any valid titled `webpage` extracted in
-///    step 1 is still returned.
+/// Priority reported by `detect`:
+/// - [`NATIVE_RICH_EXTRACTOR_PRIORITY`] (`500`) when structured/scholarly metadata or identifier
+///   enrichment is present (runs after site-specific WASM plugins `< 500`, before optional Zotero
+///   translators `1000..=1499`).
+/// - [`NATIVE_WEBPAGE_FALLBACK_PRIORITY`] (`1500`) when only a titled generic `webpage` is found
+///   (runs as final fallback after both WASM plugins and optional Zotero site translators).
+#[cfg(not(target_arch = "wasm32"))]
+struct NativeHtmlMetaExtractor {
+    http: Arc<dyn HttpBackend + Send + Sync>,
+    net_opts: NetOptions,
+    cached_enriched: Option<(String, UrlMetadataResult)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativeHtmlMetaExtractor {
+    fn new(http: Arc<dyn HttpBackend + Send + Sync>, net_opts: NetOptions) -> Self {
+        Self {
+            http,
+            net_opts,
+            cached_enriched: None,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WebExtractorHandler for NativeHtmlMetaExtractor {
+    fn detect(
+        &mut self,
+        input: &WebExtractInput,
+    ) -> Result<Option<WebDetectResult>, WebExtractorCallError> {
+        let extracted = extract_html_metadata(&input.html, &input.url);
+        let html_is_rich = has_rich_html_metadata(&extracted);
+        let has_identifiers = !extracted.identifiers.to_parsed_ids().is_empty();
+
+        // Fast zero-network path when HTML already provides structured scholarly metadata + title.
+        if html_is_rich && has_non_empty_title(&extracted.item) {
+            let item_type = extracted
+                .item
+                .get("itemType")
+                .and_then(Value::as_str)
+                .unwrap_or("webpage")
+                .to_owned();
+            return Ok(Some(WebDetectResult {
+                item_type,
+                label: Some("Zinc Built-in HTML Metadata".to_owned()),
+                priority: NATIVE_RICH_EXTRACTOR_PRIORITY,
+                multi_item: false,
+            }));
+        }
+
+        // If identifiers exist on a sparse/untitled page, resolve once and cache so we know
+        // accurately whether enrichment produced rich metadata before deciding priority.
+        if has_identifiers
+            && let Ok(resolved) =
+                extract_and_enrich_html(&*self.http, &input.html, &input.url, None, &self.net_opts, true)
+        {
+            let rich = has_rich_native_metadata(&resolved);
+            let titled = has_non_empty_title(&resolved.item);
+            let item_type = resolved
+                .item
+                .get("itemType")
+                .and_then(Value::as_str)
+                .unwrap_or("webpage")
+                .to_owned();
+            self.cached_enriched = Some((input.url.clone(), resolved));
+            if titled {
+                return Ok(Some(WebDetectResult {
+                    item_type,
+                    label: Some("Zinc Built-in HTML Metadata".to_owned()),
+                    priority: if rich {
+                        NATIVE_RICH_EXTRACTOR_PRIORITY
+                    } else {
+                        NATIVE_WEBPAGE_FALLBACK_PRIORITY
+                    },
+                    multi_item: false,
+                }));
+            }
+            return Ok(None);
+        }
+
+        if has_non_empty_title(&extracted.item) {
+            return Ok(Some(WebDetectResult {
+                item_type: "webpage".to_owned(),
+                label: Some("Zinc Built-in Webpage".to_owned()),
+                priority: NATIVE_WEBPAGE_FALLBACK_PRIORITY,
+                multi_item: false,
+            }));
+        }
+
+        Ok(None)
+    }
+
+    fn extract(
+        &mut self,
+        input: &WebExtractInput,
+    ) -> Result<Vec<WebExtractedItem>, WebExtractorCallError> {
+        let resolved = match self.cached_enriched.take() {
+            Some((url, cached)) if url == input.url => cached,
+            _ => extract_and_enrich_html(
+                &*self.http,
+                &input.html,
+                &input.url,
+                None,
+                &self.net_opts,
+                true,
+            )
+            .map_err(|err| WebExtractorCallError::Trap(err.to_string()))?,
+        };
+        let Some(item) = normalize_native_item(resolved) else {
+            return Ok(Vec::new());
+        };
+        let item_json = serde_json::to_string(&Value::Object(item))
+            .map_err(|err| WebExtractorCallError::InvalidResponse(err.to_string()))?;
+        Ok(vec![WebExtractedItem {
+            item_json,
+            pdf_urls: Vec::new(),
+            snapshot_title: None,
+        }])
+    }
+}
+
+/// Resolve a public web URL into one or more Zinc items through one unified priority-sorted
+/// [`WebExtractorRegistry`] pipeline:
+///
+/// 1. **Installed `.znplugin` WASM `web-extractor` plugins** (default priority `< 500`, e.g. `50`
+///    or `100`): run first for sites where the user installed a dedicated plugin; traps, timeouts,
+///    and empty results are isolated per plugin.
+/// 2. **Built-in native Rust HTML metadata extraction + identifier enrichment**
+///    ([`NATIVE_RICH_EXTRACTOR_PRIORITY`] = `500`): Highwire/Google Scholar/BEPress, PRISM,
+///    Schema.org JSON-LD & microdata, COinS, Dublin Core, and Crossref/PubMed/Europe PMC/arXiv/ISBN
+///    enrichment. When zero WASM extractors and zero optional Zotero site translators match the
+///    URL, this runs directly with zero WASM/JS overhead.
+/// 3. **Optional user-installed Zotero site translators** ([`ZOTERO_TRANSLATOR_PRIORITY_OFFSET`] =
+///    `1000..=1499` via [`CatalogWebExtractorAdapter`]): run only when the user installed Zotero
+///    translators and neither a WASM plugin nor rich native metadata handled the page.
+/// 4. **Built-in native generic `webpage` fallback** ([`NATIVE_WEBPAGE_FALLBACK_PRIORITY`] = `1500`):
+///    returns any valid titled webpage if higher-priority extractors returned nothing or failed.
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_web_url_with(
+    plugin_host: Option<&Arc<Mutex<PluginHostRuntime>>>,
     catalog: &TranslatorCatalog,
-    http: &dyn HttpBackend,
+    http: Arc<dyn HttpBackend + Send + Sync>,
     url: &str,
     net_opts: &NetOptions,
     allow_translator_network: bool,
 ) -> Lookup {
-    let site_translators = matching_site_translators(catalog, url);
+    let mut registry = WebExtractorRegistry::new();
+    let matched_plugins = plugin_host.map_or(0, |host| {
+        register_plugin_host_extractors(&mut registry, Arc::clone(host), url)
+    });
+    resolve_web_url_with_registry(
+        registry,
+        matched_plugins,
+        catalog,
+        http,
+        url,
+        net_opts,
+        allow_translator_network,
+    )
+}
 
-    // Default fast path: no optional user-installed site translator matches this URL
-    // (always true when zero Zotero translators are installed).
-    if site_translators.is_empty() {
-        return match fetch_url_metadata(http, url, None, net_opts, true) {
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_web_url_with_registry(
+    mut registry: WebExtractorRegistry,
+    matched_plugins: usize,
+    catalog: &TranslatorCatalog,
+    http: Arc<dyn HttpBackend + Send + Sync>,
+    url: &str,
+    net_opts: &NetOptions,
+    allow_translator_network: bool,
+) -> Lookup {
+    let catalog_adapter = CatalogWebExtractorAdapter::new(catalog.clone(), allow_translator_network);
+    let has_site_translators = catalog_adapter.has_matching_translators(url);
+
+    // Default fast path: no installed WASM web-extractor plugin and no optional user-installed
+    // Zotero site translator matches this URL.
+    if matched_plugins == 0 && !has_site_translators {
+        return match fetch_url_metadata(&*http, url, None, net_opts, true) {
             Ok(resolved) => match normalize_native_item(resolved) {
                 Some(item) => Lookup::Found(vec![item]),
                 None => Lookup::UnsupportedUrl,
@@ -349,40 +515,45 @@ fn resolve_web_url_with(
         };
     }
 
-    // Optional user-installed site translator(s) match this URL:
-    // Fetch the HTML once so native extraction runs first and any site-translator fallback
-    // reuses the same HTML without a second round-trip.
-    match http_get_bytes(http, url, HTML_ACCEPT_HEADER, net_opts) {
+    // Unified priority pipeline: fetch the HTML once and dispatch across WASM plugins,
+    // built-in native Rust `html_meta`, and optional user-installed Zotero site translators.
+    match http_get_bytes(&*http, url, HTML_ACCEPT_HEADER, net_opts) {
         Ok(Some(bytes)) => {
             let raw_html = String::from_utf8_lossy(&bytes);
             let html = raw_html.strip_prefix('\u{FEFF}').unwrap_or(&raw_html);
-            let native = extract_and_enrich_html(http, html, url, None, net_opts, true).ok();
-            let native_is_rich = native.as_ref().is_some_and(has_rich_native_metadata);
-            let native_item = native.and_then(normalize_native_item);
-
-            if native_is_rich && let Some(item) = native_item {
-                return Lookup::Found(vec![item]);
+            registry.register(
+                NATIVE_HTML_META_EXTRACTOR_ID,
+                "Zinc Built-in HTML Metadata",
+                Vec::new(),
+                NATIVE_RICH_EXTRACTOR_PRIORITY,
+                true,
+                Box::new(NativeHtmlMetaExtractor::new(http, net_opts.clone())),
+            );
+            if has_site_translators {
+                registry.register(
+                    ZOTERO_CATALOG_EXTRACTOR_ID,
+                    "Zotero Site Translators",
+                    Vec::new(),
+                    ZOTERO_TRANSLATOR_PRIORITY_OFFSET,
+                    true,
+                    Box::new(catalog_adapter),
+                );
             }
 
-            if let Some(items) = run_optional_site_translators(
-                catalog,
-                &site_translators,
-                url,
-                html,
-                allow_translator_network,
-            ) {
-                return Lookup::Found(items);
+            let input = WebExtractInput::new(url, html).with_content_type("text/html");
+            let report = registry.extract_best(&input);
+            if let Some(outcome) = report.outcome {
+                let items = extracted_items_to_item_data(outcome.items);
+                if !items.is_empty() {
+                    return Lookup::Found(items);
+                }
             }
-
-            match native_item {
-                Some(item) => Lookup::Found(vec![item]),
-                None => Lookup::UnsupportedUrl,
-            }
+            Lookup::UnsupportedUrl
         }
         Ok(None) | Err(_) => {
             // Native fetch failed (e.g. 403/cookies/custom site API): let an optional
             // user-installed site translator try via its own guarded HTTP session.
-            if allow_translator_network {
+            if has_site_translators && allow_translator_network {
                 match translate_public_page(catalog, url) {
                     Ok(result) => {
                         let items = extract_translator_items(result.items);
@@ -403,8 +574,9 @@ fn resolve_web_url_with(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_online(
+    plugin_host: Option<&Arc<Mutex<PluginHostRuntime>>>,
     catalog: &TranslatorCatalog,
-    http: &dyn HttpBackend,
+    http: Arc<dyn HttpBackend + Send + Sync>,
     identifier: &Identifier,
     net_opts: &NetOptions,
     allow_translator_network: bool,
@@ -414,9 +586,14 @@ fn resolve_online(
             Ok(Value::Object(item)) => Lookup::Found(vec![item]),
             _ => Lookup::NotFound,
         },
-        Identifier::WebPage(url) => {
-            resolve_web_url_with(catalog, http, url, net_opts, allow_translator_network)
-        }
+        Identifier::WebPage(url) => resolve_web_url_with(
+            plugin_host,
+            catalog,
+            http,
+            url,
+            net_opts,
+            allow_translator_network,
+        ),
     }
 }
 
@@ -475,6 +652,7 @@ impl AppState {
     ) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let plugin_host = self.plugin_host.clone();
             let catalog = self.translators.clone();
             let using_hook = self.metadata_http_hook.is_some();
             let http: Arc<dyn HttpBackend + Send + Sync> = self
@@ -493,7 +671,16 @@ impl AppState {
             self.start_identifier_lookup(
                 identifiers,
                 unknown,
-                move |id| resolve_online(&catalog, &*http, id, &net_opts, !using_hook),
+                move |id| {
+                    resolve_online(
+                        Some(&plugin_host),
+                        &catalog,
+                        Arc::clone(&http),
+                        id,
+                        &net_opts,
+                        !using_hook,
+                    )
+                },
                 Self::find_and_attach_pdf_quiet,
                 cx,
             );
@@ -867,11 +1054,13 @@ mod tests {
             }
         });
 
-        let http = StubHttp::new()
-            .with_html(page_url, html)
-            .with_json(crossref_url, crossref_body);
+        let http: Arc<dyn HttpBackend + Send + Sync> = Arc::new(
+            StubHttp::new()
+                .with_html(page_url, html)
+                .with_json(crossref_url, crossref_body),
+        );
 
-        let lookup = resolve_web_url_with(&catalog, &http, page_url, &fast_net_opts(), false);
+        let lookup = resolve_web_url_with(None, &catalog, http, page_url, &fast_net_opts(), false);
         let Lookup::Found(items) = lookup else {
             panic!("expected Lookup::Found from native html_meta, got {lookup:?}");
         };
@@ -913,19 +1102,26 @@ mod tests {
         let empty_url = "https://notes.example.org/blank";
         let missing_url = "https://notes.example.org/missing";
 
-        let http = StubHttp::new()
-            .with_html(
-                blog_url,
-                r#"<!doctype html><html><head>
+        let http: Arc<dyn HttpBackend + Send + Sync> = Arc::new(
+            StubHttp::new()
+                .with_html(
+                    blog_url,
+                    r#"<!doctype html><html><head>
                     <meta property="og:title" content="Reference Managers in Rust">
                     <meta property="og:description" content="Notes on native HTML extraction.">
                 </head><body><p>Hello</p></body></html>"#,
-            )
-            .with_html(empty_url, "<html><head></head><body></body></html>");
+                )
+                .with_html(empty_url, "<html><head></head><body></body></html>"),
+        );
 
-        let Lookup::Found(items) =
-            resolve_web_url_with(&catalog, &http, blog_url, &fast_net_opts(), false)
-        else {
+        let Lookup::Found(items) = resolve_web_url_with(
+            None,
+            &catalog,
+            Arc::clone(&http),
+            blog_url,
+            &fast_net_opts(),
+            false,
+        ) else {
             panic!("expected plain webpage to resolve via native html_meta");
         };
         assert_eq!(items.len(), 1);
@@ -936,11 +1132,18 @@ mod tests {
         );
 
         assert!(matches!(
-            resolve_web_url_with(&catalog, &http, empty_url, &fast_net_opts(), false),
+            resolve_web_url_with(
+                None,
+                &catalog,
+                Arc::clone(&http),
+                empty_url,
+                &fast_net_opts(),
+                false,
+            ),
             Lookup::UnsupportedUrl
         ));
         assert!(matches!(
-            resolve_web_url_with(&catalog, &http, missing_url, &fast_net_opts(), false),
+            resolve_web_url_with(None, &catalog, http, missing_url, &fast_net_opts(), false),
             Lookup::NotFound
         ));
     }
@@ -979,25 +1182,32 @@ mod tests {
         let sparse_url = "https://cases.example.org/2025/42";
         let scholarly_url = "https://cases.example.org/journal/99";
 
-        let http = StubHttp::new()
-            .with_html(
-                sparse_url,
-                r#"<!doctype html><html><head><title>R v Example [2025]</title></head>
+        let http: Arc<dyn HttpBackend + Send + Sync> = Arc::new(
+            StubHttp::new()
+                .with_html(
+                    sparse_url,
+                    r#"<!doctype html><html><head><title>R v Example [2025]</title></head>
                 <body><h1>R v Example [2025]</h1><span class="court-name">UKSC</span></body></html>"#,
-            )
-            .with_html(
-                scholarly_url,
-                r#"<!doctype html><html><head>
+                )
+                .with_html(
+                    scholarly_url,
+                    r#"<!doctype html><html><head>
                     <meta name="citation_title" content="Structured Scholarly Case Note">
                     <meta name="citation_journal_title" content="Law Quarterly Review">
                     <meta name="citation_publication_date" content="2025">
                 </head><body><h1>Ignored</h1><span class="court-name">UKSC</span></body></html>"#,
-            );
+                ),
+        );
 
         // 1. Sparse page with no scholarly meta tags falls back to the optional user-installed site translator.
-        let Lookup::Found(case_items) =
-            resolve_web_url_with(&catalog, &http, sparse_url, &fast_net_opts(), false)
-        else {
+        let Lookup::Found(case_items) = resolve_web_url_with(
+            None,
+            &catalog,
+            Arc::clone(&http),
+            sparse_url,
+            &fast_net_opts(),
+            false,
+        ) else {
             panic!("expected optional user-installed site translator to produce a case item");
         };
         assert_eq!(case_items.len(), 1);
@@ -1005,9 +1215,14 @@ mod tests {
         assert_eq!(case_items[0].get("court").and_then(Value::as_str), Some("UKSC"));
 
         // 2. Page with scholarly Highwire metadata resolves directly via built-in native Rust extraction.
-        let Lookup::Found(article_items) =
-            resolve_web_url_with(&catalog, &http, scholarly_url, &fast_net_opts(), false)
-        else {
+        let Lookup::Found(article_items) = resolve_web_url_with(
+            None,
+            &catalog,
+            http,
+            scholarly_url,
+            &fast_net_opts(),
+            false,
+        ) else {
             panic!("expected built-in native html_meta to resolve scholarly page");
         };
         assert_eq!(article_items.len(), 1);
@@ -1061,5 +1276,368 @@ mod tests {
             send_public_http_request(mk("https://example.org/downgrade"), &PublicResolver, &http)
                 .is_err()
         );
+    }
+
+    struct ClosureWebExtractor {
+        detect: Box<
+            dyn FnMut(&WebExtractInput) -> Result<Option<WebDetectResult>, WebExtractorCallError>
+                + Send
+                + Sync,
+        >,
+        extract: Box<
+            dyn FnMut(&WebExtractInput) -> Result<Vec<WebExtractedItem>, WebExtractorCallError>
+                + Send
+                + Sync,
+        >,
+    }
+
+    impl WebExtractorHandler for ClosureWebExtractor {
+        fn detect(
+            &mut self,
+            input: &WebExtractInput,
+        ) -> Result<Option<WebDetectResult>, WebExtractorCallError> {
+            (self.detect)(input)
+        }
+
+        fn extract(
+            &mut self,
+            input: &WebExtractInput,
+        ) -> Result<Vec<WebExtractedItem>, WebExtractorCallError> {
+            (self.extract)(input)
+        }
+    }
+
+    fn write_extractor_plugin_manifest(
+        root: &std::path::Path,
+        dir_name: &str,
+        plugin_id: &str,
+        label: &str,
+        url_pattern: &str,
+        priority: u16,
+    ) {
+        let plugin_dir = root.join(dir_name);
+        std::fs::create_dir_all(&plugin_dir).expect("create plugin dir");
+        std::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "manifest_version": 1,
+                "id": plugin_id,
+                "name": label,
+                "version": "0.1.0",
+                "main": {
+                    "wasm": "plugin.wasm",
+                    "world": "plugin-extractor"
+                },
+                "activation_events": ["onWebExtract"],
+                "permissions": { "capabilities": [] },
+                "web_extractor": {
+                    "label": label,
+                    "url_patterns": [url_pattern],
+                    "priority": priority
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("write plugin manifest");
+    }
+
+    #[test]
+    fn installed_wasm_web_extractor_takes_precedence_and_promotes_pdf_urls() {
+        let dir = temp_translator_dir("wasm-precedence");
+        write_extractor_plugin_manifest(
+            &dir,
+            "youtube-extractor",
+            "youtube-extractor@zinc.test",
+            "YouTube Video Extractor",
+            r"^https?://(www\.)?youtube\.com/watch",
+            50,
+        );
+
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(dir.clone(), false)],
+            dir.join("cache"),
+            None,
+        )
+        .expect("discover plugins");
+        host.register_web_extractor_handler(
+            "youtube-extractor@zinc.test",
+            Box::new(ClosureWebExtractor {
+                detect: Box::new(|_| {
+                    Ok(Some(WebDetectResult {
+                        item_type: "videoRecording".to_owned(),
+                        label: Some("YouTube Video Extractor".to_owned()),
+                        priority: 50,
+                        multi_item: false,
+                    }))
+                }),
+                extract: Box::new(|input| {
+                    Ok(vec![WebExtractedItem {
+                        item_json: json!({
+                            "itemType": "videoRecording",
+                            "title": "Plugin Extracted Video",
+                            "runningTime": "12:34",
+                            "url": input.url,
+                        })
+                        .to_string(),
+                        pdf_urls: vec!["https://slides.example.org/deck.pdf".to_owned()],
+                        snapshot_title: None,
+                    }])
+                }),
+            }),
+        );
+        let host = Arc::new(Mutex::new(host));
+        let catalog = TranslatorCatalog::empty();
+        let yt_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let http: Arc<dyn HttpBackend + Send + Sync> = Arc::new(StubHttp::new().with_html(
+            yt_url,
+            r#"<!doctype html><html><head><title>Fallback HTML Title - YouTube</title></head><body></body></html>"#,
+        ));
+
+        let Lookup::Found(items) = resolve_web_url_with(
+            Some(&host),
+            &catalog,
+            http,
+            yt_url,
+            &fast_net_opts(),
+            false,
+        ) else {
+            panic!("expected installed WASM web-extractor to resolve YouTube page");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].get("itemType").and_then(Value::as_str),
+            Some("videoRecording")
+        );
+        assert_eq!(
+            items[0].get("title").and_then(Value::as_str),
+            Some("Plugin Extracted Video")
+        );
+        assert_eq!(
+            items[0].get("runningTime").and_then(Value::as_str),
+            Some("12:34")
+        );
+        let attachments = items[0]
+            .get("attachments")
+            .and_then(Value::as_array)
+            .expect("pdf_urls promoted to attachments");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0]["url"], "https://slides.example.org/deck.pdf");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trapping_wasm_web_extractor_is_isolated_and_falls_back_to_native_and_zotero() {
+        let plugin_dir = temp_translator_dir("wasm-trap-plugins");
+        write_extractor_plugin_manifest(
+            &plugin_dir,
+            "broken-plugin",
+            "broken-extractor@zinc.test",
+            "Broken Site Plugin",
+            r"^https?://mixed\.example\.org/",
+            40,
+        );
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(plugin_dir.clone(), false)],
+            plugin_dir.join("cache"),
+            None,
+        )
+        .expect("discover plugins");
+        host.register_web_extractor_handler(
+            "broken-extractor@zinc.test",
+            Box::new(ClosureWebExtractor {
+                detect: Box::new(|_| {
+                    Ok(Some(WebDetectResult {
+                        item_type: "journalArticle".to_owned(),
+                        label: Some("Broken Site Plugin".to_owned()),
+                        priority: 40,
+                        multi_item: false,
+                    }))
+                }),
+                extract: Box::new(|_| Err(WebExtractorCallError::Trap("wasm trap".to_owned()))),
+            }),
+        );
+        let host = Arc::new(Mutex::new(host));
+
+        let trans_dir = temp_translator_dir("wasm-trap-translators");
+        std::fs::write(
+            trans_dir.join("MixedSite.js"),
+            r#"{
+                "translatorID": "22222222-3333-4444-5555-666666666666",
+                "label": "Mixed Site Translator",
+                "target": "^https?://mixed\\.example\\.org/",
+                "priority": 100,
+                "translatorType": 4
+            }
+            function detectWeb(doc) { return doc.querySelector(".statute-id") ? "statute" : false; }
+            function doWeb(doc, url) {
+                var item = new Zotero.Item("statute");
+                item.title = doc.querySelector("h1").textContent;
+                item.url = url;
+                item.complete();
+            }"#,
+        )
+        .expect("write translator");
+        let catalog = TranslatorCatalog::from_dir(&trans_dir);
+
+        let scholarly_url = "https://mixed.example.org/paper/1";
+        let sparse_url = "https://mixed.example.org/statute/7";
+        let http: Arc<dyn HttpBackend + Send + Sync> = Arc::new(
+            StubHttp::new()
+                .with_html(
+                    scholarly_url,
+                    r#"<!doctype html><html><head>
+                        <meta name="citation_title" content="Native Scholarly Fallback">
+                        <meta name="citation_journal_title" content="Example Science">
+                    </head><body><h1>Ignored</h1><span class="statute-id">S-7</span></body></html>"#,
+                )
+                .with_html(
+                    sparse_url,
+                    r#"<!doctype html><html><head><title>Finance Act 2025</title></head>
+                    <body><h1>Finance Act 2025</h1><span class="statute-id">S-7</span></body></html>"#,
+                ),
+        );
+
+        // 1. Trapping WASM plugin falls back to built-in native rich html_meta (priority 500) before Zotero (1100).
+        let Lookup::Found(scholarly) = resolve_web_url_with(
+            Some(&host),
+            &catalog,
+            Arc::clone(&http),
+            scholarly_url,
+            &fast_net_opts(),
+            false,
+        ) else {
+            panic!("expected fallback to native html_meta after WASM trap");
+        };
+        assert_eq!(
+            scholarly[0].get("itemType").and_then(Value::as_str),
+            Some("journalArticle")
+        );
+        assert_eq!(
+            scholarly[0].get("title").and_then(Value::as_str),
+            Some("Native Scholarly Fallback")
+        );
+
+        // 2. On sparse page (native = generic webpage @ 1500), trapping WASM plugin falls back to optional Zotero translator (1100).
+        let Lookup::Found(statute) = resolve_web_url_with(
+            Some(&host),
+            &catalog,
+            http,
+            sparse_url,
+            &fast_net_opts(),
+            false,
+        ) else {
+            panic!("expected fallback to optional Zotero site translator after WASM trap");
+        };
+        assert_eq!(
+            statute[0].get("itemType").and_then(Value::as_str),
+            Some("statute")
+        );
+        assert_eq!(
+            statute[0].get("title").and_then(Value::as_str),
+            Some("Finance Act 2025")
+        );
+
+        let _ = std::fs::remove_dir_all(&plugin_dir);
+        let _ = std::fs::remove_dir_all(&trans_dir);
+    }
+
+    #[test]
+    fn low_priority_wasm_extractor_runs_after_rich_native_and_before_webpage_fallback() {
+        let dir = temp_translator_dir("wasm-low-prio");
+        write_extractor_plugin_manifest(
+            &dir,
+            "fallback-plugin",
+            "fallback-extractor@zinc.test",
+            "Fallback Custom Extractor",
+            r"^https?://portal\.example\.org/",
+            600,
+        );
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(dir.clone(), false)],
+            dir.join("cache"),
+            None,
+        )
+        .expect("discover plugins");
+        host.register_web_extractor_handler(
+            "fallback-extractor@zinc.test",
+            Box::new(ClosureWebExtractor {
+                detect: Box::new(|_| {
+                    Ok(Some(WebDetectResult {
+                        item_type: "report".to_owned(),
+                        label: Some("Fallback Custom Extractor".to_owned()),
+                        priority: 600,
+                        multi_item: false,
+                    }))
+                }),
+                extract: Box::new(|_| {
+                    Ok(vec![WebExtractedItem {
+                        item_json: json!({
+                            "itemType": "report",
+                            "title": "From Low-Priority Plugin",
+                        })
+                        .to_string(),
+                        pdf_urls: vec![],
+                        snapshot_title: None,
+                    }])
+                }),
+            }),
+        );
+        let host = Arc::new(Mutex::new(host));
+        let catalog = TranslatorCatalog::empty();
+        let rich_url = "https://portal.example.org/paper";
+        let sparse_url = "https://portal.example.org/brief";
+        let http: Arc<dyn HttpBackend + Send + Sync> = Arc::new(
+            StubHttp::new()
+                .with_html(
+                    rich_url,
+                    r#"<!doctype html><html><head>
+                        <meta name="citation_title" content="Rich Native Article">
+                        <meta name="citation_journal_title" content="Journal">
+                    </head><body></body></html>"#,
+                )
+                .with_html(
+                    sparse_url,
+                    r#"<!doctype html><html><head><title>Plain Portal Brief</title></head><body></body></html>"#,
+                ),
+        );
+
+        // Rich native (500) beats low-priority WASM plugin (600).
+        let Lookup::Found(rich_items) = resolve_web_url_with(
+            Some(&host),
+            &catalog,
+            Arc::clone(&http),
+            rich_url,
+            &fast_net_opts(),
+            false,
+        ) else {
+            panic!("expected rich native article");
+        };
+        assert_eq!(
+            rich_items[0].get("title").and_then(Value::as_str),
+            Some("Rich Native Article")
+        );
+
+        // Low-priority WASM plugin (600) beats generic webpage fallback (1500).
+        let Lookup::Found(sparse_items) = resolve_web_url_with(
+            Some(&host),
+            &catalog,
+            http,
+            sparse_url,
+            &fast_net_opts(),
+            false,
+        ) else {
+            panic!("expected low-priority WASM plugin report");
+        };
+        assert_eq!(
+            sparse_items[0].get("itemType").and_then(Value::as_str),
+            Some("report")
+        );
+        assert_eq!(
+            sparse_items[0].get("title").and_then(Value::as_str),
+            Some("From Low-Priority Plugin")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
