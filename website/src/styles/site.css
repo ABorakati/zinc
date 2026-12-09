@@ -445,6 +445,13 @@ table,
 .hero .fine {
 	margin-top: 1.25rem;
 }
+.hero .footnote {
+	margin-top: 0.75rem;
+	font-size: 0.76rem;
+	line-height: 1.5;
+	max-width: 34rem;
+	opacity: 0.82;
+}
 
 /* ---------- plates (screenshots) ---------- */
 .plate {
