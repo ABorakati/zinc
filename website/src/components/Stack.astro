@@ -10,8 +10,8 @@ const layers: { title: string; parts: Part[] }[] = [
 	{
 		title: "The app",
 		parts: [
-			{ name: "Rust", role: "The desktop app, the library, the citation formatter, the PDF reader and the browser version are all written in Rust, from one codebase. The desktop app runs as one program, with no JavaScript runtime to install.", logo: L("siRust") },
-			{ name: "GPUI", role: "Zed's open-source toolkit for drawing windows on the graphics card. Zinc's main window uses it instead of a built-in web browser, and the same interface runs in a browser tab.", logo: L("siZedindustries") },
+			{ name: "Rust", role: "All-native from one codebase: the desktop app, library engine, citation formatter, PDF/EPUB readers, metadata extractors and browser WASM build are all written in Rust. The desktop app compiles to one native binary with no JavaScript runtime to install.", logo: L("siRust") },
+			{ name: "GPUI", role: "Zed's GPU-accelerated native UI toolkit, chosen for 120 fps scrolling across huge libraries instead of an Electron or web-view wrapper — and the same interface compiles to WebAssembly for the browser tab.", logo: L("siZedindustries") },
 			{ name: "WebAssembly", role: "A format browsers can run directly. It lets the same app run in a browser tab, and it keeps plugins in a sandbox, so a plugin can only do what you allowed.", logo: L("siWebassembly") },
 		],
 	},
