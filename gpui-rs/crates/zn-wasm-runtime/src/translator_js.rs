@@ -6077,10 +6077,231 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         }
     }
 
+    // Clean-room in-memory RDF triple-store implementing the Zotero.RDF API so RDF-based
+    // translators (including Embedded Metadata -> RDF.js) work natively without vendored AGPL RDF code.
+    function createCleanRoomRdfStore() {
+        const RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        const statements = [];
+        const seen = new Set();
+        const namespaces = Object.create(null);
+        const containerCounts = Object.create(null);
+        let blankSeq = 0;
+
+        function RdfSym(uri) {
+            this.termType = "symbol";
+            this.uri = String(uri);
+        }
+        RdfSym.prototype.toNT = function() { return "<" + this.uri + ">"; };
+        RdfSym.prototype.toString = function() { return this.uri; };
+
+        function RdfBlank(id) {
+            this.termType = "bnode";
+            this.id = id;
+        }
+        RdfBlank.prototype.toNT = function() { return "_:b" + this.id; };
+        RdfBlank.prototype.toString = function() { return "_:b" + this.id; };
+
+        function toRes(v) {
+            if (v && typeof v === "object" && (v.termType === "symbol" || v.termType === "bnode")) {
+                return v;
+            }
+            return new RdfSym(String(v));
+        }
+
+        function resKey(v) {
+            if (v && typeof v === "object") {
+                if (v.termType === "bnode") return "_:b" + v.id;
+                if (typeof v.uri === "string") return "<" + v.uri + ">";
+                if (typeof v.toNT === "function") return v.toNT();
+            }
+            return "<" + String(v) + ">";
+        }
+
+        function cleanLit(v) {
+            return String(v).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "");
+        }
+
+        const store = {
+            addNamespace: function(prefix, uri) {
+                namespaces[String(prefix)] = String(uri);
+            },
+            newResource: function() {
+                blankSeq += 1;
+                return new RdfBlank(blankSeq);
+            },
+            addStatement: function(about, relation, value, literal) {
+                if (about === null || about === undefined) {
+                    throw new Error("about must be defined in Zotero.RDF.addStatement");
+                }
+                if (relation === null || relation === undefined) {
+                    throw new Error("relation must be defined in Zotero.RDF.addStatement");
+                }
+                if (value === null || value === undefined) {
+                    throw new Error("value must be defined in Zotero.RDF.addStatement");
+                }
+                const s = toRes(about);
+                const p = toRes(relation);
+                const isLit = Boolean(literal);
+                const o = isLit ? cleanLit(value) : toRes(value);
+                const key = resKey(s) + "\0" + p.uri + "\0" + (isLit ? ("L:" + o) : ("R:" + resKey(o)));
+                if (seen.has(key)) return;
+                seen.add(key);
+                statements.push({ s: s, p: p, o: o, lit: isLit });
+            },
+            newContainer: function(type, about) {
+                const map = { bag: "Bag", seq: "Seq", alt: "Alt" };
+                const kind = map[String(type).toLowerCase()];
+                if (!kind) throw new Error("Invalid container type in Zotero.RDF.newContainer");
+                const res = toRes(about);
+                store.addStatement(res, RDF_NS + "type", RDF_NS + kind, false);
+                containerCounts[resKey(res)] = 1;
+                return res;
+            },
+            addContainerElement: function(about, element, literal) {
+                const res = toRes(about);
+                const k = resKey(res);
+                if (!containerCounts[k]) containerCounts[k] = 1;
+                const idx = containerCounts[k]++;
+                store.addStatement(res, RDF_NS + "_" + idx, element, Boolean(literal));
+            },
+            getContainerElements: function(about) {
+                const liPrefix = RDF_NS + "_";
+                const sk = resKey(toRes(about));
+                const out = [];
+                for (let i = 0; i < statements.length; i++) {
+                    const st = statements[i];
+                    if (resKey(st.s) !== sk) continue;
+                    const uri = st.p.uri || "";
+                    if (uri.startsWith(liPrefix)) {
+                        const tail = uri.slice(liPrefix.length);
+                        const num = parseInt(tail, 10);
+                        if (String(num) === tail && num >= 1) {
+                            out[num - 1] = st.o;
+                        }
+                    }
+                }
+                return out;
+            },
+            getAllResources: function() {
+                const out = [];
+                const seenSubj = new Set();
+                for (let i = 0; i < statements.length; i++) {
+                    const k = resKey(statements[i].s);
+                    if (!seenSubj.has(k)) {
+                        seenSubj.add(k);
+                        out.push(statements[i].s);
+                    }
+                }
+                return out;
+            },
+            getResourceURI: function(resource) {
+                if (typeof resource === "string") return resource;
+                if (resource && typeof resource.uri === "string") return resource.uri;
+                const vals = store.getStatementsMatching(resource, RDF_NS + "value");
+                if (vals && vals.length) return vals[0][2];
+                if (resource && typeof resource.toNT === "function") return resource.toNT();
+                throw new Error("Zotero.RDF: getResourceURI called on invalid resource");
+            },
+            getArcsIn: function(resource) {
+                const ok = resKey(toRes(resource));
+                const out = [];
+                for (let i = 0; i < statements.length; i++) {
+                    const st = statements[i];
+                    if (!st.lit && resKey(st.o) === ok) out.push(st.p.uri);
+                }
+                return out.length ? out : false;
+            },
+            getArcsOut: function(resource) {
+                const sk = resKey(toRes(resource));
+                const out = [];
+                for (let i = 0; i < statements.length; i++) {
+                    if (resKey(statements[i].s) === sk) out.push(statements[i].p.uri);
+                }
+                return out.length ? out : false;
+            },
+            getSources: function(resource, property) {
+                const pk = toRes(property).uri;
+                const ok = resKey(toRes(resource));
+                const out = [];
+                for (let i = 0; i < statements.length; i++) {
+                    const st = statements[i];
+                    if (st.p.uri === pk && !st.lit && resKey(st.o) === ok) {
+                        out.push(st.s);
+                    }
+                }
+                return out.length ? out : false;
+            },
+            getTargets: function(resource, property) {
+                const sk = resKey(toRes(resource));
+                const pk = toRes(property).uri;
+                const out = [];
+                for (let i = 0; i < statements.length; i++) {
+                    const st = statements[i];
+                    if (resKey(st.s) === sk && st.p.uri === pk) {
+                        out.push(st.o);
+                    }
+                }
+                return out.length ? out : false;
+            },
+            getStatementsMatching: function(subj, pred, obj, objLiteral, justOne) {
+                const sk = (subj !== null && subj !== undefined) ? resKey(toRes(subj)) : null;
+                const pk = (pred !== null && pred !== undefined) ? toRes(pred).uri : null;
+                const hasObj = (obj !== null && obj !== undefined);
+                const objLitStr = hasObj && objLiteral ? cleanLit(obj) : null;
+                const objKey = hasObj && !objLiteral ? resKey(toRes(obj)) : null;
+                const out = [];
+                for (let i = 0; i < statements.length; i++) {
+                    const st = statements[i];
+                    if (sk !== null && resKey(st.s) !== sk) continue;
+                    if (pk !== null && st.p.uri !== pk) continue;
+                    if (hasObj) {
+                        if (objLiteral) {
+                            if (!st.lit || st.o !== objLitStr) continue;
+                        } else if (st.lit || resKey(st.o) !== objKey) {
+                            continue;
+                        }
+                    }
+                    out.push([st.s, st.p, st.o]);
+                    if (justOne) break;
+                }
+                return out.length ? out : false;
+            },
+            serialize: function(dataMode) {
+                if (dataMode === "rdf/n3") {
+                    return statements.map(st => {
+                        const o = st.lit ? JSON.stringify(st.o) : st.o.toNT();
+                        return st.s.toNT() + " " + st.p.toNT() + " " + o + " .";
+                    }).join("\n");
+                }
+                const esc = s => String(s)
+                    .replace(/&/g, "&amp;")
+                    .replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;")
+                    .replace(/"/g, "&quot;");
+                let xml = '<rdf:RDF xmlns:rdf="' + RDF_NS + '">\n';
+                for (let i = 0; i < statements.length; i++) {
+                    const st = statements[i];
+                    const aboutAttr = st.s.termType === "bnode"
+                        ? ' rdf:nodeID="b' + st.s.id + '"'
+                        : ' rdf:about="' + esc(st.s.uri) + '"';
+                    xml += '  <rdf:Description' + aboutAttr + '>';
+                    if (st.lit) {
+                        xml += '<rdf:value>' + esc(st.o) + '</rdf:value>';
+                    }
+                    xml += '</rdf:Description>\n';
+                }
+                xml += '</rdf:RDF>\n';
+                return xml;
+            },
+        };
+        return store;
+    }
+
     function __initRdfStore(parseInput) {
         __ensureRdfEngine();
         const $rdf = __baseRdfAjaw || (Zotero.RDF && Zotero.RDF.AJAW);
         if (!$rdf || !Zotero.Translate || !Zotero.Translate.IO || !Zotero.Translate.IO._RDFSandbox) {
+            Zotero.RDF = createCleanRoomRdfStore();
             return;
         }
         const ds = new $rdf.IndexedFormula();
@@ -6335,7 +6556,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                             if (!xmlDoc.documentElement) throw new Error("XML document has no root element");
                             return xmlDoc;
                         };
-                        if (srcMeta.dataMode === "rdf" || srcMeta.dataMode === "rdf/xml" || srcMeta.dataMode === "rdf/n3") {
+                        if (srcMeta.dataMode === "rdf" || srcMeta.dataMode === "rdf/xml" || srcMeta.dataMode === "rdf/n3" || targetId === "5e3ad958-ac79-463d-812b-a86a9235c28f") {
                             __ensureRdfEngine();
                             const $rdf = __baseRdfAjaw || (Zotero.RDF && Zotero.RDF.AJAW);
                             if ($rdf && Zotero.Translate && Zotero.Translate.IO && Zotero.Translate.IO._RDFSandbox) {
@@ -6352,6 +6573,8 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                                         }
                                     } catch (_) {}
                                 }
+                            } else {
+                                childZ.RDF = createCleanRoomRdfStore();
                             }
                         }
 
@@ -7466,6 +7689,112 @@ mod net_guard_tests {
         assert_eq!(item["title"], "Deep Feature Story");
         assert_eq!(item["publicationTitle"], "Example Magazine");
         assert_eq!(item["ISSN"], "1234-5678");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_room_rdf_store_powers_real_rdf_subtranslator_without_vendored_ajaw() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zn-clean-rdf-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // A real-structure RDF.js translator file (triggers `srcMeta` evaluation path rather than fallback stub).
+        std::fs::write(
+            dir.join("RDF.js"),
+            concat!(
+                "{\n",
+                "  \"translatorID\": \"5e3ad958-ac79-463d-812b-a86a9235c28f\",\n",
+                "  \"label\": \"RDF\",\n",
+                "  \"priority\": 100,\n",
+                "  \"translatorType\": 1,\n",
+                "  \"configOptions\": { \"dataMode\": \"rdf\" }\n",
+                "}\n",
+                "var exports = { itemType: null };\n",
+                "function getNodes() {\n",
+                "  return Zotero.RDF.getAllResources();\n",
+                "}\n",
+                "function doImport() {\n",
+                "  var nodes = Zotero.RDF.getAllResources();\n",
+                "  var n = nodes[0];\n",
+                "  var uri = Zotero.RDF.getResourceURI(n);\n",
+                "  var arcsOut = Zotero.RDF.getArcsOut(n);\n",
+                "  var titles = Zotero.RDF.getTargets(n, \"http://purl.org/dc/elements/1.1/title\");\n",
+                "  var seq = Zotero.RDF.getTargets(n, \"http://purl.org/dc/elements/1.1/creator\");\n",
+                "  var authors = seq ? Zotero.RDF.getContainerElements(seq[0]) : [];\n",
+                "  var arcsIn = seq ? Zotero.RDF.getArcsIn(seq[0]) : false;\n",
+                "  var sources = seq ? Zotero.RDF.getSources(seq[0], \"http://purl.org/dc/elements/1.1/creator\") : false;\n",
+                "  var matches = Zotero.RDF.getStatementsMatching(n, \"http://purl.org/dc/elements/1.1/title\", null, false, true);\n",
+                "  var item = new Zotero.Item(exports.itemType || \"book\");\n",
+                "  item.title = titles ? titles[0] : \"\";\n",
+                "  item.url = uri;\n",
+                "  item.extra = \"arcsOut=\" + (arcsOut ? arcsOut.length : 0) + \";arcsIn=\" + (arcsIn ? arcsIn.length : 0) + \";sources=\" + (sources ? sources.length : 0) + \";matches=\" + (matches ? matches.length : 0);\n",
+                "  for (var i = 0; i < authors.length; i++) {\n",
+                "    item.creators.push(ZU.cleanAuthor(authors[i], \"author\"));\n",
+                "  }\n",
+                "  item.complete();\n",
+                "}\n",
+            ),
+        )
+        .expect("write RDF.js");
+
+        // Site translator chaining into RDF.js via `getTranslatorObject` + `Zotero.RDF.*`.
+        std::fs::write(
+            dir.join("PressBook.js"),
+            concat!(
+                "{\n",
+                "  \"translatorID\": \"44444444-5555-6666-7777-888888888888\",\n",
+                "  \"label\": \"Press Book\",\n",
+                "  \"target\": \"^https?://press\\\\.example\\\\.test/\",\n",
+                "  \"priority\": 100,\n",
+                "  \"translatorType\": 4\n",
+                "}\n",
+                "function detectWeb() { return \"book\"; }\n",
+                "function doWeb(doc, url) {\n",
+                "  var tr = Zotero.loadTranslator(\"import\");\n",
+                "  tr.setTranslator(\"5e3ad958-ac79-463d-812b-a86a9235c28f\");\n",
+                "  tr.setHandler(\"itemDone\", function(obj, item) {\n",
+                "    item.publisher = \"University Press\";\n",
+                "    item.complete();\n",
+                "  });\n",
+                "  tr.getTranslatorObject(function(rdf) {\n",
+                "    rdf.itemType = \"book\";\n",
+                "    rdf.Zotero.RDF.addStatement(url, \"http://purl.org/dc/elements/1.1/title\", \"English Verb Classes\", true);\n",
+                "    var seq = rdf.Zotero.RDF.newContainer(\"seq\", rdf.Zotero.RDF.newResource());\n",
+                "    rdf.Zotero.RDF.addContainerElement(seq, \"Beth Levin\", true);\n",
+                "    rdf.Zotero.RDF.addStatement(url, \"http://purl.org/dc/elements/1.1/creator\", seq, false);\n",
+                "    rdf.doImport();\n",
+                "  });\n",
+                "}\n",
+            ),
+        )
+        .expect("write PressBook.js");
+
+        let catalog = TranslatorCatalog::from_dir(&dir);
+        let res = catalog
+            .run_web_translator(
+                "44444444-5555-6666-7777-888888888888",
+                "https://press.example.test/book/1",
+                "<html><head><title>English Verb Classes</title></head></html>",
+                false,
+            )
+            .expect("run PressBook with clean-room RDF store");
+
+        assert_eq!(res.items.len(), 1, "logs: {:?}", res.logs);
+        let item = &res.items[0];
+        assert_eq!(item["itemType"], "book");
+        assert_eq!(item["title"], "English Verb Classes");
+        assert_eq!(item["publisher"], "University Press");
+        assert_eq!(item["creators"][0]["lastName"], "Levin");
+        assert_eq!(item["extra"], "arcsOut=2;arcsIn=1;sources=1;matches=1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
