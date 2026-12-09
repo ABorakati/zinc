@@ -1,0 +1,17 @@
+[package]
+name = "zinc-sample-youtube-extractor"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zinc-plugin = { path = "../../sdk/rust", features = ["extractor"] }
+
+[profile.release]
+# profile settings are the plugin's own; the shared target dir and cache are set by the environment
+
+# Keep this crate out of any parent workspace.
+[workspace]

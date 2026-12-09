@@ -45,3 +45,6 @@ website/public/app-demo/
 
 # Built MV3 browser extension
 extension/dist/
+
+# Rust sample plugin build outputs
+plugin-api/samples/*/target/
