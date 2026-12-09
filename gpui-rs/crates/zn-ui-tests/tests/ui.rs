@@ -15,6 +15,8 @@ mod bbt_app;
 mod cite_preview;
 mod connectors_and_wasm;
 mod creator_editing;
+mod dec_dialogs_reader_ui;
+mod dec_settings_integrations;
 mod drop_files;
 mod duplicate_parent_pane;
 mod duplicates_merge;
