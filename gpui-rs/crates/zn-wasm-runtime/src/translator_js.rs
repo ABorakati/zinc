@@ -5880,8 +5880,9 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         };
     }
 
-    function hydrateZoteroItem(rawObj) {
-        const item = new ZoteroItem((rawObj && rawObj.itemType) || "webpage");
+    function hydrateZoteroItem(rawObj, ItemCtor) {
+        const Ctor = (typeof ItemCtor === "function") ? ItemCtor : ZoteroItem;
+        const item = new Ctor((rawObj && rawObj.itemType) || "webpage");
         if (rawObj && typeof rawObj === "object") {
             for (const k of Object.keys(rawObj)) {
                 if (k === "complete") continue;
@@ -5959,7 +5960,8 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     }
 
     // Minimal RDF sub-translator stub (so real Embedded Metadata.js works cleanly!)
-    function makeRdfSubTranslator(handlers) {
+    function makeRdfSubTranslator(handlers, ItemCtor) {
+        const Ctor = (typeof ItemCtor === "function") ? ItemCtor : ZoteroItem;
         const statements = [];
         return {
             itemType: null,
@@ -5993,7 +5995,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                 return this.defaultUnknownType || "webpage";
             },
             doImport: function() {
-                const item = new ZoteroItem(this.itemType || this.defaultUnknownType || "webpage");
+                const item = new Ctor(this.itemType || this.defaultUnknownType || "webpage");
                 for (const [, pred, val] of statements) {
                     const p = String(pred).toLowerCase();
                     if (p.endsWith("/title") || p.endsWith("#title")) { if (!item.title) item.title = ZU.trimInternal(val); }
@@ -6244,6 +6246,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
             return Promise.resolve(chosen);
         },
         loadTranslator: function(type) {
+            const parentItemCtor = (this && typeof this.Item === "function") ? this.Item : ZoteroItem;
             const kind = String(type || "import").toLowerCase();
             let targetIds = [];
             let docRef = __state.doc;
@@ -6297,11 +6300,11 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                             this.seeAlso = [];
                         }
                         ChildItem.prototype.complete = function() {
+                            const parentItem = hydrateZoteroItem(serializeCompletedItem(this), parentItemCtor);
                             if (typeof handlers.itemDone === "function") {
-                                const parentItem = hydrateZoteroItem(serializeCompletedItem(this));
                                 handlers.itemDone(loader, parentItem);
                             } else {
-                                __state.items.push(serializeCompletedItem(this));
+                                parentItem.complete();
                             }
                         };
                         childZ.Item = ChildItem;
@@ -6369,7 +6372,10 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                             const nm = declNames[i];
                             exportTail += "try { Object.defineProperty(__out, " + JSON.stringify(nm) + ", { enumerable: true, configurable: true, get: function(){ return " + nm + "; }, set: function(v){ try { " + nm + " = v; } catch(_){} } }); } catch(_){}\n";
                         }
-                        exportTail += "if (typeof exports === 'object' && exports) { for (var __ek in exports) { if (!(__ek in __out)) __out[__ek] = exports[__ek]; } }\n";
+                        exportTail += "if (typeof exports === 'object' && exports) {\n"
+                            + "  for (var __ek in exports) { if (!(__ek in __out)) { (function(k){ Object.defineProperty(__out, k, { enumerable: true, configurable: true, get: function(){ return exports[k]; }, set: function(v){ exports[k] = v; } }); })(__ek); } }\n"
+                            + "  return new Proxy(__out, { get: function(t, p) { return (p in t) ? t[p] : exports[p]; }, set: function(t, p, v) { if (p in t) { t[p] = v; } exports[p] = v; return true; } });\n"
+                            + "}\n";
                         exportTail += "return __out;\n";
 
                         try {
@@ -6386,7 +6392,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                     }
 
                     if (targetId === "5e3ad958-ac79-463d-812b-a86a9235c28f") {
-                        const rdf = makeRdfSubTranslator(handlers);
+                        const rdf = makeRdfSubTranslator(handlers, parentItemCtor);
                         if (typeof cb === "function") cb(rdf);
                         return Promise.resolve(rdf);
                     }
@@ -6432,11 +6438,11 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                         }
                         lastRes = res;
                         if (res && Array.isArray(res.items) && res.items.length > 0) {
-                            hydrated = res.items.map(hydrateZoteroItem);
+                            hydrated = res.items.map(raw => hydrateZoteroItem(raw, parentItemCtor));
                             break;
                         }
                         if (kind === "web" && tid === "951c027d-74ac-47d4-a107-9c3069ab7b48" && subDoc) {
-                            hydrated = [extractEmbeddedItemJs(subDoc, subUrl)];
+                            hydrated = [hydrateZoteroItem(serializeCompletedItem(extractEmbeddedItemJs(subDoc, subUrl)), parentItemCtor)];
                             break;
                         }
                     }
@@ -7370,5 +7376,97 @@ mod net_guard_tests {
         assert_eq!(build_cookie_header(&session, "pub.example", false), None);
         // Other hosts get nothing.
         assert_eq!(build_cookie_header(&session, "other.example", true), None);
+    }
+
+    #[test]
+    fn nested_get_translator_object_forwards_exports_and_item_done() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zn-nested-em-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Synthetic Embedded Metadata translator using `exports.itemType` + nested RDF sub-translator.
+        std::fs::write(
+            dir.join("EmbeddedMetadata.js"),
+            concat!(
+                "{\n",
+                "  \"translatorID\": \"951c027d-74ac-47d4-a107-9c3069ab7b48\",\n",
+                "  \"label\": \"Embedded Metadata\",\n",
+                "  \"target\": \"\",\n",
+                "  \"priority\": 310,\n",
+                "  \"translatorType\": 4\n",
+                "}\n",
+                "var exports = {};\n",
+                "function doWeb(doc, url) {\n",
+                "  var rdfTr = Zotero.loadTranslator(\"import\");\n",
+                "  rdfTr.setTranslator(\"5e3ad958-ac79-463d-812b-a86a9235c28f\");\n",
+                "  rdfTr.setHandler(\"itemDone\", function(obj, newItem) {\n",
+                "    newItem.title = doc.querySelector(\"title\").textContent;\n",
+                "    newItem.complete();\n",
+                "  });\n",
+                "  rdfTr.getTranslatorObject(function(rdf) {\n",
+                "    rdf.itemType = exports.itemType || \"webpage\";\n",
+                "    rdf.doImport();\n",
+                "  });\n",
+                "}\n",
+            ),
+        )
+        .expect("write embedded metadata stub");
+
+        // Synthetic site translator (like Slate / Wired / The New Yorker) chaining into Embedded Metadata.
+        std::fs::write(
+            dir.join("MagazineSite.js"),
+            concat!(
+                "{\n",
+                "  \"translatorID\": \"33333333-4444-5555-6666-777777777777\",\n",
+                "  \"label\": \"Magazine Site\",\n",
+                "  \"target\": \"^https?://mag\\\\.example\\\\.test/\",\n",
+                "  \"priority\": 100,\n",
+                "  \"translatorType\": 4\n",
+                "}\n",
+                "function detectWeb(doc, url) { return \"magazineArticle\"; }\n",
+                "function doWeb(doc, url) {\n",
+                "  var tr = Zotero.loadTranslator(\"web\");\n",
+                "  tr.setTranslator(\"951c027d-74ac-47d4-a107-9c3069ab7b48\");\n",
+                "  tr.setDocument(doc);\n",
+                "  tr.setHandler(\"itemDone\", function(obj, item) {\n",
+                "    item.publicationTitle = \"Example Magazine\";\n",
+                "    item.ISSN = \"1234-5678\";\n",
+                "    item.complete();\n",
+                "  });\n",
+                "  tr.getTranslatorObject(function(trans) {\n",
+                "    trans.itemType = \"magazineArticle\";\n",
+                "    trans.doWeb(doc, url);\n",
+                "  });\n",
+                "}\n",
+            ),
+        )
+        .expect("write site translator");
+
+        let catalog = TranslatorCatalog::from_dir(&dir);
+        let res = catalog
+            .run_web_translator(
+                "33333333-4444-5555-6666-777777777777",
+                "https://mag.example.test/story/1",
+                "<html><head><title>Deep Feature Story</title></head><body></body></html>",
+                false,
+            )
+            .expect("run nested translator");
+
+        assert_eq!(res.items.len(), 1, "expected 1 item, got {:?}", res.items);
+        let item = &res.items[0];
+        assert_eq!(item["itemType"], "magazineArticle");
+        assert_eq!(item["title"], "Deep Feature Story");
+        assert_eq!(item["publicationTitle"], "Example Magazine");
+        assert_eq!(item["ISSN"], "1234-5678");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
