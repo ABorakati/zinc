@@ -706,10 +706,18 @@ impl CiteRuntime {
                 .unwrap_or_else(|e| e.into_inner());
             *guard = path;
         }
-        {
+        let old_host = {
             let mut slot = self.worker_slot();
-            slot.host = None;
             slot.failed_at = None;
+            slot.host.take()
+        };
+        if let Some(old) = old_host {
+            // Drop the previous JS worker off-thread so callers on the UI thread (such as
+            // Settings -> Remove citeproc-js while a background prewarm is compiling the script)
+            // never block waiting for the worker thread to join.
+            let _ = std::thread::Builder::new()
+                .name("zn-cite-drop".into())
+                .spawn(move || drop(old));
         }
         self.sessions.clear();
     }
