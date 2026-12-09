@@ -2,6 +2,7 @@
 import Icon from "../components/Icon.astro";
 import Plate from "../components/Plate.astro";
 import Race from "../components/Race.astro";
+import CiteRace from "../components/CiteRace.astro";
 import Stack from "../components/Stack.astro";
 import ClosedSlide from "../components/ClosedSlide.astro";
 import HeroShow from "../components/HeroShow.astro";
@@ -19,15 +20,15 @@ const items = [
 			"Search your library in a sidebar, click a paper, and the citation goes into your document. The bibliography updates in the style you chose, and a document can move back and forth between Zinc and Zotero's own Word plugin.",
 			"The add-in reads your library file itself, so Zinc does not have to be running. It opens only when you click **Open in Zinc** on a citation, to show you the paper.",
 		],
-		tags: ["Word on Windows", "Updates as you write", "Any citation style", "Zinc can stay closed"],
+		tags: ["Word on Windows", "2.7 s insert (200-cite doc)", "Any citation style", "Zinc can stay closed"],
 	},
 	{
 		id: "browser" as const, icon: "globe", title: "Save from Chrome and Edge",
 		body: [
-			"Click the Zinc button on a journal page. The paper, its PDF and its details go into your library, even when Zinc is closed. A popup under the button lets you pick the collection, undo the save or open the paper. Zinc syncs what you saved the next time you start it.",
-			"Right-click the same button to open your whole library in a browser tab. You can search it, edit items and read PDFs there.",
+			"Click the Zinc button on a journal page. Zinc's pure-Rust metadata extractor parses Highwire, PRISM, JSON-LD, COinS and Dublin Core in under 2 ms — with zero JavaScript startup — and saves the paper, its PDF and its details directly into your library even when Zinc is closed.",
+			"Right-click the same button to open your whole library in a browser tab. You can search it, edit items and read PDFs or EPUBs there.",
 		],
-		tags: ["Saves the PDF too", "Pick the collection", "Your library in a tab", "Zinc can stay closed"],
+		tags: ["< 2 ms Rust page parse", "Saves the PDF too", "Pick the collection", "Zinc can stay closed"],
 	},
 	{
 		id: "agent" as const, icon: "bot", title: "Ask an AI assistant",
@@ -69,15 +70,42 @@ const why = bullets(section("## Why Zinc"));
 
 	<section class="room room-alt">
 		<div class="wrap">
-			<div class="head">
-				<h2 class="h2">Citations that come out the way Zotero makes them</h2>
-				<p>We compared Zinc's formatter with Zotero's on 5,728 test citations and reference lists across all 2,867 official citation styles. 97.8% came out character for character as Zotero's own formatter makes them, down to dashes, spaces and punctuation. The rest are known mistakes in Zotero's formatter, such as superscript French ordinals in some styles, that Zinc does not copy. <a href={`${base}user-guide/citations/#formatting-mode`}>How the formatters differ</a>.</p>
+			<div class="volume" style="align-items: center">
+				<div>
+					<h2 class="h2">Same citations as Zotero, up to 8× faster</h2>
+					<div class="prose">
+						<p>We compared Zinc's pure-Rust <code style="font-size: 0.9em">citeproc-rs</code> formatter with Zotero's <code style="font-size: 0.9em">citeproc-js</code> across all 2,867 official citation styles: 97.8% of 5,728 test citations and reference lists matched character for character, and the rest are known mistakes in Zotero's formatter that Zinc does not copy. <a href={`${base}user-guide/citations/#formatting-mode`}>How the formatters differ</a>.</p>
+					</div>
+					<ul class="points">
+						<li><strong>Word documents keep working.</strong> Zinc writes the same fields as Zotero's Word plugin, so a document goes back and forth between the two.</li>
+						<li><strong>Checked in real Word.</strong> All 84 citations and reference-list entries we checked, in APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature, matched Zotero's formatter exactly.</li>
+						<li><strong>Incremental Rust engine by default.</strong> <code style="font-size: 0.9em">citeproc-rs</code> keeps a live session per document — formatting a kept-session edit in ~67 ms and a 200-citation APA refresh in 0.2 s instead of 1.6 s. Optional user-supplied <code style="font-size: 0.9em">citeproc-js</code> is also supported in Settings &gt; Cite.</li>
+					</ul>
+				</div>
+				<CiteRace />
 			</div>
-			<ul class="points">
-				<li><strong>Word documents keep working.</strong> Zinc writes the same fields as Zotero's Word plugin, so a document goes back and forth between the two.</li>
-				<li><strong>Checked in real Word.</strong> All 84 citations and reference-list entries we checked, in APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature, matched Zotero's formatter exactly.</li>
-				<li><strong>The faster formatter is the default.</strong> It is a rewrite in Rust of the formatter Zotero uses. Formatting a 200-citation APA document took it 0.2 s, against 1.6 s for Zotero's formatter (most of the time in Word is Word itself). Optional user-supplied <code style="font-size: 0.9em">citeproc-js</code> is also supported in Settings &gt; Cite.</li>
-			</ul>
+			<div class="cite-strip" aria-label="Everyday citation and capture speeds">
+				<div class="cite-stat">
+					<span class="cite-stat-label">Citation refresh (engine)</span>
+					<span class="cite-stat-value mono">200 ms</span>
+					<span class="cite-stat-note">vs 1.60 s with citeproc-js (8× faster, 200-citation APA doc)</span>
+				</div>
+				<div class="cite-stat">
+					<span class="cite-stat-label">Add citation to Word</span>
+					<span class="cite-stat-value mono">2.7 s</span>
+					<span class="cite-stat-note">vs 7.4 s with citeproc-js (2.7× faster, 200-cite APA incl. Word)</span>
+				</div>
+				<div class="cite-stat">
+					<span class="cite-stat-label">Switch style in Word</span>
+					<span class="cite-stat-value mono">19.9 s</span>
+					<span class="cite-stat-note">vs 31.5 s with citeproc-js (1.6× faster, APA ↔ Vancouver, 200 cites)</span>
+				</div>
+				<div class="cite-stat">
+					<span class="cite-stat-label">Add from browser (app closed)</span>
+					<span class="cite-stat-value mono">&lt; 2 ms</span>
+					<span class="cite-stat-note">native Rust page metadata parse; saves via Native Messaging with zero app launch wait</span>
+				</div>
+			</div>
 		</div>
 	</section>
 

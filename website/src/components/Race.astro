@@ -69,6 +69,8 @@ const tabs = [...races.map((r) => ({ id: r.id, label: r.label })), { id: "memory
 <script is:inline>
 	(() => {
 		for (const race of document.querySelectorAll("[data-race]")) {
+			if (race.dataset.raceInit) continue;
+			race.dataset.raceInit = "1";
 			const clock = race.querySelector(".race-clock");
 			const tabs = [...race.querySelectorAll("[data-tab]")];
 			const panels = [...race.querySelectorAll("[data-panel]")];

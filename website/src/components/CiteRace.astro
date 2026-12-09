@@ -1,0 +1,83 @@
+---
+// Real-time citation speed race: citeproc-rs (Zinc's default pure-Rust engine) against citeproc-js (Zotero's JS formatter).
+// Word timings are read directly from README.md ("## The Word add-in"); engine-only timings come from the same 200-citation
+// APA measurement (README.md) and the 1,000-citation zinc-cite-bench run (docs/design/word-formatting-through-zinc.md).
+// Shares the [data-race] runtime and visual styling with Race.astro; renders finished bars in HTML for no-JS / reduced motion.
+import Icon from "./Icon.astro";
+import { section, tables } from "../lib/readme";
+
+const base = import.meta.env.BASE_URL;
+const wordRows = tables(section("## The Word add-in"))[0].rows;
+const pickWord = (prefix: string) => wordRows.find((r) => r[0].startsWith(prefix))!;
+const afterMs = (cell: string) => {
+	const after = cell.split("→").pop()!.trim();
+	const m = /^([\d.,]+)\s*(ms|s)/.exec(after)!;
+	const n = Number(m[1].replace(/,/g, ""));
+	return m[2] === "s" ? n * 1000 : n;
+};
+const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 1 : 2)} s` : `${Math.round(n)} ms`);
+const ratio = (slow: number, fast: number) => {
+	const x = slow / fast;
+	return x >= 10 ? `${Math.round(x)}×` : `${x.toFixed(1).replace(/\.0$/, "")}×`;
+};
+
+const apaInsert = pickWord("APA: insert one citation at the start");
+const apaRefresh = pickWord("APA: open and refresh");
+
+const races = [
+	{
+		id: "engine-refresh",
+		label: "Refresh (engine)",
+		what: "Formatting a 200-citation APA document (120 items) inside Zinc, before Word writes the fields.",
+		next: 200,
+		zotero: 1600,
+	},
+	{
+		id: "word-insert",
+		label: "Add to Word",
+		what: "Inserting one citation at the start of a 200-citation APA document in real Microsoft Word (including Word's own time).",
+		next: afterMs(apaInsert[1]),
+		zotero: afterMs(apaInsert[2]),
+	},
+	{
+		id: "word-refresh",
+		label: "Word refresh",
+		what: "Opening and refreshing a 200-citation APA document in real Microsoft Word (including Word's own time).",
+		next: afterMs(apaRefresh[1]),
+		zotero: afterMs(apaRefresh[2]),
+	},
+	{
+		id: "doc-1000",
+		label: "1,000 cites",
+		what: "Formatting a 1,000-citation document and bibliography in pure Rust vs citeproc-js.",
+		next: 1000,
+		zotero: 8500,
+	},
+];
+---
+<div class="race" data-race>
+	<div class="race-top">
+		<div class="seg" role="tablist" aria-label="Citation speed race">
+			{races.map((r, i) => <button type="button" role="tab" aria-selected={i === 0 ? "true" : "false"} data-tab={r.id}>{r.label}</button>)}
+		</div>
+		<span class="race-clock mono" aria-hidden="true">0.00 s</span>
+		<button type="button" class="btn btn-secondary btn-sm race-again"><Icon name="rotate-ccw" size={14} />Run again</button>
+	</div>
+	{races.map((r, i) => (
+		<div class="race-panel" data-panel={r.id} data-kind="time" hidden={i !== 0}>
+			<p class="race-what">{r.what}</p>
+			<div class="lane done" data-lane="next" data-v={r.next} style={`--w:${(r.next / r.zotero) * 100}%`}>
+				<span class="lane-name"><img src={`${base}icon.svg`} alt="" width="16" height="16" />citeproc-rs</span>
+				<span class="lane-track"><span class="lane-fill"></span></span>
+				<span class="lane-time mono"><span class="lane-done"><Icon name="check" size={14} /></span><span class="lane-read">{fmt(r.next)}</span></span>
+			</div>
+			<div class="lane lane-zotero done" data-lane="zotero" data-v={r.zotero} style="--w:100%">
+				<span class="lane-name"><Icon name="hourglass" size={16} />citeproc-js</span>
+				<span class="lane-track"><span class="lane-fill"></span></span>
+				<span class="lane-time mono"><span class="lane-done"><Icon name="check" size={14} /></span><span class="lane-read">{fmt(r.zotero)}</span></span>
+			</div>
+			<p class="mem-note"><strong>{ratio(r.zotero, r.next)} faster</strong> with Zinc's pure-Rust <code style="font-size: 0.9em">citeproc-rs</code> engine.</p>
+		</div>
+	))}
+	<p class="race-note">Single measurements on a 200-citation Word document (120 items, Windows 11, hidden Word) and <code style="font-size: 0.9em">zinc-cite-bench</code> (1,000 citations). Times play in real time. <a href={`${base}user-guide/word/#speed`}>Full Word timings</a> · <a href={`${base}user-guide/citations/#formatting-mode`}>How the formatters differ</a>.</p>
+</div>
