@@ -420,8 +420,12 @@ pub fn remove_user_citeproc_js(dest_vendor_dir: &Path) -> Result<bool> {
 #[cfg(not(target_arch = "wasm32"))]
 fn remove_sidecar_caches(vendor_dir: &Path) {
     for rel in [
+        "citeproc_commonjs.qbc",
+        "citeproc_commonjs.v8snap",
         "citeproc_commonjs.js.qbc",
         "citeproc_commonjs.js.v8snap",
+        "citeproc/citeproc_commonjs.qbc",
+        "citeproc/citeproc_commonjs.v8snap",
         "citeproc/citeproc_commonjs.js.qbc",
         "citeproc/citeproc_commonjs.js.v8snap",
     ] {
@@ -723,6 +727,51 @@ mod tests {
         assert!(
             install_citeproc_js_from_tarball_bytes(&bogus_js, &vendor_dir, None, None, None)
                 .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remove_sidecar_caches_cleans_qbc_and_v8snap_variants() {
+        let tmp = std::env::temp_dir().join(format!(
+            "zn_citeproc_sidecar_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vendor_dir = tmp.join("vendor");
+        fs::create_dir_all(vendor_dir.join("citeproc")).unwrap();
+
+        let sidecars = [
+            "citeproc_commonjs.qbc",
+            "citeproc_commonjs.v8snap",
+            "citeproc_commonjs.js.qbc",
+            "citeproc_commonjs.js.v8snap",
+            "citeproc/citeproc_commonjs.qbc",
+            "citeproc/citeproc_commonjs.v8snap",
+            "citeproc/citeproc_commonjs.js.qbc",
+            "citeproc/citeproc_commonjs.js.v8snap",
+        ];
+        for rel in sidecars {
+            fs::write(vendor_dir.join(rel), b"stale-cache").unwrap();
+        }
+        let unrelated = vendor_dir.join("other.qbc");
+        fs::write(&unrelated, b"keep-me").unwrap();
+
+        remove_sidecar_caches(&vendor_dir);
+
+        for rel in sidecars {
+            assert!(
+                !vendor_dir.join(rel).exists(),
+                "expected sidecar cache {rel} to be removed"
+            );
+        }
+        assert!(
+            unrelated.is_file(),
+            "unrelated files in vendor_dir must not be deleted"
         );
 
         let _ = fs::remove_dir_all(&tmp);

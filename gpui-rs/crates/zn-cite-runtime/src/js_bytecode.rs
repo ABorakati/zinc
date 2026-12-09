@@ -103,28 +103,60 @@ pub fn cache_dir() -> Option<PathBuf> {
     crate::styles::js_bytecode_cache_dir()
 }
 
+/// Compute canonical trusted bundle roots from an executable's parent directory.
+///
+/// Covers:
+/// - `<exe_dir>` itself (standalone/portable installs)
+/// - `<exe_dir>/../Resources` when `<exe_dir>` is `MacOS` (macOS `.app` bundle)
+/// - Linux FHS install prefixes matching `styles.rs`:
+///   `../share/zinc`, `../share/zinc-gpui`, `../lib/zinc`, `../lib/zinc-gpui`, `../lib/Zinc`
+fn bundle_roots_for_exe_dir(exe_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_canon = |path: PathBuf| {
+        if let Ok(canon) = path.canonicalize() {
+            if !roots.contains(&canon) {
+                roots.push(canon);
+            }
+        }
+    };
+    let canonical_exe = exe_dir
+        .canonicalize()
+        .unwrap_or_else(|_| exe_dir.to_path_buf());
+    if let Some(parent) = canonical_exe.parent() {
+        if canonical_exe.file_name().is_some_and(|n| n == "MacOS") {
+            push_canon(parent.join("Resources"));
+        }
+        for rel in [
+            "share/zinc",
+            "share/zinc-gpui",
+            "lib/zinc",
+            "lib/zinc-gpui",
+            "lib/Zinc",
+        ] {
+            push_canon(parent.join(rel));
+        }
+    }
+    if !roots.contains(&canonical_exe) {
+        roots.push(canonical_exe);
+    }
+    roots
+}
+
 /// Folders whose bytecode is trusted without a MAC: the app's own install folder (canonical).
-/// On macOS `.app/Contents/MacOS/<exe>` this also covers `.app/Contents/Resources`.
+/// On macOS `.app/Contents/MacOS/<exe>` this also covers `.app/Contents/Resources`, and on
+/// Linux FHS installs (`/usr/bin/zinc-gpui`) this covers `../share/zinc`, `../share/zinc-gpui`,
+/// `../lib/zinc`, `../lib/zinc-gpui`, and `../lib/Zinc`.
 pub fn app_bundle_roots() -> &'static [PathBuf] {
     static ROOTS: OnceLock<Vec<PathBuf>> = OnceLock::new();
     ROOTS.get_or_init(|| {
-        let mut roots = Vec::new();
         let Some(exe_dir) = std::env::current_exe()
             .ok()
             .and_then(|e| e.canonicalize().ok())
             .and_then(|e| e.parent().map(Path::to_path_buf))
         else {
-            return roots;
+            return Vec::new();
         };
-        if exe_dir.file_name().is_some_and(|n| n == "MacOS") {
-            if let Some(res) = exe_dir.parent().map(|c| c.join("Resources")) {
-                if let Ok(res) = res.canonicalize() {
-                    roots.push(res);
-                }
-            }
-        }
-        roots.push(exe_dir);
-        roots
+        bundle_roots_for_exe_dir(&exe_dir)
     })
 }
 
@@ -514,5 +546,75 @@ mod tests {
             assert_eq!(mode & 0o077, 0, "secret must not be readable by others");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_bundle_roots_trusts_linux_fhs_and_macos_bundle_prefixes() {
+        let prefix = tmp_dir("fhs");
+        let bin_dir = prefix.join("bin");
+        let share_zinc = prefix.join("share").join("zinc");
+        let share_zinc_gpui = prefix.join("share").join("zinc-gpui");
+        let lib_zinc = prefix.join("lib").join("zinc");
+        let lib_zinc_gpui = prefix.join("lib").join("zinc-gpui");
+        let untrusted_dir = prefix.join("share").join("other");
+        for d in [
+            &bin_dir,
+            &share_zinc,
+            &share_zinc_gpui,
+            &lib_zinc,
+            &lib_zinc_gpui,
+            &untrusted_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let roots = bundle_roots_for_exe_dir(&bin_dir);
+        for expected in [&bin_dir, &share_zinc, &share_zinc_gpui, &lib_zinc, &lib_zinc_gpui] {
+            let canon = expected.canonicalize().unwrap();
+            assert!(
+                roots.contains(&canon),
+                "expected FHS root {} in {:?}",
+                canon.display(),
+                roots
+            );
+        }
+
+        // Shipped bytecode under an FHS vendor folder is trusted even with a different secret.
+        let shipped = share_zinc
+            .join("vendor")
+            .join("citeproc")
+            .join("citeproc_commonjs.qbc");
+        write_file_atomic_with(&shipped, KEY, b"packaged-bc", b"build-machine-secret").unwrap();
+        assert_eq!(
+            read_valid_with(&shipped, KEY, b"user-install-secret", &roots).as_deref(),
+            Some(&b"packaged-bc"[..])
+        );
+
+        // An untrusted sibling folder under `share/` is NOT trusted.
+        let evil = untrusted_dir.join("evil.qbc");
+        write_file_atomic_with(&evil, KEY, b"evil-bc", b"attacker").unwrap();
+        assert!(read_valid_with(&evil, KEY, b"user-install-secret", &roots).is_none());
+
+        // Separate prefix for `../lib/Zinc` so case-insensitive filesystems test it distinctly too.
+        let prefix_cap = tmp_dir("fhs-cap");
+        let bin_cap = prefix_cap.join("bin");
+        let lib_cap = prefix_cap.join("lib").join("Zinc");
+        fs::create_dir_all(&bin_cap).unwrap();
+        fs::create_dir_all(&lib_cap).unwrap();
+        let cap_roots = bundle_roots_for_exe_dir(&bin_cap);
+        assert!(cap_roots.contains(&lib_cap.canonicalize().unwrap()));
+
+        // macOS bundle layout (`Contents/MacOS` -> `Contents/Resources`) remains trusted.
+        let mac_prefix = tmp_dir("macos");
+        let macos_bin = mac_prefix.join("Contents").join("MacOS");
+        let macos_res = mac_prefix.join("Contents").join("Resources");
+        fs::create_dir_all(&macos_bin).unwrap();
+        fs::create_dir_all(&macos_res).unwrap();
+        let mac_roots = bundle_roots_for_exe_dir(&macos_bin);
+        assert!(mac_roots.contains(&macos_res.canonicalize().unwrap()));
+
+        let _ = fs::remove_dir_all(&prefix);
+        let _ = fs::remove_dir_all(&prefix_cap);
+        let _ = fs::remove_dir_all(&mac_prefix);
     }
 }
