@@ -1187,8 +1187,11 @@ fn parse_author_name(raw: &str, creator_type: &'static str) -> Option<CreatorEnt
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return None;
     }
-    // Strip leading "By " / "by " byline prefix.
-    let name = if trimmed.len() > 3 && trimmed[..3].eq_ignore_ascii_case("by ") {
+    // Strip leading "By " / "by " byline prefix (UTF-8 safe).
+    let name = if trimmed
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("by "))
+    {
         trimmed[3..].trim()
     } else {
         trimmed
@@ -5378,6 +5381,7 @@ mod tests {
             "<meta name=a content=\"unclosed quote",
             "<span class=\"Z3988\" title=\"%ZZ%2&rft.atitle=+%E0%A4%A\">",
             "<div itemscope itemtype=\"http://schema.org/VideoObject\"><span itemprop=\"author\" itemscope><link itemprop=\"name\" content=\"X\"><meta itemprop=\"duration\" content=\"P999999999999999999999999999S\"></div>",
+            "<meta name=\"author\" content=\"Дмитрий Иванов\"><meta name=\"citation_author\" content=\"山田太郎\"><meta name=\"author\" content=\"By Дмитрий Иванов\">",
         ] {
             let _ = extract_html_metadata(input, "not-a-url");
         }
