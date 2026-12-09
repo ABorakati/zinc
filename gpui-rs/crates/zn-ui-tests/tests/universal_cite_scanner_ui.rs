@@ -55,7 +55,7 @@ fn draw_view<V: gpui::Render + 'static>(
 fn click_selector<V: gpui::Render + 'static>(
     vcx: &mut VisualTestContext,
     view: &Entity<V>,
-    selector: &str,
+    selector: &'static str,
     w: f32,
     h: f32,
 ) {
@@ -96,10 +96,15 @@ fn universal_picker_opens_without_lifting_main_window_and_cycles_all_five_format
     });
 
     // All 5 output format pills must be visible.
-    for idx in 0..5 {
-        let sel = format!("universal-format-pill-{idx}");
+    for sel in [
+        "universal-format-pill-0",
+        "universal-format-pill-1",
+        "universal-format-pill-2",
+        "universal-format-pill-3",
+        "universal-format-pill-4",
+    ] {
         assert!(
-            vcx.debug_bounds(&sel).is_some(),
+            vcx.debug_bounds(sel).is_some(),
             "missing format pill `{sel}`"
         );
     }
