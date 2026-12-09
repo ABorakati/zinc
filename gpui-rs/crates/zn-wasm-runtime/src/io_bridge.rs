@@ -169,6 +169,8 @@ pub fn import_text_auto(input: &str) -> Result<Vec<Value>> {
         Some("pubmed-nbib") => zn_io::pubmed::parse_nbib_json(trimmed),
         Some("mods") => zn_io::mods::parse_mods_json(trimmed),
         Some("rdf") => zn_io::rdf::parse_zotero_rdf_json(trimmed),
+        Some("enw") => zn_io::enw::parse_enw_json(trimmed),
+        Some("csv") => zn_io::csv::parse_csv_json(trimmed),
         Some(other) => bail!("unsupported detected import format: {other}"),
         None => {
             if looks_like_csv(trimmed) {

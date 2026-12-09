@@ -5,6 +5,7 @@ pub mod csv;
 pub mod dangerous;
 pub mod detect;
 pub mod endnote;
+pub mod enw;
 pub mod export;
 pub mod latex;
 pub mod mods;

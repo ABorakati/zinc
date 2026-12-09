@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use super::common::{
-    CreatorEntry, FieldVal, ItemFields, ItemTypeSchema, creator_type_for, get_schema, has_field, month_num,
-    normalize_date, parse_name, parse_u32_digits, strip_doi_prefix, text_to_note_html, write_json_str,
-    write_parsed_item_json,
+    AttachmentEntry, CreatorEntry, FieldVal, ItemFields, ItemTypeSchema, attachment_from_raw, creator_type_for,
+    get_schema, has_field, month_num, normalize_attachment_mime, normalize_date, parse_name, parse_u32_digits,
+    strip_doi_prefix, text_to_note_html, write_json_str, write_parsed_item_full_json,
 };
 use super::latex::from_latex;
+use super::xml::parse_xml_str;
 
 struct BibRecord {
     rec_type: String,
@@ -176,9 +177,10 @@ fn find_next_entry_start(s: &str, from: usize) -> Option<usize> {
     None
 }
 
-fn parse_bib_records(text: &str) -> (Vec<BibRecord>, Vec<String>) {
+fn parse_bib_records_with_comments(text: &str) -> (Vec<BibRecord>, Vec<String>, Vec<String>) {
     let mut records: Vec<BibRecord> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut comments: Vec<String> = Vec::new();
     let mut macros: HashMap<String, String> = HashMap::from([
         ("jan".into(), "January".into()),
         ("feb".into(), "February".into()),
@@ -225,7 +227,10 @@ fn parse_bib_records(text: &str) -> (Vec<BibRecord>, Vec<String>) {
         let res: Result<(), String> = (|| {
             if rec_type == "comment" || rec_type == "preamble" {
                 if open == b'{' {
-                    let _ = read_braced(text, &mut i)?;
+                    let body = read_braced(text, &mut i)?;
+                    if rec_type == "comment" {
+                        comments.push(body.to_owned());
+                    }
                 }
                 return Ok(());
             }
@@ -361,6 +366,12 @@ fn parse_bib_records(text: &str) -> (Vec<BibRecord>, Vec<String>) {
         }
     }
 
+    (records, errors, comments)
+}
+
+#[cfg(test)]
+fn parse_bib_records(text: &str) -> (Vec<BibRecord>, Vec<String>) {
+    let (records, errors, _comments) = parse_bib_records_with_comments(text);
     (records, errors)
 }
 
@@ -539,7 +550,668 @@ fn extract_http_url(s: &str) -> Option<String> {
     Some(s[idx..end].trim_end_matches(|c: char| c == '}' || c.is_whitespace()).to_owned())
 }
 
-fn bib_record_to_item(r: &BibRecord, schema: &HashMap<String, ItemTypeSchema>) -> Option<(ItemFields, Vec<String>)> {
+struct ParsedBibMetadata {
+    /// JabRef group name -> full hierarchical collection path (e.g. "ML" -> ["Research", "ML"]).
+    jabref_group_paths: HashMap<String, Vec<String>>,
+    /// Citation key -> collection paths (from BibDesk Static Groups or legacy JabRef ExplicitGroup).
+    key_collections: HashMap<String, Vec<Vec<String>>>,
+}
+
+/// Split `s` on unescaped `sep`, unescaping `\\`, `\<sep>`, `\:`, `\,`.
+/// Backslashes before other characters are preserved literally (useful for Windows paths).
+fn split_escaped(s: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(&next) = chars.peek()
+                && (next == '\\' || next == sep || next == ':' || next == ';' || next == ',')
+            {
+                cur.push(next);
+                chars.next();
+                continue;
+            }
+            cur.push(ch);
+        } else if ch == sep {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Split a single BibTeX `file` entry on unescaped `:`, keeping Windows drive letters (`C:/`, `C:\`)
+/// and URL schemes (`http://`, `https://`, `ftp://`, `file://`, `internal-pdf://`) intact.
+fn split_file_entry_colons(entry: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let b = entry.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            if i + 1 < b.len() && matches!(b[i + 1], b':' | b';' | b'\\') {
+                cur.push(b[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            cur.push('\\');
+            i += 1;
+            continue;
+        }
+        if b[i] == b':' {
+            let trimmed_cur = cur.trim_start();
+            // Keep Windows drive letter like C:/ or C:\
+            let is_win_drive = trimmed_cur.len() == 1
+                && trimmed_cur.as_bytes()[0].is_ascii_alphabetic()
+                && i + 1 < b.len()
+                && matches!(b[i + 1], b'/' | b'\\');
+            // Keep URL scheme like http://, https://, ftp://, file://, internal-pdf://
+            let is_url_scheme = i + 2 < b.len()
+                && b[i + 1] == b'/'
+                && b[i + 2] == b'/'
+                && (trimmed_cur.eq_ignore_ascii_case("http")
+                    || trimmed_cur.eq_ignore_ascii_case("https")
+                    || trimmed_cur.eq_ignore_ascii_case("ftp")
+                    || trimmed_cur.eq_ignore_ascii_case("file")
+                    || trimmed_cur.eq_ignore_ascii_case("internal-pdf"));
+            if is_win_drive || is_url_scheme {
+                cur.push(':');
+                i += 1;
+                continue;
+            }
+            out.push(std::mem::take(&mut cur));
+            i += 1;
+            continue;
+        }
+        let ch = entry[i..].chars().next().unwrap();
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+    out.push(cur);
+    out
+}
+
+fn looks_like_file_type_token(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.eq_ignore_ascii_case("url") || t.eq_ignore_ascii_case("web") {
+        return true;
+    }
+    if t.contains('/') && !t.contains('\\') && !t.contains(' ') {
+        let lower = t.to_ascii_lowercase();
+        if lower.starts_with("application/")
+            || lower.starts_with("text/")
+            || lower.starts_with("image/")
+            || lower.starts_with("audio/")
+            || lower.starts_with("video/")
+        {
+            return true;
+        }
+    }
+    normalize_attachment_mime(t).is_some()
+}
+
+/// Parse BibTeX `file` field (JabRef/Zotero/Mendeley `Desc:path:TYPE;...`, escaped `\:` and `\;`,
+/// or plain paths/URLs).
+fn parse_bibtex_file_field(raw: &str) -> Vec<AttachmentEntry> {
+    let mut attachments = Vec::new();
+    // Split entries on unescaped ';', keeping '\:' and '\\' intact for the inner colon splitter.
+    let mut entries = Vec::new();
+    let mut cur = String::new();
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            if b[i + 1] == b';' {
+                cur.push(';');
+                i += 2;
+                continue;
+            }
+            // Preserve \: and \\ for the inner colon pass so we can distinguish escaped colons.
+            if matches!(b[i + 1], b':' | b'\\') {
+                cur.push('\\');
+                cur.push(b[i + 1] as char);
+                i += 2;
+                continue;
+            }
+        }
+        if b[i] == b';' {
+            entries.push(std::mem::take(&mut cur));
+            i += 1;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+    entries.push(cur);
+
+    for entry in entries {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts = split_file_entry_colons(trimmed);
+        let (title, path_or_url, mime_raw) = match parts.len() {
+            0 => continue,
+            1 => (None, parts[0].trim().to_owned(), None),
+            2 => {
+                if looks_like_file_type_token(&parts[1]) {
+                    (None, parts[0].trim().to_owned(), Some(parts[1].trim().to_owned()))
+                } else {
+                    (
+                        Some(parts[0].trim().to_owned()),
+                        parts[1].trim().to_owned(),
+                        None,
+                    )
+                }
+            }
+            _ => {
+                let title = parts[0].trim().to_owned();
+                let mime = parts.last().unwrap().trim().to_owned();
+                let path = parts[1..parts.len() - 1].join(":");
+                (
+                    if title.is_empty() { None } else { Some(title) },
+                    path.trim().to_owned(),
+                    if mime.is_empty() { None } else { Some(mime) },
+                )
+            }
+        };
+        if let Some(att) = attachment_from_raw(&path_or_url, title, mime_raw) {
+            attachments.push(att);
+        }
+    }
+    attachments
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let (chunks, rem) = vals.as_chunks::<4>();
+    for c in chunks {
+        let n = ((c[0] as u32) << 18) | ((c[1] as u32) << 12) | ((c[2] as u32) << 6) | (c[3] as u32);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+    }
+    match rem.len() {
+        0 => {}
+        2 => {
+            let n = ((rem[0] as u32) << 18) | ((rem[1] as u32) << 12);
+            out.push(((n >> 16) & 0xff) as u8);
+        }
+        3 => {
+            let n = ((rem[0] as u32) << 18) | ((rem[1] as u32) << 12) | ((rem[2] as u32) << 6);
+            out.push(((n >> 16) & 0xff) as u8);
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn read_be_uint(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len() > 8 {
+        return None;
+    }
+    let mut v = 0u64;
+    for &b in bytes {
+        v = (v << 8) | (b as u64);
+    }
+    Some(v)
+}
+
+fn bplist_read_len(data: &[u8], pos: usize, info: u8) -> Option<(usize, usize)> {
+    if info < 0x0f {
+        return Some((info as usize, pos));
+    }
+    let marker = *data.get(pos)?;
+    if (marker & 0xf0) != 0x10 {
+        return None;
+    }
+    let exp = (marker & 0x0f) as u32;
+    if exp > 3 {
+        return None;
+    }
+    let nbytes = 1usize << exp;
+    let slice = data.get(pos + 1..pos + 1 + nbytes)?;
+    let len = usize::try_from(read_be_uint(slice)?).ok()?;
+    Some((len, pos + 1 + nbytes))
+}
+
+fn bplist_read_string(data: &[u8], offsets: &[usize], idx: usize) -> Option<String> {
+    let pos = *offsets.get(idx)?;
+    let marker = *data.get(pos)?;
+    let kind = marker >> 4;
+    let info = marker & 0x0f;
+    match kind {
+        0x5 => {
+            let (len, start) = bplist_read_len(data, pos + 1, info)?;
+            let end = start.checked_add(len)?;
+            let slice = data.get(start..end)?;
+            Some(String::from_utf8_lossy(slice).into_owned())
+        }
+        0x6 => {
+            let (len_u16, start) = bplist_read_len(data, pos + 1, info)?;
+            let byte_len = len_u16.checked_mul(2)?;
+            let end = start.checked_add(byte_len)?;
+            let slice = data.get(start..end)?;
+            let units: Vec<u16> = slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).ok()
+        }
+        _ => None,
+    }
+}
+
+fn bplist_read_uid(data: &[u8], offsets: &[usize], idx: usize) -> Option<usize> {
+    let pos = *offsets.get(idx)?;
+    let marker = *data.get(pos)?;
+    if (marker >> 4) != 0x8 {
+        return None;
+    }
+    let nbytes = ((marker & 0x0f) as usize) + 1;
+    if nbytes > 8 {
+        return None;
+    }
+    let slice = data.get(pos + 1..pos + 1 + nbytes)?;
+    usize::try_from(read_be_uint(slice)?).ok()
+}
+
+fn bplist_read_array(data: &[u8], offsets: &[usize], ref_size: usize, idx: usize) -> Option<Vec<usize>> {
+    let pos = *offsets.get(idx)?;
+    let marker = *data.get(pos)?;
+    if (marker >> 4) != 0xA {
+        return None;
+    }
+    let (count, start) = bplist_read_len(data, pos + 1, marker & 0x0f)?;
+    if count > offsets.len() {
+        return None;
+    }
+    let total = count.checked_mul(ref_size)?;
+    let end = start.checked_add(total)?;
+    if end > data.len() {
+        return None;
+    }
+    let mut items = Vec::with_capacity(count);
+    for k in 0..count {
+        let s = start + k * ref_size;
+        let r = usize::try_from(read_be_uint(&data[s..s + ref_size])?).ok()?;
+        items.push(r);
+    }
+    Some(items)
+}
+
+fn bplist_read_dict(data: &[u8], offsets: &[usize], ref_size: usize, idx: usize) -> Option<Vec<(usize, usize)>> {
+    let pos = *offsets.get(idx)?;
+    let marker = *data.get(pos)?;
+    if (marker >> 4) != 0xD {
+        return None;
+    }
+    let (count, start) = bplist_read_len(data, pos + 1, marker & 0x0f)?;
+    if count > offsets.len() {
+        return None;
+    }
+    let half = count.checked_mul(ref_size)?;
+    let vals_start = start.checked_add(half)?;
+    let end = vals_start.checked_add(half)?;
+    if end > data.len() {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(count);
+    for k in 0..count {
+        let ks = start + k * ref_size;
+        let vs = vals_start + k * ref_size;
+        let kr = usize::try_from(read_be_uint(&data[ks..ks + ref_size])?).ok()?;
+        let vr = usize::try_from(read_be_uint(&data[vs..vs + ref_size])?).ok()?;
+        pairs.push((kr, vr));
+    }
+    Some(pairs)
+}
+
+/// Clean-room pure-Rust extractor for the `relativePath` string inside a BibDesk `Bdsk-File-N`
+/// base64-encoded binary plist (`bplist00` / `NSKeyedArchiver`) or XML plist.
+fn extract_bdsk_file_relative_path(base64_raw: &str) -> Option<String> {
+    let bytes = decode_base64(base64_raw)?;
+    if bytes.starts_with(b"<?xml") || bytes.starts_with(b"<plist") {
+        let xml = std::str::from_utf8(&bytes).ok()?;
+        let doc = parse_xml_str(xml);
+        for dict_id in doc.descendants_named_ids(0, "dict") {
+            let mut want_rel = false;
+            for &cid in doc.node_children(dict_id) {
+                let name = doc.node_local_str(cid);
+                if name == "key" {
+                    want_rel = doc.text_of_id(cid) == "relativePath";
+                } else {
+                    if want_rel && name == "string" {
+                        let s = doc.text_of_id(cid);
+                        if !s.is_empty() {
+                            return Some(s);
+                        }
+                    }
+                    want_rel = false;
+                }
+            }
+        }
+        return None;
+    }
+    if bytes.len() < 40 || !bytes.starts_with(b"bplist0") {
+        return None;
+    }
+    let trailer = bytes.len() - 32;
+    let offset_int_size = bytes[trailer + 6] as usize;
+    let object_ref_size = bytes[trailer + 7] as usize;
+    if !matches!(offset_int_size, 1 | 2 | 4 | 8) || !matches!(object_ref_size, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    let num_objects = usize::try_from(read_be_uint(&bytes[trailer + 8..trailer + 16])?).ok()?;
+    let top_object = usize::try_from(read_be_uint(&bytes[trailer + 16..trailer + 24])?).ok()?;
+    let offset_table_offset = usize::try_from(read_be_uint(&bytes[trailer + 24..trailer + 32])?).ok()?;
+    if num_objects == 0 || num_objects > 100_000 || top_object >= num_objects || offset_table_offset < 8 {
+        return None;
+    }
+    let table_len = num_objects.checked_mul(offset_int_size)?;
+    if offset_table_offset.checked_add(table_len)? > trailer {
+        return None;
+    }
+    let mut offsets = Vec::with_capacity(num_objects);
+    for k in 0..num_objects {
+        let s = offset_table_offset + k * offset_int_size;
+        let off = usize::try_from(read_be_uint(&bytes[s..s + offset_int_size])?).ok()?;
+        if off < 8 || off >= offset_table_offset {
+            return None;
+        }
+        offsets.push(off);
+    }
+
+    let top_dict = bplist_read_dict(&bytes, &offsets, object_ref_size, top_object)?;
+    let objects_arr = top_dict.iter().find_map(|&(kr, vr)| {
+        if bplist_read_string(&bytes, &offsets, kr).as_deref() == Some("$objects") {
+            bplist_read_array(&bytes, &offsets, object_ref_size, vr)
+        } else {
+            None
+        }
+    });
+
+    let resolve_val = |vr: usize, objs: Option<&[usize]>| -> Option<String> {
+        if let Some(s) = bplist_read_string(&bytes, &offsets, vr)
+            && !s.is_empty()
+            && s != "$null"
+        {
+            return Some(s);
+        }
+        if let Some(objs) = objs
+            && let Some(uid) = bplist_read_uid(&bytes, &offsets, vr)
+            && let Some(&target_ref) = objs.get(uid)
+            && let Some(s) = bplist_read_string(&bytes, &offsets, target_ref)
+            && !s.is_empty()
+            && s != "$null"
+        {
+            return Some(s);
+        }
+        None
+    };
+
+    // 1. Direct key in top-level dict (plain plist or flat archive)
+    for &(kr, vr) in &top_dict {
+        if bplist_read_string(&bytes, &offsets, kr).as_deref() == Some("relativePath")
+            && let Some(path) = resolve_val(vr, objects_arr.as_deref())
+        {
+            return Some(path);
+        }
+    }
+
+    // 2. NSKeyedArchiver `$objects` dicts
+    if let Some(objs) = objects_arr.as_deref() {
+        for &obj_ref in objs {
+            if let Some(dict) = bplist_read_dict(&bytes, &offsets, object_ref_size, obj_ref) {
+                for &(kr, vr) in &dict {
+                    if bplist_read_string(&bytes, &offsets, kr).as_deref() == Some("relativePath")
+                        && let Some(path) = resolve_val(vr, Some(objs))
+                    {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_jabref_grouping_comment(body: &str, valid_keys: &HashSet<&str>, meta: &mut ParsedBibMetadata) {
+    let trimmed = body.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(after_meta) = lower.strip_prefix("jabref-meta:") else {
+        return;
+    };
+    let rest = &trimmed["jabref-meta:".len()..];
+    let rest_trim = rest.trim_start();
+    let rest_lower = after_meta.trim_start();
+    let payload = if rest_lower.starts_with("grouping:") {
+        &rest_trim["grouping:".len()..]
+    } else if rest_lower.starts_with("groupstree:") {
+        &rest_trim["groupstree:".len()..]
+    } else {
+        return;
+    };
+
+    // JabRef ends each group definition with an unescaped ';' and escapes internal ';' as '\;'.
+    // Splitting on unescaped ';' unescapes one layer, leaving internal fields separated by ';'.
+    let raw_nodes = split_escaped(payload, ';');
+    let mut stack: Vec<(usize, String)> = Vec::new();
+
+    for raw_node in raw_nodes {
+        // Rejoin JabRef line-wrapped continuations.
+        let compact: String = raw_node.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        let node = compact.trim();
+        if node.is_empty() {
+            continue;
+        }
+        let digit_end = node.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_end == 0 {
+            continue;
+        }
+        let Ok(level) = node[..digit_end].parse::<usize>() else {
+            continue;
+        };
+        let after_level = node[digit_end..].trim_start();
+        let Some((group_type, rest_fields)) = after_level.split_once(':') else {
+            continue;
+        };
+        let fields = split_escaped(rest_fields, ';');
+        let name = fields.first().map(|s| s.trim()).unwrap_or("");
+
+        if group_type.eq_ignore_ascii_case("AllEntriesGroup") {
+            stack.clear();
+            continue;
+        }
+        if name.is_empty() {
+            continue;
+        }
+
+        while stack.last().is_some_and(|(lvl, _)| *lvl >= level) {
+            stack.pop();
+        }
+        stack.push((level, name.to_owned()));
+        let path: Vec<String> = stack.iter().map(|(_, n)| n.clone()).collect();
+        meta.jabref_group_paths.entry(name.to_owned()).or_insert_with(|| path.clone());
+
+        // Legacy JabRef ExplicitGroup lists citekeys in fields[2..].
+        if group_type.eq_ignore_ascii_case("ExplicitGroup") && fields.len() > 2 {
+            for candidate in &fields[2..] {
+                let key = candidate.trim();
+                if !key.is_empty() && valid_keys.contains(key) {
+                    let list = meta.key_collections.entry(key.to_owned()).or_default();
+                    if !list.contains(&path) {
+                        list.push(path.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_bibdesk_static_groups_comment(body: &str, meta: &mut ParsedBibMetadata) {
+    let trimmed = body.trim();
+    let Some(rest) = trimmed.strip_prefix("BibDesk Static Groups") else {
+        return;
+    };
+    let rest = rest.trim();
+    let inner = rest
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(rest)
+        .trim();
+    if !inner.contains("<plist") {
+        return;
+    }
+    let doc = parse_xml_str(inner);
+    for dict_id in doc.descendants_named_ids(0, "dict") {
+        let mut group_name = String::new();
+        let mut keys_raw = String::new();
+        let mut cur_key: Option<String> = None;
+        for &cid in doc.node_children(dict_id) {
+            let tag = doc.node_local_str(cid);
+            if tag == "key" {
+                cur_key = Some(doc.text_of_id(cid));
+            } else if let Some(k) = cur_key.take()
+                && tag == "string"
+            {
+                if k == "group name" {
+                    group_name = doc.text_of_id(cid);
+                } else if k == "keys" {
+                    keys_raw = doc.text_of_id(cid);
+                }
+            }
+        }
+        let group_name = group_name.trim();
+        if group_name.is_empty() || keys_raw.is_empty() {
+            continue;
+        }
+        let path = vec![group_name.to_owned()];
+        for key in keys_raw.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+            let list = meta.key_collections.entry(key.to_owned()).or_default();
+            if !list.contains(&path) {
+                list.push(path.clone());
+            }
+        }
+    }
+}
+
+fn parse_bib_metadata(comments: &[String], records: &[BibRecord]) -> ParsedBibMetadata {
+    let valid_keys: HashSet<&str> = records
+        .iter()
+        .map(|r| r.key.as_str())
+        .filter(|k| !k.is_empty())
+        .collect();
+    let mut meta = ParsedBibMetadata {
+        jabref_group_paths: HashMap::new(),
+        key_collections: HashMap::new(),
+    };
+    for c in comments {
+        parse_jabref_grouping_comment(c, &valid_keys, &mut meta);
+        parse_bibdesk_static_groups_comment(c, &mut meta);
+    }
+    meta
+}
+
+fn push_unique_collection(collections: &mut Vec<Vec<String>>, path: Vec<String>) {
+    if !path.is_empty() && !collections.contains(&path) {
+        collections.push(path);
+    }
+}
+
+fn parse_group_field_into(
+    raw: &str,
+    jabref_paths: &HashMap<String, Vec<String>>,
+    collections: &mut Vec<Vec<String>>,
+) {
+    // Split on unescaped ',' or ';'
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(&next) = chars.peek()
+                && matches!(next, ',' | ';' | '\\')
+            {
+                cur.push(next);
+                chars.next();
+                continue;
+            }
+            cur.push(ch);
+        } else if ch == ',' || ch == ';' {
+            tokens.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    tokens.push(cur);
+
+    for tok in tokens {
+        let name = from_latex(tok.trim());
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(tree_path) = jabref_paths.get(name) {
+            push_unique_collection(collections, tree_path.clone());
+        } else if name.contains('/') {
+            let segs: Vec<String> = name
+                .split('/')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            push_unique_collection(collections, segs);
+        } else if name.contains(" > ") {
+            let segs: Vec<String> = name
+                .split('>')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            push_unique_collection(collections, segs);
+        } else {
+            push_unique_collection(collections, vec![name.to_owned()]);
+        }
+    }
+}
+
+struct BibParsedItem {
+    data: ItemFields,
+    notes: Vec<String>,
+    attachments: Vec<AttachmentEntry>,
+    collections: Vec<Vec<String>>,
+}
+
+fn bib_record_to_item(
+    r: &BibRecord,
+    schema: &HashMap<String, ItemTypeSchema>,
+    meta: &ParsedBibMetadata,
+) -> Option<BibParsedItem> {
     let f = &r.fields;
     let mut item_type = bib_type_map(&r.rec_type);
     if item_type == "document" {
@@ -734,6 +1406,68 @@ fn bib_record_to_item(r: &BibRecord, schema: &HashMap<String, ItemTypeSchema>) -
     if let Some(ann) = f.get("annote").filter(|s| !s.is_empty()).or_else(|| f.get("annotation").filter(|s| !s.is_empty())) {
         notes.push(text_to_note_html(&from_latex(ann)));
     }
+    for note_field in ["comment", "review"] {
+        if let Some(val) = f.get(note_field).filter(|s| !s.is_empty()) {
+            let cleaned = from_latex(val);
+            if !cleaned.is_empty() {
+                notes.push(text_to_note_html(&cleaned));
+            }
+        }
+    }
+
+    let mut attachments: Vec<AttachmentEntry> = Vec::new();
+    let mut seen_att_loc: HashSet<String> = HashSet::new();
+    let mut push_att = |att: AttachmentEntry| {
+        let key = att
+            .path
+            .as_deref()
+            .or(att.url.as_deref())
+            .unwrap_or("")
+            .to_owned();
+        if !key.is_empty() && seen_att_loc.insert(key) {
+            attachments.push(att);
+        }
+    };
+    if let Some(file_raw) = f.get("file").filter(|s| !s.trim().is_empty()) {
+        for att in parse_bibtex_file_field(file_raw) {
+            push_att(att);
+        }
+    }
+    if let Some(local_url) = f.get("local-url").filter(|s| !s.trim().is_empty())
+        && let Some(att) = attachment_from_raw(local_url, None, None)
+    {
+        push_att(att);
+    }
+    let mut bdsk_files: Vec<(usize, &str, &str)> = f
+        .iter()
+        .filter_map(|(k, v)| {
+            let suffix = k.strip_prefix("bdsk-file-")?;
+            let idx = suffix.parse::<usize>().unwrap_or(usize::MAX);
+            Some((idx, k.as_str(), v.as_str()))
+        })
+        .collect();
+    bdsk_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    for (_, _, b64) in bdsk_files {
+        if let Some(rel_path) = extract_bdsk_file_relative_path(b64)
+            && let Some(att) = attachment_from_raw(&rel_path, None, None)
+        {
+            push_att(att);
+        }
+    }
+
+    let mut collections: Vec<Vec<String>> = Vec::new();
+    for gfield in ["groups", "mendeley-groups"] {
+        if let Some(raw) = f.get(gfield).filter(|s| !s.trim().is_empty()) {
+            parse_group_field_into(raw, &meta.jabref_group_paths, &mut collections);
+        }
+    }
+    if !r.key.is_empty()
+        && let Some(paths) = meta.key_collections.get(&r.key)
+    {
+        for p in paths {
+            push_unique_collection(&mut collections, p.clone());
+        }
+    }
 
     let mut creators: Vec<CreatorEntry> = Vec::new();
     let specs: [(&str, &str, &[&str]); 4] = [
@@ -769,24 +1503,36 @@ fn bib_record_to_item(r: &BibRecord, schema: &HashMap<String, ItemTypeSchema>) -
     if !data.has_nonempty_str("title") && !has_creators && date.is_empty() {
         return None;
     }
-    Some((data, notes))
+    Some(BibParsedItem {
+        data,
+        notes,
+        attachments,
+        collections,
+    })
 }
 
 pub fn parse_bibtex_json(text: &str) -> String {
     let schema = get_schema();
-    let (records, mut errors) = parse_bib_records(&text);
+    let (records, mut errors, comments) = parse_bib_records_with_comments(text);
+    let meta = parse_bib_metadata(&comments, &records);
 
     let mut out = String::with_capacity(text.len() / 2 + 128);
     out.push_str("{\"items\":[");
     let mut first_item = true;
 
     for r in &records {
-        if let Some((data, notes)) = bib_record_to_item(r, schema) {
+        if let Some(item) = bib_record_to_item(r, schema, &meta) {
             if !first_item {
                 out.push(',');
             }
             first_item = false;
-            write_parsed_item_json(&mut out, &data, &notes);
+            write_parsed_item_full_json(
+                &mut out,
+                &item.data,
+                &item.notes,
+                &item.attachments,
+                &item.collections,
+            );
         } else {
             errors.push(format!(
                 "entry {} has no title, author or date",

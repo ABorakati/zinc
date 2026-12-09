@@ -1,5 +1,5 @@
-/// Detect the import format of bibliographic text (`bibtex`, `ris`, `csljson`, `pubmed-nbib`, `endnote-xml`, `rdf`, `mods`).
-/// Exact port of `detectFormat` in `core/src/io/import.ts`.
+/// Detect the import format of bibliographic text (`bibtex`, `ris`, `csljson`, `pubmed-nbib`, `endnote-xml`, `rdf`, `mods`, `enw`, `csv`).
+/// Exact port of `detectFormat` in `core/src/io/import.ts` extended with Refer/EndNote Tagged (`enw`) and CSV (`csv`).
 pub fn detect_format(text: &str) -> Option<&'static str> {
     let t = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
     if t.is_empty() {
@@ -35,6 +35,12 @@ pub fn detect_format(text: &str) -> Option<&'static str> {
     }
     if is_bibtex(t) {
         return Some("bibtex");
+    }
+    if is_enw(t) {
+        return Some("enw");
+    }
+    if is_csv(t) {
+        return Some("csv");
     }
     None
 }
@@ -227,6 +233,186 @@ fn is_bibtex(t: &str) -> bool {
         }
     }
     false
+}
+
+/// Detect Refer / EndNote Tagged (`.enw`) text: requires a `%0 ` or `%T ` tag line plus at least
+/// one additional known Refer/EndNote tag line to avoid false positives on LaTeX comments.
+fn is_enw(t: &str) -> bool {
+    let mut has_anchor = false;
+    let mut tag_lines = 0usize;
+    for raw_line in t.split('\n').take(120) {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let b = line.as_bytes();
+        if b.len() >= 4 && b[0] == b'%' && (b[2] == b' ' || b[2] == b'\t') {
+            let tag = b[1];
+            let known = matches!(
+                tag,
+                b'0' | b'T'
+                    | b'A'
+                    | b'E'
+                    | b'D'
+                    | b'J'
+                    | b'B'
+                    | b'V'
+                    | b'N'
+                    | b'P'
+                    | b'I'
+                    | b'C'
+                    | b'R'
+                    | b'@'
+                    | b'U'
+                    | b'X'
+                    | b'K'
+                    | b'Z'
+                    | b'O'
+                    | b'>'
+                    | b'S'
+                    | b'F'
+                    | b'L'
+                    | b'M'
+                    | b'G'
+                    | b'Y'
+                    | b'?'
+                    | b'7'
+                    | b'8'
+                    | b'9'
+            );
+            if known && line[3..].chars().any(|c| !c.is_whitespace() && c != '\u{FEFF}') {
+                if tag == b'0' || tag == b'T' {
+                    has_anchor = true;
+                }
+                tag_lines += 1;
+                if has_anchor && tag_lines >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn parse_first_csv_header_row(t: &str) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = t.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else {
+            match ch {
+                '"' if cur.is_empty() => in_quotes = true,
+                ',' => cols.push(std::mem::take(&mut cur)),
+                '\r' | '\n' => break,
+                _ => cur.push(ch),
+            }
+        }
+    }
+    cols.push(cur);
+    cols
+}
+
+fn is_known_bib_csv_header(raw: &str) -> bool {
+    let mut norm = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() || ch == '_' || ch == '-' {
+            if !norm.is_empty() && !prev_space {
+                norm.push(' ');
+                prev_space = true;
+            }
+        } else {
+            prev_space = false;
+            for lc in ch.to_lowercase() {
+                norm.push(lc);
+            }
+        }
+    }
+    matches!(
+        norm.trim_end(),
+        "key"
+            | "item type"
+            | "reference type"
+            | "publication type"
+            | "publication year"
+            | "year"
+            | "author"
+            | "authors"
+            | "author(s)"
+            | "title"
+            | "article title"
+            | "document title"
+            | "publication title"
+            | "journal"
+            | "journal name"
+            | "journal title"
+            | "book title"
+            | "isbn"
+            | "issn"
+            | "doi"
+            | "url"
+            | "abstract note"
+            | "abstract"
+            | "date"
+            | "pages"
+            | "issue"
+            | "volume"
+            | "publisher"
+            | "tags"
+            | "manual tags"
+            | "automatic tags"
+            | "keywords"
+            | "file attachments"
+            | "link attachments"
+            | "notes"
+            | "collections"
+    )
+}
+
+/// Detect bibliographic CSV text by requiring a comma-separated header row with at least two
+/// recognized bibliographic column names and at least one non-empty data row.
+fn is_csv(t: &str) -> bool {
+    let head = slice_chars(t, 4096);
+    if !head.contains(',') {
+        return false;
+    }
+    let headers = parse_first_csv_header_row(head);
+    if headers.len() < 2 {
+        return false;
+    }
+    let known_count = headers.iter().filter(|h| is_known_bib_csv_header(h)).count();
+    if known_count < 2 {
+        return false;
+    }
+    // Require a title or item-type or author or doi column among the known headers
+    let has_core = headers.iter().any(|h| {
+        let low = h.trim().to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "title"
+                | "article title"
+                | "document title"
+                | "item type"
+                | "reference type"
+                | "author"
+                | "authors"
+                | "doi"
+        )
+    });
+    if !has_core {
+        return false;
+    }
+    // Ensure there is at least one non-empty line after the header row.
+    t.split('\n').skip(1).any(|l| !l.trim().is_empty())
 }
 
 #[cfg(test)]

@@ -9,15 +9,15 @@
 //! the user first.
 //!
 //! Formats: BibTeX / BibLaTeX, RIS, CSL JSON (including Better CSL JSON), Zotero RDF, MODS,
-//! EndNote XML and PubMed MEDLINE (`.nbib`). Refer / EndNote tagged text, PubMed XML and CSV have
-//! no reader in `zn-io` yet. Asking for them (or text that is plainly PubMed XML) is refused with
-//! a message, never imported partly.
+//! EndNote XML, PubMed MEDLINE (`.nbib`), Refer / EndNote tagged (`.enw`) and CSV. PubMed XML
+//! and CSL YAML have no reader in `zn-io` yet. Asking for them (or text that is plainly PubMed
+//! XML) is refused with a message, never imported partly.
 //!
 //! Attachment paths come from the file being imported, which may be from anyone. Only files inside
 //! [`ImportTextRequest::base_path`] (the folder the import file came from) are copied into the
 //! library. Without a base path no file is ever read, so untrusted callers (the browser
-//! connector) can only add links. Only the formats whose reader reports attachments (Zotero RDF
-//! and MODS) create any; BibTeX `file` fields and RIS `L1` lines are not read by `zn-io`.
+//! connector) can only add links. EndNote `internal-pdf://` links are resolved against sibling
+//! `<Library>.Data/PDF/`, `PDF/`, and the import folder itself.
 //!
 //! Automatic PDF download (`auto_attach_pdfs`) needs the network, so it is not done here. The
 //! request flag is accepted so callers can pass the dialog choice along, and
@@ -40,7 +40,7 @@ use serde_json::{Map, Value};
 use crate::duplicates::{normalize_doi, normalize_isbns};
 use crate::maintenance::{format_iso_utc, index_item, now_ms};
 use files::{add_imported_file, add_link, FileEnv, ImportedFile};
-use paths::{is_link_url, stored_name};
+use paths::{internal_pdf_candidates, is_internal_pdf_url, is_link_url, stored_name};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
 use zn_base::types::ParsedAttachment;
@@ -61,13 +61,15 @@ pub enum ImportFormat {
     EndnoteXml,
     Rdf,
     Mods,
+    Enw,
+    Csv,
 }
 
 impl ImportFormat {
     /// Names of the formats, for messages.
-    pub const EXPECTED: &'static str = "BibTeX, BibLaTeX, RIS, CSL JSON, Better CSL JSON, PubMed MEDLINE (.nbib), EndNote XML, Zotero RDF or MODS";
+    pub const EXPECTED: &'static str = "BibTeX, BibLaTeX, RIS, CSL JSON, Better CSL JSON, PubMed MEDLINE (.nbib), EndNote XML, Refer / EndNote Tagged (.enw), CSV, Zotero RDF or MODS";
 
-    /// The wire name (`"bibtex"`, `"ris"`, `"csljson"`, `"pubmed-nbib"`, `"endnote-xml"`, `"rdf"`, `"mods"`).
+    /// The wire name (`"bibtex"`, `"ris"`, `"csljson"`, `"pubmed-nbib"`, `"endnote-xml"`, `"rdf"`, `"mods"`, `"enw"`, `"csv"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Bibtex => "bibtex",
@@ -77,12 +79,15 @@ impl ImportFormat {
             Self::EndnoteXml => "endnote-xml",
             Self::Rdf => "rdf",
             Self::Mods => "mods",
+            Self::Enw => "enw",
+            Self::Csv => "csv",
         }
     }
 
     /// The format a name selects. Names are case-insensitive and ignore `-`, `_` and spaces
     /// (`"Better CSL JSON"`, `"better-csl-json"`). `biblatex` reads as BibTeX, `better-csl-json`
-    /// as CSL JSON, `medline` and `nbib` as PubMed MEDLINE.
+    /// as CSL JSON, `medline` and `nbib` as PubMed MEDLINE, `refer` / `endnote` / `enw` as
+    /// Refer / EndNote Tagged, and `csv` as CSV.
     ///
     /// A format the dialogs list but `zn-io` cannot read yet gives a 400 that says so.
     pub fn from_name(name: &str) -> CoreResult<Self> {
@@ -99,11 +104,9 @@ impl ImportFormat {
             "endnotexml" => Self::EndnoteXml,
             "rdf" | "zoterordf" => Self::Rdf,
             "mods" => Self::Mods,
-            "refer" | "referendnote" | "endnote" | "bibix" => {
-                return Err(unsupported_format("Refer / EndNote tagged text"));
-            }
+            "enw" | "refer" | "referendnote" | "endnote" | "endnotetagged" | "bibix" => Self::Enw,
+            "csv" | "zoterocsv" => Self::Csv,
             "pubmedxml" => return Err(unsupported_format("PubMed XML")),
-            "csv" => return Err(unsupported_format("CSV")),
             "cslyaml" | "yaml" => return Err(unsupported_format("CSL YAML")),
             _ => {
                 return Err(CoreError::http(
@@ -262,6 +265,8 @@ fn parse_text(text: &str, format: ImportFormat) -> ParsedOut {
         ImportFormat::EndnoteXml => zn_io::endnote::parse_endnote_xml_json(text),
         ImportFormat::Rdf => zn_io::rdf::parse_zotero_rdf_json(text),
         ImportFormat::Mods => zn_io::mods::parse_mods_json(text),
+        ImportFormat::Enw => zn_io::enw::parse_enw_json(text),
+        ImportFormat::Csv => zn_io::csv::parse_csv_json(text),
     };
     serde_json::from_str(&json).unwrap_or_else(|e| ParsedOut {
         items: Vec::new(),
@@ -693,14 +698,37 @@ impl<'a> Run<'a> {
             return Err(format!("attachment {shown} skipped: it names no file or link"));
         }
         let base = self.base_path.as_deref();
-        let Some(file) = attachment_path(Some(raw), base) else {
-            return Err(format!(
-                "attachment {raw} skipped: give the import folder so relative paths can be found"
-            ));
+        let file = if is_internal_pdf_url(raw) {
+            let Some(base_dir) = base.map(str::trim).filter(|b| !b.is_empty()) else {
+                return Err(format!(
+                    "attachment {raw} skipped: give the import folder so relative paths can be found"
+                ));
+            };
+            let candidates = internal_pdf_candidates(raw, base_dir, self.fs);
+            if candidates.is_empty() {
+                return Err(format!("attachment {raw} skipped: it names no file or link"));
+            }
+            for cand in &candidates {
+                if let Some(reason) = attachment_refusal(cand, Some(base_dir)) {
+                    return Err(format!("attachment {raw} skipped: {reason}"));
+                }
+            }
+            candidates
+                .iter()
+                .find(|c| self.fs.exists(c))
+                .cloned()
+                .unwrap_or_else(|| candidates[0].clone())
+        } else {
+            let Some(file) = attachment_path(Some(raw), base) else {
+                return Err(format!(
+                    "attachment {raw} skipped: give the import folder so relative paths can be found"
+                ));
+            };
+            if let Some(reason) = attachment_refusal(&file, base) {
+                return Err(format!("attachment {raw} skipped: {reason}"));
+            }
+            file
         };
-        if let Some(reason) = attachment_refusal(&file, base) {
-            return Err(format!("attachment {raw} skipped: {reason}"));
-        }
         if !self.fs.exists(&file) {
             return Err(format!("attachment not found: {file}"));
         }

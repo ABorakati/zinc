@@ -26,8 +26,10 @@ use zn_db::files::replace::decode_base64;
 use zn_db::files::storage::{path_dirname, FilesConfig, StorageView};
 use zn_io::bibtex::parse_bibtex_json;
 use zn_io::csljson::parse_csl_json;
+use zn_io::csv::parse_csv_json;
 use zn_io::detect::detect_format;
 use zn_io::endnote::parse_endnote_xml_json;
+use zn_io::enw::parse_enw_json;
 use zn_io::pubmed::parse_nbib_json;
 use zn_io::ris::parse_ris_json;
 use zn_search::search::fts::index_item;
@@ -1329,6 +1331,8 @@ pub fn import_handler(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
         "ris" => parse_ris_json(&text),
         "csljson" => parse_csl_json(&text),
         "pubmed-nbib" => parse_nbib_json(&text),
+        "enw" => parse_enw_json(&text),
+        "csv" => parse_csv_json(&text),
         _ => parse_endnote_xml_json(&text),
     };
     let parsed: ParsedOutput =

@@ -38,6 +38,8 @@ const IMPORT_FORMATS: &[&str] = &[
     "mods",
     "rdf",
     "pubmed-nbib",
+    "enw",
+    "csv",
 ];
 
 fn parse_with(format: &str, text: &str) -> String {
@@ -49,6 +51,8 @@ fn parse_with(format: &str, text: &str) -> String {
         "mods" => zn_io::mods::parse_mods_json(text),
         "rdf" => zn_io::rdf::parse_zotero_rdf_json(text),
         "pubmed-nbib" => zn_io::pubmed::parse_nbib_json(text),
+        "enw" => zn_io::enw::parse_enw_json(text),
+        "csv" => zn_io::csv::parse_csv_json(text),
         other => panic!("unknown importer {other}"),
     }
 }

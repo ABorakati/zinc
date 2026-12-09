@@ -1095,6 +1095,8 @@ pub(crate) fn try_native_import_by_uuid(translator_id: &str, text: &str) -> Opti
             "pubmed-nbib" => zn_io::pubmed::parse_nbib_json(text),
             "rdf" => zn_io::rdf::parse_zotero_rdf_json(text),
             "mods" => zn_io::mods::parse_mods_json(text),
+            "enw" => zn_io::enw::parse_enw_json(text),
+            "csv" => zn_io::csv::parse_csv_json(text),
             _ => return None,
         },
         _ => return None,

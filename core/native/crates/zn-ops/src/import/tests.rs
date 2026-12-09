@@ -179,7 +179,7 @@ fn better_csl_json_is_read_by_name_and_tags_follow_the_choice() {
 #[test]
 fn formats_without_a_reader_are_refused_and_nothing_is_written() {
     let db = RusqliteBackend::open_library(":memory:").unwrap();
-    for name in ["refer", "pubmed-xml", "csv", "csl-yaml"] {
+    for name in ["pubmed-xml", "csl-yaml"] {
         let mut req = ImportTextRequest::new(BIB);
         req.format = Some(name.into());
         let message = failure(import_text_with(&db, &NativeFs, &env(), &req));
@@ -309,4 +309,181 @@ fn attachments_copy_links_files_and_refuse_everything_else() {
         .unwrap()
         .next()
         .is_some());
+}
+
+#[test]
+fn jabref_bibtex_imports_pdfs_notes_and_nested_collections_end_to_end() {
+    let dir = TempDir::new();
+    std::fs::create_dir_all(dir.path("export/papers")).unwrap();
+    std::fs::write(dir.path("export/papers/study.pdf"), b"%PDF-1.4 jabref").unwrap();
+
+    let bib = r#"
+@article{smith2024,
+  title = {JabRef End-to-End Study},
+  author = {Smith, Jane},
+  year = {2024},
+  file = {Full Text:papers/study.pdf:PDF;Publisher:https\://example.org/study:URL},
+  groups = {Deep Learning, Reviews},
+  comment = {Author comment},
+  review = {Reviewer note}
+}
+
+@Comment{jabref-meta: grouping:
+0 AllEntriesGroup:;
+1 StaticGroup:Research\;0\;1\;\;\;\;;
+2 StaticGroup:Deep Learning\;0\;1\;\;\;\;;
+1 StaticGroup:Reviews\;0\;1\;\;\;\;;
+}
+"#;
+
+    let db = RusqliteBackend::open_library(":memory:").unwrap();
+    let file_env = env().with_storage_dir(dir.path("storage"));
+    let mut req = ImportTextRequest::new(bib);
+    req.base_path = Some(PathBuf::from(dir.path("export")));
+
+    let res = import_text_with(&db, &NativeFs, &file_env, &req).unwrap();
+    assert_eq!(res.format, ImportFormat::Bibtex);
+    assert_eq!(res.created, 1);
+    assert_eq!(res.attachments, 2);
+    assert_eq!(res.notes, 2);
+    assert_eq!(res.collections, 3); // Research, Deep Learning, Reviews
+    assert!(res.errors.is_empty(), "{:?}", res.errors);
+
+    // Verify nested hierarchy: Research -> Deep Learning
+    let research_key = db
+        .query_rows(
+            "SELECT key FROM collections WHERE name = 'Research' AND parent_key IS NULL",
+            &[],
+        )
+        .unwrap()[0]
+        .get_str("key")
+        .unwrap()
+        .to_owned();
+    let dl_key = db
+        .query_rows(
+            "SELECT key FROM collections WHERE name = 'Deep Learning' AND parent_key = ?",
+            &[SqlValue::Text(research_key)],
+        )
+        .unwrap()[0]
+        .get_str("key")
+        .unwrap()
+        .to_owned();
+    let in_dl = count(
+        &db,
+        "SELECT count(*) AS n FROM collection_items WHERE collection_key = ? AND item_key = ?",
+        &[
+            SqlValue::Text(dl_key),
+            SqlValue::Text(res.item_keys[0].clone()),
+        ],
+    );
+    assert_eq!(in_dl, 1);
+}
+
+#[test]
+fn endnote_xml_and_ris_resolve_internal_pdf_against_data_pdf_and_refuse_traversal() {
+    let dir = TempDir::new();
+    std::fs::create_dir_all(dir.path("en/MyLibrary.Data/PDF/1234567890")).unwrap();
+    std::fs::create_dir_all(dir.path("en/PDF/sub")).unwrap();
+    std::fs::write(
+        dir.path("en/MyLibrary.Data/PDF/1234567890/paper.pdf"),
+        b"%PDF-1.4 data-pdf",
+    )
+    .unwrap();
+    std::fs::write(dir.path("en/PDF/sub/second.pdf"), b"%PDF-1.4 sibling-pdf").unwrap();
+    std::fs::write(dir.path("secret.pdf"), b"%PDF-1.4 outside").unwrap();
+
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xml><records>
+  <record>
+    <ref-type name="Journal Article">17</ref-type>
+    <contributors><authors><author>Doe, Jane</author></authors></contributors>
+    <titles><title>EndNote Data PDF Study</title></titles>
+    <dates><year>2024</year></dates>
+    <urls>
+      <pdf-urls>
+        <url>internal-pdf://1234567890/paper.pdf</url>
+        <url>internal-pdf://sub/second.pdf</url>
+        <url>internal-pdf://../../../secret.pdf</url>
+      </pdf-urls>
+    </urls>
+  </record>
+</records></xml>"#;
+
+    let db = RusqliteBackend::open_library(":memory:").unwrap();
+    let file_env = env().with_storage_dir(dir.path("storage"));
+    let mut req = ImportTextRequest::new(xml);
+    req.base_path = Some(PathBuf::from(dir.path("en")));
+
+    let res = import_text_with(&db, &NativeFs, &file_env, &req).unwrap();
+    assert_eq!(res.format, ImportFormat::EndnoteXml);
+    assert_eq!(res.created, 1);
+    assert_eq!(res.attachments, 2);
+    assert_eq!(res.errors.len(), 1, "{:?}", res.errors);
+    assert!(
+        res.errors[0].contains("outside the folder"),
+        "{:?}",
+        res.errors
+    );
+
+    // Also verify RIS L1 internal-pdf:// resolution
+    let ris = "\
+TY  - JOUR
+TI  - RIS Internal PDF Study
+AU  - Lee, Bo
+PY  - 2024
+L1  - internal-pdf://1234567890/paper.pdf
+ER  - 
+";
+    let mut ris_req = ImportTextRequest::new(ris);
+    ris_req.base_path = Some(PathBuf::from(dir.path("en")));
+    let ris_res = import_text_with(&db, &NativeFs, &file_env, &ris_req).unwrap();
+    assert_eq!(ris_res.format, ImportFormat::Ris);
+    assert_eq!(ris_res.attachments, 1);
+    assert!(ris_res.errors.is_empty(), "{:?}", ris_res.errors);
+}
+
+#[test]
+fn enw_and_csv_import_end_to_end_with_attachments_and_collections() {
+    let dir = TempDir::new();
+    std::fs::create_dir_all(dir.path("in/PDF/999")).unwrap();
+    std::fs::create_dir_all(dir.path("in/docs")).unwrap();
+    std::fs::write(dir.path("in/PDF/999/refer.pdf"), b"%PDF-1.4 enw").unwrap();
+    std::fs::write(dir.path("in/docs/csv_paper.pdf"), b"%PDF-1.4 csv").unwrap();
+
+    let db = RusqliteBackend::open_library(":memory:").unwrap();
+    let file_env = env().with_storage_dir(dir.path("storage"));
+
+    assert_eq!(ImportFormat::from_name("enw").unwrap(), ImportFormat::Enw);
+    assert_eq!(ImportFormat::from_name("refer").unwrap(), ImportFormat::Enw);
+    assert_eq!(ImportFormat::from_name("csv").unwrap(), ImportFormat::Csv);
+
+    let enw_text = "\
+%0 Journal Article
+%T Refer Tagged Import
+%A Smith, Ann
+%D 2024
+%J Nature
+%R 10.1000/enw.1
+%> internal-pdf://999/refer.pdf
+";
+    let mut enw_req = ImportTextRequest::new(enw_text);
+    enw_req.base_path = Some(PathBuf::from(dir.path("in")));
+    let enw_res = import_text_with(&db, &NativeFs, &file_env, &enw_req).unwrap();
+    assert_eq!(enw_res.format, ImportFormat::Enw);
+    assert_eq!(enw_res.created, 1);
+    assert_eq!(enw_res.attachments, 1);
+    assert!(enw_res.errors.is_empty(), "{:?}", enw_res.errors);
+
+    let csv_text = "\
+Title,Authors,Year,Journal,DOI,Tags,File Attachments,Collections
+\"CSV Paper\",\"Jones, Cy\",2024,Science,10.1000/csv.1,neuro; imaging,docs/csv_paper.pdf,Brain/Imaging
+";
+    let mut csv_req = ImportTextRequest::new(csv_text);
+    csv_req.base_path = Some(PathBuf::from(dir.path("in")));
+    let csv_res = import_text_with(&db, &NativeFs, &file_env, &csv_req).unwrap();
+    assert_eq!(csv_res.format, ImportFormat::Csv);
+    assert_eq!(csv_res.created, 1);
+    assert_eq!(csv_res.attachments, 1);
+    assert_eq!(csv_res.collections, 2); // Brain -> Imaging
+    assert!(csv_res.errors.is_empty(), "{:?}", csv_res.errors);
 }

@@ -604,6 +604,83 @@ pub(crate) struct AttachmentEntry {
     pub(crate) content_type: Option<String>,
 }
 
+pub(crate) fn is_web_url(s: &str) -> bool {
+    let lower = s.trim_start().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ftp://")
+}
+
+pub(crate) fn normalize_attachment_mime(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.contains('/') {
+        return Some(t.to_owned());
+    }
+    let lower = t.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "pdf" => "application/pdf",
+        "html" | "htm" | "xhtml" => "text/html",
+        "txt" | "text" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "epub" => "application/epub+zip",
+        "djvu" | "djv" => "image/vnd.djvu",
+        "ps" | "postscript" => "application/postscript",
+        "rtf" => "application/rtf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "tif" | "tiff" => "image/tiff",
+        "xml" => "application/xml",
+        "csv" => "text/csv",
+        "zip" => "application/zip",
+        _ => return None,
+    };
+    Some(mapped.to_owned())
+}
+
+pub(crate) fn guess_attachment_mime(path_or_url: &str) -> Option<String> {
+    let clean = path_or_url.split(['?', '#']).next().unwrap_or(path_or_url);
+    let file = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+    let (_, ext) = file.rsplit_once('.')?;
+    normalize_attachment_mime(ext)
+}
+
+pub(crate) fn attachment_from_raw(
+    raw: &str,
+    title: Option<String>,
+    content_type: Option<String>,
+) -> Option<AttachmentEntry> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let title = title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+    let ct = content_type
+        .as_deref()
+        .and_then(normalize_attachment_mime)
+        .or_else(|| guess_attachment_mime(trimmed));
+    if is_web_url(trimmed) {
+        Some(AttachmentEntry {
+            title,
+            path: None,
+            url: Some(trimmed.to_owned()),
+            content_type: ct,
+        })
+    } else {
+        Some(AttachmentEntry {
+            title,
+            path: Some(trimmed.to_owned()),
+            url: None,
+            content_type: ct,
+        })
+    }
+}
+
 pub(crate) fn write_json_str(out: &mut String, s: &str) {
     out.push('"');
     let bytes = s.as_bytes();

@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use super::common::{
-    CreatorEntry, FieldVal, ItemFields, ItemTypeSchema, creator_type_for, get_schema, is_issn, is_valid_doi_start,
-    normalize_date, replace_hyphen_runs_with_endash, strip_doi_prefix, text_to_note_html, write_json_str,
-    write_parsed_item_json,
+    AttachmentEntry, CreatorEntry, FieldVal, ItemFields, ItemTypeSchema, attachment_from_raw, creator_type_for,
+    get_schema, guess_attachment_mime, is_issn, is_valid_doi_start, is_web_url, normalize_date,
+    replace_hyphen_runs_with_endash, strip_doi_prefix, text_to_note_html, write_json_str,
+    write_parsed_item_full_json,
 };
 use super::xml::{XmlDoc, parse_xml_str};
 
@@ -73,7 +74,11 @@ fn strip_first_4digit_word(s: &str) -> String {
     s.to_owned()
 }
 
-fn record_to_item(doc: &XmlDoc, rec: u32, schema: &HashMap<String, ItemTypeSchema>) -> Option<(ItemFields, Vec<String>)> {
+fn record_to_item(
+    doc: &XmlDoc,
+    rec: u32,
+    schema: &HashMap<String, ItemTypeSchema>,
+) -> Option<(ItemFields, Vec<String>, Vec<AttachmentEntry>)> {
     let rt = doc.first_path_id(rec, &["ref-type"]);
     let rt_text = rt.map(|id| doc.text_of_id(id)).unwrap_or_default();
     let type_name = rt
@@ -86,6 +91,7 @@ fn record_to_item(doc: &XmlDoc, rec: u32, schema: &HashMap<String, ItemTypeSchem
 
     let mut data = ItemFields::new(item_type);
     let mut notes: Vec<String> = Vec::new();
+    let mut attachments: Vec<AttachmentEntry> = Vec::new();
     let one = |path: &[&str]| -> String {
         doc.first_path_id(rec, path)
             .map(|id| doc.text_of_id(id))
@@ -138,8 +144,54 @@ fn record_to_item(doc: &XmlDoc, rec: u32, schema: &HashMap<String, ItemTypeSchem
         }
     }
 
-    let url = one(&["urls", "related-urls", "url"]);
-    data.set_base(schema, "url", &url, false);
+    let mut seen_att: HashSet<String> = HashSet::new();
+    let mut push_att = |raw: &str, fallback_mime: Option<&str>| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen_att.insert(trimmed.to_owned()) {
+            return;
+        }
+        let mime = guess_attachment_mime(trimmed).or_else(|| fallback_mime.map(str::to_owned));
+        if let Some(att) = attachment_from_raw(trimmed, None, mime) {
+            attachments.push(att);
+        }
+    };
+
+    let mut primary_url: Option<String> = None;
+    for path in [
+        &["urls", "related-urls", "url"][..],
+        &["urls", "web-urls", "url"][..],
+    ] {
+        for u_id in doc.path_ids_slice(rec, path) {
+            let v = doc.text_of_id(u_id);
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_web_url(trimmed) {
+                if primary_url.is_none() {
+                    data.set_base(schema, "url", trimmed, false);
+                    primary_url = Some(trimmed.to_owned());
+                } else if primary_url.as_deref() != Some(trimmed) {
+                    push_att(trimmed, None);
+                }
+            } else {
+                push_att(trimmed, None);
+            }
+        }
+    }
+    for u_id in doc.path_ids_slice(rec, &["urls", "pdf-urls", "url"]) {
+        let v = doc.text_of_id(u_id);
+        push_att(&v, Some("application/pdf"));
+    }
+    for path in [
+        &["urls", "text-urls", "url"][..],
+        &["urls", "image-urls", "url"][..],
+    ] {
+        for u_id in doc.path_ids_slice(rec, path) {
+            let v = doc.text_of_id(u_id);
+            push_att(&v, None);
+        }
+    }
 
     let work_type = one(&["work-type"]);
     if item_type == "thesis" {
@@ -242,7 +294,7 @@ fn record_to_item(doc: &XmlDoc, rec: u32, schema: &HashMap<String, ItemTypeSchem
     if !data.has_nonempty_str("title") && !has_creators && date.is_empty() {
         return None;
     }
-    Some((data, notes))
+    Some((data, notes, attachments))
 }
 
 pub fn parse_endnote_xml_json(xml: &str) -> String {
@@ -273,12 +325,12 @@ pub fn parse_endnote_xml_json(xml: &str) -> String {
     let mut errors: Vec<String> = Vec::new();
 
     for (i, rec) in recs.into_iter().enumerate() {
-        if let Some((data, notes)) = record_to_item(&doc, rec, schema) {
+        if let Some((data, notes, attachments)) = record_to_item(&doc, rec, schema) {
             if !first_item {
                 out.push(',');
             }
             first_item = false;
-            write_parsed_item_json(&mut out, &data, &notes);
+            write_parsed_item_full_json(&mut out, &data, &notes, &attachments, &[]);
         } else {
             errors.push(format!("record {} has no title, author or date", i + 1));
         }

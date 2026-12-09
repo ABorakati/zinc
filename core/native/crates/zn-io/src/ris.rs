@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use super::common::{
-    CreatorEntry, FieldVal, ItemFields, ItemTypeSchema, creator_type_for, get_schema, is_issn, normalize_date,
-    parse_name, parse_u32_digits, replace_hyphen_runs_with_endash, strip_doi_prefix, text_to_note_html,
-    write_json_str, write_parsed_item_json,
+    AttachmentEntry, CreatorEntry, FieldVal, ItemFields, ItemTypeSchema, attachment_from_raw, creator_type_for,
+    get_schema, is_issn, normalize_date, parse_name, parse_u32_digits, replace_hyphen_runs_with_endash,
+    strip_doi_prefix, text_to_note_html, write_json_str, write_parsed_item_full_json,
 };
 
 fn ty_to_type(ty: &str) -> &'static str {
@@ -184,10 +184,14 @@ fn find_embedded_doi(s: &str) -> Option<String> {
     None
 }
 
-fn ris_record_to_item(r: &RisRecord, schema: &HashMap<String, ItemTypeSchema>) -> Option<(ItemFields, Vec<String>)> {
+fn ris_record_to_item(
+    r: &RisRecord,
+    schema: &HashMap<String, ItemTypeSchema>,
+) -> Option<(ItemFields, Vec<String>, Vec<AttachmentEntry>)> {
     let item_type = ty_to_type(&r.ty);
     let mut data = ItemFields::new(item_type);
     let mut notes: Vec<String> = Vec::new();
+    let mut attachments: Vec<AttachmentEntry> = Vec::new();
     let mut creators: Vec<CreatorEntry> = Vec::new();
     let mut tags: Vec<String> = Vec::new();
 
@@ -249,6 +253,13 @@ fn ris_record_to_item(r: &RisRecord, schema: &HashMap<String, ItemTypeSchema>) -
                 }
             }
             "N1" => notes.push(text_to_note_html(val)),
+            "L1" => {
+                for line in val.split('\n') {
+                    if let Some(att) = attachment_from_raw(line, None, None) {
+                        attachments.push(att);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -358,7 +369,7 @@ fn ris_record_to_item(r: &RisRecord, schema: &HashMap<String, ItemTypeSchema>) -
     if !data.has_nonempty_str("title") && !has_creators && date.is_none() {
         return None;
     }
-    Some((data, notes))
+    Some((data, notes, attachments))
 }
 
 pub fn parse_ris_json(text: &str) -> String {
@@ -404,12 +415,12 @@ pub fn parse_ris_json(text: &str) -> String {
     let mut errors: Vec<String> = Vec::new();
 
     for (i, rec) in recs.iter().enumerate() {
-        if let Some((data, notes)) = ris_record_to_item(rec, schema) {
+        if let Some((data, notes, attachments)) = ris_record_to_item(rec, schema) {
             if !first_item {
                 out.push(',');
             }
             first_item = false;
-            write_parsed_item_json(&mut out, &data, &notes);
+            write_parsed_item_full_json(&mut out, &data, &notes, &attachments, &[]);
         } else {
             errors.push(format!("record {} has no title, author or date", i + 1));
         }
