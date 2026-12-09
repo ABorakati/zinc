@@ -13,8 +13,7 @@ use serde_json::json;
 use zn_base::traits::SqlBackend;
 use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_ui_itempane::ItemPaneView;
-use zn_ui_list::ItemsPaneView;
-use zn_ui_list::menus::tools_menu;
+use zn_ui_list::{ItemsPaneView, tools_menu};
 use zn_ui_state::{ActiveDialog, AppState, MenuAction, PopupMenuItem, ViewMode};
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 
@@ -156,7 +155,10 @@ fn wrench_menu_customize_cards_opens_customize_cards_dialog(cx: &mut TestAppCont
         st.run_menu_action(action, cx);
     });
     state.read_with(cx, |st, _| {
-        assert_eq!(st.open_dialog, Some(ActiveDialog::CustomizeCards));
+        assert!(
+            matches!(st.open_dialog, Some(ActiveDialog::CustomizeCards)),
+            "expected ActiveDialog::CustomizeCards"
+        );
     });
 }
 

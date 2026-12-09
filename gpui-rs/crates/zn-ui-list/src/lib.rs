@@ -7,7 +7,7 @@ mod scrollbar;
 mod table;
 mod trash_keys;
 
-pub use crate::menus::item_context_menu;
+pub use crate::menus::{item_context_menu, tools_menu};
 pub use crate::scrollbar::ScrollbarGeometry;
 mod toolbar;
 
