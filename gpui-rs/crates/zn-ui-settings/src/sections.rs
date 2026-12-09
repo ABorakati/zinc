@@ -657,6 +657,50 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         description: Some("Import a local .csl citation style file into your personal styles folder."),
         keywords: &["install", "custom", "local", "csl", "import", "style", "browse"],
     },
+    SettingMeta {
+        id: "cite.universal.hotkey_enabled",
+        section: SectionId::Cite,
+        group: Some("Universal Citation Picker"),
+        label: "Global citation picker shortcut",
+        description: Some("Open Zinc's floating Quick Cite Anywhere picker from any writing app (Google Docs, Overleaf, Notion, Obsidian, Pages, or Word) without lifting the main library window."),
+        keywords: &[
+            "universal", "anywhere", "smartcite", "floating", "picker", "hotkey", "shortcut",
+            "global", "clipboard", "quick cite", "google docs", "overleaf", "notion", "obsidian",
+        ],
+    },
+    SettingMeta {
+        id: "cite.universal.hotkey",
+        section: SectionId::Cite,
+        group: Some("Universal Citation Picker"),
+        label: "Shortcut key",
+        description: Some("Keyboard shortcut that summons the floating citation picker globally (default Ctrl+Shift+C on Windows/Linux, Cmd+Shift+C on macOS)."),
+        keywords: &[
+            "hotkey", "shortcut", "keybinding", "ctrl+shift+c", "cmd+shift+c", "universal",
+            "global", "picker", "anywhere",
+        ],
+    },
+    SettingMeta {
+        id: "cite.universal.default_format",
+        section: SectionId::Cite,
+        group: Some("Universal Citation Picker"),
+        label: "Default output format",
+        description: Some("Format copied when pressing Enter in Quick Cite Anywhere (Alt+1–5 or Tab switches formats on the fly)."),
+        keywords: &[
+            "formatted", "bibliography", "latex", "pandoc", "markdown", "scannable", "rtf",
+            "html", "rich text", "clipboard", "universal", "output", "format",
+        ],
+    },
+    SettingMeta {
+        id: "cite.universal.latex_command",
+        section: SectionId::Cite,
+        group: Some("Universal Citation Picker"),
+        label: "LaTeX cite command",
+        description: Some("Command used when copying LaTeX citations (e.g. \\cite, \\parencite, \\textcite, or \\autocite)."),
+        keywords: &[
+            "latex", "biblatex", "overleaf", "cite", "parencite", "textcite", "autocite",
+            "command", "tex", "universal",
+        ],
+    },
     // ---- Sync
     #[cfg(not(target_arch = "wasm32"))]
     SettingMeta {

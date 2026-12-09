@@ -108,7 +108,8 @@ pub use zotero_compat::{
     BackgroundServiceMode, ZOTERO_COMPAT_SETTINGS_FILE, ZoteroCompatSettings, ZoteroPortState,
     answer_remote_daemon_dialog, apply_start_at_login, apply_start_at_login_for_exe,
     classify_port_state, load_zotero_compat_settings, load_zotero_compat_settings_in,
-    poll_remote_daemon_dialog, request_daemon_handoff, save_zotero_compat_settings,
+    poll_remote_daemon_dialog, request_daemon_handoff, request_running_app_open_cite_picker,
+    save_zotero_compat_settings,
     save_zotero_compat_settings_in, settings_file_path, signal_daemon_handoff,
     spawn_headless_daemon, wake_gui_for_dialog,
 };
@@ -435,6 +436,11 @@ impl ServicesManager {
     /// True once a newly launched desktop Zinc instance asked this headless daemon to hand off ports.
     pub fn handoff_requested(&self) -> bool {
         self.ui_selection.handoff_requested()
+    }
+
+    /// Consume a pending CLI / IPC request to open the Universal floating citation picker.
+    pub fn take_open_cite_picker_requested(&self) -> bool {
+        self.ui_selection.take_open_cite_picker_requested()
     }
 
     /// Returns `true` when an interactive word-processor integration transaction is currently in

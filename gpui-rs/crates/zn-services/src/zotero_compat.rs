@@ -739,6 +739,40 @@ fn normalize_dialog_kind(raw: &str) -> String {
     }
 }
 
+/// Ask an already-running Zinc GUI instance on `127.0.0.1:{api_port}` to open its Universal
+/// floating citation picker without lifting the main library window.
+///
+/// Returns `true` if a running GUI instance acknowledged the request, `false` if nothing is
+/// listening or only a headless `--serve` daemon is running.
+pub fn request_running_app_open_cite_picker(api_port: u16) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if api_port == 0 {
+            return false;
+        }
+        let agent = local_daemon_agent(Duration::from_millis(600));
+        let url = format!("http://127.0.0.1:{api_port}/api/internal/open-cite-picker");
+        let Ok(resp) = agent.post(&url).send_empty() else {
+            return false;
+        };
+        if !(200..300).contains(&resp.status().as_u16()) {
+            return false;
+        }
+        let Ok(body) = resp.into_body().read_to_string() else {
+            return false;
+        };
+        serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("opened").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = api_port;
+        false
+    }
+}
+
 /// Poll an existing Zinc `--serve` daemon on `127.0.0.1:{api_port}` for a pending interactive
 /// word-processor dialog so a newly woken GUI can display and relay it without dropping the
 /// daemon's active port 23116 TCP connection.

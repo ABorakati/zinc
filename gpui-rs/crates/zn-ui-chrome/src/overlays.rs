@@ -122,6 +122,7 @@ pub struct OverlayHostView {
     export_format: String,
     #[cfg(not(target_arch = "wasm32"))]
     export_dialog: Option<(String, Entity<ExportFullDialog>)>,
+    doc_scanner_dialog: Option<Entity<crate::doc_scanner_dialog::DocumentScannerDialog>>,
     pub(crate) advanced_search: crate::advanced_search::AdvancedSearchState,
     integration_dialog_view: Entity<integration_dialog::IntegrationDialogView>,
     suppress_integration_dialog: bool,
@@ -248,6 +249,9 @@ impl OverlayHostView {
                                 inp.set_text("zinc-export.bib", cx);
                             });
                             this.needs_input_focus = true;
+                        }
+                        Some(ActiveDialog::DocumentScanner) => {
+                            this.doc_scanner_dialog = None;
                         }
                         Some(ActiveDialog::SavedSearchBuilder) => {
                             crate::advanced_search::open_new(&mut this.advanced_search, &state_entity, cx);
@@ -466,6 +470,7 @@ impl OverlayHostView {
             export_format: "bibtex".into(),
             #[cfg(not(target_arch = "wasm32"))]
             export_dialog: None,
+            doc_scanner_dialog: None,
             advanced_search: crate::advanced_search::AdvancedSearchState::default(),
             integration_dialog_view,
             suppress_integration_dialog: false,
@@ -837,6 +842,9 @@ impl OverlayHostView {
                     st.connect_zotero_sync_account(api_key, false, cx);
                     cx.notify();
                 });
+            }
+            Some(ActiveDialog::DocumentScanner) => {
+                crate::doc_scanner_dialog::submit(&self.doc_scanner_dialog, cx);
             }
             Some(ActiveDialog::IntegrationDialog(_)) => {
                 if !self.suppress_integration_dialog {
@@ -1573,9 +1581,11 @@ impl OverlayHostView {
             ActiveDialog::DuplicateMerge | ActiveDialog::PluginManager => 540.,
             ActiveDialog::IntegrationDialog(pending) => match pending.kind.as_str() {
                 "citation" => 560.,
+                zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND => 580.,
                 "prefs" => 540.,
                 _ => 520.,
             },
+            ActiveDialog::DocumentScanner => 560.,
             ActiveDialog::SavedSearchBuilder | ActiveDialog::EditSavedSearch { .. } => 600.,
             ActiveDialog::ReferenceUpdates => 640.,
             _ => 400.,
@@ -1806,6 +1816,9 @@ impl OverlayHostView {
                     cx,
                 )
                 .into_any_element()
+            }
+            ActiveDialog::DocumentScanner => {
+                crate::doc_scanner_dialog::show(&mut self.doc_scanner_dialog, &self.state, cx)
             }
             ActiveDialog::IntegrationDialog(_) => {
                 self.integration_dialog_view.clone().into_any_element()
@@ -7413,6 +7426,7 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
             format!("integration-dialog:{}:{}", pending.kind, pending.id)
         }
         ActiveDialog::ReferenceUpdates => "reference-updates".into(),
+        ActiveDialog::DocumentScanner => "document-scanner".into(),
     }
 }
 

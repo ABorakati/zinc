@@ -11127,6 +11127,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "serde_json",
  "velopack",
+ "x11rb",
  "zbus",
  "zn-base",
  "zn-cite-runtime",

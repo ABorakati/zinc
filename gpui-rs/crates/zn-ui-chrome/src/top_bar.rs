@@ -311,6 +311,15 @@ impl TopBarView {
                     false,
                     MenuAction::OpenExportDialog,
                 ),
+                menu_action(
+                    "Scan Document Citations (RTF / Markdown)…",
+                    Some("file-text"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::OpenDocumentScanner,
+                ),
                 PopupMenuItem::Separator,
                 menu_action(
                     "First-Run Setup…",
@@ -478,6 +487,25 @@ impl TopBarView {
             ],
             "tools" => {
                 let mut items = vec![
+                    menu_action(
+                        "Quick Cite Picker…",
+                        Some("quote"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenUniversalCitePicker,
+                    ),
+                    menu_action(
+                        "Scan Document Citations (RTF / Markdown)…",
+                        Some("file-text"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenDocumentScanner,
+                    ),
+                    PopupMenuItem::Separator,
                     menu_action(
                         "Find Duplicates…",
                         Some("copy"),

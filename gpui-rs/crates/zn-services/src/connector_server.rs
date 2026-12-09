@@ -258,6 +258,8 @@ pub struct UiSelectionState {
     is_daemon: AtomicBool,
     /// Set by `POST /api/internal/handoff` when an interactive app asks the daemon to yield ports.
     handoff_requested: AtomicBool,
+    /// Set by `POST /api/internal/open-cite-picker` when `zinc-gpui --cite-picker` wakes a running GUI app.
+    open_cite_picker_requested: AtomicBool,
     /// One citation engine for both servers, normally the app's own (see
     /// [`Self::set_cite_runtime`]), so a single citeproc worker is started and kept warm.
     #[cfg(not(target_arch = "wasm32"))]
@@ -293,6 +295,7 @@ impl Default for UiSelectionState {
             zotero_local_api_enabled: AtomicBool::new(true),
             is_daemon: AtomicBool::new(false),
             handoff_requested: AtomicBool::new(false),
+            open_cite_picker_requested: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             cite_runtime: std::sync::OnceLock::new(),
         }
@@ -497,6 +500,16 @@ impl UiSelectionState {
     /// Returns `true` once a daemon handoff has been requested via `POST /api/internal/handoff`.
     pub fn handoff_requested(&self) -> bool {
         self.handoff_requested.load(Ordering::SeqCst)
+    }
+
+    /// Record a request from `zinc-gpui --cite-picker` to open the Universal floating citation picker.
+    pub fn request_open_cite_picker(&self) {
+        self.open_cite_picker_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Consume a pending request to open the Universal floating citation picker.
+    pub fn take_open_cite_picker_requested(&self) -> bool {
+        self.open_cite_picker_requested.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -1142,6 +1155,16 @@ fn route_request(
                 return json_resp(200, &json!({ "handoff": true }));
             }
             return json_resp(409, &json!({ "handoff": false, "role": "app" }));
+        }
+        return json_resp(405, &json!({ "error": "method not allowed" }));
+    }
+    if path == "/api/internal/open-cite-picker" {
+        if method == "POST" {
+            if !ui_selection.is_daemon() {
+                ui_selection.request_open_cite_picker();
+                return json_resp(200, &json!({ "opened": true }));
+            }
+            return json_resp(409, &json!({ "opened": false, "role": "daemon" }));
         }
         return json_resp(405, &json!({ "error": "method not allowed" }));
     }
@@ -4590,6 +4613,28 @@ mod reader_tests {
         assert_eq!(app_handoff_json["handoff"], false);
         assert_eq!(app_handoff_json["role"], "app");
         assert!(!ui.handoff_requested());
+
+        // App role: POST /api/internal/open-cite-picker -> 200 and flags UI
+        assert!(!ui.take_open_cite_picker_requested());
+        let app_picker_req = ureq::http::Request::builder()
+            .method("POST")
+            .uri(format!("{base}/api/internal/open-cite-picker"))
+            .body(())
+            .expect("build open-cite-picker request");
+        let app_picker = agent
+            .run(app_picker_req)
+            .expect("POST open-cite-picker (app)");
+        assert_eq!(app_picker.status().as_u16(), 200);
+        let app_picker_json: Value = serde_json::from_str(
+            &app_picker
+                .into_body()
+                .read_to_string()
+                .expect("app picker body"),
+        )
+        .expect("app picker json");
+        assert_eq!(app_picker_json["opened"], true);
+        assert!(ui.take_open_cite_picker_requested());
+        assert!(!ui.take_open_cite_picker_requested());
 
         // Daemon role: GET /api/internal/role -> "daemon", POST /api/internal/handoff -> 200
         ui.set_is_daemon(true);

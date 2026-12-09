@@ -271,6 +271,9 @@ pub struct ZincApp {
     /// without flickering closed and reopening.
     #[cfg(not(target_arch = "wasm32"))]
     integration_dialog_close_after: Option<std::time::Instant>,
+    /// Active cross-platform global hotkey controller for Universal Quick Cite Anywhere.
+    #[cfg(not(target_arch = "wasm32"))]
+    global_hotkey: Option<crate::global_hotkey::GlobalHotkeyHandle>,
 }
 
 /// Open a standalone compact OS window hosting `IntegrationDialogView` (Add Citation, Document
@@ -459,9 +462,18 @@ impl ZincApp {
             integration_dialog_last_kind: None,
             #[cfg(not(target_arch = "wasm32"))]
             integration_dialog_close_after: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            global_hotkey: None,
         };
         app.sync_reader_views(&state, cx);
         app.sync_section_state(cx);
+        // Install desktop native rich-HTML + plain-text clipboard writer for Universal Cite Picker.
+        #[cfg(not(target_arch = "wasm32"))]
+        state.update(cx, |st, _| {
+            st.set_rich_clipboard_writer(std::sync::Arc::new(
+                crate::rich_clipboard::write_plain_and_html,
+            ));
+        });
         // The main window exists now: `main-window-load` for plugins, `app-shutdown` on quit,
         // and the plugin timer pump on the background executor (desktop plugins only).
         #[cfg(not(target_arch = "wasm32"))]
@@ -469,6 +481,7 @@ impl ZincApp {
         #[cfg(not(target_arch = "wasm32"))]
         cx.on_app_quit(|this: &mut Self, _cx| {
             hot_call(|| {
+                this.stop_global_hotkey();
                 this.stop_tray();
             });
             async {}
@@ -2719,6 +2732,13 @@ impl ZincApp {
         self.last_tray_ports = None;
     }
 
+    /// Stop the active global hotkey listener, if running.
+    pub fn stop_global_hotkey(&mut self) {
+        if let Some(mut hk) = self.global_hotkey.take() {
+            hk.stop();
+        }
+    }
+
     /// Sync the system tray lifecycle, refresh its tooltip, drain pending tray commands, and
     /// bring the desktop window to the foreground when an external word processor requests a
     /// Citation Picker or Document Preferences dialog.
@@ -2769,7 +2789,10 @@ impl ZincApp {
                             is_note,
                         );
                         win.set_window_title(title);
-                        if kind_changed || pending.kind == "citation" {
+                        if kind_changed
+                            || pending.kind == "citation"
+                            || pending.kind == zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND
+                        {
                             win.resize(gpui::size(px(w), px(h)));
                         }
                         let fh = view.input_focus_handle(cx);
@@ -2896,6 +2919,11 @@ impl ZincApp {
                 crate::tray::TrayCommand::ShowWindow => {
                     Self::activate_desktop_window(window, cx);
                 }
+                crate::tray::TrayCommand::OpenCitePicker => {
+                    // Open ONLY the standalone floating citation picker — never lift the main library window.
+                    self.state
+                        .update(cx, |s, cx| s.open_universal_cite_picker(cx));
+                }
                 crate::tray::TrayCommand::OpenSettings => {
                     Self::activate_desktop_window(window, cx);
                     self.state
@@ -2906,11 +2934,50 @@ impl ZincApp {
                         flag.store(true, Ordering::SeqCst);
                     }
                     self.close_integration_dialog_window(cx);
+                    self.stop_global_hotkey();
                     self.stop_tray();
                     zn_ui_theme::telemetry::mark_clean_exit();
                     cx.quit();
                     return;
                 }
+            }
+        }
+
+        // Sync global hotkey listener for Universal Floating Citation Picker ("SmartCite Anywhere")
+        if allow_tray {
+            let (hk_enabled, hk_shortcut) = {
+                let st = self.state.read(cx);
+                (
+                    st.universal_picker_hotkey_enabled,
+                    st.universal_picker_hotkey.clone(),
+                )
+            };
+            if hk_enabled {
+                let need_restart = self
+                    .global_hotkey
+                    .as_ref()
+                    .is_none_or(|h| h.shortcut() != hk_shortcut);
+                if need_restart {
+                    self.stop_global_hotkey();
+                    self.global_hotkey =
+                        Some(crate::global_hotkey::GlobalHotkeyHandle::start(&hk_shortcut));
+                }
+                if let Some(ref hk) = self.global_hotkey {
+                    let status_text = hk.status().summary();
+                    self.state
+                        .update(cx, |s, cx| s.set_universal_hotkey_status(status_text, cx));
+                    if hk.take_triggered() {
+                        // Open ONLY the floating citation picker without lifting the main library window.
+                        self.state
+                            .update(cx, |s, cx| s.open_universal_cite_picker(cx));
+                    }
+                }
+            } else {
+                if self.global_hotkey.is_some() {
+                    self.stop_global_hotkey();
+                }
+                self.state
+                    .update(cx, |s, cx| s.set_universal_hotkey_status("Disabled".into(), cx));
             }
         }
 

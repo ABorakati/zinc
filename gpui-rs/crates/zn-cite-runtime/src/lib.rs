@@ -25,6 +25,7 @@ pub mod citeproc_js;
 #[cfg(not(target_arch = "wasm32"))]
 mod collation;
 pub mod csl_convert;
+pub mod doc_scanner;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod js_bytecode;
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,6 +35,7 @@ mod quickjs_worker;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod resilience_tests;
 mod styles;
+pub mod universal_cite;
 #[cfg(all(feature = "v8", not(target_arch = "wasm32")))]
 mod v8_worker;
 #[cfg(target_arch = "wasm32")]
@@ -62,6 +64,18 @@ pub use cite_session::{
     session_error_kind,
 };
 pub use csl_convert::{zotero_item_to_csl_json, zotero_item_to_csl_json_with};
+pub use doc_scanner::{
+    ScanDocumentKind, ScanDocumentOptions, ScanDocumentResult, ScanPreviewResult, ScanPreviewRow,
+    ScannedCitationItem, ScannedCluster, UnmatchedMarker, default_scanned_output_path,
+    escape_rtf_plain, html_to_markdown, html_to_rtf, parse_markdown_clusters,
+    parse_pandoc_cluster_inner, parse_rtf_clusters, parse_scannable_cluster_inner,
+    unescape_rtf_text,
+};
+pub use universal_cite::{
+    LATEX_CITE_COMMANDS, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions,
+    UniversalCiteOutput, format_latex_cluster, format_locator_short, format_pandoc_cluster,
+    format_scannable_cluster, normalize_latex_command,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use js_host::precompile_citeproc_files;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1578,7 +1592,7 @@ impl CiteRuntime {
 }
 
 /// Strip simple inline/block HTML tags and decode common HTML entities for `CiteOutputFormat::Text`.
-fn html_to_plain_text(html: &str) -> String {
+pub(crate) fn html_to_plain_text(html: &str) -> String {
     decode_html_entities(&strip_html_tags(html, false))
         .trim()
         .to_owned()
@@ -1644,7 +1658,7 @@ fn strip_html_tags(html: &str, defer_div_space: bool) -> String {
 /// `&apos;`, `&nbsp;`, `&ndash;`, `&mdash;`), decimal `&#...;`, and hex `&#x...;` / `&#X...;`.
 ///
 /// Decodes in a single forward pass so `&amp;lt;` decodes to `&lt;` (never double-decoded to `<`).
-fn decode_html_entities(s: &str) -> String {
+pub(crate) fn decode_html_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_owned();
     }

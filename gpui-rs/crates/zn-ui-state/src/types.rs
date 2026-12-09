@@ -682,6 +682,8 @@ pub enum MenuAction {
     OpenDiagnosticReport,
     OpenFirstRun,
     OpenSyncStatus,
+    OpenUniversalCitePicker,
+    OpenDocumentScanner,
 }
 
 #[derive(Debug, Clone)]
@@ -809,6 +811,7 @@ pub enum ActiveDialog {
     },
     IntegrationDialog(zn_services::PendingIntegrationDialog),
     ReferenceUpdates,
+    DocumentScanner,
 }
 
 fn default_true() -> bool {
@@ -948,6 +951,17 @@ pub struct PersistedPrefs {
     /// Watched folders configuration (master toggle + per-folder import/action rules).
     #[serde(default)]
     pub watched_folders: zn_services::WatchedFoldersSettings,
+    /// Universal Floating Citation Picker ("SmartCite Anywhere") preferences.
+    #[serde(default = "default_true")]
+    pub universal_picker_hotkey_enabled: bool,
+    #[serde(default = "default_universal_picker_hotkey")]
+    pub universal_picker_hotkey: String,
+    #[serde(default)]
+    pub universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universal_picker_last_format: Option<zn_cite_runtime::UniversalCiteFormat>,
+    #[serde(default = "default_universal_picker_latex_command")]
+    pub universal_picker_latex_command: String,
 }
 
 impl Default for PersistedPrefs {
@@ -1007,8 +1021,28 @@ impl Default for PersistedPrefs {
             item_menu_switches: Default::default(),
             window_frame: None,
             watched_folders: zn_services::WatchedFoldersSettings::default(),
+            universal_picker_hotkey_enabled: true,
+            universal_picker_hotkey: default_universal_picker_hotkey(),
+            universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat::Formatted,
+            universal_picker_last_format: None,
+            universal_picker_latex_command: default_universal_picker_latex_command(),
         }
     }
+}
+
+pub fn default_universal_picker_hotkey() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "Cmd+Shift+C".into()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "Ctrl+Shift+C".into()
+    }
+}
+
+pub fn default_universal_picker_latex_command() -> String {
+    "\\cite".into()
 }
 
 fn default_reader_zoom() -> String {

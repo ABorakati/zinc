@@ -39,6 +39,7 @@ struct LaunchArgs {
     demo_styled: bool,
     tray: bool,
     focus_dialog: bool,
+    cite_picker: bool,
     mode: Option<ThemeMode>,
     initial_tab: String,
     initial_view: Option<ViewMode>,
@@ -60,6 +61,7 @@ where
         demo_styled: false,
         tray: false,
         focus_dialog: false,
+        cite_picker: false,
         mode: None,
         initial_tab: "library".into(),
         initial_view: None,
@@ -75,6 +77,7 @@ where
             "--demo-styled" => out.demo_styled = true,
             "--tray" => out.tray = true,
             "--focus-dialog" => out.focus_dialog = true,
+            "--cite-picker" => out.cite_picker = true,
             "--dark" => out.mode = Some(ThemeMode::Dark),
             "--light" => out.mode = Some(ThemeMode::Light),
             "--tab" => {
@@ -653,7 +656,15 @@ fn main() {
     let launch = parse_args();
     let is_automation = std::env::var("ZN_AUTOMATION").is_ok();
 
-    if !launch.demo && !is_automation && !launch.focus_dialog {
+    if launch.cite_picker && !launch.demo && !is_automation {
+        let api_port = zn_services::configured_api_port();
+        if zn_services::request_running_app_open_cite_picker(api_port) {
+            telemetry::trace_mark("cite_picker_ipc_wake", "ok");
+            return;
+        }
+    }
+
+    if !launch.demo && !is_automation && !launch.focus_dialog && !launch.cite_picker {
         let api_port = zn_services::configured_api_port();
         if zn_services::request_daemon_handoff(api_port) {
             telemetry::trace_mark("daemon_handoff", "ok");
@@ -734,6 +745,66 @@ fn main() {
             // Initialize global Quiet Paper theme tokens
             let initial_theme = app_state.read(cx).build_theme_tokens();
             cx.set_global(initial_theme);
+
+            // Standalone Universal Floating Citation Picker mode (`--cite-picker`):
+            // Triggered via CLI / OS shortcut when no Zinc GUI is currently running. Opens ONLY
+            // the frosted-translucent floating citation picker in Universal mode (never lifts or
+            // opens the main library window!) and exits cleanly once the user copies or dismisses.
+            if launch.cite_picker && !first_run {
+                app_state.update(cx, |st, cx| {
+                    st.suppress_startup_connector_prompt();
+                    st.set_rich_clipboard_writer(std::sync::Arc::new(
+                        zn_gpui_app::rich_clipboard::write_plain_and_html,
+                    ));
+                    st.open_universal_cite_picker(cx);
+                });
+                let shortcuts = app_state.read(cx).shortcuts.clone();
+                zn_gpui_app::apply_app_shortcuts(cx, &shortcuts);
+
+                let dialog_win = zn_gpui_app::open_integration_dialog_window(
+                    app_state.clone(),
+                    zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND,
+                    Some(explicit_quit.clone()),
+                    cx,
+                )
+                .expect("failed to open Zinc universal citation picker window");
+                win_native::apply_window_icon();
+                sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+
+                let state_poll = app_state.clone();
+                let quit_flag = explicit_quit.clone();
+                cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(60))
+                            .await;
+                        let should_exit = cx.update(|cx| {
+                            zn_ui_theme::hot_call(|| {
+                                let still_open = matches!(
+                                    state_poll.read(cx).open_dialog,
+                                    Some(ActiveDialog::IntegrationDialog(_))
+                                );
+                                if !still_open {
+                                    let _ = dialog_win.update(cx, |_, win, _| {
+                                        win.remove_window();
+                                    });
+                                    quit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    telemetry::mark_clean_exit();
+                                    cx.quit();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                        });
+                        if should_exit {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                return;
+            }
 
             // Standalone floating picker mode (`--focus-dialog`): woken on demand by the
             // headless `--serve` background daemon when WordCraft / LibreOffice / Word requests a
@@ -1378,12 +1449,19 @@ mod tests {
     #[test]
     fn parse_args_recognizes_tray_and_focus_dialog_flags() {
         let parsed = parse_args_from(
-            ["--tray", "--focus-dialog", "--db", "/tmp/zinc.sqlite"]
-                .into_iter()
-                .map(str::to_owned),
+            [
+                "--tray",
+                "--focus-dialog",
+                "--cite-picker",
+                "--db",
+                "/tmp/zinc.sqlite",
+            ]
+            .into_iter()
+            .map(str::to_owned),
         );
         assert!(parsed.tray);
         assert!(parsed.focus_dialog);
+        assert!(parsed.cite_picker);
         assert_eq!(parsed.db_path.as_deref(), Some("/tmp/zinc.sqlite"));
     }
 }

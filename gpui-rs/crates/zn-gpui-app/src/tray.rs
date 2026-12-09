@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 pub enum TrayCommand {
     /// Restore and focus the Zinc desktop window.
     ShowWindow,
+    /// Open the Universal Floating Citation Picker without lifting the main library window.
+    OpenCitePicker,
     /// Open Zinc Settings > Integrations.
     OpenSettings,
     /// Quit Zinc completely (stopping background services).
@@ -181,22 +183,25 @@ mod linux {
     const MENU_STATUS_ID: i32 = 1;
     const MENU_SEP_TOP_ID: i32 = 2;
     const MENU_OPEN_ID: i32 = 3;
+    const MENU_CITE_PICKER_ID: i32 = 7;
     const MENU_SETTINGS_ID: i32 = 4;
     const MENU_SEP_BOTTOM_ID: i32 = 5;
     const MENU_QUIT_ID: i32 = 6;
-    const MENU_ALL_IDS: [i32; 7] = [
+    const MENU_ALL_IDS: [i32; 8] = [
         MENU_ROOT_ID,
         MENU_STATUS_ID,
         MENU_SEP_TOP_ID,
         MENU_OPEN_ID,
+        MENU_CITE_PICKER_ID,
         MENU_SETTINGS_ID,
         MENU_SEP_BOTTOM_ID,
         MENU_QUIT_ID,
     ];
-    const MENU_CHILD_IDS: [i32; 6] = [
+    const MENU_CHILD_IDS: [i32; 7] = [
         MENU_STATUS_ID,
         MENU_SEP_TOP_ID,
         MENU_OPEN_ID,
+        MENU_CITE_PICKER_ID,
         MENU_SETTINGS_ID,
         MENU_SEP_BOTTOM_ID,
         MENU_QUIT_ID,
@@ -283,6 +288,7 @@ mod linux {
     fn command_for_menu_item(id: i32) -> Option<TrayCommand> {
         match id {
             MENU_OPEN_ID => Some(TrayCommand::ShowWindow),
+            MENU_CITE_PICKER_ID => Some(TrayCommand::OpenCitePicker),
             MENU_SETTINGS_ID => Some(TrayCommand::OpenSettings),
             MENU_QUIT_ID => Some(TrayCommand::Quit),
             _ => None,
@@ -310,6 +316,11 @@ mod linux {
             }
             MENU_OPEN_ID => {
                 props.insert("label".to_owned(), prop_str("Open Zinc"));
+                props.insert("enabled".to_owned(), OwnedValue::from(true));
+                props.insert("visible".to_owned(), OwnedValue::from(true));
+            }
+            MENU_CITE_PICKER_ID => {
+                props.insert("label".to_owned(), prop_str("Quick Cite Picker…"));
                 props.insert("enabled".to_owned(), OwnedValue::from(true));
                 props.insert("visible".to_owned(), OwnedValue::from(true));
             }
@@ -657,6 +668,7 @@ mod windows {
     const MENU_OPEN_ZINC: usize = 1;
     const MENU_INTEGRATIONS_SETTINGS: usize = 2;
     const MENU_QUIT_ZINC: usize = 3;
+    const MENU_CITE_PICKER: usize = 4;
 
     static NEXT_TRAY_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -946,6 +958,7 @@ mod windows {
 
     fn show_context_menu(hwnd: *mut c_void, shared: &SharedTrayState) {
         let open_label = wide("Open Zinc");
+        let cite_picker_label = wide("Quick Cite Picker…");
         let settings_label = wide("Integrations Settings");
         let quit_label = wide("Quit Zinc");
 
@@ -957,6 +970,12 @@ mod windows {
                 return;
             }
             AppendMenuW(hmenu, MF_STRING, MENU_OPEN_ZINC, open_label.as_ptr());
+            AppendMenuW(
+                hmenu,
+                MF_STRING,
+                MENU_CITE_PICKER,
+                cite_picker_label.as_ptr(),
+            );
             AppendMenuW(
                 hmenu,
                 MF_STRING,
@@ -985,6 +1004,7 @@ mod windows {
 
         match selected {
             MENU_OPEN_ZINC => shared.push_command(TrayCommand::ShowWindow),
+            MENU_CITE_PICKER => shared.push_command(TrayCommand::OpenCitePicker),
             MENU_INTEGRATIONS_SETTINGS => shared.push_command(TrayCommand::OpenSettings),
             MENU_QUIT_ZINC => shared.push_command(TrayCommand::Quit),
             _ => {}
@@ -1253,6 +1273,11 @@ mod macos {
                 self.ivars().shared.push_command(TrayCommand::ShowWindow);
             }
 
+            #[unsafe(method(zincOpenCitePicker:))]
+            fn zinc_open_cite_picker(&self, _sender: Option<&AnyObject>) {
+                self.ivars().shared.push_command(TrayCommand::OpenCitePicker);
+            }
+
             #[unsafe(method(zincOpenSettings:))]
             fn zinc_open_settings(&self, _sender: Option<&AnyObject>) {
                 self.ivars().shared.push_command(TrayCommand::OpenSettings);
@@ -1388,6 +1413,14 @@ mod macos {
 
         let open_item = make_action_item(mtm, "Open Zinc", sel!(zincShowWindow:), &target);
         menu.addItem(&open_item);
+
+        let cite_picker_item = make_action_item(
+            mtm,
+            "Quick Cite Picker…",
+            sel!(zincOpenCitePicker:),
+            &target,
+        );
+        menu.addItem(&cite_picker_item);
 
         let settings_item = make_action_item(
             mtm,
@@ -1541,7 +1574,7 @@ mod tests {
             <&str>::try_from(&root_props["children-display"]).unwrap(),
             "submenu"
         );
-        assert_eq!(children.len(), 6);
+        assert_eq!(children.len(), 7);
 
         let decoded: Vec<(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)> = children
             .into_iter()
@@ -1566,25 +1599,32 @@ mod tests {
         );
         assert!(bool::try_from(&decoded[2].1["enabled"]).unwrap());
 
-        assert_eq!(decoded[3].0, 4);
+        assert_eq!(decoded[3].0, 7);
         assert_eq!(
             <&str>::try_from(&decoded[3].1["label"]).unwrap(),
-            "Integrations Settings…"
+            "Quick Cite Picker…"
         );
         assert!(bool::try_from(&decoded[3].1["enabled"]).unwrap());
 
-        assert_eq!(decoded[4].0, 5);
+        assert_eq!(decoded[4].0, 4);
         assert_eq!(
-            <&str>::try_from(&decoded[4].1["type"]).unwrap(),
+            <&str>::try_from(&decoded[4].1["label"]).unwrap(),
+            "Integrations Settings…"
+        );
+        assert!(bool::try_from(&decoded[4].1["enabled"]).unwrap());
+
+        assert_eq!(decoded[5].0, 5);
+        assert_eq!(
+            <&str>::try_from(&decoded[5].1["type"]).unwrap(),
             "separator"
         );
 
-        assert_eq!(decoded[5].0, 6);
+        assert_eq!(decoded[6].0, 6);
         assert_eq!(
-            <&str>::try_from(&decoded[5].1["label"]).unwrap(),
+            <&str>::try_from(&decoded[6].1["label"]).unwrap(),
             "Quit Zinc"
         );
-        assert!(bool::try_from(&decoded[5].1["enabled"]).unwrap());
+        assert!(bool::try_from(&decoded[6].1["enabled"]).unwrap());
 
         let (_, (_, _, shallow_children)) = menu.get_layout(0, 0, Vec::new());
         assert!(shallow_children.is_empty());
@@ -1633,6 +1673,7 @@ mod tests {
         };
 
         menu.event(3, "clicked".to_owned(), OwnedValue::from(0i32), 0);
+        menu.event(7, "clicked".to_owned(), OwnedValue::from(0i32), 0);
         menu.event(4, "clicked".to_owned(), OwnedValue::from(0i32), 0);
         menu.event(6, "clicked".to_owned(), OwnedValue::from(0i32), 0);
         menu.event(1, "clicked".to_owned(), OwnedValue::from(0i32), 0);
@@ -1642,6 +1683,7 @@ mod tests {
             state.drain_commands(),
             vec![
                 TrayCommand::ShowWindow,
+                TrayCommand::OpenCitePicker,
                 TrayCommand::OpenSettings,
                 TrayCommand::Quit,
             ]

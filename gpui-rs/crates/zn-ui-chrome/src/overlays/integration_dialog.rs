@@ -10,7 +10,10 @@ use gpui::{
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window,
 };
-use zn_ui_state::{ActiveDialog, AppState, ItemSummary};
+use zn_ui_state::{
+    ActiveDialog, AppState, ItemSummary, UNIVERSAL_CITE_DIALOG_KIND, UniversalCiteFormat,
+    UniversalCiteItem, format_latex_cluster, format_pandoc_cluster, format_scannable_cluster,
+};
 use zn_ui_theme::{
     button, icon, item_type_icon, toggle_switch, with_alpha, ButtonVariant, TextInputEvent,
     ThemeTokens, WhenExt, ZnTextInput,
@@ -30,6 +33,7 @@ pub fn integration_dialog_window_spec(
 ) -> (&'static str, f32, f32) {
     let (w, h) = integration_dialog_desired_size(kind, editing_existing, true);
     let title = match kind {
+        UNIVERSAL_CITE_DIALOG_KIND => "Zinc — Quick Cite Anywhere",
         "citation" => {
             if is_note {
                 "Zinc — Insert Note"
@@ -54,6 +58,13 @@ pub fn integration_dialog_desired_size(
     has_bib_entries: bool,
 ) -> (f32, f32) {
     match kind {
+        UNIVERSAL_CITE_DIALOG_KIND => {
+            if has_cluster_items {
+                (580.0, 560.0)
+            } else {
+                (580.0, 390.0)
+            }
+        }
         "citation" => {
             if has_cluster_items {
                 (560.0, 510.0)
@@ -241,7 +252,7 @@ impl IntegrationDialogView {
                             cx,
                         );
                         this.needs_input_focus =
-                            matches!(pending_dlg.kind.as_str(), "citation" | "prefs");
+                            matches!(pending_dlg.kind.as_str(), "citation" | UNIVERSAL_CITE_DIALOG_KIND | "prefs");
                     }
                 }
                 cx.notify();
@@ -261,7 +272,7 @@ impl IntegrationDialogView {
                     &state,
                     cx,
                 );
-                matches!(pending_dlg.kind.as_str(), "citation" | "prefs")
+                matches!(pending_dlg.kind.as_str(), "citation" | UNIVERSAL_CITE_DIALOG_KIND | "prefs")
             } else {
                 false
             };
@@ -293,6 +304,18 @@ impl IntegrationDialogView {
         self.integration_dialog.submit(&state, cx);
     }
 
+    pub fn set_universal_format(
+        &mut self,
+        format: UniversalCiteFormat,
+        cx: &mut Context<Self>,
+    ) {
+        self.integration_dialog.universal_format = format;
+        self.state.update(cx, |st, cx| {
+            st.set_universal_picker_last_format(format, cx);
+        });
+        cx.notify();
+    }
+
     pub fn input_focus_handle(&self, cx: &App) -> FocusHandle {
         self.integration_dialog.focus_handle(cx)
     }
@@ -313,7 +336,7 @@ impl IntegrationDialogView {
                     cx,
                 );
                 self.needs_input_focus =
-                    matches!(pending_dlg.kind.as_str(), "citation" | "prefs");
+                    matches!(pending_dlg.kind.as_str(), "citation" | UNIVERSAL_CITE_DIALOG_KIND | "prefs");
             }
         }
     }
@@ -428,6 +451,68 @@ impl Render for IntegrationDialogView {
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                     if ev.keystroke.key == "escape" {
                         this.close_dialog(cx);
+                        return;
+                    }
+                    if this.integration_dialog.is_universal() {
+                        if ev.keystroke.modifiers.alt
+                            && !ev.keystroke.modifiers.control
+                            && !ev.keystroke.modifiers.platform
+                        {
+                            let idx = match ev.keystroke.key.as_str() {
+                                "1" => Some(0),
+                                "2" => Some(1),
+                                "3" => Some(2),
+                                "4" => Some(3),
+                                "5" => Some(4),
+                                _ => None,
+                            };
+                            if let Some(fmt) = idx.and_then(UniversalCiteFormat::from_index) {
+                                this.set_universal_format(fmt, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                        }
+                        if ev.keystroke.key == "tab"
+                            && !ev.keystroke.modifiers.control
+                            && !ev.keystroke.modifiers.platform
+                            && !ev.keystroke.modifiers.alt
+                        {
+                            let next = if ev.keystroke.modifiers.shift {
+                                this.integration_dialog.universal_format.prev()
+                            } else {
+                                this.integration_dialog.universal_format.next()
+                            };
+                            this.set_universal_format(next, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if ev.keystroke.key == "enter"
+                            && (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
+                        {
+                            if this.integration_dialog.cluster.is_empty() {
+                                let query = this
+                                    .integration_dialog
+                                    .search_input
+                                    .read(cx)
+                                    .text()
+                                    .to_owned();
+                                let next_match = {
+                                    let st = this.state.read(cx);
+                                    filter_library_items(&st.items, &query, false)
+                                        .first()
+                                        .copied()
+                                        .cloned()
+                                };
+                                if let Some(item) = next_match {
+                                    this.integration_dialog.add_library_item(&item, cx);
+                                }
+                            }
+                            if !this.integration_dialog.cluster.is_empty() {
+                                let state = this.state.clone();
+                                this.integration_dialog.submit(&state, cx);
+                                cx.stop_propagation();
+                            }
+                        }
                     }
                 }))
                 .child(body)
@@ -456,6 +541,9 @@ pub(crate) struct IntegrationDialogState {
     pub locator_input: Entity<ZnTextInput>,
     pub prefix_input: Entity<ZnTextInput>,
     pub suffix_input: Entity<ZnTextInput>,
+    pub universal_format: UniversalCiteFormat,
+    pub universal_latex_command: String,
+    pub universal_copied_flash: Option<String>,
 
     // Document preferences state
     pub selected_style: String,
@@ -498,7 +586,7 @@ impl IntegrationDialogState {
                 TextInputEvent::Changed(_) => cx.notify(),
                 TextInputEvent::Cancel => this.close_dialog(cx),
                 TextInputEvent::Submit(_) => {
-                    if this.integration_dialog.kind == "citation" {
+                    if this.integration_dialog.is_citation_kind() {
                         let query = this
                             .integration_dialog
                             .search_input
@@ -508,7 +596,7 @@ impl IntegrationDialogState {
                         // Match Zotero's Quick Format workflow: pressing Enter with a search
                         // query (or an empty cluster) appends the top match and keeps the picker
                         // open for multi-citation clusters; pressing Enter on an empty search box
-                        // once at least one item is selected inserts the citation.
+                        // once at least one item is selected inserts/copies the citation.
                         if !query.trim().is_empty() || this.integration_dialog.cluster.is_empty() {
                             let notes_only = this.integration_dialog.is_note;
                             let next_match = {
@@ -529,6 +617,9 @@ impl IntegrationDialogState {
                             };
                             if let Some(item) = next_match {
                                 this.integration_dialog.add_library_item(&item, cx);
+                                this.integration_dialog
+                                    .search_input
+                                    .update(cx, |inp, cx| inp.set_text("", cx));
                                 cx.notify();
                             }
                         } else {
@@ -566,7 +657,7 @@ impl IntegrationDialogState {
                     }
                     TextInputEvent::Cancel => this.close_dialog(cx),
                     TextInputEvent::Submit(_) => {
-                        if this.integration_dialog.kind == "citation"
+                        if this.integration_dialog.is_citation_kind()
                             && !this.integration_dialog.cluster.is_empty()
                         {
                             let state = this.state.clone();
@@ -593,6 +684,9 @@ impl IntegrationDialogState {
             locator_input,
             prefix_input,
             suffix_input,
+            universal_format: UniversalCiteFormat::Formatted,
+            universal_latex_command: "\\cite".to_owned(),
+            universal_copied_flash: None,
             selected_style: "apa".to_owned(),
             selected_locale: "en-US".to_owned(),
             note_type: 1,
@@ -608,6 +702,45 @@ impl IntegrationDialogState {
 
     pub(crate) fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.search_input.read(cx).focus_handle(cx)
+    }
+
+    pub(crate) fn is_universal(&self) -> bool {
+        self.kind == UNIVERSAL_CITE_DIALOG_KIND
+    }
+
+    pub(crate) fn is_citation_kind(&self) -> bool {
+        matches!(self.kind.as_str(), "citation" | UNIVERSAL_CITE_DIALOG_KIND)
+    }
+
+    pub(crate) fn to_universal_items(&self) -> Vec<UniversalCiteItem> {
+        self.cluster
+            .iter()
+            .map(|c| {
+                let id = c.key.clone().unwrap_or_default();
+                let citekey = c
+                    .citation_key
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| id.clone());
+                let author = if !c.creators.trim().is_empty() {
+                    first_creator_short(&c.creators)
+                } else {
+                    String::new()
+                };
+                UniversalCiteItem {
+                    id,
+                    citekey,
+                    author,
+                    year: c.year.trim().to_owned(),
+                    locator: (!c.locator.trim().is_empty()).then(|| c.locator.trim().to_owned()),
+                    label: (!c.label.trim().is_empty()).then(|| c.label.trim().to_owned()),
+                    prefix: (!c.prefix.trim().is_empty()).then(|| c.prefix.trim().to_owned()),
+                    suffix: (!c.suffix.trim().is_empty()).then(|| c.suffix.trim().to_owned()),
+                    suppress_author: c.suppress_author,
+                    author_only: c.author_only,
+                }
+            })
+            .collect()
     }
 
     /// Synchronize local UI state from a newly opened `PendingIntegrationDialog`.
@@ -631,19 +764,35 @@ impl IntegrationDialogState {
         let fallback_style = state.read(cx).cite_style.clone();
 
         match kind {
-            "citation" => {
+            "citation" | UNIVERSAL_CITE_DIALOG_KIND => {
                 let parsed = parse_citation_payload(payload_json);
-                self.is_note = parsed.is_note;
+                self.is_note = if kind == UNIVERSAL_CITE_DIALOG_KIND {
+                    false
+                } else {
+                    parsed.is_note
+                };
                 self.unsorted = parsed.unsorted;
-                self.citation_style_label = parsed.style;
-                self.editing_existing = !parsed.items.is_empty();
+                self.citation_style_label = if parsed.style.is_empty() {
+                    fallback_style
+                } else {
+                    parsed.style
+                };
+                self.editing_existing = kind == "citation" && !parsed.items.is_empty();
                 self.cluster = parsed.items;
                 self.active_cluster_idx = if self.cluster.is_empty() {
                     None
                 } else {
                     Some(self.cluster.len() - 1)
                 };
-                let ph = if self.is_note {
+                self.universal_copied_flash = None;
+                if kind == UNIVERSAL_CITE_DIALOG_KIND {
+                    let st = state.read(cx);
+                    self.universal_format = st.effective_universal_picker_format();
+                    self.universal_latex_command = st.universal_picker_latex_command.clone();
+                }
+                let ph = if kind == UNIVERSAL_CITE_DIALOG_KIND {
+                    "Search library to copy a citation anywhere (Alt+1..5 switches format)…"
+                } else if self.is_note {
                     "Search notes by title or text…"
                 } else {
                     "Search library by title, author, year, or citation key…"
@@ -748,6 +897,51 @@ impl IntegrationDialogState {
             return;
         }
 
+        if self.is_universal() {
+            if self.cluster.is_empty() {
+                return;
+            }
+            let items = self.to_universal_items();
+            let format = self.universal_format;
+            let res = state.update(cx, |st, cx| {
+                st.format_and_copy_universal_citation(&items, format, cx)
+            });
+            match res {
+                Ok(output) => {
+                    self.universal_copied_flash = Some(truncate_chars(&output.plain, 72));
+                    cx.notify();
+                    let state_close = state.clone();
+                    let close_id = id.clone();
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(320))
+                            .await;
+                        let _ = cx.update(|cx| {
+                            state_close.update(cx, |st, cx| {
+                                st.answer_integration_dialog(&close_id, "", None, cx);
+                            });
+                            let _ = this.update(cx, |view, cx| {
+                                view.integration_dialog.universal_copied_flash = None;
+                                cx.notify();
+                            });
+                        });
+                    })
+                    .detach();
+                }
+                Err(err) => {
+                    state.update(cx, |st, cx| {
+                        st.toast(
+                            "Citation copy failed",
+                            Some(err.to_string()),
+                            zn_ui_state::ToastKind::Error,
+                            cx,
+                        );
+                    });
+                }
+            }
+            return;
+        }
+
         let json_str = match self.kind.as_str() {
             "citation" => {
                 if self.cluster.is_empty() {
@@ -790,7 +984,9 @@ impl IntegrationDialogView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match kind {
-            "citation" => self.render_integration_citation(id, theme, cx),
+            "citation" | UNIVERSAL_CITE_DIALOG_KIND => {
+                self.render_integration_citation(id, theme, cx)
+            }
             "prefs" => self.render_integration_prefs(theme, cx),
             "bibliography" => self.render_integration_bibliography(theme, cx),
             _ => self.render_integration_unknown(kind, theme, cx),
@@ -813,14 +1009,26 @@ impl IntegrationDialogView {
                 .collect()
         };
 
-        let title = if self.integration_dialog.is_note {
+        let is_universal = self.integration_dialog.is_universal();
+        let title = if is_universal {
+            "Quick Cite Anywhere"
+        } else if self.integration_dialog.is_note {
             "Insert Note"
         } else if self.integration_dialog.editing_existing {
             "Edit Citation"
         } else {
             "Add Citation"
         };
-        let subtitle = if self.integration_dialog.citation_style_label.is_empty() {
+        let subtitle = if is_universal {
+            format!(
+                "Copy citations directly to your clipboard ({} style · Alt+1–5 or Tab to switch format).",
+                if self.integration_dialog.citation_style_label.is_empty() {
+                    "APA"
+                } else {
+                    self.integration_dialog.citation_style_label.as_str()
+                }
+            )
+        } else if self.integration_dialog.citation_style_label.is_empty() {
             "Search your library and click items to add them to this citation.".to_owned()
         } else {
             format!(
@@ -837,6 +1045,103 @@ impl IntegrationDialogView {
             .when(self.standalone, |d| d.flex_1().min_h_0())
             .child(dialog_title(title, theme))
             .child(dialog_description(&subtitle, theme));
+
+        // Universal mode: compact segmented output-format pill bar (Alt+1..5 or Tab)
+        if is_universal {
+            let active_fmt = self.integration_dialog.universal_format;
+            let pill_hover = with_alpha(theme.primary, 0.08);
+            let mut pills = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .w_full()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(theme.muted)
+                .p(px(3.));
+            for (idx, fmt) in UniversalCiteFormat::ALL.iter().copied().enumerate() {
+                let is_sel = fmt == active_fmt;
+                pills = pills.child(
+                    div()
+                        .id(("universal-format-pill", idx))
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(is_sel, |d| {
+                            d.bg(theme.background)
+                                .border_1()
+                                .border_color(theme.primary_line)
+                        })
+                        .when(!is_sel, |d| d.hover(move |s| s.bg(pill_hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_universal_format(fmt, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(if is_sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_sel {
+                                    theme.primary_deep
+                                } else {
+                                    theme.secondary_foreground
+                                })
+                                .whitespace_nowrap()
+                                .child(fmt.label()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10. * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .whitespace_nowrap()
+                                .child(SharedString::from(format!("⌥{}", fmt.shortcut_digit()))),
+                        ),
+                );
+            }
+            col = col.child(pills);
+
+            if let Some(ref copied_preview) = self.integration_dialog.universal_copied_flash {
+                col = col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .w_full()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(theme.primary_line)
+                        .bg(theme.primary_tint)
+                        .px(px(10.))
+                        .py(px(7.))
+                        .child(icon("check", 14., theme.primary_deep))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12. * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.primary_deep)
+                                .child(SharedString::from(format!(
+                                    "Copied to clipboard — {copied_preview}"
+                                ))),
+                        ),
+                );
+            }
+        }
 
         // Selected citation cluster chips
         if !self.integration_dialog.cluster.is_empty() {
@@ -1140,13 +1445,69 @@ impl IntegrationDialogView {
 
         let count = self.integration_dialog.cluster.len();
         let can_submit = count > 0;
-        let primary_label = if self.integration_dialog.editing_existing {
+        if is_universal && can_submit && self.integration_dialog.universal_copied_flash.is_none() {
+            let preview_items = self.integration_dialog.to_universal_items();
+            let preview_line = match self.integration_dialog.universal_format {
+                UniversalCiteFormat::Latex => format_latex_cluster(
+                    &preview_items,
+                    &self.integration_dialog.universal_latex_command,
+                ),
+                UniversalCiteFormat::Pandoc => format_pandoc_cluster(&preview_items),
+                UniversalCiteFormat::Scannable => format_scannable_cluster(&preview_items),
+                UniversalCiteFormat::Formatted => format!(
+                    "Rich HTML + plain text in-text citation ({} style)",
+                    if self.integration_dialog.citation_style_label.is_empty() {
+                        "APA"
+                    } else {
+                        self.integration_dialog.citation_style_label.as_str()
+                    }
+                ),
+                UniversalCiteFormat::Bibliography => format!(
+                    "Rich HTML + plain text bibliography entry ({} style)",
+                    if self.integration_dialog.citation_style_label.is_empty() {
+                        "APA"
+                    } else {
+                        self.integration_dialog.citation_style_label.as_str()
+                    }
+                ),
+            };
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .w_full()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.muted)
+                    .px(px(8.))
+                    .py(px(5.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.secondary_foreground)
+                            .child(SharedString::from(preview_line)),
+                    ),
+            );
+        }
+
+        let primary_label = if is_universal {
+            self.integration_dialog.universal_format.copy_button_label()
+        } else if self.integration_dialog.editing_existing {
             "Update Citation"
         } else {
             "Insert Citation"
         };
         let status_text = match count {
             0 => "Select at least one item".to_owned(),
+            1 if is_universal => "1 item · Enter to copy".to_owned(),
+            n if is_universal => format!("{n} items · Enter to copy"),
             1 => "1 item selected".to_owned(),
             n => format!("{n} items selected"),
         };
@@ -2595,6 +2956,18 @@ mod tests {
         assert_eq!(v["fieldType"], json!("ReferenceMark"));
         assert_eq!(v["delayCitationUpdates"], json!(true));
         assert_eq!(v["automaticJournalAbbreviations"], json!(true));
+    }
+
+    #[test]
+    fn universal_cite_picker_window_spec_and_sizes() {
+        let (title, w_empty, h_empty) =
+            integration_dialog_window_spec(UNIVERSAL_CITE_DIALOG_KIND, false, false);
+        assert_eq!(title, "Zinc — Quick Cite Anywhere");
+        assert_eq!((w_empty, h_empty), (580.0, 390.0));
+        assert_eq!(
+            integration_dialog_desired_size(UNIVERSAL_CITE_DIALOG_KIND, true, false),
+            (580.0, 560.0)
+        );
     }
 
     #[test]

@@ -699,6 +699,11 @@ pub(crate) struct SettingsSnapshot {
     cite_engine: CiteEngine,
     cite_paper_article_urls: bool,
     cite_style: String,
+    universal_picker_hotkey_enabled: bool,
+    universal_picker_hotkey: String,
+    universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
+    universal_picker_latex_command: String,
+    universal_hotkey_status: String,
     cite_preview_comparison: Option<ThreeEnginePreview>,
     cite_preview_compare_all: bool,
     cite_preview_active: Option<EnginePreviewOutput>,
@@ -767,6 +772,11 @@ impl SettingsSnapshot {
             cite_engine: s.cite_engine,
             cite_paper_article_urls: s.cite_paper_article_urls,
             cite_style: s.cite_style.clone(),
+            universal_picker_hotkey_enabled: s.universal_picker_hotkey_enabled,
+            universal_picker_hotkey: s.universal_picker_hotkey.clone(),
+            universal_picker_default_format: s.universal_picker_default_format,
+            universal_picker_latex_command: s.universal_picker_latex_command.clone(),
+            universal_hotkey_status: s.universal_hotkey_status.clone(),
             cite_preview_comparison: s.cite_preview_comparison.clone(),
             cite_preview_compare_all: s.cite_preview_compare_all,
             cite_preview_active: s.cite_preview_active.clone(),
@@ -802,6 +812,7 @@ pub struct SettingsView {
     search_input: Entity<ZnTextInput>,
     accent_input: Entity<ZnTextInput>,
     openurl_input: Entity<ZnTextInput>,
+    universal_hotkey_input: Entity<ZnTextInput>,
     locate_view: Entity<crate::locate_section::LocateSettingsView>,
     item_menu_view: Entity<crate::item_menu_section::ItemMenuSettingsView>,
     proxy_input: Entity<ZnTextInput>,
@@ -862,12 +873,13 @@ pub struct SettingsView {
 
 impl SettingsView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let (initial_query, initial_accent, initial_openurl) = {
+        let (initial_query, initial_accent, initial_openurl, initial_universal_hotkey) = {
             let s = state.read(cx);
             (
                 s.settings_query.clone(),
                 s.custom_accent.clone(),
                 s.openurl_resolver.clone(),
+                s.universal_picker_hotkey.clone(),
             )
         };
 
@@ -886,6 +898,12 @@ impl SettingsView {
         let openurl_input = cx.new(|cx| {
             ZnTextInput::new("https://library.example.edu/openurl/", cx)
                 .with_value(initial_openurl)
+                .with_bordered()
+                .with_font_size(12.5)
+        });
+        let universal_hotkey_input = cx.new(|cx| {
+            ZnTextInput::new(&zn_ui_state::default_universal_picker_hotkey(), cx)
+                .with_value(initial_universal_hotkey)
                 .with_bordered()
                 .with_font_size(12.5)
         });
@@ -1155,6 +1173,7 @@ impl SettingsView {
             search_input,
             accent_input,
             openurl_input,
+            universal_hotkey_input,
             csl_search_input,
             csl_install_input,
             shortcuts_filter_input,
@@ -3573,6 +3592,240 @@ impl SettingsView {
             "cite.install" => {
                 let ctrl = self.render_csl_install_form(theme, cx).into_any_element();
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
+            "cite.universal.hotkey_enabled" => {
+                let state_toggle = state.clone();
+                let state_open = state.clone();
+                let status_text = snap.universal_hotkey_status.clone();
+                let tone = if !snap.universal_picker_hotkey_enabled {
+                    BadgeTone::Muted
+                } else if status_text.starts_with("Active") {
+                    BadgeTone::Success
+                } else if status_text.starts_with("Unavailable") {
+                    BadgeTone::Error
+                } else {
+                    BadgeTone::Primary
+                };
+                let ctrl = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(
+                                        toggle_switch(
+                                            "settings-cite-universal-hotkey-enabled",
+                                            snap.universal_picker_hotkey_enabled,
+                                            theme,
+                                        )
+                                        .on_click(move |_ev, _window, cx| {
+                                            state_toggle.update(cx, |s, cx| {
+                                                let next = !s.universal_picker_hotkey_enabled;
+                                                s.set_universal_picker_hotkey_enabled(next, cx);
+                                            });
+                                        }),
+                                    )
+                                    .child(status_badge(status_text, tone, theme)),
+                            )
+                            .child(
+                                button(
+                                    "settings-cite-universal-open-now",
+                                    "Open Picker Now",
+                                    Some("quote"),
+                                    ButtonVariant::Outline,
+                                    28.,
+                                    theme,
+                                )
+                                .on_click(move |_ev, _window, cx| {
+                                    state_open.update(cx, |s, cx| {
+                                        s.open_universal_cite_picker(cx);
+                                    });
+                                }),
+                            ),
+                    )
+                    .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
+            "cite.universal.hotkey" => {
+                let state_apply = state.clone();
+                let state_reset = state.clone();
+                let hk_input = self.universal_hotkey_input.clone();
+                let hk_input_apply = self.universal_hotkey_input.clone();
+                let hk_input_reset = self.universal_hotkey_input.clone();
+                let presets: &[&str] = if cfg!(target_os = "macos") {
+                    &["Cmd+Shift+C", "Cmd+Alt+C", "Ctrl+Shift+C"]
+                } else {
+                    &["Ctrl+Shift+C", "Ctrl+Alt+C", "Alt+Shift+C"]
+                };
+                let current_hk = snap.universal_picker_hotkey.clone();
+                let mut preset_row = div().flex().flex_wrap().gap(px(6.));
+                for (idx, preset) in presets.iter().enumerate() {
+                    let active = current_hk.eq_ignore_ascii_case(preset);
+                    let preset_owned = (*preset).to_owned();
+                    let st_p = state.clone();
+                    let inp_p = self.universal_hotkey_input.clone();
+                    preset_row = preset_row.child(
+                        button(
+                            SharedString::from(format!("settings-cite-universal-hk-preset-{idx}")),
+                            *preset,
+                            None,
+                            if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Outline
+                            },
+                            26.,
+                            theme,
+                        )
+                        .on_click(move |_ev, _window, cx| {
+                            let val = preset_owned.clone();
+                            inp_p.update(cx, |inp, cx| inp.set_text(val.clone(), cx));
+                            st_p.update(cx, |s, cx| s.set_universal_picker_hotkey(val, cx));
+                        }),
+                    );
+                }
+                let ctrl = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().w(px(210.)).child(hk_input))
+                            .child(
+                                button(
+                                    "settings-cite-universal-hk-apply",
+                                    "Apply",
+                                    None,
+                                    ButtonVariant::Primary,
+                                    28.,
+                                    theme,
+                                )
+                                .on_click(move |_ev, _window, cx| {
+                                    let val = hk_input_apply.read(cx).text().trim().to_owned();
+                                    if !val.is_empty() {
+                                        state_apply.update(cx, |s, cx| {
+                                            s.set_universal_picker_hotkey(val, cx);
+                                        });
+                                    }
+                                }),
+                            )
+                            .child(
+                                button(
+                                    "settings-cite-universal-hk-reset",
+                                    "Reset",
+                                    None,
+                                    ButtonVariant::Outline,
+                                    28.,
+                                    theme,
+                                )
+                                .on_click(move |_ev, _window, cx| {
+                                    let def = zn_ui_state::default_universal_picker_hotkey();
+                                    hk_input_reset
+                                        .update(cx, |inp, cx| inp.set_text(def.clone(), cx));
+                                    state_reset.update(cx, |s, cx| {
+                                        s.set_universal_picker_hotkey(def, cx);
+                                    });
+                                }),
+                            ),
+                    )
+                    .child(preset_row)
+                    .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
+            "cite.universal.default_format" => {
+                let current_fmt = snap.universal_picker_default_format;
+                let mut pills = div().flex().flex_wrap().gap(px(6.));
+                for (idx, fmt) in zn_cite_runtime::UniversalCiteFormat::ALL
+                    .iter()
+                    .copied()
+                    .enumerate()
+                {
+                    let active = fmt == current_fmt;
+                    let st_f = state.clone();
+                    pills = pills.child(
+                        button(
+                            SharedString::from(format!("settings-cite-universal-fmt-{idx}")),
+                            fmt.label(),
+                            None,
+                            if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Outline
+                            },
+                            28.,
+                            theme,
+                        )
+                        .on_click(move |_ev, _window, cx| {
+                            st_f.update(cx, |s, cx| {
+                                s.set_universal_picker_default_format(fmt, cx);
+                            });
+                        }),
+                    );
+                }
+                let ctrl = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(pills)
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(SharedString::from(current_fmt.hint())),
+                    )
+                    .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
+            "cite.universal.latex_command" => {
+                let current_cmd = snap.universal_picker_latex_command.clone();
+                let mut pills = div().flex().flex_wrap().gap(px(6.));
+                for (idx, cmd) in zn_cite_runtime::LATEX_CITE_COMMANDS.iter().enumerate() {
+                    let active = current_cmd == *cmd;
+                    let cmd_owned = (*cmd).to_owned();
+                    let st_c = state.clone();
+                    pills = pills.child(
+                        button(
+                            SharedString::from(format!("settings-cite-universal-latex-{idx}")),
+                            *cmd,
+                            None,
+                            if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Outline
+                            },
+                            28.,
+                            theme,
+                        )
+                        .on_click(move |_ev, _window, cx| {
+                            st_c.update(cx, |s, cx| {
+                                s.set_universal_picker_latex_command(cmd_owned.clone(), cx);
+                            });
+                        }),
+                    );
+                }
+                setting_row_block(
+                    meta.label,
+                    meta.description,
+                    last,
+                    pills.into_any_element(),
+                    theme,
+                )
             }
 
             // ======================== SYNC ========================

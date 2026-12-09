@@ -1,3 +1,4 @@
+pub mod doc_scanner_dialog;
 pub mod duplicates_merge_pane;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod export_full_dialog;

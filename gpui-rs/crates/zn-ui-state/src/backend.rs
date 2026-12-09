@@ -77,6 +77,10 @@ mod export_full;
 #[cfg(not(target_arch = "wasm32"))]
 pub use export_full::{ExportFullRequest, ExportFullResult, ExportScope};
 pub mod style_preview;
+pub mod universal_cite;
+pub use universal_cite::{
+    RichClipboardWriter, UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
+};
 pub use cite_jobs::{
     CitationCopy, CitePreviewRequest, CitePreviewResult, compute_cite_preview, runtime_engine,
 };
@@ -315,6 +319,15 @@ pub struct AppState {
     /// Zotero's "Include URLs of paper articles in references" (off by default).
     pub cite_paper_article_urls: bool,
     pub cite_style: String,
+    /// Universal Floating Citation Picker ("SmartCite Anywhere") settings & state.
+    pub universal_picker_hotkey_enabled: bool,
+    pub universal_picker_hotkey: String,
+    pub universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
+    pub universal_picker_last_format: Option<zn_cite_runtime::UniversalCiteFormat>,
+    pub universal_picker_latex_command: String,
+    pub universal_hotkey_status: String,
+    universal_picker_seq: u64,
+    rich_clipboard_writer: Option<RichClipboardWriter>,
     pub reader_default_zoom: String,
     pub reader_appearance: String,
     pub reader_scroll_mode: String,
@@ -849,6 +862,18 @@ impl AppState {
             cite_engine: prefs.cite_engine,
             cite_paper_article_urls: prefs.cite_paper_article_urls,
             cite_style: prefs.cite_style,
+            universal_picker_hotkey_enabled: prefs.universal_picker_hotkey_enabled,
+            universal_picker_hotkey: prefs.universal_picker_hotkey,
+            universal_picker_default_format: prefs.universal_picker_default_format,
+            universal_picker_last_format: prefs.universal_picker_last_format,
+            universal_picker_latex_command: prefs.universal_picker_latex_command,
+            universal_hotkey_status: if prefs.universal_picker_hotkey_enabled {
+                "Initializing…".to_owned()
+            } else {
+                "Disabled".to_owned()
+            },
+            universal_picker_seq: 0,
+            rich_clipboard_writer: None,
             reader_default_zoom: prefs.reader_default_zoom,
             reader_appearance: prefs.reader_appearance,
             reader_scroll_mode: prefs.reader_scroll_mode,
@@ -1108,6 +1133,11 @@ impl AppState {
                 item_menu_switches: self.item_menu.to_prefs().1,
                 window_frame: self.window_frame.clone(),
                 watched_folders: self.watched_folders.clone(),
+                universal_picker_hotkey_enabled: self.universal_picker_hotkey_enabled,
+                universal_picker_hotkey: self.universal_picker_hotkey.clone(),
+                universal_picker_default_format: self.universal_picker_default_format,
+                universal_picker_last_format: self.universal_picker_last_format,
+                universal_picker_latex_command: self.universal_picker_latex_command.clone(),
             };
             if let Some(path) = prefs_file_path() {
                 if let Some(parent) = path.parent() {
@@ -4295,6 +4325,16 @@ impl AppState {
         result: Option<Value>,
         cx: &mut Context<Self>,
     ) {
+        if id.starts_with(UNIVERSAL_CITE_DIALOG_PREFIX) {
+            if matches!(
+                &self.open_dialog,
+                Some(ActiveDialog::IntegrationDialog(d)) if d.id == id
+            ) {
+                self.open_dialog = None;
+            }
+            cx.notify();
+            return;
+        }
         let answer_res = if self.remote_daemon_dialog_id.as_deref() == Some(id) {
             self.remote_daemon_dialog_id = None;
             zn_services::answer_remote_daemon_dialog(
@@ -4450,6 +4490,14 @@ impl AppState {
             self.connector_probe_started = true;
             self.refresh_integrations_status(true, cx);
         }
+        if self.services.take_open_cite_picker_requested() {
+            self.open_universal_cite_picker(cx);
+            should_notify = true;
+        }
+        let is_local_universal_picker = matches!(
+            &self.open_dialog,
+            Some(ActiveDialog::IntegrationDialog(d)) if d.kind == UNIVERSAL_CITE_DIALOG_KIND
+        );
         if let Some(pending_dlg) = self.services.poll_pending_integration_dialog() {
             self.remote_daemon_dialog_id = None;
             let already_showing = matches!(
@@ -4461,7 +4509,8 @@ impl AppState {
                 self.pending_window_activate = true;
                 should_notify = true;
             }
-        } else if !self.is_demo
+        } else if !is_local_universal_picker
+            && !self.is_demo
             && cfg!(not(test))
             && std::env::var_os("ZN_AUTOMATION").is_none()
             && self.service_status.api_port != 0
@@ -4491,7 +4540,9 @@ impl AppState {
                     should_notify = true;
                 }
             }
-        } else if matches!(self.open_dialog, Some(ActiveDialog::IntegrationDialog(_))) {
+        } else if !is_local_universal_picker
+            && matches!(self.open_dialog, Some(ActiveDialog::IntegrationDialog(_)))
+        {
             // The local dialog was answered or cancelled externally (e.g. via HTTP or timeout).
             self.open_dialog = None;
             self.remote_daemon_dialog_id = None;
@@ -5186,6 +5237,12 @@ impl AppState {
             MenuAction::OpenSyncStatus => {
                 self.open_dialog = Some(ActiveDialog::SyncStatus);
                 cx.notify();
+            }
+            MenuAction::OpenUniversalCitePicker => {
+                self.open_universal_cite_picker(cx);
+            }
+            MenuAction::OpenDocumentScanner => {
+                self.open_document_scanner(cx);
             }
             MenuAction::SetCreatorType {
                 item_key,

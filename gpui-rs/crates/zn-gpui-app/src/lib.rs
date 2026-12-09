@@ -1,7 +1,11 @@
 pub mod app;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod global_hotkey;
 pub mod layout_editor;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mcp_cite;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod rich_clipboard;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tray;
 #[cfg(not(target_arch = "wasm32"))]

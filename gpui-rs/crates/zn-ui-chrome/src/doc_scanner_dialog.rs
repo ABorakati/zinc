@@ -1,0 +1,555 @@
+//! Document Citation Scanner modal ("Scan Document Citations (RTF / Markdown)…").
+//!
+//! Lets the user choose a Markdown (`.md` / `.txt`) or RTF (`.rtf`) manuscript, choose a CSL
+//! citation style, preview matched vs. unmatched citation markers (`[@key]`, `{Author, Year #key}`),
+//! and export a formatted copy (`<name> (cited).<ext>`) with bibliography without ever overwriting
+//! the source file.
+
+use std::path::PathBuf;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_ui_state::ToastKind;
+use zn_ui_state::{AppState, ScanPreviewResult, default_scanned_output_path};
+use zn_ui_theme::{
+    ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput, button, icon, with_alpha,
+};
+
+use crate::overlays::OverlayHostView;
+
+const SCAN_STYLE_PRESETS: &[(&str, &str)] = &[
+    ("apa", "APA 7th"),
+    ("vancouver", "Vancouver"),
+    ("ieee", "IEEE"),
+    ("chicago-author-date", "Chicago (author-date)"),
+    ("chicago-note-bibliography", "Chicago (notes)"),
+    ("harvard-cite-them-right", "Harvard"),
+    ("nature", "Nature"),
+    ("mla", "MLA 9th"),
+];
+
+pub struct DocumentScannerDialog {
+    state: Entity<AppState>,
+    path_input: Entity<ZnTextInput>,
+    selected_style: String,
+    preview: Option<ScanPreviewResult>,
+    preview_error: Option<String>,
+}
+
+impl DocumentScannerDialog {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let initial_style = state.read(cx).cite_style.clone();
+        let path_input = cx.new(|cx| {
+            ZnTextInput::new("Path to a .md, .txt, or .rtf manuscript…", cx)
+                .with_bordered()
+                .with_font_size(12.5)
+        });
+
+        cx.subscribe(&path_input, |this, _inp, ev: &TextInputEvent, cx| match ev {
+            TextInputEvent::Changed(_) => {
+                this.preview_error = None;
+                cx.notify();
+            }
+            TextInputEvent::Submit(_) => {
+                this.refresh_preview(cx);
+            }
+            TextInputEvent::Cancel => {
+                this.close(cx);
+            }
+        })
+        .detach();
+
+        Self {
+            state,
+            path_input,
+            selected_style: if initial_style.trim().is_empty() {
+                "apa".to_owned()
+            } else {
+                initial_style
+            },
+            preview: None,
+            preview_error: None,
+        }
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |st, cx| {
+            st.open_dialog = None;
+            cx.notify();
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn browse_input_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Markdown or RTF document to scan".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let path_str = path.to_string_lossy().into_owned();
+                let _ = this.update(cx, |dlg, cx| {
+                    dlg.path_input
+                        .update(cx, |inp, cx| inp.set_text(path_str.clone(), cx));
+                    dlg.refresh_preview(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        let raw_path = self.path_input.read(cx).text().trim().to_owned();
+        if raw_path.is_empty() {
+            self.preview = None;
+            self.preview_error = Some("Choose a Markdown (.md) or RTF (.rtf) file first.".into());
+            cx.notify();
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = PathBuf::from(&raw_path);
+            match std::fs::read_to_string(&path) {
+                Ok(content) => {
+                    let preview = self
+                        .state
+                        .read(cx)
+                        .preview_document_scan(&content, Some(&path));
+                    self.preview = Some(preview);
+                    self.preview_error = None;
+                }
+                Err(err) => {
+                    self.preview = None;
+                    self.preview_error = Some(format!("Could not read file: {err}"));
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.preview = None;
+            self.preview_error = Some(
+                "Local file scanning is available in the Zinc desktop app.".to_owned(),
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn export_formatted(&mut self, cx: &mut Context<Self>) {
+        let raw_path = self.path_input.read(cx).text().trim().to_owned();
+        if raw_path.is_empty() {
+            self.preview_error = Some("Choose a Markdown (.md) or RTF (.rtf) file first.".into());
+            cx.notify();
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let input_path = PathBuf::from(&raw_path);
+            let style = self.selected_style.clone();
+            let outcome = self
+                .state
+                .read(cx)
+                .scan_document_file_and_export(&input_path, &style);
+            match outcome {
+                Ok((out_path, res)) => {
+                    let summary = format!(
+                        "{} of {} citation(s) formatted → {}",
+                        res.matched_clusters,
+                        res.total_clusters,
+                        out_path.display()
+                    );
+                    self.state.update(cx, |st, cx| {
+                        st.open_dialog = None;
+                        st.toast(
+                            "Document citations formatted",
+                            Some(summary),
+                            ToastKind::Success,
+                            cx,
+                        );
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    self.preview_error = Some(format!("Export failed: {err}"));
+                    cx.notify();
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.preview_error = Some(
+                "Local file export is available in the Zinc desktop app.".to_owned(),
+            );
+            cx.notify();
+        }
+    }
+}
+
+impl Render for DocumentScannerDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>().clone();
+        let raw_path = self.path_input.read(cx).text().trim().to_owned();
+        let out_preview = if raw_path.is_empty() {
+            None
+        } else {
+            Some(
+                default_scanned_output_path(&PathBuf::from(&raw_path))
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        };
+
+        let mut styles: Vec<(String, String)> = SCAN_STYLE_PRESETS
+            .iter()
+            .map(|(id, name)| ((*id).to_owned(), (*name).to_owned()))
+            .collect();
+        if !styles
+            .iter()
+            .any(|(id, _)| id.eq_ignore_ascii_case(&self.selected_style))
+        {
+            styles.insert(0, (self.selected_style.clone(), self.selected_style.clone()));
+        }
+
+        let hover_bg = with_alpha(theme.primary, 0.08);
+        let mut style_pills = div().flex().flex_wrap().gap(px(5.)).w_full();
+        for (idx, (id, label)) in styles.into_iter().enumerate() {
+            let active = id.eq_ignore_ascii_case(&self.selected_style);
+            let id_click = id.clone();
+            style_pills = style_pills.child(
+                div()
+                    .id(("doc-scan-style", idx))
+                    .flex()
+                    .h(px(25.))
+                    .items_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(theme.primary_tint).border_color(theme.primary_line)
+                    })
+                    .when(!active, |d| {
+                        d.bg(theme.background)
+                            .border_color(theme.border)
+                            .hover(move |s| s.bg(hover_bg))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_style = id_click.clone();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.primary_deep
+                            } else {
+                                theme.secondary_foreground
+                            })
+                            .whitespace_nowrap()
+                            .child(SharedString::from(label)),
+                    ),
+            );
+        }
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .w_full()
+            .child(
+                div()
+                    .text_size(px(15. * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.popover_foreground)
+                    .child("Scan Document Citations (RTF / Markdown)"),
+            )
+            .child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child("Resolves [@citekey] and {Author, Year #key} markers against your library, formats citations and bibliography with citeproc-rs, and saves a new copy."),
+            );
+
+        // Input file picker row
+        let mut file_row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .w_full()
+            .child(div().flex_1().child(self.path_input.clone()));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            file_row = file_row.child(
+                button(
+                    "doc-scan-browse",
+                    "Browse…",
+                    Some("folder-open"),
+                    ButtonVariant::Outline,
+                    30.,
+                    &theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.browse_input_file(cx))),
+            );
+        }
+        file_row = file_row.child(
+            button(
+                "doc-scan-preview",
+                "Scan",
+                Some("search"),
+                ButtonVariant::Outline,
+                30.,
+                &theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_preview(cx))),
+        );
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child("Source manuscript (.md, .txt, .rtf)"),
+                )
+                .child(file_row),
+        );
+
+        // Style selector
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child("Citation style"),
+                )
+                .child(style_pills),
+        );
+
+        // Error banner if any
+        if let Some(ref err) = self.preview_error {
+            col = col.child(
+                div()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.destructive)
+                    .bg(with_alpha(theme.destructive, 0.08))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.destructive)
+                    .child(SharedString::from(err.clone())),
+            );
+        }
+
+        // Scan preview panel
+        if let Some(ref preview) = self.preview {
+            let unmatched_count = preview.unmatched_markers.len();
+            let summary_line = format!(
+                "{} · {} cluster(s) found · {} matched · {} unmatched",
+                preview.kind.label(),
+                preview.total_clusters,
+                preview.matched_clusters,
+                unmatched_count,
+            );
+            let mut rows = div()
+                .id("doc-scan-preview-list")
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .max_h(px(170.))
+                .overflow_y_scroll()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .p(px(6.));
+
+            if preview.preview.is_empty() {
+                rows = rows.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(10.))
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child("No [@citekey] or {Author, Year #key} markers detected in this file."),
+                );
+            } else {
+                for (idx, row) in preview.preview.iter().enumerate() {
+                    let all_matched = row.unmatched_queries.is_empty() && !row.matched_keys.is_empty();
+                    let detail = if all_matched {
+                        row.matched_titles.join("; ")
+                    } else if !row.matched_titles.is_empty() {
+                        format!(
+                            "{} (unmatched: {})",
+                            row.matched_titles.join("; "),
+                            row.unmatched_queries.join(", ")
+                        )
+                    } else {
+                        format!("Unmatched: {}", row.unmatched_queries.join(", "))
+                    };
+                    rows = rows.child(
+                        div()
+                            .id(("doc-scan-row", idx))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .bg(if all_matched {
+                                theme.muted
+                            } else {
+                                with_alpha(theme.destructive, 0.08)
+                            })
+                            .child(icon(
+                                if all_matched { "check" } else { "alert-triangle" },
+                                13.,
+                                if all_matched {
+                                    theme.primary_deep
+                                } else {
+                                    theme.destructive
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(11.5 * theme.scale))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.popover_foreground)
+                                            .child(SharedString::from(format!(
+                                                "Line {} · {}",
+                                                row.line, row.raw_marker
+                                            ))),
+                                    )
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(11. * theme.scale))
+                                            .text_color(theme.muted_foreground)
+                                            .child(SharedString::from(detail)),
+                                    ),
+                            ),
+                    );
+                }
+            }
+
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.secondary_foreground)
+                            .child(SharedString::from(summary_line)),
+                    )
+                    .child(rows),
+            );
+        }
+
+        // Output destination preview (never overwrites source)
+        if let Some(dest) = out_preview {
+            col = col.child(
+                div()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.muted)
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(SharedString::from(format!(
+                        "Will save formatted copy to: {dest} (original file is untouched)"
+                    ))),
+            );
+        }
+
+        let can_export = !raw_path.is_empty();
+        col.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .pt(px(4.))
+                .child(
+                    button(
+                        "doc-scan-cancel",
+                        "Cancel",
+                        None,
+                        ButtonVariant::Outline,
+                        30.,
+                        &theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                )
+                .child(
+                    button(
+                        "doc-scan-export",
+                        "Export Formatted Document",
+                        Some("file-check"),
+                        if can_export {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Outline
+                        },
+                        30.,
+                        &theme,
+                    )
+                    .when(!can_export, |d| d.opacity(0.55))
+                    .on_click(cx.listener(|this, _, _, cx| this.export_formatted(cx))),
+                ),
+        )
+    }
+}
+
+pub fn show(
+    slot: &mut Option<Entity<DocumentScannerDialog>>,
+    state: &Entity<AppState>,
+    cx: &mut Context<OverlayHostView>,
+) -> AnyElement {
+    let entity = slot
+        .get_or_insert_with(|| cx.new(|cx| DocumentScannerDialog::new(state.clone(), cx)))
+        .clone();
+    entity.into_any_element()
+}
+
+pub fn submit(slot: &Option<Entity<DocumentScannerDialog>>, cx: &mut Context<OverlayHostView>) {
+    if let Some(entity) = slot {
+        entity.update(cx, |dlg, cx| dlg.export_formatted(cx));
+    }
+}
