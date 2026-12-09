@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 zn-base = { path = "../zn-base" }
 zn-db = { path = "../zn-db" }
+zn-epub.workspace = true
 zn-search = { path = "../zn-search" }
 serde.workspace = true
 serde_json.workspace = true
