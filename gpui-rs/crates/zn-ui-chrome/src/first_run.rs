@@ -90,14 +90,14 @@ fn status_pill(label: impl Into<SharedString>, tone: PillTone, theme: &ThemeToke
         PillTone::Neutral => (theme.muted, theme.muted_foreground, theme.border),
         PillTone::Primary => (theme.primary_soft, theme.primary_deep, theme.primary_line),
         PillTone::Success => (
-            with_alpha(theme.success, 0.14),
             theme.success,
-            with_alpha(theme.success, 0.35),
+            theme.success_foreground,
+            with_alpha(theme.success_foreground, 0.28),
         ),
         PillTone::Warning => (
-            with_alpha(theme.warning, 0.14),
             theme.warning,
-            with_alpha(theme.warning, 0.35),
+            theme.warning_foreground,
+            with_alpha(theme.warning_foreground, 0.28),
         ),
     };
     div()
@@ -199,9 +199,9 @@ fn render_stepper(
             (theme.primary_soft, theme.primary_line, theme.primary_deep)
         } else if is_done {
             (
-                with_alpha(theme.success, 0.10),
-                with_alpha(theme.success, 0.30),
                 theme.success,
+                with_alpha(theme.success_foreground, 0.28),
+                theme.success_foreground,
             )
         } else {
             (theme.muted, theme.border, theme.muted_foreground)
