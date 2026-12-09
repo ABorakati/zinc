@@ -1483,3 +1483,201 @@ pub fn sanitize_snapshot_html(
         blocked_urls,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_html_entities_and_escape_helpers() {
+        assert_eq!(
+            decode_html_entities("A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos;"),
+            "A & B <C> \"D\" 'E'"
+        );
+        assert_eq!(
+            decode_html_entities("a&mdash;b&ndash;c&hellip;&copy;&reg;&trade;"),
+            "a\u{2014}b\u{2013}c\u{2026}\u{00a9}\u{00ae}\u{2122}"
+        );
+        // Semicolon-less core & numeric entity obfuscation (used in XSS URL bypasses)
+        assert_eq!(decode_html_entities("&#x6a&#97vascript&colon;alert(1)"), "javascript:alert(1)");
+        assert_eq!(decode_html_entities("a&amp b&lt c&gt d&colon/e"), "a& b< c> d:/e");
+        // Invalid / out-of-range numeric entity left untouched
+        assert_eq!(decode_html_entities("&#x110000; &unknown;"), "&#x110000; &unknown;");
+
+        assert_eq!(escape_html_attr(r#"a & "b" <c>"#), "a &amp; &quot;b&quot; &lt;c&gt;");
+        assert_eq!(escape_html_text(r#"a & "b" <c>"#), "a &amp; \"b\" &lt;c&gt;");
+    }
+
+    #[test]
+    fn is_safe_url_enforces_scheme_and_context_rules() {
+        // Safe navigation & relative URLs
+        for safe in [
+            "",
+            "#section",
+            "/relative/path",
+            "https://example.org/paper",
+            "http://localhost:23120/api",
+            "mailto:ada@example.org",
+            "tel:+15551234",
+        ] {
+            assert!(is_safe_url(safe, "a", "href"), "expected safe: {safe}");
+        }
+
+        // blob: allowed on media/img, blocked on nav tags
+        assert!(is_safe_url("blob:https://example.org/123", "img", "src"));
+        assert!(!is_safe_url("blob:https://example.org/123", "a", "href"));
+        assert!(!is_safe_url("blob:https://example.org/123", "form", "action"));
+
+        // data: allowed for safe media/font/css MIME on non-nav elements, blocked on nav or html/js
+        assert!(is_safe_url("data:image/png;base64,AAAA", "img", "src"));
+        assert!(is_safe_url("data:image/svg+xml;base64,AAAA", "img", "src"));
+        assert!(is_safe_url("data:font/woff2;base64,AAAA", "link", "href"));
+        assert!(is_safe_url("data:audio/mpeg;base64,AAAA", "audio", "src"));
+        assert!(is_safe_url("data:video/mp4;base64,AAAA", "video", "src"));
+        assert!(is_safe_url("data:text/css;base64,AAAA", "link", "href"));
+        assert!(is_safe_url("data:application/vnd.ms-fontobject;base64,AAAA", "link", "href"));
+        assert!(is_safe_url("data:application/font-woff;base64,AAAA", "link", "href"));
+        assert!(!is_safe_url("data:image/png;base64,AAAA", "a", "href"));
+        assert!(!is_safe_url("data:text/html,<script>alert(1)</script>", "img", "src"));
+        assert!(!is_safe_url("data:application/javascript,alert(1)", "img", "src"));
+        assert!(!is_safe_url("data:image/png", "img", "src")); // missing comma/semicolon
+
+        // Obfuscated and dangerous schemes blocked
+        for bad in [
+            "javascript:alert(1)",
+            "  JaVa\tScRiPt:alert(1)",
+            "&#x6a;avascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+            "chrome-extension://abc/page.html",
+        ] {
+            assert!(!is_safe_url(bad, "a", "href"), "expected blocked: {bad}");
+        }
+    }
+
+    #[test]
+    fn sanitize_css_text_neutralizes_vectors_while_preserving_safe_rules() {
+        let css = r#"
+          @import url("safe.css");
+          @import url("javascript:alert(1)");
+          @import 'vbscript:msgbox(1)';
+          .a { width: expression(alert(1 + (2))); my-expression(1); }
+          .b { -moz-binding: url("xbl.xml"); behavior: url("evil.htc"); color: #333; }
+          .c { background: url("javascript:alert(2)"); }
+          .d { background: url('data:text/html;base64,AAAA'); }
+          .e { background: url(file:///etc/passwd); }
+          .f { background: url("data:image/png;base64,AAAA"); }
+          .g { background: url(images/paper.png); }
+        "#;
+        let out = sanitize_css_text(css);
+        assert!(out.contains(r#"@import url("safe.css");"#));
+        assert!(out.contains("width: none;"));
+        assert!(out.contains("my-expression(1)"));
+        assert!(out.contains("color: #333;"));
+        assert!(out.contains(r#"url("data:image/png;base64,AAAA")"#));
+        assert!(out.contains("url(images/paper.png)"));
+        for forbidden in [
+            "javascript:",
+            "vbscript:",
+            "alert(",
+            "-moz-binding",
+            "behavior:",
+            "data:text/html",
+            "file:///",
+        ] {
+            assert!(
+                !out.to_ascii_lowercase().contains(forbidden),
+                "forbidden {forbidden:?} survived sanitize_css_text:\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_snapshot_bytes_handles_utf16be_iso8859_15_meta_http_equiv_and_precedence() {
+        // UTF-16BE BOM
+        let mut utf16be = vec![0xFE, 0xFF];
+        for cu in "<p>Hi€</p>".encode_utf16() {
+            utf16be.extend_from_slice(&cu.to_be_bytes());
+        }
+        let d_be = decode_snapshot_bytes(&utf16be, Some("text/html; charset=iso-8859-1"));
+        // BOM wins over Content-Type header
+        assert_eq!(d_be.charset, "utf-16be");
+        assert_eq!(d_be.html, "<p>Hi€</p>");
+
+        // ISO-8859-15 / latin9 special characters (0xA4 -> €, 0xBC -> Œ, 0xBD -> œ)
+        let latin9 = b"<p>\xa4 \xbc \xbd</p>";
+        let d_l9 = decode_snapshot_bytes(latin9, Some("text/html; charset=iso-8859-15"));
+        assert_eq!(d_l9.charset, "iso-8859-15");
+        assert_eq!(d_l9.html, "<p>€ Œ œ</p>");
+
+        // `<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">`
+        let meta_equiv = b"<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=windows-1252\"></head><body>\x80</body></html>";
+        let d_equiv = decode_snapshot_bytes(meta_equiv, None);
+        assert_eq!(d_equiv.charset, "windows-1252");
+        assert!(d_equiv.html.contains('€'));
+
+        // Unknown charset falls back to utf-8
+        let d_unknown = decode_snapshot_bytes("ok 日本語".as_bytes(), Some("text/html; charset=x-unknown-999"));
+        assert_eq!(d_unknown.charset, "utf-8");
+        assert_eq!(d_unknown.html, "ok 日本語");
+    }
+
+    #[test]
+    fn tokenize_html_handles_quoted_gt_raw_text_doctype_subset_and_bogus_comments() {
+        let input = r#"<!DOCTYPE html [<!ENTITY x ">">]><?xml version="1.0"?><!-- c --><a title="1 > 0" data-日本語="✓">a < b</a></ bogus><script>if (a < b) { "</scriptx>"; }</script><textarea>unclosed"#;
+        let tokens = tokenize_html(input);
+
+        assert!(matches!(&tokens[0], HtmlToken::Doctype(d) if d.contains("ENTITY")));
+        assert!(matches!(&tokens[1], HtmlToken::Pi(_)));
+        assert!(matches!(&tokens[2], HtmlToken::Comment(_)));
+        assert!(matches!(
+            &tokens[3],
+            HtmlToken::StartTag { lower_name, attrs, .. }
+            if lower_name == "a"
+                && attrs.iter().any(|a| a.name == "title" && a.value == "1 > 0")
+                && attrs.iter().any(|a| a.name == "data-日本語" && a.value == "✓")
+        ));
+        // Raw-text `<script>` keeps body as a single text token until real `</script>`
+        assert!(tokens.iter().any(|t| matches!(t, HtmlToken::Text(s) if s.contains("</scriptx>"))));
+        // Unclosed `<textarea>` preserves trailing text to EOF
+        assert!(tokens.iter().any(|t| matches!(t, HtmlToken::Text(s) if s == "unclosed")));
+    }
+
+    #[test]
+    fn sanitize_snapshot_html_options_nested_iframes_self_closing_script_and_canonical_guard() {
+        let html = r#"<html lang="en">
+<body>
+  <link rel="canonical" href="javascript:alert(1)">
+  <script/>
+  <p>After self-closing script</p>
+  <iframe><iframe>inner</iframe>outer</iframe>
+  <p>After nested iframes</p>
+  <a href="https://example.org" target="_self" rel="author">Preserved attrs</a>
+  <meta http-equiv="Content-Security-Policy-Report-Only" content="default-src *">
+  <meta http-equiv="set-cookie" content="sid=evil">
+</body>
+</html>"#;
+
+        let res = sanitize_snapshot_html(
+            html,
+            &SnapshotSanitizeOptions {
+                csp: Some("default-src 'none';".to_owned()),
+                extra_css: Some("body { margin: 0; }".to_owned()),
+            },
+        );
+        assert_eq!(res.canonical_url, None);
+        assert_eq!(res.stripped_scripts, 1);
+        assert!(res.html.contains("content=\"default-src 'none';\""));
+        assert!(res.html.contains("body { margin: 0; }"));
+        assert!(res.html.contains("After self-closing script"));
+        assert!(res.html.contains("After nested iframes"));
+        assert!(!res.html.contains("inner"));
+        assert!(!res.html.contains("outer"));
+        assert!(!res.html.to_ascii_lowercase().contains("set-cookie"));
+        assert!(!res.html.to_ascii_lowercase().contains("report-only"));
+        // Existing target/rel on external anchor are preserved without duplicating
+        assert!(res.html.contains("target=\"_self\""));
+        assert!(res.html.contains("rel=\"author\""));
+        assert!(!res.html.contains("target=\"_blank\""));
+    }
+}

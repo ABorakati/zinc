@@ -2012,3 +2012,516 @@ where
     }
     out_candidates.join(", ")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zip::test_zip::{TestZipEntry, build_zip};
+
+    fn container_for(opf_path: &str) -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="{opf_path}" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn epub_rejects_missing_container_rootfile_opf_manifest_spine_and_traversal() {
+        // Missing META-INF/container.xml
+        let no_container = build_zip(&[TestZipEntry::stored("hello.txt", b"hi")]);
+        assert!(matches!(
+            parse_epub(no_container),
+            Err(EpubError::Epub(msg)) if msg.contains("container.xml")
+        ));
+
+        // container.xml without rootfile full-path
+        let empty_container = build_zip(&[TestZipEntry::stored(
+            "META-INF/container.xml",
+            b"<container><rootfiles><rootfile media-type=\"application/oebps-package+xml\"/></rootfiles></container>",
+        )]);
+        assert!(matches!(
+            parse_epub(empty_container),
+            Err(EpubError::Epub(msg)) if msg.contains("full-path")
+        ));
+
+        // container.xml with path traversal rootfile
+        let traversal_opf = build_zip(&[TestZipEntry::stored(
+            "META-INF/container.xml",
+            &container_for("../../etc/passwd"),
+        )]);
+        assert!(matches!(
+            parse_epub(traversal_opf),
+            Err(EpubError::ZipPath(_))
+        ));
+
+        // container.xml with absolute rootfile
+        let abs_opf = build_zip(&[TestZipEntry::stored(
+            "META-INF/container.xml",
+            &container_for("/etc/passwd"),
+        )]);
+        assert!(matches!(parse_epub(abs_opf), Err(EpubError::ZipPath(_))));
+
+        // Missing OPF file referenced by container.xml
+        let missing_opf = build_zip(&[TestZipEntry::stored(
+            "META-INF/container.xml",
+            &container_for("OEBPS/missing.opf"),
+        )]);
+        assert!(matches!(
+            parse_epub(missing_opf),
+            Err(EpubError::Epub(msg)) if msg.contains("OPF package document not found")
+        ));
+
+        // Missing <manifest>
+        let no_manifest = build_zip(&[
+            TestZipEntry::stored("META-INF/container.xml", &container_for("content.opf")),
+            TestZipEntry::stored("content.opf", b"<package version=\"3.0\"><spine/></package>"),
+        ]);
+        assert!(matches!(
+            parse_epub(no_manifest),
+            Err(EpubError::Epub(msg)) if msg.contains("<manifest>")
+        ));
+
+        // Missing <spine>
+        let no_spine = build_zip(&[
+            TestZipEntry::stored("META-INF/container.xml", &container_for("content.opf")),
+            TestZipEntry::stored(
+                "content.opf",
+                b"<package version=\"3.0\"><manifest><item id=\"c1\" href=\"c1.xhtml\" media-type=\"application/xhtml+xml\"/></manifest></package>",
+            ),
+        ]);
+        assert!(matches!(
+            parse_epub(no_spine),
+            Err(EpubError::Epub(msg)) if msg.contains("<spine>")
+        ));
+
+        // Empty <spine> (only dangling idref not in manifest)
+        let empty_spine = build_zip(&[
+            TestZipEntry::stored("META-INF/container.xml", &container_for("content.opf")),
+            TestZipEntry::stored(
+                "content.opf",
+                b"<package version=\"3.0\"><manifest><item id=\"c1\" href=\"c1.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"does-not-exist\"/></spine></package>",
+            ),
+        ]);
+        assert!(matches!(
+            parse_epub(empty_spine),
+            Err(EpubError::Epub(msg)) if msg.contains("no readable chapters")
+        ));
+
+        // Manifest item with path traversal href
+        let bad_manifest_href = build_zip(&[
+            TestZipEntry::stored("META-INF/container.xml", &container_for("OEBPS/content.opf")),
+            TestZipEntry::stored(
+                "OEBPS/content.opf",
+                b"<package version=\"3.0\"><manifest><item id=\"c1\" href=\"../../etc/passwd\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/></spine></package>",
+            ),
+        ]);
+        assert!(matches!(
+            parse_epub(bad_manifest_href),
+            Err(EpubError::ZipPath(_))
+        ));
+    }
+
+    #[test]
+    fn epub_selects_oebps_rootfile_handles_percent_encoded_opf_and_multi_chapter_spine() {
+        let container_xml = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="alt/other.xml" media-type="application/xml"/>
+    <rootfile full-path="My%20Book/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+
+        let opf_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>   </dc:title>
+    <dc:description><![CDATA[An exploration of <b>typography</b> &amp; craft.]]></dc:description>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch3" href="text/ch3.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch4" href="text/ch4.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine page-progression-direction="rtl">
+    <itemref idref="ch3" linear="no"/>
+    <itemref idref="missing-idref"/>
+    <itemref idref="ch1"/>
+    <itemref idref="ch4" linear="yes"/>
+    <itemref idref="ch2" linear="NO"/>
+  </spine>
+</package>"#;
+
+        let bytes = build_zip(&[
+            TestZipEntry::stored("META-INF/container.xml", container_xml),
+            TestZipEntry::deflated("My Book/content.opf", opf_xml),
+            TestZipEntry::deflated("My Book/text/ch1.xhtml", b"<html><body><h1>One</h1></body></html>"),
+            TestZipEntry::deflated("My Book/text/ch2.xhtml", b"<html><body><h1>Two</h1></body></html>"),
+            TestZipEntry::deflated("My Book/text/ch3.xhtml", b"<html><body><h1>Three</h1></body></html>"),
+            TestZipEntry::deflated("My Book/text/ch4.xhtml", b"<html><body><h1>Four</h1></body></html>"),
+        ]);
+
+        let book = parse_epub(bytes).expect("parse percent-encoded OPF");
+        assert_eq!(book.opf_path, "My Book/content.opf");
+        assert_eq!(book.metadata.title, "Untitled Book");
+        assert_eq!(
+            book.metadata.description.as_deref(),
+            Some("An exploration of <b>typography</b> &amp; craft.")
+        );
+        assert_eq!(book.page_progression_direction, PageProgressionDirection::Rtl);
+
+        // Multi-chapter spine order preserved exactly, skipping dangling idref
+        let hrefs: Vec<&str> = book.spine.iter().map(|s| s.href.as_str()).collect();
+        assert_eq!(
+            hrefs,
+            vec![
+                "My Book/text/ch3.xhtml",
+                "My Book/text/ch1.xhtml",
+                "My Book/text/ch4.xhtml",
+                "My Book/text/ch2.xhtml",
+            ]
+        );
+        assert_eq!(
+            book.spine.iter().map(|s| s.linear).collect::<Vec<_>>(),
+            vec![false, true, true, false]
+        );
+        assert_eq!(
+            book.spine.iter().map(|s| s.index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+
+        // No Nav or NCX -> synthesized spine fallback TOC
+        assert_eq!(book.toc.len(), 4);
+        assert_eq!(book.toc[0].label, "Chapter 1");
+        assert_eq!(book.toc[3].label, "Chapter 4");
+        assert_eq!(book.toc[2].spine_index, Some(2));
+
+        // find_spine_index strips query & fragment and rejects traversal
+        assert_eq!(book.find_spine_index("My%20Book/text/ch1.xhtml#top"), Some(1));
+        assert_eq!(book.find_spine_index("My Book/text/ch2.xhtml?v=2#end"), Some(3));
+        assert_eq!(book.find_spine_index("My Book/text/nope.xhtml"), None);
+        assert_eq!(book.find_spine_index("../../etc/passwd"), None);
+
+        // Out-of-bounds chapter errors
+        assert!(matches!(
+            book.render_chapter(4, &RenderChapterOptions::default()),
+            Err(EpubError::ChapterOutOfBounds(4))
+        ));
+        assert!(matches!(
+            book.sanitize_chapter_body(99, |_, _, _| None),
+            Err(EpubError::ChapterOutOfBounds(99))
+        ));
+
+        // Summary serializes cleanly via serde_json
+        let summary_json = serde_json::to_string(&book.summary()).expect("serialize summary");
+        let roundtrip: EpubSummary = serde_json::from_str(&summary_json).expect("deserialize summary");
+        assert_eq!(roundtrip.opf_path, "My Book/content.opf");
+        assert_eq!(roundtrip.spine.len(), 4);
+    }
+
+    #[test]
+    fn epub_toc_prefers_doc_toc_role_handles_span_headings_and_falls_back_to_ncx() {
+        // Case 1: EPUB 3 Nav with role="doc-toc" and heading-only <span> parent
+        let opf_nav = br#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Nav Roles</dc:title></metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#;
+        let nav_doc_toc = br#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+  <nav epub:type="page-list"><ol><li><a href="ch1.xhtml">Page 1</a></li></ol></nav>
+  <nav role="doc-toc">
+    <ol>
+      <li>
+        <span>Part I</span>
+        <ol><li><a href="ch1.xhtml#p1">Chapter Alpha</a></li></ol>
+      </li>
+    </ol>
+  </nav>
+</body></html>"#;
+        let ncx_xml = br#"<ncx><navMap><navPoint id="n1"><navLabel><text>NCX Entry</text></navLabel><content src="ch1.xhtml"/></navPoint></navMap></ncx>"#;
+
+        let book1 = parse_epub(build_zip(&[
+            TestZipEntry::stored("META-INF/container.xml", &container_for("content.opf")),
+            TestZipEntry::deflated("content.opf", opf_nav),
+            TestZipEntry::deflated("nav.xhtml", nav_doc_toc),
+            TestZipEntry::deflated("toc.ncx", ncx_xml),
+            TestZipEntry::deflated("ch1.xhtml", b"<html><body><h1 id=\"p1\">Alpha</h1></body></html>"),
+        ]))
+        .expect("parse EPUB 3 with role=doc-toc");
+
+        assert_eq!(book1.toc.len(), 1);
+        assert_eq!(book1.toc[0].label, "Part I");
+        assert_eq!(book1.toc[0].href, None);
+        assert_eq!(book1.toc[0].spine_index, None);
+        assert_eq!(book1.toc[0].children.len(), 1);
+        assert_eq!(book1.toc[0].children[0].label, "Chapter Alpha");
+        assert_eq!(book1.toc[0].children[0].fragment.as_deref(), Some("p1"));
+        // Backfilled spine title from nested TOC child
+        assert_eq!(book1.spine[0].title.as_deref(), Some("Chapter Alpha"));
+
+        // Case 2: Empty Nav falls back to NCX discovered by media-type (even without spine toc attr)
+        let book2 = parse_epub(build_zip(&[
+            TestZipEntry::stored("META-INF/container.xml", &container_for("content.opf")),
+            TestZipEntry::deflated("content.opf", opf_nav),
+            TestZipEntry::deflated("nav.xhtml", b"<html><body><nav epub:type=\"toc\"><ol></ol></nav></body></html>"),
+            TestZipEntry::deflated("toc.ncx", ncx_xml),
+            TestZipEntry::deflated("ch1.xhtml", b"<html><body><h1>Alpha</h1></body></html>"),
+        ]))
+        .expect("parse EPUB falling back to NCX");
+
+        assert_eq!(book2.toc.len(), 1);
+        assert_eq!(book2.toc[0].label, "NCX Entry");
+        assert_eq!(book2.toc[0].spine_index, Some(0));
+    }
+
+    #[test]
+    fn epub_preserves_utf8_non_ascii_metadata_toc_and_content() {
+        let opf = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\">
+  <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">
+    <dc:title>静かな紙 — Études &amp; العربية 📖</dc:title>
+    <dc:creator>村上 春樹</dc:creator>
+    <dc:creator>René Descartes</dc:creator>
+    <dc:language>ja</dc:language>
+    <dc:publisher>東京出版</dc:publisher>
+  </metadata>
+  <manifest>
+    <item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>
+    <item id=\"c1\" href=\"章/一.xhtml\" media-type=\"application/xhtml+xml\"/>
+  </manifest>
+  <spine><itemref idref=\"c1\"/></spine>
+</package>"
+            .as_bytes();
+        let nav = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><nav epub:type=\"toc\"><ol><li><a href=\"章/一.xhtml\">第一章：序論</a></li></ol></nav></body></html>".as_bytes();
+        let ch1 = "<html><head><title>序論</title></head><body><h1>第一章：序論</h1><p>Café naïve 日本語 مرحبا 🧪</p></body></html>".as_bytes();
+
+        let book = parse_epub(build_zip(&[
+            TestZipEntry::stored("META-INF/container.xml", &container_for("package.opf")),
+            TestZipEntry::deflated("package.opf", opf),
+            TestZipEntry::deflated("nav.xhtml", nav),
+            TestZipEntry::deflated("章/一.xhtml", ch1),
+        ]))
+        .expect("parse UTF-8 EPUB");
+
+        assert_eq!(book.metadata.title, "静かな紙 — Études & العربية 📖");
+        assert_eq!(book.metadata.creators, vec!["村上 春樹", "René Descartes"]);
+        assert_eq!(book.metadata.publisher.as_deref(), Some("東京出版"));
+        assert_eq!(book.toc[0].label, "第一章：序論");
+        assert_eq!(book.spine[0].href, "章/一.xhtml");
+
+        let rendered = book
+            .render_chapter(0, &RenderChapterOptions::default())
+            .expect("render UTF-8 chapter");
+        assert_eq!(rendered.title, "第一章：序論");
+        assert!(rendered.html.contains("Café naïve 日本語 مرحبا 🧪"));
+    }
+
+    #[test]
+    fn epub_render_chapter_resolves_nested_css_svg_srcset_links_and_blocks_cycles_and_xss() {
+        let opf = br#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Assets &amp; Security</dc:title></metadata>
+  <manifest>
+    <item id="css" href="styles/main.css" media-type="text/css"/>
+    <item id="img1" href="images/fig1.png" media-type="image/png"/>
+    <item id="img2" href="images/fig2.png" media-type="image/png"/>
+    <item id="svg1" href="images/diagram.svg" media-type="image/svg+xml"/>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>
+</package>"#;
+
+        // Cyclic self-reference inside CSS (`url(main.css)`) + relative image + dangerous CSS vectors
+        let main_css = b"@import url('main.css');
+body { background: url('../images/fig1.png'); width: expression(alert(1)); -moz-binding: url('xbl.xml'); }
+.evil { background: url(javascript:alert(2)); }";
+
+        let ch1 = br##"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:xlink="http://www.w3.org/1999/xlink">
+<head>
+  <title>Chapter Title From Head</title>
+  <base href="https://evil.example/"/>
+  <meta http-equiv="refresh" content="0;url=https://evil.example"/>
+  <meta http-equiv="Content-Security-Policy" content="default-src *"/>
+  <meta http-equiv="set-cookie" content="a=b"/>
+  <link rel="stylesheet" href="../styles/main.css"/>
+  <style><![CDATA[.inline { background: url("../images/fig2.png"); behavior: url(evil.htc); }]]></style>
+</head>
+<body onload="evil()">
+  <iframe src="https://evil.example"><iframe>nested</iframe>dropped</iframe>
+  <object data="evil.swf"><p>drop me</p></object>
+  <embed src="evil.swf"/>
+  <applet code="Evil.class">nope</applet>
+  <form action="javascript:alert(1)"><button formaction="vbscript:x">Go</button></form>
+  <div style="background-image: url(../images/fig1.png); width: expression(1+1)">Styled</div>
+  <img srcset="../images/fig1.png 1x, ../images/fig2.png 2x, javascript:alert(3) 3x" alt="hi"/>
+  <svg><image xlink:href="../images/diagram.svg"/></svg>
+  <a href="#note-1">Footnote</a>
+  <a href="https://example.org/ref">External</a>
+  <a href="ch2.xhtml#sec2">Next</a>
+  <a href="../../../etc/passwd">Traversal Link</a>
+  <img src="../../../etc/passwd" alt="Traversal Img"/>
+  <p id="note-1">Safe body paragraph.</p>
+</body>
+</html>"##;
+
+        let book = parse_epub(build_zip(&[
+            TestZipEntry::stored("META-INF/container.xml", &container_for("OEBPS/package.opf")),
+            TestZipEntry::deflated("OEBPS/package.opf", opf),
+            TestZipEntry::deflated("OEBPS/styles/main.css", main_css),
+            TestZipEntry::stored("OEBPS/images/fig1.png", b"\x89PNG\r\n\x1a\nfig1"),
+            TestZipEntry::stored("OEBPS/images/fig2.png", b"\x89PNG\r\n\x1a\nfig2"),
+            TestZipEntry::deflated("OEBPS/images/diagram.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
+            TestZipEntry::deflated("OEBPS/text/ch1.xhtml", ch1),
+            TestZipEntry::deflated("OEBPS/text/ch2.xhtml", b"<p>Bodyless chapter 2</p>"),
+        ]))
+        .expect("parse assets epub");
+
+        // has_resource and MIME detection
+        assert!(book.has_resource("OEBPS/images/fig1.png"));
+        assert!(book.has_resource("oebps/images/FIG1.PNG"));
+        assert!(!book.has_resource("../../etc/passwd"));
+        assert!(!book.has_resource("OEBPS/images/missing.png"));
+        assert_eq!(book.guess_mime_type("OEBPS/images/diagram.svg"), "image/svg+xml");
+        assert_eq!(guess_mime_type_for_path("font.WOFF2"), "font/woff2");
+        assert_eq!(guess_mime_type_for_path("track.mp3"), "audio/mpeg");
+        assert_eq!(guess_mime_type_for_path("clip.webm"), "video/webm");
+        assert_eq!(guess_mime_type_for_path("unknown.xyz"), "application/octet-stream");
+
+        let opts = RenderChapterOptions {
+            theme_css: Some("body { font-size: 18px; }".to_owned()),
+            csp: Some("default-src 'none'; img-src data:;".to_owned()),
+        };
+        let rendered = book.render_chapter(0, &opts).expect("render ch1");
+        assert!(rendered.html.contains("default-src 'none'; img-src data:;"));
+        assert!(rendered.html.contains("font-size: 18px;"));
+
+        // Nested assets resolved (stylesheet + fig1 + fig2 + diagram.svg) without infinite CSS loop
+        assert!(rendered.resolved_assets.contains(&"OEBPS/styles/main.css".to_owned()));
+        assert!(rendered.resolved_assets.contains(&"OEBPS/images/fig1.png".to_owned()));
+        assert!(rendered.resolved_assets.contains(&"OEBPS/images/fig2.png".to_owned()));
+        assert!(rendered.resolved_assets.contains(&"OEBPS/images/diagram.svg".to_owned()));
+        assert!(rendered.html.contains("data:image/svg+xml;base64,"));
+
+        // Links rewritten properly
+        assert!(rendered.html.contains("href=\"#note-1\""));
+        assert!(rendered.html.contains("data-zinc-epub-href=\"OEBPS/text/ch1.xhtml\""));
+        assert!(rendered.html.contains("data-zinc-epub-fragment=\"note-1\""));
+        assert!(rendered.html.contains("href=\"https://example.org/ref\" target=\"_blank\" rel=\"noopener noreferrer\""));
+        assert!(rendered.html.contains("data-zinc-epub-href=\"OEBPS/text/ch2.xhtml\""));
+        assert!(rendered.html.contains("Safe body paragraph."));
+
+        // Traversal links/images and all XSS vectors stripped
+        for forbidden in [
+            "<iframe",
+            "<object",
+            "<embed",
+            "<applet",
+            "<base",
+            "http-equiv=\"refresh\"",
+            "set-cookie",
+            "default-src *",
+            "onload=",
+            "javascript:",
+            "vbscript:",
+            "expression(",
+            "-moz-binding",
+            "behavior:",
+            "etc/passwd",
+            "drop me",
+        ] {
+            assert!(
+                !rendered.html.to_ascii_lowercase().contains(forbidden),
+                "forbidden {forbidden:?} survived render_chapter:\n{}",
+                rendered.html
+            );
+        }
+
+        // Chapter without <html>/<head> still gets strict CSP and base stylesheet wrapper
+        let ch2_rendered = book
+            .render_chapter(1, &RenderChapterOptions::default())
+            .expect("render bodyless ch2");
+        assert!(ch2_rendered.html.contains(EPUB_CHAPTER_CSP));
+        assert!(ch2_rendered.html.contains("Bodyless chapter 2"));
+    }
+
+    #[test]
+    fn epub_sanitize_chapter_body_extracts_body_rewrites_refs_and_resolves_fallback_titles() {
+        let opf = br#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Body Sanitize</dc:title></metadata>
+  <manifest>
+    <item id="c1" href="text/c1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="text/c2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c3" href="text/c3.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/></spine>
+</package>"#;
+
+        let c1 = br##"<html><head><title>Head Title</title></head><body>
+  <h1>  Heading &amp; One  </h1>
+  <script>alert(1)</script>
+  <a href="c2.xhtml#part2" onclick="x()">Go C2</a>
+  <a href="https://example.com">Ext</a>
+  <a href="#local">Local</a>
+  <a href="javascript:alert(2)">Bad</a>
+  <img src="../img/pic.png" srcset="../img/pic.png 1x, javascript:alert(3) 2x"/>
+  <div style="background: url('../img/bg.png'); width: expression(1)">Box</div>
+  <span id="self" />
+</body></html>"##;
+        let c2 = b"<html><head><title>Only Head Title</title></head><body><h2>Subheading Two</h2><p>Text</p></body></html>";
+        let c3 = b"<p>Fragment without body tag</p>";
+
+        let mut book = parse_epub(build_zip(&[
+            TestZipEntry::stored("META-INF/container.xml", &container_for("OEBPS/content.opf")),
+            TestZipEntry::deflated("OEBPS/content.opf", opf),
+            TestZipEntry::deflated("OEBPS/text/c1.xhtml", c1),
+            TestZipEntry::deflated("OEBPS/text/c2.xhtml", c2),
+            TestZipEntry::deflated("OEBPS/text/c3.xhtml", c3),
+        ]))
+        .expect("parse epub");
+
+        // Clear synthesized spine titles to exercise h1 -> h2 -> title -> Chapter N fallback chain
+        for item in &mut book.spine {
+            item.title = None;
+        }
+
+        let b1 = book
+            .sanitize_chapter_body(0, |path, frag, is_anchor| {
+                let kind = if is_anchor { "nav" } else { "asset" };
+                Some(match frag {
+                    Some(f) => format!("/{kind}/{path}#{f}"),
+                    None => format!("/{kind}/{path}"),
+                })
+            })
+            .expect("sanitize c1");
+        assert_eq!(b1.title, "Heading & One");
+        assert!(!b1.body_html.contains("<head"));
+        assert!(!b1.body_html.contains("<body"));
+        assert!(!b1.body_html.contains("<script"));
+        assert!(!b1.body_html.contains("onclick"));
+        assert!(!b1.body_html.contains("javascript:"));
+        assert!(!b1.body_html.contains("expression("));
+        assert!(b1.body_html.contains("href=\"/nav/OEBPS/text/c2.xhtml#part2\""));
+        assert!(b1.body_html.contains("href=\"https://example.com\" target=\"_blank\" rel=\"noopener noreferrer\""));
+        assert!(b1.body_html.contains("href=\"#local\""));
+        assert!(b1.body_html.contains("src=\"/asset/OEBPS/img/pic.png\""));
+        assert!(b1.body_html.contains("srcset=\"/asset/OEBPS/img/pic.png 1x\""));
+        assert!(b1.body_html.contains("url(&quot;/asset/OEBPS/img/bg.png&quot;)"));
+        assert!(b1.body_html.contains("<span id=\"self\"></span>"));
+
+        let b2 = book.sanitize_chapter_body(1, |_, _, _| None).expect("sanitize c2");
+        assert_eq!(b2.title, "Subheading Two");
+
+        let b3 = book.sanitize_chapter_body(2, |_, _, _| None).expect("sanitize c3");
+        assert_eq!(b3.title, "Chapter 3");
+        assert!(b3.body_html.contains("Fragment without body tag"));
+    }
+}

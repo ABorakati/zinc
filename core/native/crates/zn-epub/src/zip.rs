@@ -824,4 +824,353 @@ pub(crate) mod test_zip {
 
         out
     }
+
+    pub(crate) struct RawZipEntry<'a> {
+        pub name: &'a [u8],
+        pub payload: &'a [u8],
+        pub uncompressed_size: u32,
+        pub crc32: u32,
+        pub method: u16,
+        pub flags: u16,
+    }
+
+    pub(crate) fn build_raw_zip(entries: &[RawZipEntry<'_>], comment: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+
+        for entry in entries {
+            let local_offset = out.len() as u32;
+            let compressed_size = entry.payload.len() as u32;
+
+            // Local file header
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&entry.flags.to_le_bytes());
+            out.extend_from_slice(&entry.method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&entry.crc32.to_le_bytes());
+            out.extend_from_slice(&compressed_size.to_le_bytes());
+            out.extend_from_slice(&entry.uncompressed_size.to_le_bytes());
+            out.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(entry.name);
+            out.extend_from_slice(entry.payload);
+
+            // Central Directory header
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&entry.flags.to_le_bytes());
+            cd.extend_from_slice(&entry.method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&entry.crc32.to_le_bytes());
+            cd.extend_from_slice(&compressed_size.to_le_bytes());
+            cd.extend_from_slice(&entry.uncompressed_size.to_le_bytes());
+            cd.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(entry.name);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        out.extend_from_slice(comment);
+
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_zip::{RawZipEntry, TestZipEntry, build_raw_zip, build_zip};
+    use super::*;
+
+    #[test]
+    fn malformed_and_truncated_zip_archives_are_rejected() {
+        // Empty and too-small inputs
+        assert!(matches!(ZipArchive::from_bytes(Vec::new()), Err(EpubError::Zip(_))));
+        assert!(matches!(ZipArchive::from_bytes(vec![0x50, 0x4b, 0x03, 0x04]), Err(EpubError::Zip(_))));
+
+        // Random non-ZIP bytes >= 22 bytes (no EOCD)
+        assert!(matches!(
+            ZipArchive::from_bytes(vec![0x42; 64]),
+            Err(EpubError::Zip(msg)) if msg.contains("End of Central Directory")
+        ));
+
+        // Central Directory extending past archive EOF
+        let mut bad_cd_bounds = vec![0u8; 22];
+        bad_cd_bounds[0..4].copy_from_slice(&EOCD_SIGNATURE.to_le_bytes());
+        bad_cd_bounds[10..12].copy_from_slice(&1u16.to_le_bytes()); // 1 entry
+        bad_cd_bounds[12..16].copy_from_slice(&100u32.to_le_bytes()); // cd_size = 100
+        bad_cd_bounds[16..20].copy_from_slice(&10u32.to_le_bytes()); // cd_offset = 10 -> end 110 > 22
+        assert!(matches!(
+            ZipArchive::from_bytes(bad_cd_bounds),
+            Err(EpubError::Zip(msg)) if msg.contains("past end")
+        ));
+
+        // Truncated Central Directory entry (< 46 bytes)
+        let mut trunc_cd = vec![0u8; 10 + 22];
+        trunc_cd[10..14].copy_from_slice(&EOCD_SIGNATURE.to_le_bytes());
+        trunc_cd[20..22].copy_from_slice(&1u16.to_le_bytes());
+        trunc_cd[22..26].copy_from_slice(&10u32.to_le_bytes()); // cd_size = 10 (< 46)
+        trunc_cd[26..30].copy_from_slice(&0u32.to_le_bytes()); // cd_offset = 0
+        assert!(matches!(
+            ZipArchive::from_bytes(trunc_cd),
+            Err(EpubError::Zip(msg)) if msg.contains("Truncated Central Directory")
+        ));
+
+        // Invalid Central Directory signature
+        let mut bad_cd_sig = build_zip(&[TestZipEntry::stored("a.txt", b"ok")]);
+        let cd_pos = bad_cd_sig.windows(4).position(|w| w == CD_HEADER_SIGNATURE.to_le_bytes()).unwrap();
+        bad_cd_sig[cd_pos] ^= 0xff;
+        assert!(matches!(
+            ZipArchive::from_bytes(bad_cd_sig),
+            Err(EpubError::Zip(msg)) if msg.contains("Central Directory signature")
+        ));
+
+        // Invalid Local File Header signature
+        let mut bad_lfh_sig = build_zip(&[TestZipEntry::stored("a.txt", b"ok")]);
+        bad_lfh_sig[0] ^= 0xff;
+        let archive = ZipArchive::from_bytes(bad_lfh_sig).expect("CD still valid");
+        assert!(matches!(
+            archive.read_bytes("a.txt"),
+            Err(EpubError::Zip(msg)) if msg.contains("local file header signature")
+        ));
+    }
+
+    #[test]
+    fn zip_reads_archive_with_eocd_comment_and_case_insensitive_lookup() {
+        let data = b"hello zip comment";
+        let raw = build_raw_zip(
+            &[RawZipEntry {
+                name: b"OEBPS/Text/Chapter1.XHTML",
+                payload: data,
+                uncompressed_size: data.len() as u32,
+                crc32: crc32fast::hash(data),
+                method: METHOD_STORE,
+                flags: FLAG_UTF8,
+            }],
+            b"Archive comment with trailing bytes!",
+        );
+
+        let archive = ZipArchive::from_bytes(raw).expect("open zip with EOCD comment");
+        assert_eq!(archive.limits(), ZipLimits::default());
+        assert_eq!(archive.entries().len(), 1);
+        let info = archive.entry_info("OEBPS/Text/Chapter1.XHTML").expect("entry info");
+        assert_eq!(info.uncompressed_size, data.len() as u64);
+        assert!(!info.is_directory);
+
+        // Exact and case-insensitive resolution
+        assert_eq!(
+            archive.resolve_case_insensitive("OEBPS/Text/Chapter1.XHTML").unwrap(),
+            Some("OEBPS/Text/Chapter1.XHTML")
+        );
+        assert_eq!(
+            archive.resolve_case_insensitive("oebps/text/chapter1.xhtml").unwrap(),
+            Some("OEBPS/Text/Chapter1.XHTML")
+        );
+        assert_eq!(
+            archive.read_text_case_insensitive("oebps/text/chapter1.xhtml").unwrap(),
+            "hello zip comment"
+        );
+
+        // Missing entry -> NotFound
+        assert!(matches!(
+            archive.read_bytes("OEBPS/missing.xhtml"),
+            Err(EpubError::NotFound(_))
+        ));
+        assert!(matches!(
+            archive.read_bytes_case_insensitive("OEBPS/missing.xhtml"),
+            Err(EpubError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn zip_rejects_encrypted_unsupported_method_corrupt_deflate_and_size_mismatch() {
+        let payload = b"secret";
+        let crc = crc32fast::hash(payload);
+
+        // Encrypted entry (FLAG_ENCRYPTED)
+        let enc_zip = build_raw_zip(
+            &[RawZipEntry {
+                name: b"secret.txt",
+                payload,
+                uncompressed_size: payload.len() as u32,
+                crc32: crc,
+                method: METHOD_STORE,
+                flags: FLAG_ENCRYPTED | FLAG_UTF8,
+            }],
+            b"",
+        );
+        let enc_archive = ZipArchive::from_bytes(enc_zip).unwrap();
+        assert!(matches!(
+            enc_archive.read_bytes("secret.txt"),
+            Err(EpubError::Zip(msg)) if msg.contains("Encrypted")
+        ));
+
+        // Unsupported compression method (e.g. 12 = BZIP2)
+        let bzip_zip = build_raw_zip(
+            &[RawZipEntry {
+                name: b"bzip.txt",
+                payload,
+                uncompressed_size: payload.len() as u32,
+                crc32: crc,
+                method: 12,
+                flags: FLAG_UTF8,
+            }],
+            b"",
+        );
+        let bzip_archive = ZipArchive::from_bytes(bzip_zip).unwrap();
+        assert!(matches!(
+            bzip_archive.read_bytes("bzip.txt"),
+            Err(EpubError::Zip(msg)) if msg.contains("Unsupported ZIP compression method")
+        ));
+
+        // Corrupt deflate bitstream
+        let bad_deflate_zip = build_raw_zip(
+            &[RawZipEntry {
+                name: b"corrupt.txt",
+                payload: &[0xff, 0xff, 0xff, 0xff],
+                uncompressed_size: 16,
+                crc32: 1,
+                method: METHOD_DEFLATE,
+                flags: FLAG_UTF8,
+            }],
+            b"",
+        );
+        let bad_deflate = ZipArchive::from_bytes(bad_deflate_zip).unwrap();
+        assert!(matches!(
+            bad_deflate.read_bytes("corrupt.txt"),
+            Err(EpubError::Zip(msg)) if msg.contains("decompress")
+        ));
+
+        // Uncompressed size mismatch (declared 100 bytes, actual 5 bytes)
+        let mismatch_zip = build_zip(&[TestZipEntry {
+            name: "short.txt",
+            data: b"hello",
+            deflate: true,
+            forged_uncompressed_size: Some(100),
+            forged_crc32: None,
+        }]);
+        let mismatch_archive = ZipArchive::from_bytes(mismatch_zip).unwrap();
+        assert!(matches!(
+            mismatch_archive.read_bytes("short.txt"),
+            Err(EpubError::Zip(msg)) if msg.contains("Uncompressed size mismatch")
+        ));
+    }
+
+    #[test]
+    fn zip_directory_entries_and_non_utf8_names_are_handled_safely() {
+        // Normal directory entry is indexed with is_directory=true and cannot be read as bytes.
+        let dir_zip = build_zip(&[
+            TestZipEntry::stored("OEBPS/", b""),
+            TestZipEntry::stored("OEBPS/file.txt", b"ok"),
+        ]);
+        let archive = ZipArchive::from_bytes(dir_zip).unwrap();
+        assert!(archive.entry_info("OEBPS").unwrap().is_directory);
+        assert!(matches!(
+            archive.read_bytes("OEBPS"),
+            Err(EpubError::Zip(msg)) if msg.contains("directory")
+        ));
+
+        // Unsafe root directory entry `/` or `../` rejected on open.
+        let evil_dir = build_zip(&[TestZipEntry::stored("/", b"")]);
+        assert!(matches!(ZipArchive::from_bytes(evil_dir), Err(EpubError::ZipPath(_))));
+        let evil_dir_rel = build_zip(&[TestZipEntry::stored("../", b"")]);
+        assert!(matches!(ZipArchive::from_bytes(evil_dir_rel), Err(EpubError::ZipPath(_))));
+
+        // Non-UTF-8 Latin-1 filename when FLAG_UTF8 is unset (`caf\xe9.txt` -> `café.txt`).
+        let payload = b"bonjour";
+        let latin1_zip = build_raw_zip(
+            &[RawZipEntry {
+                name: b"caf\xe9.txt",
+                payload,
+                uncompressed_size: payload.len() as u32,
+                crc32: crc32fast::hash(payload),
+                method: METHOD_STORE,
+                flags: 0,
+            }],
+            b"",
+        );
+        let latin1_archive = ZipArchive::from_bytes(latin1_zip).unwrap();
+        assert!(latin1_archive.has("café.txt"));
+        assert_eq!(latin1_archive.read_text("café.txt").unwrap(), "bonjour");
+    }
+
+    #[test]
+    fn zip_limits_enforce_max_entries_and_max_total_uncompressed_bytes() {
+        let three_entries = build_zip(&[
+            TestZipEntry::stored("a.txt", &[b'a'; 100]),
+            TestZipEntry::stored("b.txt", &[b'b'; 100]),
+            TestZipEntry::stored("c.txt", &[b'c'; 100]),
+        ]);
+
+        // max_entries exceeded
+        let err = ZipArchive::from_bytes_with_limits(
+            three_entries.clone(),
+            ZipLimits {
+                max_entry_bytes: 1024,
+                max_total_uncompressed_bytes: 4096,
+                max_entries: 2,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, EpubError::ZipBomb(msg) if msg.contains("entries")));
+
+        // max_total_uncompressed_bytes exceeded across multiple small entries
+        let err = ZipArchive::from_bytes_with_limits(
+            three_entries,
+            ZipLimits {
+                max_entry_bytes: 150,
+                max_total_uncompressed_bytes: 250,
+                max_entries: 10,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, EpubError::ZipBomb(msg) if msg.contains("Total ZIP")));
+    }
+
+    #[test]
+    fn resolve_zip_relative_path_handles_edge_cases() {
+        assert_eq!(
+            resolve_zip_relative_path("", "OEBPS/text/ch1.xhtml").unwrap(),
+            "OEBPS/text/ch1.xhtml"
+        );
+        assert_eq!(
+            resolve_zip_relative_path("OEBPS/text/ch1.xhtml", "./ch2.xhtml").unwrap(),
+            "OEBPS/text/ch2.xhtml"
+        );
+        assert!(matches!(
+            resolve_zip_relative_path("OEBPS/text/ch1.xhtml", ""),
+            Err(EpubError::ZipPath(_))
+        ));
+        assert!(matches!(
+            resolve_zip_relative_path("OEBPS/text/ch1.xhtml", "img\0.png"),
+            Err(EpubError::ZipPath(_))
+        ));
+        assert!(matches!(
+            resolve_zip_relative_path("OEBPS/ch1.xhtml", "/"),
+            Err(EpubError::ZipPath(_))
+        ));
+        assert!(matches!(
+            resolve_zip_relative_path("ch1.xhtml", "."),
+            Err(EpubError::ZipPath(_))
+        ));
+    }
 }
