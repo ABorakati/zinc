@@ -1,9 +1,12 @@
 #!/bin/sh
-# Checks the commit message against CONTRIBUTING.md, "Commit messages" (scripts/commit-lint.ts).
-# Turn it on in a clone with:  git config core.hooksPath .githooks
-# Skip it once with:           git commit --no-verify
+# Local commit-msg hook: validates commit messages with scripts/commit-lint.ts.
+# Enable once per clone: git config core.hooksPath .githooks
+set -eu
+
 if ! command -v bun >/dev/null 2>&1; then
-	echo "commit-msg: bun is not on PATH; the commit message was not checked" >&2
+	printf '%s\n' "commit-msg: bun not found on PATH; skipping Conventional Commits check" >&2
 	exit 0
 fi
-exec bun "$(git rev-parse --show-toplevel)/scripts/commit-lint.ts" --file "$1"
+
+repo_root="$(git rev-parse --show-toplevel)"
+exec bun "$repo_root/scripts/commit-lint.ts" --file "$1"

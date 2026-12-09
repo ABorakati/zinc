@@ -20,9 +20,6 @@ gpui-ui/native/pdf/vendor/**    linguist-vendored
 # Bundled fonts
 gpui-ui/assets/fonts/**         linguist-vendored
 
-# Vendored citeproc-js (CommonJS build, CPAL/AGPL licensed upstream)
-gpui-rs/assets/vendor/**        linguist-vendored
-
 # Test fixtures (CSL styles, locale XML)
 core/test/**/fixtures/**        linguist-vendored
 gpui-rs/crates/zn-cite-runtime/tests/fixtures/** linguist-vendored
@@ -48,7 +45,7 @@ Cargo.lock                      linguist-generated
 # Shipped end-user page, not source
 gpui-ui/installer/connector-howto.html   linguist-documentation
 
-# Git runs hooks with sh, which fails on CRLF line ends: keep them LF on every OS (core.autocrlf on Windows included)
+# Shell scripts and hooks must keep LF line endings across all platforms
 .githooks/*                     text eol=lf
 scripts/zinc-vendor.sh          text eol=lf
 

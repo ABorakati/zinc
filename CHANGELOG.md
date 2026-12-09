@@ -1,11 +1,8 @@
 # Changelog
 
-All notable changes to Zinc are recorded in this file. Add an entry under [Unreleased] with your change; at a release, that section
-becomes the new version's.
+Notable user-facing changes to Zinc are tracked here under `## [Unreleased]` and promoted into a versioned heading on release.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Zinc follows
-[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions 0.1.0 to 0.1.2 were released as Zotero Next. The entries for
-0.1.0 to 0.2.5 are the GitHub release notes of those versions, without their install instructions.
+Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html) (originally introduced to Zinc by Andrea Alberti). Releases `0.1.0` through `0.1.2` shipped under the name Zotero Next; notes for `0.1.0`–`0.2.5` are preserved from their GitHub Releases (minus installation instructions).
 
 ## [Unreleased]
 
@@ -279,8 +276,8 @@ Fixes the packaged plugin startup crash, Word citation search on older Windows S
 
 ### Fixed
 
-- **"System" appearance follows macOS:** with Settings > Appearance on System, Zinc showed the dark theme on macOS whatever the system setting. It now follows the system's light or dark mode, and switches when you change it.
-- **"System" appearance follows Linux:** with Settings > Appearance on System, Zinc showed the dark theme on Linux whatever the system setting. It now follows the light or dark style set in GNOME or KDE (read from the desktop portal), and switches when you change it.
+- **macOS system appearance tracking:** when Settings > Appearance is set to System on macOS, the app now tracks the OS light/dark preference and live theme switches (originally contributed by Andrea Alberti).
+- **Linux system appearance tracking:** when Settings > Appearance is set to System on Linux, the app now tracks the desktop portal `color-scheme` preference in GNOME/KDE (originally contributed by Andrea Alberti).
 - **Packaged app crashed on startup with plugins enabled:** enabling WASM plugins in Settings caused packaged builds on macOS and Windows to exit immediately with an `ENOENT` error scanning `/$bunfs/root/plugin-host/src/imports` (#2, #4). Plugin handlers are now bundled statically, packaged `zhw` signing/lookup is hardened, and plugin startup failures disable plugins cleanly instead of crashing the app.
 - **Word citation search by author or title failed on older Windows SQLite builds:** on Windows builds where `winsqlite3.dll` lacks FTS5, searching by author or title in the Word add-in failed with `no such module: fts5` (#3). The add-in now detects missing FTS5 and falls back to a ranked search across titles, all authors (including co-authors), publication, abstract, DOI, and tags.
 - **PDF reader crashed when jumping from bibliography to in-text citation:** rapid page jumps could upload a tile to an image element that had already unmounted (`Unknown element id`, #1). Image pixel uploads now guard against mount/unmount races cleanly.
