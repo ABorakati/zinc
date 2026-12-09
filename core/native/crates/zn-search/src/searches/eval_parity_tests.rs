@@ -1,114 +1,212 @@
-// Ported from core/test/zotero-compat/search.test.ts (the cases Rust had no assertion for).
-// Included at the end of `eval::tests`, so it reuses `insert_item`, `run_eval`, `cond` and the imports there.
-// The `test.todo` cases of the TS file (accent folding, isEmpty, nested groups, relative dates, ligatures, ...)
-// are known gaps in both implementations and stay unported.
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
-fn compat_add(db: &RusqliteBackend, key: &str, mut data: Value) {
-    data["key"] = json!(key);
-    if data.get("itemType").is_none() {
-        data["itemType"] = json!("journalArticle");
-    }
-    insert_item(db, data, None, 0);
-}
-
-fn compat_fixture() -> RusqliteBackend {
+#[test]
+fn collection_filter_respects_tree_boundaries_and_negation() {
     let db = RusqliteBackend::open_library(":memory:").unwrap();
-    compat_add(&db, "ZC000001", json!({ "title": "T1", "publicationTitle": "Review of Finance" }));
-    compat_add(&db, "ZC000002", json!({ "title": "zdia\u{398}\u{395}\u{39c}\u{391}" })); // greek capitals
-    compat_add(&db, "ZC000003", json!({ "title": "zdia\u{304c}\u{3093}" })); // kana, voiced
-    compat_add(&db, "ZC000004", json!({ "itemType": "patent", "title": "P1", "filingDate": "2019-06-08" }));
-    compat_add(&db, "ZC000005", json!({ "itemType": "patent", "title": "P2", "filingDate": "2021-01-15" }));
-    compat_add(&db, "ZC000006", json!({ "itemType": "patent", "title": "P3", "filingDate": "Foo" }));
-    compat_add(&db, "ZC000007", json!({ "itemType": "audioRecording", "title": "A1", "label": "Some Label" }));
-    compat_add(&db, "ZC000008", json!({ "itemType": "book", "title": "B1", "publisher": "Some Label" }));
-    compat_add(&db, "ZC000009", json!({ "title": "In collection" }));
-    compat_add(&db, "ZC000010", json!({ "title": "In subcollection" }));
-    compat_add(&db, "ZC000011", json!({ "title": "Not in a collection" }));
-    db.execute("INSERT INTO collections(key, name) VALUES('COLLAAA1', 'Parent')", &[]).unwrap();
-    db.execute(
-        "INSERT INTO collections(key, name, parent_key) VALUES('COLLAAA2', 'Child', 'COLLAAA1')",
-        &[],
-    )
-    .unwrap();
-    db.execute("INSERT INTO collections(key, name) VALUES('COLLAAA3', 'Empty')", &[]).unwrap();
-    db.execute("INSERT INTO collection_items VALUES('COLLAAA1', 'ZC000009')", &[]).unwrap();
-    db.execute("INSERT INTO collection_items VALUES('COLLAAA2', 'ZC000010')", &[]).unwrap();
-    rebuild_search_index(&db).unwrap();
-    db
-}
+    for key in ["GLASS271", "GLASS272", "GLASS273"] {
+        insert_item(
+            &db,
+            json!({"key": key, "itemType": "report", "title": "Opaline rain ledger"}),
+            None,
+            0,
+        );
+    }
+    db.execute_batch("
+        INSERT INTO collections(key, name) VALUES ('OBSERV21', 'Observatory'), ('VACANT29', 'Unsorted cabinet');
+        INSERT INTO collections(key, name, parent_key) VALUES ('CABINET7', 'Field logs', 'OBSERV21');
+        INSERT INTO collection_items(collection_key, item_key) VALUES ('OBSERV21', 'GLASS271'), ('CABINET7', 'GLASS272');
+    ").unwrap();
 
-fn zc(nums: &[u32]) -> Vec<String> {
-    let mut v: Vec<String> = nums.iter().map(|n| format!("ZC{n:06}")).collect();
-    v.sort();
-    v
-}
-
-#[test]
-fn compat_collection_conditions_empty_recursive_and_unknown() {
-    let db = compat_fixture();
-    let recursive = SearchOptions { search_subcollections: true, ..DEFAULT_OPTIONS };
-    assert_eq!(run_eval(&db, vec![cond("collection", Operator::Is, "COLLAAA1")], DEFAULT_OPTIONS), zc(&[9]));
-    // a collection with no items matches nothing
-    assert!(run_eval(&db, vec![cond("collection", Operator::Is, "COLLAAA3")], DEFAULT_OPTIONS).is_empty());
-    // recursive mode includes the sub-collection's items
-    assert_eq!(run_eval(&db, vec![cond("collection", Operator::Is, "COLLAAA1")], recursive), zc(&[9, 10]));
-    // a collection that does not exist matches nothing, also in recursive mode
-    assert!(run_eval(&db, vec![cond("collection", Operator::Is, "NOSUCHKY")], recursive).is_empty());
-    // isNot keeps the loose item and the sub-collection item
-    let not_in = run_eval(&db, vec![cond("collection", Operator::IsNot, "COLLAAA1")], DEFAULT_OPTIONS);
-    assert!(!not_in.contains(&"ZC000009".to_owned()));
-    assert!(not_in.contains(&"ZC000011".to_owned()));
-    assert!(not_in.contains(&"ZC000010".to_owned()));
+    let recursive = SearchOptions {
+        search_subcollections: true,
+        ..DEFAULT_OPTIONS
+    };
+    for (operator, collection, options, expected) in [
+        (Operator::Is, "OBSERV21", DEFAULT_OPTIONS, &["GLASS271"][..]),
+        (
+            Operator::Is,
+            "OBSERV21",
+            recursive,
+            &["GLASS271", "GLASS272"],
+        ),
+        (Operator::Is, "VACANT29", DEFAULT_OPTIONS, &[]),
+        (Operator::Is, "MISSING4", recursive, &[]),
+        (
+            Operator::IsNot,
+            "OBSERV21",
+            DEFAULT_OPTIONS,
+            &["GLASS272", "GLASS273"],
+        ),
+        (Operator::IsNot, "OBSERV21", recursive, &["GLASS273"]),
+    ] {
+        assert_eq!(
+            run_eval(&db, vec![cond("collection", operator, collection)], options),
+            expected
+        );
+    }
 }
 
 #[test]
-fn compat_date_type_fields_resolve_as_dates_and_text_fields_do_not() {
-    for f in ["date", "dateDecided", "originalDate", "priorityDate", "filingDate"] {
-        let kind = resolve_field(f).unwrap().kind;
-        assert!(matches!(kind, FieldKind::Date | FieldKind::Datetime), "{f} resolved as {kind:?}");
+fn date_fields_offer_calendar_and_text_operators() {
+    for field in [
+        "date",
+        "dateDecided",
+        "originalDate",
+        "priorityDate",
+        "filingDate",
+    ] {
+        assert!(
+            matches!(
+                resolve_field(field).unwrap().kind,
+                FieldKind::Date | FieldKind::Datetime
+            ),
+            "{field}"
+        );
+        assert!(
+            operators_for(field).unwrap().contains(&Operator::IsBefore),
+            "{field}"
+        );
     }
     assert_eq!(resolve_field("title").unwrap().kind, FieldKind::Text);
+    assert!(
+        !operators_for("title")
+            .unwrap()
+            .contains(&Operator::IsBefore)
+    );
+
+    let db = RusqliteBackend::open_library(":memory:").unwrap();
+    for (key, date) in [
+        ("GIZMO531", "2031-08-14"),
+        ("GIZMO532", "2033-02-26"),
+        ("GIZMO533", "pending examination"),
+        ("GIZMO534", "2032-01-01"),
+    ] {
+        insert_item(
+            &db,
+            json!({
+                "key": key, "itemType": "patent", "title": "Ceramic Moth Gauge", "filingDate": date
+            }),
+            None,
+            0,
+        );
+    }
+    rebuild_search_index(&db).unwrap();
+    for (op, value, expected) in [
+        (Operator::IsBefore, "2032-01-01", &["GIZMO531"][..]),
+        (Operator::IsAfter, "2032-01-01", &["GIZMO532"]),
+        (Operator::Contains, "2033", &["GIZMO532"]),
+        (Operator::Contains, "examination", &["GIZMO533"]),
+    ] {
+        assert_eq!(
+            run_eval(&db, vec![cond("filingDate", op, value)], DEFAULT_OPTIONS),
+            expected
+        );
+    }
 }
 
 #[test]
-fn compat_date_type_item_field_compares_dates_and_still_accepts_text_operators() {
-    let db = compat_fixture();
-    let before = run_eval(&db, vec![cond("filingDate", Operator::IsBefore, "2020")], DEFAULT_OPTIONS);
-    assert!(before.contains(&"ZC000004".to_owned()));
-    assert!(!before.contains(&"ZC000005".to_owned()));
-    assert!(!before.contains(&"ZC000006".to_owned()), "an unparseable stored date never compares as earlier");
-    // a text operator, as in an existing saved search
-    let contains = run_eval(&db, vec![cond("filingDate", Operator::Contains, "2021")], DEFAULT_OPTIONS);
-    assert!(contains.contains(&"ZC000005".to_owned()));
-    assert!(!contains.contains(&"ZC000004".to_owned()));
+fn base_field_search_includes_direct_and_type_specific_publishers() {
+    let db = RusqliteBackend::open_library(":memory:").unwrap();
+    for data in [
+        json!({"key": "MICA4018", "itemType": "audioRecording", "title": "Copper Wing Duet", "label": "Lumen Weir Press"}),
+        json!({"key": "MICA4028", "itemType": "book", "title": "Weir Dispatches", "publisher": "Lumen Weir Press"}),
+        json!({"key": "MICA4038", "itemType": "book", "title": "Manual of Gel Lamps", "publisher": "Cinnabar Dock Press"}),
+    ] {
+        insert_item(&db, data, None, 0);
+    }
+    rebuild_search_index(&db).unwrap();
+
+    for (field, expected) in [
+        ("publisher", &["MICA4018", "MICA4028"][..]),
+        ("label", &["MICA4018"]),
+    ] {
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond(field, Operator::Is, "Lumen Weir Press")],
+                DEFAULT_OPTIONS
+            ),
+            expected
+        );
+    }
 }
 
 #[test]
-fn compat_base_field_matches_through_the_type_specific_field() {
-    // audioRecording.label maps onto the base field publisher; book has publisher itself
-    let db = compat_fixture();
-    assert_eq!(
-        run_eval(&db, vec![cond("publisher", Operator::Is, "Some Label")], DEFAULT_OPTIONS),
-        zc(&[7, 8])
-    );
-    // the type-specific name finds the same audio item
-    assert_eq!(
-        run_eval(&db, vec![cond("label", Operator::Is, "Some Label")], DEFAULT_OPTIONS),
-        zc(&[7])
-    );
+fn title_matching_keeps_non_ascii_text_and_distinguishes_kana_voicing() {
+    let db = RusqliteBackend::open_library(":memory:").unwrap();
+    for (key, title) in [
+        ("AURAL561", "Signal ΚΥΜΑ on the Sable Wire"),
+        ("AURAL562", "Signal ばね on the Sable Wire"),
+        ("AURAL563", "Signal はね on the Sable Wire"),
+    ] {
+        insert_item(
+            &db,
+            json!({"key": key, "itemType": "journalArticle", "title": title}),
+            None,
+            0,
+        );
+    }
+    rebuild_search_index(&db).unwrap();
+    for (needle, key) in [
+        ("ΚΥΜΑ", "AURAL561"),
+        ("ばね", "AURAL562"),
+        ("はね", "AURAL563"),
+    ] {
+        assert_eq!(
+            run_eval(
+                &db,
+                vec![cond("title", Operator::Contains, needle)],
+                DEFAULT_OPTIONS
+            ),
+            [key]
+        );
+    }
 }
 
 #[test]
-fn compat_non_ascii_terms_match_in_stored_case_and_kana_voicing_is_distinct() {
-    let db = compat_fixture();
+fn boolean_tag_conditions_treat_wildcards_literally_and_include_untagged_items_when_negated() {
+    let db = RusqliteBackend::open_library(":memory:").unwrap();
+    for (key, title, tag) in [
+        ("KILN4811", "Porcelain tides", "kiln_7"),
+        ("KILN4812", "Porcelain currents", "kilnA7"),
+        ("KILN4813", "Garnet tides", "kiln_7"),
+        ("KILN4814", "Porcelain flares", ""),
+    ] {
+        let tags = if tag.is_empty() {
+            json!([])
+        } else {
+            json!([{"tag": tag}])
+        };
+        insert_item(
+            &db,
+            json!({"key": key, "itemType": "report", "title": title, "tags": tags}),
+            None,
+            0,
+        );
+    }
+    rebuild_search_index(&db).unwrap();
+    let conditions = vec![
+        cond("title", Operator::BeginsWith, "Porcelain"),
+        cond("tag", Operator::Contains, "kiln_"),
+    ];
+    let any = SearchOptions {
+        match_mode: MatchMode::Any,
+        ..DEFAULT_OPTIONS
+    };
     assert_eq!(
-        run_eval(&db, vec![cond("title", Operator::Contains, "zdia\u{398}\u{395}\u{39c}\u{391}")], DEFAULT_OPTIONS),
-        zc(&[2])
+        run_eval(&db, conditions.clone(), DEFAULT_OPTIONS),
+        ["KILN4811"]
     );
     assert_eq!(
-        run_eval(&db, vec![cond("title", Operator::Contains, "zdia\u{304c}\u{3093}")], DEFAULT_OPTIONS),
-        zc(&[3])
+        run_eval(&db, conditions, any),
+        ["KILN4811", "KILN4812", "KILN4813", "KILN4814"]
     );
-    // the unvoiced kana (U+304B) is a different letter
-    assert!(run_eval(&db, vec![cond("title", Operator::Contains, "zdia\u{304b}\u{3093}")], DEFAULT_OPTIONS).is_empty());
+    assert_eq!(
+        run_eval(
+            &db,
+            vec![cond("tag", Operator::DoesNotContain, "kiln_")],
+            DEFAULT_OPTIONS
+        ),
+        ["KILN4812", "KILN4814"]
+    );
 }

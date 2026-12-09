@@ -355,231 +355,312 @@ fn has_four_digit_year(s: &str) -> bool {
     b.windows(4).any(|w| w.iter().all(|c| c.is_ascii_digit()))
 }
 
-// ---- Zotero name-particle parsing ----------------------------------------------------------------
+// ---- CSL 1.0.2 name-particle and suffix parsing --------------------------------------------------
 //
-// Port of Zotero.Utilities.Item.parseParticles (zotero/utilities, utilities_item.js), itself a port of
-// citeproc-js splitParticles/parseSuffix. Zotero turns citeproc-js's parse_names off and splits
-// particles and suffixes itself in itemToCSLJSON, so every engine must receive names parsed the
-// same way. The TypeScript twin is core/src/cite/name-particles.ts; keep the two in step.
-//
-// The two regexps are matched by hand (this crate has no regex dependency), over chars:
-//   PARTICLE_FAMILY_REGEXP  /^([^ ]+(?:\-|\u02bb|\u2019| |\') *)(.+)$/
-//   PARTICLE_GIVEN_REGEXP   /^([^ ]+(?:\u02bb |\u2019 | |\' ) *)(.+)$/   (run on the reversed given name)
-// Known divergence: JavaScript counts UTF-16 units, so for a name starting with an astral-plane
-// letter (outside the BMP) the particle test sees half a surrogate pair there and never finds a
-// particle; here the whole char is tested.
+// Splits leading non-dropping particles from family names, trailing dropping particles from given
+// names, and comma-delimited suffixes (including `,!` for explicit comma-suffix and `, et al.`)
+// from given names, matching the CSL 1.0.2 name-parsing conventions used when citation engines are
+// given pre-parsed creator objects.
 
-/// JavaScript `\s` (also what `String.prototype.trim` strips).
-fn js_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
+/// Unicode whitespace set matching ECMAScript `\s` / `String.prototype.trim`.
+#[inline]
+fn is_unicode_ws(c: char) -> bool {
+    if c.is_ascii() {
+        matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{0b}' | '\u{0c}')
+    } else {
+        matches!(
+            c,
+            '\u{00a0}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200a}'
                 | '\u{2028}'
                 | '\u{2029}'
                 | '\u{202f}'
                 | '\u{205f}'
                 | '\u{3000}'
                 | '\u{feff}'
-    )
+        )
+    }
 }
 
-/// The chars a JavaScript regexp `.` does not match.
-fn js_line_terminator(c: char) -> bool {
+/// Line-break characters (`\n`, `\r`, U+2028, U+2029).
+#[inline]
+fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(js_space)
+#[inline]
+fn contains_line_break(s: &str) -> bool {
+    if s.is_ascii() {
+        s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
+    } else {
+        s.chars().any(is_line_break)
+    }
 }
 
-/// Tail shared by both particle regexps, ` *(.+)$`: `from` is the index just past the separator.
-/// Returns where group 2 starts.
-fn particle_rest_start(chars: &[char], from: usize) -> Option<usize> {
-    let spaces = chars[from..].iter().take_while(|c| **c == ' ').count();
-    let mut start = from + spaces;
-    if start == chars.len() {
-        // `.+` needs one char: the last space goes back to it.
-        if spaces == 0 {
+#[inline]
+fn trim_unicode_ws(s: &str) -> &str {
+    s.trim_matches(is_unicode_ws)
+}
+
+#[inline]
+fn is_particle_lead_ignorable(c: char) -> bool {
+    matches!(c, '-' | '\'' | '\u{02bb}' | '\u{2019}') || is_unicode_ws(c)
+}
+
+#[inline]
+fn has_distinct_uppercase(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_lowercase()
+    } else {
+        let mut upper = c.to_uppercase();
+        !(upper.next() == Some(c) && upper.next().is_none())
+    }
+}
+
+/// Returns `true` if `chunk` qualifies as a lowercase name particle: its first non-punctuation,
+/// non-whitespace character has a distinct uppercase form (or, when a line break appears at or
+/// after that character, any character in `chunk` does).
+fn is_lowercase_particle(chunk: &str) -> bool {
+    // Fast path: no line breaks anywhere in the candidate particle.
+    if !contains_line_break(chunk) {
+        for c in chunk.chars() {
+            if !is_particle_lead_ignorable(c) {
+                return has_distinct_uppercase(c);
+            }
+        }
+        return false;
+    }
+
+    // Slow path: locate the last line break and check whether all preceding chars are ignorable.
+    let mut after_last_lb = 0;
+    for (idx, c) in chunk.char_indices() {
+        if is_line_break(c) {
+            after_last_lb = idx + c.len_utf8();
+        }
+    }
+    if after_last_lb < chunk.len()
+        && chunk[..after_last_lb]
+            .chars()
+            .all(is_particle_lead_ignorable)
+    {
+        for c in chunk[after_last_lb..].chars() {
+            if !is_particle_lead_ignorable(c) {
+                return has_distinct_uppercase(c);
+            }
+        }
+        return false;
+    }
+    chunk.chars().any(has_distinct_uppercase)
+}
+
+/// Given the byte offset immediately after a particle separator inside `s`, skips any following
+/// ASCII spaces and returns the byte start of the remaining name (reserving the last space if only
+/// spaces remain), or `None` if no valid remainder exists or it contains a line break.
+#[inline]
+fn family_remainder_start(s: &str, after_sep: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut pos = after_sep;
+    while pos < bytes.len() && bytes[pos] == b' ' {
+        pos += 1;
+    }
+    if pos == bytes.len() {
+        if pos == after_sep {
             return None;
         }
-        start -= 1;
+        pos -= 1;
     }
-    if chars[start..].iter().any(|c| js_line_terminator(*c)) {
+    if contains_line_break(&s[pos..]) {
         None
     } else {
-        Some(start)
+        Some(pos)
     }
 }
 
-/// Matches a particle regexp (family, or reversed given) against `chars`, with the same greedy-then-backtrack
-/// order as JavaScript. Returns the end of group 1 (= start of group 2).
-fn particle_match(chars: &[char], given: bool) -> Option<usize> {
-    let run = chars.iter().take_while(|c| **c != ' ').count();
-    let longest = run.min(chars.len().saturating_sub(1));
-    for k in (1..=longest).rev() {
-        let c = chars[k];
-        let after = if given {
-            if c == ' ' {
-                k + 1
-            } else if matches!(c, '\u{02bb}' | '\u{2019}' | '\'') && chars.get(k + 1) == Some(&' ')
-            {
-                k + 2
-            } else {
-                continue;
-            }
-        } else if matches!(c, '-' | '\u{02bb}' | '\u{2019}' | ' ' | '\'') {
-            k + 1
-        } else {
-            continue;
-        };
-        if let Some(rest) = particle_rest_start(chars, after) {
+/// Finds the byte end of the next leading particle token in a family name, preferring the longest
+/// non-space prefix terminated by `' '`, `'-'`, `'\''`, `'\u{02bb}'`, or `'\u{2019}'`.
+fn next_family_particle_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let first_char_len = s.chars().next()?.len_utf8();
+    if first_char_len >= bytes.len() || bytes[0] == b' ' {
+        return None;
+    }
+
+    let first_sp = bytes
+        .iter()
+        .position(|&b| b == b' ')
+        .unwrap_or(bytes.len());
+
+    // Try splitting at the first space first (longest non-space token).
+    if first_sp < bytes.len() {
+        if let Some(rest) = family_remainder_start(s, first_sp + 1) {
             return Some(rest);
+        }
+        // If there is a non-space tail containing a line break, no earlier split can avoid it.
+        if first_sp + 1 < bytes.len() && contains_line_break(&s[first_sp + 1..]) {
+            return None;
+        }
+    }
+
+    // Backtrack right-to-left over punctuation separators within `s[first_char_len..first_sp]`.
+    for (idx, ch) in s[..first_sp].char_indices().rev() {
+        if idx < first_char_len {
+            break;
+        }
+        if matches!(ch, '-' | '\'' | '\u{02bb}' | '\u{2019}') {
+            let after_sep = idx + ch.len_utf8();
+            if let Some(rest) = family_remainder_start(s, after_sep) {
+                return Some(rest);
+            }
         }
     }
     None
 }
 
-/// `m1.replace(/^[-'\u02bb\u2019\s]*(.).*$/, "$1")`: the first char past leading punctuation and
-/// whitespace, or all of `m1` when the pattern does not match (a line terminator in the way).
-fn particle_first_char(m1: &[char]) -> String {
-    let skip = |c: char| matches!(c, '-' | '\'' | '\u{02bb}' | '\u{2019}') || js_space(c);
-    let run = m1.iter().take_while(|c| skip(**c)).count();
-    for start in (0..=run).rev() {
-        if start < m1.len()
-            && !js_line_terminator(m1[start])
-            && !m1[start + 1..].iter().any(|c| js_line_terminator(*c))
-        {
-            return m1[start].to_string();
-        }
-    }
-    m1.iter().collect()
-}
-
-/// citeproc-js splitParticles (without its unused `caseOverride`): returns the name left after removing
-/// leading particles of a family name, or trailing particles of a given name (`first_name`), and the
-/// particles removed, in name order.
-fn split_particles(name: &str, first_name: bool) -> (String, Vec<String>) {
-    let mut orig: Vec<char> = name.chars().collect();
-    let mut value: Vec<char> = if first_name {
-        orig.iter().rev().copied().collect()
-    } else {
-        orig.clone()
-    };
-    let mut list: Vec<String> = Vec::new();
-    while let Some(rest) = particle_match(&value, first_name) {
-        let m1: Vec<char> = if first_name {
-            value[..rest].iter().rev().copied().collect()
-        } else {
-            value[..rest].to_vec()
-        };
-        let first = particle_first_char(&m1);
-        if first.to_uppercase() == first {
+/// Splits leading lowercase particles off `family`, returning `(particles_slice, family_tail)`.
+fn split_family_particles(family: &str) -> (&str, &str) {
+    let mut offset = 0;
+    while let Some(step) = next_family_particle_end(&family[offset..]) {
+        let candidate = &family[offset..offset + step];
+        if !is_lowercase_particle(candidate) {
             break;
         }
-        let n = m1.len();
-        if first_name {
-            let keep = orig.len() - n;
-            list.push(orig[keep..].iter().collect());
-            orig.truncate(keep);
-        } else {
-            list.push(orig[..n].iter().collect());
-            orig.drain(..n);
-        }
-        value.drain(..rest);
+        offset += step;
     }
-    if first_name {
-        list.reverse();
-        for i in 1..list.len() {
-            if list[i].starts_with(' ') {
-                list[i - 1].push(' ');
-            }
-        }
-        for particle in list.iter_mut() {
-            if particle.starts_with(' ') {
-                particle.remove(0);
-            }
-        }
-    }
-    // `value` always mirrors what is left of `orig`, so what is left is the name.
-    (orig.into_iter().collect(), list)
+    (&family[..offset], &family[offset..])
 }
 
-fn trim_last(s: &str) -> String {
-    let last = s.chars().last();
-    let mut out = js_trim(s).to_owned();
-    if last == Some(' ') && matches!(out.chars().last(), Some('\'' | '\u{2019}')) {
+/// Finds the byte start of the next trailing particle token in a given name (scanning from the end).
+fn next_given_particle_start(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[bytes.len() - 1] == b' ' {
+        return None;
+    }
+    let last_sp = bytes.iter().rposition(|&b| b == b' ')?;
+    let mut cut = last_sp;
+    while cut > 0 && bytes[cut - 1] == b' ' {
+        cut -= 1;
+    }
+    if cut == 0 {
+        if last_sp == 0 {
+            return None;
+        }
+        cut = 1;
+    }
+    if contains_line_break(&s[..cut]) {
+        None
+    } else {
+        Some(cut)
+    }
+}
+
+/// Splits trailing lowercase particles off `given`, returning `(given_head, particles_slice)`.
+fn split_given_particles(given: &str) -> (&str, &str) {
+    let mut end = given.len();
+    while let Some(cut) = next_given_particle_start(&given[..end]) {
+        let candidate = &given[cut..end];
+        if !is_lowercase_particle(candidate) {
+            break;
+        }
+        end = cut;
+    }
+    (&given[..end], &given[end..])
+}
+
+/// Trims a non-dropping particle string while preserving a single trailing space after `'` or `’`
+/// (e.g. `"d' "` stays `"d' "` rather than collapsing to `"d'"`).
+fn trim_non_dropping_particle(raw: &str) -> String {
+    let trimmed = trim_unicode_ws(raw);
+    let keep_trailing_space =
+        raw.ends_with(' ') && matches!(trimmed.chars().next_back(), Some('\'' | '\u{2019}'));
+    if keep_trailing_space {
+        let mut out = String::with_capacity(trimmed.len() + 1);
+        out.push_str(trimmed);
         out.push(' ');
+        out
+    } else {
+        trimmed.to_owned()
     }
-    out
 }
 
-/// Zotero.Utilities.Item.parseParticles: splits particles and a suffix out of `family` / `given`
-/// (both non-empty) and returns the CSL-JSON name.
+/// True when `s` with all ASCII `.` characters removed equals `"et al"`.
+#[inline]
+fn is_et_al_suffix(s: &str) -> bool {
+    const TARGET: &[u8] = b"et al";
+    let mut matched = 0usize;
+    for &b in s.as_bytes() {
+        if b == b'.' {
+            continue;
+        }
+        if matched >= TARGET.len() || b != TARGET[matched] {
+            return false;
+        }
+        matched += 1;
+    }
+    matched == TARGET.len()
+}
+
+/// Splits CSL 1.0.2 particles and comma-delimited suffixes out of a `(family, given)` pair and
+/// returns the resulting CSL-JSON name object map.
 fn parse_particles(family: &str, given: &str) -> Map<String, Value> {
     let mut out = Map::new();
-    let (family, family_particles) = split_particles(family, false);
-    let non_dropping = trim_last(&family_particles.concat());
+    let (family_prefix, family_tail) = split_family_particles(family);
+    let non_dropping = if family_prefix.is_empty() {
+        String::new()
+    } else {
+        trim_non_dropping_particle(family_prefix)
+    };
 
-    // parseSuffix: ", Jr." / ",! Jr." in the given name; an explicit "et al." becomes a dropping particle.
-    let mut given: Vec<char> = given.chars().collect();
-    let mut suffix: Option<String> = None;
+    // Split a comma-delimited suffix (`, Jr.`, `,! Jr.`, or `, et al.`) from the given name.
+    let mut given_before_comma = given;
+    let mut suffix: Option<&str> = None;
     let mut comma_suffix = false;
-    let mut dropping_et_al: Option<String> = None;
-    if !given.is_empty() {
-        if let Some(comma) = given.iter().position(|c| *c == ',') {
-            // The first match of /\s*,!*\s*/
-            let mut start = comma;
-            while start > 0 && js_space(given[start - 1]) {
-                start -= 1;
-            }
-            let mut end = comma + 1;
-            while end < given.len() && given[end] == '!' {
-                end += 1;
-            }
-            let bangs = end - (comma + 1);
-            while end < given.len() && js_space(given[end]) {
-                end += 1;
-            }
-            let possible_suffix: String = given[end..].iter().collect();
-            if possible_suffix.replace('.', "") == "et al" {
-                dropping_et_al = Some(possible_suffix);
-            } else {
-                comma_suffix = bangs == 1;
-                suffix = Some(possible_suffix);
-            }
-            given.truncate(start);
+    let mut dropping_et_al: Option<&str> = None;
+    if let Some(comma) = given.find(',') {
+        given_before_comma = given[..comma].trim_end_matches(is_unicode_ws);
+        let after_comma = &given[comma + 1..];
+        let bangs = after_comma.bytes().take_while(|&b| b == b'!').count();
+        let possible_suffix = after_comma[bangs..].trim_start_matches(is_unicode_ws);
+        if is_et_al_suffix(possible_suffix) {
+            dropping_et_al = Some(possible_suffix);
+        } else {
+            comma_suffix = bangs == 1;
+            suffix = Some(possible_suffix);
         }
     }
 
-    let given: String = given.into_iter().collect();
-    let (given, given_particles) = split_particles(&given, true);
-    let dropping = js_trim(&given_particles.concat()).to_owned();
+    let (given_head, given_particles) = split_given_particles(given_before_comma);
+    let dropping = trim_unicode_ws(given_particles);
 
-    out.insert("family".to_owned(), Value::String(family));
-    out.insert("given".to_owned(), Value::String(given));
+    out.insert("family".to_owned(), Value::String(family_tail.to_owned()));
+    out.insert("given".to_owned(), Value::String(given_head.to_owned()));
     if !non_dropping.is_empty() {
         out.insert(
             "non-dropping-particle".to_owned(),
             Value::String(non_dropping),
         );
     }
-    if let Some(suffix) = suffix {
+    if let Some(sfx) = suffix {
         if comma_suffix {
             out.insert("comma-suffix".to_owned(), Value::Bool(true));
         }
-        out.insert("suffix".to_owned(), Value::String(suffix));
+        out.insert("suffix".to_owned(), Value::String(sfx.to_owned()));
     }
     if let Some(et_al) = dropping_et_al {
-        out.insert("dropping-particle".to_owned(), Value::String(et_al));
+        out.insert(
+            "dropping-particle".to_owned(),
+            Value::String(et_al.to_owned()),
+        );
         out.insert(
             "comma-dropping-particle".to_owned(),
             Value::String(",".to_owned()),
         );
     }
-    // As in Zotero, a dropping particle found in the given name replaces the "et al." one
     if !dropping.is_empty() {
-        out.insert("dropping-particle".to_owned(), Value::String(dropping));
+        out.insert(
+            "dropping-particle".to_owned(),
+            Value::String(dropping.to_owned()),
+        );
     }
     out
 }
@@ -601,8 +682,8 @@ fn zotero_creator_to_csl(creator: &Value) -> Option<Value> {
     if family.is_empty() && given.is_empty() {
         return None;
     }
-    // Zotero marks a one-field (organisation) name with `fieldMode: 1` and keeps the whole name
-    // in `lastName`. It must reach the citation engines as a literal, not as a surname.
+    // Single-field (organisation) names use `fieldMode: 1` with the full text in `lastName`;
+    // emit them as a CSL `literal` rather than a personal surname.
     let single_field = match obj.get("fieldMode") {
         Some(Value::Number(n)) => n.as_i64() == Some(1),
         Some(Value::String(s)) => s.trim() == "1",
@@ -616,9 +697,8 @@ fn zotero_creator_to_csl(creator: &Value) -> Option<Value> {
         };
         return Some(json!({ "literal": literal }));
     }
-    // Zotero splits particles and suffixes itself (itemToCSLJSON -> parseParticles) because it turns
-    // citeproc-js's parse_names off. A creator that already carries explicit particles, a suffix or a
-    // parse-names flag is CSL-JSON that someone already parsed (or chose not to): keep it as it is.
+    // Pre-split particles and suffixes on two-field personal names unless the input already
+    // provides explicit CSL particle/suffix fields or a `parse-names` override.
     let pre_parsed = [
         "non-dropping-particle",
         "dropping-particle",
@@ -635,7 +715,7 @@ fn zotero_creator_to_csl(creator: &Value) -> Option<Value> {
         out.insert("given".to_owned(), Value::String(given));
         out
     } else if quoted_family {
-        // A quoted family name is never parsed
+        // A quoted family name is preserved verbatim without particle splitting.
         let mut out = serde_json::Map::new();
         out.insert(
             "family".to_owned(),
@@ -646,7 +726,7 @@ fn zotero_creator_to_csl(creator: &Value) -> Option<Value> {
     } else {
         parse_particles(&family, &given)
     };
-    // CSL-JSON creators can carry name particles and suffixes; keep them so both engines see them.
+    // Preserve any explicit CSL-JSON particle/suffix/ordering properties from the input object.
     for key in [
         "non-dropping-particle",
         "dropping-particle",

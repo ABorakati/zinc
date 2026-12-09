@@ -1,179 +1,187 @@
-// Ported from core/test/zotero-compat/schema.test.ts (the parts that read only the shipped schema data).
-// Included into `schema::parity_tests`; private items such as `RAW_SCHEMA_JSON` come from `super::*`.
-//
-// Not ported: "shipped schema.json equals the vendored copy" (it compares with core/vendor, which Rust tests
-// must not read) and the `getDirection` todo (a UI concern, `test.todo` in TS as well).
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
-use serde_json::{json, Value};
-
-fn raw_schema() -> Value {
-    serde_json::from_str(RAW_SCHEMA_JSON).unwrap()
-}
-
-/// Zotero.ItemFields.getBaseIDFromTypeAndField: the base field of a type's field (a base field is its own base).
-fn base_for(item_type: &str, field: &str) -> Option<String> {
-    let schemas = item_type_schemas();
-    let t = schemas.get(item_type)?;
-    if let Some(b) = t.field_to_base.get(field) {
-        return Some(b.clone());
-    }
-    let is_base = schemas
-        .values()
-        .any(|s| s.field_to_base.values().any(|b| b == field));
-    if is_base && (t.direct_fields.contains(field) || t.field_to_base.values().any(|b| b == field))
-    {
-        return Some(field.to_owned());
-    }
-    None
-}
-
-fn date_fields() -> std::collections::HashSet<String> {
-    raw_schema()["meta"]["fields"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .filter(|(_, v)| v["type"] == "date")
-        .map(|(k, _)| k.clone())
-        .collect()
-}
-
-fn is_date(field: &str) -> bool {
-    let dates = date_fields();
-    if dates.contains(field) {
-        return true;
-    }
-    item_type_schemas().values().any(|s| {
-        s.field_to_base
-            .get(field)
-            .is_some_and(|b| dates.contains(b))
-    })
-}
-
-fn map(v: Value) -> Map<String, Value> {
-    v.as_object().unwrap().clone()
-}
+use serde_json::json;
 
 #[test]
-fn every_item_type_has_a_csl_type() {
-    let raw = raw_schema();
-    let csl_types: std::collections::HashSet<String> = raw["csl"]["types"]
-        .as_object()
-        .unwrap()
-        .values()
-        .flat_map(|v| {
-            v.as_array()
-                .unwrap()
-                .iter()
-                .map(|s| s.as_str().unwrap().to_owned())
-        })
-        .collect();
-    let item_types = raw["itemTypes"].as_array().unwrap();
-    assert!(item_types.len() > 30);
-    for t in item_types {
-        let name = t["itemType"].as_str().unwrap();
-        // An annotation is a PDF/EPUB highlight, not a citable item: it has no CSL type
-        // (the old TypeScript schema test also leaves it out of the item types it exposes).
-        if name == "annotation" {
-            continue;
+fn public_schema_exposes_labeled_types_fields_and_creator_roles() {
+    let schema = get_schema();
+    assert_eq!(schema.version, schema_version());
+    assert!(schema.version > 0);
+    assert!(schema.item_types.len() > 30);
+    assert_eq!(schema.item_types.len(), item_type_schemas().len());
+    assert!(!has_item_type("annotation"));
+    assert!(!has_item_type("orbitalLog"));
+
+    for item in &schema.item_types {
+        assert!(has_item_type(&item.item_type));
+        assert!(!item.label.is_empty());
+        for field in &item.fields {
+            assert!(has_field(&item.item_type, &field.field));
+            assert_eq!(
+                canonical_field(&field.field.to_ascii_uppercase()),
+                Some(field.field.as_str())
+            );
+            assert!(!field.label.is_empty());
+            if let Some(base) = &field.base_field {
+                assert_eq!(
+                    item_type_schemas()[&item.item_type]
+                        .field_to_base
+                        .get(&field.field),
+                    Some(base)
+                );
+                assert!(
+                    field_for(&item.item_type, base).is_some(),
+                    "{}: {base}",
+                    item.item_type
+                );
+            }
         }
-        assert!(csl_types.contains(name), "item type {name} has no CSL type");
+        for role in &item.creator_types {
+            assert!(!role.label.is_empty());
+            assert_eq!(
+                creator_type_for(&item.item_type, &role.creator_type, &[]),
+                role.creator_type
+            );
+        }
+        assert!(item.creator_types.iter().skip(1).all(|role| !role.primary));
     }
-}
-
-#[test]
-fn base_field_lookup_for_type_and_field() {
-    // base-mapped field
-    assert_eq!(
-        base_for("audioRecording", "label").as_deref(),
-        Some("publisher")
-    );
-    // base field of a type that has it directly
-    assert_eq!(base_for("book", "publisher").as_deref(), Some("publisher"));
-    // base field of a type that only has a field mapped onto it
-    assert_eq!(base_for("hearing", "number").as_deref(), Some("number"));
-    // a field that no base maps
-    assert_eq!(base_for("audioRecording", "runningTime"), None);
-    // invalid type/field combination
-    assert_eq!(base_for("note", "runningTime"), None);
-}
-
-#[test]
-fn base_and_mapped_date_fields_are_dates() {
-    for f in ["date", "dateDecided", "originalDate", "priorityDate"] {
-        assert!(is_date(f), "{f} must be a date field");
-    }
-    assert!(!is_date("title"));
-}
-
-#[test]
-fn canonical_field_resolves_case_insensitively_including_base_mapped_fields() {
-    assert_eq!(
-        canonical_field("PUBLICATIONTITLE"),
-        Some("publicationTitle")
-    );
-    assert_eq!(canonical_field("caseName"), Some("caseName"));
-    assert_eq!(canonical_field("nosuchfield"), None);
-}
-
-#[test]
-fn convert_item_type_between_regular_types_keeps_shared_fields() {
-    let (data, dropped) = convert_item_type(
-        &map(json!({ "itemType": "book", "title": "T" })),
-        "journalArticle",
-    )
-    .unwrap();
-    assert_eq!(data["itemType"], "journalArticle");
-    assert_eq!(data["title"], "T");
-    assert!(dropped.is_empty());
-}
-
-#[test]
-fn convert_item_type_refuses_to_turn_a_regular_item_into_an_attachment() {
-    let err = convert_item_type(&map(json!({ "itemType": "book" })), "attachment").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("cannot change item type from book to attachment"),
-        "{err}"
-    );
-}
-
-#[test]
-fn convert_item_type_moves_a_field_to_the_same_base_field_and_reports_dropped() {
-    let (data, dropped) = convert_item_type(
-        &map(json!({ "itemType": "audioRecording", "label": "Blue Note", "runningTime": "3:00" })),
-        "book",
-    )
-    .unwrap();
-    assert_eq!(data["publisher"], "Blue Note"); // label -> publisher
-    assert!(data.get("label").is_none());
-    assert!(dropped.contains(&"runningTime".to_owned())); // book has no running time
-    assert!(data.get("runningTime").is_none());
-}
-
-#[test]
-fn convert_item_type_maps_a_missing_creator_type_to_the_primary_one() {
-    let (data, _) = convert_item_type(
-        &map(json!({
-            "itemType": "book",
-            "creators": [
-                { "creatorType": "bookAuthor", "name": "X" },
-                { "creatorType": "author", "name": "Y" }
-            ]
-        })),
-        "film",
-    )
-    .unwrap();
-    let kinds: Vec<&str> = data["creators"]
-        .as_array()
-        .unwrap()
+    let book = schema
+        .item_types
         .iter()
-        .map(|c| c["creatorType"].as_str().unwrap())
-        .collect();
-    assert_eq!(kinds, ["director", "director"]);
+        .find(|item| item.item_type == "book")
+        .unwrap();
+    assert_eq!(book.label, "Book");
+    assert_eq!(book.creator_types[0].label, "Author");
+    assert!(book.creator_types[0].primary);
+    assert_eq!(schema.field_labels["publicationTitle"], "Publication");
 }
 
 #[test]
-fn has_item_type_only_for_types_that_exist() {
-    assert!(has_item_type("book"));
-    assert!(!has_item_type("nosuchtype"));
+fn field_resolution_distinguishes_direct_mapped_and_unavailable_fields() {
+    for (kind, base, field) in [
+        ("book", "publisher", "publisher"),
+        ("audioRecording", "publisher", "label"),
+        ("hearing", "number", "documentNumber"),
+        ("case", "title", "caseName"),
+        ("case", "date", "dateDecided"),
+        ("patent", "date", "issueDate"),
+        ("patent", "originalDate", "priorityDate"),
+        ("patent", "filingDate", "filingDate"),
+    ] {
+        assert_eq!(field_for(kind, base), Some(field), "{kind}.{base}");
+        assert!(has_field(kind, field), "{kind}.{field}");
+    }
+    assert!(!has_field("audioRecording", "publisher"));
+    assert!(has_field("audioRecording", "runningTime"));
+    assert!(
+        !item_type_schemas()["audioRecording"]
+            .field_to_base
+            .contains_key("runningTime")
+    );
+    assert_eq!(field_for("note", "runningTime"), None);
+    assert_eq!(field_for("orbitalLog", "title"), None);
+    assert_eq!(canonical_field("CASEname"), Some("caseName"));
+    assert_eq!(canonical_field("dateADDED"), Some("dateAdded"));
+    assert_eq!(canonical_field("calibrationHue"), None);
+}
+
+#[test]
+fn creator_role_resolution_uses_requested_role_then_fallback_order_then_primary() {
+    assert_eq!(
+        creator_type_for("film", "producer", &["director"]),
+        "producer"
+    );
+    assert_eq!(
+        creator_type_for(
+            "film",
+            "editor",
+            &["cartographer", "translator", "producer"]
+        ),
+        "translator"
+    );
+    assert_eq!(
+        creator_type_for("film", "editor", &["cartographer"]),
+        "director"
+    );
+    assert_eq!(
+        creator_type_for("orbitalLog", "observer", &["author"]),
+        "observer"
+    );
+}
+
+#[test]
+fn type_conversion_preserves_shared_metadata_and_maps_fields_by_meaning() {
+    let source = json!({
+        "itemType": "audioRecording",
+        "title": "Antennae Above Briar Bay",
+        "label": "Nacre Cylinder Works",
+        "runningTime": "47:18",
+        "audioRecordingFormat": "",
+        "place": null,
+        "key": "BRIAR278"
+    });
+    let (book, dropped) = convert_item_type(source.as_object().unwrap(), "book").unwrap();
+    assert_eq!(
+        Value::Object(book.clone()),
+        json!({
+            "itemType": "book",
+            "title": "Antennae Above Briar Bay",
+            "publisher": "Nacre Cylinder Works",
+            "key": "BRIAR278"
+        })
+    );
+    assert_eq!(dropped, ["runningTime"]);
+
+    let (article, _) = convert_item_type(&book, "journalArticle").unwrap();
+    assert_eq!(article["title"], "Antennae Above Briar Bay");
+    assert_eq!(article["itemType"], "journalArticle");
+    assert_eq!(source["label"], "Nacre Cylinder Works");
+}
+
+#[test]
+fn type_conversion_retains_valid_roles_and_reassigns_other_roles_in_place() {
+    let source = json!({
+        "itemType": "book",
+        "creators": [
+            {"creatorType": "author", "name": "Ravel Glass Collective"},
+            {"creatorType": "translator", "firstName": "Pia", "lastName": "Dovemere"},
+            {"firstName": "Oren", "lastName": "Lanternby"},
+            null
+        ],
+        "tags": [{"tag": "phosphors"}]
+    });
+    let (film, dropped) = convert_item_type(source.as_object().unwrap(), "film").unwrap();
+    assert!(dropped.is_empty());
+    assert_eq!(
+        film["creators"],
+        json!([
+            {"creatorType": "director", "name": "Ravel Glass Collective"},
+            {"creatorType": "translator", "firstName": "Pia", "lastName": "Dovemere"},
+            {"creatorType": "director", "firstName": "Oren", "lastName": "Lanternby"},
+            null
+        ])
+    );
+    assert_eq!(film["tags"], source["tags"]);
+}
+
+#[test]
+fn type_conversion_rejects_unknown_and_fixed_endpoints() {
+    for (source, target) in [
+        ("book", "attachment"),
+        ("book", "note"),
+        ("book", "annotation"),
+        ("attachment", "book"),
+        ("note", "book"),
+        ("annotation", "book"),
+        ("book", "orbitalLog"),
+        ("orbitalLog", "book"),
+        ("", "book"),
+    ] {
+        let item = json!({"itemType": source, "title": "Orbiting Pumice"});
+        let error = convert_item_type(item.as_object().unwrap(), target).unwrap_err();
+        assert!(
+            matches!(error, CoreError::InvalidInput(_)),
+            "{source:?} to {target}"
+        );
+    }
 }

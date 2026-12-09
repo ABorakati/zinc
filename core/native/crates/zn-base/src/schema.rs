@@ -92,7 +92,7 @@ pub struct ItemTypeSchema {
 }
 
 struct SchemaCache {
-    raw: RawSchema,
+    raw_item_types: Vec<RawItemType>,
     api_schema: ZoteroSchema,
     lookup: HashMap<String, ItemTypeSchema>,
     canonical_fields: HashMap<String, String>,
@@ -102,16 +102,16 @@ static CACHE: OnceLock<SchemaCache> = OnceLock::new();
 
 fn cache() -> &'static SchemaCache {
     CACHE.get_or_init(|| {
-        let raw: RawSchema =
+        let mut raw: RawSchema =
             serde_json::from_str(RAW_SCHEMA_JSON).expect("embedded schema.json must be valid JSON");
         let loc = raw
             .locales
-            .get("en-US")
+            .remove("en-US")
             .expect("schema.json must contain en-US locale");
 
         let mut api_types = Vec::with_capacity(raw.item_types.len());
         let mut lookup = HashMap::with_capacity(raw.item_types.len());
-        let mut canonical_fields = HashMap::new();
+        let mut canonical_fields = HashMap::with_capacity(loc.fields.len() + 8);
 
         for t in &raw.item_types {
             for f in &t.fields {
@@ -202,11 +202,11 @@ fn cache() -> &'static SchemaCache {
         let api_schema = ZoteroSchema {
             version: raw.version,
             item_types: api_types,
-            field_labels: loc.fields.clone(),
+            field_labels: loc.fields,
         };
 
         SchemaCache {
-            raw,
+            raw_item_types: raw.item_types,
             api_schema,
             lookup,
             canonical_fields,
@@ -220,6 +220,14 @@ pub fn schema_version() -> u32 {
 
 pub fn get_schema() -> &'static ZoteroSchema {
     &cache().api_schema
+}
+
+/// The schema with labels translated into `locale` (BCP-47, loosely matched).
+///
+/// `en-US` and unknown locales get a copy of [`get_schema`]; other locales are
+/// parsed lazily on first use. See [`crate::schema_l10n`].
+pub fn get_schema_for_locale(locale: &str) -> ZoteroSchema {
+    crate::schema_l10n::get_schema_for_locale(locale)
 }
 
 pub fn item_type_schemas() -> &'static HashMap<String, ItemTypeSchema> {
@@ -275,12 +283,12 @@ pub fn creator_type_for<'a>(item_type: &str, wanted: &'a str, fallbacks: &[&'a s
         .unwrap_or(wanted)
 }
 
-/// Convert an item's metadata map to another Zotero `itemType`, matching `convertItemType` in `core/src/schema-data/index.ts`.
+/// Convert an item's metadata map to another bibliographic `itemType`, remapping shared base fields and unsupported creator types.
 pub fn convert_item_type(
     data: &Map<String, Value>,
     item_type: &str,
 ) -> CoreResult<(Map<String, Value>, Vec<String>)> {
-    let raw = &cache().raw.item_types;
+    let raw = &cache().raw_item_types;
     let from_type = data.get("itemType").and_then(Value::as_str).unwrap_or("");
     let is_fixed = |s: &str| matches!(s, "note" | "attachment" | "annotation");
     let from = raw.iter().find(|t| t.item_type == from_type);
@@ -377,6 +385,36 @@ mod tests {
             canonical_field("publicationtitle"),
             Some("publicationTitle")
         );
+    }
+
+    #[test]
+    fn minimal_schema_has_single_locale_and_complete_english_labels() {
+        let raw: RawSchema = serde_json::from_str(RAW_SCHEMA_JSON).expect("valid minimal schema");
+        assert_eq!(raw.locales.len(), 1);
+        let en = raw.locales.get("en-US").expect("en-US locale");
+        for t in &raw.item_types {
+            assert!(
+                en.item_types.get(&t.item_type).is_some_and(|s| !s.is_empty()),
+                "missing label for itemType {}",
+                t.item_type
+            );
+            for f in &t.fields {
+                assert!(
+                    en.fields.get(&f.field).is_some_and(|s| !s.is_empty()),
+                    "missing label for field {}",
+                    f.field
+                );
+            }
+            for c in &t.creator_types {
+                assert!(
+                    en.creator_types
+                        .get(&c.creator_type)
+                        .is_some_and(|s| !s.is_empty()),
+                    "missing label for creatorType {}",
+                    c.creator_type
+                );
+            }
+        }
     }
 }
 

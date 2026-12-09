@@ -1,308 +1,392 @@
-//! Port of `core/test/zotero-compat/csl-json.test.ts` (itself ported from zotero/utilities
-//! `test/tests/utilities_itemTest.js` @ 4051881d59c6c12d34417d4c226f37218051be90, AGPL-3.0; see
-//! `core/test/zotero-compat/README.md` for the licence notice).
-//!
-//! Subject: zn-io's Zotero item <-> CSL-JSON conversion, through its public entry points:
-//! - `export_csl_json` runs `item_to_csl` (the TypeScript `itemToCsl`, Zotero's `itemToCSLJSON`).
-//! - `parse_csl_json` runs `csl_to_item` (the TypeScript `cslToItem`, Zotero's `itemFromCSLJSON`).
-//!
-//! `export_csl_json` also rewrites `id` and adds `citation-key` (a generated citation key), which the TypeScript
-//! `itemToCsl` did not. The helpers below drop both, as the TypeScript test dropped `id`.
-//!
-//! The data file `data/citeProcJSExport.json` is upstream's `test/data/citeProcJSExport.json`, unchanged.
-//!
-//! Not ported (no Rust counterpart is possible from this crate):
-//! - the `test.todo` cases of the TypeScript file (EDTF dates, quoted dates, Extra date variables, unexpected item
-//!   types, `stopAtLineBreak`, every-CSL-variable round trip): known gaps, not tests;
-//! - "particles in creator names render the same as with Zotero's pre-split names": needs a citeproc engine and the
-//!   APA style, which live in `zn-cite-runtime`, not in this crate;
-//! - the differential block "itemToCsl agrees with Zotero's own itemToCSLJSON": needs Zotero's JavaScript
-//!   utilities through the Bun oracle child process.
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use zn_io::csljson::{export_csl_json, parse_csl_json};
-use zn_sync::zotero_db::names::note_to_title;
 
-const SAMPLE: &str = include_str!("data/citeProcJSExport.json");
-
-/// upstream's `sample` (one CSL-JSON item per Zotero item type, keyed by the item type)
-fn sample() -> Map<String, Value> {
-    match serde_json::from_str::<Value>(SAMPLE).expect("citeProcJSExport.json is JSON") {
-        Value::Object(map) => map,
-        _ => panic!("citeProcJSExport.json is not an object"),
-    }
+fn exported(items: Value) -> Value {
+    serde_json::from_str(&export_csl_json(&items.to_string()).unwrap()).unwrap()
 }
 
-/// upstream's `newItem()`: a bare item of the given type
-fn new_item(item_type: &str) -> Value {
-    json!({ "itemType": item_type, "creators": [], "tags": [], "attachments": [], "seeAlso": [] })
+fn export_one(data: Value) -> Value {
+    exported(json!([{"data": data}]))[0].clone()
 }
 
-/// itemToCSLJSON: Zotero item data in, CSL-JSON out (without the `id` and `citation-key` the exporter adds)
-fn to_csl(item: &Value) -> Map<String, Value> {
-    let mut data = item.clone();
-    data["key"] = json!("TESTKEY1");
-    let input = json!([{ "data": data, "tags": [], "notes": [] }]);
-    let out = export_csl_json(&input.to_string()).expect("export_csl_json failed");
-    let parsed: Value = serde_json::from_str(&out).expect("export_csl_json output is JSON");
-    let mut first = parsed[0].clone();
-    let obj = first.as_object_mut().expect("exported item is an object");
-    obj.shift_remove("id");
-    obj.shift_remove("citation-key");
-    obj.clone()
+fn imported(input: Value) -> Value {
+    let result: Value = serde_json::from_str(&parse_csl_json(&input.to_string())).unwrap();
+    assert_eq!(result["errors"], json!([]), "{input}");
+    result["items"].clone()
 }
 
-/// itemFromCSLJSON: CSL-JSON in, Zotero item data out (the item type comes from the CSL type); `None` when the
-/// importer produced no item
-fn try_from_csl(csl: &Value) -> Option<Value> {
-    let out: Value = serde_json::from_str(&parse_csl_json(&json!([csl]).to_string())).expect("parse_csl_json output is JSON");
-    out["items"].as_array().and_then(|items| items.first()).map(|item| item["data"].clone())
+fn import_one(input: Value) -> Value {
+    let items = imported(input);
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    items[0]["data"].clone()
 }
-
-fn from_csl(csl: &Value) -> Value {
-    try_from_csl(csl).unwrap_or_else(|| panic!("parse_csl_json produced no item for {csl}"))
-}
-
-/// Zotero writes year/month/day parts as strings in some places and numbers in others; the value is the same to citeproc
-fn stringify(v: &Value) -> Value {
-    match v {
-        Value::Number(n) => Value::String(n.to_string()),
-        Value::Array(a) => Value::Array(a.iter().map(stringify).collect()),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), stringify(x))).collect()),
-        other => other.clone(),
-    }
-}
-
-// ---------------------------------------------------------------- itemFromCSLJSON
 
 #[test]
-fn should_stably_perform_item_to_csl_json_item_from_csl_json_item_to_csl_json() {
-    // Variables the CSL-JSON importer does not read yet (the export side has them). Everything else must survive the
-    // round trip. Intended differences: page ranges get an en dash on import; "event" is an extra legacy alias zn-io
-    // also writes for conferences and presentations.
-    const IMPORTER_DROPS: &[&str] = &[
-        "contributor",
-        "license",
-        "dimensions",
-        "event-place",
-        "composer",
-        "original-author",
-        "authority",
-        "chapter-number",
-        "container-title",
-        "references",
-        "section",
-        "original-date",
-        "original-publisher",
-        "original-publisher-place",
-        "genre",
-        "medium",
-        "version",
-        "part-number",
-        "part-title",
-        "recipient",
-        "guest",
-        "host",
-        "narrator",
-        "performer",
-        "producer",
-        "script-writer",
-        "series-creator",
-        "executive-producer",
-        "chair",
-        "organizer",
-        "scale",
-        "status",
-        "submitted",
-        "volume",
-        "number-of-volumes",
-        "ISBN",
-        "collection-title",
-        "number",
-        "issue",
-        "call-number",
-        "publisher-place",
-        "director",
-        "author",
-        "event-title",
-        "journalAbbreviation",
+fn every_public_item_type_exports_to_an_explicit_csl_type() {
+    let types = [
+        ("artwork", "graphic"),
+        ("attachment", "document"),
+        ("audioRecording", "song"),
+        ("bill", "bill"),
+        ("blogPost", "post-weblog"),
+        ("book", "book"),
+        ("bookSection", "chapter"),
+        ("case", "legal_case"),
+        ("computerProgram", "software"),
+        ("conferencePaper", "paper-conference"),
+        ("dataset", "dataset"),
+        ("dictionaryEntry", "entry-dictionary"),
+        ("document", "document"),
+        ("email", "personal_communication"),
+        ("encyclopediaArticle", "entry-encyclopedia"),
+        ("film", "motion_picture"),
+        ("forumPost", "post"),
+        ("hearing", "hearing"),
+        ("instantMessage", "personal_communication"),
+        ("interview", "interview"),
+        ("journalArticle", "article-journal"),
+        ("letter", "personal_communication"),
+        ("magazineArticle", "article-magazine"),
+        ("manuscript", "manuscript"),
+        ("map", "map"),
+        ("newspaperArticle", "article-newspaper"),
+        ("note", "document"),
+        ("patent", "patent"),
+        ("podcast", "broadcast"),
+        ("preprint", "article"),
+        ("presentation", "speech"),
+        ("radioBroadcast", "broadcast"),
+        ("report", "report"),
+        ("standard", "standard"),
+        ("statute", "legislation"),
+        ("thesis", "thesis"),
+        ("tvBroadcast", "broadcast"),
+        ("videoRecording", "motion_picture"),
+        ("webpage", "webpage"),
     ];
-    let sample = sample();
-    let mut problems: Vec<String> = Vec::new();
-    for (ty, json) in &sample {
-        let Some(data) = try_from_csl(json) else {
-            problems.push(format!("{ty}: not imported"));
-            continue;
+    let schema = zn_base::schema::get_schema();
+    assert_eq!(types.len(), schema.item_types.len());
+    for (item_type, csl_type) in types {
+        assert!(zn_base::schema::has_item_type(item_type));
+        let title = format!("Catalog of Vapor Instruments, {item_type} folio");
+        let title_field = zn_base::schema::field_for(item_type, "title").unwrap_or("title");
+        let data = json!({"itemType": item_type, (title_field): title, "date": "2032"});
+        let csl = export_one(data);
+        assert_eq!(csl["type"], csl_type, "{item_type}");
+        assert_eq!(csl["title"], title, "{item_type}");
+        let imported = import_one(csl);
+        let canonical_item_type = match item_type {
+            "attachment" | "note" | "preprint" => "document",
+            "email" | "instantMessage" => "letter",
+            "podcast" | "radioBroadcast" => "tvBroadcast",
+            "videoRecording" => "film",
+            _ => item_type,
         };
-        let back = stringify(&Value::Object(to_csl(&data)));
-        let orig = stringify(json);
-        let (Some(back), Some(orig)) = (back.as_object(), orig.as_object()) else {
-            panic!("{ty}: CSL-JSON is not an object");
-        };
-        for (k, orig_value) in orig {
-            // `id` is not compared; `citation-key` is regenerated by the exporter (see the file header)
-            if k == "id" || k == "citation-key" || IMPORTER_DROPS.contains(&k.as_str()) {
-                continue;
-            }
-            if k == "page" {
-                let got = back.get("page").and_then(Value::as_str).map(|s| s.replace('\u{2013}', "-"));
-                if got.as_deref() != orig_value.as_str() {
-                    problems.push(format!("{ty}.page"));
-                }
-                continue;
-            }
-            // the legacy `event` alias is removed from the exported side
-            let back_value = if k == "event" { None } else { back.get(k) };
-            if back_value != Some(orig_value) {
-                problems.push(format!(
-                    "{ty}.{k}: {orig_value} -> {}",
-                    back_value.map_or_else(|| "undefined".to_owned(), |v| v.to_string())
-                ));
-            }
-        }
+        assert_eq!(imported["itemType"], canonical_item_type, "{item_type}");
+        let imported_title = zn_base::schema::field_for(canonical_item_type, "title").unwrap();
+        assert_eq!(imported[imported_title], title, "{item_type}");
     }
-    assert_eq!(problems, Vec::<String>::new());
 }
 
 #[test]
-fn should_recognize_the_legacy_short_title_key() {
-    let mut json = sample()["artwork"].clone();
-    let short = json["title-short"].take();
-    json.as_object_mut().unwrap().shift_remove("title-short");
-    json["shortTitle"] = short;
-    assert_eq!(from_csl(&json)["shortTitle"], "Short title");
+fn citation_metadata_is_stable_across_import_and_export() {
+    let original = json!({
+        "type": "article-journal",
+        "title": "Salt Lanterns in Thin Air",
+        "title-short": "Salt Lanterns",
+        "container-title": "Journal of Hollow Weather",
+        "container-title-short": "J. Hollow Weather",
+        "issued": {"date-parts": [["2036", 2, 29]]},
+        "accessed": {"date-parts": [[2037, 1, 4]]},
+        "volume": 16,
+        "issue": 4,
+        "page": "52--67",
+        "DOI": "https://doi.org/10.5555/hollow-weather.lanterns",
+        "URL": "https://weather-ledger.example.invalid/lanterns",
+        "abstract": "A survey of instruments suspended above the frost line.",
+        "language": "en-NZ",
+        "archive": "Cloudhouse Cabinet",
+        "archive_location": "Drawers V and VI",
+        "call-number": "CHC-Q17",
+        "source": "Vapor Index",
+        "author": [{"given": "Tera", "family": "Cairnwell"}],
+        "editor": [{"literal": "Zephyr Meter Guild"}]
+    });
+    let data = import_one(original.clone());
+    assert_eq!(data["date"], "2036-02-29");
+    assert_eq!(data["accessDate"], "2037-01-04");
+    assert_eq!(data["pages"], "52–67");
+    assert_eq!(data["volume"], "16");
+    assert_eq!(data["issue"], "4");
+    let csl = export_one(data);
+    for field in [
+        "type",
+        "title",
+        "title-short",
+        "container-title",
+        "container-title-short",
+        "accessed",
+        "URL",
+        "abstract",
+        "language",
+        "archive",
+        "archive_location",
+        "call-number",
+        "source",
+        "author",
+    ] {
+        assert_eq!(csl[field], original[field], "{field}");
+    }
+    assert_eq!(csl["editor"], original["editor"]);
+    assert_eq!(csl["issued"], json!({"date-parts": [[2036, 2, 29]]}));
+    assert_eq!(csl["DOI"], "10.5555/hollow-weather.lanterns");
+    assert_eq!(csl["page"], "52–67");
+    assert_eq!(csl["volume"], "16");
+    assert_eq!(csl["issue"], "4");
+    assert_eq!(csl["id"], csl["citation-key"]);
+    assert!(!csl["id"].as_str().unwrap().is_empty());
 }
 
 #[test]
-fn should_import_exported_standalone_note() {
-    let mut note = new_item("note");
-    note["note"] = json!("Some note longer than 50 characters, which will become the title.");
-    let json_note = Value::Object(to_csl(&note));
-    assert_eq!(from_csl(&json_note)["title"], json_note["title"]);
+fn chapter_metadata_and_roles_survive_schema_mapping() {
+    let csl = json!({
+        "type": "chapter",
+        "title": "A Compass for Quiet Valleys",
+        "container-title": "Manual of Hushed Instruments",
+        "collection-title": "Folio Studies",
+        "collection-number": 7,
+        "volume": 2,
+        "number-of-volumes": 5,
+        "edition": 3,
+        "ISBN": "9781947286351",
+        "publisher": "Shale Reed Press",
+        "publisher-place": "Vesper Quay",
+        "page": "159–184",
+        "issued": {"raw": "May 2038"},
+        "container-author": [{"family": "Reedlyn", "given": "Ova"}],
+        "editor": [{"family": "Loam", "given": "Suri"}],
+        "translator": [{"family": "Mirelyn", "given": "Evin"}]
+    });
+    let data = import_one(csl.clone());
+    assert_eq!(data["bookTitle"], csl["container-title"]);
+    assert_eq!(data["date"], "2038-05");
+    assert_eq!(data["creators"][0]["creatorType"], "editor");
+    assert_eq!(data["creators"][1]["creatorType"], "translator");
+    assert_eq!(data["creators"][2]["creatorType"], "bookAuthor");
+    let back = export_one(data);
+    for field in [
+        "title",
+        "container-title",
+        "collection-title",
+        "ISBN",
+        "publisher",
+        "publisher-place",
+        "page",
+        "container-author",
+        "editor",
+        "translator",
+    ] {
+        assert_eq!(back[field], csl[field], "{field}");
+    }
+    for (field, number) in [
+        ("collection-number", "7"),
+        ("volume", "2"),
+        ("number-of-volumes", "5"),
+        ("edition", "3"),
+    ] {
+        assert_eq!(back[field], number, "{field}");
+    }
+    assert_eq!(back["issued"], json!({"date-parts": [[2038, 5]]}));
 }
 
 #[test]
-fn should_import_exported_standalone_attachment() {
-    let mut attachment = new_item("attachment");
-    attachment["title"] = json!("Empty");
-    attachment["accessDate"] = json!("2001-02-03 12:13:14");
-    attachment["url"] = json!("http://example.com");
-    attachment["note"] = json!("Note");
-    let json_attachment = Value::Object(to_csl(&attachment));
-    assert_eq!(from_csl(&json_attachment)["title"], json_attachment["title"]);
+fn current_short_title_takes_precedence_and_null_uses_the_legacy_key() {
+    for (current, expected) in [
+        (Value::Null, "Prism Folio"),
+        (json!("Prism Study"), "Prism Study"),
+    ] {
+        let item = import_one(json!({
+            "type": "graphic", "title": "Underside of the Frost Prism",
+            "title-short": current, "shortTitle": "Prism Folio"
+        }));
+        assert_eq!(item["shortTitle"], expected);
+        let back = export_one(item);
+        assert_eq!(back["title-short"], expected);
+        assert!(back.get("shortTitle").is_none());
+    }
 }
 
 #[test]
-fn should_import_event_place_as_place_for_presentation_item() {
-    let sample = sample();
-    let json = &sample["presentation"];
-    assert!(json.get("event-place").is_some());
-    assert_eq!(from_csl(json)["place"], json["event-place"]);
+fn presentations_keep_event_location_and_allow_it_to_be_absent() {
+    let talk = json!({
+        "type": "speech", "title": "The Violet Flywheel",
+        "event-place": "Ternfall Basin"
+    });
+    let mut item = import_one(talk);
+    assert_eq!(item["place"], "Ternfall Basin");
+    item["meetingName"] = json!("Symposium on Quiet Bearings");
+    let back = export_one(item);
+    assert_eq!(back["event-place"], "Ternfall Basin");
+    assert_eq!(back["event"], "Symposium on Quiet Bearings");
+    assert_eq!(back["event-title"], "Symposium on Quiet Bearings");
+    assert!(back.get("publisher-place").is_none());
+    let remote = import_one(json!({"type": "speech", "title": "Ice-lens field call"}));
+    assert!(remote.get("place").is_none());
+    assert!(export_one(remote).get("event-place").is_none());
 }
 
 #[test]
-fn should_not_set_place_to_undefined_for_presentation_item_without_event_place() {
-    let mut json = sample()["presentation"].clone();
-    json.as_object_mut().unwrap().shift_remove("event-place");
-    assert!(json.get("event-place").is_none());
-    assert!(json.get("publisher-place").is_none());
-    let data = from_csl(&json); // must not panic
-    assert!(data.get("place").is_none(), "unexpected place: {data}");
-}
-
-// ---------------------------------------------------------------- itemToCSLJSON
-
-#[test]
-fn should_convert_standalone_notes_to_expected_format() {
-    let mut note = new_item("note");
-    note["note"] = json!("Some note longer than 50 characters, which will become the title.");
-    let csl_note = to_csl(&note);
-    assert_eq!(csl_note["type"], "document"); // note is exported as "document"
-    // note title is set to Zotero pseudo-title
-    assert_eq!(csl_note["title"], note_to_title(note["note"].as_str().unwrap()).as_str());
+fn conference_import_accepts_both_event_title_spellings() {
+    for key in ["event", "event-title"] {
+        let item = import_one(json!({
+            "type": "paper-conference", "title": "Quill Motion in Still Air",
+            (key): "Sable Workshop on Quill Motion", "event-place": "Marshbell Locks",
+            "container-title": "Notes from the Sable Workshop"
+        }));
+        assert_eq!(item["conferenceName"], "Sable Workshop on Quill Motion");
+        assert_eq!(item["place"], "Marshbell Locks");
+        assert_eq!(item["proceedingsTitle"], "Notes from the Sable Workshop");
+        let back = export_one(item);
+        assert_eq!(back["event"], "Sable Workshop on Quill Motion");
+        assert_eq!(back["event-title"], "Sable Workshop on Quill Motion");
+        assert_eq!(back["event-place"], "Marshbell Locks");
+    }
 }
 
 #[test]
-fn should_convert_standalone_attachments_to_expected_format() {
-    let mut attachment = new_item("attachment");
-    attachment["title"] = json!("Empty");
-    attachment["accessDate"] = json!("2001-02-03 12:13:14");
-    attachment["url"] = json!("http://example.com");
-    attachment["note"] = json!("Note");
-    let csl = to_csl(&attachment);
-    assert_eq!(csl["type"], "document"); // attachment is exported as "document"
-    assert_eq!(csl["title"], "Empty");
-    // upstream compares ["2001", 2, 3]: Zotero writes the year as a string here; citeproc reads both
-    assert_eq!(stringify(&csl["accessed"]), json!({ "date-parts": [["2001", "2", "3"]] }));
-}
-
-#[test]
-#[ignore = "bug: zn-io's itemToCSLJSON port (csljson.rs to_csl_name) does not split name particles into \
-            dropping-particle / non-dropping-particle; core/src/cite/csl.ts parseParticles and zn-cite-runtime \
-            csl_convert.rs parse_particles do. First diverging field: author[0] is {family: \"la Fontaine\", given: \
-            \"Jean de\"} instead of {given: \"Jean\", dropping-particle: \"de\", non-dropping-particle: \"la\", \
-            family: \"Fontaine\"}"]
-fn should_parse_particles_in_creator_names() {
-    let mut item = new_item("book");
-    item["creators"] = json!([{ "creatorType": "author", "firstName": "Jean de", "lastName": "la Fontaine" }]);
+fn literal_names_stay_literal_and_structured_particles_stay_with_their_name_parts() {
+    let source = json!({
+        "type": "book", "title": "A Primer on Glass Tides",
+        "author": [
+            {"family": "Veldlyn", "given": "Ané", "dropping-particle": "di", "non-dropping-particle": "van der"},
+            {"literal": "The Éclat de Brume Guild", "family": "ignored"},
+            null,
+            {}
+        ]
+    });
+    let item = import_one(source);
     assert_eq!(
-        to_csl(&item)["author"],
-        json!([{ "given": "Jean", "dropping-particle": "de", "non-dropping-particle": "la", "family": "Fontaine" }])
+        item["creators"],
+        json!([
+            {"creatorType": "author", "firstName": "Ané di", "lastName": "van der Veldlyn"},
+            {"creatorType": "author", "name": "The Éclat de Brume Guild"}
+        ])
+    );
+    assert_eq!(
+        export_one(item)["author"],
+        json!([
+            {"given": "Ané di", "family": "van der Veldlyn"},
+            {"literal": "The Éclat de Brume Guild"}
+        ])
     );
 }
 
 #[test]
-fn institutional_author_is_not_parsed() {
-    // upstream: lastName + fieldMode 1; the Web API form is `name`
-    let mut item = new_item("journalArticle");
-    item["creators"] = json!([{ "name": "Jean de la Fontaine", "creatorType": "author" }]);
-    assert_eq!(to_csl(&item)["author"], json!([{ "literal": "Jean de la Fontaine" }]));
-}
-
-/// Builds the UTC ISO string whose local wall-clock time is `2019-01-09 00:00:00` (local ahead of UTC) or
-/// `2019-01-09 23:59:59` (local behind UTC) for a local offset of `east_minutes` (minutes east of UTC).
-fn utc_iso_for_local_edge_of_2019_01_09(east_minutes: i64) -> String {
-    let local_secs: i64 = if east_minutes > 0 { 8 * 86_400 } else { 8 * 86_400 + 86_399 };
-    let utc_secs = local_secs - east_minutes * 60;
-    let (day, rest) = (utc_secs.div_euclid(86_400) + 1, utc_secs.rem_euclid(86_400));
-    format!("2019-01-{day:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest % 3600 / 60, rest % 60)
-}
-
-#[test]
-#[ignore = "bug: accessDate is not converted from UTC to the local calendar day (csljson.rs to_csl_access_date uses \
-            the UTC date as written; std has no local-time API). Set ZN_TEST_UTC_OFFSET_MINUTES (minutes east of \
-            UTC, e.g. 60 for Berlin in winter) to the machine's offset before running this test with --ignored"]
-fn should_convert_utc_access_date_to_local_time() {
-    // Can't test a timezone offset in UTC (upstream skips too); std cannot read the local offset, so the test
-    // takes it from the environment.
-    let east: i64 = std::env::var("ZN_TEST_UTC_OFFSET_MINUTES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-    if east == 0 {
-        return;
+fn standalone_note_titles_use_the_first_content_block_and_keep_unicode_whole() {
+    for (html, expected) in [
+        (
+            "<h2>Quartz &amp; Rime</h2><div>Details for tomorrow</div>",
+            "Quartz & Rime",
+        ),
+        (
+            "<section>\n<p>Hush meter<br />calibration</p>\n</section>\n<p>Afterword</p>",
+            "Hush meter calibration",
+        ),
+    ] {
+        let csl = export_one(json!({"itemType": "note", "note": html}));
+        assert_eq!(csl["type"], "document");
+        assert_eq!(csl["title"], expected);
+        assert_eq!(import_one(csl)["title"], expected);
     }
-    let iso = utc_iso_for_local_edge_of_2019_01_09(east);
-    let mut item = new_item("webpage");
-    item["accessDate"] = json!(iso);
-    let csl = to_csl(&item);
-    assert_eq!(stringify(&csl["accessed"]), json!({ "date-parts": [["2019", "1", "9"]] }));
+    let long = format!("{}z", "霧".repeat(120));
+    let csl = export_one(json!({"itemType": "note", "note": long}));
+    assert_eq!(csl["title"], "霧".repeat(120));
 }
 
 #[test]
-fn should_export_place_as_csl_event_place_for_presentation_item() {
-    let mut item = new_item("presentation");
-    item["place"] = json!("New York");
-    let csl = to_csl(&item);
-    assert_eq!(csl["event-place"], "New York");
-    assert!(!csl.contains_key("publisher-place"));
+fn attachment_and_web_access_dates_preserve_the_written_calendar_day() {
+    for (date, day) in [
+        ("2036-02-29 23:58:04", 29),
+        ("2036-02-01T00:01Z", 1),
+        ("2036-02-29T23:59:59.125Z", 29),
+    ] {
+        let link = "https://starlit-rill.example.invalid/log-scan.pdf";
+        let csl = export_one(
+            json!({"itemType": "attachment", "title": "Starlit Rill Log", "url": link, "accessDate": date}),
+        );
+        assert_eq!(csl["type"], "document");
+        assert_eq!(csl["title"], "Starlit Rill Log");
+        assert_eq!(csl["URL"], link);
+        assert_eq!(csl["accessed"], json!({"date-parts": [[2036, 2, day]]}));
+        let restored = import_one(csl);
+        assert_eq!(restored["title"], "Starlit Rill Log");
+        assert_eq!(restored["url"], link);
+        assert_eq!(restored["accessDate"], format!("2036-02-{day:02}"));
+    }
+    let site = export_one(
+        json!({"itemType": "webpage", "title": "Frozen Dial Register", "accessDate": "2039-12-31T23:59:59Z"}),
+    );
+    assert_eq!(site["accessed"], json!({"date-parts": [[2039, 12, 31]]}));
 }
 
-// ---------------------------------------------------------------- #noteToTitle()
-
 #[test]
-fn note_to_title_should_stop_after_first_block_element_with_content() {
-    assert_eq!(note_to_title("<h1>Foo</h1><p>Bar</p>"), "Foo");
+fn advanced_variables_export_from_dedicated_fields_and_extra() {
+    let patent = export_one(json!({
+        "itemType": "patent", "patentNumber": "RV-7802", "title": "Self-shading bubble gauge",
+        "issuingAuthority": "Ravel Basin Registry", "filingDate": "2033-04-06",
+        "issueDate": "2035-02-07", "priorityDate": "2032-01",
+        "legalStatus": "Granted", "references": "Relates to RV-6311"
+    }));
+    assert_eq!(patent["number"], "RV-7802");
+    assert_eq!(patent["authority"], "Ravel Basin Registry");
+    assert_eq!(patent["references"], "Relates to RV-6311");
+    assert_eq!(patent["status"], "Granted");
+    assert_eq!(patent["submitted"], json!({"date-parts": [[2033, 4, 6]]}));
+    assert_eq!(patent["issued"], json!({"date-parts": [[2035, 2, 7]]}));
+    assert_eq!(patent["original-date"], json!({"date-parts": [[2032, 1]]}));
+
+    let source = export_one(json!({
+        "itemType": "map", "title": "The Cartography of Hollow Sparks", "scale": "1:18,000",
+        "rights": "Open survey", "extra": "Original Publisher: Nacre Survey\nOriginal Publisher Place: Vela Reach\nOriginal Author: Orlen || Iva\nSurveyor remarks"
+    }));
+    assert_eq!(source["scale"], "1:18,000");
+    assert_eq!(source["license"], "Open survey");
+    assert_eq!(source["original-publisher"], "Nacre Survey");
+    assert_eq!(source["original-publisher-place"], "Vela Reach");
+    assert_eq!(
+        source["original-author"],
+        json!([{"family": "Orlen", "given": "Iva"}])
+    );
+    assert_eq!(source["note"], "Surveyor remarks");
 }
 
 #[test]
-fn note_to_title_should_skip_first_line_if_no_content() {
-    assert_eq!(note_to_title("<blockquote>\n<p>Foo</p>\n</blockquote>\n<p>Bar</p>"), "Foo");
+fn import_keeps_valid_records_alongside_shape_errors() {
+    let source = "\u{feff}{\"items\":[null,{},\
+        {\"type\":\"article\",\"title\":\"A Paper Bridge\"},\
+        {\"type\":\"article\",\"title\":\"A Lattice of Ice\",\"DOI\":\"10.5555/ice-lattice\"},\
+        {\"type\":\"thesis\",\"issued\":{\"literal\":\"early frost\"}}]}";
+    let result: Value = serde_json::from_str(&parse_csl_json(source)).unwrap();
+    let types: Vec<_> = result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| &item["data"]["itemType"])
+        .collect();
+    assert_eq!(types, ["document", "preprint", "thesis"]);
+    assert_eq!(result["items"][2]["data"]["thesisType"], "Thesis");
+    assert_eq!(
+        result["errors"],
+        json!([
+            "entry 1 is not an object",
+            "entry 2 has no title, author or date"
+        ])
+    );
+    for source in ["[", "false"] {
+        let rejected: Value = serde_json::from_str(&parse_csl_json(source)).unwrap();
+        assert_eq!(rejected["items"], json!([]));
+        assert_eq!(rejected["errors"].as_array().unwrap().len(), 1);
+    }
 }

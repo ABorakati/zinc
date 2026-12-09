@@ -21,11 +21,7 @@ mod tests {
 
     fn fixtures_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("..")
-            .join("test")
-            .join("cite")
+            .join("tests")
             .join("fixtures")
     }
 
