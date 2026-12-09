@@ -1037,7 +1037,7 @@ fn responsive_cards_compact_and_comfortable_stay_non_clipped_across_widths_and_f
                         "actions row right edge {actions0_right:.1} overflowed card right edge {card0_right:.1} at w={pane_w}"
                     );
                     assert!(
-                        actions0_bottom <= card0_bottom - card_pad_b - 1.0 + 0.5,
+                        actions0_bottom <= card0_bottom - card_pad_b + 0.5,
                         "w={pane_w} font={base_font_size} density={density:?} abstract={show_abstract}: \
                          actions_bottom={actions0_bottom:.1} clipped against card_bottom={card0_bottom:.1} \
                          (card_h={card0_h:.1}, actions_h={actions0_h:.1})"

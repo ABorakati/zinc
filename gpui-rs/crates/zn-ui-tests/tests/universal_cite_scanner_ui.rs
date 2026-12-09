@@ -109,8 +109,8 @@ fn universal_picker_opens_without_lifting_main_window_and_cycles_all_five_format
         );
     }
 
-    // Search for Patel and add it to the cluster.
-    vcx.simulate_input("patel");
+    // Search for Patel's unique citation key (avoiding the unkeyed duplicate ITEM0008).
+    vcx.simulate_input("patel2026foundation");
     draw_view(vcx, &picker, 580., 560.);
     click_selector(vcx, &picker, "integration-result-0", 580., 560.);
     assert_eq!(vcx.read(|cx| picker.read(cx).cluster_len()), 1);
@@ -357,7 +357,7 @@ fn universal_picker_renders_embedded_in_overlay_host_and_copies_pandoc(cx: &mut 
     draw_view(vcx, &overlay, 1024., 760.);
 
     assert!(vcx.debug_bounds("universal-format-pill-3").is_some());
-    vcx.simulate_input("patel");
+    vcx.simulate_input("patel2026foundation");
     draw_view(vcx, &overlay, 1024., 760.);
     click_selector(vcx, &overlay, "integration-result-0", 1024., 760.);
     click_selector(vcx, &overlay, "universal-format-pill-3", 1024., 760.);
