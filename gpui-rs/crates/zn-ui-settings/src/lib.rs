@@ -19,4 +19,7 @@ mod watched_folders_section;
 mod zotero_local_section;
 mod zotero_port_section;
 
+pub use sections::{
+    SectionId, SettingMeta, matching_settings_for_section, query_tokens, section_match_count,
+};
 pub use view::SettingsView;
