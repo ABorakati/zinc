@@ -100,12 +100,29 @@ jobs:
 
   word:
     name: word (windows-latest)
+    env:
+      CARGO_INCREMENTAL: "0"
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Add wasm32-unknown-unknown target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Set up kache Rust build cache (word citeproc-rs wasm)
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+        with:
+          cache-key-prefix: kache-word-cite-wasm
+          cache-dir: ${{ format('{0}/kache-store', runner.temp) }}
+          max-size: 4GiB
+          pr-comment: false
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build pure-Rust citeproc-rs WASM module for word/sidebar tests
+        run: cargo rustc --manifest-path gpui-rs/Cargo.toml --target-dir gpui-rs/target -p zn-cite-runtime --lib --target wasm32-unknown-unknown --locked --crate-type cdylib
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -115,10 +132,10 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-rest-${{ hashFiles('word/shared/bun.lock', 'word/sidebar/bun.lock') }}
+          key: bun-${{ runner.os }}-rest-${{ hashFiles('word/sidebar/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-rest-
 
-      # word/sidebar and word/officejs import word/shared (citeproc comes from its packages).
+      # word/sidebar and word/officejs import word/shared; local demo/test formatting uses zn_cite_runtime.wasm.
       - name: Install word/shared
         working-directory: word/shared
         run: bun install --frozen-lockfile
