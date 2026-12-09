@@ -18,7 +18,9 @@ fn open_first_run_state(
     fixture: &TempLibraryFixture,
 ) -> (Entity<AppState>, EnvIsolationGuard) {
     let env = EnvIsolationGuard::enter(Some(fixture));
-    let app_state = AppState::open_empty_first_run().expect("open empty first-run state");
+    let mut app_state =
+        AppState::open_fast(Some(":memory:".to_owned()), false).expect("open empty first-run state");
+    app_state.open_dialog = Some(ActiveDialog::FirstRun);
     cx.update(|cx| {
         bind_text_input_keys(cx);
         cx.set_global(app_state.build_theme_tokens());
@@ -192,7 +194,7 @@ fn first_run_wizard_skip_button_opens_library_from_step_two(cx: &mut TestAppCont
 fn first_run_import_reference_file_creates_library_and_imports_bibtex(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("first-run-import-other-bib").expect("fixture");
     let (state, _env) = open_first_run_state(cx, &fixture);
-    let bib_path = fixture.root.join("onboarding.bib");
+    let bib_path = fixture.dir.join("onboarding.bib");
     fs::write(
         &bib_path,
         "@article{curie1898,\n  author = {Curie, Marie},\n  title = {Rayons emis par les composes de l'uranium},\n  journal = {Comptes Rendus},\n  year = {1898}\n}\n",
@@ -207,7 +209,7 @@ fn first_run_import_reference_file_creates_library_and_imports_bibtex(cx: &mut T
     cx.run_until_parked();
 
     let titles: Vec<String> = state.read_with(cx, |st, _| {
-        st.all_items.iter().map(|i| i.title.clone()).collect()
+        st.items.iter().map(|i| i.title.clone()).collect()
     });
     assert!(
         titles

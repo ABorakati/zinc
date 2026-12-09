@@ -1376,6 +1376,7 @@ impl OverlayHostView {
     fn advance_after_library_ready(&mut self, opened_path: String, cx: &mut Context<Self>) {
         self.first_run_library_summary = Some(opened_path);
         self.first_run_step = FirstRunStep::CitationEngine;
+        self.last_dialog_tag = Some("first-run".into());
         self.state.update(cx, |st, cx| {
             st.open_dialog = Some(ActiveDialog::FirstRun);
             st.refresh_integrations_status(false, cx);

@@ -122,7 +122,7 @@ pub struct OverlayHostView {
     identifier_input: Entity<ZnTextInput>,
     secondary_input: Entity<ZnTextInput>,
     tertiary_input: Entity<ZnTextInput>,
-    last_dialog_tag: Option<String>,
+    pub(crate) last_dialog_tag: Option<String>,
     needs_input_focus: bool,
     new_item_type: String,
     import_format: String,
@@ -479,14 +479,27 @@ impl OverlayHostView {
         let integration_dialog_view =
             cx.new(|cx| integration_dialog::IntegrationDialogView::new(state.clone(), false, cx));
         let initial_dialog = state.read(cx).open_dialog.clone();
-        let (last_dialog_tag, needs_input_focus) =
-            if let Some(ActiveDialog::IntegrationDialog(ref pending_dlg)) = initial_dialog {
+        let (last_dialog_tag, needs_input_focus) = match initial_dialog {
+            Some(ActiveDialog::IntegrationDialog(ref pending_dlg)) => {
                 let tag = initial_dialog.as_ref().map(dialog_identity_tag);
-                let focus = matches!(pending_dlg.kind.as_str(), "citation" | zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND | "prefs");
+                let focus = matches!(
+                    pending_dlg.kind.as_str(),
+                    "citation" | zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND | "prefs"
+                );
                 (tag, focus)
-            } else {
-                (None, false)
-            };
+            }
+            Some(ActiveDialog::FirstRun) => {
+                dialog_input.update(cx, |inp, cx| {
+                    inp.set_placeholder(
+                        "Paste Zotero API key (from zotero.org/settings/keys)",
+                        cx,
+                    );
+                    inp.set_text("", cx);
+                });
+                (Some("first-run".into()), false)
+            }
+            _ => (None, false),
+        };
 
         Self {
             state,
