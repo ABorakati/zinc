@@ -1,5 +1,7 @@
+pub mod citavi;
 pub mod endnote;
 pub mod mendeley;
+pub mod papers3;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod relink;
 pub mod resolve_files;
