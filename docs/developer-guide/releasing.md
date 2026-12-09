@@ -16,11 +16,11 @@ The browser extension (the Zinc Connector) has its own zips, workflow and store 
 
 ## Release notes
 
-The release notes are the version's section of `CHANGELOG.md` at the repository root ([Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)). Before a release:
+Release notes are sourced from the matching version section in root `CHANGELOG.md` ([Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)). When cutting a release:
 
-1. Rename `## [Unreleased]` to `## [<version>] - <yyyy-mm-dd>` and add an empty `## [Unreleased]` above it.
-2. At the end of the file, point `[unreleased]` at `compare/v<version>...HEAD` and add a `[<version>]` link to `compare/v<previous>...v<version>`.
-3. Pass that section, with the install instructions, to `release.ts --notes`.
+1. Move `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>` and open a fresh `## [Unreleased]` section above it.
+2. Update the comparison links at the bottom of `CHANGELOG.md` (`[unreleased]` to `compare/v<version>...HEAD`, plus `[<version>]` to `compare/v<previous>...v<version>`).
+3. Supply that section alongside the install notes to `release.ts --notes`.
 
 ## Build provenance attestations
 
@@ -216,7 +216,7 @@ From 0.3.0 the Linux and macOS packages of a release are the Rust app's, built a
 
 | Job | Runner | What it does |
 | --- | --- | --- |
-| `web-parts` | `ubuntu-24.04` | Builds the parts that are the same on every OS, once: Zotero's document worker, the reader page (`reader-host/dist`, from `zotero/reader` at the commit in `ZOTERO_READER_COMMIT`) and the note editor page (`note-host/dist`). Passes them on as one artifact |
+| `web-parts` | `ubuntu-24.04` | (Historical legacy Bun workflow, retired) Built shared web assets before `gpui-rs.yml` and `extension.yml` replaced it |
 | `appimage` | `ubuntu-24.04` | Unpacks the parts, installs `core` and `gpui-ui`, fetches the vendored Zotero code, makes the empty fulltext placeholder, runs `bun scripts/appimage.ts` (bytecode by default, `--aot` with `linux_build=aot`) |
 | `dmg` | `macos-15` | The same steps, then the AOT package (`package.ts --aot`), a start check of it (`scripts/start-check.ts`) and `bun scripts/dmg.ts --aot --no-package`. If any of these fails, `bun scripts/dmg.ts` (bytecode) instead |
 | `release-appimage`, `release-dmg` | `ubuntu-24.04` | Only for a release. They take the finished files from the artifact of `appimage` or `dmg`, sign the provenance statement and attach the files. They check out nothing and run no repository code; they are the only jobs with a write token. The build jobs run with a read-only token |
@@ -232,7 +232,7 @@ gh workflow run desktop-packages.yml -f release_tag=v0.1.10
 gh workflow run desktop-packages.yml -f mac_build=bytecode -f linux_build=aot   # other builds, artifacts only
 ```
 
-With an empty `release_tag` a manual run only builds and keeps the artifacts. Pinning a new `zotero/reader` commit means changing `ZOTERO_READER_COMMIT` in the workflow; the reader cache key includes it. The document worker is built from the commit in `DOCWORKER_COMMIT` in `scripts/build-docworker.sh`, and the workflows' cache key is a hash of that script. Every action in the workflows is pinned to a full commit with its version in a comment (`scripts/workflows.test.ts` checks this); to update one, look up the new commit of its release tag and change both.
+With an empty `release_tag` a manual run only builds and keeps the artifacts. Every action in the workflows is pinned to a full commit with its version in a comment (`scripts/workflows.test.ts` checks this); to update one, look up the new commit of its release tag and change both.
 
 The workflow does not run on every push, only by hand: the macOS job can wait a long time for a runner. The Rust app's macOS tests run in `gpui-rs.yml` on every push.
 

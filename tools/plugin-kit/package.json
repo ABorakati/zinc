@@ -2,6 +2,7 @@
 	"name": "@zinc/plugin-kit",
 	"version": "0.1.0",
 	"private": true,
+	"license": "MIT OR Apache-2.0",
 	"type": "module",
 	"description": "Tools for Zinc plugin authors: build a plugin (Rust or QuickJS), validate a manifest, describe its permissions, pack a .zplugin, and run a built plugin in the Rust runtime (zn-wasm-runtime) for smoke tests.",
 	"main": "src/index.ts",

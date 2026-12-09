@@ -164,7 +164,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>AGPL-3.0. Not affiliated with the Zotero project.</string>
+	<string>MIT OR Apache-2.0. Not affiliated with the Zotero project.</string>
 </dict>
 </plist>
 EOF

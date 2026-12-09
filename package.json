@@ -1,6 +1,7 @@
 {
 	"name": "zotero-next",
 	"private": true,
+	"license": "MIT OR Apache-2.0",
 	"scripts": {
 		"docs:dev": "cd website && bun run docs:dev",
 		"docs:build": "cd website && bun run docs:build",

@@ -8,7 +8,7 @@ web (the project website in `website/`, published on GitHub Pages at `https://ab
 
 ## Users
 
-Researchers, clinicians, and writers who already keep a Zotero library and want a faster native desktop and browser app that stays compatible with Zotero, Word citations, and AI agents. Zinc started as the author's own daily Zotero replacement and is developed as an open-source side project (AGPL-3.0-or-later, no warranty).
+Researchers, clinicians, and writers who already keep a Zotero library and want a faster native desktop and browser app that stays compatible with Zotero, Word citations, and AI agents. Zinc started as the author's own daily Zotero replacement and is developed as an open-source side project (MIT OR Apache-2.0, no warranty).
 
 ## Product Purpose
 
@@ -29,7 +29,7 @@ Windows 10/11 x64, Linux x64, macOS Apple Silicon, and modern browsers (Chrome/E
 - Extensibility: Sandboxed WebAssembly plugins (`zinc:plugin@0.1.0`) powered by Wasmtime with Install/Uninstall in Settings and the Plugin Manager.
 - Browser edition: The exact pure-Rust GPUI app compiled to WebAssembly (`zn-gpui-web`), runnable standalone as a live web demo or inside the browser connector.
 - Current limits: Existing Zotero XPI plugins must be ported to Zinc's WebAssembly format; Word COM add-in and closed-app browser connector are Windows-only (Office.js preview is cross-platform); no Google Docs integration; LibreOffice Writer sidebar is Windows preview only.
-- Public repository (`https://github.com/ABorakati/zinc`), public GitHub Releases with build attestations, licensed under GNU AGPL-3.0-or-later.
+- Public repository (`https://github.com/ABorakati/zinc`), public GitHub Releases with build attestations, dual-licensed under MIT OR Apache-2.0.
 
 ## Brand Commitments
 

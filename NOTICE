@@ -1,0 +1,77 @@
+Zinc
+Copyright (c) 2026 Aditya Borakati
+
+Zinc is dual-licensed under the MIT License (LICENSE-MIT) or the Apache License,
+Version 2.0 (LICENSE-APACHE), at your option.
+
+This is an independent project and is not affiliated with or endorsed by the
+Zotero project or the Corporation for Digital Scholarship.
+
+================================================================================
+Contributor Acknowledgements
+================================================================================
+
+- Andrea Alberti: contributions to Conventional Commits and Keep a Changelog
+  conventions and commit-message validation in this repository.
+
+================================================================================
+Bundled Third-Party Components
+================================================================================
+
+Zinc bundles or links the following third-party open-source components, each
+subject to its own license terms:
+
+- Zed GPUI (gpui-unofficial, gpui_web, gpui_wgpu)
+  License: Apache-2.0
+  Source: https://github.com/zed-industries/zed
+
+- Quiet.md (reference UI inspiration and legacy editor components)
+  License: MIT
+  Source: https://github.com/s1dashu/quiet-md
+
+- Better BibTeX (citation key formula design and export conventions)
+  License: MIT
+  Source: https://github.com/retorquere/zotero-better-bibtex
+
+- citeproc-rs (Zinc's fork) and other MPL-2.0 Rust crates
+  License: MPL-2.0 (file-level copyleft; source available at
+  https://github.com/ABorakati/citeproc-rs and via Cargo dependency metadata;
+  see gpui-rs/assets/third-party/rust-crates.json and Settings > About for the
+  complete Rust crate inventory)
+  Upstream: https://github.com/cormacrelf/citeproc-rs
+
+- Bundled Fonts (Inter, IBM Plex Sans, Source Sans 3, Source Serif 4, Literata,
+  Manrope, Noto Sans Arabic, Noto Sans Hebrew) and Academicons (DOI icon)
+  License: SIL Open Font License 1.1 (SIL OFL 1.1)
+  Sources: https://scripts.sil.org/OFL , https://github.com/jpswalsh/academicons
+
+- Lucide Icons
+  License: ISC
+  Source: https://lucide.dev
+
+- SQLite and @sqlite.org/sqlite-wasm
+  License: Public Domain
+  Source: https://sqlite.org
+
+- CSL 1.0.2 Citation Styles (39 unmodified styles from the Citation Style
+  Language styles repository)
+  License: CC-BY-SA 3.0
+  Source: https://github.com/citation-style-language/styles
+
+================================================================================
+Optional User-Supplied Components (Not Bundled)
+================================================================================
+
+The following third-party components are NOT bundled with Zinc and are governed
+by their own licenses if supplied or installed separately by the user:
+
+- citeproc-js (https://github.com/Juris-M/citeproc-js)
+  License: CPAL-1.0 / AGPL-3.0
+
+- Zotero Translators and Translation Framework
+  (https://github.com/zotero/translators, https://github.com/zotero/translate)
+  License: AGPL-3.0
+
+- Zinc Browser Connector (separate repository: https://github.com/ABorakati/zinc-connector,
+  forked from https://github.com/zotero/zotero-connectors)
+  License: AGPL-3.0

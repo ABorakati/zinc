@@ -1,5 +1,5 @@
 //! Settings > About: Zinc's version and licence, the bundled third-party components
-//! (translators, citeproc, SQLite, GPUI, fonts, and icons), and a searchable virtualised list
+//! (citeproc-rs, CSL styles, GPUI, SQLite, fonts, and icons), and a searchable virtualised list
 //! of every Rust library compiled into Zinc.
 
 use std::collections::BTreeMap;
@@ -33,34 +33,28 @@ struct BundledComponent {
 
 const BUNDLED_COMPONENTS: &[BundledComponent] = &[
     BundledComponent {
-        name: "Zotero translators and schema",
-        purpose: "Web page importers and Zotero-compatible item types and fields.",
-        license: "AGPL-3.0",
-        url: "https://github.com/zotero/translators",
-    },
-    BundledComponent {
-        name: "citeproc-js",
-        purpose: "Zotero's citation and bibliography formatter.",
-        license: "CPAL-1.0 / AGPL-3.0",
-        url: "https://github.com/Juris-M/citeproc-js",
-    },
-    BundledComponent {
         name: "citeproc-rs (Zinc's fork)",
         purpose: "Fast built-in citation and bibliography formatter.",
         license: "MPL-2.0",
         url: "https://github.com/ABorakati/citeproc-rs",
     },
     BundledComponent {
-        name: "SQLite & sqlite-wasm",
-        purpose: "Local library database, plus sqlite-wasm in the browser edition.",
-        license: "Public domain",
-        url: "https://sqlite.org",
+        name: "CSL 1.0.2 citation styles",
+        purpose: "39 unmodified citation styles from the Citation Style Language styles repository.",
+        license: "CC-BY-SA 3.0",
+        url: "https://github.com/citation-style-language/styles",
     },
     BundledComponent {
         name: "GPUI",
         purpose: "Hardware-accelerated interface framework from Zed.",
         license: "Apache-2.0",
         url: "https://github.com/zed-industries/zed",
+    },
+    BundledComponent {
+        name: "SQLite & sqlite-wasm",
+        purpose: "Local library database, plus sqlite-wasm in the browser edition.",
+        license: "Public domain",
+        url: "https://sqlite.org",
     },
     BundledComponent {
         name: "Bundled fonts",
@@ -257,7 +251,7 @@ impl AboutSection {
                 BadgeTone::Primary,
                 theme,
             ))
-            .child(status_badge("GNU AGPL-3.0", BadgeTone::Muted, theme))
+            .child(status_badge("MIT OR Apache-2.0", BadgeTone::Muted, theme))
             .child(
                 button(
                     "settings-about-github",

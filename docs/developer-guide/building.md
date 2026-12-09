@@ -205,7 +205,7 @@ bash gpui-rs/scripts/build-wasm-app.sh --target extension --release
 
 Serve `gpui-rs/dist/web/` over HTTP (for example `python3 -m http.server 8080`) and open `http://localhost:8080` in Chrome, Edge, Firefox or Safari.
 
-The extension bundle also builds `zn-core-wasm` from `core/native` (the browser library's database worker runs it) and copies the Zotero reader from `reader-host/dist` when that exists (`ZN_READER_DIST` picks another folder). It needs nothing from `gpui-ui/`. Pack it into the extension with the connector's `scripts/package.ts --library gpui-rs/dist/extension` ([Releasing the browser extension](extension-release.md)).
+The extension bundle also builds `zn-core-wasm` from `core/native` (the browser library's database worker runs it) and copies the clean-room EPUB/snapshot reader from `extension/dist/reader` (building it automatically via `bun extension/build.ts --reader-only` when absent; `ZN_READER_DIST` picks another folder). Pack it into the MV3 extension with `bun extension/build.ts --library gpui-rs/dist/extension` ([Releasing the browser extension](extension-release.md)).
 
 ## Windows companion components
 

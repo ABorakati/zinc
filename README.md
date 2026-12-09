@@ -12,7 +12,7 @@
 ![Runtime: Native Rust](https://img.shields.io/badge/runtime-Native%20Rust-B7410E?logo=rust&logoColor=white)
 ![Native PDF: Pure Rust hayro](https://img.shields.io/badge/native%20PDF-Pure%20Rust%20hayro-B7410E?logo=rust&logoColor=white)
 ![Plugins: Wasmtime WASM](https://img.shields.io/badge/plugins-Wasmtime%20WASM-654FF0?logo=webassembly&logoColor=white)
-[![Licence: AGPL-3.0-or-later](https://img.shields.io/badge/licence-AGPL--3.0--or--later-A42E2B?logo=gnu&logoColor=white)](LICENSE)
+[![Licence: MIT OR Apache-2.0](https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-084CCF)](LICENSE-MIT)
 ![Built with Claude Code](https://img.shields.io/badge/built%20with-Claude%20Code-D97757?logo=claude&logoColor=white)
 
 ![The library window in cards view, with collections on the left and the item pane on the right](docs/screenshots/library-cards-light.png)
@@ -332,7 +332,7 @@ It also runs a small **MCP server** so an AI agent can read the open document an
 Two routes put web pages and references into the library:
 
 1. **The Zotero connector port.** While the app runs it answers on port 23119 like Zotero does, so the official Zotero Connector extension works. Only one program can own that port, so close desktop Zotero first.
-2. **The native-messaging fork (Chrome and Edge, Windows).** A fork of the connector talks to the pure-Rust native host (`zn-connector-host`, installed as `zotero-next-host.exe`), so you can save pages, PDFs and references **while the app is closed**. They go straight into the library and sync the next time the app runs. The installer registers the host and shows how to load the extension. The extension's source is its own repository, [ABorakati/zinc-connector](https://github.com/ABorakati/zinc-connector) (branch `zotero-next`), a fork of [zotero/zotero-connectors](https://github.com/zotero/zotero-connectors) under the same AGPL-3.0 licence.
+2. **The native-messaging fork (Chrome and Edge, Windows).** A fork of the connector talks to the pure-Rust native host (`zn-connector-host`, installed as `zotero-next-host.exe`), so you can save pages, PDFs and references **while the app is closed**. They go straight into the library and sync the next time the app runs. The installer registers the host and shows how to load the extension. The extension's source is its own repository, [ABorakati/zinc-connector](https://github.com/ABorakati/zinc-connector) (branch `zotero-next`), a fork of [zotero/zotero-connectors](https://github.com/zotero/zotero-connectors) under Zotero's AGPL-3.0 licence.
 
    With the fork, clicking the toolbar button saves the page and opens a popup under the button: choose or search the target collection, **Cancel** or **Remove** the save (to the Trash), or **Open PDF**, **Open in Zinc** and **Open library**. Right-click the button and choose **Open Zinc library** to browse and edit your library in a browser tab. A computer has one library: the app's, when the app is installed. A library held in the browser can be moved into the app. The helper refuses account routes (sync, integrations), routes that act on the computer (open a URL, reveal a file, raw files, Mendeley import) and any request that names a local path or linked file. See [Adding items](docs/user-guide/adding-items.md#the-browser-connector).
 
@@ -395,8 +395,8 @@ If you also work on the legacy Bun/SolidJS frontend (`gpui-ui/`), the TypeScript
 | `core/` | The earlier TypeScript core (reference code, migrations, the earlier `fetch-zotero-vendor.ts`, replaced by the Rust `zinc-vendor`, the MCP stdio script) and its fuzz and integration tests. The released app does not run it |
 | `gpui-ui/` | The earlier Bun/SolidJS/GPUIX interface and its historical benchmark and packaging scripts. The released app does not run it |
 | `word/` | The Word add-in (`addin/`, C#), its sidebar (`sidebar/`, TypeScript) and a test harness |
-| `connector-host/` | Installation scripts and legacy Bun wrapper for the browser connector native-messaging host (the pure-Rust host lives in `core/native/crates/zn-connector-host`) |
-| `reader-host/` | The page for Zotero's web reader, used by snapshot and EPUB tabs |
+| `connector-host/` | Installation scripts for the browser connector native-messaging host (the pure-Rust host lives in `core/native/crates/zn-connector-host`) |
+| `extension/` | Clean-room MV3 browser extension (`MIT OR Apache-2.0`), including its EPUB/snapshot reader (`reader/`) and Bun bundler (`build.ts`) |
 | `note-host/` | The page for the note editor |
 | `vendor/` | Upstream Zotero repositories fetched by build scripts (git-ignored) |
 | `website/` | The project website (Astro): home, features, compare and download pages, plus these docs. Published at <https://aborakati.github.io/zinc/>; to run it locally, from the repo root: `bun run docs:dev` |
@@ -424,7 +424,9 @@ This is an independent project and is not affiliated with or endorsed by Zotero.
 
 ## Licence
 
-Zinc is licensed under the **GNU Affero General Public License, version 3 or later** ([`LICENSE`](LICENSE)), the same licence as Zotero. The Zotero code that is built into it (translators, translate framework, utilities, schema, web reader and note editor) is AGPL-3.0 as well. See [`core/vendor/zotero/README.md`](core/vendor/zotero/README.md) (the folder is created by `zinc-vendor fetch`, see `docs/developer-guide/translators.md`); fuller notices travel with each vendored folder. Code adapted from MIT-licensed projects, such as Better BibTeX, keeps its own notice.
+Zinc is dual-licensed under the **MIT License** ([`LICENSE-MIT`](LICENSE-MIT)) or the **Apache License, Version 2.0** ([`LICENSE-APACHE`](LICENSE-APACHE)), at your option. See [`NOTICE`](NOTICE) for contributor acknowledgements and bundled third-party component notices (`citeproc-rs` under MPL-2.0, 39 unmodified CSL 1.0.2 styles under CC-BY-SA 3.0, GPUI under Apache-2.0, Quiet.md and Better BibTeX design under MIT, bundled fonts and Academicons under SIL OFL 1.1, Lucide icons under ISC, and SQLite in the Public Domain).
+
+Optional user-supplied external components — such as Zotero's translators and translation framework (AGPL-3.0, fetched separately with `zinc-vendor fetch`; see [`docs/developer-guide/translators.md`](docs/developer-guide/translators.md)), `citeproc-js` (CPAL-1.0 / AGPL-3.0), and the separate browser connector repository [ABorakati/zinc-connector](https://github.com/ABorakati/zinc-connector) (AGPL-3.0) — are not bundled in Zinc's source or releases and remain under their own licences.
 
 ## A side project, with no warranty
 
