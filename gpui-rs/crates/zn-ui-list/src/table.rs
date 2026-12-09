@@ -1015,7 +1015,12 @@ impl ItemsPaneView {
                 } else {
                     f32::from(window.viewport_size().width)
                 };
-                fit_columns_to_window_widths(&cols, pane_w)
+                let cb_w = if self.state.read(cx).show_list_checkboxes {
+                    CHECKBOX_COL_W
+                } else {
+                    0.0
+                };
+                fit_columns_to_window_widths(&cols, (pane_w - cb_w).max(1.0))
             }
         };
 

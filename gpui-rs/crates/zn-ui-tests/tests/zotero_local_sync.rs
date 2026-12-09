@@ -1281,7 +1281,7 @@ fn the_app_reads_on_start_writes_after_edits_and_remembers_its_settings() {
         assert!(state.read(cx).zotero_local_view().status.write_enabled);
 
         // after changes: a later edit goes out by itself
-        edit_title(&db, "PAPER001", "Edited again", None);
+        edit_title(&db, "PAPER001", "Edited again", Some("2030-01-01T00:00:00Z"));
         wait_for("the second edit to reach Zotero", || {
             poll(cx);
             let status = state.read(cx).zotero_local_view().status;
