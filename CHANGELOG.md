@@ -6,6 +6,19 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-09
+
+### Added
+- **Selection Checkboxes & Select All on Item Lists:** added leading selection checkboxes on both **Cards view** and **Classic Table view** (click toggles an item, Shift+click selects a range), an indeterminate/checked **Select All** toggle (in the Sort bar for Cards view and the leading column header for Classic Table), a quick **Clear** selection action, and a **Show selection checkboxes** toggle in **Customize Cards** and **Settings > Layout**.
+- **Nested Dropdown & List Scrollbar Indicator:** added a subtle right-edge scrollbar thumb indicator and persistent scroll state on item pane pickers (`Item Type`, `Add to Collection`) so long scrollable pickers clearly show scroll position.
+- **OS-Aware Website Downloads & Web Edition Highlight:** updated the download page and homepage with automatic OS detection, per-platform install instructions, side-by-side Web Edition & Browser Extension downloads, and clarified 2,867-style CSL parity results.
+
+### Fixed
+- **Nested Scrollable Lists Bleeding Scroll Outside:** isolated scrolling with `.occlude()` and `.flex_none()` rows across 20+ nested dropdowns, pickers, Settings lists (including the 2,867-style CSL list and BBT scope dropdown), modal dialog lists, and reader popovers so scrolling inside a list never scrolls the outer pane underneath.
+- **Customize Cards in the Wrench Menu:** fixed **Customize Cards…** in the toolbar wrench (Tools) menu and top menu bar via `MenuAction::OpenCustomizeCards` so it opens the **Customise Cards** dialog instead of Settings > Appearance.
+- **Fit Columns to Window with Checkboxes:** accounted for the 32 px checkbox column width when fitting Classic Table columns to the window width.
+- **CI Build Speed & Reliability:** switched release builds to thin parallel LTO, split macOS packaging after tests, pinned Linux CI runners to `ubuntu-24.04`, and enabled remote S3 `kache` caching.
+
 ## [0.4.7] - 2026-12-09
 
 ### Added
@@ -681,7 +694,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.7...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.8...HEAD
+[0.4.8]: https://github.com/ABorakati/zinc/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/ABorakati/zinc/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/ABorakati/zinc/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/ABorakati/zinc/compare/v0.4.4...v0.4.5
