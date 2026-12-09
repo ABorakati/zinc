@@ -702,6 +702,15 @@ pub fn render_header(
                             disabled: false,
                             action: MenuAction::FindFullText(more_key.clone()),
                         },
+                        PopupMenuItem::Action {
+                            label: "Find Reference Updates…".into(),
+                            icon: Some("refresh-cw".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::FindReferenceUpdates(vec![more_key.clone()]),
+                        },
                     ]);
                     if !copy_items.is_empty() {
                         menu_items.push(PopupMenuItem::Separator);

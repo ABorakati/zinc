@@ -53,7 +53,12 @@ pub use backend::{
 };
 pub use backend::{
     DuplicateMergeField, DuplicateMergeItem, DuplicateMergeSession, DuplicateMergeUnion,
-    DuplicateMergeValue, core_error_message, field_label, open_duplicate_merge_session, value_text,
+    DuplicateMergeValue, ReferenceUpdateEntry, ReferenceUpdateSession, core_error_message,
+    field_label, open_duplicate_merge_session, value_text,
+};
+pub use zn_connector::additems::reference_updates::{
+    ChangeKind as ReferenceUpdateChangeKind, FieldDiff as ReferenceUpdateFieldDiff,
+    PreprintUpgradeInfo, ReferenceUpdateProposal, UpdateCheckStatus,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::{

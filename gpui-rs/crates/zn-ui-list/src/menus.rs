@@ -551,6 +551,24 @@ fn item_menu_entry_items(
                 out.extend(find_pdf_via_library_entry(st, item));
             }
         }
+        ItemMenuEntry::FindReferenceUpdates => {
+            if !in_trash && is_regular(item) {
+                let target_keys = if keys.len() > 1 {
+                    keys.to_vec()
+                } else {
+                    vec![item.key.clone()]
+                };
+                out.push(action_item(
+                    "Find Reference Updates…",
+                    Some("refresh-cw"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::FindReferenceUpdates(target_keys),
+                ));
+            }
+        }
         ItemMenuEntry::RetrieveMetadata => {
             if !in_trash
                 && item.item_type == "attachment"

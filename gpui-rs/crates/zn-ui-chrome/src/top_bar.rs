@@ -488,6 +488,15 @@ impl TopBarView {
                         MenuAction::OpenDuplicateMerge,
                     ),
                     menu_action(
+                        "Find Reference Updates…",
+                        Some("refresh-cw"),
+                        None,
+                        false,
+                        false,
+                        st.selected_keys.is_empty(),
+                        MenuAction::FindReferenceUpdates(st.selected_keys.clone()),
+                    ),
+                    menu_action(
                         "Manage Plugins…",
                         Some("plug"),
                         None,

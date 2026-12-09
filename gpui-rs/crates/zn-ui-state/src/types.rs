@@ -579,6 +579,8 @@ pub enum MenuAction {
     #[cfg(not(target_arch = "wasm32"))]
     FindPdfViaLibrary(String),
     RetrieveMetadataForPdf(Vec<String>),
+    /// "Find Reference Updates…": query Crossref/OpenAlex/PubMed/arXiv/Open Library for missing metadata or preprint → published upgrades.
+    FindReferenceUpdates(Vec<String>),
     /// "Duplicate Item": copy these top-level items (fields, creators, tags, collections; no children).
     DuplicateItems(Vec<String>),
     /// "Create Parent Item…": ask for an identifier or an item type, then move the attachment or note under the new item.
@@ -806,6 +808,7 @@ pub enum ActiveDialog {
         action: BulkEdit,
     },
     IntegrationDialog(zn_services::PendingIntegrationDialog),
+    ReferenceUpdates,
 }
 
 fn default_true() -> bool {

@@ -18,6 +18,7 @@ pub enum ItemMenuEntry {
     AddNote,
     AddAttachment,
     FindFullText,
+    FindReferenceUpdates,
     RetrieveMetadata,
     FileTools,
     AddToCollection,
@@ -51,6 +52,7 @@ impl ItemMenuEntry {
         Self::AddNote,
         Self::AddAttachment,
         Self::FindFullText,
+        Self::FindReferenceUpdates,
         Self::RetrieveMetadata,
         Self::FileTools,
         Self::AddToCollection,
@@ -84,6 +86,7 @@ impl ItemMenuEntry {
             Self::AddNote => "add_note",
             Self::AddAttachment => "add_attachment",
             Self::FindFullText => "find_full_text",
+            Self::FindReferenceUpdates => "find_reference_updates",
             Self::RetrieveMetadata => "retrieve_metadata",
             Self::FileTools => "file_tools",
             Self::AddToCollection => "add_to_collection",
@@ -122,6 +125,7 @@ impl ItemMenuEntry {
             Self::AddNote => "Add Note",
             Self::AddAttachment => "Add Attachment",
             Self::FindFullText => "Find Full Text",
+            Self::FindReferenceUpdates => "Find Reference Updates",
             Self::RetrieveMetadata => "Retrieve Metadata for PDF",
             Self::FileTools => "File management (rename, move, convert, attach newest)",
             Self::AddToCollection => "Add to Collection",
@@ -153,6 +157,7 @@ impl ItemMenuEntry {
             Self::AddNote
             | Self::AddAttachment
             | Self::FindFullText
+            | Self::FindReferenceUpdates
             | Self::RetrieveMetadata
             | Self::FileTools => 1,
             Self::AddToCollection
@@ -185,6 +190,7 @@ impl ItemMenuEntry {
                 | Self::AddNote
                 | Self::AddAttachment
                 | Self::FindFullText
+                | Self::FindReferenceUpdates
                 | Self::RetrieveMetadata
                 | Self::AddToCollection
                 | Self::DuplicateItem

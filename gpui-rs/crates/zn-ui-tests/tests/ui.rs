@@ -50,6 +50,7 @@ mod reader_outline_jump;
 mod reader_annotations;
 mod reader_sidebar_merged;
 mod reading_view_interactions;
+mod reference_updates;
 mod retrieve_pdf_metadata;
 mod saved_search_full;
 mod scenarios;

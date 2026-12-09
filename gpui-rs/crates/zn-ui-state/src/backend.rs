@@ -101,6 +101,8 @@ mod import_full;
 pub use fulltext_attach::FullTextPdfFinder;
 mod pdf_metadata;
 pub use pdf_metadata::MetadataHttpHook;
+mod reference_updates;
+pub use reference_updates::{ReferenceUpdateEntry, ReferenceUpdateSession};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_events;
@@ -359,6 +361,9 @@ pub struct AppState {
     pub duplicate_groups: Vec<DuplicateGroupUi>,
     /// The set loaded in the Duplicate Merge pane (master, differing fields, choices).
     pub duplicate_merge: Option<DuplicateMergeSession>,
+    /// Active "Find Reference Updates" review session (single or batch).
+    pub reference_updates: Option<ReferenceUpdateSession>,
+    reference_updates_generation: u64,
     duplicates_loaded: bool,
     duplicates_library_id: Option<i64>,
     boot_generation: u64,
@@ -888,6 +893,8 @@ impl AppState {
             remote_daemon_dialog_id: None,
             duplicate_groups: Vec::new(),
             duplicate_merge: None,
+            reference_updates: None,
+            reference_updates_generation: 0,
             duplicates_loaded: false,
             duplicates_library_id: None,
             boot_generation: 0,
@@ -5029,6 +5036,9 @@ impl AppState {
             MenuAction::FindPdfViaLibrary(key) => self.find_pdf_via_library(&key, cx),
             MenuAction::RetrieveMetadataForPdf(keys) => {
                 self.retrieve_metadata_for_pdfs(keys, cx);
+            }
+            MenuAction::FindReferenceUpdates(keys) => {
+                self.find_reference_updates(keys, cx);
             }
             MenuAction::DuplicateItems(keys) => self.duplicate_items(keys, cx),
             MenuAction::OpenCreateParentDialog(key) => self.open_create_parent_dialog(key, cx),

@@ -24,6 +24,7 @@ use crate::RemoveTagColorTarget;
 
 mod add_items_dialog;
 pub(crate) mod integration_dialog;
+mod reference_update_dialog;
 mod trash_confirm_dialog;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_install;
@@ -514,6 +515,10 @@ impl OverlayHostView {
         self.state.update(cx, |st, cx| {
             if let Some(ActiveDialog::IntegrationDialog(pending)) = st.open_dialog.clone() {
                 st.answer_integration_dialog(&pending.id, &pending.secret, None, cx);
+                return;
+            }
+            if matches!(st.open_dialog, Some(ActiveDialog::ReferenceUpdates)) {
+                st.close_reference_updates(cx);
                 return;
             }
             st.open_dialog = None;
@@ -1572,6 +1577,7 @@ impl OverlayHostView {
                 _ => 520.,
             },
             ActiveDialog::SavedSearchBuilder | ActiveDialog::EditSavedSearch { .. } => 600.,
+            ActiveDialog::ReferenceUpdates => 640.,
             _ => 400.,
         };
 
@@ -1803,6 +1809,9 @@ impl OverlayHostView {
             }
             ActiveDialog::IntegrationDialog(_) => {
                 self.integration_dialog_view.clone().into_any_element()
+            }
+            ActiveDialog::ReferenceUpdates => {
+                self.render_reference_update_dialog(theme, cx)
             }
         };
 
@@ -7403,6 +7412,7 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         ActiveDialog::IntegrationDialog(pending) => {
             format!("integration-dialog:{}:{}", pending.kind, pending.id)
         }
+        ActiveDialog::ReferenceUpdates => "reference-updates".into(),
     }
 }
 
