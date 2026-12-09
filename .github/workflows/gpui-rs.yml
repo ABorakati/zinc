@@ -49,14 +49,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-latest, macos-latest, ubuntu-24.04]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install Linux GTK, WebKitGTK, XKB, Vulkan, and mold linker
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         shell: bash
         run: |
           sudo apt-get update
@@ -113,9 +113,6 @@ jobs:
           cache-dir: ${{ runner.os == 'Windows' && format('{0}/kache-store', runner.temp) || '' }}
           max-size: ${{ secrets.KACHE_S3_BUCKET != '' && '4GiB' || '1.5GiB' }}
           pr-comment: false
-          # Must stay true on main/release/dispatch when S3 is enabled so kache-action does NOT set
-          # KACHE_REMOTE_READONLY=1 / remote_readonly=true; our explicit `working-directory: gpui-rs`
-          # step below then saves the sharded manifest and pushes all blobs with `kache sync --push --all`.
           save-cache: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
 
       - name: Install cargo-nextest
@@ -150,23 +147,11 @@ jobs:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
         run: cargo test --manifest-path gpui-rs/Cargo.toml --workspace --locked --doc --no-fail-fast --target-dir gpui-rs/target
 
-      - name: Push kache artifacts and sharded manifest to S3
-        if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
-        working-directory: gpui-rs
-        shell: bash
-        env:
-          KACHE_HAS_S3: ${{ secrets.KACHE_S3_BUCKET != '' }}
-        run: |
-          if [ "$KACHE_HAS_S3" = "true" ] && [ -n "${RUSTC_WRAPPER:-}" ]; then
-            "$RUSTC_WRAPPER" save-manifest --manifest-key "gpui-test-${{ runner.os }}" --namespace "gpui-test-${{ runner.os }}"
-            "$RUSTC_WRAPPER" sync --push --all --allow-partial
-          fi
-
   wasm32:
     name: wasm32 check
     env:
       CARGO_INCREMENTAL: "0"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -201,18 +186,6 @@ jobs:
         shell: bash
         run: cargo check --manifest-path core/native/Cargo.toml -p zn-core-wasm --target wasm32-unknown-unknown --locked --target-dir core/native/target
 
-      - name: Push kache wasm32 artifacts and sharded manifest to S3
-        if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
-        working-directory: gpui-rs
-        shell: bash
-        env:
-          KACHE_HAS_S3: ${{ secrets.KACHE_S3_BUCKET != '' }}
-        run: |
-          if [ "$KACHE_HAS_S3" = "true" ] && [ -n "${RUSTC_WRAPPER:-}" ]; then
-            "$RUSTC_WRAPPER" save-manifest --manifest-key gpui-wasm32 --namespace gpui-wasm32
-            "$RUSTC_WRAPPER" sync --push --all --allow-partial
-          fi
-
   # Windows & Linux packaging run in parallel with `test`; macOS packaging runs in `package-macos`
   # right after `test` so it never collides on GitHub's single macOS runner and auto-cancels.
   package:
@@ -223,7 +196,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-24.04]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -248,7 +221,7 @@ jobs:
           fi
 
       - name: Install Linux desktop packaging libraries and mold linker
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         shell: bash
         run: |
           sudo apt-get update
@@ -296,9 +269,6 @@ jobs:
           cache-dir: ${{ runner.os == 'Windows' && format('{0}/kache-store', runner.temp) || '' }}
           max-size: ${{ secrets.KACHE_S3_BUCKET != '' && '4GiB' || '1.5GiB' }}
           pr-comment: false
-          # Must stay true on main/release/dispatch when S3 is enabled so kache-action does NOT set
-          # KACHE_REMOTE_READONLY=1 / remote_readonly=true; our explicit `working-directory: gpui-rs`
-          # step below then saves the sharded manifest and pushes all blobs with `kache sync --push --all`.
           save-cache: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
 
       # Lucide SVGs are checked into gpui-rs/assets/icons; citeproc-rs and native Rust HTML
@@ -347,7 +317,7 @@ jobs:
           if (-not (Test-Path gpui-rs/dist/release/releases.win.json)) { throw 'no Velopack releases.win.json was built' }
 
       - name: Package Linux Velopack AppImage & portable tar.gz
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -363,18 +333,6 @@ jobs:
         if: env.ZN_BUNDLE_ZOTERO_TRANSLATORS != '1'
         shell: bash
         run: test -d gpui-rs/dist/zinc/vendor && test ! -d gpui-rs/dist/zinc/vendor/translators
-
-      - name: Push kache release artifacts and sharded manifest to S3
-        if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
-        working-directory: gpui-rs
-        shell: bash
-        env:
-          KACHE_HAS_S3: ${{ secrets.KACHE_S3_BUCKET != '' }}
-        run: |
-          if [ "$KACHE_HAS_S3" = "true" ] && [ -n "${RUSTC_WRAPPER:-}" ]; then
-            "$RUSTC_WRAPPER" save-manifest --manifest-key "gpui-pkg-${{ runner.os }}" --namespace "gpui-pkg-${{ runner.os }}"
-            "$RUSTC_WRAPPER" sync --push --all --allow-partial
-          fi
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -422,9 +380,6 @@ jobs:
           cache-key-prefix: kache-gpui-pkg
           max-size: ${{ secrets.KACHE_S3_BUCKET != '' && '4GiB' || '1.5GiB' }}
           pr-comment: false
-          # Must stay true on main/release/dispatch when S3 is enabled so kache-action does NOT set
-          # KACHE_REMOTE_READONLY=1 / remote_readonly=true; our explicit `working-directory: gpui-rs`
-          # step below then saves the sharded manifest and pushes all blobs with `kache sync --push --all`.
           save-cache: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
 
       - name: Verify static vendor assets (icons from gpui-rs/assets/icons)
@@ -460,18 +415,6 @@ jobs:
         shell: bash
         run: test -d gpui-rs/dist/zinc/vendor && test ! -d gpui-rs/dist/zinc/vendor/translators
 
-      - name: Push kache release artifacts and sharded manifest to S3
-        if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
-        working-directory: gpui-rs
-        shell: bash
-        env:
-          KACHE_HAS_S3: ${{ secrets.KACHE_S3_BUCKET != '' }}
-        run: |
-          if [ "$KACHE_HAS_S3" = "true" ] && [ -n "${RUSTC_WRAPPER:-}" ]; then
-            "$RUSTC_WRAPPER" save-manifest --manifest-key "gpui-pkg-${{ runner.os }}" --namespace "gpui-pkg-${{ runner.os }}"
-            "$RUSTC_WRAPPER" sync --push --all --allow-partial
-          fi
-
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -492,7 +435,7 @@ jobs:
   release:
     needs: [test, wasm32, package, package-macos]
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write # gh release upload
@@ -505,7 +448,7 @@ jobs:
       - name: Download packaged desktop artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: zinc-gpui-rs-*-latest
+          pattern: zinc-gpui-rs-*
           merge-multiple: true
           path: release-assets
 
