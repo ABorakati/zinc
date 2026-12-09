@@ -196,7 +196,7 @@ fn import_dialog_shows_all_ten_format_pills_and_preserves_notes_collections_and_
             initial_items + 1,
             "duplicate DOI must be skipped on re-import"
         );
-        let latest = s.notifications.first().expect("toast notification recorded");
+        let latest = s.toasts.last().expect("toast notification recorded");
         assert!(
             latest.title.contains("skipped 1 duplicate"),
             "expected duplicate skip toast, got: {}",
@@ -272,7 +272,7 @@ fn mendeley_import_wiring_imports_pdfs_highlights_and_sticky_notes(cx: &mut Test
             s.collections.iter().any(|c| c.name == "Mendeley Clinical"),
             "Mendeley folder must appear in collections"
         );
-        let latest = s.notifications.first().expect("Mendeley toast recorded");
+        let latest = s.toasts.last().expect("Mendeley toast recorded");
         assert!(
             latest.title.contains("Imported 1 item(s) from Mendeley"),
             "unexpected toast title: {}",
