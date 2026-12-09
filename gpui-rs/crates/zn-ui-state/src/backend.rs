@@ -139,6 +139,10 @@ pub mod library_backup;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod maintenance_extra;
 pub mod first_run;
+pub mod watched_folders;
+pub use watched_folders::{
+    WATCHED_ACTIVITY_LIMIT, WatchedImportActivity, WatchedImportStatus, abbreviate_folder_path,
+};
 
 #[cfg(target_arch = "wasm32")]
 static WASM_CLOCK_SEQ: AtomicI64 = AtomicI64::new(1);
@@ -435,6 +439,10 @@ pub struct AppState {
     /// Whether the operating system is using a dark appearance. Decides the look when the theme
     /// mode is "System"; the window sets it at start and when the system setting changes.
     pub system_dark: bool,
+    /// Persisted Watched Folders configuration (master switch + per-folder rules).
+    pub watched_folders: zn_services::WatchedFoldersSettings,
+    /// In-memory watched-folder import queue and recent activity log.
+    watched_folders_rt: watched_folders::WatchedFoldersRuntime,
 }
 
 /// Stand-in for opening a file with the operating system's default app (tests only).
@@ -946,6 +954,8 @@ impl AppState {
             #[cfg(not(target_arch = "wasm32"))]
             zotero_local: Default::default(),
             zotero_sync: sync_account::ZoteroSyncAccountState::load(is_demo),
+            watched_folders: prefs.watched_folders,
+            watched_folders_rt: Default::default(),
         };
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -968,6 +978,7 @@ impl AppState {
                 state.load_selected_detail_sync();
             }
             state.sync_services_selection();
+            state.sync_watched_folders_service();
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -979,6 +990,7 @@ impl AppState {
                 state.load_selected_detail_sync();
             }
             state.sync_services_selection();
+            state.sync_watched_folders_service();
         }
         #[cfg(not(target_arch = "wasm32"))]
         state.start_zotero_local_sync_on_open();
@@ -1095,6 +1107,7 @@ impl AppState {
                 item_menu_order: self.item_menu.to_prefs().0,
                 item_menu_switches: self.item_menu.to_prefs().1,
                 window_frame: self.window_frame.clone(),
+                watched_folders: self.watched_folders.clone(),
             };
             if let Some(path) = prefs_file_path() {
                 if let Some(parent) = path.parent() {
@@ -2114,6 +2127,7 @@ impl AppState {
                         ))));
                 }
                 self.sync_services_selection();
+                self.sync_watched_folders_service();
                 let _ = self.refresh_service_status();
                 self.sync_conflicts = self.services.sync_conflicts();
                 self.fulltext_progress = self.services.fulltext_progress();
@@ -4312,6 +4326,7 @@ impl AppState {
     /// Stop all background HTTP / Word Processor servers (used before handing off to `--serve`).
     pub fn stop_services(&mut self) {
         self.services.stop_connector();
+        self.services.stop_watched_folders();
         let _ = self.refresh_service_status();
     }
 
@@ -4415,6 +4430,10 @@ impl AppState {
         // below, so the library writes of that background thread are not reported as outside changes).
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_zotero_local_sync(cx);
+
+        // 1b2. Drain settled watched-folder files and import/auto-match them off the UI thread.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_watched_folders(cx);
 
         // 1c. Live port status updates (e.g. when Zotero closes and Zinc acquires :23119 / :23116)
         // and incoming interactive word-processor dialogs (LibreOffice / WordCraft / Word).

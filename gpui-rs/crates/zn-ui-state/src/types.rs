@@ -945,6 +945,9 @@ pub struct PersistedPrefs {
     /// files have no such field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_frame: Option<crate::window_frame::SavedWindowFrame>,
+    /// Watched folders configuration (master toggle + per-folder import/action rules).
+    #[serde(default)]
+    pub watched_folders: zn_services::WatchedFoldersSettings,
 }
 
 impl Default for PersistedPrefs {
@@ -1003,6 +1006,7 @@ impl Default for PersistedPrefs {
             item_menu_order: Vec::new(),
             item_menu_switches: Default::default(),
             window_frame: None,
+            watched_folders: zn_services::WatchedFoldersSettings::default(),
         }
     }
 }

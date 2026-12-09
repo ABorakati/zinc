@@ -35,19 +35,19 @@ struct PdfRowInfo {
     has_non_regular_parent: bool,
 }
 
-struct PdfLookupInput {
-    key: String,
-    title: String,
-    library_id: i64,
-    collections: Vec<String>,
-    cached_text: Option<String>,
+pub(super) struct PdfLookupInput {
+    pub(super) key: String,
+    pub(super) title: String,
+    pub(super) library_id: i64,
+    pub(super) collections: Vec<String>,
+    pub(super) cached_text: Option<String>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    file_path: Option<String>,
-    has_non_regular_parent: bool,
+    pub(super) file_path: Option<String>,
+    pub(super) has_non_regular_parent: bool,
 }
 
-struct PdfLookupOutput {
-    result: Result<Map<String, Value>, String>,
+pub(super) struct PdfLookupOutput {
+    pub(super) result: Result<Map<String, Value>, String>,
 }
 
 fn is_pdf_hint(content_type: &str, path: &str, filename: &str) -> bool {
@@ -219,7 +219,7 @@ fn read_pdf_file_text(input: &PdfLookupInput) -> Result<String, String> {
         })
 }
 
-fn lookup_one_pdf_off_ui(
+pub(super) fn lookup_one_pdf_off_ui(
     input: &PdfLookupInput,
     http: Option<&(dyn HttpBackend + Send + Sync)>,
     net: &NetOptions,
@@ -328,7 +328,7 @@ impl AppState {
         inspect_retrievable_pdf(&*self.db, key).is_some()
     }
 
-    fn collect_pdf_lookup_inputs(&self, keys: &[String]) -> Vec<PdfLookupInput> {
+    pub(super) fn collect_pdf_lookup_inputs(&self, keys: &[String]) -> Vec<PdfLookupInput> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for key in keys {
@@ -396,12 +396,53 @@ impl AppState {
         out
     }
 
-    fn apply_pdf_metadata_result(
+    pub(super) fn metadata_http_client(&self) -> (Option<MetadataHttpHook>, NetOptions) {
+        let using_hook = self.metadata_http_hook.is_some();
+        let http: Option<MetadataHttpHook> = if let Some(ref hook) = self.metadata_http_hook {
+            Some(Arc::clone(hook))
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                Some(Arc::new(zn_services::UreqHttpBackend::web()))
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                None
+            }
+        };
+        let net = if using_hook {
+            NetOptions {
+                timeout_ms: 5_000,
+                retries: 0,
+                backoff_ms: 0,
+            }
+        } else {
+            NetOptions {
+                timeout_ms: 15_000,
+                retries: 1,
+                backoff_ms: 400,
+            }
+        };
+        (http, net)
+    }
+
+    pub(super) fn apply_pdf_metadata_result(
         &mut self,
         input: &PdfLookupInput,
         output: PdfLookupOutput,
         #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
         cx: &mut Context<Self>,
+    ) -> Result<(String, String), String> {
+        let res = self.apply_pdf_metadata_result_sync(input, output)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.queue_attachment_index(vec![input.key.clone()], cx);
+        Ok(res)
+    }
+
+    pub(super) fn apply_pdf_metadata_result_sync(
+        &mut self,
+        input: &PdfLookupInput,
+        output: PdfLookupOutput,
     ) -> Result<(String, String), String> {
         let mut data = output.result?;
         data.entry("itemType".to_owned())
@@ -467,8 +508,6 @@ impl AppState {
             return Err(format!("Could not move PDF under new item: {err}"));
         }
         self.reindex_item(&input.key);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.queue_attachment_index(vec![input.key.clone()], cx);
         self.services.acknowledge_db_self_write();
         Ok((parent_key, parent_title))
     }
@@ -486,32 +525,7 @@ impl AppState {
         }
 
         let total = inputs.len();
-        let using_hook = self.metadata_http_hook.is_some();
-        let http: Option<MetadataHttpHook> = if let Some(ref hook) = self.metadata_http_hook {
-            Some(Arc::clone(hook))
-        } else {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Some(Arc::new(zn_services::UreqHttpBackend::web()))
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                None
-            }
-        };
-        let net = if using_hook {
-            NetOptions {
-                timeout_ms: 5_000,
-                retries: 0,
-                backoff_ms: 0,
-            }
-        } else {
-            NetOptions {
-                timeout_ms: 15_000,
-                retries: 1,
-                backoff_ms: 400,
-            }
-        };
+        let (http, net) = self.metadata_http_client();
 
         let first_title = inputs[0].title.clone();
         self.pdf_metadata_progress = PdfMetadataProgress {

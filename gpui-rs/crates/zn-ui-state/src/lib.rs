@@ -10,7 +10,13 @@ pub mod shortcuts;
 pub mod types;
 pub mod window_frame;
 
-pub use zn_services::{ConnectorSetupNotice, IntegrationsStatus};
+pub use zn_services::{
+    ConnectorSetupNotice, IntegrationsStatus, WatchedFileAction, WatchedFolderConfig,
+    WatchedFoldersSettings,
+};
+pub use backend::{
+    WATCHED_ACTIVITY_LIMIT, WatchedImportActivity, WatchedImportStatus, abbreviate_folder_path,
+};
 pub use attachment_kind::{AttachmentKind, classify_attachment, image_mime_for};
 pub use backend::add_items_full::{
     AddItemChoice, AddItemsDialog, AddItemsPrompt, ChoosePrompt, CreateParentPrompt,

@@ -28,6 +28,7 @@ pub mod update_install;
 pub mod updater;
 #[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
 pub mod velopack_update;
+pub mod watched_folder;
 pub mod word_processor_server;
 pub mod zotero_compat;
 
@@ -93,6 +94,12 @@ pub use updater::{
     default_updates_dir, display_version, download_verified_update, feed_url_for_platform,
     is_newer, manifest_platform, meets_min_version, parse_version, sha256_hex,
     validate_manifest_shape, verify_manifest, verify_manifest_with,
+};
+pub use watched_folder::{
+    DEFAULT_IMPORTED_SUBFOLDER, DEFAULT_SETTLE_DURATION, DEFAULT_WATCH_POLL_INTERVAL,
+    ProcessedFileRecord, ProcessedStatus, WatchedFileAction, WatchedFolderCandidate,
+    WatchedFolderConfig, WatchedFolderIndex, WatchedFolderService, WatchedFoldersSettings,
+    default_watched_extensions, is_ignored_filename, is_supported_watched_file,
 };
 pub use word_processor_server::{
     DEFAULT_WORD_PROCESSOR_PORT, WordProcessorServerConfig, WordProcessorServerHandle,
@@ -193,6 +200,7 @@ pub struct ServicesManager {
     fulltext_progress: Arc<Mutex<FullTextJobProgress>>,
     sync_conflicts: Arc<Mutex<Vec<SyncConflict>>>,
     db_watcher: Option<DbChangeWatcher>,
+    watched_folder: Option<WatchedFolderService>,
 }
 
 impl Default for ServicesManager {
@@ -210,6 +218,7 @@ impl Default for ServicesManager {
             fulltext_progress: Arc::new(Mutex::new(FullTextJobProgress::default())),
             sync_conflicts: Arc::new(Mutex::new(Vec::new())),
             db_watcher: None,
+            watched_folder: None,
         }
     }
 }
@@ -639,6 +648,76 @@ impl ServicesManager {
     pub fn acknowledge_db_self_write(&self) {
         if let Some(ref watcher) = self.db_watcher {
             watcher.acknowledge_self_write();
+        }
+    }
+
+    /// Configure (start, reconfigure, or stop) the watched-folder background monitor live.
+    pub fn configure_watched_folders(
+        &mut self,
+        settings: WatchedFoldersSettings,
+        index_path: Option<PathBuf>,
+    ) {
+        if let Some(ref mut watcher) = self.watched_folder {
+            watcher.reconfigure(settings);
+        } else if settings.has_active_folders() {
+            self.watched_folder = Some(WatchedFolderService::start(settings, index_path));
+        }
+    }
+
+    /// Trigger an immediate scan of all enabled watched folders (`None`) or a specific folder ID.
+    pub fn trigger_watched_folder_scan(
+        &mut self,
+        settings: WatchedFoldersSettings,
+        index_path: Option<PathBuf>,
+        folder_id: Option<String>,
+    ) {
+        if let Some(ref mut watcher) = self.watched_folder {
+            watcher.reconfigure(settings);
+            watcher.trigger_scan_now(folder_id);
+        } else if !settings.folders.is_empty() {
+            let mut watcher = WatchedFolderService::start(settings, index_path);
+            watcher.trigger_scan_now(folder_id);
+            self.watched_folder = Some(watcher);
+        }
+    }
+
+    /// Stop the watched-folder background monitor if running.
+    pub fn stop_watched_folders(&mut self) {
+        if let Some(mut watcher) = self.watched_folder.take() {
+            watcher.stop();
+        }
+    }
+
+    /// Returns `true` when the watched-folder background monitor is currently running.
+    pub fn watched_folders_running(&self) -> bool {
+        self.watched_folder
+            .as_ref()
+            .is_some_and(WatchedFolderService::is_running)
+    }
+
+    /// Drain settled, validated watched-folder files waiting for import.
+    pub fn drain_watched_folder_candidates(&self) -> Vec<WatchedFolderCandidate> {
+        self.watched_folder
+            .as_ref()
+            .map(WatchedFolderService::drain_candidates)
+            .unwrap_or_default()
+    }
+
+    /// Record a watched-folder candidate as processed (`Imported` or `Duplicate`) in the index.
+    pub fn mark_watched_file_processed(
+        &self,
+        candidate: &WatchedFolderCandidate,
+        status: ProcessedStatus,
+    ) {
+        if let Some(ref watcher) = self.watched_folder {
+            watcher.mark_processed(candidate, status);
+        }
+    }
+
+    /// Release an in-flight watched-folder file after an import error so it can be retried.
+    pub fn mark_watched_file_failed(&self, path: &std::path::Path) {
+        if let Some(ref watcher) = self.watched_folder {
+            watcher.mark_failed(path);
         }
     }
 

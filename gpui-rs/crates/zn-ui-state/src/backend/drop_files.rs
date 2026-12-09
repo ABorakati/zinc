@@ -16,7 +16,7 @@ use super::AppState;
 use super::fulltext_index;
 
 // Use one import connection at a time even when multiple batches are dropped in quick succession.
-static IMPORT_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static IMPORT_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 struct DropResult {

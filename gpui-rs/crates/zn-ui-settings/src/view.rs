@@ -851,6 +851,9 @@ pub struct SettingsView {
     /// Settings > Sync > Zotero on this computer (see `zotero_local_section.rs`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) zotero_local: crate::zotero_local_section::ZoteroLocalSection,
+    /// Settings > Files & Storage > Watched Folders (see `watched_folders_section.rs`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watched_folders: crate::watched_folders_section::WatchedFoldersSection,
     /// Settings > About (see `about_section.rs`).
     pub(crate) about: crate::about_section::AboutSection,
     /// Selected AI client in Settings > Integrations > AI Tools (MCP Server).
@@ -1111,6 +1114,9 @@ impl SettingsView {
         #[cfg(not(target_arch = "wasm32"))]
         let zotero_local =
             crate::zotero_local_section::ZoteroLocalSection::new(state.clone(), cx);
+        #[cfg(not(target_arch = "wasm32"))]
+        let watched_folders =
+            crate::watched_folders_section::WatchedFoldersSection::new(state.clone());
         let zotero_key_input = cx.new(|cx| {
             ZnTextInput::new("Paste your zotero.org API key", cx)
                 .with_bordered()
@@ -1144,6 +1150,8 @@ impl SettingsView {
             fulltext,
             #[cfg(not(target_arch = "wasm32"))]
             zotero_local,
+            #[cfg(not(target_arch = "wasm32"))]
+            watched_folders,
             search_input,
             accent_input,
             openurl_input,
@@ -1336,6 +1344,8 @@ impl SettingsView {
         self.shortcut_capture_sub = None;
         self.shortcut_notice = None;
         self.open_dropdown = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.watched_folders.close_menus();
         self.confirm_uninstall_plugin = None;
         self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
         self.state.update(cx, |s, cx| {
@@ -4379,6 +4389,10 @@ impl SettingsView {
                     )
                     .into_any_element();
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "files.watched_enabled" | "files.watched_folders" => {
+                self.watched_folders.render_row(meta, last, theme, cx)
             }
 
             // ======================== PLUGINS ========================

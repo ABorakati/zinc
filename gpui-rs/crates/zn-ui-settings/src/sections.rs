@@ -146,8 +146,11 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         id: SectionId::Files,
         label: "Files & Storage",
         icon: "hard-drive",
-        description: "Where your library file and attachment folders are stored.",
-        keywords: &["files", "storage", "library", "attachments", "path", "folder"],
+        description: "Where your library file, attachment folders, and watched import folders are stored.",
+        keywords: &[
+            "files", "storage", "library", "attachments", "path", "folder", "watched",
+            "auto-import", "downloads",
+        ],
     },
     #[cfg(not(target_arch = "wasm32"))]
     SectionMeta {
@@ -842,6 +845,30 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         label: "Linked attachment base directory",
         description: Some("The folder relative linked paths resolve against; Zotero's own folder by default."),
         keywords: &["base", "directory", "relative", "linked", "zotero", "path"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "files.watched_enabled",
+        section: SectionId::Files,
+        group: Some("Watched Folders"),
+        label: "Watch folders for new PDFs and EPUBs",
+        description: Some("Automatically import newly downloaded PDFs and EPUBs from chosen folders and look up their bibliographic metadata."),
+        keywords: &[
+            "watched", "watch", "folder", "folders", "auto-import", "auto import",
+            "auto-match", "downloads", "mendeley", "readcube", "pdf", "epub", "metadata",
+        ],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "files.watched_folders",
+        section: SectionId::Files,
+        group: Some("Watched Folders"),
+        label: "Watched folders",
+        description: Some("Choose folders to monitor, where imported items should be filed, and what happens to original files after import."),
+        keywords: &[
+            "watched", "watch", "folder", "add folder", "scan now", "recursive", "subfolders",
+            "imported", "collection", "move", "keep", "trash", "pdf", "epub", "auto-import",
+        ],
     },
     // ---- Plugins
     SettingMeta {
@@ -1562,4 +1589,23 @@ pub fn matching_shortcuts(query: &str) -> Vec<&'static ShortcutEntry> {
             })
         })
         .collect()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watched_folders_settings_are_searchable_under_files() {
+        for query in ["watched", "auto-import", "scan now", "mendeley", "downloads"] {
+            let tokens = query_tokens(query);
+            let matches = matching_settings_for_section(SectionId::Files, &tokens);
+            assert!(
+                matches
+                    .iter()
+                    .any(|m| m.id == "files.watched_enabled" || m.id == "files.watched_folders"),
+                "expected query '{query}' to match watched folders settings under Files & Storage"
+            );
+        }
+    }
 }
