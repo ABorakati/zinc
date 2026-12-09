@@ -72,6 +72,17 @@ pub fn run_stdio_db_with(
     db_path: &str,
     cite: Option<&dyn BibliographyFormatter>,
 ) -> CoreResult<()> {
+    let opts = McpOptions {
+        cite,
+        ..Default::default()
+    };
+    run_stdio_db_with_options(db_path, &opts)
+}
+
+/// Open a SQLite library file (with WAL enabled) and serve MCP over stdio with explicit
+/// [`McpOptions`] (bibliography formatter, plugin tools, filesystem/base directory hooks).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_stdio_db_with_options(db_path: &str, opts: &McpOptions<'_>) -> CoreResult<()> {
     if !std::path::Path::new(db_path).exists() {
         return Err(CoreError::InvalidInput(format!(
             "database not found: {db_path}"
@@ -79,11 +90,7 @@ pub fn run_stdio_db_with(
     }
     let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_library(db_path)?;
     db.execute_batch("PRAGMA journal_mode = WAL;")?;
-    let opts = McpOptions {
-        cite,
-        ..Default::default()
-    };
-    serve_stdio(&db, &opts)
+    serve_stdio(&db, opts)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -205,6 +212,81 @@ mod tests {
         assert_eq!(
             lines[0]["result"]["content"][0]["text"],
             "apa:citation:text:ITEM0001,ITEM0002"
+        );
+    }
+
+    struct StaticPluginProvider;
+
+    impl crate::mcp::plugin_tools::PluginToolProvider for StaticPluginProvider {
+        fn list(&self) -> CoreResult<Vec<crate::mcp::plugin_tools::PluginToolSource>> {
+            Ok(vec![crate::mcp::plugin_tools::PluginToolSource {
+                id: "demo-plugin@zinc.example".into(),
+                name: "Demo Plugin".into(),
+                tools: vec![crate::mcp::plugin_tools::PluginTool {
+                    name: "ping_plugin".into(),
+                    description: "Ping plugin over stdio".into(),
+                    input_schema: json!({ "type": "object", "properties": {} }),
+                    output_schema: None,
+                    annotations: None,
+                }],
+            }])
+        }
+
+        fn call(
+            &self,
+            plugin: &str,
+            tool: &str,
+            _args: &Map<String, Value>,
+        ) -> CoreResult<String> {
+            Ok(format!("pong:{plugin}:{tool}"))
+        }
+    }
+
+    #[test]
+    fn stdio_loop_exposes_cite_and_plugin_tools_together() {
+        let _provider_lock = crate::mcp::plugin_tools::global_provider_test_lock();
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let formatter = EchoFormatter;
+        let plugins = StaticPluginProvider;
+        let opts = McpOptions {
+            cite: Some(&formatter),
+            plugin_tools: Some(&plugins),
+            use_global_plugin_tools: false,
+            ..Default::default()
+        };
+        let input = [
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "demo-plugin__ping_plugin",
+                    "arguments": {}
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let mut out = Vec::new();
+        serve_reader_writer(&db, &opts, Cursor::new(input.as_bytes()), &mut out).unwrap();
+
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let tools = lines[0]["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "format_bibliography"));
+        assert!(tools.iter().any(|t| t["name"] == "format_document"));
+        assert!(tools.iter().any(|t| t["name"] == "demo-plugin__ping_plugin"));
+        assert!(lines[1]["result"]["isError"].is_null());
+        assert_eq!(
+            lines[1]["result"]["content"][0]["text"],
+            "pong:demo-plugin@zinc.example:ping_plugin"
         );
     }
 }

@@ -203,9 +203,19 @@ function Build-ZincConnector {
         $hasHowto = $true
     }
 
-    # Optionally bundle the unpacked Chrome/Edge MV3 extension if a built sibling checkout exists.
-    $extRepo = if ($env:ZN_CONNECTOR_DIR) { $env:ZN_CONNECTOR_DIR } else { Join-Path (Split-Path -Parent $RepoRoot) "zotero-next-connector" }
-    $extBuildSrc = Join-Path $extRepo "build\manifestv3"
+    # Optionally bundle the unpacked Chrome/Edge MV3 extension from the in-repo extension/dist build
+    # (or an explicit ZN_CONNECTOR_DIR override).
+    $extBuildSrc = if ($env:ZN_CONNECTOR_DIR) {
+        if (Test-Path -LiteralPath (Join-Path $env:ZN_CONNECTOR_DIR "manifest.json") -PathType Leaf) {
+            $env:ZN_CONNECTOR_DIR
+        } elseif (Test-Path -LiteralPath (Join-Path $env:ZN_CONNECTOR_DIR "dist\manifest.json") -PathType Leaf) {
+            Join-Path $env:ZN_CONNECTOR_DIR "dist"
+        } else {
+            Join-Path $env:ZN_CONNECTOR_DIR "build\manifestv3"
+        }
+    } else {
+        Join-Path $RepoRoot "extension\dist"
+    }
     $extDst = Join-Path $StageDir "extension"
     if (Test-Path -LiteralPath $extDst) {
         Remove-Item -LiteralPath $extDst -Recurse -Force

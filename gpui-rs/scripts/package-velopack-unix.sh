@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package the native Rust GPUI Zinc app for macOS (arm64/x64) and Linux (x64) using Velopack (`vpk`).
+# Package the native Rust GPUI Zinc app for macOS (arm64/x64) and Linux (x64/arm64) using Velopack (`vpk`).
 #
 # Usage:
 #   gpui-rs/scripts/package-velopack-unix.sh \
@@ -65,21 +65,7 @@ if [ -z "$OUT_DIR" ]; then
   OUT_DIR="$GPUI_RS_ROOT/dist/release"
 fi
 
-OS_NAME="$(uname -s)"
-case "$OS_NAME" in
-  Darwin)
-    CHANNEL="osx"
-    ;;
-  Linux)
-    CHANNEL="linux"
-    ;;
-  *)
-    echo "Error: unsupported OS '$OS_NAME' (expected Darwin or Linux)" >&2
-    exit 1
-    ;;
-esac
-
-# 1. Resolve version, architecture, and build stamp
+# 1. Resolve version, architecture, OS channel, and build stamp
 if [ -z "$VERSION" ]; then
   VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$GPUI_RS_ROOT/Cargo.toml")"
   [ -n "$VERSION" ] || VERSION="0.1.0"
@@ -91,7 +77,30 @@ if [ -z "$ARCH" ]; then
     arm64|aarch64) ARCH="arm64" ;;
     *) ARCH="x64" ;;
   esac
+else
+  case "$ARCH" in
+    arm64|aarch64) ARCH="arm64" ;;
+    x64|x86_64|amd64) ARCH="x64" ;;
+    *)
+      echo "Error: unsupported --arch '$ARCH' (expected arm64 or x64)" >&2
+      exit 1
+      ;;
+  esac
 fi
+
+OS_NAME="$(uname -s)"
+case "$OS_NAME" in
+  Darwin)
+    CHANNEL="osx-${ARCH}"
+    ;;
+  Linux)
+    CHANNEL="linux-${ARCH}"
+    ;;
+  *)
+    echo "Error: unsupported OS '$OS_NAME' (expected Darwin or Linux)" >&2
+    exit 1
+    ;;
+esac
 
 GIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=8 HEAD 2>/dev/null || echo "00000000")"
 BUILD_DATE="$(date -u +%Y%m%d)"
@@ -242,6 +251,12 @@ if [ "$OS_NAME" = "Darwin" ]; then
 </plist>
 EOF
 
+  SIGN_IDENTITY="${ZN_MACOS_SIGN_IDENTITY:-${APPLE_SIGN_IDENTITY:-}}"
+  if [ -z "$SIGN_IDENTITY" ] && command -v codesign >/dev/null 2>&1; then
+    echo "[package-velopack] No signing identity set; ad-hoc signing staged binary for Apple Silicon compatibility..."
+    codesign --force --deep --sign - "$STAGE_DIR/zinc-gpui"
+  fi
+
   PACK_ARGS=(
     pack
     --packId Zinc
@@ -252,9 +267,12 @@ EOF
     --icon "$ICON_ICNS"
     --plist "$INFO_PLIST"
     --runtime "osx-$ARCH"
-    --channel osx
+    --channel "$CHANNEL"
     --outputDir "$OUT_DIR"
   )
+  if [ -n "$SIGN_IDENTITY" ]; then
+    PACK_ARGS+=(--signAppIdentity "$SIGN_IDENTITY")
+  fi
   if [ -n "$RELEASE_NOTES" ] && [ -f "$RELEASE_NOTES" ]; then
     PACK_ARGS+=(--releaseNotes "$RELEASE_NOTES")
   fi
@@ -263,8 +281,34 @@ EOF
   "$VPK_BIN" "${PACK_ARGS[@]}"
   rm -rf "$META_DIR"
 
-  if [ ! -f "$OUT_DIR/releases.osx.json" ]; then
-    echo "Error: expected Velopack feed not found at $OUT_DIR/releases.osx.json" >&2
+  # Ensure any bundled .app inside portable zip archives carries an ad-hoc signature when unsigned
+  # so macOS on Apple Silicon does not reject it on launch.
+  if [ -z "$SIGN_IDENTITY" ] && command -v codesign >/dev/null 2>&1; then
+    for app_bundle in "$OUT_DIR"/*.app; do
+      codesign --force --deep --sign - "$app_bundle"
+    done
+    if command -v ditto >/dev/null 2>&1; then
+      for zip_artifact in "$OUT_DIR"/*.zip; do
+        SIGN_TMP="$GPUI_RS_ROOT/dist/velopack-codesign-tmp"
+        rm -rf "$SIGN_TMP"
+        mkdir -p "$SIGN_TMP"
+        ditto -x -k "$zip_artifact" "$SIGN_TMP"
+        SIGNED_ANY=0
+        for app_bundle in "$SIGN_TMP"/*.app; do
+          codesign --force --deep --sign - "$app_bundle"
+          SIGNED_ANY=1
+        done
+        if [ "$SIGNED_ANY" -eq 1 ]; then
+          rm -f "$zip_artifact"
+          ditto -c -k --sequesterRsrc "$SIGN_TMP" "$zip_artifact"
+        fi
+        rm -rf "$SIGN_TMP"
+      done
+    fi
+  fi
+
+  if [ ! -f "$OUT_DIR/releases.${CHANNEL}.json" ]; then
+    echo "Error: expected Velopack feed not found at $OUT_DIR/releases.${CHANNEL}.json" >&2
     exit 1
   fi
   FULL_NUPKGS=("$OUT_DIR"/*-full.nupkg)
@@ -286,6 +330,21 @@ else
     exit 1
   fi
 
+  cat > "$STAGE_DIR/org.zinc.app.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Zinc
+GenericName=Reference Manager
+Comment=A fast reference manager that works with your Zotero library
+Exec=zinc-gpui %U
+Icon=zinc
+Terminal=false
+Categories=Office;Education;Science;
+Keywords=zotero;references;citations;bibliography;pdf;
+StartupWMClass=org.zinc.app
+MimeType=x-scheme-handler/zinc;
+EOF
+
   PACK_ARGS=(
     pack
     --packId Zinc
@@ -295,8 +354,8 @@ else
     --mainExe zinc-gpui
     --icon "$ICON_PNG"
     --categories "Office;Education;Science;"
-    --runtime linux-x64
-    --channel linux
+    --runtime "linux-${ARCH}"
+    --channel "$CHANNEL"
     --outputDir "$OUT_DIR"
   )
   if [ -n "$RELEASE_NOTES" ] && [ -f "$RELEASE_NOTES" ]; then
@@ -306,8 +365,8 @@ else
   echo "[package-velopack] Running: vpk ${PACK_ARGS[*]}"
   "$VPK_BIN" "${PACK_ARGS[@]}"
 
-  if [ ! -f "$OUT_DIR/releases.linux.json" ]; then
-    echo "Error: expected Velopack feed not found at $OUT_DIR/releases.linux.json" >&2
+  if [ ! -f "$OUT_DIR/releases.${CHANNEL}.json" ]; then
+    echo "Error: expected Velopack feed not found at $OUT_DIR/releases.${CHANNEL}.json" >&2
     exit 1
   fi
   FULL_NUPKGS=("$OUT_DIR"/*-full.nupkg)
@@ -318,14 +377,14 @@ else
 
   # Also build portable Linux tarball (.tar.gz) from the staged payload
   TAR_PARENT="$GPUI_RS_ROOT/dist/velopack-tar"
-  TAR_DIR="$TAR_PARENT/zinc-${VERSION}-linux-x64"
+  TAR_DIR="$TAR_PARENT/zinc-${VERSION}-linux-${ARCH}"
   rm -rf "$TAR_PARENT"
   mkdir -p "$TAR_DIR"
   cp -R "$STAGE_DIR"/. "$TAR_DIR/"
 
-  TAR_PATH="$OUT_DIR/Zinc-${VERSION}-linux-x64.tar.gz"
+  TAR_PATH="$OUT_DIR/Zinc-${VERSION}-linux-${ARCH}.tar.gz"
   rm -f "$TAR_PATH"
-  tar -C "$TAR_PARENT" -czf "$TAR_PATH" "zinc-${VERSION}-linux-x64"
+  tar -C "$TAR_PARENT" -czf "$TAR_PATH" "zinc-${VERSION}-linux-${ARCH}"
   rm -rf "$TAR_PARENT"
 
   for artifact in "$OUT_DIR"/*.AppImage "$OUT_DIR"/*.tar.gz; do

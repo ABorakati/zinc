@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Package the native Rust GPUI Zinc app for Linux x64 (AppImage + portable .tar.gz).
+# Package the native Rust GPUI Zinc app for Linux (x64/arm64 AppImage + portable .tar.gz).
 #
 # Usage:
-#   gpui-rs/scripts/package-linux.sh [--version <ver>] [--offline] [--skip-build] [--out <dir>]
+#   gpui-rs/scripts/package-linux.sh [--version <ver>] [--arch <x64|arm64>] [--offline] [--skip-build] [--out <dir>]
 
 set -euo pipefail
 
 VERSION="${ZN_RELEASE:-}"
+ARCH=""
 OFFLINE=0
 SKIP_BUILD=0
 OUT_DIR=""
@@ -15,6 +16,10 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --version)
       VERSION="$2"
+      shift
+      ;;
+    --arch)
+      ARCH="$2"
       shift
       ;;
     --offline)
@@ -28,7 +33,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      echo "Usage: $0 [--version <ver>] [--offline] [--skip-build] [--out <dir>]"
+      echo "Usage: $0 [--version <ver>] [--arch <x64|arm64>] [--offline] [--skip-build] [--out <dir>]"
       exit 0
       ;;
     *)
@@ -38,6 +43,28 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+
+if [ -z "$ARCH" ]; then
+  case "$(uname -m)" in
+    arm64|aarch64) ARCH="arm64" ;;
+    *) ARCH="x64" ;;
+  esac
+else
+  case "$ARCH" in
+    arm64|aarch64) ARCH="arm64" ;;
+    x64|x86_64|amd64) ARCH="x64" ;;
+    *)
+      echo "Error: unsupported --arch '$ARCH' (expected x64 or arm64)" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+if [ "$ARCH" = "arm64" ]; then
+  APPIMAGE_ARCH="aarch64"
+else
+  APPIMAGE_ARCH="x86_64"
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GPUI_RS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -59,7 +86,7 @@ GIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=8 HEAD 2>/dev/null || echo "000
 BUILD_DATE="$(date -u +%Y%m%d)"
 BUILD_STAMP="${VERSION}+${GIT_SHA}-${BUILD_DATE}"
 
-echo "[package-linux] Version: $VERSION | Stamp: $BUILD_STAMP"
+echo "[package-linux] Arch: $ARCH ($APPIMAGE_ARCH) | Version: $VERSION | Stamp: $BUILD_STAMP"
 
 # 2. Build & stage standalone Bun-free/Node-free distribution
 BUNDLE_ARGS=(--release)
@@ -110,7 +137,7 @@ exec "$HERE/usr/bin/zinc-gpui" "$@"
 EOF
 chmod 755 "$APPDIR/AppRun"
 
-cat > "$APPDIR/Zinc.desktop" <<'EOF'
+cat > "$APPDIR/org.zinc.app.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Zinc
@@ -121,9 +148,10 @@ Icon=zinc
 Terminal=false
 Categories=Office;Education;Science;
 Keywords=zotero;references;citations;bibliography;pdf;
+StartupWMClass=org.zinc.app
 MimeType=x-scheme-handler/zinc;
 EOF
-cp "$APPDIR/Zinc.desktop" "$APPDIR/usr/share/applications/Zinc.desktop"
+cp "$APPDIR/org.zinc.app.desktop" "$APPDIR/usr/share/applications/org.zinc.app.desktop"
 
 ICON_PNG=""
 for candidate in \
@@ -146,10 +174,10 @@ if [ -z "$APPIMAGETOOL" ] && command -v appimagetool >/dev/null 2>&1; then
 fi
 
 if [ -n "$APPIMAGETOOL" ]; then
-  APPIMAGE_PATH="$OUT_DIR/Zinc-${VERSION}-x86_64.AppImage"
+  APPIMAGE_PATH="$OUT_DIR/Zinc-${VERSION}-${APPIMAGE_ARCH}.AppImage"
   rm -f "$APPIMAGE_PATH"
   echo "[package-linux] Building AppImage via $APPIMAGETOOL..."
-  ARCH=x86_64 "$APPIMAGETOOL" --appimage-extract-and-run --no-appstream "$APPDIR" "$APPIMAGE_PATH"
+  ARCH="$APPIMAGE_ARCH" "$APPIMAGETOOL" --appimage-extract-and-run --no-appstream "$APPDIR" "$APPIMAGE_PATH"
   chmod 755 "$APPIMAGE_PATH"
   write_metadata "$APPIMAGE_PATH"
 else
@@ -157,18 +185,18 @@ else
 fi
 
 # 5. Build portable Linux tarball (.tar.gz)
-TAR_STAGE="$OUT_DIR/zinc-${VERSION}-linux-x64"
+TAR_STAGE="$OUT_DIR/zinc-${VERSION}-linux-${ARCH}"
 rm -rf "$TAR_STAGE"
 mkdir -p "$TAR_STAGE"
 cp "$BUNDLE_DIR/zinc-gpui" "$TAR_STAGE/zinc-gpui"
 chmod 755 "$TAR_STAGE/zinc-gpui"
 cp -R "$BUNDLE_DIR/vendor" "$TAR_STAGE/vendor"
 printf '%s\n' "$BUILD_STAMP" > "$TAR_STAGE/version.txt"
-cp "$APPDIR/Zinc.desktop" "$TAR_STAGE/Zinc.desktop"
+cp "$APPDIR/org.zinc.app.desktop" "$TAR_STAGE/org.zinc.app.desktop"
 
-TAR_PATH="$OUT_DIR/Zinc-${VERSION}-linux-x64.tar.gz"
+TAR_PATH="$OUT_DIR/Zinc-${VERSION}-linux-${ARCH}.tar.gz"
 rm -f "$TAR_PATH"
-tar -C "$OUT_DIR" -czf "$TAR_PATH" "zinc-${VERSION}-linux-x64"
+tar -C "$OUT_DIR" -czf "$TAR_PATH" "zinc-${VERSION}-linux-${ARCH}"
 write_metadata "$TAR_PATH"
 
 rm -rf "$TAR_STAGE" "$APPDIR"

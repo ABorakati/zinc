@@ -16,6 +16,11 @@ interface Job {
 	permissions?: Record<string, string>;
 	steps?: Step[];
 	if?: string;
+	strategy?: {
+		matrix?: {
+			os?: string[];
+		};
+	};
 }
 interface Workflow {
 	permissions?: Record<string, string>;
@@ -146,5 +151,13 @@ describe("workflows", () => {
 		const checkouts = (ext.jobs.extension!.steps ?? []).filter((s) => s.uses?.startsWith("actions/checkout@"));
 		expect(checkouts.length).toBe(1);
 		expect(checkouts[0]!.with?.repository).toBeUndefined();
+	});
+
+	test("ci.yml core/native matrix covers Windows, macOS, and Linux", () => {
+		const ci = parse("ci.yml");
+		const osList = ci.jobs.core!.strategy?.matrix?.os ?? [];
+		expect(osList).toContain("windows-latest");
+		expect(osList).toContain("macos-latest");
+		expect(osList).toContain("ubuntu-latest");
 	});
 });

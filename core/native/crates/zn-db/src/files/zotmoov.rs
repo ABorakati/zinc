@@ -1146,7 +1146,7 @@ pub fn plan_rename_with(
     for r in &rows {
         if let Some(path) = resolve_stored_path(cfg, zotero_base, r.get_str("path")) {
             *uses
-                .entry(path.replace('\\', "/").to_lowercase())
+                .entry(crate::files::storage::path_cmp_key(&path))
                 .or_insert(0) += 1;
         }
     }
@@ -1207,7 +1207,7 @@ pub fn plan_rename_with(
             continue;
         }
         if uses
-            .get(&from.replace('\\', "/").to_lowercase())
+            .get(&crate::files::storage::path_cmp_key(&from))
             .copied()
             .unwrap_or(0)
             > 1
@@ -1292,7 +1292,7 @@ pub fn plan_rename_with(
             &dir, &name, &taken, &from, exists, file_size,
         );
         let to = zn_base::util::platform_dirs::join_path(&dir, &[&unique]);
-        taken.insert(to.to_lowercase());
+        taken.insert(crate::files::storage::path_cmp_key(&to));
         let size = file_size(&from);
         if plan.target.dir.is_empty() {
             plan.target.dir = dir.clone();
@@ -2369,5 +2369,54 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_plan_respects_case_sensitive_paths_on_linux_and_insensitive_on_windows() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let upper = "/tmp/zn-case-test/Paper.pdf";
+        let lower = "/tmp/zn-case-test/paper.pdf";
+
+        for (key, path) in [("ATTUP001", upper), ("ATTLO002", lower)] {
+            db.execute(
+                "INSERT INTO items(key, item_type, title, data, date_added, date_modified)
+                 VALUES(?, 'attachment', 'Paper', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                &[
+                    SqlValue::Text(key.to_owned()),
+                    SqlValue::Text(format!(r#"{{"key":"{key}","itemType":"attachment"}}"#)),
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES(?, 'linked_file', 'application/pdf', ?)",
+                &[SqlValue::Text(key.to_owned()), SqlValue::Text(path.to_owned())],
+            )
+            .unwrap();
+        }
+
+        let cfg = FilesConfig::default();
+        let plan = plan_rename_with(
+            &db,
+            &cfg,
+            None,
+            &["ATTUP001".to_owned()],
+            Some("Renamed.pdf"),
+            &|p| p == upper || p == lower,
+            &|_| 128,
+        )
+        .unwrap();
+
+        assert_eq!(plan.count + plan.skipped.len(), 1);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(plan.count, 1, "Linux must treat Paper.pdf and paper.pdf as distinct");
+            assert!(plan.skipped.is_empty());
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(plan.count, 0, "Windows must treat Paper.pdf and paper.pdf as the same file");
+            assert_eq!(plan.skipped.len(), 1);
+            assert!(plan.skipped[0].reason.contains("another attachment"));
+        }
     }
 }

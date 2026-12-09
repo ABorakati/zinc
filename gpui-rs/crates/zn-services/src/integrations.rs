@@ -20,6 +20,203 @@ use zn_base::types::{ApiRequest, ApiResponse};
 /// Published / unpacked Chromium extension ID for the Zinc browser connector.
 pub const CONNECTOR_EXTENSION_ID: &str = "pakgagonakcalfbmckaolkpidcojacaf";
 
+/// Firefox WebExtension ID for the Zinc browser connector.
+pub const FIREFOX_EXTENSION_ID: &str = "zinc@borakati.com";
+
+/// Native messaging host identifier registered with Chrome, Chromium, Edge, and Firefox.
+pub const NATIVE_HOST_NAME: &str = "com.zotero_next.connector_host";
+
+const NATIVE_HOST_DESCRIPTION: &str =
+    "Zinc Connector host: saves from the browser extension into the Zinc library";
+
+/// Browser family determining whether the native messaging manifest uses `allowed_origins`
+/// (Chromium-based browsers) or `allowed_extensions` (Firefox).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeHostKind {
+    Chromium,
+    Firefox,
+}
+
+/// One browser native-messaging host registration target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeHostTarget {
+    pub browser: &'static str,
+    pub kind: NativeHostKind,
+    pub manifest_path: PathBuf,
+    pub registry_key: Option<&'static str>,
+}
+
+/// Build the Chrome / Chromium / Edge native messaging host manifest JSON (`allowed_origins`).
+pub fn build_chromium_native_host_manifest(host_exe: &Path, extension_ids: &[&str]) -> Value {
+    let origins: Vec<String> = if extension_ids.is_empty() {
+        vec![format!("chrome-extension://{CONNECTOR_EXTENSION_ID}/")]
+    } else {
+        extension_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("chrome-extension://{id}/"))
+            .collect()
+    };
+    json!({
+        "name": NATIVE_HOST_NAME,
+        "description": NATIVE_HOST_DESCRIPTION,
+        "path": host_exe.to_string_lossy(),
+        "type": "stdio",
+        "allowed_origins": origins,
+    })
+}
+
+/// Build the Firefox native messaging host manifest JSON (`allowed_extensions`).
+pub fn build_firefox_native_host_manifest(host_exe: &Path, extension_ids: &[&str]) -> Value {
+    let extensions: Vec<String> = if extension_ids.is_empty() {
+        vec![FIREFOX_EXTENSION_ID.to_owned()]
+    } else {
+        extension_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    json!({
+        "name": NATIVE_HOST_NAME,
+        "description": NATIVE_HOST_DESCRIPTION,
+        "path": host_exe.to_string_lossy(),
+        "type": "stdio",
+        "allowed_extensions": extensions,
+    })
+}
+
+/// Resolve all per-user native messaging host manifest locations (and Windows HKCU registry keys)
+/// for Chrome, Chromium, Edge, and Firefox on `target_os` (`"windows"`, `"macos"`, or `"linux"`).
+///
+/// `base_dir` is `%LOCALAPPDATA%` on Windows and `$HOME` on macOS/Linux.
+pub fn native_host_targets_for_os(target_os: &str, base_dir: &Path) -> Vec<NativeHostTarget> {
+    let host_file = format!("{NATIVE_HOST_NAME}.json");
+    match target_os {
+        "windows" => {
+            let dir = base_dir.join("zotero-next-connector-host");
+            let chromium_manifest = dir.join(&host_file);
+            let firefox_manifest = dir.join(format!("{NATIVE_HOST_NAME}.firefox.json"));
+            vec![
+                NativeHostTarget {
+                    browser: "chrome",
+                    kind: NativeHostKind::Chromium,
+                    manifest_path: chromium_manifest.clone(),
+                    registry_key: Some(
+                        r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zotero_next.connector_host",
+                    ),
+                },
+                NativeHostTarget {
+                    browser: "edge",
+                    kind: NativeHostKind::Chromium,
+                    manifest_path: chromium_manifest,
+                    registry_key: Some(
+                        r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.zotero_next.connector_host",
+                    ),
+                },
+                NativeHostTarget {
+                    browser: "firefox",
+                    kind: NativeHostKind::Firefox,
+                    manifest_path: firefox_manifest,
+                    registry_key: Some(
+                        r"HKCU\Software\Mozilla\NativeMessagingHosts\com.zotero_next.connector_host",
+                    ),
+                },
+            ]
+        }
+        "macos" => vec![
+            NativeHostTarget {
+                browser: "chrome",
+                kind: NativeHostKind::Chromium,
+                manifest_path: base_dir
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Google")
+                    .join("Chrome")
+                    .join("NativeMessagingHosts")
+                    .join(&host_file),
+                registry_key: None,
+            },
+            NativeHostTarget {
+                browser: "chromium",
+                kind: NativeHostKind::Chromium,
+                manifest_path: base_dir
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Chromium")
+                    .join("NativeMessagingHosts")
+                    .join(&host_file),
+                registry_key: None,
+            },
+            NativeHostTarget {
+                browser: "edge",
+                kind: NativeHostKind::Chromium,
+                manifest_path: base_dir
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Microsoft Edge")
+                    .join("NativeMessagingHosts")
+                    .join(&host_file),
+                registry_key: None,
+            },
+            NativeHostTarget {
+                browser: "firefox",
+                kind: NativeHostKind::Firefox,
+                manifest_path: base_dir
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Mozilla")
+                    .join("NativeMessagingHosts")
+                    .join(&host_file),
+                registry_key: None,
+            },
+        ],
+        _ => vec![
+            NativeHostTarget {
+                browser: "chrome",
+                kind: NativeHostKind::Chromium,
+                manifest_path: base_dir
+                    .join(".config")
+                    .join("google-chrome")
+                    .join("NativeMessagingHosts")
+                    .join(&host_file),
+                registry_key: None,
+            },
+            NativeHostTarget {
+                browser: "chromium",
+                kind: NativeHostKind::Chromium,
+                manifest_path: base_dir
+                    .join(".config")
+                    .join("chromium")
+                    .join("NativeMessagingHosts")
+                    .join(&host_file),
+                registry_key: None,
+            },
+            NativeHostTarget {
+                browser: "edge",
+                kind: NativeHostKind::Chromium,
+                manifest_path: base_dir
+                    .join(".config")
+                    .join("microsoft-edge")
+                    .join("NativeMessagingHosts")
+                    .join(&host_file),
+                registry_key: None,
+            },
+            NativeHostTarget {
+                browser: "firefox",
+                kind: NativeHostKind::Firefox,
+                manifest_path: base_dir
+                    .join(".mozilla")
+                    .join("native-messaging-hosts")
+                    .join(&host_file),
+                registry_key: None,
+            },
+        ],
+    }
+}
+
 #[cfg(target_os = "windows")]
 const WORD_ADDIN_KEY: &str = r"HKCU\Software\Microsoft\Office\Word\Addins\ZoteroNext.WordAddIn";
 #[cfg(target_os = "windows")]
@@ -28,6 +225,9 @@ const CHROME_HOST_KEY: &str =
 #[cfg(target_os = "windows")]
 const EDGE_HOST_KEY: &str =
     r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.zotero_next.connector_host";
+#[cfg(target_os = "windows")]
+const FIREFOX_HOST_KEY: &str =
+    r"HKCU\Software\Mozilla\NativeMessagingHosts\com.zotero_next.connector_host";
 
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 const UNSUPPORTED_WORD_MSG: &str =
@@ -213,6 +413,7 @@ pub fn default_integrations_repo() -> PathBuf {
 
 fn integration_paths(repo: &Path) -> IntegrationPaths {
     let packaged_ext = repo.join("connector").join("extension");
+    let in_repo_ext = repo.join("extension").join("dist");
     let sibling_ext = repo
         .join("..")
         .join("zotero-next-connector")
@@ -221,6 +422,8 @@ fn integration_paths(repo: &Path) -> IntegrationPaths {
     let local_ext = repo.join("connector").join("build").join("manifestv3");
     let extension_dir = if packaged_ext.join("manifest.json").is_file() {
         packaged_ext
+    } else if in_repo_ext.join("manifest.json").is_file() {
+        in_repo_ext
     } else if local_ext.join("manifest.json").is_file() {
         local_ext
     } else if sibling_ext.exists() || !local_ext.exists() {
@@ -253,7 +456,7 @@ fn integration_paths(repo: &Path) -> IntegrationPaths {
     let dev_host_dir = repo.join("connector-host");
     let use_packaged_host = packaged_host_dir.join("install.ps1").is_file()
         || packaged_host_dir.join(host_bin).is_file();
-    let (host_install, host_uninstall, host_exe) = if use_packaged_host {
+    let (host_install, host_uninstall, mut host_exe) = if use_packaged_host {
         (
             packaged_host_dir.join("install.ps1"),
             packaged_host_dir.join("uninstall.ps1"),
@@ -266,6 +469,32 @@ fn integration_paths(repo: &Path) -> IntegrationPaths {
             dev_host_dir.join("dist").join(host_bin),
         )
     };
+    if !host_exe.is_file() {
+        let mut fallback_candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            fallback_candidates.push(dir.join(host_bin));
+            fallback_candidates.push(dir.join("connector").join(host_bin));
+        }
+        fallback_candidates.push(
+            repo.join("core")
+                .join("native")
+                .join("target")
+                .join("release")
+                .join(host_bin),
+        );
+        fallback_candidates.push(
+            repo.join("core")
+                .join("native")
+                .join("target")
+                .join("debug")
+                .join(host_bin),
+        );
+        if let Some(found) = fallback_candidates.into_iter().find(|c| c.is_file()) {
+            host_exe = found;
+        }
+    }
 
     IntegrationPaths {
         word_install: repo.join("word").join("install.ps1"),
@@ -276,6 +505,85 @@ fn integration_paths(repo: &Path) -> IntegrationPaths {
         host_exe,
         extension_dir,
     }
+}
+
+fn canonical_manifest_host_path(host_exe: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(host_exe).unwrap_or_else(|_| host_exe.to_path_buf());
+    #[cfg(target_os = "windows")]
+    {
+        let raw = resolved.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    resolved
+}
+
+pub(super) fn write_native_host_manifests_for_os(
+    target_os: &str,
+    base_dir: &Path,
+    host_exe: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let chromium_json = serde_json::to_string_pretty(&build_chromium_native_host_manifest(
+        host_exe,
+        &[],
+    ))
+    .map_err(|e| format!("failed to serialize Chromium native host manifest: {e}"))?;
+    let firefox_json =
+        serde_json::to_string_pretty(&build_firefox_native_host_manifest(host_exe, &[]))
+            .map_err(|e| format!("failed to serialize Firefox native host manifest: {e}"))?;
+
+    let mut written = Vec::new();
+    for target in native_host_targets_for_os(target_os, base_dir) {
+        if written.iter().any(|p| p == &target.manifest_path) {
+            continue;
+        }
+        if let Some(parent) = target.manifest_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create native messaging directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let body = match target.kind {
+            NativeHostKind::Chromium => &chromium_json,
+            NativeHostKind::Firefox => &firefox_json,
+        };
+        std::fs::write(&target.manifest_path, body.as_bytes()).map_err(|e| {
+            format!(
+                "failed to write native messaging manifest {}: {e}",
+                target.manifest_path.display()
+            )
+        })?;
+        written.push(target.manifest_path);
+    }
+    Ok(written)
+}
+
+pub(super) fn remove_native_host_manifests_for_os(
+    target_os: &str,
+    base_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut removed = Vec::new();
+    let mut seen = Vec::new();
+    for target in native_host_targets_for_os(target_os, base_dir) {
+        if seen.iter().any(|p| p == &target.manifest_path) {
+            continue;
+        }
+        seen.push(target.manifest_path.clone());
+        match std::fs::remove_file(&target.manifest_path) {
+            Ok(()) => removed.push(target.manifest_path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to remove native messaging manifest {}: {e}",
+                    target.manifest_path.display()
+                ));
+            }
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(target_os = "windows")]
@@ -307,6 +615,35 @@ fn run_hidden(program: &str, args: &[&str]) -> (i32, String) {
 fn reg_key_exists(key: &str) -> bool {
     let (code, _) = run_hidden("reg", &["query", key]);
     code == 0
+}
+
+#[cfg(target_os = "windows")]
+fn reg_set_default_value(key: &str, value: &Path) -> Result<(), String> {
+    let val_str = value.to_string_lossy().into_owned();
+    let (code, out) = run_hidden(
+        "reg",
+        &["add", key, "/ve", "/t", "REG_SZ", "/d", &val_str, "/f"],
+    );
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("reg add {key} failed: {}", tail_lines(&out)))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn reg_delete_key_quiet(key: &str) {
+    let _ = run_hidden("reg", &["delete", key, "/f"]);
+}
+
+#[cfg(target_os = "windows")]
+fn windows_local_app_data() -> Result<PathBuf, String> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "LOCALAPPDATA environment variable is not set.".to_owned())
 }
 
 #[cfg(target_os = "windows")]
@@ -402,24 +739,19 @@ fn native_host_manifest_exists(browser: &str) -> bool {
         return false;
     };
     let h = PathBuf::from(home);
-    let host_file = "com.zotero_next.connector_host.json";
-    #[cfg(target_os = "macos")]
-    let candidates: Vec<PathBuf> = match browser {
-        "edge" => vec![h.join("Library/Application Support/Microsoft Edge/NativeMessagingHosts").join(host_file)],
-        _ => vec![
-            h.join("Library/Application Support/Google/Chrome/NativeMessagingHosts").join(host_file),
-            h.join("Library/Application Support/Chromium/NativeMessagingHosts").join(host_file),
-        ],
+    let target_os = if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
     };
-    #[cfg(not(target_os = "macos"))]
-    let candidates: Vec<PathBuf> = match browser {
-        "edge" => vec![h.join(".config/microsoft-edge/NativeMessagingHosts").join(host_file)],
-        _ => vec![
-            h.join(".config/google-chrome/NativeMessagingHosts").join(host_file),
-            h.join(".config/chromium/NativeMessagingHosts").join(host_file),
-        ],
-    };
-    candidates.iter().any(|p| p.is_file())
+    native_host_targets_for_os(target_os, &h)
+        .into_iter()
+        .filter(|t| match browser {
+            "edge" => t.browser == "edge",
+            "firefox" => t.browser == "firefox",
+            _ => t.browser == "chrome" || t.browser == "chromium",
+        })
+        .any(|t| t.manifest_path.is_file())
 }
 
 #[cfg(target_os = "windows")]
@@ -445,17 +777,16 @@ pub fn integrations_status_for_repo(repo: &Path) -> IntegrationsStatus {
         let word_installed = reg_key_exists(WORD_ADDIN_KEY);
         let chrome_host = reg_key_exists(CHROME_HOST_KEY);
         let edge_host = reg_key_exists(EDGE_HOST_KEY);
+        let firefox_host = reg_key_exists(FIREFOX_HOST_KEY);
         let word_running = is_word_running();
         let chrome_found = find_browser_exe("chrome").is_some();
         let edge_found = find_browser_exe("edge").is_some();
         let host_installed = (chrome_host || !chrome_found)
             && (edge_host || !edge_found)
-            && (chrome_host || edge_host);
+            && (chrome_host || edge_host || firefox_host);
 
         let word_avail = p.word_install.is_file() && p.word_built.is_file();
-        let chrome_avail = p.host_install.is_file()
-            && p.host_exe.is_file()
-            && p.extension_dir.join("manifest.json").is_file();
+        let chrome_avail = p.host_exe.is_file();
 
         IntegrationsStatus {
             unsupported: None,
@@ -496,16 +827,18 @@ pub fn integrations_status_for_repo(repo: &Path) -> IntegrationsStatus {
         let firefox_found = find_browser_exe("firefox").is_some();
         let chrome_host = native_host_manifest_exists("chrome");
         let edge_host = native_host_manifest_exists("edge");
+        let firefox_host = native_host_manifest_exists("firefox");
         let host_installed = (chrome_host || !chrome_found)
             && (edge_host || !edge_found)
-            && (chrome_host || edge_host);
-        let chrome_avail = p.extension_dir.join("manifest.json").is_file();
+            && (firefox_host || !firefox_found)
+            && (chrome_host || edge_host || firefox_host);
+        let chrome_avail = p.host_exe.is_file();
         let chrome_problem = if chrome_avail {
             None
         } else if !chrome_found && !edge_found && !firefox_found {
             Some("No supported browser (Chrome, Chromium, Edge, or Firefox) was detected.".to_owned())
         } else {
-            Some("The browser connector extension is not built (zotero-next-connector/build/manifestv3).".to_owned())
+            Some("The browser connector helper binary (zotero-next-host) is not built or bundled yet.".to_owned())
         };
 
         IntegrationsStatus {
@@ -623,29 +956,83 @@ fn handle_word_action(action: &str, p: &IntegrationPaths) -> Option<ApiResponse>
 fn handle_chrome_action(action: &str, p: &IntegrationPaths) -> Option<ApiResponse> {
     #[cfg(target_os = "windows")]
     {
-        if action == "install" && !p.host_exe.is_file() {
+        if action == "install" {
+            if !p.host_exe.is_file() {
+                return Some(json_resp(
+                    409,
+                    &json!({ "error": "The connector helper is not built yet (connector-host)." }),
+                ));
+            }
+            let resolved_exe = canonical_manifest_host_path(&p.host_exe);
+            let local_app_data = match windows_local_app_data() {
+                Ok(dir) => dir,
+                Err(msg) => return Some(json_resp(500, &json!({ "error": msg }))),
+            };
+            if p.host_install.is_file() {
+                let (code, out) = run_powershell(&p.host_install);
+                if code != 0 {
+                    return Some(json_resp(
+                        500,
+                        &json!({ "error": format!("The {action}er failed: {}", tail_lines(&out)) }),
+                    ));
+                }
+                // Also register Firefox native messaging host alongside Chrome/Edge.
+                let targets = native_host_targets_for_os("windows", &local_app_data);
+                if let Some(ff) = targets.into_iter().find(|t| t.kind == NativeHostKind::Firefox) {
+                    if let Some(parent) = ff.manifest_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Ok(body) = serde_json::to_string_pretty(
+                        &build_firefox_native_host_manifest(&resolved_exe, &[]),
+                    ) && std::fs::write(&ff.manifest_path, body.as_bytes()).is_ok()
+                        && let Some(reg_key) = ff.registry_key
+                    {
+                        let _ = reg_set_default_value(reg_key, &ff.manifest_path);
+                    }
+                }
+            } else {
+                if let Err(msg) =
+                    write_native_host_manifests_for_os("windows", &local_app_data, &resolved_exe)
+                {
+                    return Some(json_resp(500, &json!({ "error": msg })));
+                }
+                for target in native_host_targets_for_os("windows", &local_app_data) {
+                    if let Some(reg_key) = target.registry_key
+                        && let Err(msg) = reg_set_default_value(reg_key, &target.manifest_path)
+                    {
+                        return Some(json_resp(500, &json!({ "error": msg })));
+                    }
+                }
+            }
             return Some(json_resp(
-                409,
-                &json!({ "error": "The connector helper is not built yet (connector-host)." }),
+                200,
+                &json!({ "ok": true, "status": integrations_status() }),
             ));
         }
-        let script = if action == "install" {
-            &p.host_install
+
+        // uninstall
+        let local_app_data = windows_local_app_data().ok();
+        if p.host_uninstall.is_file() {
+            let (code, out) = run_powershell(&p.host_uninstall);
+            if code != 0 {
+                return Some(json_resp(
+                    500,
+                    &json!({ "error": format!("The {action}er failed: {}", tail_lines(&out)) }),
+                ));
+            }
+            reg_delete_key_quiet(FIREFOX_HOST_KEY);
+            if let Some(ref lad) = local_app_data {
+                let _ = remove_native_host_manifests_for_os("windows", lad);
+            }
         } else {
-            &p.host_uninstall
-        };
-        if !script.is_file() {
-            return Some(json_resp(
-                404,
-                &json!({ "error": format!("Connector {action} script not found: {}", script.display()) }),
-            ));
-        }
-        let (code, out) = run_powershell(script);
-        if code != 0 {
-            return Some(json_resp(
-                500,
-                &json!({ "error": format!("The {action}er failed: {}", tail_lines(&out)) }),
-            ));
+            reg_delete_key_quiet(CHROME_HOST_KEY);
+            reg_delete_key_quiet(EDGE_HOST_KEY);
+            reg_delete_key_quiet(FIREFOX_HOST_KEY);
+            if let Some(ref lad) = local_app_data
+                && let Err(msg) = remove_native_host_manifests_for_os("windows", lad)
+            {
+                return Some(json_resp(500, &json!({ "error": msg })));
+            }
         }
         Some(json_resp(
             200,
@@ -655,14 +1042,63 @@ fn handle_chrome_action(action: &str, p: &IntegrationPaths) -> Option<ApiRespons
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (action, p);
-        Some(json_resp(
-            501,
-            &json!({
-                "error": "Automated native messaging host scripts are Windows-only; load the unpacked extension directory manually.",
-                "unsupported": true
-            }),
-        ))
+        let Ok(home_raw) = std::env::var("HOME") else {
+            return Some(json_resp(
+                500,
+                &json!({ "error": "HOME environment variable is not set." }),
+            ));
+        };
+        let home = PathBuf::from(home_raw);
+        let target_os = if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "linux"
+        };
+
+        if action == "install" {
+            if !p.host_exe.is_file() {
+                return Some(json_resp(
+                    409,
+                    &json!({ "error": "The connector helper binary (zotero-next-host) is not built or bundled yet." }),
+                ));
+            }
+            let resolved_exe = canonical_manifest_host_path(&p.host_exe);
+            match write_native_host_manifests_for_os(target_os, &home, &resolved_exe) {
+                Ok(written) => {
+                    let paths: Vec<String> = written
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect();
+                    Some(json_resp(
+                        200,
+                        &json!({
+                            "ok": true,
+                            "installed": paths,
+                            "status": integrations_status()
+                        }),
+                    ))
+                }
+                Err(msg) => Some(json_resp(500, &json!({ "error": msg }))),
+            }
+        } else {
+            match remove_native_host_manifests_for_os(target_os, &home) {
+                Ok(removed) => {
+                    let paths: Vec<String> = removed
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect();
+                    Some(json_resp(
+                        200,
+                        &json!({
+                            "ok": true,
+                            "removed": paths,
+                            "status": integrations_status()
+                        }),
+                    ))
+                }
+                Err(msg) => Some(json_resp(500, &json!({ "error": msg }))),
+            }
+        }
     }
 }
 
@@ -922,5 +1358,173 @@ mod tests {
             .expect("browser missing on Linux/macOS");
         assert!(!unix_browser.word_missing && unix_browser.browser_missing);
         assert!(detect_missing_connectors(&status(false, false, true, false), false).is_none());
+    }
+
+    #[test]
+    fn native_host_manifests_match_chromium_and_firefox_schemas() {
+        let host = Path::new("/opt/zinc/zotero-next-host");
+        let chromium = build_chromium_native_host_manifest(host, &[]);
+        assert_eq!(chromium["name"], NATIVE_HOST_NAME);
+        assert_eq!(chromium["type"], "stdio");
+        assert_eq!(chromium["path"], "/opt/zinc/zotero-next-host");
+        assert_eq!(
+            chromium["allowed_origins"],
+            json!([format!("chrome-extension://{CONNECTOR_EXTENSION_ID}/")])
+        );
+        assert!(chromium.get("allowed_extensions").is_none());
+
+        let firefox = build_firefox_native_host_manifest(host, &[]);
+        assert_eq!(firefox["name"], NATIVE_HOST_NAME);
+        assert_eq!(firefox["type"], "stdio");
+        assert_eq!(firefox["path"], "/opt/zinc/zotero-next-host");
+        assert_eq!(firefox["allowed_extensions"], json!(["zinc@borakati.com"]));
+        assert!(firefox.get("allowed_origins").is_none());
+    }
+
+    #[test]
+    fn native_host_target_paths_resolve_for_windows_macos_and_linux() {
+        let norm = |p: &Path| p.to_string_lossy().replace('\\', "/");
+
+        let mac = native_host_targets_for_os("macos", Path::new("/Users/ada"));
+        let mac_paths: Vec<(&str, NativeHostKind, String)> = mac
+            .iter()
+            .map(|t| (t.browser, t.kind, norm(&t.manifest_path)))
+            .collect();
+        assert_eq!(
+            mac_paths,
+            vec![
+                (
+                    "chrome",
+                    NativeHostKind::Chromium,
+                    "/Users/ada/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                ),
+                (
+                    "chromium",
+                    NativeHostKind::Chromium,
+                    "/Users/ada/Library/Application Support/Chromium/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                ),
+                (
+                    "edge",
+                    NativeHostKind::Chromium,
+                    "/Users/ada/Library/Application Support/Microsoft Edge/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                ),
+                (
+                    "firefox",
+                    NativeHostKind::Firefox,
+                    "/Users/ada/Library/Application Support/Mozilla/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                ),
+            ]
+        );
+
+        let linux = native_host_targets_for_os("linux", Path::new("/home/ada"));
+        let linux_paths: Vec<(&str, NativeHostKind, String)> = linux
+            .iter()
+            .map(|t| (t.browser, t.kind, norm(&t.manifest_path)))
+            .collect();
+        assert_eq!(
+            linux_paths,
+            vec![
+                (
+                    "chrome",
+                    NativeHostKind::Chromium,
+                    "/home/ada/.config/google-chrome/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                ),
+                (
+                    "chromium",
+                    NativeHostKind::Chromium,
+                    "/home/ada/.config/chromium/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                ),
+                (
+                    "edge",
+                    NativeHostKind::Chromium,
+                    "/home/ada/.config/microsoft-edge/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                ),
+                (
+                    "firefox",
+                    NativeHostKind::Firefox,
+                    "/home/ada/.mozilla/native-messaging-hosts/com.zotero_next.connector_host.json".to_owned()
+                ),
+            ]
+        );
+
+        let win = native_host_targets_for_os("windows", Path::new("C:/Users/Ada/AppData/Local"));
+        assert_eq!(win.len(), 3);
+        assert_eq!(
+            win[0].registry_key,
+            Some(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zotero_next.connector_host")
+        );
+        assert_eq!(
+            win[1].registry_key,
+            Some(r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.zotero_next.connector_host")
+        );
+        assert_eq!(
+            win[2].registry_key,
+            Some(r"HKCU\Software\Mozilla\NativeMessagingHosts\com.zotero_next.connector_host")
+        );
+        assert_eq!(
+            norm(&win[0].manifest_path),
+            "C:/Users/Ada/AppData/Local/zotero-next-connector-host/com.zotero_next.connector_host.json"
+        );
+        assert_eq!(
+            norm(&win[2].manifest_path),
+            "C:/Users/Ada/AppData/Local/zotero-next-connector-host/com.zotero_next.connector_host.firefox.json"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pure_rust_native_host_writer_installs_and_removes_manifests() {
+        let root = std::env::temp_dir().join(format!(
+            "zn-native-host-install-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let fake_host = root.join("zotero-next-host");
+
+        for target_os in ["macos", "linux", "windows"] {
+            let base = root.join(target_os);
+            let written = native_impl::write_native_host_manifests_for_os(
+                target_os,
+                &base,
+                &fake_host,
+            )
+            .expect("write manifests");
+            assert!(!written.is_empty());
+
+            for target in native_host_targets_for_os(target_os, &base) {
+                assert!(
+                    target.manifest_path.is_file(),
+                    "missing manifest for {target_os}/{}",
+                    target.browser
+                );
+                let raw = std::fs::read_to_string(&target.manifest_path).unwrap();
+                let parsed: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(parsed["name"], NATIVE_HOST_NAME);
+                assert_eq!(parsed["type"], "stdio");
+                match target.kind {
+                    NativeHostKind::Chromium => {
+                        assert_eq!(
+                            parsed["allowed_origins"],
+                            json!([format!("chrome-extension://{CONNECTOR_EXTENSION_ID}/")])
+                        );
+                        assert!(parsed.get("allowed_extensions").is_none());
+                    }
+                    NativeHostKind::Firefox => {
+                        assert_eq!(parsed["allowed_extensions"], json!(["zinc@borakati.com"]));
+                        assert!(parsed.get("allowed_origins").is_none());
+                    }
+                }
+            }
+
+            let removed =
+                native_impl::remove_native_host_manifests_for_os(target_os, &base)
+                    .expect("remove manifests");
+            assert_eq!(removed.len(), written.len());
+            for target in native_host_targets_for_os(target_os, &base) {
+                assert!(!target.manifest_path.exists());
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

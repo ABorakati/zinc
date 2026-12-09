@@ -80,6 +80,12 @@ fn launcher_candidates_for_os(
         out.push(launcher);
     }
     if let Some(local) = env_get("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+        // Velopack installs Zinc into %LOCALAPPDATA%\Zinc\current\zinc-gpui.exe.
+        let velopack_exe: PathBuf = Path::new(&local)
+            .join("Zinc")
+            .join("current")
+            .join("zinc-gpui.exe");
+        out.push(velopack_exe.to_string_lossy().into_owned());
         for exe in ["zinc-gpui.exe", "zotero-next-gpui.exe"] {
             for dir in ["Zinc", "Zotero Next"] {
                 let p: PathBuf = Path::new(&local)
@@ -697,6 +703,7 @@ mod tests {
         env.insert("LOCALAPPDATA".into(), "C:/L".into());
         let expected_windows = vec![
             "C:/z.exe",
+            "C:/L/Zinc/current/zinc-gpui.exe",
             "C:/L/Programs/Zinc/zinc-gpui.exe",
             "C:/L/Programs/Zotero Next/zinc-gpui.exe",
             "C:/L/Programs/Zinc/zotero-next-gpui.exe",

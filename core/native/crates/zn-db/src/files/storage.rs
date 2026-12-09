@@ -452,6 +452,31 @@ pub fn is_inside(file: &str, dir: &str) -> bool {
     relative_under(file, dir).is_some()
 }
 
+/// Normalize a filesystem path for equality / deduplication keys.
+///
+/// Normalizes directory separators to `/` and folds case ONLY on Windows (`cfg!(windows)`),
+/// keeping POSIX paths case-sensitive on Linux so distinct files like `Paper.pdf` and
+/// `paper.pdf` are never collapsed into the same key.
+pub(crate) fn path_cmp_key(path: &str) -> String {
+    let slash = path.replace('\\', "/");
+    if cfg!(windows) {
+        slash.to_lowercase()
+    } else {
+        slash
+    }
+}
+
+/// Normalize a resolved filesystem path for directory/file equality checks,
+/// folding case ONLY on Windows (`cfg!(windows)`).
+pub(crate) fn normalized_path_cmp_key(path: &str) -> String {
+    let norm = normalize_slash_resolved(path, None);
+    if cfg!(windows) {
+        norm.to_lowercase()
+    } else {
+        norm
+    }
+}
+
 fn is_windows_reserved_filename(s: &str) -> bool {
     let stem = s.split('.').next().unwrap_or("");
     matches!(
@@ -1225,7 +1250,7 @@ pub fn delete_managed_files_with(
     let mut still_used = HashSet::new();
     for r in db.query_rows("SELECT path FROM attachments WHERE path IS NOT NULL", &[])? {
         if let Some(p) = resolve_stored_path(cfg, zotero_base, r.get_str("path")) {
-            still_used.insert(p.replace('\\', "/").to_lowercase());
+            still_used.insert(path_cmp_key(&p));
         }
     }
 
@@ -1234,7 +1259,7 @@ pub fn delete_managed_files_with(
     let mut dirs = BTreeSet::new();
     let unique: BTreeSet<&String> = files.iter().collect();
     for f in unique {
-        let norm = f.replace('\\', "/").to_lowercase();
+        let norm = path_cmp_key(f);
         if still_used.contains(&norm) || !fs.exists(f) || !is_file(f) {
             kept += 1;
             continue;
@@ -1582,7 +1607,7 @@ pub fn locate_zotero_with(
     });
     let profiles = list_zotero_profiles_with(&profiles_dir, fs);
 
-    let key_of = |p: &str| resolve(p).replace('\\', "/").to_lowercase();
+    let key_of = |p: &str| path_cmp_key(&resolve(p));
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     let mut add = |dir: Option<&str>, source: ZoteroCandidateSource, profile: Option<&str>| {
@@ -2077,7 +2102,7 @@ pub fn unique_name_with(
     for i in 2..1000 {
         let candidate = join_path(dir, &[&n]);
         let used = exists(&candidate)
-            || taken.is_some_and(|t| t.contains(&candidate.to_lowercase()));
+            || taken.is_some_and(|t| t.contains(&path_cmp_key(&candidate)));
         if !used {
             break;
         }
@@ -2641,11 +2666,11 @@ pub(crate) fn unique_name_for_plan(
     file_size: &dyn Fn(&str) -> u64,
 ) -> String {
     let first = join_path(dir, &[name]);
-    let first_low = first.to_lowercase();
-    if !exists(&first) && !taken.contains(&first_low) {
+    let first_key = path_cmp_key(&first);
+    if !exists(&first) && !taken.contains(&first_key) {
         return name.to_owned();
     }
-    if exists(&first) && !taken.contains(&first_low) && file_size(&first) == file_size(from) {
+    if exists(&first) && !taken.contains(&first_key) && file_size(&first) == file_size(from) {
         return name.to_owned();
     }
     unique_name_with(dir, name, Some(taken), exists)
@@ -2732,7 +2757,7 @@ pub fn plan_relocate(
         let key = r.get_str("key").unwrap_or("").to_owned();
         let p = resolve_stored_path(cfg, zotero_base, r.get_str("path"));
         if let Some(ref path) = p {
-            let norm = path.replace('\\', "/").to_lowercase();
+            let norm = path_cmp_key(path);
             *uses.entry(norm).or_insert(0) += 1;
         }
         resolved.insert(key, p);
@@ -2802,7 +2827,7 @@ pub fn plan_relocate(
         }
         if !copy
             && uses
-                .get(&from.replace('\\', "/").to_lowercase())
+                .get(&path_cmp_key(from))
                 .copied()
                 .unwrap_or(0)
                 > 1
@@ -2867,8 +2892,8 @@ pub fn plan_relocate(
             }
         }
 
-        let from_dir_norm = normalize_slash_resolved(&path_dirname(from), None).to_lowercase();
-        let dir_norm = normalize_slash_resolved(&dir, None).to_lowercase();
+        let from_dir_norm = normalized_path_cmp_key(&path_dirname(from));
+        let dir_norm = normalized_path_cmp_key(&dir);
         if !copy && !to_own && from_dir_norm == dir_norm {
             push_skip("already in the right folder", None);
             continue;
@@ -2880,7 +2905,7 @@ pub fn plan_relocate(
 
         let unique = unique_name_for_plan(&dir, &name, &taken, from, exists, file_size);
         let to = join_path(&dir, &[&unique]);
-        taken.insert(to.to_lowercase());
+        taken.insert(path_cmp_key(&to));
         let size = file_size(from);
         plan.items.push(MoveItem {
             key: key.to_owned(),
@@ -3055,10 +3080,9 @@ fn commit_move(
         let cur = cur_rows.first();
         let cur_mode = cur.and_then(|r| r.get_str("link_mode")).unwrap_or("");
         let cur_path = cur.and_then(|r| resolve_stored_path(cfg, zotero_base, r.get_str("path")));
-        let same_path = cur_path.as_deref().is_some_and(|cp| {
-            normalize_slash_resolved(cp, None).to_lowercase()
-                == normalize_slash_resolved(&item.from, None).to_lowercase()
-        });
+        let same_path = cur_path
+            .as_deref()
+            .is_some_and(|cp| normalized_path_cmp_key(cp) == normalized_path_cmp_key(&item.from));
         if cur.is_none() || cur_mode != item.from_mode || !same_path {
             return Err(CoreError::InvalidInput(
                 "the attachment changed while it was being moved; the original was kept"
@@ -3596,5 +3620,90 @@ mod tests {
 
         let expected = join_path(&dest, &["Smith", "2020", "paper.pdf"]);
         assert_eq!(std::fs::read_to_string(&expected).unwrap(), "pdf-bytes");
+    }
+
+    #[test]
+    fn path_comparisons_respect_platform_case_sensitivity() {
+        #[cfg(target_os = "linux")]
+        {
+            assert_ne!(
+                path_cmp_key("/library/Paper.pdf"),
+                path_cmp_key("/library/paper.pdf")
+            );
+            assert_ne!(
+                normalized_path_cmp_key("/library/Papers"),
+                normalized_path_cmp_key("/library/papers")
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                path_cmp_key(r"C:\Library\Paper.pdf"),
+                path_cmp_key("C:/library/paper.pdf")
+            );
+            assert_eq!(
+                normalized_path_cmp_key(r"C:\Library\Papers"),
+                normalized_path_cmp_key("C:/library/papers")
+            );
+        }
+
+        // Verify delete_managed_files_with distinguishes Paper.pdf vs paper.pdf on Linux
+        // and treats them as equivalent on Windows.
+        let tmp = TempDir::new("zn-case-cleanup");
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let storage_dir = tmp.0.join("managed");
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        let upper = storage_dir.join("Paper.pdf");
+        let lower = storage_dir.join("paper.pdf");
+        std::fs::write(&upper, b"upper").unwrap();
+        #[cfg(target_os = "linux")]
+        std::fs::write(&lower, b"lower").unwrap();
+
+        let upper_s = upper.to_string_lossy().into_owned();
+        let lower_s = lower.to_string_lossy().into_owned();
+        db.execute(
+            "INSERT INTO items(key, item_type, title, data, date_added, date_modified)
+             VALUES('ATTCASE1', 'attachment', 'Paper.pdf', '{\"key\":\"ATTCASE1\",\"itemType\":\"attachment\"}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES('ATTCASE1', 'linked_file', 'application/pdf', ?)",
+            &[SqlValue::Text(upper_s.clone())],
+        )
+        .unwrap();
+
+        let cfg = FilesConfig {
+            storage: Some(StorageConfig {
+                dir: Some(storage_dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let res = delete_managed_files_with(
+            &db,
+            &cfg,
+            None,
+            &[lower_s],
+            &NativeFs,
+            &|p| Path::new(p).is_file(),
+            &|d| std::fs::remove_dir(d).map_err(|e| CoreError::Io(e.to_string())),
+        )
+        .unwrap();
+
+        assert_eq!(res.removed + res.kept, 1);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(res.removed, 1);
+            assert_eq!(res.kept, 0);
+            assert!(upper.exists());
+            assert!(!lower.exists());
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(res.removed, 0);
+            assert_eq!(res.kept, 1);
+            assert!(upper.exists());
+        }
     }
 }

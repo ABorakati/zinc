@@ -158,6 +158,8 @@ impl CreateRequest {
 const GENERIC_VIEW_ERROR: &str =
     "This page couldn't be displayed inside the app. You can still view it in your browser.";
 
+const WAYLAND_VIEW_ERROR: &str = "Inline WebKitGTK pages require XWayland (launch Zinc with GDK_BACKEND=x11 or WINIT_UNIX_BACKEND=x11). Use Open in Browser instead — it works natively on Wayland via /reader/*.";
+
 /// Queue the native view creation on GPUI's foreground executor, outside any App borrow.
 ///
 /// Call this after the paint pass that made the host ask for a view. Creating a WebView2 child
@@ -191,18 +193,20 @@ pub fn spawn_pending_create(
     .detach();
 }
 
-fn parent_window(window: &Window) -> Result<ParentWindow, String> {
-    let raw_handle = HasWindowHandle::window_handle(window).map_err(|err| {
-        log::warn!("zn-ui-webview: unable to obtain parent window handle: {err}");
-        GENERIC_VIEW_ERROR.to_owned()
-    })?;
-    match raw_handle.as_raw() {
+fn classify_parent_handle(raw: RawWindowHandle) -> Result<ParentWindow, String> {
+    match raw {
         #[cfg(target_os = "windows")]
         raw @ RawWindowHandle::Win32(_) => Ok(ParentWindow(raw)),
         #[cfg(target_os = "macos")]
         raw @ RawWindowHandle::AppKit(_) => Ok(ParentWindow(raw)),
         #[cfg(all(unix, not(target_os = "macos")))]
         raw @ RawWindowHandle::Xlib(_) => Ok(ParentWindow(raw)),
+        RawWindowHandle::Wayland(_) => {
+            log::info!(
+                "zn-ui-webview: Wayland window handle detected; inline WebKitGTK embedding requires XWayland (GDK_BACKEND=x11 or WINIT_UNIX_BACKEND=x11); recommend Open in Browser (/reader/*)"
+            );
+            Err(WAYLAND_VIEW_ERROR.to_owned())
+        }
         other => {
             log::warn!(
                 "zn-ui-webview: embedded view not supported for window handle {:?}",
@@ -214,6 +218,14 @@ fn parent_window(window: &Window) -> Result<ParentWindow, String> {
             )
         }
     }
+}
+
+fn parent_window(window: &Window) -> Result<ParentWindow, String> {
+    let raw_handle = HasWindowHandle::window_handle(window).map_err(|err| {
+        log::warn!("zn-ui-webview: unable to obtain parent window handle: {err}");
+        GENERIC_VIEW_ERROR.to_owned()
+    })?;
+    classify_parent_handle(raw_handle.as_raw())
 }
 
 impl NativeWebViewHost {
@@ -628,5 +640,31 @@ impl Drop for NativeWebViewHost {
             drop(wv);
         }
         self._web_context.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wayland_handle_returns_clear_xwayland_and_browser_guidance() {
+        let handle = RawWindowHandle::Wayland(raw_window_handle::WaylandWindowHandle::new(
+            std::ptr::NonNull::<std::ffi::c_void>::dangling(),
+        ));
+        let err = classify_parent_handle(handle)
+            .err()
+            .expect("Wayland handle should return guidance error");
+        assert!(err.contains("XWayland"), "missing XWayland hint: {err}");
+        assert!(err.contains("GDK_BACKEND=x11"), "missing GDK_BACKEND hint: {err}");
+        assert!(
+            err.contains("WINIT_UNIX_BACKEND=x11"),
+            "missing WINIT_UNIX_BACKEND hint: {err}"
+        );
+        assert!(
+            err.contains("Open in Browser"),
+            "missing Open in Browser recommendation: {err}"
+        );
+        assert!(err.contains("/reader/*"), "missing /reader/* note: {err}");
     }
 }

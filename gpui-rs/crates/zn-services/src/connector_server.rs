@@ -22,7 +22,7 @@ use serde_json::{Map, json};
 #[cfg(not(target_arch = "wasm32"))]
 use tiny_http::{Header, ListenAddr, Request, Response, Server, StatusCode};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_base::error::CoreError;
+use zn_base::error::{CoreError, CoreResult};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::traits::{HttpBackend, HttpRequest, SqlBackend, SqlValue};
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,8 +31,9 @@ use zn_base::types::{ApiRequest, ApiResponse};
 use zn_base::util::netguard::ParsedUrl;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_cite_runtime::{
-    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, csl_locale_xml, generate_bbt_citekey,
-    resolve_style_xml, search_styles,
+    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine,
+    CiteSessionKey, StyleDownloadError, csl_locale_xml, generate_bbt_citekey, resolve_style_xml,
+    search_styles,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_connector::connector::handlers::{ConnectorCtx, DisabledHttpBackend, route_connector_api};
@@ -57,13 +58,16 @@ use zn_db::db::rusqlite_backend::RusqliteBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::files::storage::NativeFs;
 #[cfg(not(target_arch = "wasm32"))]
-use zn_mcp::mcp::http::{handle_mcp, handle_mcp_with};
+use zn_mcp::mcp::http::handle_mcp_with;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_mcp::mcp::plugin_tools::{
     PluginTool, PluginToolAnnotations, PluginToolProvider, PluginToolSource,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use zn_mcp::mcp::tools::McpOptions;
+use zn_mcp::mcp::tools::{
+    BibliographyFormatter, BibliographyRequest, DocumentBibliographyEntry, DocumentCitation,
+    DocumentFormatted, DocumentRequest, McpOptions,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_search::searches::eval::{compile_search_now, normalize_search};
 #[cfg(not(target_arch = "wasm32"))]
@@ -241,6 +245,415 @@ impl PluginToolProvider for PluginMcpProviderAdapter {
             Value::String(s) => Ok(s),
             other => Ok(other.to_string()),
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CiteBibliographyFormatter {
+    runtime: Arc<CiteRuntime>,
+    default_style: String,
+    failed_downloads: Mutex<HashSet<String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CiteBibliographyFormatter {
+    fn new(runtime: Arc<CiteRuntime>, default_style: String) -> Self {
+        let style = default_style.trim();
+        Self {
+            runtime,
+            default_style: if style.is_empty() {
+                "vancouver".to_owned()
+            } else {
+                style.to_owned()
+            },
+            failed_downloads: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn with_style_download<T>(
+        &self,
+        style: &str,
+        run: impl FnOnce(bool) -> anyhow::Result<T>,
+    ) -> CoreResult<T> {
+        let style_key = mcp_style_cache_key(style);
+        let allow_download = !self
+            .failed_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&style_key);
+        run(allow_download).map_err(|e| {
+            if e.downcast_ref::<StyleDownloadError>().is_some() {
+                self.failed_downloads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(style_key);
+            }
+            CoreError::InvalidInput(e.to_string())
+        })
+    }
+
+    fn ensure_style(&self, style: &str) -> CoreResult<()> {
+        self.with_style_download(style, |allow| {
+            self.runtime
+                .format_items_citeproc_rs_for(style, &[], "citation", "text", allow)
+                .map(|_| ())
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mcp_style_cache_key(style: &str) -> String {
+    let trimmed = style.trim();
+    trimmed
+        .strip_suffix(".csl")
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mcp_engine_name(engine: CiteRuntimeEngine) -> &'static str {
+    match engine {
+        CiteRuntimeEngine::CiteprocJs => "citeproc-js",
+        CiteRuntimeEngine::Hayagriva => "hayagriva",
+        CiteRuntimeEngine::CiteprocRs => "citeproc-rs",
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct McpCiteItemRow {
+    key: String,
+    item_type: String,
+    parent_key: Option<String>,
+    data: String,
+    deleted: i64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct McpDocumentItems {
+    items: Vec<Value>,
+    by_key: HashMap<String, String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_mcp_item_row(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<McpCiteItemRow>> {
+    let rows = db.query_rows(
+        "SELECT key, item_type, parent_key, data, deleted FROM items WHERE key = ?",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    let Some(r) = rows.first() else {
+        return Ok(None);
+    };
+    let Some(row_key) = r.get_str("key") else {
+        return Ok(None);
+    };
+    let Some(data) = r.get_str("data") else {
+        return Ok(None);
+    };
+    Ok(Some(McpCiteItemRow {
+        key: row_key.to_owned(),
+        item_type: r.get_str("item_type").unwrap_or("").to_owned(),
+        parent_key: r.get_str("parent_key").map(str::to_owned),
+        data: data.to_owned(),
+        deleted: r.get_i64("deleted").unwrap_or(0),
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_mcp_top_level_row(
+    db: &dyn SqlBackend,
+    key: &str,
+) -> CoreResult<Option<McpCiteItemRow>> {
+    const MAX_PARENT_HOPS: usize = 2;
+    let Some(mut row) = fetch_mcp_item_row(db, key)? else {
+        return Ok(None);
+    };
+    for hop in 0..=MAX_PARENT_HOPS {
+        if row.deleted != 0 {
+            return Ok(None);
+        }
+        let Some(parent_key) = row.parent_key.as_deref().filter(|p| !p.is_empty()) else {
+            return Ok((row.item_type != "note").then_some(row));
+        };
+        if hop == MAX_PARENT_HOPS {
+            return Ok(None);
+        }
+        let Some(parent) = fetch_mcp_item_row(db, parent_key)? else {
+            return Ok(None);
+        };
+        row = parent;
+    }
+    Ok(None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mcp_row_to_item(row: McpCiteItemRow) -> CoreResult<Value> {
+    let mut data: Map<String, Value> = serde_json::from_str(&row.data)?;
+    data.insert("key".to_owned(), Value::String(row.key));
+    Ok(Value::Object(data))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_mcp_items_for_citation(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<Vec<Value>> {
+    let mut out = Vec::with_capacity(keys.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(keys.len());
+
+    for raw_key in keys {
+        let k = raw_key.trim();
+        if k.is_empty() {
+            continue;
+        }
+        let Some(row) = resolve_mcp_top_level_row(db, k)? else {
+            continue;
+        };
+        if !seen.insert(row.key.clone()) {
+            continue;
+        }
+        out.push(mcp_row_to_item(row)?);
+    }
+
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_mcp_document_items(
+    db: &dyn SqlBackend,
+    req: &DocumentRequest,
+) -> CoreResult<McpDocumentItems> {
+    let requested = req
+        .clusters
+        .iter()
+        .flat_map(|c| c.items.iter().map(|i| i.key.as_str()))
+        .chain(req.uncited.iter().map(String::as_str));
+    let mut by_key: HashMap<String, String> = HashMap::new();
+    let mut items = Vec::new();
+    let mut have_item: HashSet<String> = HashSet::new();
+    let mut missing: Vec<String> = Vec::new();
+
+    for raw in requested {
+        let k = raw.trim();
+        if by_key.contains_key(k) || missing.iter().any(|m| m == k) {
+            continue;
+        }
+        match resolve_mcp_top_level_row(db, k)? {
+            None => missing.push(k.to_owned()),
+            Some(row) => {
+                by_key.insert(k.to_owned(), row.key.clone());
+                if have_item.insert(row.key.clone()) {
+                    items.push(mcp_row_to_item(row)?);
+                }
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(CoreError::http(
+            404,
+            format!(
+                "these keys do not exist, are notes, or are in the trash: {}",
+                missing.join(", ")
+            ),
+        ));
+    }
+    Ok(McpDocumentItems { items, by_key })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BibliographyFormatter for CiteBibliographyFormatter {
+    fn format(&self, db: &dyn SqlBackend, req: &BibliographyRequest) -> CoreResult<String> {
+        let items = load_mcp_items_for_citation(db, &req.keys)?;
+        if items.is_empty() {
+            return Err(CoreError::http(
+                404,
+                "none of the items exist (or they are notes / in the trash)",
+            ));
+        }
+
+        let style = req
+            .style
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.default_style.clone());
+
+        let mode = req
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("bibliography");
+
+        let engine = self.runtime.document_engine();
+        let format = req.format.trim();
+        if engine == CiteRuntimeEngine::CiteprocRs || format == "rtf" {
+            return self.with_style_download(&style, |allow| {
+                self.runtime
+                    .format_items_citeproc_rs_for(&style, &items, mode, &req.format, allow)
+            });
+        }
+
+        let output = match format {
+            "text" | "plain" => CiteOutputFormat::Text,
+            "html" => CiteOutputFormat::Html,
+            other => {
+                return Err(CoreError::InvalidInput(format!(
+                    "unsupported output format '{other}'"
+                )));
+            }
+        };
+        if !matches!(mode, "bibliography" | "citation") {
+            return Err(CoreError::InvalidInput(format!(
+                "unsupported citation mode '{mode}'"
+            )));
+        }
+        self.ensure_style(&style)?;
+        let formatted = self
+            .runtime
+            .format_items(engine, &style, &items, output)
+            .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+        let text = if mode == "citation" {
+            formatted.citation
+        } else {
+            formatted.bibliography
+        };
+        let text = text.trim();
+        if text.is_empty() && mode == "bibliography" {
+            return Err(CoreError::InvalidInput(
+                "This citation style has no reference list, only in-text citations. \
+                 Ask for mode \"citation\" instead of \"bibliography\"."
+                    .into(),
+            ));
+        }
+        Ok(text.to_owned())
+    }
+
+    fn format_document(
+        &self,
+        db: &dyn SqlBackend,
+        req: &DocumentRequest,
+    ) -> CoreResult<DocumentFormatted> {
+        let (output, format_name) = match req.format.trim() {
+            "" | "text" | "plain" => (CiteOutputFormat::Text, "text"),
+            "html" => (CiteOutputFormat::Html, "html"),
+            other => {
+                return Err(CoreError::InvalidInput(format!(
+                    "unsupported output format '{other}' for a document; use text or html"
+                )));
+            }
+        };
+        let resolved = resolve_mcp_document_items(db, req)?;
+
+        let style = req
+            .style
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.default_style.clone());
+        let engine = match self.runtime.document_engine() {
+            CiteRuntimeEngine::Hayagriva => CiteRuntimeEngine::CiteprocRs,
+            other => other,
+        };
+
+        let clusters: Vec<CiteCluster> = req
+            .clusters
+            .iter()
+            .map(|c| CiteCluster {
+                id: c.id.clone(),
+                items: c
+                    .items
+                    .iter()
+                    .map(|i| CiteClusterItem {
+                        id: resolved.by_key[i.key.trim()].clone(),
+                        locator: i.locator.clone(),
+                        label: i.label.clone(),
+                        prefix: i.prefix.clone(),
+                        suffix: i.suffix.clone(),
+                        suppress_author: i.suppress_author,
+                        author_only: i.author_only,
+                    })
+                    .collect(),
+                note_index: c.note_index,
+                unsorted: false,
+            })
+            .collect();
+        let mut seen_uncited = HashSet::new();
+        let uncited: Vec<String> = req
+            .uncited
+            .iter()
+            .map(|k| resolved.by_key[k.trim()].clone())
+            .filter(|k| seen_uncited.insert(k.clone()))
+            .collect();
+
+        self.ensure_style(&style)?;
+        let session = CiteSessionKey::new("", &style, None, output);
+        let update = self
+            .runtime
+            .format_document_once(
+                &session,
+                engine,
+                &resolved.items,
+                &clusters,
+                &uncited,
+                req.bibliography,
+            )
+            .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
+
+        let texts = match update.citations {
+            Some(texts) => texts,
+            None => {
+                let mut changes = update.changes;
+                changes.sort_by_key(|c| c.index);
+                changes.into_iter().map(|c| c.text).collect()
+            }
+        };
+        if texts.len() != req.clusters.len() {
+            return Err(CoreError::InvalidInput(format!(
+                "the citation engine returned {} citations for {} clusters",
+                texts.len(),
+                req.clusters.len()
+            )));
+        }
+        let citations = req
+            .clusters
+            .iter()
+            .zip(texts)
+            .map(|(c, text)| DocumentCitation {
+                id: c.id.clone(),
+                text,
+            })
+            .collect();
+
+        let (bibliography, bibliography_entries) = if req.bibliography {
+            (
+                update
+                    .bibliography
+                    .map(|b| b.trim().to_owned())
+                    .filter(|b| !b.is_empty()),
+                update
+                    .bibliography_detail
+                    .map(|d| {
+                        d.entries
+                            .into_iter()
+                            .map(|e| DocumentBibliographyEntry {
+                                keys: e.ids,
+                                text: e.html,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|entries| !entries.is_empty()),
+            )
+        } else {
+            (None, None)
+        };
+
+        Ok(DocumentFormatted {
+            engine: mcp_engine_name(update.engine_used).to_owned(),
+            style,
+            format: format_name.to_owned(),
+            citations,
+            bibliography,
+            bibliography_entries,
+        })
     }
 }
 
@@ -1367,17 +1780,27 @@ fn route_request(
 
     // 9. MCP Streamable HTTP (`POST /mcp`)
     if path == "/mcp" {
-        if let Some(bridge) = ui_selection.plugin_mcp_bridge() {
-            let adapter = PluginMcpProviderAdapter { bridge };
-            let opts = McpOptions {
-                plugin_tools: Some(&adapter),
-                use_global_plugin_tools: false,
-                ..Default::default()
-            };
-            if let Some(res) = handle_mcp_with(db, req, &opts) {
-                return res;
-            }
-        } else if let Some(res) = handle_mcp(db, req) {
+        let default_style = ui_selection
+            .bbt_hints
+            .lock()
+            .ok()
+            .map(|h| h.quick_copy_style.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "vancouver".to_owned());
+        let cite = CiteBibliographyFormatter::new(
+            Arc::clone(ui_selection.cite_runtime()),
+            default_style,
+        );
+        let adapter = ui_selection
+            .plugin_mcp_bridge()
+            .map(|bridge| PluginMcpProviderAdapter { bridge });
+        let opts = McpOptions {
+            cite: Some(&cite),
+            plugin_tools: adapter.as_ref().map(|a| a as &dyn PluginToolProvider),
+            use_global_plugin_tools: false,
+            ..Default::default()
+        };
+        if let Some(res) = handle_mcp_with(db, req, &opts) {
             return res;
         }
     }
@@ -4729,6 +5152,157 @@ mod reader_tests {
         );
 
         server.stop();
+    }
+
+    #[test]
+    fn mcp_http_exposes_and_executes_format_bibliography_and_format_document() {
+        let db_file = std::env::temp_dir().join(format!(
+            "zn-mcp-http-cite-parity-{}.sqlite",
+            std::process::id()
+        ));
+        let db_path_str = db_file.to_string_lossy().into_owned();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{db_path_str}{suffix}"));
+        }
+
+        let item_key = {
+            let db = RusqliteBackend::open_library(&db_path_str).expect("open temp sqlite");
+            let mut item = Map::new();
+            item.insert("itemType".into(), json!("journalArticle"));
+            item.insert("title".into(), json!("Hepatic graft survival trends"));
+            item.insert(
+                "creators".into(),
+                json!([{ "creatorType": "author", "firstName": "Jane", "lastName": "Smith" }]),
+            );
+            item.insert("publicationTitle".into(), json!("Lancet"));
+            item.insert("volume".into(), json!("395"));
+            item.insert("pages".into(), json!("100-110"));
+            item.insert("date".into(), json!("2020"));
+            let created = zn_db::db::items::create_item(&db, &item, None, Default::default())
+                .expect("create test item");
+            created
+                .data
+                .get("key")
+                .and_then(Value::as_str)
+                .expect("item key")
+                .to_owned()
+        };
+
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: Some(db_path_str.clone()),
+        })
+        .expect("start connector server");
+        let base = server.base_url();
+
+        // 1. tools/list includes both format_bibliography and format_document
+        let list_body = ureq::post(&format!("{base}/mcp"))
+            .header("Content-Type", "application/json")
+            .send(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string())
+            .expect("POST /mcp tools/list")
+            .body_mut()
+            .read_to_string()
+            .expect("list body");
+        let list_json: Value = serde_json::from_str(&list_body).expect("list json");
+        let tools = list_json["result"]["tools"]
+            .as_array()
+            .expect("tools array");
+        assert!(
+            tools.iter().any(|t| t["name"] == "format_bibliography"),
+            "expected format_bibliography in HTTP /mcp tools/list"
+        );
+        assert!(
+            tools.iter().any(|t| t["name"] == "format_document"),
+            "expected format_document in HTTP /mcp tools/list"
+        );
+
+        // 2. tools/call format_bibliography formats using ui_selection.cite_runtime()
+        let bib_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "format_bibliography",
+                "arguments": {
+                    "keys": [&item_key],
+                    "style": "apa",
+                    "format": "text",
+                    "mode": "bibliography"
+                }
+            }
+        });
+        let bib_body = ureq::post(&format!("{base}/mcp"))
+            .header("Content-Type", "application/json")
+            .send(bib_req.to_string())
+            .expect("POST /mcp format_bibliography")
+            .body_mut()
+            .read_to_string()
+            .expect("bib body");
+        let bib_json: Value = serde_json::from_str(&bib_body).expect("bib json");
+        assert!(
+            bib_json["result"]["isError"].is_null(),
+            "unexpected MCP error on format_bibliography: {bib_json}"
+        );
+        let bib_text = bib_json["result"]["content"][0]["text"]
+            .as_str()
+            .expect("bib text");
+        assert!(
+            bib_text.contains("Smith") && bib_text.contains("2020"),
+            "expected formatted bibliography containing Smith & 2020, got: {bib_text}"
+        );
+
+        // 3. tools/call format_document formats citations and bibliography over HTTP /mcp
+        let doc_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "format_document",
+                "arguments": {
+                    "style": "apa",
+                    "format": "text",
+                    "bibliography": true,
+                    "clusters": [
+                        { "id": "c0", "items": [{ "key": &item_key }] }
+                    ]
+                }
+            }
+        });
+        let doc_body = ureq::post(&format!("{base}/mcp"))
+            .header("Content-Type", "application/json")
+            .send(doc_req.to_string())
+            .expect("POST /mcp format_document")
+            .body_mut()
+            .read_to_string()
+            .expect("doc body");
+        let doc_json: Value = serde_json::from_str(&doc_body).expect("doc json");
+        assert!(
+            doc_json["result"]["isError"].is_null(),
+            "unexpected MCP error on format_document: {doc_json}"
+        );
+        let doc_text = doc_json["result"]["content"][0]["text"]
+            .as_str()
+            .expect("doc text");
+        let parsed_doc: Value = serde_json::from_str(doc_text).expect("parsed format_document");
+        assert!(
+            parsed_doc["citations"][0]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("Smith") && s.contains("2020")),
+            "expected APA citation in format_document result: {parsed_doc}"
+        );
+        assert!(
+            parsed_doc["bibliography"]
+                .as_str()
+                .is_some_and(|s| s.contains("Smith")),
+            "expected bibliography in format_document result: {parsed_doc}"
+        );
+
+        server.stop();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{db_path_str}{suffix}"));
+        }
     }
 }
 } // mod native_impl

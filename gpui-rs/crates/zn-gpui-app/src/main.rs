@@ -8,23 +8,269 @@ fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{
-    App, Focusable, TitlebarOptions, Window, WindowDecorations, WindowOptions, prelude::*, px,
-    size,
+    App, Focusable, Menu, MenuItem, OsAction, SystemMenuType, TitlebarOptions, Window,
+    WindowDecorations, WindowOptions, actions, prelude::*, px, size,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_gpui_app::{Quit, ZincApp, sync_native_window_theme, win_native, window_frame};
+use zn_gpui_app::{
+    OpenSettings, OpenShortcutHelp, OpenSyncStatus, Quit, SyncNow, ToggleItemPane,
+    ToggleLayoutEdit, ToggleMenubar, ToggleSidebar, ZincApp, sync_native_window_theme, win_native,
+    window_frame,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{
-    ActiveDialog, AppState, ToastKind, ViewMode,
+    ActiveDialog, AppState, MenuAction, ToastKind, ViewMode,
     window_frame::{LaunchRequest, window_frame_disabled},
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::{
     ThemeMode, ZincAssets, bind_text_input_keys, platform, register_bundled_fonts,
     register_hot_reload_handler, telemetry,
+    text_input::{
+        Copy as TextCopy, Cut as TextCut, Paste as TextPaste, SelectAll as TextSelectAll,
+    },
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+actions!(
+    zinc_menu,
+    [
+        HideApp,
+        HideOtherApps,
+        ShowAllApps,
+        NewItem,
+        AddByIdentifier,
+        NewCollection,
+        ImportLibrary,
+        ExportLibrary,
+        OpenDuplicates,
+        OpenPluginManager,
+        MinimizeActiveWindow,
+        ZoomActiveWindow,
+        CloseActiveWindow,
+    ]
+);
+
+/// Native application menu bar (displayed natively in the macOS menu bar via `cx.set_menus`).
+#[cfg(not(target_arch = "wasm32"))]
+fn build_app_menus() -> Vec<Menu> {
+    vec![
+        Menu::new("Zinc").items(vec![
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Zinc", HideApp),
+            MenuItem::action("Hide Others", HideOtherApps),
+            MenuItem::action("Show All", ShowAllApps),
+            MenuItem::separator(),
+            MenuItem::action("Quit Zinc", Quit),
+        ]),
+        Menu::new("File").items(vec![
+            MenuItem::action("New Item…", NewItem),
+            MenuItem::action("Add Item by Identifier…", AddByIdentifier),
+            MenuItem::action("New Collection…", NewCollection),
+            MenuItem::separator(),
+            MenuItem::action("Import…", ImportLibrary),
+            MenuItem::action("Export Library…", ExportLibrary),
+            MenuItem::separator(),
+            MenuItem::action("Sync Now", SyncNow),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseActiveWindow),
+        ]),
+        Menu::new("Edit").items(vec![
+            MenuItem::os_action("Cut", TextCut, OsAction::Cut),
+            MenuItem::os_action("Copy", TextCopy, OsAction::Copy),
+            MenuItem::os_action("Paste", TextPaste, OsAction::Paste),
+            MenuItem::separator(),
+            MenuItem::os_action("Select All", TextSelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items(vec![
+            MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::action("Toggle Item Pane", ToggleItemPane),
+            MenuItem::action("Toggle Menu Bar", ToggleMenubar),
+            MenuItem::separator(),
+            MenuItem::action("Customize Layout", ToggleLayoutEdit),
+        ]),
+        Menu::new("Tools").items(vec![
+            MenuItem::action("Sync Status…", OpenSyncStatus),
+            MenuItem::action("Merge Duplicates…", OpenDuplicates),
+            MenuItem::separator(),
+            MenuItem::action("Plugins…", OpenPluginManager),
+        ]),
+        Menu::new("Window").items(vec![
+            MenuItem::action("Minimize", MinimizeActiveWindow),
+            MenuItem::action("Zoom", ZoomActiveWindow),
+        ]),
+        Menu::new("Help").items(vec![MenuItem::action("Keyboard Shortcuts", OpenShortcutHelp)]),
+    ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn register_window_menu_actions(cx: &mut App) {
+    cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &MinimizeActiveWindow, cx| {
+        if let Some(win) = cx.active_window() {
+            let _ = win.update(cx, |_, window, _| window.minimize_window());
+        }
+    });
+    cx.on_action(|_: &ZoomActiveWindow, cx| {
+        if let Some(win) = cx.active_window() {
+            let _ = win.update(cx, |_, window, _| window.zoom_window());
+        }
+    });
+    cx.on_action(|_: &CloseActiveWindow, cx| {
+        if let Some(win) = cx.active_window() {
+            let _ = win.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn register_library_menu_actions(cx: &mut App, app_state: &gpui::Entity<AppState>) {
+    let st = app_state.clone();
+    cx.on_action(move |_: &NewItem, cx| {
+        zn_ui_theme::hot_call(|| {
+            st.update(cx, |s, cx| {
+                s.run_menu_action(MenuAction::OpenNewItemDialog("journalArticle".to_owned()), cx);
+            });
+        });
+    });
+    let st = app_state.clone();
+    cx.on_action(move |_: &AddByIdentifier, cx| {
+        zn_ui_theme::hot_call(|| {
+            st.update(cx, |s, cx| {
+                s.run_menu_action(MenuAction::OpenAddByIdentifierDialog, cx);
+            });
+        });
+    });
+    let st = app_state.clone();
+    cx.on_action(move |_: &NewCollection, cx| {
+        zn_ui_theme::hot_call(|| {
+            st.update(cx, |s, cx| {
+                s.run_menu_action(MenuAction::OpenNewCollectionDialog(None), cx);
+            });
+        });
+    });
+    let st = app_state.clone();
+    cx.on_action(move |_: &ImportLibrary, cx| {
+        zn_ui_theme::hot_call(|| {
+            st.update(cx, |s, cx| {
+                s.run_menu_action(MenuAction::OpenImportDialog, cx);
+            });
+        });
+    });
+    let st = app_state.clone();
+    cx.on_action(move |_: &ExportLibrary, cx| {
+        zn_ui_theme::hot_call(|| {
+            st.update(cx, |s, cx| {
+                s.run_menu_action(MenuAction::OpenExportDialog, cx);
+            });
+        });
+    });
+    let st = app_state.clone();
+    cx.on_action(move |_: &OpenDuplicates, cx| {
+        zn_ui_theme::hot_call(|| {
+            st.update(cx, |s, cx| {
+                s.run_menu_action(MenuAction::OpenDuplicateMerge, cx);
+            });
+        });
+    });
+    let st = app_state.clone();
+    cx.on_action(move |_: &OpenPluginManager, cx| {
+        zn_ui_theme::hot_call(|| {
+            st.update(cx, |s, cx| {
+                s.run_menu_action(MenuAction::OpenPluginManager, cx);
+            });
+        });
+    });
+}
+
+/// Bridges installed & MCP-exposed WASM plugins into `zinc-gpui --mcp-stdio`, matching HTTP `/mcp`.
+#[cfg(not(target_arch = "wasm32"))]
+struct StdioPluginToolProvider {
+    host: std::sync::Mutex<zn_wasm_runtime::PluginHostRuntime>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StdioPluginToolProvider {
+    fn discover(db_path: &str) -> Self {
+        let mut ph = zn_wasm_runtime::PluginHostRuntime::discover();
+        let cite_runtime = std::sync::Arc::new(zn_cite_runtime::CiteRuntime::new());
+        ph.set_host_context(zn_wasm_runtime::PluginHostContext::new(
+            Some(PathBuf::from(db_path)),
+            cite_runtime,
+            None,
+            None,
+        ));
+        let _ = ph.start_enabled_plugins();
+        Self {
+            host: std::sync::Mutex::new(ph),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl zn_mcp::mcp::plugin_tools::PluginToolProvider for StdioPluginToolProvider {
+    fn list(
+        &self,
+    ) -> zn_base::error::CoreResult<Vec<zn_mcp::mcp::plugin_tools::PluginToolSource>> {
+        let ph = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by_plugin: std::collections::BTreeMap<
+            String,
+            zn_mcp::mcp::plugin_tools::PluginToolSource,
+        > = std::collections::BTreeMap::new();
+        for (_exposed_name, def) in ph.list_exposed_mcp_tools() {
+            let plugin_name = ph
+                .get_plugin(&def.plugin_id)
+                .map(|s| s.name)
+                .unwrap_or_else(|| def.plugin_id.clone());
+            let entry = by_plugin.entry(def.plugin_id.clone()).or_insert_with(|| {
+                zn_mcp::mcp::plugin_tools::PluginToolSource {
+                    id: def.plugin_id.clone(),
+                    name: if plugin_name.trim().is_empty() {
+                        def.plugin_id.clone()
+                    } else {
+                        plugin_name
+                    },
+                    tools: Vec::new(),
+                }
+            });
+            entry.tools.push(zn_mcp::mcp::plugin_tools::PluginTool {
+                name: def.name,
+                description: def.description,
+                input_schema: def.input_schema,
+                output_schema: def.output_schema,
+                annotations: Some(zn_mcp::mcp::plugin_tools::PluginToolAnnotations {
+                    read_only: Some(def.annotations.read_only),
+                    destructive: Some(def.annotations.destructive),
+                    idempotent: Some(def.annotations.idempotent),
+                }),
+            });
+        }
+        Ok(by_plugin.into_values().collect())
+    }
+
+    fn call(
+        &self,
+        plugin: &str,
+        tool: &str,
+        args: &serde_json::Map<String, serde_json::Value>,
+    ) -> zn_base::error::CoreResult<String> {
+        let mut ph = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        let res = ph
+            .invoke_mcp_tool(plugin, tool, serde_json::Value::Object(args.clone()))
+            .map_err(zn_base::error::CoreError::InvalidInput)?;
+        match res {
+            serde_json::Value::String(s) => Ok(s),
+            other => Ok(other.to_string()),
+        }
+    }
+}
 
 /// Smallest size the main window can be resized to.
 #[cfg(not(target_arch = "wasm32"))]
@@ -628,7 +874,14 @@ fn main() {
             };
             // stdout carries the protocol, so nothing else may print there.
             let formatter = zn_gpui_app::mcp_cite::CiteBibliographyFormatter::new();
-            match zn_mcp::mcp::stdio::run_stdio_db_with(&path, Some(&formatter)) {
+            let plugin_provider = StdioPluginToolProvider::discover(&path);
+            let opts = zn_mcp::mcp::tools::McpOptions {
+                cite: Some(&formatter),
+                plugin_tools: Some(&plugin_provider),
+                use_global_plugin_tools: false,
+                ..Default::default()
+            };
+            match zn_mcp::mcp::stdio::run_stdio_db_with_options(&path, &opts) {
                 Ok(()) => std::process::exit(0),
                 Err(err) => {
                     eprintln!("zinc-gpui --mcp-stdio: {err}");
@@ -683,6 +936,8 @@ fn main() {
             // Text-box keys now; the app's own shortcuts (with the person's changes) are bound
             // by `ZincApp::new` once the saved preferences are loaded, and again on every change.
             bind_text_input_keys(cx);
+            register_window_menu_actions(cx);
+            cx.set_menus(build_app_menus());
             let explicit_quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let quit_flag_action = explicit_quit.clone();
             cx.on_action(move |_: &Quit, cx| {
@@ -745,6 +1000,7 @@ fn main() {
             // Initialize global Quiet Paper theme tokens
             let initial_theme = app_state.read(cx).build_theme_tokens();
             cx.set_global(initial_theme);
+            register_library_menu_actions(cx, &app_state);
 
             // Standalone Universal Floating Citation Picker mode (`--cite-picker`):
             // Triggered via CLI / OS shortcut when no Zinc GUI is currently running. Opens ONLY
@@ -1059,6 +1315,8 @@ fn main() {
                     },
                 )
                 .expect("failed to open Zinc GPUI window");
+            // Re-apply native menus now that `ZincApp::new` has loaded user shortcuts into the keymap.
+            cx.set_menus(build_app_menus());
             // The window's one "should close" handler also saves the window's frame, so the
             // frame tracker hands its closing step to the note-saving handler below.
             let save_frame_on_close: Box<dyn Fn(&mut Window, &mut App)> =
@@ -1425,6 +1683,46 @@ mod tests {
         assert_eq!(tb.title.as_ref().map(|s| s.as_ref()), Some("Zinc"));
         assert!(!tb.appears_transparent);
         assert!(tb.traffic_light_position.is_none());
+    }
+
+    #[test]
+    fn build_app_menus_includes_standard_macos_menus_and_actions() {
+        let menus = build_app_menus();
+        let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            vec!["Zinc", "File", "Edit", "View", "Tools", "Window", "Help"]
+        );
+
+        let item_names = |menu_name: &str| -> Vec<String> {
+            menus
+                .iter()
+                .find(|m| m.name.as_ref() == menu_name)
+                .unwrap()
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    MenuItem::Action { name, .. } => Some(name.to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let app_items = item_names("Zinc");
+        assert!(app_items.iter().any(|s| s.contains("Settings")));
+        assert!(app_items.iter().any(|s| s.contains("Quit")));
+
+        let file_items = item_names("File");
+        assert!(file_items.iter().any(|s| s.contains("New Item")));
+        assert!(file_items.iter().any(|s| s.contains("Import")));
+
+        let edit_items = item_names("Edit");
+        for expected in ["Cut", "Copy", "Paste", "Select All"] {
+            assert!(
+                edit_items.iter().any(|s| s == expected),
+                "missing Edit menu item {expected}"
+            );
+        }
     }
 
     #[test]
