@@ -48,8 +48,9 @@ const why = bullets(section("## Why Zinc"));
 				<h1 class="display">A faster way <span class="accent">into your Zotero&nbsp;library.</span></h1>
 				<p class="lede"><strong>Same library. Same citations.* New engine.</strong> Zinc is a free, open-source, Zotero-compatible reference manager. It opens the library you already have in under a second, stays in sync with Zotero, and keeps your Word citations as Zotero's own fields. Save from your browser and cite in Word with the app closed.</p>
 				<div class="actions">
-					<a class="btn btn-primary btn-lg" href={`${base}download/`}><Icon name="download" />Download Zinc</a>
+					<a class="btn btn-primary btn-lg" href={`${base}download/`} data-home-dl><Icon name="download" /><span data-home-dl-label>Download Zinc</span></a>
 					<a class="btn btn-outline btn-lg" href={`${base}demo/`}><Icon name="mouse-pointer-click" />Try it in your browser</a>
+					<a class="btn btn-ghost btn-lg" href="https://github.com/ABorakati/zinc/releases/download/v0.4.7/Zinc-Web-v0.4.7.zip"><Icon name="globe" />Web Edition (ZIP)</a>
 				</div>
 				<p class="fine"><span class="mono">0.4.7</span> · Free and open source (MIT OR Apache-2.0) · Windows, Linux and macOS · installs without administrator rights</p>
 				<p class="fine footnote">*97.8% of 5,728 test citations and reference lists, across all 2,867 official citation styles, come out exactly as Zotero's formatter makes them. The other 2.2% are known mistakes in Zotero's formatter that Zinc does not copy. <a href={`${base}user-guide/citations/#formatting-mode`}>How the formatters differ</a>.</p>
@@ -78,7 +79,7 @@ const why = bullets(section("## Why Zinc"));
 					</div>
 					<ul class="points">
 						<li><strong>Word documents keep working.</strong> Zinc writes the same fields as Zotero's Word plugin, so a document goes back and forth between the two.</li>
-						<li><strong>Checked in real Word.</strong> All 84 citations and reference-list entries we checked, in APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature, matched Zotero's formatter exactly.</li>
+						<li><strong>Verified across all 2,867 official styles (plus live Word checks).</strong> 97.8% of 5,728 citations and reference lists across the entire official CSL style repository match Zotero character for character (the remaining 2.2% are known mistakes in Zotero's <code style="font-size: 0.9em">citeproc-js</code>), and 84 additional end-to-end Word field checks in APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature matched Zotero exactly.</li>
 						<li><strong>Incremental Rust engine by default.</strong> <code style="font-size: 0.9em">citeproc-rs</code> keeps a live session per document — formatting a kept-session edit in ~67 ms and a 200-citation APA refresh in 0.2 s instead of 1.6 s. Optional user-supplied <code style="font-size: 0.9em">citeproc-js</code> is also supported in Settings &gt; Cite.</li>
 					</ul>
 				</div>
@@ -227,4 +228,19 @@ const why = bullets(section("## Why Zinc"));
 			</div>
 		</div>
 	</section>
+
+	<script is:inline>
+		(() => {
+			const label = document.querySelector("[data-home-dl-label]");
+			if (!label) return;
+			const hint = String((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "").toLowerCase();
+			if (hint.includes("mac") || hint.includes("darwin")) {
+				label.textContent = "Download Zinc for macOS";
+			} else if (hint.includes("linux") || hint.includes("x11")) {
+				label.textContent = "Download Zinc for Linux";
+			} else if (hint.includes("win")) {
+				label.textContent = "Download Zinc for Windows";
+			}
+		})();
+	</script>
 </Site>
