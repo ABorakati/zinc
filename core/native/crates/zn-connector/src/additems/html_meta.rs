@@ -27,6 +27,7 @@ use crate::references::ids::normalize_doi;
 use crate::references::sources::compact_map;
 
 const MAX_TITLE_BYTES: usize = 1024;
+const MAX_MICRODATA_PROP_BYTES: usize = 2048;
 const MAX_JSONLD_BLOCKS: usize = 32;
 const MAX_JSONLD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COINS_BLOCKS: usize = 32;
@@ -227,6 +228,33 @@ impl CreatorEntry {
             },
         }
     }
+
+    /// Map generic `"author"` to `artwork`'s primary `"artist"` type in `schema.json`.
+    fn with_artwork_creator_type(&self) -> Self {
+        match self {
+            Self::Person {
+                creator_type,
+                first_name,
+                last_name,
+            } => Self::Person {
+                creator_type: if *creator_type == "author" {
+                    "artist"
+                } else {
+                    *creator_type
+                },
+                first_name: first_name.clone(),
+                last_name: last_name.clone(),
+            },
+            Self::Single { creator_type, name } => Self::Single {
+                creator_type: if *creator_type == "author" {
+                    "artist"
+                } else {
+                    *creator_type
+                },
+                name: name.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -248,6 +276,7 @@ struct SourceRecord {
     first_page: Option<String>,
     last_page: Option<String>,
     pages: Option<String>,
+    num_pages: Option<String>,
     doi: Option<String>,
     pmid: Option<String>,
     pmcid: Option<String>,
@@ -262,6 +291,8 @@ struct SourceRecord {
     publisher: Option<String>,
     place: Option<String>,
     running_time: Option<String>,
+    artwork_medium: Option<String>,
+    artwork_size: Option<String>,
     keywords: Vec<String>,
 }
 
@@ -285,6 +316,7 @@ impl SourceRecord {
             first_page: None,
             last_page: None,
             pages: None,
+            num_pages: None,
             doi: None,
             pmid: None,
             pmcid: None,
@@ -299,6 +331,8 @@ impl SourceRecord {
             publisher: None,
             place: None,
             running_time: None,
+            artwork_medium: None,
+            artwork_size: None,
             keywords: Vec::new(),
         }
     }
@@ -313,11 +347,13 @@ impl SourceRecord {
             || self.conference_title.is_some()
             || self.book_title.is_some()
             || self.university.is_some()
+            || self.report_number.is_some()
             || self.volume.is_some()
             || self.issue.is_some()
             || self.first_page.is_some()
             || self.last_page.is_some()
             || self.pages.is_some()
+            || self.num_pages.is_some()
             || self.doi.is_some()
             || self.pmid.is_some()
             || self.pmcid.is_some()
@@ -331,6 +367,8 @@ impl SourceRecord {
             || self.publisher.is_some()
             || self.place.is_some()
             || self.running_time.is_some()
+            || self.artwork_medium.is_some()
+            || self.artwork_size.is_some()
             || !self.keywords.is_empty()
     }
 
@@ -712,6 +750,81 @@ fn is_youtube_watch_url(url: Option<&ParsedUrl>) -> bool {
             || u.path.starts_with("/live/");
     }
     false
+}
+
+fn host_matches(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+fn preprint_server_name(url: Option<&ParsedUrl>) -> Option<&'static str> {
+    let u = url?;
+    let h = u.hostname.trim_end_matches('.').to_ascii_lowercase();
+    if host_matches(&h, "arxiv.org") {
+        Some("arXiv")
+    } else if host_matches(&h, "biorxiv.org") {
+        Some("bioRxiv")
+    } else if host_matches(&h, "medrxiv.org") {
+        Some("medRxiv")
+    } else if host_matches(&h, "chemrxiv.org") {
+        Some("ChemRxiv")
+    } else if host_matches(&h, "psyarxiv.com") {
+        Some("PsyArXiv")
+    } else if host_matches(&h, "osf.io")
+        && (u.path.eq_ignore_ascii_case("/preprints")
+            || u.path
+                .get(..11)
+                .is_some_and(|p| p.eq_ignore_ascii_case("/preprints/")))
+    {
+        Some("OSF Preprints")
+    } else if host_matches(&h, "researchsquare.com") {
+        Some("Research Square")
+    } else if h == "eprint.iacr.org" {
+        Some("IACR ePrint")
+    } else if host_matches(&h, "ssrn.com") {
+        Some("SSRN")
+    } else {
+        None
+    }
+}
+
+fn looks_like_preprint_venue(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("preprint")
+        || lower.contains("arxiv")
+        || lower.contains("biorxiv")
+        || lower.contains("medrxiv")
+        || lower.contains("chemrxiv")
+        || lower.contains("psyarxiv")
+        || lower.contains("socarxiv")
+        || lower.contains("research square")
+        || lower.contains("researchsquare")
+        || lower.contains("cryptology eprint")
+        || lower.contains("iacr eprint")
+        || lower.contains("ssrn")
+}
+
+fn normalize_num_pages(raw: &str) -> Option<String> {
+    let t = clean_text(raw);
+    let trimmed = t.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in [" pages", " page", " pp.", " pp", " p.", " p"] {
+        if let Some(rest) = lower.strip_suffix(suffix) {
+            let head = trimmed[..rest.len()].trim();
+            if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(head.to_owned());
+            }
+        }
+    }
+    Some(trimmed.to_owned())
 }
 
 fn strip_wikipedia_title_suffix(title: &str) -> String {
@@ -1439,7 +1552,9 @@ struct MicrodataAuthor {
 #[derive(Debug, Clone, Default)]
 struct ScannedMicrodata {
     item_types: Vec<String>,
+    is_part_of_types: Vec<String>,
     name: Option<String>,
+    title: Option<String>,
     headline: Option<String>,
     description: Option<String>,
     date_published: Option<String>,
@@ -1450,6 +1565,14 @@ struct ScannedMicrodata {
     language: Option<String>,
     keywords: Vec<String>,
     publisher: Option<String>,
+    publication_title: Option<String>,
+    isbns: Vec<String>,
+    issn: Option<String>,
+    number_of_pages: Option<String>,
+    art_medium: Option<String>,
+    width: Option<String>,
+    height: Option<String>,
+    size: Option<String>,
     authors: Vec<MicrodataAuthor>,
 }
 
@@ -1459,6 +1582,32 @@ struct MicrodataScope {
     nested_same_tag: usize,
     item_type: Option<String>,
     parent_prop: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingMicrodataProp {
+    tag_name: String,
+    nested_same_tag: usize,
+    prop: String,
+    buf: String,
+    scope_depth: usize,
+}
+
+fn is_html_void_tag(tag_name: &str) -> bool {
+    tag_name.eq_ignore_ascii_case("area")
+        || tag_name.eq_ignore_ascii_case("base")
+        || tag_name.eq_ignore_ascii_case("br")
+        || tag_name.eq_ignore_ascii_case("col")
+        || tag_name.eq_ignore_ascii_case("embed")
+        || tag_name.eq_ignore_ascii_case("hr")
+        || tag_name.eq_ignore_ascii_case("img")
+        || tag_name.eq_ignore_ascii_case("input")
+        || tag_name.eq_ignore_ascii_case("link")
+        || tag_name.eq_ignore_ascii_case("meta")
+        || tag_name.eq_ignore_ascii_case("param")
+        || tag_name.eq_ignore_ascii_case("source")
+        || tag_name.eq_ignore_ascii_case("track")
+        || tag_name.eq_ignore_ascii_case("wbr")
 }
 
 struct ScannedHtml {
@@ -1600,10 +1749,6 @@ fn record_microdata_prop(
     val_raw: &str,
     base: Option<&ParsedUrl>,
 ) {
-    let prop = prop_raw.trim().to_ascii_lowercase();
-    if prop.is_empty() {
-        return;
-    }
     let decoded = decode_html_entities(val_raw);
     let val = decoded.trim();
     if val.is_empty() {
@@ -1621,16 +1766,32 @@ fn record_microdata_prop(
         return;
     }
 
+    for prop_tok in prop_raw.split_ascii_whitespace() {
+        let prop = prop_tok.to_ascii_lowercase();
+        if prop.is_empty() {
+            continue;
+        }
+        record_single_microdata_prop(md, stack, &prop, val, base);
+    }
+}
+
+fn record_single_microdata_prop(
+    md: &mut ScannedMicrodata,
+    stack: &[MicrodataScope],
+    prop: &str,
+    val: &str,
+    base: Option<&ParsedUrl>,
+) {
     if let Some((parent_prop, is_org)) = active_nested_prop(stack) {
         match parent_prop {
-            "author" | "creator" | "director" => {
+            "author" | "creator" | "artist" | "director" => {
                 if prop == "name" {
                     let cleaned = clean_text(val);
                     if !cleaned.is_empty() {
-                        let creator_type = if parent_prop == "director" {
-                            "director"
-                        } else {
-                            "author"
+                        let creator_type = match parent_prop {
+                            "director" => "director",
+                            "artist" => "artist",
+                            _ => "author",
                         };
                         md.authors.push(MicrodataAuthor {
                             name: cleaned,
@@ -1648,17 +1809,57 @@ fn record_microdata_prop(
                     }
                 }
             }
+            "ispartof" | "indefinedtermset" => {
+                if prop == "name" && md.publication_title.is_none() {
+                    let cleaned = clean_text(val);
+                    if !cleaned.is_empty() {
+                        md.publication_title = Some(cleaned);
+                    }
+                }
+            }
+            "width" => {
+                if (prop == "name" || prop == "value") && md.width.is_none() {
+                    let cleaned = clean_text(val);
+                    if !cleaned.is_empty() {
+                        md.width = Some(cleaned);
+                    }
+                }
+            }
+            "height" => {
+                if (prop == "name" || prop == "value") && md.height.is_none() {
+                    let cleaned = clean_text(val);
+                    if !cleaned.is_empty() {
+                        md.height = Some(cleaned);
+                    }
+                }
+            }
+            "size" => {
+                if (prop == "name" || prop == "value") && md.size.is_none() {
+                    let cleaned = clean_text(val);
+                    if !cleaned.is_empty() {
+                        md.size = Some(cleaned);
+                    }
+                }
+            }
             _ => {}
         }
         return;
     }
 
-    match prop.as_str() {
+    match prop {
         "name" => {
             if md.name.is_none() {
                 let t = clean_text(val);
                 if !t.is_empty() {
                     md.name = Some(t);
+                }
+            }
+        }
+        "title" => {
+            if md.title.is_none() {
+                let t = clean_text(val);
+                if !t.is_empty() {
+                    md.title = Some(t);
                 }
             }
         }
@@ -1678,7 +1879,7 @@ fn record_microdata_prop(
                 }
             }
         }
-        "datepublished" => {
+        "datepublished" | "datecreated" => {
             if md.date_published.is_none() {
                 md.date_published = normalize_date(val);
             }
@@ -1711,6 +1912,55 @@ fn record_microdata_prop(
                 }
             }
         }
+        "isbn" => {
+            if let Some(isbn) = normalize_isbn_value(val)
+                && !md.isbns.contains(&isbn)
+            {
+                md.isbns.push(isbn);
+            }
+        }
+        "issn" => {
+            if md.issn.is_none() {
+                md.issn = normalize_issn(val);
+            }
+        }
+        "numberofpages" => {
+            if md.number_of_pages.is_none() {
+                md.number_of_pages = normalize_num_pages(val);
+            }
+        }
+        "artmedium" | "medium" => {
+            if md.art_medium.is_none() {
+                let t = clean_text(val);
+                if !t.is_empty() {
+                    md.art_medium = Some(t);
+                }
+            }
+        }
+        "width" => {
+            if md.width.is_none() {
+                let t = clean_text(val);
+                if !t.is_empty() {
+                    md.width = Some(t);
+                }
+            }
+        }
+        "height" => {
+            if md.height.is_none() {
+                let t = clean_text(val);
+                if !t.is_empty() {
+                    md.height = Some(t);
+                }
+            }
+        }
+        "size" => {
+            if md.size.is_none() {
+                let t = clean_text(val);
+                if !t.is_empty() {
+                    md.size = Some(t);
+                }
+            }
+        }
         "keywords" => {
             if md.keywords.len() < MAX_KEYWORDS {
                 for part in val.split([',', ';']) {
@@ -1724,7 +1974,7 @@ fn record_microdata_prop(
                 }
             }
         }
-        "author" | "creator" | "director" => {
+        "author" | "creator" | "artist" | "director" => {
             let cleaned = clean_text(val);
             let lower = cleaned.to_ascii_lowercase();
             if !cleaned.is_empty()
@@ -1734,10 +1984,10 @@ fn record_microdata_prop(
                 md.authors.push(MicrodataAuthor {
                     name: cleaned,
                     is_org: false,
-                    creator_type: if prop == "director" {
-                        "director"
-                    } else {
-                        "author"
+                    creator_type: match prop {
+                        "director" => "director",
+                        "artist" => "artist",
+                        _ => "author",
                     },
                 });
             }
@@ -1833,6 +2083,7 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
     let mut coins_titles = Vec::new();
     let mut microdata = ScannedMicrodata::default();
     let mut microdata_stack: Vec<MicrodataScope> = Vec::new();
+    let mut pending_props: Vec<PendingMicrodataProp> = Vec::new();
     let mut canonical_url: Option<String> = None;
     let mut alt_links = Vec::new();
     let mut seen_alt_urls = HashSet::new();
@@ -1853,12 +2104,26 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
             if in_title {
                 push_capped(&mut title_buf, &html[pos..], MAX_TITLE_BYTES);
             }
+            if !pending_props.is_empty() {
+                let tail = &html[pos..];
+                for p in &mut pending_props {
+                    push_capped(&mut p.buf, tail, MAX_MICRODATA_PROP_BYTES);
+                }
+            }
             break;
         };
 
         let lt = pos + rel;
-        if in_title && lt > pos {
-            push_capped(&mut title_buf, &html[pos..lt], MAX_TITLE_BYTES);
+        if lt > pos {
+            if in_title {
+                push_capped(&mut title_buf, &html[pos..lt], MAX_TITLE_BYTES);
+            }
+            if !pending_props.is_empty() {
+                let chunk = &html[pos..lt];
+                for p in &mut pending_props {
+                    push_capped(&mut p.buf, chunk, MAX_MICRODATA_PROP_BYTES);
+                }
+            }
         }
 
         if lt + 1 >= len {
@@ -1908,16 +2173,54 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
                 }
                 title_buf.clear();
             }
-            if !microdata_stack.is_empty() {
+            if !pending_props.is_empty() || !microdata_stack.is_empty() {
                 let close_lower = close_name.to_ascii_lowercase();
-                if let Some(idx) = microdata_stack
-                    .iter()
-                    .rposition(|s| s.tag_name == close_lower)
-                {
-                    if microdata_stack[idx].nested_same_tag > 0 {
-                        microdata_stack[idx].nested_same_tag -= 1;
-                    } else {
-                        microdata_stack.truncate(idx);
+                if !pending_props.is_empty() {
+                    if let Some(idx) = pending_props
+                        .iter()
+                        .rposition(|p| p.tag_name == close_lower)
+                    {
+                        if pending_props[idx].nested_same_tag > 0 {
+                            pending_props[idx].nested_same_tag -= 1;
+                        } else {
+                            let drained: Vec<PendingMicrodataProp> =
+                                pending_props.drain(idx..).collect();
+                            for p in drained.into_iter().rev() {
+                                record_microdata_prop(
+                                    &mut microdata,
+                                    &microdata_stack,
+                                    &p.prop,
+                                    &p.buf,
+                                    base_url.as_ref(),
+                                );
+                            }
+                        }
+                    }
+                }
+                if !microdata_stack.is_empty() {
+                    if let Some(idx) = microdata_stack
+                        .iter()
+                        .rposition(|s| s.tag_name == close_lower)
+                    {
+                        if microdata_stack[idx].nested_same_tag > 0 {
+                            microdata_stack[idx].nested_same_tag -= 1;
+                        } else {
+                            while let Some(top) = pending_props.last() {
+                                if top.scope_depth > idx {
+                                    let p = pending_props.pop().unwrap();
+                                    record_microdata_prop(
+                                        &mut microdata,
+                                        &microdata_stack,
+                                        &p.prop,
+                                        &p.buf,
+                                        base_url.as_ref(),
+                                    );
+                                } else {
+                                    break;
+                                }
+                            }
+                            microdata_stack.truncate(idx);
+                        }
                     }
                 }
             }
@@ -1929,6 +2232,11 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
         if !bytes[lt + 1].is_ascii_alphabetic() {
             if in_title {
                 push_capped(&mut title_buf, "<", MAX_TITLE_BYTES);
+            }
+            if !pending_props.is_empty() {
+                for p in &mut pending_props {
+                    push_capped(&mut p.buf, "<", MAX_MICRODATA_PROP_BYTES);
+                }
             }
             pos = lt + 1;
             continue;
@@ -1949,9 +2257,16 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
             || tag_name.eq_ignore_ascii_case("section")
             || tag_name.eq_ignore_ascii_case("article")
             || tag_name.eq_ignore_ascii_case("main")
-            || tag_name.eq_ignore_ascii_case("body");
+            || tag_name.eq_ignore_ascii_case("body")
+            || tag_name.eq_ignore_ascii_case("li")
+            || tag_name.eq_ignore_ascii_case("dl")
+            || tag_name.eq_ignore_ascii_case("figure")
+            || tag_name.eq_ignore_ascii_case("tr")
+            || tag_name.eq_ignore_ascii_case("table")
+            || tag_name.eq_ignore_ascii_case("header");
 
-        let wants_attrs = is_microdata_container
+        let wants_attrs = !microdata_stack.is_empty()
+            || is_microdata_container
             || tag_name.eq_ignore_ascii_case("meta")
             || tag_name.eq_ignore_ascii_case("link")
             || tag_name.eq_ignore_ascii_case("script")
@@ -2139,18 +2454,18 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
             continue;
         }
 
-        if tag_name.eq_ignore_ascii_case("time") {
-            if let Some(prop) = find_attr(&attrs, "itemprop")
-                && let Some(dt) = find_attr(&attrs, "datetime")
-            {
-                record_microdata_prop(
-                    &mut microdata,
-                    &microdata_stack,
-                    prop,
-                    dt,
-                    base_url.as_ref(),
-                );
-            }
+        if tag_name.eq_ignore_ascii_case("time")
+            && let Some(prop) = find_attr(&attrs, "itemprop")
+            && let Some(dt) = find_attr(&attrs, "datetime")
+            && !dt.trim().is_empty()
+        {
+            record_microdata_prop(
+                &mut microdata,
+                &microdata_stack,
+                prop,
+                dt,
+                base_url.as_ref(),
+            );
             pos = next_pos;
             continue;
         }
@@ -2170,8 +2485,25 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
             }
         }
 
-        if is_microdata_container && !is_self_closing {
+        if !pending_props.is_empty() && tag_name.eq_ignore_ascii_case("br") {
+            for pp in &mut pending_props {
+                if !pp.buf.ends_with(' ') && !pp.buf.is_empty() {
+                    push_capped(&mut pp.buf, " ", MAX_MICRODATA_PROP_BYTES);
+                }
+            }
+        }
+
+        let is_void = is_self_closing || is_html_void_tag(tag_name);
+        if (is_microdata_container || !microdata_stack.is_empty()) && !is_void {
             let tag_lower = tag_name.to_ascii_lowercase();
+            let in_ignored_root = microdata_stack.first().is_some_and(|root| {
+                root.parent_prop.is_none()
+                    && root
+                        .item_type
+                        .as_deref()
+                        .is_some_and(is_ignored_microdata_root)
+            });
+
             if has_attr(&attrs, "itemscope") {
                 let item_type = find_attr(&attrs, "itemtype").and_then(|raw| {
                     raw.split_ascii_whitespace()
@@ -2183,29 +2515,96 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
                 let parent_prop = find_attr(&attrs, "itemprop")
                     .map(|p| p.trim().to_ascii_lowercase())
                     .filter(|p| !p.is_empty());
-                if microdata_stack.is_empty()
-                    && parent_prop.is_none()
-                    && microdata.item_types.len() < 16
+                if !in_ignored_root
                     && let Some(ref t) = item_type
-                    && !microdata.item_types.contains(t)
                 {
-                    microdata.item_types.push(t.clone());
+                    if parent_prop.is_none()
+                        && !is_ignored_microdata_root(t)
+                        && microdata.item_types.len() < 16
+                        && !microdata.item_types.contains(t)
+                    {
+                        microdata.item_types.push(t.clone());
+                    } else if matches!(
+                        parent_prop.as_deref(),
+                        Some("ispartof") | Some("indefinedtermset")
+                    ) && microdata.is_part_of_types.len() < 16
+                        && !microdata.is_part_of_types.contains(t)
+                    {
+                        microdata.is_part_of_types.push(t.clone());
+                    }
                 }
                 if microdata_stack.len() < 16 {
                     microdata_stack.push(MicrodataScope {
-                        tag_name: tag_lower,
+                        tag_name: tag_lower.clone(),
                         nested_same_tag: 0,
                         item_type,
                         parent_prop,
                     });
                 }
-            } else if !microdata_stack.is_empty()
-                && let Some(scope) = microdata_stack
-                    .iter_mut()
-                    .rev()
-                    .find(|s| s.tag_name == tag_lower)
-            {
-                scope.nested_same_tag += 1;
+                if !pending_props.is_empty()
+                    && let Some(pp) = pending_props
+                        .iter_mut()
+                        .rev()
+                        .find(|p| p.tag_name == tag_lower)
+                {
+                    pp.nested_same_tag += 1;
+                }
+            } else {
+                if !microdata_stack.is_empty()
+                    && let Some(scope) = microdata_stack
+                        .iter_mut()
+                        .rev()
+                        .find(|s| s.tag_name == tag_lower)
+                {
+                    scope.nested_same_tag += 1;
+                }
+
+                let mut pushed_pending = false;
+                if !microdata_stack.is_empty()
+                    && !in_ignored_root
+                    && let Some(prop_raw) = find_attr(&attrs, "itemprop")
+                {
+                    let prop_trimmed = prop_raw.trim();
+                    if !prop_trimmed.is_empty() {
+                        let attr_val = find_attr(&attrs, "content").or_else(|| {
+                            if prop_trimmed
+                                .split_ascii_whitespace()
+                                .any(|tok| tok.eq_ignore_ascii_case("url"))
+                            {
+                                find_attr(&attrs, "href")
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(v) = attr_val.filter(|s| !s.trim().is_empty()) {
+                            record_microdata_prop(
+                                &mut microdata,
+                                &microdata_stack,
+                                prop_trimmed,
+                                v,
+                                base_url.as_ref(),
+                            );
+                        } else if pending_props.len() < 4 {
+                            pending_props.push(PendingMicrodataProp {
+                                tag_name: tag_lower.clone(),
+                                nested_same_tag: 0,
+                                prop: prop_trimmed.to_owned(),
+                                buf: String::new(),
+                                scope_depth: microdata_stack.len(),
+                            });
+                            pushed_pending = true;
+                        }
+                    }
+                }
+                if !pushed_pending
+                    && !pending_props.is_empty()
+                    && let Some(pp) = pending_props
+                        .iter_mut()
+                        .rev()
+                        .find(|p| p.tag_name == tag_lower)
+                {
+                    pp.nested_same_tag += 1;
+                }
             }
         }
 
@@ -2235,6 +2634,7 @@ fn extract_highwire(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRecord
     let mut singular_authors: Vec<CreatorEntry> = Vec::new();
     let mut plural_authors: Vec<CreatorEntry> = Vec::new();
     let mut editors: Vec<CreatorEntry> = Vec::new();
+    let mut is_preprint_flag = false;
 
     for m in metas {
         let key_lower = m.key.to_ascii_lowercase();
@@ -2440,6 +2840,12 @@ fn extract_highwire(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRecord
             "citation_keywords" => {
                 rec.push_keywords_delimited(val);
             }
+            "citation_preprint" => {
+                let v = val.to_ascii_lowercase();
+                if v != "false" && v != "0" && v != "no" {
+                    is_preprint_flag = true;
+                }
+            }
             _ => {}
         }
     }
@@ -2452,12 +2858,21 @@ fn extract_highwire(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRecord
     rec.creators.extend(editors);
 
     // Infer item type from Highwire structural fields.
+    let has_vol_or_issue = rec.volume.is_some() || rec.issue.is_some();
     if rec.university.is_some() {
         rec.item_type = Some("thesis");
     } else if rec.conference_title.is_some() {
         rec.item_type = Some("conferencePaper");
     } else if rec.book_title.is_some() {
         rec.item_type = Some("bookSection");
+    } else if (is_preprint_flag
+        || rec
+            .publication_title
+            .as_deref()
+            .is_some_and(looks_like_preprint_venue))
+        && !has_vol_or_issue
+    {
+        rec.item_type = Some("preprint");
     } else if rec.publication_title.is_some() {
         rec.item_type = Some("journalArticle");
     } else if rec.arxiv_id.is_some() {
@@ -2465,7 +2880,7 @@ fn extract_highwire(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRecord
     } else if rec.item_type.is_none() {
         if !rec.isbns.is_empty() && rec.issn.is_none() {
             rec.item_type = Some("book");
-        } else if rec.doi.is_some() || rec.pmid.is_some() || rec.volume.is_some() {
+        } else if rec.pmid.is_some() || rec.volume.is_some() || rec.issn.is_some() {
             rec.item_type = Some("journalArticle");
         }
     }
@@ -2571,7 +2986,9 @@ fn extract_prism(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRecord {
             "contenttype" | "genre" | "aggregationtype" => {
                 if rec.item_type.is_none() {
                     let v = val.to_ascii_lowercase();
-                    if v.contains("book") {
+                    if v.contains("preprint") {
+                        rec.item_type = Some("preprint");
+                    } else if v.contains("book") {
                         rec.item_type = Some("book");
                     } else if v.contains("journal") || v.contains("article") {
                         rec.item_type = Some("journalArticle");
@@ -2586,7 +3003,16 @@ fn extract_prism(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRecord {
         }
     }
 
-    if rec.item_type.is_none()
+    let has_vol_or_issue = rec.volume.is_some() || rec.issue.is_some();
+    if rec
+        .publication_title
+        .as_deref()
+        .is_some_and(looks_like_preprint_venue)
+        && !has_vol_or_issue
+        && matches!(rec.item_type, None | Some("journalArticle"))
+    {
+        rec.item_type = Some("preprint");
+    } else if rec.item_type.is_none()
         && (rec.publication_title.is_some() || rec.issn.is_some() || rec.volume.is_some())
     {
         rec.item_type = Some("journalArticle");
@@ -2690,8 +3116,11 @@ fn extract_dublin_core(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRec
                 }
             }
             "type" => {
-                if rec.item_type.is_none() {
-                    rec.item_type = map_dc_type(val);
+                if let Some(mapped) = map_dc_type(val)
+                    && (rec.item_type.is_none()
+                        || (rec.item_type == Some("journalArticle") && mapped == "preprint"))
+                {
+                    rec.item_type = Some(mapped);
                 }
             }
             "citation.volume" => {
@@ -2733,25 +3162,94 @@ fn extract_dublin_core(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRec
     rec
 }
 
+fn strip_dc_type_prefix(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    for prefix in [
+        "info:eu-repo/semantics/",
+        "https://purl.org/dc/dcmitype/",
+        "http://purl.org/dc/dcmitype/",
+        "dcmitype:",
+        "dcmi:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_owned();
+            break;
+        }
+    }
+    if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("info:") {
+        if let Some((_, tail)) = s.rsplit_once('#').or_else(|| s.rsplit_once('/')) {
+            s = tail.to_owned();
+        }
+    }
+    s.trim().to_owned()
+}
+
 fn map_dc_type(raw: &str) -> Option<&'static str> {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.contains("booksection") || lower.contains("book chapter") || lower.contains("chapter") {
+    let token = strip_dc_type_prefix(raw);
+    if token.is_empty() {
+        return None;
+    }
+    let compact: String = token
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+
+    match compact.as_str() {
+        "journalarticle" | "article" | "textarticle" | "researcharticle" | "reviewarticle" => {
+            return Some("journalArticle");
+        }
+        "preprint" | "workingpaper" => return Some("preprint"),
+        "book" | "monograph" => return Some("book"),
+        "bookpart" | "booksection" | "bookchapter" | "chapter" => return Some("bookSection"),
+        "conferenceobject" | "conferencepaper" | "conferenceproceeding" | "proceedingspaper" => {
+            return Some("conferencePaper");
+        }
+        "report" | "technicalreport" | "researchreport" => return Some("report"),
+        "doctoralthesis" | "masterthesis" | "mastersthesis" | "bachelorthesis" | "thesis"
+        | "dissertation" => return Some("thesis"),
+        "stillimage" | "artwork" | "painting" | "sculpture" | "photograph" | "drawing" => {
+            return Some("artwork");
+        }
+        "map" | "cartographic" | "cartographicmaterial" | "cartographicresource" => {
+            return Some("map");
+        }
+        "movingimage" | "video" | "videorecording" => return Some("videoRecording"),
+        "dataset" => return Some("dataset"),
+        "software" | "computerprogram" => return Some("computerProgram"),
+        _ => {}
+    }
+
+    if compact.contains("bookpart")
+        || compact.contains("booksection")
+        || compact.contains("bookchapter")
+        || token.contains("chapter")
+    {
         Some("bookSection")
-    } else if lower.contains("conference") || lower.contains("proceedings") {
+    } else if token.contains("conference") || token.contains("proceedings") {
         Some("conferencePaper")
-    } else if lower.contains("thesis") || lower.contains("dissertation") {
+    } else if token.contains("thesis") || token.contains("dissertation") {
         Some("thesis")
-    } else if lower.contains("preprint") {
+    } else if compact.contains("preprint") || compact.contains("workingpaper") {
         Some("preprint")
-    } else if lower.contains("dataset") {
+    } else if compact.contains("dataset") {
         Some("dataset")
-    } else if lower.contains("software") {
+    } else if token.contains("software") {
         Some("computerProgram")
-    } else if lower.contains("report") {
+    } else if compact.contains("stillimage") || token.contains("artwork") {
+        Some("artwork")
+    } else if compact.contains("movingimage") || token.contains("video") {
+        Some("videoRecording")
+    } else if token.contains("cartographic")
+        || token
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "map" || w == "maps")
+    {
+        Some("map")
+    } else if token.contains("report") {
         Some("report")
-    } else if lower.contains("book") || lower.contains("monograph") {
+    } else if token.contains("book") || token.contains("monograph") {
         Some("book")
-    } else if lower.contains("article") || lower.contains("journal") || lower.contains("review") {
+    } else if token.contains("article") || token.contains("journal") || token.contains("review") {
         Some("journalArticle")
     } else {
         None
@@ -2807,7 +3305,75 @@ fn node_types(obj: &Map<String, Value>) -> Vec<&str> {
     }
 }
 
-fn schema_type_rank_and_zinc(types: &[&str], obj: &Map<String, Value>) -> Option<(u8, &'static str)> {
+fn schema_single_type_rank(t: &str) -> Option<(u8, &'static str)> {
+    match t {
+        "ScholarlyArticle" | "MedicalScholarlyArticle" => Some((100, "journalArticle")),
+        "Preprint" => Some((98, "preprint")),
+        "Thesis" => Some((95, "thesis")),
+        "Chapter" => Some((92, "bookSection")),
+        "Book" => Some((90, "book")),
+        "VisualArtwork" | "Painting" | "Sculpture" | "Photograph" | "Drawing" | "Artwork" => {
+            Some((89, "artwork"))
+        }
+        "DefinedTerm" => Some((88, "dictionaryEntry")),
+        "EncyclopediaArticle" => Some((88, "encyclopediaArticle")),
+        "Report" | "TechnicalReport" | "WorkingPaper" => Some((88, "report")),
+        "Dataset" => Some((88, "dataset")),
+        "SoftwareSourceCode" | "SoftwareApplication" => Some((88, "computerProgram")),
+        "NewsArticle"
+        | "ReportageNewsArticle"
+        | "AnalysisNewsArticle"
+        | "OpinionNewsArticle" => Some((80, "newspaperArticle")),
+        "BlogPosting" | "LiveBlogPosting" | "SocialMediaPosting" => Some((80, "blogPost")),
+        "VideoObject" | "Clip" | "Movie" | "TVEpisode" => Some((75, "videoRecording")),
+        "Periodical" => Some((60, "magazineArticle")),
+        "Encyclopedia" => Some((60, "encyclopediaArticle")),
+        "Dictionary" => Some((60, "dictionaryEntry")),
+        "WebPage" | "ItemPage" | "AboutPage" | "CollectionPage" | "ProfilePage" => {
+            Some((30, "webpage"))
+        }
+        _ => None,
+    }
+}
+
+fn is_part_of_has_type(
+    obj: &Map<String, Value>,
+    by_id: &HashMap<&str, &Map<String, Value>>,
+    target_type: &str,
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    for key in ["isPartOf", "inDefinedTermSet"] {
+        let Some(part_of) = obj.get(key) else {
+            continue;
+        };
+        let found = match part_of {
+            Value::Array(arr) => arr.iter().any(|item| {
+                resolve_node(item, by_id).is_some_and(|pobj| {
+                    node_types(pobj).contains(&target_type)
+                        || is_part_of_has_type(pobj, by_id, target_type, depth + 1)
+                })
+            }),
+            Value::Object(_) => resolve_node(part_of, by_id).is_some_and(|pobj| {
+                node_types(pobj).contains(&target_type)
+                    || is_part_of_has_type(pobj, by_id, target_type, depth + 1)
+            }),
+            _ => false,
+        };
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+fn schema_type_rank_and_zinc(
+    types: &[&str],
+    obj: &Map<String, Value>,
+    by_id: &HashMap<&str, &Map<String, Value>>,
+) -> Option<(u8, &'static str)> {
     let mut best: Option<(u8, &'static str)> = None;
     let mut consider = |rank: u8, ztype: &'static str| {
         if best.is_none_or(|(br, _)| rank > br) {
@@ -2816,40 +3382,94 @@ fn schema_type_rank_and_zinc(types: &[&str], obj: &Map<String, Value>) -> Option
     };
 
     for &t in types {
-        match t {
-            "ScholarlyArticle" | "MedicalScholarlyArticle" => consider(100, "journalArticle"),
-            "Thesis" => consider(95, "thesis"),
-            "Chapter" => consider(92, "bookSection"),
-            "Book" => consider(90, "book"),
-            "Report" => consider(88, "report"),
-            "Dataset" => consider(88, "dataset"),
-            "SoftwareSourceCode" | "SoftwareApplication" => consider(88, "computerProgram"),
-            "EncyclopediaArticle" => consider(88, "encyclopediaArticle"),
-            "NewsArticle" | "ReportageNewsArticle" | "AnalysisNewsArticle" => {
-                consider(80, "newspaperArticle")
-            }
-            "BlogPosting" => consider(80, "blogPost"),
-            "VideoObject" | "Clip" | "Movie" | "TVEpisode" => consider(75, "videoRecording"),
-            "Article" | "TechArticle" | "Review" => {
-                let scholarly_signals = obj.contains_key("pageStart")
-                    || obj.contains_key("pageEnd")
-                    || obj.contains_key("pagination")
-                    || obj.contains_key("volumeNumber")
-                    || obj.contains_key("issueNumber")
-                    || obj.contains_key("issn");
-                if scholarly_signals {
-                    consider(85, "journalArticle");
+        if let Some((rank, ztype)) = schema_single_type_rank(t) {
+            if matches!(t, "WebPage" | "ItemPage" | "AboutPage") {
+                if is_part_of_has_type(obj, by_id, "Encyclopedia", 0) {
+                    consider(86, "encyclopediaArticle");
+                } else if is_part_of_has_type(obj, by_id, "Dictionary", 0) {
+                    consider(86, "dictionaryEntry");
                 } else {
-                    consider(70, "magazineArticle");
+                    consider(rank, ztype);
                 }
+            } else {
+                consider(rank, ztype);
             }
-            "WebPage" | "ItemPage" | "AboutPage" | "CollectionPage" | "ProfilePage" => {
-                consider(30, "webpage");
+        } else if matches!(t, "Article" | "TechArticle" | "Review") {
+            let scholarly_signals = obj.contains_key("pageStart")
+                || obj.contains_key("pageEnd")
+                || obj.contains_key("pagination")
+                || obj.contains_key("volumeNumber")
+                || obj.contains_key("issueNumber")
+                || obj.contains_key("issn");
+            if is_part_of_has_type(obj, by_id, "Encyclopedia", 0) {
+                consider(88, "encyclopediaArticle");
+            } else if is_part_of_has_type(obj, by_id, "Dictionary", 0) {
+                consider(88, "dictionaryEntry");
+            } else if scholarly_signals {
+                consider(85, "journalArticle");
+            } else if is_part_of_has_type(obj, by_id, "Periodical", 0) {
+                consider(74, "magazineArticle");
+            } else {
+                consider(70, "magazineArticle");
             }
-            _ => {}
         }
     }
     best
+}
+
+fn extract_schema_dimension(
+    val: &Value,
+    by_id: &HashMap<&str, &Map<String, Value>>,
+) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let t = clean_text(s);
+            (!t.is_empty()).then_some(t)
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Array(arr) => arr.iter().find_map(|v| extract_schema_dimension(v, by_id)),
+        Value::Object(_) => {
+            let obj = resolve_node(val, by_id)?;
+            if let Some(name) = obj.get("name").and_then(json_str_or_first) {
+                return Some(name);
+            }
+            if let Some(v) = obj.get("value").and_then(json_str_or_first) {
+                let unit = obj
+                    .get("unitText")
+                    .or_else(|| obj.get("unitCode"))
+                    .and_then(json_str_or_first);
+                return Some(match unit {
+                    Some(u) if !u.is_empty() => format!("{v} {u}"),
+                    _ => v,
+                });
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_schema_medium(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let t = clean_text(s);
+            (!t.is_empty()).then_some(t)
+        }
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(|v| match v {
+                    Value::String(s) => {
+                        let t = clean_text(s);
+                        (!t.is_empty()).then_some(t)
+                    }
+                    _ => None,
+                })
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(", "))
+        }
+        _ => None,
+    }
 }
 
 fn collect_jsonld_nodes<'a>(
@@ -3174,12 +3794,15 @@ fn extract_jsonld(
     let mut best: Option<(u8, &'static str, &Map<String, Value>)> = None;
     for node in &nodes {
         let types = node_types(node);
-        if let Some((rank, ztype)) = schema_type_rank_and_zinc(&types, node) {
+        if let Some((rank, ztype)) = schema_type_rank_and_zinc(&types, node, &by_id) {
             // Require at least a title/headline/name or identifier so empty stubs don't win.
             let has_content = node.contains_key("headline")
                 || node.contains_key("name")
+                || node.contains_key("title")
                 || node.contains_key("identifier")
-                || node.contains_key("author");
+                || node.contains_key("author")
+                || node.contains_key("creator")
+                || node.contains_key("artist");
             if has_content && best.is_none_or(|(br, _, _)| rank > br) {
                 best = Some((rank, ztype, *node));
             }
@@ -3199,7 +3822,10 @@ fn extract_jsonld(
 
     // Title: Wikipedia's JSON-LD puts the real article title in `name` and a short
     // lowercase Wikidata description in `headline`.
-    let name_val = obj.get("name").and_then(json_str_or_first);
+    let name_val = obj
+        .get("name")
+        .or_else(|| obj.get("title"))
+        .and_then(json_str_or_first);
     let headline_val = obj.get("headline").and_then(json_str_or_first);
     let prefer_name = is_wikipedia
         || has_wikidata_entity_ref(obj)
@@ -3228,14 +3854,21 @@ fn extract_jsonld(
         rec.title = headline_val.or(name_val);
     }
 
-    // Creators (on videoRecording, schema.json's primary creatorType is "creator" + optional "director")
-    let primary_creator_type = if item_type == "videoRecording" {
-        "creator"
-    } else {
-        "author"
+    // Creators (videoRecording uses "creator" + optional "director"; artwork uses "artist")
+    let primary_creator_type = match item_type {
+        "videoRecording" => "creator",
+        "artwork" => "artist",
+        _ => "author",
     };
     let prefer_single_creator = is_youtube && item_type == "videoRecording";
-    if let Some(a) = obj.get("author") {
+    if item_type == "artwork"
+        && let Some(art) = obj.get("artist")
+    {
+        extract_jsonld_creators(art, "artist", &by_id, false, &mut rec.creators);
+    }
+    if rec.creators.is_empty()
+        && let Some(a) = obj.get("author")
+    {
         extract_jsonld_creators(
             a,
             primary_creator_type,
@@ -3295,7 +3928,37 @@ fn extract_jsonld(
         rec.running_time = normalize_duration(&dur);
     }
 
-    // Pages / volume / issue
+    // VisualArtwork medium & size
+    if item_type == "artwork" {
+        if let Some(med) = obj
+            .get("artMedium")
+            .or_else(|| obj.get("medium"))
+            .and_then(extract_schema_medium)
+        {
+            rec.artwork_medium = Some(med);
+        }
+        if let Some(size) = obj
+            .get("size")
+            .and_then(|v| extract_schema_dimension(v, &by_id))
+        {
+            rec.artwork_size = Some(size);
+        } else {
+            let w = obj
+                .get("width")
+                .and_then(|v| extract_schema_dimension(v, &by_id));
+            let h = obj
+                .get("height")
+                .and_then(|v| extract_schema_dimension(v, &by_id));
+            rec.artwork_size = match (w, h) {
+                (Some(w), Some(h)) => Some(format!("{w} x {h}")),
+                (Some(w), None) => Some(w),
+                (None, Some(h)) => Some(h),
+                (None, None) => None,
+            };
+        }
+    }
+
+    // Pages / volume / issue / book numberOfPages / reportNumber
     if let Some(v) = obj.get("volumeNumber").and_then(json_str_or_first) {
         rec.volume = Some(v);
     }
@@ -3311,10 +3974,19 @@ fn extract_jsonld(
     if let Some(pg) = obj.get("pagination").and_then(json_str_or_first) {
         rec.pages = Some(pg);
     }
+    if let Some(np) = obj.get("numberOfPages").and_then(json_str_or_first) {
+        rec.num_pages = normalize_num_pages(&np);
+    }
+    if let Some(rn) = obj.get("reportNumber").and_then(json_str_or_first) {
+        rec.report_number = Some(rn);
+    }
 
-    // isPartOf chain (Periodical / PublicationVolume / PublicationIssue / Book)
+    // isPartOf / inDefinedTermSet chain (Periodical / PublicationVolume / PublicationIssue / Book / Encyclopedia / Dictionary)
     if let Some(part_of) = obj.get("isPartOf") {
         walk_jsonld_is_part_of(part_of, &by_id, &mut rec, item_type, 0);
+    }
+    if let Some(term_set) = obj.get("inDefinedTermSet") {
+        walk_jsonld_is_part_of(term_set, &by_id, &mut rec, item_type, 0);
     }
 
     // Publisher & place
@@ -3479,32 +4151,40 @@ fn extract_jsonld(
 fn extract_microdata(md: &ScannedMicrodata, is_youtube: bool) -> SourceRecord {
     let mut rec = SourceRecord::new("microdata");
 
+    let part_of_encyclopedia = md.is_part_of_types.iter().any(|t| t == "Encyclopedia");
+    let part_of_dictionary = md.is_part_of_types.iter().any(|t| t == "Dictionary");
+    let part_of_periodical = md.is_part_of_types.iter().any(|t| t == "Periodical");
+
     let mut best_type: Option<(u8, &'static str)> = None;
-    for t in &md.item_types {
-        let candidate = match t.as_str() {
-            "ScholarlyArticle" | "MedicalScholarlyArticle" => Some((100, "journalArticle")),
-            "Thesis" => Some((95, "thesis")),
-            "Chapter" => Some((92, "bookSection")),
-            "Book" => Some((90, "book")),
-            "Report" => Some((88, "report")),
-            "Dataset" => Some((88, "dataset")),
-            "SoftwareSourceCode" | "SoftwareApplication" => Some((88, "computerProgram")),
-            "EncyclopediaArticle" => Some((88, "encyclopediaArticle")),
-            "NewsArticle" | "ReportageNewsArticle" | "AnalysisNewsArticle" => {
-                Some((80, "newspaperArticle"))
-            }
-            "BlogPosting" => Some((80, "blogPost")),
-            "VideoObject" | "Clip" | "Movie" | "TVEpisode" => Some((75, "videoRecording")),
-            "Article" | "TechArticle" | "Review" => Some((70, "magazineArticle")),
-            "WebPage" | "ItemPage" | "AboutPage" | "CollectionPage" | "ProfilePage" => {
-                Some((30, "webpage"))
-            }
-            _ => None,
-        };
-        if let Some((rank, ztype)) = candidate
-            && best_type.is_none_or(|(br, _)| rank > br)
-        {
+    let mut consider = |rank: u8, ztype: &'static str| {
+        if best_type.is_none_or(|(br, _)| rank > br) {
             best_type = Some((rank, ztype));
+        }
+    };
+
+    for t in &md.item_types {
+        if let Some((rank, ztype)) = schema_single_type_rank(t.as_str()) {
+            if matches!(t.as_str(), "WebPage" | "ItemPage" | "AboutPage") {
+                if part_of_encyclopedia {
+                    consider(86, "encyclopediaArticle");
+                } else if part_of_dictionary {
+                    consider(86, "dictionaryEntry");
+                } else {
+                    consider(rank, ztype);
+                }
+            } else {
+                consider(rank, ztype);
+            }
+        } else if matches!(t.as_str(), "Article" | "TechArticle" | "Review") {
+            if part_of_encyclopedia {
+                consider(88, "encyclopediaArticle");
+            } else if part_of_dictionary {
+                consider(88, "dictionaryEntry");
+            } else if part_of_periodical {
+                consider(74, "magazineArticle");
+            } else {
+                consider(70, "magazineArticle");
+            }
         }
     }
     rec.item_type = best_type.map(|(_, zt)| zt);
@@ -3513,8 +4193,13 @@ fn extract_microdata(md: &ScannedMicrodata, is_youtube: bool) -> SourceRecord {
     }
 
     let is_video = rec.item_type == Some("videoRecording") || is_youtube;
+    let is_artwork = rec.item_type == Some("artwork");
 
-    rec.title = md.name.clone().or_else(|| md.headline.clone());
+    rec.title = md
+        .name
+        .clone()
+        .or_else(|| md.title.clone())
+        .or_else(|| md.headline.clone());
     if let Some(ref d) = md.date_published {
         rec.set_date(Some(d.clone()), 4);
     }
@@ -3539,6 +4224,33 @@ fn extract_microdata(md: &ScannedMicrodata, is_youtube: bool) -> SourceRecord {
     if let Some(ref pub_name) = md.publisher {
         rec.publisher = Some(pub_name.clone());
     }
+    if let Some(ref pub_title) = md.publication_title {
+        rec.publication_title = Some(pub_title.clone());
+    }
+    for isbn in &md.isbns {
+        rec.push_isbn(isbn);
+    }
+    if let Some(ref issn) = md.issn {
+        rec.issn = Some(issn.clone());
+    }
+    if let Some(ref np) = md.number_of_pages {
+        rec.num_pages = Some(np.clone());
+    }
+    if is_artwork {
+        if let Some(ref med) = md.art_medium {
+            rec.artwork_medium = Some(med.clone());
+        }
+        if let Some(ref size) = md.size {
+            rec.artwork_size = Some(size.clone());
+        } else {
+            rec.artwork_size = match (&md.width, &md.height) {
+                (Some(w), Some(h)) => Some(format!("{w} x {h}")),
+                (Some(w), None) => Some(w.clone()),
+                (None, Some(h)) => Some(h.clone()),
+                (None, None) => None,
+            };
+        }
+    }
     for kw in &md.keywords {
         rec.push_keyword(kw);
     }
@@ -3547,6 +4259,8 @@ fn extract_microdata(md: &ScannedMicrodata, is_youtube: bool) -> SourceRecord {
     for a in &md.authors {
         let creator_type = if is_video && a.creator_type == "author" {
             "creator"
+        } else if is_artwork && a.creator_type == "author" {
+            "artist"
         } else {
             a.creator_type
         };
@@ -4128,32 +4842,72 @@ fn pick_item_type(
     identifiers: &ExtractedIdentifiers,
     is_wikipedia_article: bool,
     is_youtube_video: bool,
+    preprint_server: Option<&'static str>,
+    has_published_volume_or_issue: bool,
 ) -> &'static str {
-    // Prefer any specific bibliographic type over generic "webpage".
-    for r in records {
-        if let Some(t) = r.item_type
-            && t != "webpage"
+    let any_explicit_preprint = records.iter().any(|r| r.item_type == Some("preprint"));
+
+    // 1. Prefer any specific bibliographic type from structured metadata standards
+    //    (Highwire, PRISM, JSON-LD, Microdata, COinS, Dublin Core) over OpenGraph/webpage.
+    let structured_type = records
+        .iter()
+        .filter(|r| r.source_name != "opengraph" && r.source_name != "html")
+        .find_map(|r| r.item_type.filter(|&t| t != "webpage"));
+
+    if let Some(t) = structured_type {
+        // Explicit preprint signals (preprint server host, DC.type=preprint, Schema.org Preprint,
+        // citation_preprint, etc.) refine generic article types when there is no published volume/issue.
+        if !has_published_volume_or_issue
+            && (any_explicit_preprint || preprint_server.is_some())
+            && matches!(t, "journalArticle" | "magazineArticle" | "blogPost")
         {
-            return t;
+            return "preprint";
         }
+        return t;
     }
+
+    // 2. Site-specific & preprint structural fallbacks beat generic og:type="article".
     if is_wikipedia_article {
         return "encyclopediaArticle";
     }
     if is_youtube_video {
         return "videoRecording";
     }
+    if !has_published_volume_or_issue && preprint_server.is_some() {
+        return "preprint";
+    }
     if identifiers.arxiv_id.is_some()
         && pick_first(records, |r| r.publication_title.as_deref()).is_none()
     {
         return "preprint";
     }
+
+    // 3. Specific non-article OpenGraph types (book, videoRecording) beat bare identifier
+    //    fallbacks, while generic og:type="article" ("blogPost") does not overwrite richer
+    //    scholarly/book identifier signals.
+    let og_type = records
+        .iter()
+        .find(|r| r.source_name == "opengraph")
+        .and_then(|r| r.item_type)
+        .filter(|&t| t != "webpage");
+
+    if let Some(t) = og_type
+        && t != "blogPost"
+    {
+        return t;
+    }
+
     if identifiers.doi.is_some() || identifiers.pmid.is_some() || identifiers.issn.is_some() {
         return "journalArticle";
     }
     if !identifiers.isbns.is_empty() {
         return "book";
     }
+
+    if let Some(t) = og_type {
+        return t;
+    }
+
     "webpage"
 }
 
@@ -4187,6 +4941,8 @@ pub fn extract_html_metadata(html: &str, page_url: &str) -> ExtractedPageMetadat
         is_youtube_host_url(parsed_page.as_ref()) || is_youtube_host_url(parsed_canonical.as_ref());
     let is_youtube_video =
         is_youtube_watch_url(parsed_page.as_ref()) || is_youtube_watch_url(parsed_canonical.as_ref());
+    let preprint_server =
+        preprint_server_name(parsed_page.as_ref()).or_else(|| preprint_server_name(parsed_canonical.as_ref()));
 
     let opengraph = extract_opengraph(&scanned.metas, base, is_wikipedia);
     let jsonld = extract_jsonld(
@@ -4245,7 +5001,18 @@ pub fn extract_html_metadata(html: &str, page_url: &str) -> ExtractedPageMetadat
         extract_ids_from_url(page_url, &mut identifiers);
     }
 
-    let item_type = pick_item_type(&records, &identifiers, is_wikipedia_article, is_youtube_video);
+    let volume = pick_first(&records, |r| r.volume.as_deref()).map(str::to_owned);
+    let issue = pick_first(&records, |r| r.issue.as_deref()).map(str::to_owned);
+    let has_published_volume_or_issue = volume.is_some() || issue.is_some();
+
+    let item_type = pick_item_type(
+        &records,
+        &identifiers,
+        is_wikipedia_article,
+        is_youtube_video,
+        preprint_server,
+        has_published_volume_or_issue,
+    );
     let title = pick_first(&records, |r| r.title.as_deref()).map(str::to_owned);
     let creators: Vec<Value> = records
         .iter()
@@ -4253,12 +5020,10 @@ pub fn extract_html_metadata(html: &str, page_url: &str) -> ExtractedPageMetadat
         .map(|r| {
             r.creators
                 .iter()
-                .map(|c| {
-                    if item_type == "videoRecording" {
-                        c.with_video_creator_type().to_json()
-                    } else {
-                        c.to_json()
-                    }
+                .map(|c| match item_type {
+                    "videoRecording" => c.with_video_creator_type().to_json(),
+                    "artwork" => c.with_artwork_creator_type().to_json(),
+                    _ => c.to_json(),
                 })
                 .collect()
         })
@@ -4272,14 +5037,15 @@ pub fn extract_html_metadata(html: &str, page_url: &str) -> ExtractedPageMetadat
     let book_title = pick_first(&records, |r| r.book_title.as_deref()).map(str::to_owned);
     let university = pick_first(&records, |r| r.university.as_deref()).map(str::to_owned);
     let report_number = pick_first(&records, |r| r.report_number.as_deref()).map(str::to_owned);
-    let volume = pick_first(&records, |r| r.volume.as_deref()).map(str::to_owned);
-    let issue = pick_first(&records, |r| r.issue.as_deref()).map(str::to_owned);
+    let num_pages = pick_first(&records, |r| r.num_pages.as_deref()).map(str::to_owned);
     let pages = merge_pages(&records);
     let abstract_note = pick_first(&records, |r| r.abstract_note.as_deref()).map(str::to_owned);
     let language = pick_first(&records, |r| r.language.as_deref()).map(str::to_owned);
     let publisher = pick_first(&records, |r| r.publisher.as_deref()).map(str::to_owned);
     let place = pick_first(&records, |r| r.place.as_deref()).map(str::to_owned);
     let running_time = pick_first(&records, |r| r.running_time.as_deref()).map(str::to_owned);
+    let artwork_medium = pick_first(&records, |r| r.artwork_medium.as_deref()).map(str::to_owned);
+    let artwork_size = pick_first(&records, |r| r.artwork_size.as_deref()).map(str::to_owned);
     let pdf_url = pick_first(&records, |r| r.pdf_url.as_deref()).map(str::to_owned);
 
     // Item URL prefers explicit metadata URL, then canonical URL, then page_url.
@@ -4358,6 +5124,10 @@ pub fn extract_html_metadata(html: &str, page_url: &str) -> ExtractedPageMetadat
         }
         "thesis" => {
             insert_non_empty(&mut item, "university", university.or_else(|| publisher.clone()));
+            insert_non_empty(&mut item, "numPages", num_pages);
+        }
+        "book" => {
+            insert_non_empty(&mut item, "numPages", num_pages);
         }
         "preprint" => {
             if identifiers.arxiv_id.is_some() {
@@ -4371,7 +5141,10 @@ pub fn extract_html_metadata(html: &str, page_url: &str) -> ExtractedPageMetadat
                 insert_non_empty(
                     &mut item,
                     "repository",
-                    publication_title.clone().or_else(|| publisher.clone()),
+                    preprint_server
+                        .map(str::to_owned)
+                        .or_else(|| publication_title.clone())
+                        .or_else(|| publisher.clone()),
                 );
             }
             insert_non_empty(&mut item, "publicationTitle", publication_title);
@@ -4394,6 +5167,14 @@ pub fn extract_html_metadata(html: &str, page_url: &str) -> ExtractedPageMetadat
                 .clone()
                 .or_else(|| is_wikipedia.then(|| "Wikipedia".to_owned()));
             insert_non_empty(&mut item, "encyclopediaTitle", enc_title);
+        }
+        "dictionaryEntry" => {
+            insert_non_empty(&mut item, "dictionaryTitle", publication_title);
+        }
+        "artwork" => {
+            insert_non_empty(&mut item, "artworkMedium", artwork_medium);
+            insert_non_empty(&mut item, "artworkSize", artwork_size);
+            insert_non_empty(&mut item, "libraryCatalog", publication_title);
         }
         "videoRecording" => {
             insert_non_empty(&mut item, "runningTime", running_time);
@@ -4466,6 +5247,10 @@ pub fn merge_enriched_with_html(
         "publicationTitle",
         "journalAbbreviation",
         "encyclopediaTitle",
+        "dictionaryTitle",
+        "artworkMedium",
+        "artworkSize",
+        "numPages",
         "websiteTitle",
         "libraryCatalog",
         "studio",
@@ -5367,6 +6152,317 @@ mod tests {
         let news_res = extract_html_metadata(news_with_video, "https://news.example.org/fusion");
         assert_eq!(news_res.item["itemType"], "newspaperArticle");
         assert_eq!(news_res.item["title"], "Major Breakthrough in Fusion Energy");
+    }
+
+    #[test]
+    fn museum_visual_artwork_jsonld_beats_opengraph_article() {
+        let html = r#"<!doctype html>
+<html lang="en">
+<head>
+  <title>The Starry Night | MoMA</title>
+  <meta property="og:type" content="article" />
+  <meta property="og:title" content="The Starry Night" />
+  <meta property="og:site_name" content="Museum of Modern Art" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebPage",
+        "name": "MoMA Collection Entry"
+      },
+      {
+        "@type": "VisualArtwork",
+        "name": "The Starry Night",
+        "artist": { "@type": "Person", "name": "Vincent van Gogh" },
+        "artMedium": "Oil on canvas",
+        "width": { "@type": "QuantitativeValue", "value": "92.1", "unitText": "cm" },
+        "height": { "@type": "QuantitativeValue", "value": "73.7", "unitText": "cm" },
+        "dateCreated": "1889"
+      }
+    ]
+  }
+  </script>
+</head>
+</html>"#;
+
+        let res = extract_html_metadata(html, "https://www.moma.org/collection/works/79802");
+        assert_eq!(res.item["itemType"], "artwork");
+        assert_eq!(res.item["title"], "The Starry Night");
+        assert_eq!(res.item["artworkMedium"], "Oil on canvas");
+        assert_eq!(res.item["artworkSize"], "92.1 cm x 73.7 cm");
+        assert_eq!(res.item["date"], "1889");
+        assert_eq!(res.item["libraryCatalog"], "Museum of Modern Art");
+        let creators = res.item["creators"].as_array().unwrap();
+        assert_eq!(creators.len(), 1);
+        assert_eq!(creators[0]["creatorType"], "artist");
+        assert_eq!(creators[0]["firstName"], "Vincent van");
+        assert_eq!(creators[0]["lastName"], "Gogh");
+    }
+
+    #[test]
+    fn preprint_detection_dc_type_and_preprint_servers() {
+        // 1. Institutional repository with DC.type=info:eu-repo/semantics/preprint and DOI (no volume/issue)
+        let dc_preprint = r#"<!doctype html>
+<html>
+<head>
+  <meta name="citation_title" content="Scalable Consensus Without Leaders" />
+  <meta name="citation_author" content="Lamport, Leslie" />
+  <meta name="citation_doi" content="10.31219/osf.io/abcde" />
+  <meta name="DC.type" content="Text" />
+  <meta name="DC.type" content="info:eu-repo/semantics/preprint" />
+  <meta property="og:type" content="article" />
+</head>
+</html>"#;
+        let dc_res = extract_html_metadata(dc_preprint, "https://repo.example.edu/items/42");
+        assert_eq!(dc_res.item["itemType"], "preprint");
+        assert_eq!(dc_res.item["title"], "Scalable Consensus Without Leaders");
+        assert_eq!(dc_res.item["DOI"], "10.31219/osf.io/abcde");
+
+        // 2. Research Square preprint page with citation_doi and og:type=article (no volume/issue)
+        let rs_html = r#"<!doctype html>
+<html>
+<head>
+  <meta name="citation_title" content="Rapid Genomic Surveillance in Clinical Cohorts" />
+  <meta name="citation_author" content="Patel, Maya" />
+  <meta name="citation_doi" content="10.21203/rs.3.rs-123456/v1" />
+  <meta name="citation_publication_date" content="2025/02/11" />
+  <meta property="og:type" content="article" />
+</head>
+</html>"#;
+        let rs_res = extract_html_metadata(
+            rs_html,
+            "https://www.researchsquare.com/article/rs-123456/v1",
+        );
+        assert_eq!(rs_res.item["itemType"], "preprint");
+        assert_eq!(rs_res.item["repository"], "Research Square");
+        assert_eq!(rs_res.item["DOI"], "10.21203/rs.3.rs-123456/v1");
+
+        // 3. IACR ePrint page with og:type=article and no volume/issue
+        let iacr_html = r#"<!doctype html>
+<html>
+<head>
+  <meta name="citation_title" content="Lattice-Based Zero-Knowledge Proofs" />
+  <meta name="citation_author" content="Goldwasser, Shafi" />
+  <meta name="citation_publication_date" content="2024/10/01" />
+  <meta name="citation_pdf_url" content="https://eprint.iacr.org/2024/1500.pdf" />
+  <meta property="og:type" content="article" />
+</head>
+</html>"#;
+        let iacr_res = extract_html_metadata(iacr_html, "https://eprint.iacr.org/2024/1500");
+        assert_eq!(iacr_res.item["itemType"], "preprint");
+        assert_eq!(iacr_res.item["repository"], "IACR ePrint");
+        assert_eq!(iacr_res.item["pdf_url"], "https://eprint.iacr.org/2024/1500.pdf");
+
+        // 4. Schema.org Preprint JSON-LD & PRISM preprint publicationName
+        let schema_preprint = r#"<!doctype html>
+<html>
+<head>
+  <meta name="prism.publicationName" content="bioRxiv" />
+  <meta property="og:type" content="article" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Preprint",
+    "headline": "Single-Cell Chromatin Atlas",
+    "author": { "@type": "Person", "name": "Elena Rostova" },
+    "datePublished": "2025-01-19"
+  }
+  </script>
+</head>
+</html>"#;
+        let sp_res = extract_html_metadata(
+            schema_preprint,
+            "https://www.biorxiv.org/content/10.1101/2025.01.19.633001v1",
+        );
+        assert_eq!(sp_res.item["itemType"], "preprint");
+        assert_eq!(sp_res.item["repository"], "bioRxiv");
+        assert_eq!(sp_res.item["title"], "Single-Cell Chromatin Atlas");
+    }
+
+    #[test]
+    fn schema_magazine_report_dictionary_encyclopedia_and_book_microdata() {
+        // 1. Magazine article: Article with isPartOf.@type == Periodical (+ og:type=article)
+        let mag_html = r##"<!doctype html>
+<html>
+<head>
+  <meta property="og:type" content="article" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      { "@type": "Periodical", "@id": "#periodical", "name": "The New Yorker" },
+      {
+        "@type": "Article",
+        "headline": "The Architecture of Memory",
+        "author": { "@type": "Person", "name": "Atul Gawande" },
+        "datePublished": "2024-06-03",
+        "isPartOf": { "@id": "#periodical" }
+      }
+    ]
+  }
+  </script>
+</head>
+</html>"##;
+        let mag_res = extract_html_metadata(mag_html, "https://www.newyorker.com/magazine/memory");
+        assert_eq!(mag_res.item["itemType"], "magazineArticle");
+        assert_eq!(mag_res.item["title"], "The Architecture of Memory");
+        assert_eq!(mag_res.item["publicationTitle"], "The New Yorker");
+
+        // 2. Report JSON-LD (+ og:type=article)
+        let report_html = r#"<!doctype html>
+<html>
+<head>
+  <meta property="og:type" content="article" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Report",
+    "name": "Global Climate Risk Assessment 2025",
+    "author": { "@type": "Organization", "name": "World Meteorological Organization" },
+    "publisher": { "@type": "Organization", "name": "WMO" },
+    "reportNumber": "WMO-2025-04",
+    "datePublished": "2025-03-15"
+  }
+  </script>
+</head>
+</html>"#;
+        let rep_res = extract_html_metadata(report_html, "https://wmo.int/reports/climate-2025");
+        assert_eq!(rep_res.item["itemType"], "report");
+        assert_eq!(rep_res.item["title"], "Global Climate Risk Assessment 2025");
+        assert_eq!(rep_res.item["institution"], "WMO");
+        assert_eq!(rep_res.item["reportNumber"], "WMO-2025-04");
+
+        // 3. Dictionary entry: DefinedTerm JSON-LD (+ og:type=article)
+        let dict_html = r#"<!doctype html>
+<html>
+<head>
+  <meta property="og:type" content="article" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "DefinedTerm",
+    "name": "serendipity",
+    "description": "The faculty of finding valuable or agreeable things not sought for.",
+    "inDefinedTermSet": {
+      "@type": "DefinedTermSet",
+      "name": "Merriam-Webster Dictionary"
+    }
+  }
+  </script>
+</head>
+</html>"#;
+        let dict_res = extract_html_metadata(
+            dict_html,
+            "https://www.merriam-webster.com/dictionary/serendipity",
+        );
+        assert_eq!(dict_res.item["itemType"], "dictionaryEntry");
+        assert_eq!(dict_res.item["title"], "serendipity");
+        assert_eq!(dict_res.item["dictionaryTitle"], "Merriam-Webster Dictionary");
+
+        // 4. Encyclopedia article: Article with isPartOf.@type == Encyclopedia
+        let enc_html = r#"<!doctype html>
+<html>
+<head>
+  <meta property="og:type" content="article" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Article",
+    "headline": "Relativity",
+    "datePublished": "2024-01-10",
+    "isPartOf": {
+      "@type": "Encyclopedia",
+      "name": "Encyclopaedia Britannica"
+    }
+  }
+  </script>
+</head>
+</html>"#;
+        let enc_res = extract_html_metadata(enc_html, "https://www.britannica.com/science/relativity");
+        assert_eq!(enc_res.item["itemType"], "encyclopediaArticle");
+        assert_eq!(enc_res.item["title"], "Relativity");
+        assert_eq!(enc_res.item["encyclopediaTitle"], "Encyclopaedia Britannica");
+
+        // 5. Book microdata: itemtype="https://schema.org/Book" with isbn, author, publisher, numberOfPages
+        let book_microdata = r#"<!doctype html>
+<html>
+<head>
+  <meta property="og:type" content="article" />
+</head>
+<body>
+  <div itemscope itemtype="https://schema.org/Book">
+    <h1 itemprop="name">Designing Data-Intensive Applications</h1>
+    <span itemprop="author" itemscope itemtype="https://schema.org/Person">
+      <span itemprop="name">Martin Kleppmann</span>
+    </span>
+    <span itemprop="publisher" itemscope itemtype="https://schema.org/Organization">
+      <span itemprop="name">O'Reilly Media</span>
+    </span>
+    <time itemprop="datePublished" datetime="2017-03-16">March 16, 2017</time>
+    <span itemprop="isbn">978-1-4493-7332-0</span>
+    <span itemprop="numberOfPages">616 pages</span>
+  </div>
+</body>
+</html>"#;
+        let book_res = extract_html_metadata(book_microdata, "https://books.example/ddia");
+        assert_eq!(book_res.item["itemType"], "book");
+        assert_eq!(
+            book_res.item["title"],
+            "Designing Data-Intensive Applications"
+        );
+        assert_eq!(book_res.item["ISBN"], "9781449373320");
+        assert_eq!(book_res.item["publisher"], "O'Reilly Media");
+        assert_eq!(book_res.item["date"], "2017-03-16");
+        assert_eq!(book_res.item["numPages"], "616");
+        let creators = book_res.item["creators"].as_array().unwrap();
+        assert_eq!(creators.len(), 1);
+        assert_eq!(creators[0]["creatorType"], "author");
+        assert_eq!(creators[0]["firstName"], "Martin");
+        assert_eq!(creators[0]["lastName"], "Kleppmann");
+    }
+
+    #[test]
+    fn dublin_core_type_mappings() {
+        let cases = [
+            ("report", "report"),
+            ("info:eu-repo/semantics/report", "report"),
+            ("technicalReport", "report"),
+            ("http://purl.org/dc/dcmitype/StillImage", "artwork"),
+            ("Artwork", "artwork"),
+            ("Map", "map"),
+            ("cartographic", "map"),
+            ("info:eu-repo/semantics/preprint", "preprint"),
+            ("workingPaper", "preprint"),
+            ("info:eu-repo/semantics/article", "journalArticle"),
+            ("Text.Article", "journalArticle"),
+            ("journalArticle", "journalArticle"),
+            ("info:eu-repo/semantics/book", "book"),
+            ("info:eu-repo/semantics/bookPart", "bookSection"),
+            ("info:eu-repo/semantics/conferenceObject", "conferencePaper"),
+            ("info:eu-repo/semantics/doctoralThesis", "thesis"),
+            ("http://purl.org/dc/dcmitype/MovingImage", "videoRecording"),
+            ("http://purl.org/dc/dcmitype/Dataset", "dataset"),
+            ("http://purl.org/dc/dcmitype/Software", "computerProgram"),
+        ];
+
+        for (dc_val, expected_type) in cases {
+            let html = format!(
+                r#"<!doctype html>
+<html>
+<head>
+  <meta name="DC.title" content="Sample Item for {dc_val}" />
+  <meta name="DC.type" content="{dc_val}" />
+  <meta property="og:type" content="article" />
+</head>
+</html>"#
+            );
+            let res = extract_html_metadata(&html, "https://archive.example.org/item/1");
+            assert_eq!(
+                res.item["itemType"], expected_type,
+                "DC.type={dc_val} should map to {expected_type}"
+            );
+        }
     }
 
     #[test]
