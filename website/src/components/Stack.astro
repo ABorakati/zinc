@@ -20,8 +20,8 @@ const layers: { title: string; parts: Part[] }[] = [
 		parts: [
 			{ name: "SQLite", role: "Your library is one Zotero-format file on disk. In the browser it is kept in the browser's own storage.", logo: L("siSqlite") },
 			{ name: "hayro", role: "Draws PDF pages, pulls out their text and reflows articles for the reading view.", icon: "file-text" },
-			{ name: "citeproc-rs", role: "Zinc's citation formatter, a rewrite in Rust of the one Zotero uses. It is the default on the desktop and in the browser, and it matched Zotero's result on all 84 citations and reference lists checked in Word. Zotero's own formatter is one choice away in Settings, and Hayagriva is a quick preview.", icon: "quote" },
-			{ name: "Zotero's translators", role: "The scripts Zotero uses to save from websites and to import and export. Zinc runs them as they are, and has its own faster importers for BibTeX, RIS, EndNote, MODS, PubMed and CSL JSON.", icon: "languages" },
+			{ name: "citeproc-rs", role: "Zinc's citation formatter, a rewrite in Rust of the one Zotero uses. It is the default on the desktop, in Word and in the browser, and matched Zotero's result on all 84 citations and reference lists checked in Word. Optional user-supplied citeproc-js is also supported in Settings, and Hayagriva provides quick previews.", icon: "quote" },
+			{ name: "Native capture & translators", role: "Built-in pure-Rust extractors handle Highwire, PRISM, Schema.org JSON-LD, COinS, Dublin Core, OpenGraph, DOI/PMID/arXiv/ISBN, BibTeX, RIS, EndNote, MODS and CSL JSON, alongside sandboxed WASM extractors and optional one-click sync for Zotero's community translators.", icon: "languages" },
 		],
 	},
 	{

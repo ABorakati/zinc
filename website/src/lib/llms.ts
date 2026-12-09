@@ -103,6 +103,6 @@ export function summaryOf(md: string): string {
 }
 
 export const SUMMARY =
-	"Zinc is a free, open-source (MIT OR Apache-2.0) reference manager that opens your existing Zotero library, for Windows, Linux and macOS. It syncs with Zotero, uses Zotero's own translators, formats citations the way Zotero does, and has a PDF reader, a Word add-in and a browser connector that work with the app closed (Windows), and a built-in MCP server for AI assistants.";
+	"Zinc is a free, open-source (MIT OR Apache-2.0) reference manager that opens your existing Zotero library, for Windows, Linux and macOS. It syncs with Zotero, captures papers natively in pure Rust (with optional one-click sync for Zotero's translators and sandboxed WASM extractors), formats citations the way Zotero does, and has a PDF/EPUB reader, a Word add-in, a clean-room MV3 browser extension, and a built-in MCP server for AI assistants.";
 
 export const textResponse = (body: string, type: string) => new Response(body, { headers: { "content-type": `${type}; charset=utf-8` } });
