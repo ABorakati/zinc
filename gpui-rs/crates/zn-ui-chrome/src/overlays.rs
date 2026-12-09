@@ -138,9 +138,13 @@ pub struct OverlayHostView {
     col_style_tab: String,
     selected_dup_group: usize,
     selected_dup_master: Option<String>,
+    /// Active step of the 4-step first-run onboarding wizard.
+    pub(crate) first_run_step: crate::first_run::FirstRunStep,
+    /// Summary of the library opened or created in step 1 (e.g. file path).
+    pub(crate) first_run_library_summary: Option<String>,
     /// The merge pane view, created the first time the dialog draws it.
     duplicates_pane: RefCell<Option<Entity<DuplicatesMergePane>>>,
-    zotero_oauth_started: bool,
+    pub(crate) zotero_oauth_started: bool,
     sync_conflict_policy: String,
     sync_last_time: Option<String>,
     plugin_dialog_tabs: HashMap<String, String>,
@@ -378,6 +382,19 @@ impl OverlayHostView {
                             }
                             this.needs_input_focus = wants_input;
                         }
+                        Some(ActiveDialog::FirstRun) => {
+                            this.first_run_step = crate::first_run::FirstRunStep::Library;
+                            this.first_run_library_summary = None;
+                            this.zotero_oauth_started = false;
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder(
+                                    "Paste Zotero API key (from zotero.org/settings/keys)",
+                                    cx,
+                                );
+                                inp.set_text("", cx);
+                            });
+                            this.needs_input_focus = false;
+                        }
                         Some(ActiveDialog::IntegrationDialog(pending_dlg)) => {
                             if !this.suppress_integration_dialog {
                                 this.needs_input_focus =
@@ -494,6 +511,8 @@ impl OverlayHostView {
             col_style_tab: "color".into(),
             selected_dup_group: 0,
             selected_dup_master: None,
+            first_run_step: crate::first_run::FirstRunStep::Library,
+            first_run_library_summary: None,
             duplicates_pane: RefCell::new(None),
             zotero_oauth_started: false,
             sync_conflict_policy: "ask".into(),
@@ -541,9 +560,26 @@ impl OverlayHostView {
         self
     }
 
+    /// Current step of the first-run onboarding wizard (primarily for UI tests).
+    pub fn first_run_step(&self) -> crate::first_run::FirstRunStep {
+        self.first_run_step
+    }
+
     pub(crate) fn close_dialog(&mut self, cx: &mut Context<Self>) {
         self.confirm_uninstall_plugin = None;
+        let step = self.first_run_step;
+        let mut close_first_run = false;
         self.state.update(cx, |st, cx| {
+            if matches!(st.open_dialog, Some(ActiveDialog::FirstRun)) {
+                // Step 1 requires choosing or opening a library; Steps 2–4 already have a library open.
+                if step != crate::first_run::FirstRunStep::Library {
+                    st.open_dialog = None;
+                    st.refresh_integrations_status(true, cx);
+                    close_first_run = true;
+                    cx.notify();
+                }
+                return;
+            }
             if let Some(ActiveDialog::IntegrationDialog(pending)) = st.open_dialog.clone() {
                 st.answer_integration_dialog(&pending.id, &pending.secret, None, cx);
                 return;
@@ -555,6 +591,10 @@ impl OverlayHostView {
             st.open_dialog = None;
             cx.notify();
         });
+        if close_first_run {
+            self.first_run_step = crate::first_run::FirstRunStep::Library;
+            self.first_run_library_summary = None;
+        }
     }
 
     fn browse_install_plugin(&mut self, files: bool, directories: bool, cx: &mut Context<Self>) {
@@ -883,6 +923,11 @@ impl OverlayHostView {
                     st.connect_zotero_sync_account(api_key, false, cx);
                     cx.notify();
                 });
+            }
+            Some(ActiveDialog::FirstRun) => {
+                if self.first_run_step == crate::first_run::FirstRunStep::Sync {
+                    self.submit_first_run_zotero_key(cx);
+                }
             }
             Some(ActiveDialog::DocumentScanner) => {
                 crate::doc_scanner_dialog::submit(&self.doc_scanner_dialog, cx);
@@ -7929,7 +7974,7 @@ fn resolve_import_path(raw: &str, format: &str) -> String {
     }
 }
 
-fn open_browser_url(url: &str, cx: &gpui::App) -> Result<(), String> {
+pub(crate) fn open_browser_url(url: &str, cx: &gpui::App) -> Result<(), String> {
     let valid = zn_ui_theme::platform::validate_external_url(url)?;
     #[cfg(target_arch = "wasm32")]
     {

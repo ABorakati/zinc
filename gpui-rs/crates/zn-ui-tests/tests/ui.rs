@@ -24,6 +24,7 @@ mod duplicates_merge;
 mod end_to_end_workflows;
 mod export_full;
 mod first_run_backup;
+mod first_run_wizard_ui;
 mod fulltext_attach;
 mod fulltext_index;
 mod fulltext_proxy;

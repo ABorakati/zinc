@@ -12,7 +12,7 @@ pub mod window_frame;
 
 pub use zn_services::{
     ConnectorSetupNotice, IntegrationsStatus, WatchedFileAction, WatchedFolderConfig,
-    WatchedFoldersSettings,
+    WatchedFoldersSettings, ZoteroPortState,
 };
 pub use backend::{
     WATCHED_ACTIVITY_LIMIT, WatchedImportActivity, WatchedImportStatus, abbreviate_folder_path,
@@ -54,9 +54,9 @@ pub use backend::universal_cite::{
     RichClipboardWriter, UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
 };
 pub use zn_cite_runtime::{
-    LATEX_CITE_COMMANDS, ScanDocumentKind, ScanDocumentResult, ScanPreviewResult, ScanPreviewRow,
-    UniversalCiteFormat, UniversalCiteItem, UniversalCiteOutput, UnmatchedMarker,
-    default_scanned_output_path, format_latex_cluster, format_pandoc_cluster,
+    CiteprocJsSource, CiteprocJsStatus, LATEX_CITE_COMMANDS, ScanDocumentKind, ScanDocumentResult,
+    ScanPreviewResult, ScanPreviewRow, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOutput,
+    UnmatchedMarker, default_scanned_output_path, format_latex_cluster, format_pandoc_cluster,
     format_scannable_cluster, normalize_latex_command,
 };
 pub use backend::{

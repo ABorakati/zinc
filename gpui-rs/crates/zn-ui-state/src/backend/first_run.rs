@@ -299,6 +299,54 @@ impl AppState {
         Ok(opened)
     }
 
+    /// "Import from EndNote, Mendeley, Citavi, Papers 3, or BibTeX / RIS…": create a fresh Zinc
+    /// library at the default location and auto-import the selected file or package into it.
+    pub fn import_reference_file_first_run(
+        &mut self,
+        file_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let trimmed = file_path.trim();
+        if trimmed.is_empty() {
+            let msg = "No import file was selected.".to_owned();
+            self.toast(
+                "Could not import library",
+                Some(msg.clone()),
+                ToastKind::Error,
+                cx,
+            );
+            return Err(msg);
+        }
+        let dir_input = DirInput::default();
+        let path = fresh_library_path(&dir_input);
+        if let Some(parent) = Path::new(&path).parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                let msg = format!("Could not create the library folder ({e}).");
+                self.toast(
+                    "Could not create the library",
+                    Some(msg.clone()),
+                    ToastKind::Error,
+                    cx,
+                );
+                return Err(msg);
+            }
+        }
+        let opened = match self.open_as_library(&path) {
+            Ok(opened) => opened,
+            Err(e) => {
+                self.toast(
+                    "Could not create the library",
+                    Some(e.clone()),
+                    ToastKind::Error,
+                    cx,
+                );
+                return Err(e);
+            }
+        };
+        self.import_from_path(trimmed, "auto", cx);
+        Ok(opened)
+    }
+
     /// "Explore the Demo Library": replace the empty session with the demo library, so the
     /// app has something to show without making a library on disk.
     pub fn open_first_run_demo(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
@@ -366,6 +414,14 @@ impl AppState {
     pub fn import_zotero_first_run_from(
         &mut self,
         _zotero_dir: &str,
+        _cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        Err(BROWSER_EDITION.to_owned())
+    }
+
+    pub fn import_reference_file_first_run(
+        &mut self,
+        _file_path: &str,
         _cx: &mut Context<Self>,
     ) -> Result<String, String> {
         Err(BROWSER_EDITION.to_owned())

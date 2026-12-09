@@ -8839,7 +8839,7 @@ impl SettingsView {
             .items_center()
             .gap(px(8.));
 
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_arch = "wasm32"))]
         {
             if !chrome_installed {
                 let label = if busy_chrome {
@@ -8911,7 +8911,7 @@ impl SettingsView {
                     );
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_arch = "wasm32")]
         let _ = (busy_chrome, chrome_available);
 
         browser_actions = browser_actions
@@ -8920,7 +8920,7 @@ impl SettingsView {
                     "settings-connector-open-extensions",
                     "Get Zinc Extension",
                     Some("external-link"),
-                    if cfg!(target_os = "windows") || chrome_installed {
+                    if !cfg!(target_arch = "wasm32") && chrome_available && !chrome_installed {
                         ButtonVariant::Outline
                     } else {
                         ButtonVariant::Primary
