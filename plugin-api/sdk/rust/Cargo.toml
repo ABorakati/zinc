@@ -8,6 +8,8 @@ license = "MIT"
 [features]
 # One world is generated, chosen by the highest feature (see `bindings` in src/lib.rs).
 default = []
+# Sandboxed data-only web metadata extractor (the `plugin-extractor` world: `plugin-core` + web-extractor). With library/extend/ui/reader use `full` (the `plugin` world has web-extractor too).
+extractor = []
 library = []
 # Tools for AI agents (the `plugin-mcp` world: `library` + mcp). With extend/ui/reader use `full` (the `plugin` world has mcp too).
 mcp = ["library"]

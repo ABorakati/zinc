@@ -39,6 +39,7 @@ function fallback(iface: string, fn: string, ret: string): (...a: unknown[]) => 
 		case "renderRange":
 			return (_i: unknown, req: any) => ({ start: req?.start ?? 0, rows: [], styles: undefined, total: 0 });
 		case "onMcpCall": return (tool: unknown) => fail("not-found", `no tool named ${String(tool)}`);
+		case "detect": return () => undefined;
 		case "onTabClosing": return () => true;
 		case "onTabRestore": return () => false;
 		case "onDrop": return () => "ignored";
@@ -50,7 +51,7 @@ function fallback(iface: string, fn: string, ret: string): (...a: unknown[]) => 
 /**
  * ```js
  * const plugin = definePlugin({ lifecycle: { startup() { ... } }, extendHandlers: { onMenuCommand(menu, entry, checked, ctx) { ... } } });
- * export const { lifecycle, events, netEvents, notifierHandler, uiEvents, extendHandlers, readerEvents, noteEvents, mcpHandler } = plugin;
+ * export const { lifecycle, events, netEvents, notifierHandler, uiEvents, extendHandlers, readerEvents, noteEvents, mcpHandler, webExtractor } = plugin;
  * ```
  */
 export function definePlugin(implIn: PluginImpl): FullPlugin {

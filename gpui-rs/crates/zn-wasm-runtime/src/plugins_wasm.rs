@@ -18,6 +18,10 @@ use crate::plugin_ui::{
     PluginMcpToolDef, PluginReaderHookEvent, PluginUiAction, PluginUiTree, WitMcpToolDef, WitUiTree,
 };
 use crate::sandbox::{ComponentImportError, WasmArtifactKind, WasmSandboxEngine};
+use crate::web_extractor::{
+    WebDetectReport, WebExtractBestReport, WebExtractFailure, WebExtractInput, WebExtractedItem,
+    WebExtractorHandler, WebExtractorRegistration, WEB_EXTRACTOR_EXTRACT_FN,
+};
 
 /// Maximum user-set preference keys per plugin (`lifecycle.wit`).
 pub const MAX_PREF_KEYS: usize = 1_000;
@@ -385,5 +389,71 @@ impl PluginHostRuntime {
         _args: Value,
     ) -> Result<Value, String> {
         Err(format!("not-found: unknown plugin id '{plugin_id}'"))
+    }
+
+    pub fn register_web_extractor_handler(
+        &mut self,
+        _plugin_id: impl Into<String>,
+        _handler: Box<dyn WebExtractorHandler>,
+    ) {
+    }
+
+    pub fn unregister_web_extractor_handler(&mut self, _plugin_id: &str) -> bool {
+        false
+    }
+
+    pub fn plugin_has_web_extractor(&self, _plugin_id: &str) -> bool {
+        false
+    }
+
+    pub fn list_web_extractors(&self) -> Vec<WebExtractorRegistration> {
+        Vec::new()
+    }
+
+    pub fn detect_web_extractors(&mut self, _input: &WebExtractInput) -> WebDetectReport {
+        WebDetectReport::default()
+    }
+
+    pub fn detect_web_extractors_with_timeout(
+        &mut self,
+        _input: &WebExtractInput,
+        _deadline_ms: u64,
+    ) -> WebDetectReport {
+        WebDetectReport::default()
+    }
+
+    pub fn extract_web_with_plugin(
+        &mut self,
+        plugin_id: &str,
+        _input: &WebExtractInput,
+    ) -> Result<Vec<WebExtractedItem>, WebExtractFailure> {
+        Err(WebExtractFailure {
+            plugin_id: plugin_id.to_owned(),
+            phase: WEB_EXTRACTOR_EXTRACT_FN.to_owned(),
+            message: format!("web-extractor is unavailable on wasm32 (plugin '{plugin_id}')"),
+            timed_out: false,
+        })
+    }
+
+    pub fn extract_web_with_plugin_timeout(
+        &mut self,
+        plugin_id: &str,
+        input: &WebExtractInput,
+        _deadline_ms: u64,
+    ) -> Result<Vec<WebExtractedItem>, WebExtractFailure> {
+        self.extract_web_with_plugin(plugin_id, input)
+    }
+
+    pub fn extract_web_best(&mut self, _input: &WebExtractInput) -> WebExtractBestReport {
+        WebExtractBestReport::default()
+    }
+
+    pub fn extract_web_best_with_timeout(
+        &mut self,
+        _input: &WebExtractInput,
+        _detect_deadline_ms: u64,
+        _extract_deadline_ms: u64,
+    ) -> WebExtractBestReport {
+        WebExtractBestReport::default()
     }
 }

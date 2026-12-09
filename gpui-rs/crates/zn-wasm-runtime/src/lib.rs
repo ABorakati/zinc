@@ -49,6 +49,7 @@ pub mod translator_metadata;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod translator_vendor;
 pub mod translators;
+pub mod web_extractor;
 
 pub use events::{
     lifecycle_args, lifecycle_data, monotonic_now_ms, reason_for_hook, wall_clock_now_ms, Delivery,
@@ -122,6 +123,16 @@ pub use translator_metadata::{
 pub use translators::{
     extract_leading_json_object, parse_translator_file, parse_translator_header, TranslatorCatalog,
     TranslatorMeta, TRANSLATOR_EXPORT, TRANSLATOR_IMPORT, TRANSLATOR_SEARCH, TRANSLATOR_WEB,
+};
+pub use web_extractor::{
+    sort_detect_matches, url_patterns_match, wire_error_to_call_error,
+    wire_result_to_detect, wire_result_to_extracted_items, WebDetectMatch, WebDetectReport,
+    WebDetectResult, WebExtractBestReport, WebExtractFailure, WebExtractInput, WebExtractOutcome,
+    WebExtractedItem, WebExtractorCallError, WebExtractorHandler, WebExtractorManifestConfig,
+    WebExtractorRegistration, WebExtractorRegistry, DEFAULT_WEB_EXTRACTOR_PRIORITY,
+    MAX_EXTRACTED_ITEMS, MAX_EXTRACT_HTML_BYTES, MAX_PDF_URLS_PER_ITEM, WEB_EXTRACTOR_DETECT_FN,
+    WEB_EXTRACTOR_EXTRACT_FN, WEB_EXTRACTOR_IFACE, WEB_EXTRACT_DEADLINE_MS,
+    WEB_EXTRACT_DETECT_DEADLINE_MS,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -62,6 +62,7 @@ world plugin {
   export reader-events;
   export note-events;
   export mcp-handler;
+  export web-extractor;
 }
 
 /// A small world for plugins that only add UI (menu items, item pane sections, a preference pane) and keep
@@ -72,7 +73,7 @@ world plugin {
 /// it (lifecycle.wit: lifecycle, events, app, plugins, prefs, secrets, l10n, log, timers, net, net-events, fs, clipboard,
 /// shell, util, permissions; library.wit: library, attachments, fulltext, schema, cite, translate, sync-control, data-utils,
 /// notifier, notifier-handler; extend.wit: extend, extend-handlers; ui.wit: ui, ui-events; reader.wit: annotations, reader,
-/// note-editor, reader-events, note-events; mcp.wit: mcp, mcp-handler; types.wit: types, used by the others).
+/// note-editor, reader-events, note-events; mcp.wit: mcp, mcp-handler; extract.wit: web-extractor; types.wit: types, used by the others).
 world plugin-minimal {
   import app;
   import prefs;
@@ -178,4 +179,13 @@ world plugin-mcp {
   import mcp;
 
   export mcp-handler;
+}
+
+/// `plugin-core` plus `web-extractor`: a sandboxed, data-only web scraper plugin that detects and extracts bibliographic
+/// metadata from web pages without requiring library write, network, or UI access. Plugins that also need outbound `net`
+/// calls or UI/library APIs target `plugin`. The host loads it like any other world.
+world plugin-extractor {
+  include plugin-core;
+
+  export web-extractor;
 }

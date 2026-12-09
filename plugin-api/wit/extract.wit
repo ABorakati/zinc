@@ -1,0 +1,74 @@
+package zinc:plugin@0.1.0;
+
+/// Sandboxed, data-only web metadata extraction exported by plugins (site-specific scrapers for
+/// publishers, retailers, OPACs, multi-item search results, etc.).
+///
+/// Unlike legacy JavaScript translators, a `web-extractor` plugin receives the page URL, HTML text,
+/// and optional HTTP `Content-Type` over a strict data-only ABI and returns structured bibliographic
+/// metadata. It requires no DOM/eval bridge and no library write permissions: the host validates the
+/// returned item JSON, handles saving/attachments/snapshots, and enforces per-call fuel, memory, and
+/// wall-clock deadlines.
+///
+/// Priority ordering follows Zotero's translator convention: lower `priority` runs first (higher
+/// precedence; 100 is the standard default for site-specific extractors, 300+ for generic fallbacks).
+///
+/// Exporting `web-extractor` is optional: plugins that do not export it (or target a world without
+/// it) are skipped silently by the host. A plugin targeting `plugin` (which exports every interface)
+/// that does not perform web extraction returns `ok(none)` from `detect` and `ok([])` from `extract`
+/// (the Rust and JS SDKs provide these defaults automatically).
+///
+/// A plugin may optionally declare a `web_extractor` block in `manifest.json` with `label`,
+/// `url_patterns` (regex pre-filter evaluated by the host before calling `detect`), and default
+/// `priority`.
+interface web-extractor {
+  use types.{json, error};
+
+  /// Page payload handed to the plugin for detection or extraction.
+  record extract-input {
+    /// Canonical URL of the page being inspected.
+    url: string,
+    /// Raw HTML (or document text) of the page. The host caps the payload size to protect plugin
+    /// linear memory.
+    html: string,
+    /// HTTP `Content-Type` header when known (for example "text/html; charset=utf-8").
+    content-type: option<string>,
+  }
+
+  /// Positive detection verdict returned by `detect`.
+  record detect-result {
+    /// Zotero item type name (for example "journalArticle", "book", "webpage") or "multiple" when
+    /// `multi-item` is true.
+    item-type: string,
+    /// Human-readable extractor label shown in the connector/save UI. Falls back to the manifest
+    /// `web_extractor.label` or plugin `name` when omitted.
+    label: option<string>,
+    /// Precedence rank across competing extractors. Lower numbers run first (100 is the standard
+    /// default for site-specific extractors; 300+ for generic fallbacks).
+    priority: u16,
+    /// True when the page contains multiple selectable bibliographic items (for example a search
+    /// results or table-of-contents page).
+    multi-item: bool,
+  }
+
+  /// One bibliographic item produced by `extract`.
+  record extracted-item {
+    /// Zotero Web API item JSON object (`itemType`, `title`, `creators`, fields, `tags`, etc.).
+    item-json: json,
+    /// Candidate full-text PDF URLs associated with this item. The host fetches them through its
+    /// own network/SSRF guardrails rather than letting the extractor touch disk.
+    pdf-urls: list<string>,
+    /// Optional title for an HTML snapshot attachment saved alongside the item.
+    snapshot-title: option<string>,
+  }
+
+  /// Decide whether this plugin can extract bibliographic metadata from `input`.
+  /// Return `ok(none)` when the page is not handled by this plugin, `ok(some(...))` with the
+  /// detected item type and priority when it is, or `err(...)` on an extraction error (isolated by
+  /// the host so other extractors still run).
+  detect: func(input: extract-input) -> result<option<detect-result>, error>;
+
+  /// Extract one or more bibliographic items from `input`.
+  /// Return an empty list if nothing could be extracted, or `err(...)` on failure (isolated by the
+  /// host so lower-priority extractors can still run as fallback).
+  extract: func(input: extract-input) -> result<list<extracted-item>, error>;
+}

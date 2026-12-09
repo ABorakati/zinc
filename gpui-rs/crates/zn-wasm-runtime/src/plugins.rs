@@ -51,6 +51,15 @@ use crate::sandbox::{
 };
 
 use crate::events::{LifecycleReason, PluginEvent, PluginEventBus, PrefScope, TimerKind};
+use crate::web_extractor::{
+    sort_detect_matches, url_patterns_match, wire_result_to_detect,
+    wire_result_to_extracted_items, WebDetectMatch, WebDetectReport, WebExtractBestReport,
+    WebExtractFailure, WebExtractInput, WebExtractOutcome, WebExtractedItem,
+    WebExtractorHandler, WebExtractorManifestConfig, WebExtractorRegistration,
+    DEFAULT_WEB_EXTRACTOR_PRIORITY, MAX_EXTRACTED_ITEMS, WEB_EXTRACTOR_DETECT_FN,
+    WEB_EXTRACTOR_EXTRACT_FN, WEB_EXTRACTOR_IFACE, WEB_EXTRACT_DEADLINE_MS,
+    WEB_EXTRACT_DETECT_DEADLINE_MS,
+};
 
 mod plugin_events;
 pub use plugin_events::{
@@ -833,6 +842,7 @@ struct LoadedPluginRecord {
     raw_manifest: Value,
     static_contributions: Vec<PluginContribution>,
     static_mcp_tools: Vec<WitMcpToolDef>,
+    web_extractor: Option<WebExtractorManifestConfig>,
     default_prefs: BTreeMap<String, Value>,
     user_prefs: BTreeMap<String, Value>,
     grants: Grants,
@@ -871,6 +881,8 @@ pub struct PluginHostRuntime {
     next_lifecycle_reason: BTreeMap<String, (LifecycleReason, Option<String>)>,
     /// Reason of the next stop of a plugin (`addon-disable` unless set).
     next_stop_reason: BTreeMap<String, LifecycleReason>,
+    /// Optional in-process `web-extractor` handlers keyed by plugin id (used alongside live Wasmtime components).
+    web_extractor_handlers: BTreeMap<String, Box<dyn WebExtractorHandler>>,
 }
 
 impl std::fmt::Debug for PluginHostRuntime {
@@ -903,6 +915,7 @@ impl PluginHostRuntime {
             next_lifecycle_reason: BTreeMap::new(),
             next_stop_reason: BTreeMap::new(),
             grant_records: Default::default(),
+            web_extractor_handlers: BTreeMap::new(),
         }
     }
 
@@ -1066,6 +1079,7 @@ impl PluginHostRuntime {
             next_ui_instance_id: 1,
             next_lifecycle_reason: BTreeMap::new(),
             next_stop_reason: BTreeMap::new(),
+            web_extractor_handlers: BTreeMap::new(),
         })
     }
 
@@ -2335,6 +2349,363 @@ impl PluginHostRuntime {
         ))
     }
 
+    // =========================================================================
+    // Sandboxed Web Extractor (`zinc:plugin/web-extractor@0.1.0`) Dispatch
+    // =========================================================================
+
+    /// Registers an in-process [`WebExtractorHandler`] for `plugin_id` (used when a plugin does
+    /// not have a live Wasmtime component loaded, or in tests/built-in native extractors).
+    pub fn register_web_extractor_handler(
+        &mut self,
+        plugin_id: impl Into<String>,
+        handler: Box<dyn WebExtractorHandler>,
+    ) {
+        self.web_extractor_handlers.insert(plugin_id.into(), handler);
+    }
+
+    /// Removes a previously registered in-process [`WebExtractorHandler`].
+    pub fn unregister_web_extractor_handler(&mut self, plugin_id: &str) -> bool {
+        self.web_extractor_handlers.remove(plugin_id).is_some()
+    }
+
+    /// Returns `true` if `plugin_id` currently has a live component exporting both
+    /// `web-extractor.detect` and `web-extractor.extract` (or a registered in-process handler).
+    pub fn plugin_has_web_extractor(&self, plugin_id: &str) -> bool {
+        let component_has = self
+            .plugins
+            .get(plugin_id)
+            .and_then(|r| r.component.as_ref())
+            .is_some_and(|h| {
+                h.has_export(WEB_EXTRACTOR_IFACE, WEB_EXTRACTOR_DETECT_FN)
+                    && h.has_export(WEB_EXTRACTOR_IFACE, WEB_EXTRACTOR_EXTRACT_FN)
+            });
+        component_has || self.web_extractor_handlers.contains_key(plugin_id)
+    }
+
+    /// Lists enabled plugins that participate in `web-extractor` dispatch (either because their
+    /// live component exports `web-extractor`, they have a registered handler, they target
+    /// `plugin-extractor`, or their manifest declares `web_extractor`), sorted by
+    /// `(default_priority ASC, plugin_id ASC)`.
+    pub fn list_web_extractors(&self) -> Vec<WebExtractorRegistration> {
+        let mut out = Vec::new();
+        for rec in self.plugins.values() {
+            if !rec.summary.enabled {
+                continue;
+            }
+            let active = self.plugin_has_web_extractor(&rec.summary.id);
+            let declared = rec.web_extractor.is_some() || rec.summary.world == "plugin-extractor";
+            if !active && !declared {
+                continue;
+            }
+            let (label, url_patterns, default_priority) = match &rec.web_extractor {
+                Some(cfg) => (
+                    cfg.label.clone().unwrap_or_else(|| rec.summary.name.clone()),
+                    cfg.url_patterns.clone(),
+                    cfg.priority,
+                ),
+                None => (
+                    rec.summary.name.clone(),
+                    Vec::new(),
+                    DEFAULT_WEB_EXTRACTOR_PRIORITY,
+                ),
+            };
+            out.push(WebExtractorRegistration {
+                plugin_id: rec.summary.id.clone(),
+                label,
+                url_patterns,
+                default_priority,
+                active,
+            });
+        }
+        out.sort_by(|a, b| {
+            a.default_priority
+                .cmp(&b.default_priority)
+                .then_with(|| a.plugin_id.cmp(&b.plugin_id))
+        });
+        out
+    }
+
+    /// Runs `web-extractor.detect` across all enabled plugins using the default per-call deadline
+    /// ([`WEB_EXTRACT_DETECT_DEADLINE_MS`]). Plugins that do not export `web-extractor` are skipped
+    /// silently; errors and timeouts are isolated per plugin.
+    pub fn detect_web_extractors(&mut self, input: &WebExtractInput) -> WebDetectReport {
+        self.detect_web_extractors_with_timeout(input, WEB_EXTRACT_DETECT_DEADLINE_MS)
+    }
+
+    /// Runs `web-extractor.detect` across all enabled plugins with an explicit wall-clock
+    /// `deadline_ms` per plugin call.
+    pub fn detect_web_extractors_with_timeout(
+        &mut self,
+        input: &WebExtractInput,
+        deadline_ms: u64,
+    ) -> WebDetectReport {
+        let mut report = WebDetectReport::default();
+        if let Err(msg) = input.validate() {
+            report.errors.push(WebExtractFailure {
+                plugin_id: "<host>".to_owned(),
+                phase: WEB_EXTRACTOR_DETECT_FN.to_owned(),
+                message: msg,
+                timed_out: false,
+            });
+            return report;
+        }
+
+        let mut candidates: Vec<(u16, String, String)> = Vec::new();
+        for rec in self.plugins.values() {
+            if !rec.summary.enabled {
+                continue;
+            }
+            if let Some(cfg) = &rec.web_extractor {
+                if !url_patterns_match(&cfg.url_patterns, &input.url) {
+                    continue;
+                }
+            }
+            let has_component_export = rec.component.as_ref().is_some_and(|h| {
+                h.has_export(WEB_EXTRACTOR_IFACE, WEB_EXTRACTOR_DETECT_FN)
+                    && h.has_export(WEB_EXTRACTOR_IFACE, WEB_EXTRACTOR_EXTRACT_FN)
+            });
+            let has_handler = self.web_extractor_handlers.contains_key(&rec.summary.id);
+            if !has_component_export && !has_handler {
+                continue;
+            }
+            let default_priority = rec
+                .web_extractor
+                .as_ref()
+                .map_or(DEFAULT_WEB_EXTRACTOR_PRIORITY, |c| c.priority);
+            let fallback_label = rec
+                .web_extractor
+                .as_ref()
+                .and_then(|c| c.label.clone())
+                .unwrap_or_else(|| rec.summary.name.clone());
+            candidates.push((default_priority, rec.summary.id.clone(), fallback_label));
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let engine = self
+            .is_sandbox_initialized()
+            .then(|| self.sandbox_try().map(|s| s.engine().clone()).ok())
+            .flatten();
+        let call_args = [input.to_wit_json()];
+
+        for (_, plugin_id, fallback_label) in candidates {
+            let component_res = self
+                .plugins
+                .get_mut(&plugin_id)
+                .and_then(|rec| rec.component.as_mut())
+                .filter(|h| {
+                    h.has_export(WEB_EXTRACTOR_IFACE, WEB_EXTRACTOR_DETECT_FN)
+                        && h.has_export(WEB_EXTRACTOR_IFACE, WEB_EXTRACTOR_EXTRACT_FN)
+                })
+                .map(|handle| match engine.as_ref() {
+                    Some(engine) => handle.call_export_within(
+                        WEB_EXTRACTOR_IFACE,
+                        WEB_EXTRACTOR_DETECT_FN,
+                        &call_args,
+                        engine,
+                        deadline_ms,
+                    ),
+                    None => {
+                        handle.call_export(WEB_EXTRACTOR_IFACE, WEB_EXTRACTOR_DETECT_FN, &call_args)
+                    }
+                });
+
+            let parsed = if let Some(wire_res) = component_res {
+                wire_result_to_detect(wire_res)
+            } else if let Some(handler) = self.web_extractor_handlers.get_mut(&plugin_id) {
+                handler.detect(input)
+            } else {
+                continue;
+            };
+
+            match parsed {
+                Ok(Some(det)) => {
+                    let label = det.label.clone().unwrap_or(fallback_label);
+                    report.matches.push(WebDetectMatch {
+                        plugin_id,
+                        label,
+                        result: det,
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if let Some(failure) = err.into_failure(&plugin_id, WEB_EXTRACTOR_DETECT_FN) {
+                        report.errors.push(failure);
+                    }
+                }
+            }
+        }
+
+        sort_detect_matches(&mut report.matches);
+        report
+    }
+
+    /// Runs `web-extractor.extract` on a single enabled plugin using the default deadline
+    /// ([`WEB_EXTRACT_DEADLINE_MS`]).
+    pub fn extract_web_with_plugin(
+        &mut self,
+        plugin_id: &str,
+        input: &WebExtractInput,
+    ) -> Result<Vec<WebExtractedItem>, WebExtractFailure> {
+        self.extract_web_with_plugin_timeout(plugin_id, input, WEB_EXTRACT_DEADLINE_MS)
+    }
+
+    /// Runs `web-extractor.extract` on a single enabled plugin with an explicit wall-clock
+    /// `deadline_ms`.
+    pub fn extract_web_with_plugin_timeout(
+        &mut self,
+        plugin_id: &str,
+        input: &WebExtractInput,
+        deadline_ms: u64,
+    ) -> Result<Vec<WebExtractedItem>, WebExtractFailure> {
+        if let Err(msg) = input.validate() {
+            return Err(WebExtractFailure {
+                plugin_id: plugin_id.to_owned(),
+                phase: WEB_EXTRACTOR_EXTRACT_FN.to_owned(),
+                message: msg,
+                timed_out: false,
+            });
+        }
+        let Some(rec) = self.plugins.get(plugin_id) else {
+            return Err(WebExtractFailure {
+                plugin_id: plugin_id.to_owned(),
+                phase: WEB_EXTRACTOR_EXTRACT_FN.to_owned(),
+                message: format!("unknown plugin id: {plugin_id}"),
+                timed_out: false,
+            });
+        };
+        if !rec.summary.enabled {
+            return Err(WebExtractFailure {
+                plugin_id: plugin_id.to_owned(),
+                phase: WEB_EXTRACTOR_EXTRACT_FN.to_owned(),
+                message: format!("plugin '{plugin_id}' is disabled"),
+                timed_out: false,
+            });
+        }
+
+        let engine = self
+            .is_sandbox_initialized()
+            .then(|| self.sandbox_try().map(|s| s.engine().clone()).ok())
+            .flatten();
+        let call_args = [input.to_wit_json()];
+
+        let component_res = self
+            .plugins
+            .get_mut(plugin_id)
+            .and_then(|rec| rec.component.as_mut())
+            .filter(|h| h.has_export(WEB_EXTRACTOR_IFACE, WEB_EXTRACTOR_EXTRACT_FN))
+            .map(|handle| match engine.as_ref() {
+                Some(engine) => handle.call_export_within(
+                    WEB_EXTRACTOR_IFACE,
+                    WEB_EXTRACTOR_EXTRACT_FN,
+                    &call_args,
+                    engine,
+                    deadline_ms,
+                ),
+                None => {
+                    handle.call_export(WEB_EXTRACTOR_IFACE, WEB_EXTRACTOR_EXTRACT_FN, &call_args)
+                }
+            });
+
+        let parsed = if let Some(wire_res) = component_res {
+            wire_result_to_extracted_items(wire_res)
+        } else if let Some(handler) = self.web_extractor_handlers.get_mut(plugin_id) {
+            handler.extract(input)
+        } else {
+            return Err(WebExtractFailure {
+                plugin_id: plugin_id.to_owned(),
+                phase: WEB_EXTRACTOR_EXTRACT_FN.to_owned(),
+                message: format!("plugin '{plugin_id}' does not export web-extractor"),
+                timed_out: false,
+            });
+        };
+
+        match parsed {
+            Ok(items) => {
+                if items.len() > MAX_EXTRACTED_ITEMS {
+                    return Err(WebExtractFailure {
+                        plugin_id: plugin_id.to_owned(),
+                        phase: WEB_EXTRACTOR_EXTRACT_FN.to_owned(),
+                        message: format!(
+                            "returned {} items, exceeding cap of {MAX_EXTRACTED_ITEMS}",
+                            items.len()
+                        ),
+                        timed_out: false,
+                    });
+                }
+                for item in &items {
+                    if let Err(msg) = item.parsed_item() {
+                        return Err(WebExtractFailure {
+                            plugin_id: plugin_id.to_owned(),
+                            phase: WEB_EXTRACTOR_EXTRACT_FN.to_owned(),
+                            message: msg,
+                            timed_out: false,
+                        });
+                    }
+                }
+                Ok(items)
+            }
+            Err(err) => Err(err
+                .into_failure(plugin_id, WEB_EXTRACTOR_EXTRACT_FN)
+                .unwrap_or_else(|| WebExtractFailure {
+                    plugin_id: plugin_id.to_owned(),
+                    phase: WEB_EXTRACTOR_EXTRACT_FN.to_owned(),
+                    message: format!("plugin '{plugin_id}' does not export web-extractor"),
+                    timed_out: false,
+                })),
+        }
+    }
+
+    /// Runs priority-sorted detection across all enabled plugins, then invokes `extract` on the
+    /// highest-priority matching plugins until one succeeds with non-empty items.
+    pub fn extract_web_best(&mut self, input: &WebExtractInput) -> WebExtractBestReport {
+        self.extract_web_best_with_timeout(
+            input,
+            WEB_EXTRACT_DETECT_DEADLINE_MS,
+            WEB_EXTRACT_DEADLINE_MS,
+        )
+    }
+
+    /// Runs priority-sorted detection + extraction with explicit per-call deadlines.
+    pub fn extract_web_best_with_timeout(
+        &mut self,
+        input: &WebExtractInput,
+        detect_deadline_ms: u64,
+        extract_deadline_ms: u64,
+    ) -> WebExtractBestReport {
+        let detect_report = self.detect_web_extractors_with_timeout(input, detect_deadline_ms);
+        let mut errors = detect_report.errors;
+
+        for matched in detect_report.matches {
+            match self.extract_web_with_plugin_timeout(
+                &matched.plugin_id,
+                input,
+                extract_deadline_ms,
+            ) {
+                Ok(items) if !items.is_empty() => {
+                    return WebExtractBestReport {
+                        outcome: Some(WebExtractOutcome {
+                            plugin_id: matched.plugin_id,
+                            label: matched.label,
+                            detect: matched.result,
+                            items,
+                            skipped_errors: errors.clone(),
+                        }),
+                        errors,
+                    };
+                }
+                Ok(_) => {}
+                Err(failure) => {
+                    errors.push(failure);
+                }
+            }
+        }
+
+        WebExtractBestReport {
+            outcome: None,
+            errors,
+        }
+    }
+
     /// Attempts to execute a core Wasm linear-memory JSON entrypoint (`alloc(i32)->i32`,
     /// `<export>(i32, i32)->i64` packed `(ptr << 32) | len`, and `memory`) inside the
     /// fuel- and memory-limited [`WasmSandboxEngine`]. Returns `None` if the binary is a
@@ -2612,12 +2983,15 @@ fn load_plugin_record(
         pending_approval,
     };
 
+    let web_extractor = WebExtractorManifestConfig::parse_from_manifest(&full_json);
+
     Ok(LoadedPluginRecord {
         summary,
         manifest,
         raw_manifest: full_json,
         static_contributions,
         static_mcp_tools,
+        web_extractor,
         default_prefs,
         user_prefs,
         grants,
@@ -5652,6 +6026,263 @@ mod tests {
             ext_plugin.join("manifest.json").is_file(),
             "external dev plugin directory must NOT be deleted on uninstall"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn plugin_host_runtime_web_extractor_discovery_priority_skip_and_isolation() {
+        use crate::web_extractor::{WebDetectResult, WebExtractorCallError};
+
+        struct ClosureExtractor {
+            detect: Box<
+                dyn FnMut(&WebExtractInput) -> Result<Option<WebDetectResult>, WebExtractorCallError>
+                    + Send
+                    + Sync,
+            >,
+            extract: Box<
+                dyn FnMut(&WebExtractInput) -> Result<Vec<WebExtractedItem>, WebExtractorCallError>
+                    + Send
+                    + Sync,
+            >,
+        }
+
+        impl WebExtractorHandler for ClosureExtractor {
+            fn detect(
+                &mut self,
+                input: &WebExtractInput,
+            ) -> Result<Option<WebDetectResult>, WebExtractorCallError> {
+                (self.detect)(input)
+            }
+
+            fn extract(
+                &mut self,
+                input: &WebExtractInput,
+            ) -> Result<Vec<WebExtractedItem>, WebExtractorCallError> {
+                (self.extract)(input)
+            }
+        }
+
+        let tmp = temp_test_dir("web-extractor-host");
+
+        // 1. Plain plugin with NO web-extractor export -> must be skipped silently
+        let plain_dir = tmp.join("plain-plugin");
+        fs::create_dir_all(&plain_dir).unwrap();
+        fs::write(
+            plain_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "manifest_version": 1,
+                "id": "plain-notes@zinc.test",
+                "name": "Plain Notes",
+                "version": "1.0.0",
+                "zinc": { "api_version": "0.1" },
+                "main": { "wasm": "plugin.wasm", "world": "plugin-core", "language": "rust" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. High-priority site-specific extractor (Amazon, priority 60) with URL pre-filter
+        let amazon_dir = tmp.join("amazon-extractor");
+        fs::create_dir_all(&amazon_dir).unwrap();
+        fs::write(
+            amazon_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "manifest_version": 1,
+                "id": "amazon-extractor@zinc.test",
+                "name": "Amazon Extractor",
+                "version": "1.0.0",
+                "zinc": { "api_version": "0.1" },
+                "main": { "wasm": "plugin.wasm", "world": "plugin-extractor", "language": "rust" },
+                "activation_events": ["onWebExtract"],
+                "web_extractor": {
+                    "label": "Amazon Books",
+                    "url_patterns": ["^https://(www\\.)?amazon\\.com/"],
+                    "priority": 60
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 3. Multi-item OPAC search extractor (priority 90)
+        let opac_dir = tmp.join("opac-extractor");
+        fs::create_dir_all(&opac_dir).unwrap();
+        fs::write(
+            opac_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "manifest_version": 1,
+                "id": "opac-extractor@zinc.test",
+                "name": "OPAC Search",
+                "version": "1.0.0",
+                "zinc": { "api_version": "0.1" },
+                "main": { "wasm": "plugin.wasm", "world": "plugin-extractor", "language": "js" },
+                "web_extractor": {
+                    "label": "Library OPAC",
+                    "priority": 90
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 4. Higher-priority failing extractor (priority 25) to verify error isolation
+        let failing_dir = tmp.join("failing-extractor");
+        fs::create_dir_all(&failing_dir).unwrap();
+        fs::write(
+            failing_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "manifest_version": 1,
+                "id": "failing-extractor@zinc.test",
+                "name": "Failing Scraper",
+                "version": "1.0.0",
+                "zinc": { "api_version": "0.1" },
+                "main": { "wasm": "plugin.wasm", "world": "plugin-extractor", "language": "js" },
+                "web_extractor": {
+                    "label": "Failing Scraper",
+                    "priority": 25
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(tmp.clone(), false)],
+            tmp.join("cache"),
+            Some(tmp.join("state.json")),
+        )
+        .expect("discover");
+
+        // None have live components yet -> detect skips all cleanly with 0 errors
+        let input_amazon = WebExtractInput::new(
+            "https://www.amazon.com/dp/0201633612",
+            "<html><title>Design Patterns</title></html>",
+        )
+        .with_content_type("text/html");
+        let empty_detect = host.detect_web_extractors(&input_amazon);
+        assert!(empty_detect.matches.is_empty());
+        assert!(empty_detect.errors.is_empty());
+
+        // list_web_extractors includes the 3 declared extractors sorted by priority ASC (excludes plain-notes)
+        let listed = host.list_web_extractors();
+        let ids: Vec<&str> = listed.iter().map(|r| r.plugin_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "failing-extractor@zinc.test",
+                "amazon-extractor@zinc.test",
+                "opac-extractor@zinc.test",
+            ]
+        );
+        assert!(!host.plugin_has_web_extractor("plain-notes@zinc.test"));
+
+        // Register handlers for the three extractors
+        host.register_web_extractor_handler(
+            "failing-extractor@zinc.test",
+            Box::new(ClosureExtractor {
+                detect: Box::new(|_| {
+                    Ok(Some(WebDetectResult {
+                        item_type: "book".to_owned(),
+                        label: None,
+                        priority: 25,
+                        multi_item: false,
+                    }))
+                }),
+                extract: Box::new(|_| {
+                    Err(WebExtractorCallError::Wit {
+                        tag: "internal".to_owned(),
+                        message: Some("selector broke".to_owned()),
+                    })
+                }),
+            }),
+        );
+        host.register_web_extractor_handler(
+            "amazon-extractor@zinc.test",
+            Box::new(ClosureExtractor {
+                detect: Box::new(|_| {
+                    Ok(Some(WebDetectResult {
+                        item_type: "book".to_owned(),
+                        label: Some("Amazon Books".to_owned()),
+                        priority: 60,
+                        multi_item: false,
+                    }))
+                }),
+                extract: Box::new(|_| {
+                    Ok(vec![WebExtractedItem {
+                        item_json: json!({
+                            "itemType": "book",
+                            "title": "Design Patterns",
+                            "ISBN": "9780201633610"
+                        })
+                        .to_string(),
+                        pdf_urls: vec![],
+                        snapshot_title: Some("Amazon Listing".to_owned()),
+                    }])
+                }),
+            }),
+        );
+        host.register_web_extractor_handler(
+            "opac-extractor@zinc.test",
+            Box::new(ClosureExtractor {
+                detect: Box::new(|_| {
+                    Ok(Some(WebDetectResult {
+                        item_type: "multiple".to_owned(),
+                        label: Some("Library OPAC".to_owned()),
+                        priority: 90,
+                        multi_item: true,
+                    }))
+                }),
+                extract: Box::new(|_| {
+                    Ok(vec![
+                        WebExtractedItem {
+                            item_json: json!({ "itemType": "book", "title": "Result A" })
+                                .to_string(),
+                            pdf_urls: vec!["https://opac.example/a.pdf".to_owned()],
+                            snapshot_title: None,
+                        },
+                        WebExtractedItem {
+                            item_json: json!({ "itemType": "book", "title": "Result B" })
+                                .to_string(),
+                            pdf_urls: vec![],
+                            snapshot_title: Some("Result B Snapshot".to_owned()),
+                        },
+                    ])
+                }),
+            }),
+        );
+
+        assert!(host.plugin_has_web_extractor("amazon-extractor@zinc.test"));
+
+        // Amazon URL: failing-extractor (25) fails during extract -> isolated; Amazon (60) succeeds!
+        let best = host.extract_web_best(&input_amazon);
+        assert_eq!(best.errors.len(), 1);
+        assert_eq!(best.errors[0].plugin_id, "failing-extractor@zinc.test");
+        assert!(best.errors[0].message.contains("selector broke"));
+        let outcome = best.outcome.expect("amazon extractor should succeed");
+        assert_eq!(outcome.plugin_id, "amazon-extractor@zinc.test");
+        assert_eq!(outcome.items.len(), 1);
+        assert_eq!(
+            outcome.items[0].parsed_item().unwrap()["title"],
+            "Design Patterns"
+        );
+
+        // Non-Amazon URL: Amazon skipped via url_patterns; failing fails; OPAC returns 2 items!
+        let input_opac = WebExtractInput::new("https://opac.example/search?q=patterns", "<html/>");
+        let opac_best = host.extract_web_best(&input_opac);
+        let opac_outcome = opac_best.outcome.expect("opac extractor should succeed");
+        assert_eq!(opac_outcome.plugin_id, "opac-extractor@zinc.test");
+        assert!(opac_outcome.detect.multi_item);
+        assert_eq!(opac_outcome.items.len(), 2);
+        assert_eq!(opac_outcome.items[0].pdf_urls, vec!["https://opac.example/a.pdf"]);
+
+        // Disabling OPAC removes it from list_web_extractors and extract_web_with_plugin rejects it
+        host.set_enabled("opac-extractor@zinc.test", false).unwrap();
+        assert!(host
+            .extract_web_with_plugin("opac-extractor@zinc.test", &input_opac)
+            .unwrap_err()
+            .message
+            .contains("disabled"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

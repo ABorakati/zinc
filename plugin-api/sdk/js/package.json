@@ -2,6 +2,7 @@
 	"name": "@zinc/plugin-sdk",
 	"version": "0.1.0",
 	"private": true,
+	"license": "MIT OR Apache-2.0",
 	"type": "module",
 	"description": "JS SDK for Zinc WASM plugins (QuickJS guests): TypeScript types generated from the WIT, UI and registration helpers, build script.",
 	"main": "src/index.ts",

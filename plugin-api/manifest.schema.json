@@ -98,7 +98,7 @@
         },
         "world": {
           "description": "Which world the component was built for.",
-          "enum": ["plugin", "plugin-minimal", "plugin-core", "plugin-library", "plugin-extend", "plugin-ui", "plugin-reader", "plugin-dialogs", "plugin-mcp"],
+          "enum": ["plugin", "plugin-minimal", "plugin-core", "plugin-library", "plugin-extend", "plugin-ui", "plugin-reader", "plugin-dialogs", "plugin-mcp", "plugin-extractor"],
           "default": "plugin"
         },
         "language": {
@@ -124,7 +124,7 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^(onStartup|onUiReady|onCommand:[\\w.-]+|onMenu:[\\w.-]+|onItemPaneSection:[\\w.-]+|onColumn:[\\w.-]+|onPreferencePane:[\\w.-]+|onReaderEvent:[\\w.-]+|onUriScheme:[\\w+.-]+|onItemSelected|onLibraryChange)$"
+        "pattern": "^(onStartup|onUiReady|onCommand:[\\w.-]+|onMenu:[\\w.-]+|onItemPaneSection:[\\w.-]+|onColumn:[\\w.-]+|onPreferencePane:[\\w.-]+|onReaderEvent:[\\w.-]+|onUriScheme:[\\w+.-]+|onItemSelected|onLibraryChange|onWebExtract)$"
       },
       "uniqueItems": true,
       "default": ["onStartup"]
@@ -171,6 +171,34 @@
           "maxItems": 64,
           "items": { "$ref": "#/$defs/mcpTool" },
           "uniqueItems": true
+        }
+      }
+    },
+
+    "web_extractor": {
+      "description": "Optional static metadata for a plugin that exports `zinc:plugin/web-extractor@0.1.0` (plugin-api/wit/extract.wit). Lets the host pre-filter URLs before calling `detect` and display the extractor in Settings > Plugins. Exporting `web-extractor` works without this block too (all URLs are passed to `detect`).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "description": "Display label for this extractor. Defaults to the plugin's `name`.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "url_patterns": {
+          "description": "Optional regular expressions matched against the page URL before invoking `web-extractor.detect`. When omitted or empty, all URLs are eligible.",
+          "type": "array",
+          "maxItems": 64,
+          "items": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "uniqueItems": true
+        },
+        "priority": {
+          "description": "Default priority hint (lower runs first, matching Zotero translator priority; 100 is standard for site-specific extractors).",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 100
         }
       }
     },

@@ -18,6 +18,8 @@ use crate::callbacks::{note_events, reader_events as re};
 use crate::callbacks::notifier_handler;
 #[cfg(any(feature = "full", all(feature = "dialogs", feature = "reader"), all(feature = "mcp", not(feature = "extend"))))]
 use crate::callbacks::mcp_handler;
+#[cfg(any(feature = "full", all(feature = "dialogs", feature = "reader"), all(feature = "extractor", not(feature = "library"))))]
+use crate::callbacks::web_extractor;
 #[cfg(any(feature = "ui", all(feature = "dialogs", feature = "reader")))]
 use crate::callbacks::ui_events;
 #[cfg(feature = "library")]
@@ -81,6 +83,19 @@ pub trait Plugin: 'static {
     #[cfg(any(feature = "full", all(feature = "dialogs", feature = "reader"), all(feature = "mcp", not(feature = "extend"))))]
     fn on_mcp_call(tool: String, args: String) -> Res<String> {
         Err(Error::NotFound(format!("no tool named {tool}")))
+    }
+
+    // ---- sandboxed web metadata extraction (the `extractor` feature or the full world) ------------------------------
+    /// Decide whether this plugin can extract bibliographic metadata from `input`. Default: `Ok(None)` (not handled).
+    #[cfg(any(feature = "full", all(feature = "dialogs", feature = "reader"), all(feature = "extractor", not(feature = "library"))))]
+    fn detect_web(input: web_extractor::ExtractInput) -> Res<Option<web_extractor::DetectResult>> {
+        Ok(None)
+    }
+
+    /// Extract one or more bibliographic items from `input`. Default: empty list.
+    #[cfg(any(feature = "full", all(feature = "dialogs", feature = "reader"), all(feature = "extractor", not(feature = "library"))))]
+    fn extract_web(input: web_extractor::ExtractInput) -> Res<Vec<web_extractor::ExtractedItem>> {
+        Ok(Vec::new())
     }
 
     // ---- library change notifications --------------------------------------------------------------------------
@@ -272,6 +287,16 @@ impl<P: Plugin> events::Guest for Glue<P> {
 impl<P: Plugin> mcp_handler::Guest for Glue<P> {
     fn on_mcp_call(tool: String, args: String) -> Res<String> {
         P::on_mcp_call(tool, args)
+    }
+}
+
+#[cfg(any(feature = "full", all(feature = "dialogs", feature = "reader"), all(feature = "extractor", not(feature = "library"))))]
+impl<P: Plugin> web_extractor::Guest for Glue<P> {
+    fn detect(input: web_extractor::ExtractInput) -> Res<Option<web_extractor::DetectResult>> {
+        P::detect_web(input)
+    }
+    fn extract(input: web_extractor::ExtractInput) -> Res<Vec<web_extractor::ExtractedItem>> {
+        P::extract_web(input)
     }
 }
 

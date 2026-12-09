@@ -593,6 +593,7 @@ impl PluginHostRuntime {
         self.set_next_stop_reason(id, LifecycleReason::AddonUninstall);
         let _ = self.stop_plugin(id);
         self.plugins.remove(id);
+        self.web_extractor_handlers.remove(id);
         self.grant_records.remove(id);
         self.runtime_contributions.retain(|c| c.plugin_id != id);
 

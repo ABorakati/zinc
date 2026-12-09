@@ -258,5 +258,17 @@ export const EXPORT_FUNCTIONS: readonly { iface: string; fn: string; ret: string
 		"iface": "mcpHandler",
 		"fn": "onMcpCall",
 		"ret": "Json"
+	},
+	{
+		"iface": "webExtractor",
+		"fn": "detect",
+		"ret": "DetectResult | undefined",
+		"fill": "r:web-extractor/DetectResult"
+	},
+	{
+		"iface": "webExtractor",
+		"fn": "extract",
+		"ret": "Array<ExtractedItem>",
+		"fill": "a:r:web-extractor/ExtractedItem"
 	}
 ];

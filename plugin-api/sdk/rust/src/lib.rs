@@ -29,16 +29,17 @@
 ///
 /// Exactly one world is generated, chosen by the cargo features (highest wins):
 ///
-/// | feature   | world            | adds |
-/// |-----------|------------------|------|
-/// | (none)    | `plugin-core`    | lifecycle, events, app, prefs, l10n, timers, log |
-/// | `library` | `plugin-library` | library, attachments, fulltext, schema, cite, translate, sync-control, data-utils, notifier |
-/// | `mcp`     | `plugin-mcp`     | `library` plus mcp (register tools for AI agents) and the mcp-handler callback; not with `extend` (use `full`) |
-/// | `extend`  | `plugin-extend`  | extend (menus, columns, panes, ...) and the extend-handlers callbacks |
-/// | `dialogs` | `plugin-dialogs` | ui imports (dialogs, toasts, windows, push) without ui-events |
-/// | `ui`      | `plugin-ui`      | ui imports and the ui-events callbacks |
-/// | `reader`  | `plugin-reader`  | annotations, reader, note-editor, reader-events, note-events |
-/// | `full`    | `plugin`         | everything, including net, fs, clipboard, shell, secrets |
+/// | feature     | world              | adds |
+/// |-------------|--------------------|------|
+/// | (none)      | `plugin-core`      | lifecycle, events, app, prefs, l10n, timers, log |
+/// | `extractor` | `plugin-extractor` | `plugin-core` plus web-extractor (`detect` / `extract`); not with `library` (use `full`) |
+/// | `library`   | `plugin-library`   | library, attachments, fulltext, schema, cite, translate, sync-control, data-utils, notifier |
+/// | `mcp`       | `plugin-mcp`       | `library` plus mcp (register tools for AI agents) and the mcp-handler callback; not with `extend` (use `full`) |
+/// | `extend`    | `plugin-extend`    | extend (menus, columns, panes, ...) and the extend-handlers callbacks |
+/// | `dialogs`   | `plugin-dialogs`   | ui imports (dialogs, toasts, windows, push) without ui-events |
+/// | `ui`        | `plugin-ui`        | ui imports and the ui-events callbacks |
+/// | `reader`    | `plugin-reader`    | annotations, reader, note-editor, reader-events, note-events |
+/// | `full`      | `plugin`           | everything, including net, fs, clipboard, shell, secrets, mcp, web-extractor |
 ///
 /// Enabling both `dialogs` (or `ui`) and `reader` automatically selects the full `plugin` world.
 pub mod bindings {
@@ -56,7 +57,9 @@ pub mod bindings {
     pub use self::w_mcp::*;
     #[cfg(all(feature = "library", not(feature = "mcp"), not(feature = "extend"), not(feature = "full")))]
     pub use self::w_library::*;
-    #[cfg(not(feature = "library"))]
+    #[cfg(all(feature = "extractor", not(feature = "library"), not(feature = "full")))]
+    pub use self::w_extractor::*;
+    #[cfg(all(not(feature = "library"), not(feature = "extractor"), not(feature = "full")))]
     pub use self::w_core::*;
 
     macro_rules! world {
@@ -104,11 +107,23 @@ pub mod bindings {
         all(feature = "library", not(feature = "mcp"), not(feature = "extend"), not(feature = "full")),
         "zinc:plugin/plugin-library"
     );
-    world!(w_core, not(feature = "library"), "zinc:plugin/plugin-core");
+    world!(
+        w_extractor,
+        all(feature = "extractor", not(feature = "library"), not(feature = "full")),
+        "zinc:plugin/plugin-extractor"
+    );
+    world!(
+        w_core,
+        all(not(feature = "library"), not(feature = "extractor"), not(feature = "full")),
+        "zinc:plugin/plugin-core"
+    );
 }
 
 #[cfg(all(feature = "mcp", feature = "extend", not(feature = "full"), not(all(feature = "dialogs", feature = "reader"))))]
 compile_error!("feature `mcp` with `extend`, `ui` or `reader`: enable `full` (the `plugin` world is the only one with both)");
+
+#[cfg(all(feature = "extractor", feature = "library", not(feature = "full"), not(all(feature = "dialogs", feature = "reader"))))]
+compile_error!("feature `extractor` with `library`, `mcp`, `extend`, `ui` or `reader`: enable `full` (the `plugin` world is the only one with both)");
 
 pub mod err;
 pub mod json;
@@ -157,6 +172,8 @@ pub mod callbacks {
     pub use crate::bindings::exports::zinc::plugin::net_events;
     #[cfg(any(feature = "full", all(feature = "dialogs", feature = "reader"), all(feature = "mcp", not(feature = "extend"))))]
     pub use crate::bindings::exports::zinc::plugin::mcp_handler;
+    #[cfg(any(feature = "full", all(feature = "dialogs", feature = "reader"), all(feature = "extractor", not(feature = "library"))))]
+    pub use crate::bindings::exports::zinc::plugin::web_extractor;
 }
 
 /// `log::info("...")` and friends. Thin wrapper over `zinc:plugin/log`.
@@ -209,4 +226,6 @@ pub mod prelude {
     pub use crate::ui::{self, DialogOutcome, El};
     #[cfg(feature = "mcp")]
     pub use crate::mcp::{self, Tool};
+    #[cfg(any(feature = "full", all(feature = "dialogs", feature = "reader"), all(feature = "extractor", not(feature = "library"))))]
+    pub use crate::callbacks::web_extractor::{DetectResult, ExtractInput, ExtractedItem};
 }

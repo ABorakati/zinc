@@ -198,3 +198,26 @@ describe("mcp tools", () => {
 		expect(() => definePlugin({ tools: [count], mcpHandler: { onMcpCall: () => "1" } })).toThrow("not both");
 	});
 });
+
+describe("webExtractor", () => {
+	test("definePlugin provides safe no-op defaults for webExtractor and fills returned records", () => {
+		const empty: any = definePlugin({});
+		expect(empty.webExtractor.detect({ url: "https://example.org", html: "<html/>" })).toBeUndefined();
+		expect(empty.webExtractor.extract({ url: "https://example.org", html: "<html/>" })).toEqual([]);
+
+		const custom: any = definePlugin({
+			webExtractor: {
+				detect: () => ({ itemType: "book", priority: 80 }),
+				extract: () => [{ itemJson: '{"itemType":"book","title":"Demo"}' }],
+			} as any,
+		});
+		expect(custom.webExtractor.detect({ url: "https://example.org", html: "<html/>" })).toEqual({
+			itemType: "book",
+			priority: 80,
+			multiItem: false,
+		});
+		expect(custom.webExtractor.extract({ url: "https://example.org", html: "<html/>" })).toEqual([
+			{ itemJson: '{"itemType":"book","title":"Demo"}', pdfUrls: [] },
+		]);
+	});
+});
