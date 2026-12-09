@@ -86,17 +86,17 @@ impl GlobalHotkeySpec {
         if self.ctrl {
             parts.push("Ctrl");
         }
-        if self.alt {
-            parts.push("Alt");
-        }
-        if self.shift {
-            parts.push("Shift");
-        }
         if self.super_key {
             #[cfg(target_os = "macos")]
             parts.push("Cmd");
             #[cfg(not(target_os = "macos"))]
             parts.push("Super");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
         }
         parts.push(&self.key);
         parts.join("+")
