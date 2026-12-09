@@ -1,14 +1,67 @@
-// Zotero Web API item JSON (items.data) -> CSL-JSON, following Zotero's own mapping (Zotero.Utilities.Item.itemToCSLJSON).
+// Bibliographic item JSON -> CSL-JSON conversion.
 import type { ZoteroItemData } from "../api-types";
+import { codePointChar } from "../entity";
 import raw from "../schema-data/schema.json" with { type: "json" };
-import { noteToTitle } from "../zotero-db/mapping";
 import { parseParticles, type ParsedName } from "./name-particles";
 
 export type CslItem = Record<string, unknown> & { id: string; type: string };
 
-// Zotero's own CSL name mapping (zotero-schema "csl.names"): creator type -> CSL name variable. The item type's
-// primary creator type is the CSL "author" when it has no entry of its own.
-const SCHEMA_NAMES = (raw.csl as { names: Record<string, string> }).names;
+// Creator role -> CSL 1.0.2 name variable. An item type's primary creator role maps to "author" when unlisted.
+const SCHEMA_NAMES: Record<string, string> = {
+	author: "author",
+	bookAuthor: "container-author",
+	chair: "chair",
+	castMember: "performer",
+	composer: "composer",
+	contributor: "contributor",
+	creator: "author",
+	director: "director",
+	editor: "editor",
+	executiveProducer: "executive-producer",
+	guest: "guest",
+	host: "host",
+	interviewer: "interviewer",
+	narrator: "narrator",
+	originalCreator: "original-author",
+	organizer: "organizer",
+	podcaster: "host",
+	producer: "producer",
+	recipient: "recipient",
+	reviewedAuthor: "reviewed-author",
+	seriesCreator: "series-creator",
+	seriesEditor: "collection-editor",
+	scriptwriter: "script-writer",
+	translator: "translator",
+};
+
+const HTML_ENTITIES: Record<string, string> = {
+	amp: "&",
+	lt: "<",
+	gt: ">",
+	quot: '"',
+	apos: "'",
+	nbsp: "\u00a0",
+};
+
+function noteToTitle(html: string): string {
+	const MAX = 120;
+	let text = html
+		.trim()
+		.replace(/(<\/(h\d|p|div)+>)/g, "$1\n")
+		.replace(/<br\s*\/?>/g, " ")
+		.replace(/<[^>]*>/g, "")
+		.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, ent: string) => {
+			if (ent[0] === "#") {
+				const code = ent[1]?.toLowerCase() === "x" ? Number.parseInt(ent.slice(2), 16) : Number.parseInt(ent.slice(1), 10);
+				return Number.isFinite(code) ? codePointChar(code) : m;
+			}
+			return HTML_ENTITIES[ent.toLowerCase()] ?? m;
+		});
+	if (/^<[^>\n]+[^/]>\n/.test(html)) text = text.trim();
+	const sliced = text.substring(0, MAX);
+	const nl = sliced.indexOf("\n");
+	return nl > -1 && nl < MAX ? sliced.substring(0, nl) : sliced;
+}
 const PRIMARY_CREATOR = new Map<string, string>();
 // itemType -> (field -> base field), so a value stored in a type-specific field (caseName, codePages, format ...)
 // is found under the base field the CSL mapping is written in terms of

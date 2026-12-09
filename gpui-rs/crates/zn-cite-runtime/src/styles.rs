@@ -76,51 +76,157 @@ impl StyleCatalogEntry {
     }
 }
 
-/// Discover `citeproc_commonjs.js` on disk.
+/// User-supplied vendor directory inside Zinc's data folder (`<data_dir>/vendor`).
+///
+/// Users can optionally drop `citeproc_commonjs.js` here (or in `<exe_dir>/vendor/`, or point
+/// `ZN_CITEPROC_JS` to it) to enable the optional `citeproc-js` citation engine without modifying
+/// the installed application bundle.
+pub fn user_vendor_dir() -> PathBuf {
+    app_data_dir().join("vendor")
+}
+
+/// Human-readable guidance shown when the optional `citeproc-js` runtime is requested but
+/// `citeproc_commonjs.js` is not installed.
+pub fn citeproc_js_install_hint() -> String {
+    let user_path = user_vendor_dir().join("citeproc_commonjs.js");
+    format!(
+        "Optional citeproc-js runtime not found (Zinc uses built-in citeproc-rs by default). \
+         To enable citeproc-js, place citeproc_commonjs.js at {} (or <exe_dir>/vendor/citeproc_commonjs.js), \
+         or set ZN_CITEPROC_JS.",
+        user_path.display()
+    )
+}
+
+/// Platform data directory for Zinc GPUI (parent of optional user-supplied `vendor/`).
+/// `ZN_DATA_DIR` (set and not blank) wins on every platform and is used as-is.
+fn app_data_dir() -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(dir) = zn_base::util::platform_dirs::data_dir_override() {
+            return dir;
+        }
+        let base = zn_base::util::platform_dirs::data_dir(
+            &zn_base::util::platform_dirs::DirInput::default(),
+        );
+        if !base.is_empty() {
+            return PathBuf::from(base).join("zotero-next-gpui");
+        }
+    }
+    app_config_dir()
+}
+
+/// Discover optional `citeproc_commonjs.js` on disk.
 ///
 /// Search order:
-/// 1. `ZN_CITEPROC_JS` environment variable
-/// 2. Packaged app/install vendor directories relative to the executable:
+/// 1. `ZN_CITEPROC_JS` environment variable (`off` / `none` / `0` explicitly disables discovery)
+/// 2. User-supplied vendor directories in Zinc's data/config/library directories:
+///    - `<data_dir>/vendor/citeproc_commonjs.js` (and `vendor/citeproc/citeproc_commonjs.js`)
+///    - `<config_dir>/vendor/citeproc_commonjs.js` (and `vendor/citeproc/citeproc_commonjs.js`)
+///    - `<library_dir>/vendor/citeproc_commonjs.js` (when a library directory is registered)
+/// 3. Packaged app/install vendor directories relative to the executable:
 ///    - `<exe_dir>/../Resources/vendor/` (macOS `.app` bundle)
 ///    - `<exe_dir>/../share/zinc/vendor/` (Linux install prefix)
 ///    - `<exe_dir>/vendor/` (Windows / portable bundle)
-/// 3. Vendored copy `gpui-rs/assets/vendor/citeproc/citeproc_commonjs.js` (via CWD ancestors and `CARGO_MANIFEST_DIR`)
+/// 4. Development checkout `gpui-rs/assets/vendor/citeproc/citeproc_commonjs.js` (via CWD ancestors and `CARGO_MANIFEST_DIR`)
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn discover_citeproc_js() -> Option<PathBuf> {
-    if let Ok(p) = env::var("ZN_CITEPROC_JS") {
-        let candidate = PathBuf::from(p.trim());
-        if candidate.is_file() {
-            return Some(candidate);
+pub fn discover_citeproc_js() -> Option<PathBuf> {
+    let env_override = env::var("ZN_CITEPROC_JS").ok();
+    let mut user_bases = Vec::new();
+    if let Some(override_dir) = zn_base::util::platform_dirs::data_dir_override() {
+        user_bases.push(override_dir.clone());
+        user_bases.push(override_dir.join("zotero-next-gpui"));
+        user_bases.push(override_dir.join("zinc"));
+    }
+    let data_base = zn_base::util::platform_dirs::data_dir(
+        &zn_base::util::platform_dirs::DirInput::default(),
+    );
+    if !data_base.is_empty() {
+        let base = PathBuf::from(&data_base);
+        user_bases.push(base.join("zotero-next-gpui"));
+        user_bases.push(base.join("zinc"));
+    }
+    user_bases.push(app_config_dir());
+    if let Some(lib_styles) = library_styles_dir() {
+        if let Some(lib_dir) = lib_styles.parent() {
+            user_bases.push(lib_dir.to_path_buf());
         }
     }
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let cwd = env::current_dir().ok();
+    let manifest_rel = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/vendor/citeproc/citeproc_commonjs.js");
+    discover_citeproc_js_with(
+        env_override.as_deref(),
+        &user_bases,
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+        Some(manifest_rel.as_path()),
+    )
+}
 
-    if let Ok(exe) = env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            for rel in [
-                "../Resources/vendor/citeproc_commonjs.js",
-                "../Resources/vendor/citeproc/citeproc_commonjs.js",
-                "../share/zinc/vendor/citeproc_commonjs.js",
-                "../share/zinc/vendor/citeproc/citeproc_commonjs.js",
-                "../share/zinc-gpui/vendor/citeproc_commonjs.js",
-                "../share/zinc-gpui/vendor/citeproc/citeproc_commonjs.js",
-                "../lib/zinc-gpui/vendor/citeproc_commonjs.js",
-                "../lib/zinc-gpui/vendor/citeproc/citeproc_commonjs.js",
-                "../lib/zinc/vendor/citeproc_commonjs.js",
-                "../lib/zinc/vendor/citeproc/citeproc_commonjs.js",
-                "../lib/Zinc/vendor/citeproc_commonjs.js",
-                "../lib/Zinc/vendor/citeproc/citeproc_commonjs.js",
-                "vendor/citeproc_commonjs.js",
-                "vendor/citeproc/citeproc_commonjs.js",
-            ] {
-                let candidate = exe_dir.join(rel);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn discover_citeproc_js_with(
+    env_override: Option<&str>,
+    user_bases: &[PathBuf],
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    manifest_rel: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "off" | "none" | "false"
+        ) {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }
 
-    if let Ok(cwd) = env::current_dir() {
+    for base in user_bases {
+        for rel in [
+            "vendor/citeproc_commonjs.js",
+            "vendor/citeproc/citeproc_commonjs.js",
+        ] {
+            let candidate = base.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(exe_dir) = exe_dir {
+        for rel in [
+            "../Resources/vendor/citeproc_commonjs.js",
+            "../Resources/vendor/citeproc/citeproc_commonjs.js",
+            "../share/zinc/vendor/citeproc_commonjs.js",
+            "../share/zinc/vendor/citeproc/citeproc_commonjs.js",
+            "../share/zinc-gpui/vendor/citeproc_commonjs.js",
+            "../share/zinc-gpui/vendor/citeproc/citeproc_commonjs.js",
+            "../lib/zinc-gpui/vendor/citeproc_commonjs.js",
+            "../lib/zinc-gpui/vendor/citeproc/citeproc_commonjs.js",
+            "../lib/zinc/vendor/citeproc_commonjs.js",
+            "../lib/zinc/vendor/citeproc/citeproc_commonjs.js",
+            "../lib/Zinc/vendor/citeproc_commonjs.js",
+            "../lib/Zinc/vendor/citeproc/citeproc_commonjs.js",
+            "vendor/citeproc_commonjs.js",
+            "vendor/citeproc/citeproc_commonjs.js",
+        ] {
+            let candidate = exe_dir.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(cwd) = cwd {
         for ancestor in cwd.ancestors().take(6) {
             let candidate = ancestor.join("gpui-rs/assets/vendor/citeproc/citeproc_commonjs.js");
             if candidate.is_file() {
@@ -129,10 +235,10 @@ pub(crate) fn discover_citeproc_js() -> Option<PathBuf> {
         }
     }
 
-    let manifest_rel = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../assets/vendor/citeproc/citeproc_commonjs.js");
-    if manifest_rel.is_file() {
-        return Some(manifest_rel);
+    if let Some(manifest_rel) = manifest_rel {
+        if manifest_rel.is_file() {
+            return Some(manifest_rel.to_path_buf());
+        }
     }
 
     None

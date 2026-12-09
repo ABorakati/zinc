@@ -1600,3 +1600,309 @@ fn merge_items(items: &mut Vec<Value>, new: &[Value]) {
         }
     }
 }
+
+fn api_str_field<'a>(body: &'a Value, name: &str) -> Option<&'a str> {
+    body.get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn api_session_key(body: &Value, doc_id: &str) -> CiteSessionKey {
+    let format = match api_str_field(body, "format")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("text") => CiteOutputFormat::Text,
+        _ => CiteOutputFormat::Html,
+    };
+    CiteSessionKey::new(
+        doc_id,
+        api_str_field(body, "style").unwrap_or("apa"),
+        api_str_field(body, "locale"),
+        format,
+    )
+}
+
+fn api_engine(rt: &CiteRuntime, body: &Value) -> CiteRuntimeEngine {
+    match api_str_field(body, "engine")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("hayagriva") => CiteRuntimeEngine::Hayagriva,
+        Some("citeproc-rs") | Some("citeproc_rs") => CiteRuntimeEngine::CiteprocRs,
+        Some("citeproc-js") | Some("citeproc_js") | Some("citeproc") => {
+            CiteRuntimeEngine::CiteprocJs
+        }
+        _ => rt.document_engine(),
+    }
+}
+
+fn api_parse_cluster(v: &Value, idx: usize) -> std::result::Result<CiteCluster, String> {
+    match v {
+        Value::Array(ids) => {
+            let ids: Vec<String> = ids
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect();
+            Ok(CiteCluster::from_ids(format!("c{idx}"), &ids))
+        }
+        Value::Object(_) => {
+            let mut c: CiteCluster = serde_json::from_value(v.clone())
+                .map_err(|e| format!("invalid cluster {idx}: {e}"))?;
+            if c.id.is_empty() {
+                c.id = format!("c{idx}");
+            }
+            for item in &mut c.items {
+                if item.locator.as_deref().is_some_and(str::is_empty) {
+                    item.locator = None;
+                }
+                if item.label.as_deref().is_some_and(str::is_empty) {
+                    item.label = None;
+                }
+                if item.prefix.as_deref().is_some_and(str::is_empty) {
+                    item.prefix = None;
+                }
+                if item.suffix.as_deref().is_some_and(str::is_empty) {
+                    item.suffix = None;
+                }
+            }
+            Ok(c)
+        }
+        _ => Err(format!("invalid cluster {idx}")),
+    }
+}
+
+fn api_parse_refs(
+    v: Option<&Value>,
+    name: &str,
+) -> std::result::Result<Vec<ClusterRef>, String> {
+    let Some(v) = v else { return Ok(Vec::new()) };
+    let arr = v
+        .as_array()
+        .ok_or_else(|| format!("{name} must be an array"))?;
+    arr.iter()
+        .map(|e| match e {
+            Value::Array(p) => {
+                let id = p
+                    .first()
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("invalid {name} entry"))?;
+                let ni = p.get(1).and_then(Value::as_u64).unwrap_or(0) as u32;
+                Ok((id.to_owned(), ni))
+            }
+            Value::String(id) => Ok((id.clone(), 0)),
+            _ => Err(format!("invalid {name} entry")),
+        })
+        .collect()
+}
+
+fn api_update_json(u: &CiteSessionUpdate) -> Value {
+    let mut v = serde_json::to_value(u).unwrap_or_else(|_| json!({}));
+    if let Some(m) = v.as_object_mut() {
+        let engine = match u.engine_used {
+            CiteRuntimeEngine::CiteprocJs => "citeproc-js",
+            CiteRuntimeEngine::Hayagriva => "hayagriva",
+            CiteRuntimeEngine::CiteprocRs => "citeproc-rs",
+        };
+        m.insert("engine".to_owned(), Value::String(engine.to_owned()));
+    }
+    v
+}
+
+fn api_session_err(err: &anyhow::Error) -> (u16, Value) {
+    match session_error_kind(err) {
+        Some(CiteSessionErrorKind::Missing) => (
+            409,
+            json!({ "error": "no citation session for this document", "code": "session-missing" }),
+        ),
+        Some(CiteSessionErrorKind::Stale) => (
+            409,
+            json!({ "error": format!("{err:#}"), "code": "session-stale" }),
+        ),
+        Some(CiteSessionErrorKind::Bad) => (400, json!({ "error": format!("{err:#}") })),
+        None => (422, json!({ "error": format!("{err:#}") })),
+    }
+}
+
+impl CiteRuntime {
+    /// Handle one JSON request in the `/api/cite/document/*` wire format (`""`, `"update"`,
+    /// `"remove"`, `"items"`, `"bibliography"`, `"style"`, `"close"`), returning `(http_status,
+    /// response_json)`. Used by the browser/WASM Word sidebar demo and tests without requiring an
+    /// HTTP server or `citeproc-js`.
+    pub fn dispatch_document_api_json(&self, action: &str, body_json: &str) -> (u16, String) {
+        let (status, val) = self.dispatch_document_api_value(action, body_json);
+        (
+            status,
+            serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned()),
+        )
+    }
+
+    fn dispatch_document_api_value(&self, action: &str, body_json: &str) -> (u16, Value) {
+        let body: Value = match serde_json::from_str(body_json) {
+            Ok(Value::Object(m)) => Value::Object(m),
+            Ok(_) => return (400, json!({ "error": "request body must be a JSON object" })),
+            Err(e) => return (400, json!({ "error": format!("invalid JSON body: {e}") })),
+        };
+
+        let want_bib = |default: bool| {
+            body.get("wantBibliography")
+                .and_then(Value::as_bool)
+                .unwrap_or(default)
+        };
+        let items_of = || -> Vec<Value> {
+            body.get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+
+        match action {
+            "style" => {
+                let id = api_str_field(&body, "style").unwrap_or("apa");
+                match self.style_summary(id, api_str_field(&body, "locale")) {
+                    Ok(s) => (200, serde_json::to_value(s).unwrap_or_else(|_| json!({}))),
+                    Err(e) => (
+                        404,
+                        json!({ "error": format!("{e:#}"), "code": "unknown-style" }),
+                    ),
+                }
+            }
+            "" => {
+                let clusters: std::result::Result<Vec<CiteCluster>, String> = body
+                    .get("clusters")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .enumerate()
+                            .map(|(i, c)| api_parse_cluster(c, i))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| Ok(Vec::new()));
+                let clusters = match clusters {
+                    Ok(c) => c,
+                    Err(e) => return (400, json!({ "error": e })),
+                };
+                let uncited: Vec<String> = body
+                    .get("uncited")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let items = items_of();
+                let doc = api_str_field(&body, "docId");
+                let key = api_session_key(&body, doc.unwrap_or(""));
+                let engine = api_engine(self, &body);
+                let want = want_bib(true);
+                let res = match doc {
+                    Some(_) => self.session_open(&key, engine, &items, &clusters, &uncited, want),
+                    None => {
+                        self.format_document_once(&key, engine, &items, &clusters, &uncited, want)
+                    }
+                };
+                match res {
+                    Ok(u) => {
+                        let mut v = api_update_json(&u);
+                        if let Some(m) = v.as_object_mut() {
+                            m.insert("session".to_owned(), Value::Bool(doc.is_some()));
+                        }
+                        (200, v)
+                    }
+                    Err(e) => api_session_err(&e),
+                }
+            }
+            "update" => {
+                let Some(doc) = api_str_field(&body, "docId") else {
+                    return (400, json!({ "error": "docId is required" }));
+                };
+                let Some(raw_cluster) = body.get("cluster") else {
+                    return (400, json!({ "error": "cluster is required" }));
+                };
+                let cluster = match api_parse_cluster(raw_cluster, 0) {
+                    Ok(c) => c,
+                    Err(e) => return (400, json!({ "error": e })),
+                };
+                let pre = match api_parse_refs(body.get("pre"), "pre") {
+                    Ok(v) => v,
+                    Err(e) => return (400, json!({ "error": e })),
+                };
+                let post = match api_parse_refs(body.get("post"), "post") {
+                    Ok(v) => v,
+                    Err(e) => return (400, json!({ "error": e })),
+                };
+                let key = api_session_key(&body, doc);
+                match self.session_update_citation(
+                    &key,
+                    &cluster,
+                    &pre,
+                    &post,
+                    &items_of(),
+                    want_bib(false),
+                ) {
+                    Ok(u) => (200, api_update_json(&u)),
+                    Err(e) => api_session_err(&e),
+                }
+            }
+            "remove" => {
+                let Some(doc) = api_str_field(&body, "docId") else {
+                    return (400, json!({ "error": "docId is required" }));
+                };
+                let ids: Vec<String> = body
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let order = match body.get("order") {
+                    Some(v) if !v.is_null() => match api_parse_refs(Some(v), "order") {
+                        Ok(o) => Some(o),
+                        Err(e) => return (400, json!({ "error": e })),
+                    },
+                    _ => None,
+                };
+                let key = api_session_key(&body, doc);
+                match self.session_remove_citations(&key, &ids, order.as_deref(), want_bib(false)) {
+                    Ok(u) => (200, api_update_json(&u)),
+                    Err(e) => api_session_err(&e),
+                }
+            }
+            "items" => {
+                let Some(doc) = api_str_field(&body, "docId") else {
+                    return (400, json!({ "error": "docId is required" }));
+                };
+                let key = api_session_key(&body, doc);
+                match self.session_update_items(&key, &items_of(), want_bib(false)) {
+                    Ok(u) => (200, api_update_json(&u)),
+                    Err(e) => api_session_err(&e),
+                }
+            }
+            "bibliography" => {
+                let Some(doc) = api_str_field(&body, "docId") else {
+                    return (400, json!({ "error": "docId is required" }));
+                };
+                let key = api_session_key(&body, doc);
+                match (
+                    self.session_bibliography(&key),
+                    self.session_bibliography_detail(&key),
+                ) {
+                    (Ok(b), Ok(d)) => (200, json!({ "bibliography": b, "bibliographyDetail": d })),
+                    (Err(e), _) | (_, Err(e)) => api_session_err(&e),
+                }
+            }
+            "close" => {
+                let Some(doc) = api_str_field(&body, "docId") else {
+                    return (400, json!({ "error": "docId is required" }));
+                };
+                let key = api_session_key(&body, doc);
+                (200, json!({ "closed": self.session_close(&key) }))
+            }
+            _ => (404, json!({ "error": "not found" })),
+        }
+    }
+}

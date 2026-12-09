@@ -314,8 +314,16 @@ async function zoteroReference(
 	cslItems: Map<string, any>,
 	clusters: { citationID: string; noteIndex: number; items: any[] }[],
 ): Promise<{ citations: Map<string, Run[]>; bibliography: Run[][]; trailing: string[]; params: Record<string, unknown> | null }> {
-	// citeproc-js, as the sidebar itself depends on it (word/sidebar/package.json)
-	const mod = await import(join(import.meta.dir, "..", "node_modules", "citeproc", "citeproc_commonjs.js"));
+	// Reference citeproc-js oracle (optional; set ZN_CITEPROC_JS or keep a local copy)
+	const candidates = [
+		process.env.ZN_CITEPROC_JS,
+		join(ROOT, "gpui-rs", "assets", "vendor", "citeproc", "citeproc_commonjs.js"),
+		join(ROOT, "core", "node_modules", "citeproc", "citeproc_commonjs.js"),
+	].filter((p): p is string => !!p && existsSync(p));
+	if (!candidates.length) {
+		throw new Error("citeproc_commonjs.js not found; set ZN_CITEPROC_JS to run word-e2e-identical reference comparison");
+	}
+	const mod = await import(candidates[0]!);
 	const CSL = mod.default ?? mod;
 	// the locale the style asks for (citeproc-js uses a style's default-locale over the requested one), as Zotero has them all
 	const sys = {

@@ -96,17 +96,11 @@ jobs:
       - name: Verify pinned wasm-bindgen-cli
         run: test "$(wasm-bindgen --version)" = "wasm-bindgen $WASM_BINDGEN_VERSION"
 
-      # citeproc-js formats citations in the desktop tests and is bundled into the browser build; fetch only
-      # citeproc_commonjs.js (the version core/package.json pins), as the package job does.
-      - name: Fetch citeproc_commonjs.js
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/citeproc"
-          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C "$RUNNER_TEMP/citeproc" --strip-components=1 package/citeproc_commonjs.js
-          echo "ZN_CITEPROC_JS=$RUNNER_TEMP/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
-
       - name: Build pure-Rust zn-gpui-web WebAssembly app
         run: bash gpui-rs/scripts/build-wasm-app.sh --release
+
+      - name: Build pure-Rust citeproc-rs WASM module for Word demo
+        run: cargo rustc --manifest-path gpui-rs/Cargo.toml --target-dir gpui-rs/target -p zn-cite-runtime --lib --target wasm32-unknown-unknown --release --locked --crate-type cdylib
 
       - name: Upload the browser build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -124,13 +118,12 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
-          key: bun-website-${{ runner.os }}-${{ hashFiles('core/bun.lock', 'word/shared/bun.lock', 'word/sidebar/bun.lock', 'website/bun.lock') }}
+          key: bun-website-${{ runner.os }}-${{ hashFiles('word/shared/bun.lock', 'word/sidebar/bun.lock', 'website/bun.lock') }}
           restore-keys: bun-website-${{ runner.os }}-
 
-      # core + word/sidebar: needed by the website's live Word sidebar demo (citeproc)
-      - name: Install core, word/sidebar and website
+      # word/shared + word/sidebar + website: live Word sidebar demo formats with citeproc-rs WASM (zero citeproc-js npm dep)
+      - name: Install word/shared, word/sidebar and website
         run: |
-          (cd core && bun install --frozen-lockfile)
           (cd word/shared && bun install --frozen-lockfile)
           (cd word/sidebar && bun install --frozen-lockfile)
           (cd website && bun install --frozen-lockfile)

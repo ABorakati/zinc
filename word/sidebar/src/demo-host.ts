@@ -167,8 +167,12 @@ const host = createMockHost({
 	body: DEMO_BODY,
 	styleXml: demoStyleXml,
 	localeXml: demoLocaleXml,
-	// no Zinc behind a web page: an in-page stand-in for its citation API formats the demo's citations
-	cite: createLocalCite({ styleXml: demoStyleXml, localeXml: demoLocaleXml }),
+	// no Zinc behind a web page: an in-page citeproc-rs WASM stand-in for Zinc's citation API formats the demo's citations
+	cite: createLocalCite({
+		styleXml: demoStyleXml,
+		localeXml: demoLocaleXml,
+		wasmUrl: "citeproc-rs/zn_cite_runtime.wasm",
+	}),
 });
 
 // the caret in the pretend document: the end of the first sentence until the visitor clicks elsewhere

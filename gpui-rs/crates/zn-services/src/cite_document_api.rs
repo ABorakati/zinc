@@ -441,7 +441,11 @@ mod tests {
     fn document_sessions_over_the_api() {
         let db = library();
         let rt = CiteRuntime::new();
-        for engine in ["citeproc-js", "hayagriva"] {
+        let mut engines = vec!["citeproc-rs", "hayagriva"];
+        if zn_cite_runtime::discover_citeproc_js().is_some() {
+            engines.push("citeproc-js");
+        }
+        for engine in engines {
             let base = json!({ "docId": format!("doc-{engine}"), "style": "apa", "format": "text", "engine": engine });
             let with = |extra: Value| {
                 let mut v = base.clone();

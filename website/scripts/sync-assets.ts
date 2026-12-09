@@ -27,7 +27,8 @@ for (const dir of [join(repo, "gpui-rs", "assets"), join(repo, "app", "assets")]
 	if (copied) break;
 }
 // The live Word sidebar demo (pages/demo.astro): the sidebar's own code with the demo host (word/sidebar/src/demo.ts), its
-// stylesheet, an index.html that loads demo.js, and the styles and locales in word-demo/.
+// stylesheet, an index.html that loads demo.js, the styles and locales in word-demo/, and the pure-Rust citeproc-rs
+// WebAssembly module (zn_cite_runtime.wasm).
 {
 	const side = join(repo, "word", "sidebar");
 	const demo = join(site, "public", "word-demo");
@@ -50,6 +51,46 @@ for (const dir of [join(repo, "gpui-rs", "assets"), join(repo, "app", "assets")]
 	writeFileSync(join(demo, "index.html"), html);
 	cpSync(join(site, "word-demo", "styles"), join(demo, "styles"), { recursive: true });
 	cpSync(join(site, "word-demo", "locales"), join(demo, "locales"), { recursive: true });
+
+	const wasmCandidates = [
+		process.env.ZN_CITE_WASM,
+		join(repo, "gpui-rs", "target", "wasm32-unknown-unknown", "release", "zn_cite_runtime.wasm"),
+		join(repo, "gpui-rs", "target", "wasm32-unknown-unknown", "debug", "zn_cite_runtime.wasm"),
+		join(site, "word-demo", "citeproc-rs", "zn_cite_runtime.wasm"),
+	].filter((p): p is string => !!p);
+	let citeWasm = wasmCandidates.find((p) => existsSync(p));
+	if (!citeWasm) {
+		console.log("[docs] building citeproc-rs WASM (zn_cite_runtime.wasm) for word-demo...");
+		const built = Bun.spawnSync(
+			[
+				"cargo",
+				"rustc",
+				"--manifest-path",
+				join(repo, "gpui-rs", "Cargo.toml"),
+				"--target-dir",
+				join(repo, "gpui-rs", "target"),
+				"-p",
+				"zn-cite-runtime",
+				"--lib",
+				"--target",
+				"wasm32-unknown-unknown",
+				"--release",
+				"--crate-type",
+				"cdylib",
+			],
+			{ cwd: repo, stdio: ["ignore", "inherit", "inherit"] },
+		);
+		if (built.exitCode !== 0) {
+			throw new Error(
+				"word demo: failed to build zn_cite_runtime.wasm (install wasm32-unknown-unknown target or set ZN_CITE_WASM)",
+			);
+		}
+		citeWasm = join(repo, "gpui-rs", "target", "wasm32-unknown-unknown", "release", "zn_cite_runtime.wasm");
+	}
+	const citeWasmDir = join(demo, "citeproc-rs");
+	mkdirSync(citeWasmDir, { recursive: true });
+	cpSync(citeWasm, join(citeWasmDir, "zn_cite_runtime.wasm"));
+	console.log(`[docs] staged citeproc-rs WASM for word-demo from ${citeWasm}`);
 }
 // The app demo (pages/demo.astro, "The app"): the pure-Rust GPUI WebAssembly app built into gpui-rs/dist/web/ by
 // gpui-rs/scripts/build-wasm-app.{ps1,sh}. Skipped with a note when not built yet, or when ZN_SKIP_APP_DEMO=1.

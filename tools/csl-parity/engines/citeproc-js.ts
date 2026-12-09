@@ -1,11 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
-// citeproc-js ships untyped CommonJS; the zotero-next core already depends on it.
-// @ts-ignore
-import CSL from "../../../core/node_modules/citeproc/citeproc_commonjs.js";
 import { CACHE_DIR, type Cluster, type Engine, type Job, type Result } from "../types";
 
-const CSL_ANY = CSL as any;
+const require = createRequire(import.meta.url);
+const citeprocJsPath = process.env.ZN_CITEPROC_JS;
+if (!citeprocJsPath || !existsSync(citeprocJsPath)) {
+	throw new Error("tools/csl-parity citeproc-js reference engine requires ZN_CITEPROC_JS pointing to citeproc_commonjs.js");
+}
+const CSL_ANY = require(citeprocJsPath) as any;
 const WORD_DEMO_LOCALES = "C:/Users/<user>/zotero-next/website/word-demo/locales";
 const CLUSTER_ITEM_KEYS = ["locator", "label", "prefix", "suffix", "suppress-author", "author-only"] as const;
 
