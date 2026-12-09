@@ -241,15 +241,15 @@ Zinc now needs **194 MB** of memory of its own, a quarter of the 791 MB its earl
 | Read Aloud | ✅ | ❌ | Zotero 10: text-to-speech with local voices; its online voices need a Zotero login. |
 | Notes | ✅ | ✅ | Rich editor, child and standalone notes. |
 | Attachments and notes under items in the list | ✅ | ✅ | A twisty opens child rows, in Cards and in the Classic table. |
-| Snapshots and EPUB | ✅ | ✅ | Opened in web tabs. |
+| Snapshots and EPUB | ✅ | ✅ | Pure-Rust EPUB 2/3 and web-snapshot reader (`zn-epub`), shared across Desktop and the browser extension. |
 | Sync with zotero.org | ✅ | ⚠️ | Items, collections, tags, notes, annotations and files. Your own library and your group libraries (read-only groups never upload). |
 | Sync through a local Zotero | n/a | ✅ | Reads and writes the Zotero data folder. |
 | Word plugin | ✅ | ✅ | Word only, with a sidebar. Same field format as Zotero's plugin, so a document goes back and forth between them. |
 | LibreOffice plugin | ✅ | ✅ | Works cross-platform with the official LibreOffice Zotero extension and WordCraft over Zotero's standard port 23116, using Zinc's native Add Citation and Document Preferences dialogs. |
 | Google Docs | ✅ | ⚠️ | Zotero Connector integration routes are served on port 23119 with Google Docs origins allowed; end-to-end Google Docs testing is still limited. |
-| Browser connector | ✅ | ✅ | Works cross-platform with the official Zotero Connector on port 23119 (including with the window closed via background daemon / system tray), or on Windows with the native-messaging fork, which also opens your library in a browser tab. |
-| Translators, import and export | ✅ | ✅ | Zotero's own translators, plus faster built-in importers for common formats. |
-| Citation styles | ✅ | ✅ | Any CSL style, in the desktop app and the browser edition. The default engine, citeproc-rs, matched Zotero on all 84 citations and reference lists checked in Word (six styles). Across all 2,867 official styles, 97.8% of test citations and reference lists match Zotero's formatter exactly, and the rest are known mistakes in Zotero's formatter that citeproc-rs does not copy. Zotero's own citeproc-js is a choice in Settings. |
+| Browser connector | ✅ | ✅ | Zinc's own clean-room MV3 extension (`extension/`, MIT OR Apache-2.0, with Desktop HTTP, Native Messaging, and embedded browser WASM library) plus cross-platform support for the official Zotero Connector on port 23119 (including with the window closed via background daemon / system tray). |
+| Translators, import and export | ✅ | ✅ | Built-in pure-Rust HTML metadata extractor + identifier enrichment, sandboxed WASM web-extractor plugins, built-in importers/exporters, and optional one-click sync for Zotero's community translators in Settings > Plugins. |
+| Citation styles | ✅ | ✅ | Any CSL style, in the desktop app, Word, and browser WASM. The default engine, citeproc-rs, matched Zotero on all 84 citations and reference lists checked in Word (six styles). Across all 2,867 official styles, 97.8% of test citations and reference lists match Zotero's formatter exactly, and the rest are known mistakes in Zotero's formatter that citeproc-rs does not copy. Optional user-supplied citeproc-js is supported in Settings > Cite. |
 | Drag citations into other apps | ✅ | ✅ | Drop items on Word, a browser or an email to insert the Quick Copy text; Shift gives a citation instead of a bibliography entry. Windows only in Zinc. |
 | Institutional access for PDFs | ✅ | ✅ | Zotero 10 uses library proxy settings. Zinc adds a sign-in window for OpenAthens, Shibboleth and library proxies, and keeps the session between runs. |
 | Better BibTeX | ⚠️ | ✅ | In Zotero it is a third-party plugin. Zotero 10 has a Citation Key field, but no key formulas, pinned keys or auto-export were found in its own files. Built in here: keys, exports, auto-export, endpoints. |

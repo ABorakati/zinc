@@ -54,6 +54,14 @@ A plugin can offer tools to AI agents through Zinc's [MCP server](mcp.md#tools-f
 
 With MCP exposure enabled, an agent connected to Zinc's loopback `/mcp` endpoint can invoke the plugin's tools within the plugin's granted permissions. Turn it on only for plugins you trust; disabling or uninstalling the plugin removes its tools immediately.
 
+## Web extractors and optional Zotero translators
+
+Under **Settings > Plugins > Web Extractors & Site Translators**, you can manage both sandboxed WASM site extractors and optional user-synced Zotero translators:
+
+- **WASM web extractors (`zinc:plugin/web-extractor@0.1.0`)**: Lightweight, data-only `.znplugin` components targeting the `plugin-extractor` world. They receive a page's URL and HTML, return Zotero-compatible item JSON and candidate PDF URLs, require **zero** filesystem/network/library permissions, and run inside Wasmtime with strict timeouts and trap isolation. See the sample MIT/Apache extractor in [`plugin-api/samples/youtube-extractor/`](https://github.com/ABorakati/zinc/tree/main/plugin-api/samples/youtube-extractor).
+- **Optional Zotero site translators (AGPL-3.0, not bundled)**: Zinc is dual-licensed `MIT OR Apache-2.0` and does not bundle Zotero's translators. For bespoke websites that publish no standard scholarly metadata (such as retail book stores, museum archives, legal portals, and library OPACs), click **Download Zotero Translators** (or **Update Translators**) to fetch the latest upstream `zotero/translators` archive directly into your local data folder (`<data_dir>/translators`), **Open Folder** to inspect or add custom `.js` files, or **Remove** to delete the synced copy at any time.
+- **Prefer installed Zotero site translators**: Off by default (Zinc's fast built-in Rust extractor handles scholarly pages first and uses installed Zotero translators on sparse/bespoke pages). Turn it **on** to let installed site translators take precedence over built-in HTML extraction for maximum Zotero item-type parity, while still sitting behind dedicated WASM web-extractor plugins and falling back cleanly to Rust if a translator declines.
+
 ## Where plugins live
 
 Installed plugins, their preferences, permission grants and AOT compilation caches live inside Zinc's per-OS application data directory:

@@ -154,7 +154,7 @@ Formatting mode, Quick Copy and citation style defaults. Changes save immediatel
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
-| Formatting mode | Which formatter writes your citations and reference lists, as three cards. **Recommended** (citeproc-rs, badge Default) is fast and gives the same result as Zotero for almost every style. **Zotero's formatter** (citeproc-js, badge Slower) is the formatter Zotero itself uses, so it gives Zotero's result for every style, but it is slower and uses more memory. **Quick preview** (Hayagriva, badge Basic) is the fastest but handles fewer style details. **How do these differ?** opens a longer description. Word, the browser connector and the MCP formatting tools use this choice too. With Quick preview, documents (Word, the browser connector and `format_document`) use Recommended, so they still match Zotero's. See [Formatting mode](citations.md#formatting-mode). | **Recommended** |
+| Formatting mode | Which formatter writes your citations and reference lists, as three cards. **Recommended** (citeproc-rs, badge Default) is built into Zinc in Rust, fast, and gives the same result as Zotero for almost every style across Desktop, Word, and browser WASM. **Zotero's formatter** (citeproc-js, optional) is supported when you supply `citeproc_commonjs.js` in `<data_dir>/vendor/` or via `ZN_CITEPROC_JS` (not bundled in Zinc's MIT OR Apache-2.0 release). **Quick preview** (Hayagriva, badge Basic) is the fastest but handles fewer style details. **How do these differ?** opens a longer description. Word, the browser connector and the MCP formatting tools use this choice too. With Quick preview, documents (Word, the browser connector and `format_document`) use Recommended, so they still match Zotero's. See [Formatting mode](citations.md#formatting-mode). | **Recommended** |
 | Quick Copy style | Citation style for Copy Citation (Ctrl+Shift+A) and Copy Bibliography (Ctrl+Shift+C). **Browse all styles...** opens the full style picker. | **Vancouver**; other installed styles are listed |
 | Language | Locale for citations. Empty uses the style's own. | **Style default**, English (US), English (UK), and others (Deutsch, Francais, Espanol, Italiano, Nederlands, Portugues (Brasil), Svenska, Polski, Russian, Chinese (Simplified), Japanese) |
 | Quick Copy output | Preselected in the Create Bibliography dialog. | **Bibliography**, Citations |
@@ -279,12 +279,14 @@ Settings under System > Updates. See [Updates](updates.md). Auto-updates work on
 
 ## Plugins
 
-Plugins are experimental and off by default: turn them on with [Experimental](#experimental) > Enable plugins. See [Plugins](plugins.md).
+Install and manage sandboxed WebAssembly plugins (`zinc:plugin@0.1.0`), WASM web extractors, and optional Zotero site translators. See [Plugins](plugins.md).
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
-| Install a plugin (button: **Install from file...**) | Installs or updates a plugin from a `.zplugin` file, after showing the permissions it asks for. Available while plugins are running. | |
-| *each plugin* | Its name, version and status (running, off, failed, ...), a switch to turn it on or off, and **Remove** (asks first; deletes the plugin with its settings and data). **Review permissions...** appears when an update waits for your approval. | On after install |
-| Offer *plugin*'s tools to AI agents | Shown under a plugin that asks to offer tools to AI agents. Lets agents connected to Zinc's MCP server (HTTP, while Zinc runs) call the plugin's tools, with the number it declares. They can do whatever the plugin is allowed to do. See [MCP for AI agents](mcp.md#tools-from-plugins). | Off |
+| Plugin security (**Install Plugin…**, **Manage Plugins…**) | Shows Wasmtime sandbox status, installs a `.znplugin` / `.zplugin` / `.zip` package or folder, or opens the Plugin Manager modal. | Sandbox active |
+| Installed plugins (*each plugin*) | Shows the plugin's name, version, verification badge, description and permissions, with an enable/disable switch, two-step **Uninstall**, and (where declared) an **Offer tools to AI agents** MCP toggle. | Enabled after install |
+| WASM web extractors (**Install Extractor Plugin…**) | Displays the active URL capture priority order and lists every installed `.znplugin` implementing `zinc:plugin/web-extractor@0.1.0` with its priority, URL rule count and active status. | None installed |
+| Optional Zotero site translators (**Download / Update Translators**, **Open Folder**, **Remove**) | Downloads or refreshes upstream `zotero/translators` (AGPL-3.0, unbundled) into `<data_dir>/translators` and hot-reloads the catalog without restarting Zinc; shows installed count, commit SHA and last sync date. | Not installed |
+| Prefer installed Zotero site translators over built-in HTML extractor | When off, Zinc's built-in pure-Rust HTML extractor handles scholarly pages first and uses installed Zotero translators on sparse/bespoke sites. Turn on to let installed site translators run before built-in extraction (still behind dedicated WASM extractors, falling back to Rust if a translator declines). | Off |
 
 A plugin with a settings pane of its own appears as its own section after Plugins.

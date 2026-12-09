@@ -23,11 +23,11 @@ Totals are tallied by script from the status column of each report's parity tabl
 
 - [`plugin-api/manifest.schema.json`](https://github.com/ABorakati/zinc/blob/main/plugin-api/manifest.schema.json): JSON Schema for the `manifest.json` at the root of a plugin package. `$defs.capability` lists all 36 permission ids with risk tiers (`x-risk`).
 - [`plugin-api/ui-schema/ui-tree.schema.json`](https://github.com/ABorakati/zinc/blob/main/plugin-api/ui-schema/ui-tree.schema.json): the nested JSON form of a UI tree.
-- [`plugin-api/wit/world.wit`](https://github.com/ABorakati/zinc/blob/main/plugin-api/wit/world.wit): world `plugin` (every interface) and `plugin-minimal` (app, prefs, l10n, log, timers, extend, ui; no `fs`, `clipboard`, `shell`, `reader`).
+- [`plugin-api/wit/world.wit`](https://github.com/ABorakati/zinc/blob/main/plugin-api/wit/world.wit): world `plugin` (every interface, including `web-extractor`), `plugin-minimal` (app, prefs, l10n, log, timers, extend, ui; no `fs`, `clipboard`, `shell`, `reader`), and `plugin-extractor` (minimal data-only `plugin-core` + `export web-extractor`, requiring zero data/network capabilities).
 
 ## The WIT package
 
-One package, `zinc:plugin@0.1.0`, spread over seven files.
+One package, `zinc:plugin@0.1.0`, spread over eight files.
 
 | Interface | File | Direction | Purpose |
 |---|---|---|---|
@@ -48,6 +48,7 @@ One package, `zinc:plugin@0.1.0`, spread over seven files.
 | `ui-events` | ui.wit | plugin exports | Mount, update, the one event entry point `on-event`, row ranges, suggestions |
 | `annotations`, `reader`, `note-editor` | reader.wit | host imports | Annotations, readers, note editor |
 | `reader-events`, `note-events` | reader.wit | plugin exports | Reader and note editor callbacks |
+| `web-extractor` | extract.wit | plugin exports | Data-only web metadata detection and extraction (`detect`, `extract`); sample in `plugin-api/samples/youtube-extractor/` |
 
 Check the whole package from the worktree root:
 

@@ -28,7 +28,7 @@ const groups = [
 		const id = slug(s.title);
 		const items = bullets(s.body);
 		if (id === "around-the-app" && !items.some((b) => /plugin|webassembly/i.test(b))) {
-			items.push("**Plugins in a sandbox.** Install, switch off and remove plugins in Settings. Each runs in its own sandbox and can only do what you allowed.");
+			items.push("**Sandboxed WASM plugins & site extractors.** Install, toggle and remove WebAssembly plugins and data-only site extractors in Settings > Plugins, or sync optional Zotero translators on demand.");
 		}
 		return { title: s.title, id, lead: leadOf(s.body), items, more: MORE[id] ? `${base}${MORE[id]}` : "" };
 	}),
@@ -42,7 +42,7 @@ const groups = [
 			"**Cancel or remove.** Cancel stops a save in progress. Remove sends what you just saved to the Trash, where you can still restore it.",
 			"**Open it where you want.** Open PDF shows the saved file in the app's reader, Open in Zinc selects the item in the app (starting it if needed), and Open library opens your library in the browser.",
 			"**Your library in a browser tab.** Right-click the button and choose Open Zinc library. It is the same app, running in the browser, where you can edit your library and read PDFs.",
-			"It saves with Zotero's own translators, in Chrome and Edge. The official Zotero Connector also works while the app is open.",
+			"A clean-room Manifest V3 extension (MIT OR Apache-2.0) for Chrome, Edge and Firefox that saves pages via Desktop HTTP, Native Messaging (works with the app closed), or an embedded browser WASM library — with a built-in EPUB and web-snapshot reader. The official Zotero Connector also works unchanged on port 23119.",
 		],
 		aside: { light: "connector-popup-light.png", dark: "connector-popup-dark.png", w: 720, h: 762, alt: "The save popup: the saved article and its PDF, the collection, and Open PDF, Open in Zinc and Open library" },
 	},

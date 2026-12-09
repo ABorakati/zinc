@@ -1,96 +1,64 @@
-# Translators
+# Web Extractors & Optional Zotero Translators
 
-Zinc runs Zotero's own translators, the ones Zotero and translation-server use, without a browser. They power "Add from URL", the import formats the app does not read natively, and the export formats. This page describes the runtime in `core/src/translate/` and the vendored Zotero code it runs.
+Zinc resolves web pages and bibliographic formats through a clean-room, pure-Rust extraction pipeline (`MIT OR Apache-2.0`), with first-class support for sandboxed WebAssembly site-extractor plugins (`zinc:plugin/web-extractor@0.1.0`) and **optional, unbundled** Zotero JavaScript translators executed in an embedded QuickJS-NG sandbox (`zn-wasm-runtime`).
 
-## What it does
+## Unified URL capture pipeline
 
-- Add from URL: `POST /api/translate/web {url}` fetches the page, runs the matching web translator (`detectWeb` then `doWeb`), falls back to Embedded Metadata, then to a plain webpage item. A page with several items answers `{choices}`; `POST /api/translate/web/select {session, keys}` saves the chosen ones.
-- Import: `POST /api/translate/import {text | path}`. Formats that `core/src/io` reads itself (RIS, BibTeX, CSL JSON, EndNote XML, PubMed nbib, Zotero RDF, MODS) go through the native importers first. Anything else, or a native detection that finds nothing, goes through Zotero's import translators (`detectImport`, `doImport`).
-- Export: `GET /api/translate/export-formats`, `POST /api/translate/export {translatorID, keys | collectionKey}` for every export translator. The natively exported formats are hidden from the list unless `?all=1`.
-- `GET /api/translate/status` reports which translators folder is in use and how many translators of each type loaded.
+When a user adds a URL (via **Add from URL…**, pasting a URL into the item list, or `POST /api/add/url`), `gpui-rs/crates/zn-ui-state/src/backend/add_identifier.rs` dispatches through one priority-sorted, error-isolated [`WebExtractorRegistry`](https://github.com/ABorakati/zinc/blob/main/gpui-rs/crates/zn-wasm-runtime/src/web_extractor.rs):
 
-Items are saved with `saveTranslatedItem` in `core/src/connector/items.ts`, so automatic tags, notes, link attachments and collections behave like connector saves. PDFs that a translator lists are downloaded and stored as imported files. The routes are summarised in [HTTP API](http-api.md).
+1. **Installed `.znplugin` WASM web-extractor plugins** (default priority `< 500`, e.g. `50` or `100`): data-only components implementing `zinc:plugin/web-extractor@0.1.0` (`plugin-extractor` world in `plugin-api/wit/extract.wit`). Traps, timeouts, and empty results are isolated per plugin.
+2. **Built-in pure-Rust HTML metadata extractor + identifier enrichment** (priority `500` when structured/scholarly, `1500` as generic `webpage` fallback): `zn-connector::additems::{html_meta, sources}` extracts Highwire (`citation_*`), PRISM, Schema.org JSON-LD & microdata (`ScholarlyArticle`, `NewsArticle`, `BlogPosting`, `Periodical`, `Preprint`, `Book`, `Report`, `VisualArtwork`, `VideoObject`, `DefinedTerm`, `Encyclopedia`), COinS, Dublin Core, OpenGraph, and `<link rel=alternate>` feeds in ~0.2–2 ms with zero JavaScript, then enriches discovered DOI/PMID/PMCID/arXiv/ISBN identifiers via Crossref, PubMed, Europe PMC, arXiv, and Open Library.
+3. **Optional user-installed Zotero `.js` site translators** (`CatalogWebExtractorAdapter`, priority `1000..=1499` by default, or `0..=499` when **Prefer installed Zotero site translators** is enabled in **Settings > Plugins**): runs matching site-specific translators (skipping generic `Embedded Metadata`, `DOI`, and `COinS`) inside Zinc's embedded QuickJS-NG runtime (`zn-wasm-runtime/src/translator_js.rs`), including a clean-room `Zotero.RDF` triple-store shim so `Embedded Metadata -> RDF.js` chains work with zero vendored AGPL RDF code.
+
+When zero WASM web-extractors and zero optional Zotero site translators match a URL, Zinc takes the direct pure-Rust fast path with zero WASM or JavaScript execution.
 
 ## Code layout
 
 | Path | What |
 | --- | --- |
-| `core/src/translate/api.ts`, `service.ts` | Routes and use cases (saving, sessions for choice lists, native-first import) |
-| `core/src/translate/translators.ts` | Which folder is used, the translator index, format lists |
-| `core/src/translate/update.ts`, `gpui-rs/crates/zn-vendor/src/main.rs` (`update-translators`) | Refresh a translators folder from GitHub, a folder or a tarball (`core/scripts/update-translators.ts` is the earlier Bun version) |
-| `core/src/translate/pool.ts`, `worker.ts` | The worker pool |
-| `core/src/translate/runtime/` | The `Zotero` global the framework needs (`zotero.ts`), HTTP with limits (`http.ts`), jsdom and XPath (`dom.ts`), the `vm` sandbox (`sandbox.ts`), the three jobs (`jobs.ts`) |
-| `core/vendor/zotero/` | The vendored upstream code (git-ignored) |
-| `gpui-ui/src/features/translate/` | The UI: web dialog, format lists, export |
+| `core/native/crates/zn-connector/src/additems/html_meta.rs` | Built-in pure-Rust HTML metadata extractor (Highwire, PRISM, Schema.org JSON-LD & microdata, COinS, Dublin Core, OpenGraph, `<link rel=alternate>`) |
+| `core/native/crates/zn-connector/src/additems/sources.rs` | `fetch_url_metadata`, `extract_and_enrich_html`, `POST /api/add/url`, and Crossref/PubMed/Europe PMC/arXiv/ISBN resolvers |
+| `plugin-api/wit/extract.wit` & `plugin-api/samples/youtube-extractor/` | Sandboxed `zinc:plugin/web-extractor@0.1.0` WIT interface (`plugin-extractor` world) and clean-room MIT/Apache YouTube extractor sample |
+| `gpui-rs/crates/zn-wasm-runtime/src/web_extractor.rs` | `WebExtractorRegistry`, `WebExtractorHandler`, `register_plugin_host_extractors`, and `CatalogWebExtractorAdapter` |
+| `gpui-rs/crates/zn-wasm-runtime/src/translators.rs` | `TranslatorCatalog`: pure-Rust JSON header indexer, regex URL matcher, and directory discovery |
+| `gpui-rs/crates/zn-wasm-runtime/src/translator_js.rs` | Embedded QuickJS-NG sandbox with SSRF-guarded HTTP, DOM/CSS/XPath shims, clean-room `Zotero.RDF` triple store, and sub-translator chaining |
+| `gpui-rs/crates/zn-wasm-runtime/src/translator_sync.rs` | On-demand GitHub tarball downloader, validator, and atomic updater writing `<data_dir>/translators/.source.json` |
+| `gpui-rs/crates/zn-ui-state/src/backend/add_identifier.rs` | SSRF-guarded URL fetch and unified `WebExtractorRegistry` dispatch |
+| `gpui-rs/crates/zn-ui-settings/src/extractors_section.rs` | **Settings > Plugins > Web Extractors & Site Translators** UI panel |
+| `gpui-rs/crates/zn-vendor/src/main.rs` | Optional CLI tool (`zinc-vendor fetch` / `zinc-vendor update-translators`) for developers and opt-in builds |
 
-## Vendored code
+## Installing and updating optional Zotero translators
 
-Everything in `core/vendor/zotero/` is Zotero's open-source translation code, pinned to commits. The folder is git-ignored. A fresh checkout fetches it with:
+Zinc does **not** bundle Zotero's AGPL-3.0 translators in its source tree or default release packages. Users can add or update them in two ways:
 
-```
-cargo run --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-vendor -- fetch [--out <dir>] [--force]
-```
+1. **In the app (recommended):** Open **Settings > Plugins > Web Extractors & Site Translators** and click **Download Zotero Translators** (or **Update Translators**). Zinc downloads the latest upstream `zotero/translators` archive over HTTPS, validates each `.js` header, swaps it atomically into `<data_dir>/translators`, records `.source.json` (source URL, commit SHA, timestamp, count), and hot-reloads `TranslatorCatalog` immediately without restarting. Click **Remove** at any time to delete the synced folder.
+2. **From the CLI or environment:** Run `zinc-vendor update-translators [--data <dir>] [--from <folder | tarball URL>]`, or point `ZN_TRANSLATORS_DIR` at any existing folder of `.js` translators (such as a local Zotero profile's `translators/` directory).
 
-CI runs the same tool through `bash scripts/zinc-vendor.sh fetch`. It is a small crate of its own (`zn-vendor`), so it builds in seconds without the GPUI tree. (`core/scripts/fetch-zotero-vendor.ts` is the earlier Bun version and is no longer called.) `zinc-vendor` downloads each upstream repository as a GitHub tarball at the commit in its `PINS` table (`gpui-rs/crates/zn-vendor/src/main.rs`), keeps only the files the runtime reads, and writes `core/vendor/zotero/README.md` with the notice. It does nothing if `translators/` already exists, unless you pass `--force`. CI caches the folder on the hash of that source file, so changing a pin refreshes the cache.
+`TranslatorCatalog` checks translator folders in this order:
 
-| Folder | Upstream | Used for |
-| --- | --- | --- |
-| `translate/` | `zotero/translate` | The translation framework (`src/`) |
-| `utilities/` | `zotero/utilities` | `Zotero.Utilities`, dates, item and field schema helpers |
-| `translators/` | `zotero/translators` | The translators (`*.js`) |
-| `zotero-schema/` | `zotero/zotero-schema` | `schema.json` (item types and fields) |
-| `translation-server/` | `zotero/translation-server` | Reference only: `core/src/translate/runtime/` re-implements its wiring; only `COPYING` is kept |
-
-The pinned commit hashes are in `PINS` in `gpui-rs/crates/zn-vendor/src/main.rs` (the earlier `core/scripts/fetch-zotero-vendor.ts` keeps its own copy, which nothing uses any more). To move the baseline, change them there and re-run the tool with `--force`. `jsdom` and `wicked-good-xpath` (Zotero's fork, pinned in `core/package.json`) provide the DOM and XPath that translators expect.
-
-## Choosing the translators folder
-
-`translatorsDirFor(db)` in `translators.ts` picks, in order:
-
-1. `ZN_TRANSLATORS_DIR`, if it holds `.js` files (`source: "env"`);
-2. `<data dir>/translators`, where the data dir is the folder of the library database, if it holds translators (`source: "data"`);
-3. the vendored `core/vendor/zotero/translators` (`source: "vendored"`). In the packaged app `ZN_ZOTERO_VENDOR` points at the `vendor/zotero` folder next to the exe.
-
-Translators change often. To refresh the data-dir copy without moving the pinned baseline:
-
-```
-cargo run --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-vendor -- update-translators [--data <data dir>] [--from <folder | tarball URL>]
-```
-
-The Rust app reads `<ZN_DATA_DIR>/translators` before the translators that ship with it. `zinc-vendor update-translators` writes `<data dir>/translators` (default `$ZN_DATA_DIR`, else `<repo>/data`) from the `zotero/translators` tarball on GitHub, or from a local folder or another tarball for offline use, and refuses a source with fewer than 300 translators. It never touches `library.sqlite`. Pass an explicit `--data` pointing at a scratch folder when developing. Nothing in the app calls this at run time: translators come from the vendored copy or from this folder, never from the network while translating.
+1. `ZN_TRANSLATORS_DIR`, if set and non-empty;
+2. `<ZN_DATA_DIR>/translators` (if `ZN_DATA_DIR` is set), else `<platform data dir>/zotero-next/translators`;
+3. An opt-in `vendor/translators` folder next to the executable (only staged when packaging with `ZN_BUNDLE_ZOTERO_TRANSLATORS=1`, off by default);
+4. `core/vendor/zotero/translators` in debug builds or when `ZN_TRANSLATORS_SEARCH_CWD=1`.
 
 ## Sandbox and limits
 
-Translators run in a `vm` context with no `require`, `process`, `Bun`, `fetch` or dynamic `import()`, inside a worker thread:
-
-| Limit | Value |
-| --- | --- |
-| Timeout per run | 60 s (`DEFAULT_TIMEOUT_MS` in `pool.ts`) |
-| HTTP requests per run | 25 |
-| Response size | 10 MB, http and https only |
-| Workers | At most 2, one job at a time each |
-
-The pool (`pool.ts`) replaces a worker after a timeout or a failure (translator code cannot be interrupted any other way) and recycles each worker after 50 jobs. This contains accidents and casual abuse. It is not a hardened security boundary: the objects handed to translators (documents, utility functions) have host prototypes.
-
-In the packaged app the worker cannot ride inside the executable like the rest of the core, because jsdom and its companions are loaded by computed path. The non-AOT package ships a pre-bundled `translate-worker.js` (`gpui-ui/scripts/translate-worker.ts`); the AOT build compiles the worker and the framework in. See [Building](building.md).
+- **WASM web extractors (`Wasmtime`):** Data-only `plugin-extractor` world with no host I/O imports, fuel + memory limits, `3 s` `detect` / `10 s` `extract` wall-clock deadlines, 8 MiB HTML cap, 500-item cap, and 32 PDF URLs/item cap.
+- **Optional Zotero translators (`QuickJS-NG`):** 64 MiB heap limit, 4 MiB stack limit, 15 s execution timeout, max 25 SSRF-guarded HTTP requests (blocking private/loopback IPs, HTTPS→HTTP downgrades, and cross-origin credential leaks), 4 MiB HTTP response cap, max 5 redirects, and max sub-translator chaining depth of 4.
 
 ## Environment variables
 
 | Variable | Effect |
 | --- | --- |
-| `ZN_TRANSLATORS_DIR` | Use this translators folder instead of the data-dir and vendored copies |
-| `ZN_ZOTERO_VENDOR` | Replaces the repo's `core/vendor/zotero` (set by the packaged app) |
-| `ZN_TRANSLATE_WORKER` | Use a pre-bundled worker file (set by the packaged app) |
-| `ZN_DATA_DIR` | Default data dir of `update-translators` (the Rust app also reads `<ZN_DATA_DIR>/translators`) |
-
-## Testing
-
-Tests are in `core/test/translate/` (`translate.test.ts` calls the API; `update.test.ts` covers the updater). A few of them copy about 750 translator files, which is why the core suite runs with `--timeout 30000`; see [Testing](testing.md).
+| `ZN_TRANSLATORS_DIR` | Override the translators folder path |
+| `ZN_DATA_DIR` | Override the base data directory (translators live in `<ZN_DATA_DIR>/translators`) |
+| `ZN_BUNDLE_ZOTERO_TRANSLATORS=1` | Opt-in packaging flag in `bundle-standalone.{sh,ps1}` (default: off) |
+| `ZN_TRANSLATORS_SEARCH_CWD=1` | Opt in to discovering `core/vendor/zotero/translators` under the current working directory |
 
 ## Licence notice
 
 Zinc itself is dual-licensed under **MIT OR Apache-2.0** (`LICENSE-MIT` / `LICENSE-APACHE`) and does not bundle Zotero's translators or translation framework in its source or releases.
 
-Zotero's translators and the `translate` and `utilities` frameworks (fetched optionally into `core/vendor/zotero/` via `zinc-vendor`, or supplied by the user in `<data dir>/translators` / `ZN_TRANSLATORS_DIR`) are part of Zotero and are licensed under the GNU Affero General Public License v3 (https://www.gnu.org/licenses/agpl-3.0.html). Zotero is Copyright (c) Corporation for Digital Scholarship, Vienna, Virginia, USA, and the Center for History and New Media, George Mason University. Individual translators carry their own authors and the AGPL header in each file. The `translators/` repository has no licence file of its own; the `COPYING` copied next to it by `zinc-vendor` is the AGPL text from `zotero/translate`.
+Zotero's translators (synced optionally by the user into `<data_dir>/translators` via Settings > Plugins, fetched via `zinc-vendor`, or supplied via `ZN_TRANSLATORS_DIR`) are part of Zotero and are licensed under the GNU Affero General Public License v3 (`https://www.gnu.org/licenses/agpl-3.0.html`). Zotero is Copyright (c) Corporation for Digital Scholarship, Vienna, Virginia, USA, and the Center for History and New Media, George Mason University.
 
-If you choose to redistribute Zinc bundled together with Zotero's AGPL-3.0 translators or the legacy TypeScript runtime in `core/src/translate/runtime/` (not shipped in the pure-Rust app), you must comply with the AGPL-3.0 for those files and the resulting combined distribution.
+If you choose to redistribute Zinc bundled together with Zotero's AGPL-3.0 translators (for example via `ZN_BUNDLE_ZOTERO_TRANSLATORS=1`), you must comply with the AGPL-3.0 for those files and the resulting combined distribution.

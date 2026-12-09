@@ -5,7 +5,7 @@ There are several ways to get a reference into the library. The **Add** button i
 | Menu entry | Shortcut | What it does |
 |---|---|---|
 | **Add Item by Identifier…** | none (give it one in [Settings > Shortcuts](settings.md#shortcuts)) | Looks up one or more identifiers. |
-| **Add from URL…** | none | Saves a web page with the Zotero translators. |
+| **Add from URL…** | none | Captures metadata and PDFs from a web page using Zinc's built-in Rust extractor, WASM site extractors, or optional Zotero translators. |
 | **New Item…** | `Ctrl+Shift+N` | Creates an empty item of a type you pick. |
 | **New Standalone Note** | `Ctrl+Shift+O` | Creates a note that has no parent item (see [Notes](notes-and-web-tabs.md)). |
 | **Add Attachment: Stored File…** | none | Copies a file into the library. |
@@ -44,13 +44,15 @@ Two settings under **Settings > General > Adding items** affect this and the oth
 
 ## Add from URL
 
-Choose **Add > Add from URL…**, paste the address of an article, book or other page, and click **Add**. The app fetches the page and runs the matching Zotero translator, the same code the Zotero Connector uses, so the item arrives with its metadata and any PDF the translator lists.
+Choose **Add > Add from URL…**, paste the address of an article, book, video, encyclopedia entry or other web page, and click **Add**. Zinc fetches the page once over an SSRF-guarded connection and resolves it through a unified priority pipeline:
 
-- If a page lists several results (a search results page, for example), a pick-list appears so you can tick the ones to save.
-- If no translator matches, the app tries the page's embedded metadata. If that fails too, it saves the page as a web page item. The confirmation says which happened.
+1. **Installed WASM web-extractor plugins** (`.znplugin` components targeting `zinc:plugin/web-extractor@0.1.0`): run first for sites where you installed a dedicated sandboxed extractor (for example, `youtube-extractor`). Errors or traps are isolated per plugin.
+2. **Built-in pure-Rust HTML metadata extractor + identifier enrichment** (default, MIT OR Apache-2.0): parses Highwire / Google Scholar (`citation_*`), PRISM, Schema.org JSON-LD and microdata (including `VideoObject`, `VisualArtwork`, `Book`, `Report`, `DefinedTerm`, `Preprint`), COinS, Dublin Core, OpenGraph, and `<link rel=alternate>` feeds in ~0.2–2 ms with zero JavaScript, then enriches any discovered DOI, PMID, PMCID, arXiv ID or ISBN via Crossref, PubMed, Europe PMC, arXiv and Open Library and promotes full-text PDF links to attachments.
+3. **Optional user-synced Zotero site translators** (AGPL-3.0, not bundled): if you download Zotero's community translators in **Settings > Plugins > Web Extractors & Site Translators**, matching site translators run in Zinc's embedded QuickJS-NG sandbox on bespoke pages without scholarly meta tags — or ahead of built-in extraction when **Prefer installed Zotero site translators** is turned on.
+4. **Generic webpage fallback**: if no richer source matches, Zinc saves the page with its title and link.
+
 - A bare address such as `example.org/paper` is accepted; the scheme is added for you.
-
-The translators are Zotero's own, run in a restricted sandbox with time and size limits. See [Translators](../developer-guide/translators.md) for how they are loaded and updated.
+- See [Plugins](plugins.md#web-extractors-and-optional-zotero-translators) and [Translators](../developer-guide/translators.md) for how WASM extractors and optional Zotero translators work.
 
 ## New items and attachments
 
@@ -84,13 +86,11 @@ How this route behaves:
 
 The Zinc Word add-in on Windows does not use port 23119 — it talks to Zinc on port 23120 (see [Word](word.md)). LibreOffice and WordCraft use Zotero's word-processor port 23116. All of these format citations with the formatter chosen in **Settings > Cite** (see [Formatting mode](citations.md#formatting-mode)).
 
-### Route 2: the native-messaging connector (works with the app closed)
+### Route 2: Zinc's MV3 browser extension (works with or without the app open)
 
-Windows only. On Linux and macOS, use Route 1 with the official Zotero Connector (and set **Settings > Integrations > When Zinc closes** to **Background daemon** or **System tray** if you want saves to work with the window closed).
+Zinc ships its own clean-room Manifest V3 browser extension (`extension/`, dual-licensed `MIT OR Apache-2.0`) for Chrome, Edge, and Firefox. It connects through a three-tier waterfall — **Desktop HTTP** (when Zinc is open) → **Native Messaging Host** (`zotero-next-host`, works with the app closed) → **Embedded Browser WASM Library** (your library compiled to WebAssembly inside the extension, with a clean-room EPUB and web-snapshot reader).
 
-A fork of the connector, **Zinc Connector** (Chrome and Edge, Manifest V3), talks to a small helper program that the browser starts on demand. The helper, `zotero-next-host.exe`, runs the same connector handlers against the same library database, so what lands in the library is exactly what a save through route 1 would create: items, stored files, collections, tags, notes, and the queued changes that the next [sync](sync.md) pushes to Zotero. It works whether or not the app (or Zotero) is running.
-
-To set it up, open **Settings > Integrations** and use **Browser connector (Edge / Chrome)**:
+To set up the unpacked extension on Windows, open **Settings > Integrations** and use **Browser connector (Edge / Chrome)**:
 
 1. Click **Install browser connector**. This installs the helper for the current user for Edge and Chrome.
 2. Click **Add to Edge…** or **Add to Chrome…**. The app opens the browser's extensions page and the folder holding the extension. In the browser turn on Developer mode, click **Load unpacked**, and choose that folder. The browser asks you to add the extension yourself; the app cannot do that step for you.

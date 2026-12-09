@@ -190,8 +190,8 @@ const why = bullets(section("## Why Zinc"));
 		<div class="wrap">
 			<h2 class="h2" style="margin-bottom: 1.1rem">Use Zinc next to Zotero, or instead of it</h2>
 			<div class="prose" style="margin-bottom: 2rem">
-				<p>Zinc copies your Zotero data folder without changing it, then stays in step with a local Zotero or with your zotero.org account. You can switch between the two apps or use both. It saves from journal sites with Zotero's own translators and works with the official Zotero Connector.</p>
-				<p>Zinc cannot replace Zotero for everyone yet. Zotero plugins have to be rewritten before they run in Zinc, there is no LibreOffice or Google Docs support, and on Linux and macOS the Word add-in and saving with the app closed are still missing. The <a href={`${base}compare/#features`}>feature comparison</a> lists every difference.</p>
+				<p>Zinc copies your Zotero data folder without changing it, then stays in step with a local Zotero or with your zotero.org account. You can switch between the two apps or use both. It captures papers natively in pure Rust (with optional one-click sync for Zotero's community translators in Settings), includes its own MIT/Apache MV3 browser extension, and works with the official Zotero Connector, LibreOffice and WordCraft.</p>
+				<p>Zinc cannot replace Zotero for everyone yet. In-app Zotero XPI plugins have to be ported to Zinc's sandboxed WebAssembly plugin API, Google Docs integration is not built yet, and on Linux and macOS the Microsoft Word COM add-in is Windows only. The <a href={`${base}compare/#features`}>feature comparison</a> lists every difference.</p>
 			</div>
 			<div class="actions">
 				<a class="btn btn-primary btn-lg" href={`${base}download/`}><Icon name="download" />Download Zinc</a>
