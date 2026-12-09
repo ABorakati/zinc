@@ -6,6 +6,30 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-09
+
+### Added
+- **Guided 4-Step First-Run Setup Wizard:** replaced the single-screen start page with a step-by-step onboarding flow covering **1. Library & Import** (Create New, Open Existing, Import from Zotero, Import from EndNote / Mendeley / Citavi / Papers 3 / BibTeX / RIS / CSV, or Demo), **2. Citation Engine** (`citeproc-rs`, optional one-click `citeproc-js`, or `Hayagriva`), **3. Web Browser & Word Processor Connectors** (Chrome/Edge/Firefox native host, `:23119`, Microsoft Word, LibreOffice/WordCraft `:23116`, and Floating Citation Picker), and **4. Sync & Sign In** (optional Zotero.org OAuth / API key or 100% local).
+- **One-Click Optional `citeproc-js` Installer in Settings & Onboarding:** download, SHA-256 verify, hot-reload, and remove upstream `citeproc-js` (`2.4.63`) on demand across Windows, macOS, and Linux into the per-user vendor folder with zero restart required and zero copyleft code bundled in Zinc.
+- **Native Reference Manager Importers & 15-Format Import Dialog:**
+  - **EndNote 20/21/25 (`.enl` + `.Data/`, `.enlx` ZIP)** pure-Rust SQLite importer preserving references, creators, notes, nested Group Sets/Custom Groups, and PDF attachments (plus actionable XML guidance for legacy EndNote ≤X9).
+  - **Citavi 5/6/7 (`.ctv5`, `.ctv6`, `.ctv6bak` ZIP)** pure-Rust importer preserving references, hierarchical Categories & Groups, Keywords, Knowledge Items, local attachments, and PDF highlight annotations.
+  - **Papers 3 (`.papers3` / `Database.papersdb`)** pure-Rust CoreData SQLite importer preserving publications, nested collections, keywords, PDFs, notes, and reader annotations.
+  - **Mendeley Desktop PDF Highlights & Sticky Notes + Encrypted SQLite Wiring:** wired GPUI Desktop Mendeley imports through `zn-sync` with AES-256-OFB decryption, PDF attachment copying, and `FileHighlights`/`FileNotes` annotation import.
+  - **BibTeX / JabRef / BibDesk / RIS / EndNote XML / Refer (`.enw`) / CSV Overhaul:** routed GPUI text imports through `zn-ops` so notes, nested collections (JabRef `groups`/`jabref-meta`, BibDesk `Bdsk-File-N` & Static Groups), RIS `L1`, EndNote XML `internal-pdf://`, Refer `.enw`, and CSV files import completely with path-traversal guards.
+- **Cross-Platform Parity Improvements & Tests:**
+  - **In-app ZotMoov Attachment Modals:** replaced Windows-only PowerShell prompts with native GPUI dialogs for Rename Attachment File, Move/Copy Confirmation, and Convert to Stored across Windows, macOS, and Linux.
+  - **Pure-Rust Native Messaging Host Installer (Win/Mac/Linux):** one-click native host registration for Chrome, Chromium, Edge, and Firefox unlocked in Settings > Integrations and onboarding across all desktop OSes.
+  - **Firefox MV3 Extension Build Target:** added `--firefox` build flag (`extension/build.ts`) and guarded `chrome.offscreen` cleanly.
+  - **MCP HTTP & Stdio Symmetry:** unified `POST /mcp` (`format_bibliography`, `format_document`) and `--mcp-stdio` (plugin tools + citation tools, 18/18 parity).
+  - **macOS Native Menu Bar, Browser/WASM System Dark Mode & Dynamic Shortcut Labels:** registered standard macOS app menus (`cx.set_menus`), wired live `window.appearance()` dark-mode tracking in `zn-gpui-web`, and added runtime macOS shortcut/font detection.
+
+### Fixed
+- **Security & Keychain Persistence:** persisted Linux plugin secrets with 0600 atomic file creation and closed the Zotero sync API key 0600 TOCTOU window; replaced Windows `cmd /C start` URL launchers with `rundll32 url.dll,FileProtocolHandler` (`CREATE_NO_WINDOW`) and `wasm32` `cx.open_url`.
+- **macOS Self-Updater & Packaging:** fixed `Contents/MacOS/zinc-gpui` binary verification in macOS self-updates, ad-hoc codesigning, and Linux `org.zinc.app.desktop` / case-sensitive path handling.
+- **Floating Citation Picker & Wayland Reliability:** switched default global hotkey to `Ctrl+Alt+K` / `Cmd+Shift+Y`, dispatched macOS Carbon hotkeys on the main thread via GCD, subscribed to Wayland GlobalShortcuts responses, prioritized `WAYLAND_DISPLAY` in `rich_clipboard`, and improved Wayland WebView guidance.
+- **Non-Blocking `citeproc-js` Worker Reload:** dropped previous `CiteprocHost` workers on a detached thread so removing `citeproc-js` while prewarm is active never stalls the UI thread, and trusted Linux FHS bytecode roots.
+
 ## [0.4.6] - 2026-12-09
 
 ### Added
@@ -657,7 +681,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.6...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.7...HEAD
+[0.4.7]: https://github.com/ABorakati/zinc/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/ABorakati/zinc/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/ABorakati/zinc/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/ABorakati/zinc/compare/v0.4.3...v0.4.4
