@@ -2062,6 +2062,7 @@ dependencies = [
  "wasm-bindgen",
  "zn-core",
  "zn-core-workspace-hack",
+ "zn-epub",
 ]
 
 [[package]]
@@ -2101,6 +2102,18 @@ dependencies = [
  "serde_json",
  "unicode-normalization",
  "zn-base",
+ "zn-core-workspace-hack",
+]
+
+[[package]]
+name = "zn-epub"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "serde",
+ "serde_json",
+ "thiserror",
  "zn-core-workspace-hack",
 ]
 

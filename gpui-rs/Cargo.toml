@@ -74,6 +74,7 @@ zn-notes = { path = "../core/native/crates/zn-notes" }
 zn-richtext = { path = "../core/native/crates/zn-richtext" }
 zn-pdf = { path = "../core/native/crates/zn-pdf" }
 zn-pdf-annot = { path = "../core/native/crates/zn-pdf-annot" }
+zn-epub = { path = "../core/native/crates/zn-epub" }
 zn-cite = { path = "../core/native/crates/zn-cite" }
 zn-io = { path = "../core/native/crates/zn-io" }
 zn-bbt = { path = "../core/native/crates/zn-bbt" }

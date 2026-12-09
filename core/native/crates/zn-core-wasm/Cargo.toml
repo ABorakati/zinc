@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 zn-core = { path = "../zn-core" }
+zn-epub.workspace = true
 wasm-bindgen.workspace = true
 serde_json.workspace = true
 zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }

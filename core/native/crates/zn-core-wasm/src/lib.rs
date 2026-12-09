@@ -718,6 +718,34 @@ pub fn wasm_pending_extractions() -> u32 {
     browser_library::pending_extractions() as u32
 }
 
+// ---- EPUB 2/3 & HTML Web Snapshot Reader (zn-epub) --------------------------
+
+/// Parses an EPUB 2 or EPUB 3 archive and returns its JSON summary
+/// (`opfPath`, `version`, `metadata`, `manifest`, `spine`, `toc`, `coverHref`, `pageProgressionDirection`).
+#[wasm_bindgen]
+pub fn wasm_parse_epub_metadata(bytes: &[u8]) -> Result<String, JsValue> {
+    let book = zn_epub::parse_epub(bytes).map_err(to_js_error)?;
+    serde_json::to_string(&book.summary()).map_err(to_js_error)
+}
+
+/// Safely reads a normalized entry from an EPUB/ZIP archive (rejecting traversal & zip bombs).
+#[wasm_bindgen]
+pub fn wasm_read_epub_entry(bytes: &[u8], path: &str) -> Result<Vec<u8>, JsValue> {
+    let archive = zn_epub::ZipArchive::from_bytes(bytes).map_err(to_js_error)?;
+    archive
+        .read_bytes_case_insensitive(path)
+        .map_err(to_js_error)
+}
+
+/// Decodes raw HTML web-snapshot bytes (BOM, `Content-Type`, or `<meta charset>`) and
+/// returns hardened, CSP-protected HTML safe for sandboxed iframe rendering.
+#[wasm_bindgen]
+pub fn wasm_sanitize_snapshot(bytes: &[u8], content_type: Option<String>) -> String {
+    let decoded = zn_epub::decode_snapshot_bytes(bytes, content_type.as_deref());
+    zn_epub::sanitize_snapshot_html(&decoded.html, &zn_epub::SnapshotSanitizeOptions::default())
+        .html
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,5 +910,15 @@ mod tests {
         assert_eq!(parsed["hasAnyAnnotations"], true);
         assert_eq!(parsed["annotations"][0]["id"], "HL1");
         assert_eq!(parsed["annotations"][0]["comment"], "WASM roundtrip");
+    }
+
+    #[test]
+    fn wasm_snapshot_sanitizer_strips_scripts_and_decodes_charset() {
+        let raw = b"<html><head><script>alert(1)</script></head><body onload=\"evil()\"><p>Caf\xe9</p></body></html>";
+        let clean = wasm_sanitize_snapshot(raw, Some("text/html; charset=windows-1252".to_owned()));
+        assert!(clean.contains("Café"));
+        assert!(clean.contains(zn_epub::SNAPSHOT_CSP));
+        assert!(!clean.contains("alert(1)"));
+        assert!(!clean.contains("onload"));
     }
 }

@@ -11103,6 +11103,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-epub"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zn-core-workspace-hack",
+]
+
+[[package]]
 name = "zn-gpui-app"
 version = "0.1.0"
 dependencies = [
@@ -11397,6 +11409,7 @@ dependencies = [
  "zn-connector-host",
  "zn-core",
  "zn-db",
+ "zn-epub",
  "zn-gpui-workspace-hack",
  "zn-io",
  "zn-mcp",

@@ -23,6 +23,7 @@ zn-zport.workspace = true
 zn-sync.workspace = true
 zn-connector.workspace = true
 zn-mcp.workspace = true
+zn-epub.workspace = true
 zn-core.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
 # Verifies the Ed25519 signature on update feeds (pure Rust, also builds for wasm32).

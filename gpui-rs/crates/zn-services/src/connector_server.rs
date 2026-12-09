@@ -3171,6 +3171,8 @@ fn binary_resp(status: u16, content_type: &str, body: Vec<u8>) -> ApiResponse {
     }
 }
 
+const DESKTOP_SNAPSHOT_CSP: &str = "default-src 'none'; img-src 'self' data: blob: https: http:; style-src 'self' 'unsafe-inline' data: blob:; font-src 'self' data: blob:;";
+
 fn handle_reader_snapshot(req: &ApiRequest) -> ApiResponse {
     let Some(raw_path) = req
         .query
@@ -3197,19 +3199,26 @@ fn handle_reader_snapshot(req: &ApiRequest) -> ApiResponse {
     let mime = mime_type_for_path(&canon);
     let bytes = match std::fs::read(&canon) {
         Ok(b) => b,
-            Err(e) => {
-                return json_resp(
-                    500,
-                    &json!({ "error": format!("failed to read snapshot: {e}") }),
-                );
-            }
+        Err(e) => {
+            return json_resp(
+                500,
+                &json!({ "error": format!("failed to read snapshot: {e}") }),
+            );
+        }
     };
 
     if mime.starts_with("text/html") || mime.starts_with("application/xhtml+xml") {
-        if let Some(parent_dir) = canon.parent() {
+        let decoded = zn_epub::decode_snapshot_bytes(&bytes, None);
+        let sanitized = zn_epub::sanitize_snapshot_html(
+            &decoded.html,
+            &zn_epub::SnapshotSanitizeOptions {
+                csp: Some(DESKTOP_SNAPSHOT_CSP.to_owned()),
+                extra_css: None,
+            },
+        );
+        let html_out = if let Some(parent_dir) = canon.parent() {
             let base_str = parent_dir.to_string_lossy();
-            let html = String::from_utf8_lossy(&bytes);
-            let rewritten = rewrite_html_relative_urls(&html, |rel| {
+            rewrite_html_relative_urls(&sanitized.html, |rel| {
                 let (clean_rel, frag) = split_url_fragment(rel);
                 let (path_only, _q) = clean_rel.split_once('?').unwrap_or((clean_rel, ""));
                 if path_only.is_empty() || is_unsafe_relative_asset(path_only) {
@@ -3225,9 +3234,11 @@ fn handle_reader_snapshot(req: &ApiRequest) -> ApiResponse {
                 } else {
                     Some(encoded)
                 }
-            });
-            return binary_resp(200, mime, rewritten.into_bytes());
-        }
+            })
+        } else {
+            sanitized.html
+        };
+        return binary_resp(200, "text/html; charset=utf-8", html_out.into_bytes());
     }
 
     binary_resp(200, mime, bytes)
@@ -3359,21 +3370,21 @@ fn handle_reader_epub(req: &ApiRequest) -> ApiResponse {
 
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-            Err(e) => {
-                return json_resp(
-                    500,
-                    &json!({ "error": format!("failed to read EPUB: {e}") }),
-                );
-            }
+        Err(e) => {
+            return json_resp(
+                500,
+                &json!({ "error": format!("failed to read EPUB: {e}") }),
+            );
+        }
     };
 
-    let limits = zn_sync::websync::zip::ZipLimits {
-        max_entry: 32 * 1024 * 1024,
-        max_total: 128 * 1024 * 1024,
+    let limits = zn_epub::ZipLimits {
+        max_entry_bytes: 32 * 1024 * 1024,
+        max_total_uncompressed_bytes: 128 * 1024 * 1024,
         max_entries: 10_000,
     };
-    let entries = match zn_sync::websync::zip::read_zip_with_limits(&bytes, limits) {
-        Ok(list) => list,
+    let archive = match zn_epub::ZipArchive::from_bytes_with_limits(bytes, limits) {
+        Ok(zip) => zip,
         Err(e) => {
             return json_resp(
                 422,
@@ -3382,34 +3393,40 @@ fn handle_reader_epub(req: &ApiRequest) -> ApiResponse {
         }
     };
 
-    let mut by_name: HashMap<String, Vec<u8>> = HashMap::with_capacity(entries.len());
-    let mut lower_index: HashMap<String, String> = HashMap::with_capacity(entries.len());
-    for entry in entries {
-        lower_index.insert(entry.name.to_ascii_lowercase(), entry.name.clone());
-        by_name.insert(entry.name, entry.data);
-    }
-
-    // Serve embedded resources (images, CSS, fonts) referenced by chapters.
+    // Serve embedded resources (images, CSS, fonts) referenced by chapters with traversal protection.
     if let Some(res_raw) = req
         .query
         .get("resource")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        let norm = normalize_zip_path(res_raw);
-        let Some(norm) = norm else {
+        let Ok(norm) = zn_epub::normalize_zip_path(res_raw) else {
             return json_resp(403, &json!({ "error": "invalid EPUB resource path" }));
         };
-        let found = by_name.get(&norm).or_else(|| {
-            lower_index
-                .get(&norm.to_ascii_lowercase())
-                .and_then(|actual| by_name.get(actual))
-        });
-        return match found {
-            Some(data) => binary_resp(200, mime_type_for_path(Path::new(&norm)), data.clone()),
-            None => json_resp(404, &json!({ "error": "EPUB resource not found" })),
+        return match archive.read_bytes_case_insensitive(&norm) {
+            Ok(data) => binary_resp(200, zn_epub::guess_mime_type_for_path(&norm), data),
+            Err(zn_epub::EpubError::NotFound(_)) => {
+                json_resp(404, &json!({ "error": "EPUB resource not found" }))
+            }
+            Err(zn_epub::EpubError::ZipPath(_)) => {
+                json_resp(403, &json!({ "error": "invalid EPUB resource path" }))
+            }
+            Err(e) => json_resp(
+                422,
+                &json!({ "error": format!("unable to read EPUB resource: {e}") }),
+            ),
         };
     }
+
+    let book = match zn_epub::parse_epub_from_archive(archive) {
+        Ok(book) => book,
+        Err(e) => {
+            return json_resp(
+                422,
+                &json!({ "error": format!("unable to parse EPUB: {e}") }),
+            );
+        }
+    };
 
     let canon_path = std::fs::canonicalize(&path).unwrap_or(path);
     let epub_path_str = canon_path.to_string_lossy().into_owned();
@@ -3419,206 +3436,93 @@ fn handle_reader_epub(req: &ApiRequest) -> ApiResponse {
         .unwrap_or("Book")
         .to_owned();
 
-        let html =
-            render_epub_quiet_paper_html(&by_name, &lower_index, &epub_path_str, &fallback_title);
+    let html = render_epub_quiet_paper_html(&book, &epub_path_str, &fallback_title);
     binary_resp(200, "text/html; charset=utf-8", html.into_bytes())
 }
 
-fn normalize_zip_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().replace('\\', "/");
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in trimmed.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => {
-                if other.contains('\0') {
-                    return None;
-                }
-                parts.push(other);
-            }
+fn append_epub_toc_options(
+    entries: &[zn_epub::EpubTocEntry],
+    depth: usize,
+    out: &mut String,
+) {
+    let indent = "— ".repeat(depth);
+    for entry in entries {
+        let escaped_label = escape_html(&entry.label);
+        if let Some(spine_idx) = entry.spine_index {
+            let ch_num = spine_idx + 1;
+            out.push_str(&format!(
+                "<option value=\"ch-{ch_num}\">{indent}{escaped_label}</option>"
+            ));
+        } else {
+            out.push_str(&format!(
+                "<option disabled>{indent}{escaped_label}</option>"
+            ));
+        }
+        if !entry.children.is_empty() {
+            append_epub_toc_options(&entry.children, depth + 1, out);
         }
     }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(parts.join("/"))
-}
-
-fn resolve_zip_relative(base_dir: &str, href: &str) -> Option<String> {
-    let (without_frag, _) = split_url_fragment(href);
-    let (path_only, _) = without_frag.split_once('?').unwrap_or((without_frag, ""));
-    let decoded = percent_decode(path_only.trim());
-    if decoded.is_empty() {
-        return None;
-    }
-    let combined = if base_dir.is_empty() {
-        decoded
-    } else {
-        format!("{base_dir}/{decoded}")
-    };
-    normalize_zip_path(&combined)
-}
-
-fn zip_parent_dir(entry_path: &str) -> &str {
-    match entry_path.rsplit_once('/') {
-        Some((dir, _)) => dir,
-        None => "",
-    }
-}
-
-fn lookup_zip_entry<'a>(
-    by_name: &'a HashMap<String, Vec<u8>>,
-    lower_index: &HashMap<String, String>,
-    name: &str,
-) -> Option<&'a [u8]> {
-    by_name
-        .get(name)
-        .or_else(|| {
-            lower_index
-                .get(&name.to_ascii_lowercase())
-                .and_then(|actual| by_name.get(actual))
-        })
-        .map(Vec::as_slice)
 }
 
 fn render_epub_quiet_paper_html(
-    by_name: &HashMap<String, Vec<u8>>,
-    lower_index: &HashMap<String, String>,
+    book: &zn_epub::EpubBook,
     epub_path_str: &str,
     fallback_title: &str,
 ) -> String {
-    // 1. Locate .opf package document via META-INF/container.xml, fallback to any .opf entry.
-    let opf_path = lookup_zip_entry(by_name, lower_index, "META-INF/container.xml")
-        .and_then(|data| {
-            let xml = String::from_utf8_lossy(data);
-            find_xml_tag_attrs(&xml, "rootfile")
-                .into_iter()
-                .find_map(|attrs| get_attr(&attrs, "full-path"))
-                .and_then(|p| normalize_zip_path(&percent_decode(&p)))
-        })
-        .or_else(|| {
-            let mut opfs: Vec<&String> = by_name
-                .keys()
-                .filter(|k| k.to_ascii_lowercase().ends_with(".opf"))
-                .collect();
-            opfs.sort();
-            opfs.first().cloned().cloned()
-        });
-
-    let mut book_title = fallback_title.to_owned();
-    let mut book_author = String::new();
-    let mut spine_paths: Vec<String> = Vec::new();
-
-    if let Some(ref opf) = opf_path {
-        if let Some(opf_bytes) = lookup_zip_entry(by_name, lower_index, opf) {
-            let opf_xml = String::from_utf8_lossy(opf_bytes);
-            let opf_dir = zip_parent_dir(opf);
-
-            if let Some(t) = extract_xml_tag_text(&opf_xml, "dc:title")
-                .or_else(|| extract_xml_tag_text(&opf_xml, "title"))
-            {
-                let clean = strip_html_tags(&t).trim().to_owned();
-                if !clean.is_empty() {
-                    book_title = clean;
-                }
-            }
-            if let Some(c) = extract_xml_tag_text(&opf_xml, "dc:creator")
-                .or_else(|| extract_xml_tag_text(&opf_xml, "creator"))
-            {
-                let clean = strip_html_tags(&c).trim().to_owned();
-                if !clean.is_empty() {
-                    book_author = clean;
-                }
-            }
-
-            let mut manifest: HashMap<String, String> = HashMap::new();
-            for attrs in find_xml_tag_attrs(&opf_xml, "item") {
-                    if let (Some(id), Some(href)) =
-                        (get_attr(&attrs, "id"), get_attr(&attrs, "href"))
-                    {
-                    if let Some(resolved) = resolve_zip_relative(opf_dir, &href) {
-                        manifest.insert(id, resolved);
-                    }
-                }
-            }
-
-            for attrs in find_xml_tag_attrs(&opf_xml, "itemref") {
-                if let Some(idref) = get_attr(&attrs, "idref") {
-                    if let Some(entry_path) = manifest.get(&idref) {
-                        if lookup_zip_entry(by_name, lower_index, entry_path).is_some()
-                            && !spine_paths.contains(entry_path)
-                        {
-                            spine_paths.push(entry_path.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback: sorted .xhtml / .html / .htm entries.
-    if spine_paths.is_empty() {
-        let mut html_entries: Vec<String> = by_name
-            .keys()
-            .filter(|k| {
-                let lower = k.to_ascii_lowercase();
-                lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm")
-            })
-            .cloned()
-            .collect();
-        html_entries.sort();
-        spine_paths = html_entries;
-    }
+    let book_title = if book.metadata.title == "Untitled Book" && !fallback_title.is_empty() {
+        fallback_title.to_owned()
+    } else {
+        book.metadata.title.clone()
+    };
+    let book_author = book.metadata.creators.join(", ");
 
     let enc_epub = percent_encode_query_value(epub_path_str);
     let mut chapters_html = String::new();
-    let mut toc_options = String::new();
+    let mut chapter_titles: Vec<String> = Vec::with_capacity(book.spine.len());
 
-    for (idx, chapter_path) in spine_paths.iter().enumerate() {
-        let Some(raw) = lookup_zip_entry(by_name, lower_index, chapter_path) else {
-            continue;
-        };
-        let raw_str = String::from_utf8_lossy(raw);
-        let ch_dir = zip_parent_dir(chapter_path);
+    for idx in 0..book.spine.len() {
         let ch_num = idx + 1;
-
-        let ch_title = extract_xml_tag_text(&raw_str, "h1")
-            .or_else(|| extract_xml_tag_text(&raw_str, "h2"))
-            .or_else(|| extract_xml_tag_text(&raw_str, "title"))
-            .map(|t| strip_html_tags(&t).trim().to_owned())
-            .filter(|t| !t.is_empty() && t.len() <= 120)
-            .unwrap_or_else(|| format!("Chapter {ch_num}"));
-
-        let body_inner = extract_html_body(&raw_str);
-        let no_scripts = strip_script_tags(body_inner);
-        let rewritten = rewrite_html_relative_urls(&no_scripts, |rel| {
-            let (clean_rel, frag) = split_url_fragment(rel);
-            let resolved = resolve_zip_relative(ch_dir, clean_rel)?;
-            // If it points to another spine chapter, jump to its anchor in this page.
-            if let Some(target_idx) = spine_paths.iter().position(|p| p == &resolved) {
-                return Some(format!("#ch-{}", target_idx + 1));
+        let Ok(sanitized) = book.sanitize_chapter_body(idx, |resolved, frag, is_anchor| {
+            // If an anchor points to another spine chapter, jump within this page.
+            if is_anchor {
+                if let Some(target_idx) = book.find_spine_index(resolved) {
+                    if let Some(f) = frag {
+                        return Some(format!("#{f}"));
+                    }
+                    return Some(format!("#ch-{}", target_idx + 1));
+                }
             }
             let url = format!(
                 "/reader/epub?path={enc_epub}&resource={}",
-                percent_encode_query_value(&resolved)
+                percent_encode_query_value(resolved)
             );
             if let Some(f) = frag {
                 Some(format!("{url}#{f}"))
             } else {
                 Some(url)
             }
-        });
+        }) else {
+            continue;
+        };
 
-        let escaped_ch_title = escape_html(&ch_title);
-        toc_options.push_str(&format!(
-            "<option value=\"ch-{ch_num}\">{ch_num}. {escaped_ch_title}</option>"
-        ));
+        chapter_titles.push(sanitized.title);
         chapters_html.push_str(&format!(
-            "<article class=\"chapter\" id=\"ch-{ch_num}\" data-chapter=\"{ch_num}\" dir=\"auto\">{rewritten}</article>"
+            "<article class=\"chapter\" id=\"ch-{ch_num}\" data-chapter=\"{ch_num}\" dir=\"auto\">{}</article>",
+            sanitized.body_html
         ));
+    }
+
+    let mut toc_options = String::new();
+    if !book.toc.is_empty() {
+        append_epub_toc_options(&book.toc, 0, &mut toc_options);
+    } else {
+        for (idx, title) in chapter_titles.iter().enumerate() {
+            let ch_num = idx + 1;
+            let escaped_ch_title = escape_html(title);
+            toc_options.push_str(&format!(
+                "<option value=\"ch-{ch_num}\">{ch_num}. {escaped_ch_title}</option>"
+            ));
+        }
     }
 
     if chapters_html.is_empty() {
@@ -3634,7 +3538,7 @@ fn render_epub_quiet_paper_html(
     } else {
         format!("<div class=\"book-author\" dir=\"auto\">{escaped_author}</div>")
     };
-    let chapter_count = spine_paths.len().max(1);
+    let chapter_count = book.spine.len().max(1);
 
     format!(
         r#"<!DOCTYPE html>
@@ -3894,14 +3798,14 @@ fn is_external_or_special_url(raw: &str) -> bool {
     let mut i = 0;
 
     while i < bytes.len() {
-        let rest = &html[i..];
-        let matched_attr = if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("src=") {
-            Some(4usize)
-        } else if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("href=") {
-            Some(5usize)
-        } else {
-            None
-        };
+        let matched_attr =
+            if bytes[i..].len() >= 4 && bytes[i..i + 4].eq_ignore_ascii_case(b"src=") {
+                Some(4usize)
+            } else if bytes[i..].len() >= 5 && bytes[i..i + 5].eq_ignore_ascii_case(b"href=") {
+                Some(5usize)
+            } else {
+                None
+            };
 
         if let Some(attr_len) = matched_attr {
             let prev_ok = i == 0
@@ -3937,109 +3841,6 @@ fn is_external_or_special_url(raw: &str) -> bool {
         i += ch.len_utf8();
     }
 
-    out
-}
-
-fn find_xml_tag_attrs(xml: &str, tag_name: &str) -> Vec<String> {
-    let lower = xml.to_ascii_lowercase();
-    let needle = format!("<{}", tag_name.to_ascii_lowercase());
-    let mut results = Vec::new();
-    let mut pos = 0;
-    while let Some(found) = lower[pos..].find(&needle) {
-        let start = pos + found;
-        let after_name = start + needle.len();
-        let boundary_ok = lower
-            .as_bytes()
-            .get(after_name)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
-        if boundary_ok {
-            if let Some(end_rel) = xml[after_name..].find('>') {
-                let end = after_name + end_rel;
-                results.push(xml[after_name..end].to_owned());
-                pos = end + 1;
-                continue;
-            }
-        }
-        pos = after_name;
-    }
-    results
-}
-
-fn get_attr(attrs: &str, name: &str) -> Option<String> {
-    let lower = attrs.to_ascii_lowercase();
-    let needle = format!("{}=", name.to_ascii_lowercase());
-    let mut pos = 0;
-    while let Some(found) = lower[pos..].find(&needle) {
-        let start = pos + found;
-        let prev_ok = start == 0 || attrs.as_bytes()[start - 1].is_ascii_whitespace();
-        let val_pos = start + needle.len();
-        if prev_ok && val_pos < attrs.len() {
-            let quote = attrs.as_bytes()[val_pos];
-            if quote == b'"' || quote == b'\'' {
-                let inner_start = val_pos + 1;
-                if let Some(rel_end) = attrs[inner_start..].find(quote as char) {
-                    return Some(attrs[inner_start..inner_start + rel_end].to_owned());
-                }
-            }
-        }
-        pos = val_pos;
-    }
-    None
-}
-
-fn extract_xml_tag_text(xml: &str, tag_name: &str) -> Option<String> {
-    let lower = xml.to_ascii_lowercase();
-    let open = format!("<{}", tag_name.to_ascii_lowercase());
-    let close = format!("</{}>", tag_name.to_ascii_lowercase());
-    let mut pos = 0;
-    while let Some(found) = lower[pos..].find(&open) {
-        let start = pos + found;
-        let after_name = start + open.len();
-        let boundary_ok = lower
-            .as_bytes()
-            .get(after_name)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
-        if boundary_ok {
-            if let Some(gt_rel) = xml[after_name..].find('>') {
-                let content_start = after_name + gt_rel + 1;
-                if let Some(close_rel) = lower[content_start..].find(&close) {
-                    return Some(xml[content_start..content_start + close_rel].to_owned());
-                }
-            }
-        }
-        pos = after_name;
-    }
-    None
-}
-
-fn extract_html_body(html: &str) -> &str {
-    let lower = html.to_ascii_lowercase();
-    if let Some(body_start) = lower.find("<body") {
-        if let Some(gt_rel) = html[body_start..].find('>') {
-            let inner_start = body_start + gt_rel + 1;
-            if let Some(end_rel) = lower[inner_start..].rfind("</body>") {
-                return &html[inner_start..inner_start + end_rel];
-            }
-            return &html[inner_start..];
-        }
-    }
-    html
-}
-
-fn strip_script_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let lower = html.to_ascii_lowercase();
-    let mut pos = 0;
-    while let Some(found) = lower[pos..].find("<script") {
-        let start = pos + found;
-        out.push_str(&html[pos..start]);
-        if let Some(end_rel) = lower[start..].find("</script>") {
-            pos = start + end_rel + "</script>".len();
-        } else {
-            return out;
-        }
-    }
-    out.push_str(&html[pos..]);
     out
 }
 
@@ -4222,6 +4023,215 @@ mod reader_tests {
         assert!(html.contains("Hello from an EPUB chapter."));
         assert!(html.contains("dir=\"auto\""));
         assert!(!html.contains("alert(1)"), "script tags must be stripped");
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn snapshot_endpoint_strips_xss_injects_csp_and_decodes_meta_charset() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zn-reader-snapshot-xss-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let html_path = tmp_dir.join("hostile.html");
+        let raw_bytes = concat!(
+            "<!doctype html><html><head>",
+            "<meta charset=\"iso-8859-1\">",
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+            "<base href=\"https://evil.example/\">",
+            "<style>body { width: expression(alert(1)); }</style>",
+            "<script>alert('xss')</script>",
+            "</head><body onload=\"evil()\">",
+            "<p>Caf\u{00e9}</p>",
+            "<img/onerror=alert(2) src=\"fig.png\">",
+            "<a href=\"&#x6a;&#x61;vascript:alert(3)\">bad</a>",
+            "<iframe src=\"https://evil.example\"></iframe>",
+            "</body></html>"
+        );
+        // Encode as Latin-1 bytes so 0xE9 must be decoded via `<meta charset="iso-8859-1">`.
+        let latin1_bytes: Vec<u8> = raw_bytes.chars().map(|c| c as u8).collect();
+        std::fs::write(&html_path, &latin1_bytes).unwrap();
+
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: None,
+        })
+        .expect("start connector server");
+
+        let enc_html = percent_encode_query_value(&html_path.to_string_lossy());
+        let snap_url = format!("{}/reader/snapshot?path={enc_html}", server.base_url());
+        let resp = ureq::get(&snap_url).call().expect("GET /reader/snapshot");
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = resp.into_body().read_to_string().unwrap();
+
+        assert!(body.contains("Café"), "expected Latin-1 decode to UTF-8 Café: {body}");
+        assert!(body.contains("Content-Security-Policy"));
+        assert!(body.contains("/reader/asset?base=") && body.contains("&rel=fig.png"));
+        for forbidden in [
+            "<script",
+            "alert('xss')",
+            "onload",
+            "onerror",
+            "javascript:",
+            "<iframe",
+            "<base",
+            "http-equiv=\"refresh\"",
+            "expression(",
+        ] {
+            assert!(
+                !body.to_ascii_lowercase().contains(forbidden),
+                "snapshot XSS vector {forbidden:?} survived: {body}"
+            );
+        }
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn epub_endpoint_renders_epub3_nav_toc_and_blocks_resource_traversal() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zn-reader-epub3-nav-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let container_xml = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+        let opf_xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>EPUB 3 Nav Guide</dc:title>
+    <dc:creator>Grace Hopper</dc:creator>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="fig1" href="images/fig1.png" media-type="image/png"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#;
+        let nav_xhtml = br#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <nav epub:type="toc">
+    <ol>
+      <li>
+        <a href="text/ch1.xhtml">Part One: Compilers</a>
+        <ol>
+          <li><a href="text/ch1.xhtml#s1">Sub-section Alpha</a></li>
+        </ol>
+      </li>
+    </ol>
+  </nav>
+</body>
+</html>"#;
+        let ch1_xhtml = br#"<html xmlns="http://www.w3.org/1999/xhtml">
+<body>
+  <h1 id="s1" onclick="evil()">Compilers</h1>
+  <img src="../images/fig1.png" onerror="alert(1)"/>
+  <a href="javascript:alert(2)">bad</a>
+</body>
+</html>"#;
+
+        let epub_bytes = write_zip(&[
+            ZipWriteEntry {
+                name: "META-INF/container.xml",
+                data: container_xml,
+                deflate: false,
+            },
+            ZipWriteEntry {
+                name: "OEBPS/content.opf",
+                data: opf_xml,
+                deflate: true,
+            },
+            ZipWriteEntry {
+                name: "OEBPS/nav.xhtml",
+                data: nav_xhtml,
+                deflate: true,
+            },
+            ZipWriteEntry {
+                name: "OEBPS/text/ch1.xhtml",
+                data: ch1_xhtml,
+                deflate: true,
+            },
+            ZipWriteEntry {
+                name: "OEBPS/images/fig1.png",
+                data: b"\x89PNG\r\n\x1a\npng-data",
+                deflate: false,
+            },
+        ])
+        .expect("write epub3 zip");
+
+        let epub_path = tmp_dir.join("epub3.epub");
+        std::fs::write(&epub_path, &epub_bytes).unwrap();
+
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: None,
+        })
+        .expect("start connector server");
+
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+
+        let enc_epub = percent_encode_query_value(&epub_path.to_string_lossy());
+        let resp = agent
+            .get(&format!("{}/reader/epub?path={enc_epub}", server.base_url()))
+            .call()
+            .expect("GET /reader/epub");
+        assert_eq!(resp.status().as_u16(), 200);
+        let html = resp.into_body().read_to_string().unwrap();
+
+        assert!(html.contains("Part One: Compilers"));
+        assert!(html.contains("— Sub-section Alpha"));
+        assert!(html.contains("OEBPS%2Fimages%2Ffig1.png"));
+        assert!(!html.contains("onclick"));
+        assert!(!html.contains("onerror"));
+        assert!(!html.contains("javascript:alert"));
+
+        // Safe resource fetch succeeds with image/png
+        let res_ok = agent
+            .get(&format!(
+                "{}/reader/epub?path={enc_epub}&resource=OEBPS%2Fimages%2Ffig1.png",
+                server.base_url()
+            ))
+            .call()
+            .expect("GET valid resource");
+        assert_eq!(res_ok.status().as_u16(), 200);
+        assert_eq!(
+            res_ok
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+
+        // Traversal resource fetch must be rejected with 403
+        let res_trav = agent
+            .get(&format!(
+                "{}/reader/epub?path={enc_epub}&resource=..%2F..%2Fetc%2Fpasswd",
+                server.base_url()
+            ))
+            .call()
+            .expect("GET traversal resource");
+        assert_eq!(res_trav.status().as_u16(), 403);
 
         server.stop();
         let _ = std::fs::remove_dir_all(&tmp_dir);
