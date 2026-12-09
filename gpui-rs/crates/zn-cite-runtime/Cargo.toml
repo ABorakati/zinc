@@ -22,6 +22,7 @@ zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq.workspace = true
+flate2 = "1"
 # Bytecode cache authentication (HMAC-SHA256 with a per-install random secret).
 hmac = "0.12"
 sha2 = "0.10"

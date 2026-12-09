@@ -13,6 +13,7 @@ mod attachment_previews;
 mod attachments_and_loading;
 mod bbt_app;
 mod cite_preview;
+mod citeproc_js_install_ui;
 mod connectors_and_wasm;
 mod creator_editing;
 mod dec_dialogs_reader_ui;

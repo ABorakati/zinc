@@ -10992,6 +10992,7 @@ dependencies = [
  "anyhow",
  "citeproc",
  "citeproc-locales",
+ "flate2",
  "getrandom 0.3.4",
  "hmac",
  "icu_collator",

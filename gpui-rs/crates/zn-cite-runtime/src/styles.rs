@@ -91,8 +91,8 @@ pub fn citeproc_js_install_hint() -> String {
     let user_path = user_vendor_dir().join("citeproc_commonjs.js");
     format!(
         "Optional citeproc-js runtime not found (Zinc uses built-in citeproc-rs by default). \
-         To enable citeproc-js, place citeproc_commonjs.js at {} (or <exe_dir>/vendor/citeproc_commonjs.js), \
-         or set ZN_CITEPROC_JS.",
+         Download it automatically in Settings > Cite > Formatting mode, place citeproc_commonjs.js at {} \
+         (or <exe_dir>/vendor/citeproc_commonjs.js), or set ZN_CITEPROC_JS.",
         user_path.display()
     )
 }

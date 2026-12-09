@@ -21,6 +21,7 @@ mod cite_session_qjs;
 mod cite_session_v8;
 #[cfg(target_arch = "wasm32")]
 mod cite_session_web;
+pub mod citeproc_install;
 pub mod citeproc_js;
 #[cfg(not(target_arch = "wasm32"))]
 mod collation;
@@ -50,7 +51,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,16 @@ pub use cite_session::{
     BibliographyDetail, BibliographyEntry, CiteCluster, CiteClusterItem, CiteSessionErrorKind,
     CiteSessionKey, CiteSessionUpdate, CiteStyleSummary, ClusterChange, ClusterRef,
     session_error_kind,
+};
+pub use citeproc_install::{
+    CITEPROC_JS_FILENAME, CITEPROC_JS_TARBALL_SHA256, CITEPROC_JS_TARBALL_URL,
+    CITEPROC_JS_VERSION, CiteprocJsInstallResult, CiteprocJsSource, CiteprocJsStatus,
+    CiteprocSourceInfo, citeproc_js_status,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use citeproc_install::{
+    download_and_install_citeproc_js, install_citeproc_js_from_tarball_bytes,
+    remove_user_citeproc_js,
 };
 pub use csl_convert::{zotero_item_to_csl_json, zotero_item_to_csl_json_with};
 pub use doc_scanner::{
@@ -313,7 +324,7 @@ pub struct CiteRuntime {
     /// Open document citation sessions (`cite_session`).
     sessions: cite_session::SessionRegistry,
     #[cfg(not(target_arch = "wasm32"))]
-    citeproc_path: Option<PathBuf>,
+    citeproc_path: RwLock<Option<PathBuf>>,
     /// The citeproc-js worker, started on first use and replaced when it dies (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     citeproc: Mutex<WorkerSlot>,
@@ -579,7 +590,7 @@ impl CiteRuntime {
                 include_paper_urls: std::sync::atomic::AtomicBool::new(false),
                 styles,
                 sessions: Default::default(),
-                citeproc_path,
+                citeproc_path: RwLock::new(citeproc_path),
                 citeproc: Mutex::new(WorkerSlot::default()),
                 js_backend: if backend.is_built_in() {
                     backend
@@ -661,6 +672,49 @@ impl CiteRuntime {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn current_citeproc_path(&self) -> Option<PathBuf> {
+        self.citeproc_path
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Re-discover optional `citeproc_commonjs.js` on disk and reset the JS worker slot and cached
+    /// document sessions so installing or removing `citeproc-js` takes effect immediately with no
+    /// restart.
+    pub fn reload_citeproc_js(&self) -> Option<std::path::PathBuf> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let discovered = discover_citeproc_js();
+            self.set_citeproc_path(discovered.clone());
+            discovered
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
+    /// Replace the active `citeproc_commonjs.js` path, stopping any running worker, clearing retry
+    /// backoff, and clearing cached document citation sessions.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_citeproc_path(&self, path: Option<PathBuf>) {
+        {
+            let mut guard = self
+                .citeproc_path
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = path;
+        }
+        {
+            let mut slot = self.worker_slot();
+            slot.host = None;
+            slot.failed_at = None;
+        }
+        self.sessions.clear();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn worker_slot(&self) -> std::sync::MutexGuard<'_, WorkerSlot> {
         self.citeproc.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -670,7 +724,7 @@ impl CiteRuntime {
     /// Concurrent callers wait for one start.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn citeproc_worker(&self) -> Option<Arc<CiteprocHost>> {
-        let path = self.citeproc_path.as_ref()?;
+        let path = self.current_citeproc_path()?;
         let mut slot = self.worker_slot();
         if let Some(host) = &slot.host {
             if host.is_alive() {
@@ -686,7 +740,7 @@ impl CiteRuntime {
             return None;
         }
         match CiteprocHost::spawn(
-            path,
+            &path,
             self.js_backend,
             self.v8_warm_styles(),
             self.js_timeout,
@@ -773,7 +827,7 @@ impl CiteRuntime {
     pub fn prewarm(self: &Arc<Self>, style_id: &str, locale: Option<&str>) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.citeproc_path.is_none() {
+            if self.current_citeproc_path().is_none() {
                 return;
             }
             let this = Arc::clone(self);
@@ -818,7 +872,7 @@ impl CiteRuntime {
     pub fn citeproc_available(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.citeproc_path.is_some() && {
+            self.current_citeproc_path().is_some() && {
                 let slot = self.worker_slot();
                 slot.host.as_ref().is_some_and(|h| h.is_alive())
                     || !slot
@@ -853,10 +907,9 @@ impl CiteRuntime {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let path = self
-                .citeproc_path
-                .as_ref()
+                .current_citeproc_path()
                 .ok_or_else(|| anyhow!("{}", citeproc_js_install_hint()))?;
-            let source = fs::read_to_string(path)?;
+            let source = fs::read_to_string(&path)?;
             compile_bytecode_cache(&source)
         }
         #[cfg(target_arch = "wasm32")]
@@ -2970,8 +3023,8 @@ mod tests {
     fn citeproc_js_absent_behaves_gracefully_with_clear_message() {
         assert_eq!(CiteRuntimeEngine::default(), CiteRuntimeEngine::CiteprocRs);
 
-        let mut runtime = CiteRuntime::new();
-        runtime.citeproc_path = None;
+        let runtime = CiteRuntime::new();
+        runtime.set_citeproc_path(None);
         assert!(!runtime.citeproc_available());
         assert_eq!(runtime.document_engine(), CiteRuntimeEngine::CiteprocRs);
 
@@ -3013,6 +3066,24 @@ mod tests {
                 && bc_err.to_string().contains("citeproc_commonjs.js"),
             "unexpected bytecode error: {bc_err}"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn citeproc_js_hot_reload_toggles_availability_without_restart() {
+        let runtime = CiteRuntime::new();
+        runtime.set_citeproc_path(None);
+        assert!(!runtime.citeproc_available());
+
+        let fake_path = std::env::temp_dir().join(format!(
+            "zn_citeproc_hot_reload_{}.js",
+            std::process::id()
+        ));
+        runtime.set_citeproc_path(Some(fake_path.clone()));
+        assert!(runtime.citeproc_available());
+
+        runtime.set_citeproc_path(None);
+        assert!(!runtime.citeproc_available());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

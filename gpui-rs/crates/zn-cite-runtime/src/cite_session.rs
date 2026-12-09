@@ -465,6 +465,11 @@ impl SessionRegistry {
     fn remove(&self, key: &str) -> Option<Backend> {
         self.with(|r| r.entries.remove(key).map(|(b, _)| b))
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn clear(&self) {
+        self.with(|r| r.entries.clear());
+    }
 }
 
 /// Which JS host can run `__znSession`, if any.

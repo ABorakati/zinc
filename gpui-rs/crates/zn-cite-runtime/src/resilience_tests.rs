@@ -32,7 +32,7 @@ fn items() -> Vec<Value> {
 fn runtime(backend: CiteJsBackend) -> Option<CiteRuntime> {
     let mut rt = CiteRuntime::with_js_backend(backend);
     rt.js_timeout = GENEROUS;
-    rt.citeproc_path.is_some().then_some(rt)
+    rt.current_citeproc_path().is_some().then_some(rt)
 }
 
 fn cite(rt: &CiteRuntime) -> FormattedCitation {
@@ -198,12 +198,12 @@ fn citeproc_js_style_errors_are_reported_not_hidden() {
 #[test]
 fn failed_worker_start_is_retried() {
     let Some(mut rt) = runtime(CiteJsBackend::QuickJs) else { return };
-    let real = rt.citeproc_path.clone().unwrap();
+    let real = rt.current_citeproc_path().unwrap();
     let dir = std::env::temp_dir().join(format!("zn-cite-respawn-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let late = dir.join("citeproc_commonjs.js");
-    rt.citeproc_path = Some(late.clone());
+    rt.set_citeproc_path(Some(late.clone()));
     rt.spawn_retry_after = Duration::from_secs(2);
 
     let out = cite(&rt);

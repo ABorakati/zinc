@@ -26,7 +26,7 @@ Zinc has three formatters that turn a style and your items into citations and re
 | Card | Formatter | Badge | What it is |
 | --- | --- | --- | --- |
 | **Recommended** | citeproc-rs | Default | A rewrite in Rust of citeproc-js, built into Zinc. Fast, and gives the same result as Zotero for almost every style. It works the same on desktop and in the browser. |
-| **Zotero's formatter** | citeproc-js (optional) | Slower · Optional | The formatter Zotero itself uses, supported as an optional user-supplied script (not bundled in Zinc's MIT OR Apache-2.0 release). Place `citeproc_commonjs.js` in `<data_dir>/vendor/` or set `ZN_CITEPROC_JS` to enable it when you need bug-for-bug `citeproc-js` parity. |
+| **Zotero's formatter** | citeproc-js (optional) | Optional · Download | The formatter Zotero itself uses, supported as an optional unbundled script (CPAL-1.0 / AGPL-3.0; not bundled in Zinc's MIT OR Apache-2.0 release). Click **Download citeproc-js** in **Settings > Cite > Formatting mode** on Windows, macOS, or Linux to install and activate it automatically with no restart (or place `citeproc_commonjs.js` in `<data_dir>/vendor/` or set `ZN_CITEPROC_JS`). |
 | **Quick preview** | Hayagriva | Basic | A separate formatter, written for the Typst typesetting system. It is the fastest, but it handles fewer style details. It suits very large libraries. |
 
 Click **How do these differ?** under the cards for the longer description.

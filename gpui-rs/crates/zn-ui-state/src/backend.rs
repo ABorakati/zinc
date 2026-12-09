@@ -319,6 +319,8 @@ pub struct AppState {
     /// Zotero's "Include URLs of paper articles in references" (off by default).
     pub cite_paper_article_urls: bool,
     pub cite_style: String,
+    pub citeproc_js_installing: bool,
+    pub citeproc_js_error: Option<String>,
     /// Universal Floating Citation Picker ("SmartCite Anywhere") settings & state.
     pub universal_picker_hotkey_enabled: bool,
     pub universal_picker_hotkey: String,
@@ -862,6 +864,8 @@ impl AppState {
             cite_engine: prefs.cite_engine,
             cite_paper_article_urls: prefs.cite_paper_article_urls,
             cite_style: prefs.cite_style,
+            citeproc_js_installing: false,
+            citeproc_js_error: None,
             universal_picker_hotkey_enabled: prefs.universal_picker_hotkey_enabled,
             universal_picker_hotkey: prefs.universal_picker_hotkey,
             universal_picker_default_format: prefs.universal_picker_default_format,
@@ -1158,6 +1162,172 @@ impl AppState {
         self.refresh_cite_preview(cx);
         self.save_prefs_now();
         cx.notify();
+    }
+
+    /// Change the active citation formatting engine, sync it to document sessions (Word,
+    /// LibreOffice, Google Docs), refresh the live preview, and persist the preference.
+    pub fn set_cite_engine(&mut self, engine: CiteEngine, cx: &mut Context<Self>) {
+        self.cite_engine = engine;
+        self.cite_runtime.set_document_engine(runtime_engine(engine));
+        self.ensure_cite_preview(cx);
+        self.save_prefs_now();
+        cx.notify();
+    }
+
+    /// Current installation status of optional `citeproc-js` (`citeproc_commonjs.js`).
+    pub fn citeproc_js_status(&self) -> zn_cite_runtime::CiteprocJsStatus {
+        zn_cite_runtime::citeproc_js_status()
+    }
+
+    /// Re-scan disk for `citeproc_commonjs.js`, hot-reload the live `CiteRuntime`, and refresh
+    /// citation previews without restarting Zinc.
+    pub fn refresh_citeproc_js_runtime(&mut self, cx: &mut Context<Self>) {
+        let _ = self.cite_runtime.reload_citeproc_js();
+        self.service_status.citeproc_ready = self.cite_runtime.citeproc_available();
+        self.refresh_cite_preview(cx);
+        cx.notify();
+    }
+
+    /// Download and verify upstream `citeproc-js` (`citeproc_commonjs.js`, CPAL-1.0 / AGPL-3.0,
+    /// unbundled) into Zinc's per-user vendor folder and hot-reload `CiteRuntime` in place.
+    pub fn install_optional_citeproc_js(
+        &mut self,
+        select_after_install: bool,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.citeproc_js_installing {
+                return;
+            }
+            self.citeproc_js_installing = true;
+            self.citeproc_js_error = None;
+            cx.notify();
+
+            let vendor_dir = zn_cite_runtime::user_vendor_dir();
+            let source_url = zn_cite_runtime::CITEPROC_JS_TARBALL_URL.to_owned();
+            let expected_sha = zn_cite_runtime::CITEPROC_JS_TARBALL_SHA256.to_owned();
+
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        zn_cite_runtime::download_and_install_citeproc_js(
+                            &vendor_dir,
+                            &source_url,
+                            Some(&expected_sha),
+                        )
+                    })
+                    .await;
+
+                let _ = this.update(cx, |st, cx| {
+                    st.citeproc_js_installing = false;
+                    match res {
+                        Ok(installed) => {
+                            let _ = st.cite_runtime.reload_citeproc_js();
+                            st.service_status.citeproc_ready =
+                                st.cite_runtime.citeproc_available();
+                            st.citeproc_js_error = None;
+                            if select_after_install {
+                                st.cite_engine = CiteEngine::Citeproc;
+                                st.cite_runtime
+                                    .set_document_engine(runtime_engine(CiteEngine::Citeproc));
+                                st.save_prefs_now();
+                            }
+                            st.prewarm_citations();
+                            st.refresh_cite_preview(cx);
+                            st.toast(
+                                format!("Installed citeproc-js ({})", installed.version),
+                                Some(
+                                    "Ready to use immediately — no restart needed.".to_owned(),
+                                ),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            st.citeproc_js_error = Some(msg.clone());
+                            st.toast(
+                                "citeproc-js download failed",
+                                Some(msg),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = select_after_install;
+            self.toast(
+                "Automatic citeproc-js install is available in Zinc Desktop",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+        }
+    }
+
+    /// Remove the user-installed `citeproc_commonjs.js` from `<data_dir>/vendor/`, hot-reload
+    /// `CiteRuntime`, and fall back cleanly to built-in `citeproc-rs` if it was active.
+    pub fn remove_optional_citeproc_js(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.citeproc_js_installing {
+                return;
+            }
+            let vendor_dir = zn_cite_runtime::user_vendor_dir();
+            match zn_cite_runtime::remove_user_citeproc_js(&vendor_dir) {
+                Ok(removed) => {
+                    let remaining = self.cite_runtime.reload_citeproc_js();
+                    self.service_status.citeproc_ready = self.cite_runtime.citeproc_available();
+                    self.citeproc_js_error = None;
+                    let mut reverted = false;
+                    if remaining.is_none() && self.cite_engine == CiteEngine::Citeproc {
+                        self.cite_engine = CiteEngine::CiteprocRs;
+                        self.cite_runtime
+                            .set_document_engine(runtime_engine(CiteEngine::CiteprocRs));
+                        self.save_prefs_now();
+                        reverted = true;
+                    }
+                    self.refresh_cite_preview(cx);
+                    if removed {
+                        let detail = if reverted {
+                            "Switched formatting mode back to built-in citeproc-rs."
+                        } else {
+                            "Removed user-installed citeproc_commonjs.js."
+                        };
+                        self.toast(
+                            "Removed citeproc-js",
+                            Some(detail.to_owned()),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.citeproc_js_error = Some(msg.clone());
+                    self.toast(
+                        "Could not remove citeproc-js",
+                        Some(msg),
+                        ToastKind::Error,
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cx;
+        }
     }
 
     /// Snapshot of installed WASM web-extractor plugins and optional Zotero site translators for

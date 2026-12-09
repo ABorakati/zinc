@@ -14,7 +14,10 @@ use gpui::{
     Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
     WeakEntity, Window, div, px, relative, rgb,
 };
-use zn_cite_runtime::{CiteRuntimeEngine, EnginePreviewOutput, RepoStyleEntry, ThreeEnginePreview};
+use zn_cite_runtime::{
+    CiteRuntimeEngine, CiteprocJsSource, CiteprocJsStatus, EnginePreviewOutput, RepoStyleEntry,
+    ThreeEnginePreview,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_services::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{
@@ -699,6 +702,9 @@ pub(crate) struct SettingsSnapshot {
     cite_engine: CiteEngine,
     cite_paper_article_urls: bool,
     cite_style: String,
+    citeproc_js_status: CiteprocJsStatus,
+    citeproc_js_installing: bool,
+    citeproc_js_error: Option<String>,
     universal_picker_hotkey_enabled: bool,
     universal_picker_hotkey: String,
     universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
@@ -772,6 +778,9 @@ impl SettingsSnapshot {
             cite_engine: s.cite_engine,
             cite_paper_article_urls: s.cite_paper_article_urls,
             cite_style: s.cite_style.clone(),
+            citeproc_js_status: s.citeproc_js_status(),
+            citeproc_js_installing: s.citeproc_js_installing,
+            citeproc_js_error: s.citeproc_js_error.clone(),
             universal_picker_hotkey_enabled: s.universal_picker_hotkey_enabled,
             universal_picker_hotkey: s.universal_picker_hotkey.clone(),
             universal_picker_default_format: s.universal_picker_default_format,
@@ -5719,6 +5728,14 @@ impl SettingsView {
                 "How do these differ?"
             });
 
+        let (citeproc_card_badge, citeproc_card_tone) = if snap.citeproc_js_installing {
+            ("Downloading…", BadgeTone::Primary)
+        } else if snap.citeproc_js_status.installed {
+            ("Slower · Installed", BadgeTone::Primary)
+        } else {
+            ("Optional · Download", BadgeTone::Muted)
+        };
+
         let cards = div()
             .flex()
             .flex_row()
@@ -5734,10 +5751,7 @@ impl SettingsView {
                 is_citeproc_rs,
                 Box::new(move |_window, cx| {
                     state_citeproc_rs.update(cx, |s, cx| {
-                        s.cite_engine = CiteEngine::CiteprocRs;
-                        s.ensure_cite_preview(cx);
-                        s.save_prefs_now();
-                        cx.notify();
+                        s.set_cite_engine(CiteEngine::CiteprocRs, cx);
                     });
                 }),
             ))
@@ -5745,16 +5759,13 @@ impl SettingsView {
                 "settings-cite-engine-citeproc",
                 "Zotero's formatter",
                 "citeproc-js",
-                "Slower",
-                BadgeTone::Primary,
+                citeproc_card_badge,
+                citeproc_card_tone,
                 "The same formatter Zotero uses. Choose this if a citation looks different from Zotero.",
                 is_citeproc,
                 Box::new(move |_window, cx| {
                     state_citeproc.update(cx, |s, cx| {
-                        s.cite_engine = CiteEngine::Citeproc;
-                        s.ensure_cite_preview(cx);
-                        s.save_prefs_now();
-                        cx.notify();
+                        s.set_cite_engine(CiteEngine::Citeproc, cx);
                     });
                 }),
             ))
@@ -5768,13 +5779,12 @@ impl SettingsView {
                 is_hayagriva,
                 Box::new(move |_window, cx| {
                     state_hayagriva.update(cx, |s, cx| {
-                        s.cite_engine = CiteEngine::Hayagriva;
-                        s.ensure_cite_preview(cx);
-                        s.save_prefs_now();
-                        cx.notify();
+                        s.set_cite_engine(CiteEngine::Hayagriva, cx);
                     });
                 }),
             ));
+
+        let citeproc_panel = self.render_citeproc_js_installer_panel(snap, theme);
 
         let detail = |name: &'static str, plain: &'static str, body: &'static str| {
             div()
@@ -5813,9 +5823,10 @@ impl SettingsView {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(8.))
             .w_full()
             .child(cards)
+            .child(citeproc_panel)
             .child(div().flex().flex_row().child(info_button))
             .when(info_open, |d| {
                 d.child(
@@ -5853,6 +5864,235 @@ impl SettingsView {
                         ),
                 )
             })
+    }
+
+    fn render_citeproc_js_installer_panel(
+        &self,
+        snap: &SettingsSnapshot,
+        theme: &ThemeTokens,
+    ) -> gpui::Stateful<Div> {
+        let status = &snap.citeproc_js_status;
+        let busy = snap.citeproc_js_installing;
+        let (badge_label, badge_tone, summary_line) =
+            citeproc_js_status_presentation(status, busy);
+
+        let mut action_buttons = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !status.installed && status.source != CiteprocJsSource::EnvDisabled {
+                let st_dl = self.state.clone();
+                let btn_label = if busy {
+                    "Downloading…"
+                } else {
+                    "Download citeproc-js"
+                };
+                action_buttons = action_buttons.child(
+                    button(
+                        "settings-download-citeproc-js",
+                        btn_label,
+                        Some("download"),
+                        ButtonVariant::Primary,
+                        26.,
+                        theme,
+                    )
+                    .debug_selector(|| "settings-download-citeproc-js".to_owned())
+                    .on_click(move |_ev, _window, cx| {
+                        if busy {
+                            return;
+                        }
+                        st_dl.update(cx, |s, cx| s.install_optional_citeproc_js(true, cx));
+                    }),
+                );
+            }
+
+            let folder_to_open: Option<std::path::PathBuf> = status
+                .path
+                .as_deref()
+                .and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf))
+                .or_else(|| status.default_vendor_dir.as_deref().map(std::path::PathBuf::from));
+            if let Some(folder) = folder_to_open {
+                let st_open = self.state.clone();
+                action_buttons = action_buttons.child(
+                    button(
+                        "settings-open-citeproc-js-dir",
+                        "Open Folder",
+                        Some("folder-open"),
+                        ButtonVariant::Outline,
+                        26.,
+                        theme,
+                    )
+                    .debug_selector(|| "settings-open-citeproc-js-dir".to_owned())
+                    .on_click(move |_ev, _window, cx| {
+                        let _ = std::fs::create_dir_all(&folder);
+                        let res = open_directory_in_file_manager(&folder);
+                        let dir_display = folder.display().to_string();
+                        st_open.update(cx, |s, cx| match res {
+                            Ok(_) => s.toast(
+                                "Opened vendor folder",
+                                Some(dir_display),
+                                ToastKind::Info,
+                                cx,
+                            ),
+                            Err(err) => s.toast(
+                                "Could not open vendor folder",
+                                Some(err),
+                                ToastKind::Error,
+                                cx,
+                            ),
+                        });
+                    }),
+                );
+            }
+
+            if status.installed && status.is_user_managed {
+                let st_rm = self.state.clone();
+                action_buttons = action_buttons.child(
+                    button(
+                        "settings-remove-citeproc-js",
+                        "Remove",
+                        Some("trash-2"),
+                        ButtonVariant::Danger,
+                        26.,
+                        theme,
+                    )
+                    .debug_selector(|| "settings-remove-citeproc-js".to_owned())
+                    .on_click(move |_ev, _window, cx| {
+                        if busy {
+                            return;
+                        }
+                        st_rm.update(cx, |s, cx| s.remove_optional_citeproc_js(cx));
+                    }),
+                );
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            action_buttons = action_buttons.child(status_badge(
+                "Desktop only",
+                BadgeTone::Muted,
+                theme,
+            ));
+        }
+
+        let highlight_border = snap.cite_engine == CiteEngine::Citeproc && !status.installed;
+        let mut card = div()
+            .id("settings-citeproc-js-panel")
+            .debug_selector(|| "settings-citeproc-js-panel".to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .w_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if highlight_border {
+                theme.primary_line
+            } else {
+                theme.border_soft
+            })
+            .bg(theme.card)
+            .p(px(12.));
+
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5 * theme.scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child("citeproc-js runtime"),
+                                )
+                                .child(status_badge(badge_label, badge_tone, theme))
+                                .child(status_badge(
+                                    "Optional · CPAL-1.0 / AGPL-3.0 · Not bundled",
+                                    BadgeTone::Muted,
+                                    theme,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .child(summary_line),
+                        ),
+                )
+                .child(action_buttons),
+        );
+
+        if let Some(path) = status.path.as_deref() {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .bg(theme.muted)
+                    .px(px(10.))
+                    .py(px(6.))
+                    .child(icon("folder", 12., theme.muted_foreground))
+                    .child(
+                        div()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(11. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(path.to_owned()),
+                    ),
+            );
+        }
+
+        if let Some(err) = snap.citeproc_js_error.as_deref() {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted)
+                    .px(px(10.))
+                    .py(px(7.))
+                    .child(icon("alert-triangle", 13., theme.foreground))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.foreground)
+                            .child(format!("Download failed: {err}")),
+                    ),
+            );
+        }
+
+        card
     }
 
     fn render_csl_style_picker(
@@ -9618,6 +9858,115 @@ mod tests {
                 matches.iter().map(|m| m.id).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn citeproc_js_download_settings_are_searchable_in_cite_section() {
+        for query in ["citeproc-js", "citeproc-rs", "download", "formatter"] {
+            let tokens = query_tokens(query);
+            let matches = matching_settings_for_section(SectionId::Cite, &tokens);
+            assert!(
+                matches.iter().any(|m| m.id == "cite.engine"),
+                "expected Cite section search for {query:?} to find cite.engine, got: {:?}",
+                matches.iter().map(|m| m.id).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn citeproc_js_status_presentation_covers_all_states() {
+        let missing = CiteprocJsStatus::default();
+        let (lbl, tone, summary) = citeproc_js_status_presentation(&missing, false);
+        assert_eq!(lbl, "Not installed");
+        assert!(matches!(tone, BadgeTone::Muted));
+        assert!(summary.contains("195 KB"));
+
+        let (busy_lbl, busy_tone, _) = citeproc_js_status_presentation(&missing, true);
+        assert_eq!(busy_lbl, "Downloading…");
+        assert!(matches!(busy_tone, BadgeTone::Primary));
+
+        let installed = CiteprocJsStatus {
+            installed: true,
+            source: CiteprocJsSource::UserVendor,
+            path: Some("/tmp/vendor/citeproc_commonjs.js".to_owned()),
+            default_vendor_dir: Some("/tmp/vendor".to_owned()),
+            version: Some("2.4.63".to_owned()),
+            size_bytes: Some(967_493),
+            is_user_managed: true,
+        };
+        let (ok_lbl, ok_tone, ok_summary) = citeproc_js_status_presentation(&installed, false);
+        assert_eq!(ok_lbl, "Installed · 2.4.63");
+        assert!(matches!(ok_tone, BadgeTone::Success));
+        assert!(ok_summary.contains("no restart"));
+
+        let env_over = CiteprocJsStatus {
+            installed: true,
+            source: CiteprocJsSource::EnvOverride,
+            is_user_managed: false,
+            ..installed.clone()
+        };
+        let (env_lbl, _, _) = citeproc_js_status_presentation(&env_over, false);
+        assert_eq!(env_lbl, "Custom (ZN_CITEPROC_JS)");
+
+        let disabled = CiteprocJsStatus {
+            installed: false,
+            source: CiteprocJsSource::EnvDisabled,
+            ..CiteprocJsStatus::default()
+        };
+        let (dis_lbl, _, dis_summary) = citeproc_js_status_presentation(&disabled, false);
+        assert_eq!(dis_lbl, "Disabled by env");
+        assert!(dis_summary.contains("ZN_CITEPROC_JS"));
+    }
+}
+
+fn citeproc_js_status_presentation(
+    status: &CiteprocJsStatus,
+    installing: bool,
+) -> (String, BadgeTone, String) {
+    if installing {
+        return (
+            "Downloading…".to_owned(),
+            BadgeTone::Primary,
+            format!(
+                "Downloading citeproc {} from npm and verifying SHA-256…",
+                zn_cite_runtime::CITEPROC_JS_VERSION
+            ),
+        );
+    }
+
+    match status.source {
+        CiteprocJsSource::UserVendor => {
+            let label = match status.version.as_deref().filter(|v| !v.is_empty()) {
+                Some(v) => format!("Installed · {v}"),
+                None => "Installed".to_owned(),
+            };
+            (
+                label,
+                BadgeTone::Success,
+                "Installed in Zinc's user vendor folder. Active immediately across Desktop, Word, LibreOffice, and Google Docs with no restart.".to_owned(),
+            )
+        }
+        CiteprocJsSource::EnvOverride => (
+            "Custom (ZN_CITEPROC_JS)".to_owned(),
+            BadgeTone::Success,
+            "Loaded from the ZN_CITEPROC_JS environment variable.".to_owned(),
+        ),
+        CiteprocJsSource::External => (
+            "Installed".to_owned(),
+            BadgeTone::Success,
+            "Loaded from an external vendor folder on disk.".to_owned(),
+        ),
+        CiteprocJsSource::EnvDisabled => (
+            "Disabled by env".to_owned(),
+            BadgeTone::Muted,
+            "Disabled because ZN_CITEPROC_JS is set to off/0/none. Unset it to enable citeproc-js."
+                .to_owned(),
+        ),
+        CiteprocJsSource::NotInstalled => (
+            "Not installed".to_owned(),
+            BadgeTone::Muted,
+            "Not bundled with Zinc's MIT OR Apache-2.0 release. Download automatically (~195 KB) to enable Zotero's exact JS formatter immediately — no restart needed.".to_owned(),
+        ),
     }
 }
 
