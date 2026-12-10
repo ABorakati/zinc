@@ -32,21 +32,21 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 				</p>
 				<h1 class="display" style="margin-bottom: 1.25rem">Download Zinc</h1>
 				<p class="lede" style="margin-bottom: 1.75rem" data-hero-lede>
-					Zinc is free and open source (MIT OR Apache-2.0). Download the native desktop app for your system, or grab the standalone Web Edition to run Zinc in any modern browser — nothing needs administrator rights, and nothing changes your Zotero library.
+					Zinc is free and open source (MIT OR Apache-2.0). Download the native desktop app for your system, or install the Browser Extension to run the full Zinc app right inside Chrome, Edge, or Firefox with zero local server — nothing needs administrator rights, and nothing changes your Zotero library.
 				</p>
 				<div class="actions">
 					<a class="btn btn-primary btn-lg" href={winSetup} data-primary-dl>
 						<Icon name="download" /><span data-primary-label>Download {version} for Windows</span>
 					</a>
-					<a class="btn btn-outline btn-lg" href={webZip}>
-						<Icon name="globe" />Download Web Edition (ZIP)
+					<a class="btn btn-outline btn-lg" href={extZip}>
+						<Icon name="globe" />Browser Extension (ZIP)
 					</a>
 					<a class="btn btn-ghost btn-lg" href={`${base}demo/`}>
 						<Icon name="mouse-pointer-click" />Try in browser
 					</a>
 				</div>
 				<p class="fine" style="margin-top: 1rem" data-hero-note>
-					Also available: <a href={winPortable} data-secondary-dl>Portable ZIP</a> · <a href={extZip}>Browser Extension (ZIP)</a> · <a href={releases}>All v{version} files on GitHub</a> · <a href="#agent">Install with an AI agent</a>
+					Also available: <a href={winPortable} data-secondary-dl>Portable ZIP</a> · <a href={webZip}>Self-Hosted Web Bundle (ZIP)</a> · <a href={releases}>All v{version} files on GitHub</a> · <a href="#agent">Install with an AI agent</a>
 				</p>
 			</div>
 			<div class="slip" data-reveal>
@@ -56,7 +56,7 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 						<tr style="--r:0"><td>Windows</td><td><a href="#install" data-pick-os="windows">Setup .exe / Portable .zip</a></td></tr>
 						<tr style="--r:0"><td>macOS</td><td><a href="#install" data-pick-os="macos">Apple Silicon .pkg / .zip</a></td></tr>
 						<tr style="--r:1"><td>Linux</td><td><a href="#install" data-pick-os="linux">x86-64 AppImage / .tar.gz</a></td></tr>
-						<tr style="--r:1"><td>Web Edition</td><td><a href={webZip}>Offline WASM bundle (~10 MB)</a></td></tr>
+						<tr style="--r:1"><td>Browser / Web</td><td><a href="#install" data-pick-os="web">Extension .zip (default) / Web .zip</a></td></tr>
 						<tr style="--r:2"><td>License</td><td>MIT OR Apache-2.0</td></tr>
 						<tr style="--r:3"><td>Updates</td><td>Velopack auto-update</td></tr>
 						<tr style="--r:4"><td>Released</td><td class="typed-date">{released}</td></tr>
@@ -79,7 +79,7 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 					<Icon name="terminal" size={15} />Linux
 				</button>
 				<button type="button" class="os-tab" role="tab" aria-selected="false" data-os-tab="web">
-					<Icon name="globe" size={15} />Web Edition (All OS)
+					<Icon name="globe" size={15} />Browser / Web (All OS)
 				</button>
 			</div>
 
@@ -93,7 +93,7 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 						<div class="actions" style="margin-top: 1.25rem">
 							<a class="btn btn-primary" href={winSetup}><Icon name="download" />Zinc-win-Setup.exe</a>
 							<a class="btn btn-outline" href={winPortable}><Icon name="download" />Portable ZIP</a>
-							<a class="btn btn-ghost" href={webZip}><Icon name="globe" />Web Edition (ZIP)</a>
+							<a class="btn btn-ghost" href={extZip}><Icon name="globe" />Browser Extension (ZIP)</a>
 						</div>
 					</div>
 					<div class="card">
@@ -106,7 +106,7 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 					</div>
 				</div>
 				<div style="margin-top: 1.75rem">
-					<p class="fine">Prefer the portable archive or an offline browser copy? Unzip <code>Zinc-win-Portable.zip</code> anywhere, or download <a href={webZip}><code>Zinc-Web-v{version}.zip</code></a> to run in any browser with zero install.</p>
+					<p class="fine">Prefer the portable archive or running in your browser? Unzip <code>Zinc-win-Portable.zip</code> anywhere, install <a href={extZip}><code>Zinc-Extension-{version}.zip</code></a> in Chrome/Edge with no local server, or grab <a href={webZip}><code>Zinc-Web-v{version}.zip</code></a> to self-host.</p>
 				</div>
 			</div>
 
@@ -120,7 +120,7 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 						<div class="actions" style="margin-top: 1.25rem">
 							<a class="btn btn-primary" href={macPkg}><Icon name="download" />Zinc-osx-arm64-Setup.pkg</a>
 							<a class="btn btn-outline" href={macPortable}><Icon name="download" />Portable .app ZIP</a>
-							<a class="btn btn-ghost" href={webZip}><Icon name="globe" />Web Edition (ZIP)</a>
+							<a class="btn btn-ghost" href={extZip}><Icon name="globe" />Browser Extension (ZIP)</a>
 						</div>
 					</div>
 					<div class="card">
@@ -144,7 +144,7 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 						<div class="actions" style="margin-top: 1.25rem">
 							<a class="btn btn-primary" href={linuxAppImage}><Icon name="download" />Zinc-linux-x64.AppImage</a>
 							<a class="btn btn-outline" href={linuxTarGz}><Icon name="download" />Portable .tar.gz</a>
-							<a class="btn btn-ghost" href={webZip}><Icon name="globe" />Web Edition (ZIP)</a>
+							<a class="btn btn-ghost" href={extZip}><Icon name="globe" />Browser Extension (ZIP)</a>
 						</div>
 					</div>
 					<div class="card">
@@ -158,39 +158,42 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 				</div>
 			</div>
 
-			<!-- Web Edition -->
+			<!-- Browser / Web Edition -->
 			<div class="os-panel" data-os-panel="web">
 				<div class="volume" style="align-items: start">
 					<div class="prose">
-						<h2 class="h2" style="margin-bottom: 1.1rem">Web / Browser Edition (All Platforms)</h2>
-						<p>The entire GPUI app compiled to WebAssembly — library, PDF reader, reading view, and <code>citeproc-rs</code> citations — in one ~10 MB download that runs offline in Chrome, Edge, Firefox, or Safari on Windows, macOS, Linux, or ChromeOS with nothing to install.</p>
-						<p>Edits stay in your browser's local storage (append <code>?reset=1</code> to reset the sample library). You can also try the hosted version immediately without downloading anything.</p>
+						<h2 class="h2" style="margin-bottom: 1.1rem">Browser &amp; Web Edition (All Platforms)</h2>
+						<p>The easiest way to run Zinc in your browser is the <strong>Browser Extension</strong>: it bundles the entire WebAssembly app (library, PDF reader, reading view, and <code>citeproc-rs</code> citations) right inside Chrome, Edge, or Firefox with <strong>zero local server</strong>, works offline, saves any webpage in one click, and connects to Desktop Zinc when open.</p>
+						<p>Want to self-host Zinc on your own web server, intranet, or localhost instead? Grab the standalone static <code>Zinc-Web-v{version}.zip</code> bundle or open the hosted live app below.</p>
 						<div class="actions" style="margin-top: 1.25rem">
-							<a class="btn btn-primary" href={webZip}><Icon name="download" />Zinc-Web-v{version}.zip</a>
+							<a class="btn btn-primary" href={extZip}><Icon name="download" />Zinc-Extension-{version}.zip</a>
 							<a class="btn btn-outline" href={`${base}demo/`}><Icon name="mouse-pointer-click" />Open Live Browser App</a>
-							<a class="btn btn-ghost" href={extZip}><Icon name="download" />Browser Extension (ZIP)</a>
+							<a class="btn btn-ghost" href={webZip}><Icon name="globe" />Self-Hosted Web ZIP</a>
 						</div>
 					</div>
 					<div class="card">
-						<div class="card-head"><span>ZN {version}</span><span>Browser WASM (All OS)</span></div>
+						<div class="card-head"><span>ZN {version}</span><span>Browser Extension (Recommended)</span></div>
 						<ol class="card-steps">
-							<li><div><strong>Unzip <code>Zinc-Web-v{version}.zip</code>.</strong><p>About 31 MB unpacked (~10.4 MB gzipped). Works on any OS with a modern browser.</p></div></li>
-							<li><div><strong>Serve the folder over localhost.</strong><p>Run <code>python3 -m http.server 8080</code> (or any static server) inside the unzipped folder. Browsers require <code>http://</code> rather than <code>file://</code> for WebAssembly.</p></div></li>
-							<li><div><strong>Open <code>http://localhost:8080</code>.</strong><p>Add <code>?open=demo</code> to jump straight into the PDF reader, or <code>?theme=system</code> to follow your OS light/dark theme.</p></div></li>
+							<li><div><strong>Download and unzip <code>Zinc-Extension-{version}.zip</code>.</strong><p>Keep the extracted folder somewhere permanent. Works on Windows, macOS, Linux, and ChromeOS.</p></div></li>
+							<li><div><strong>Load it in Chrome, Edge, or Firefox.</strong><p>Open <code>chrome://extensions</code> or <code>edge://extensions</code>, turn on <strong>Developer mode</strong>, and click <strong>Load unpacked</strong> (or in Firefox open <code>about:debugging#/runtime/this-firefox</code> → <strong>Load Temporary Add-on</strong>).</p></div></li>
+							<li><div><strong>Open Zinc in a browser tab anytime.</strong><p>Click the Zinc toolbar icon to save any paper, or right-click → <strong>Open Zinc library</strong> to use the full offline app with no local server needed.</p></div></li>
 						</ol>
 					</div>
 				</div>
+				<div style="margin-top: 1.75rem">
+					<p class="fine"><strong>Self-hosting <code>Zinc-Web-v{version}.zip</code>:</strong> unzip and upload the folder to any static web host (GitHub Pages, Cloudflare Pages, Nginx, Caddy) or run <code>python3 -m http.server 8080</code> inside it and open <code>http://localhost:8080</code> (browsers require <code>http://</code> rather than <code>file://</code> for WebAssembly; no COOP/COEP headers required).</p>
+				</div>
 			</div>
 
-			<!-- Always-visible side-by-side Web Edition & Extension strip for every platform -->
+			<!-- Always-visible side-by-side Browser Extension & Web Edition strip for every platform -->
 			<div class="web-alongside" id="browser">
 				<div>
-					<h3 style="margin: 0 0 0.35rem; font-size: 1.05rem">Want the Web Edition or Browser Extension alongside Desktop?</h3>
-					<p class="fine" style="margin: 0">Run Zinc offline in any browser on Windows, macOS, Linux, or ChromeOS, or install the clean-room MV3 Browser Extension for Chrome, Edge, and Firefox.</p>
+					<h3 style="margin: 0 0 0.35rem; font-size: 1.05rem">Want Zinc in your browser alongside Desktop?</h3>
+					<p class="fine" style="margin: 0">Install the zero-server Browser Extension for Chrome, Edge, and Firefox (includes the full offline library + 1-click webpage saver), or download the static Web bundle to self-host.</p>
 				</div>
 				<div class="actions" style="margin: 0; flex-shrink: 0">
-					<a class="btn btn-outline btn-sm" href={webZip}><Icon name="download" size={14} />Web Edition (ZIP)</a>
 					<a class="btn btn-outline btn-sm" href={extZip}><Icon name="download" size={14} />Browser Extension (ZIP)</a>
+					<a class="btn btn-ghost btn-sm" href={webZip}><Icon name="globe" size={14} />Self-Hosted Web (ZIP)</a>
 					<a class="btn btn-ghost btn-sm" href={`${base}demo/`}><Icon name="mouse-pointer-click" size={14} />Try live demo</a>
 				</div>
 			</div>
@@ -286,11 +289,11 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 					secondaryLabel: "Portable .tar.gz",
 				},
 				web: {
-					name: "Web Edition",
-					primaryHref: webZip,
-					primaryLabel: `Download Web Edition ${version}`,
-					secondaryHref: winSetup,
-					secondaryLabel: "Desktop Releases",
+					name: "Browser / Web Edition",
+					primaryHref: extZip,
+					primaryLabel: `Download Browser Extension ${version}`,
+					secondaryHref: webZip,
+					secondaryLabel: "Self-Hosted Web ZIP",
 				},
 			};
 
