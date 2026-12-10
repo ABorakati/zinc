@@ -139,8 +139,9 @@ pub enum ReadingViewAction {
         x: f32,
         y: f32,
     },
-    /// Mouse is over an internal PDF link (theorem, equation, section, footnote).
-    HoverInternalLink {
+    /// Right-click on an internal PDF link (theorem, equation, section, footnote): open its
+    /// pinned preview card at window coordinates `(x, y)`.
+    PreviewInternalLink {
         source_page: usize,
         link_index: usize,
         target_page: usize,
@@ -148,22 +149,23 @@ pub enum ReadingViewAction {
         x: f32,
         y: f32,
     },
-    /// Click on an internal PDF link: pin its preview card (matching PDF view & citations).
+    /// Left-click on an internal PDF link: follow it immediately inside Reading View and record
+    /// Back/Forward navigation history.
     ClickInternalLink {
         source_page: usize,
         link_index: usize,
         target_page: usize,
         target_y: Option<f32>,
     },
-    /// Mouse is over an external URL or DOI link.
-    HoverExternalLink {
+    /// Right-click on an external URL or DOI link: open its pinned address card at `(x, y)`.
+    PreviewExternalLink {
         source_page: usize,
         link_index: usize,
         url: String,
         x: f32,
         y: f32,
     },
-    /// Click on an external URL or DOI link: pin its address card.
+    /// Left-click on an external URL or DOI link: open the URL directly.
     ClickExternalLink {
         source_page: usize,
         link_index: usize,
@@ -3366,6 +3368,73 @@ fn format_bidi_display(text: &str) -> (String, bool) {
     (display, rtl)
 }
 
+fn resolve_inline_hover_action(
+    target: &InlineClickTarget,
+    raw_span: &str,
+    x: f32,
+    y: f32,
+) -> Option<ReadingViewAction> {
+    match target {
+        InlineClickTarget::Citation(first) => {
+            let raw = raw_span.to_owned();
+            let mut refs = extract_inline_citations(&raw);
+            if refs.is_empty() {
+                refs.push(*first);
+            }
+            Some(ReadingViewAction::HoverCitation {
+                ref_indices: refs,
+                raw_text: raw,
+                x,
+                y,
+            })
+        }
+        InlineClickTarget::FigureMention { label, page_index } => {
+            Some(ReadingViewAction::HoverFigure {
+                label: label.clone(),
+                page_index: *page_index,
+                x,
+                y,
+            })
+        }
+        // Internal and external PDF links open pinned preview cards on right-click, never on hover.
+        InlineClickTarget::InternalLink { .. } | InlineClickTarget::ExternalLink { .. } => None,
+    }
+}
+
+fn resolve_inline_right_click_action(
+    target: &InlineClickTarget,
+    x: f32,
+    y: f32,
+) -> Option<ReadingViewAction> {
+    match target {
+        InlineClickTarget::InternalLink {
+            source_page,
+            link_index,
+            target_page,
+            target_y,
+        } => Some(ReadingViewAction::PreviewInternalLink {
+            source_page: *source_page,
+            link_index: *link_index,
+            target_page: *target_page,
+            target_y: *target_y,
+            x,
+            y,
+        }),
+        InlineClickTarget::ExternalLink {
+            source_page,
+            link_index,
+            url,
+        } => Some(ReadingViewAction::PreviewExternalLink {
+            source_page: *source_page,
+            link_index: *link_index,
+            url: url.clone(),
+            x,
+            y,
+        }),
+        InlineClickTarget::Citation(_) | InlineClickTarget::FigureMention { .. } => None,
+    }
+}
+
 fn render_rich_inline_text_from_layout(
     element_id: String,
     span_slot: usize,
@@ -3392,8 +3461,10 @@ fn render_rich_inline_text_from_layout(
             layout.click_targets.iter().map(|(_, t)| t.clone()).collect();
         let hover_ranges = ranges.clone();
         let hover_targets = targets.clone();
+        let right_click_targets = targets.clone();
         let hover_cb = Rc::clone(dispatch);
         let hover_guard = Rc::clone(active_hover_slot);
+        let right_cb = Rc::clone(dispatch);
         let cb = Rc::clone(dispatch);
         div().when(rtl, |d| d.text_right()).child(
             InteractiveText::new(SharedString::from(element_id), styled)
@@ -3403,91 +3474,16 @@ fn render_rich_inline_text_from_layout(
                         .and_then(|h| hover_targets.get(h).map(|t| (h, t)));
                     let x = f32::from(ev.position.x);
                     let y = f32::from(ev.position.y);
-                    match hit {
-                        Some((h, InlineClickTarget::Citation(first))) => {
-                            hover_guard.set(Some(span_slot));
-                            let raw = hover_text
-                                .get(hover_ranges[h].clone())
-                                .unwrap_or_default()
-                                .to_owned();
-                            let mut refs = extract_inline_citations(&raw);
-                            if refs.is_empty() {
-                                refs.push(*first);
-                            }
-                            hover_cb(
-                                ReadingViewAction::HoverCitation {
-                                    ref_indices: refs,
-                                    raw_text: raw,
-                                    x,
-                                    y,
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                        Some((_, InlineClickTarget::FigureMention { label, page_index })) => {
-                            hover_guard.set(Some(span_slot));
-                            hover_cb(
-                                ReadingViewAction::HoverFigure {
-                                    label: label.clone(),
-                                    page_index: *page_index,
-                                    x,
-                                    y,
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                        Some((
-                            _,
-                            InlineClickTarget::InternalLink {
-                                source_page,
-                                link_index,
-                                target_page,
-                                target_y,
-                            },
-                        )) => {
-                            hover_guard.set(Some(span_slot));
-                            hover_cb(
-                                ReadingViewAction::HoverInternalLink {
-                                    source_page: *source_page,
-                                    link_index: *link_index,
-                                    target_page: *target_page,
-                                    target_y: *target_y,
-                                    x,
-                                    y,
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                        Some((
-                            _,
-                            InlineClickTarget::ExternalLink {
-                                source_page,
-                                link_index,
-                                url,
-                            },
-                        )) => {
-                            hover_guard.set(Some(span_slot));
-                            hover_cb(
-                                ReadingViewAction::HoverExternalLink {
-                                    source_page: *source_page,
-                                    link_index: *link_index,
-                                    url: url.clone(),
-                                    x,
-                                    y,
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                        None => {
-                            if hover_guard.get() == Some(span_slot) {
-                                hover_guard.set(None);
-                                hover_cb(ReadingViewAction::HoverEnd, window, cx);
-                            }
-                        }
+                    let action = hit.and_then(|(h, target)| {
+                        let raw = hover_text.get(hover_ranges[h].clone()).unwrap_or_default();
+                        resolve_inline_hover_action(target, raw, x, y)
+                    });
+                    if let Some(action) = action {
+                        hover_guard.set(Some(span_slot));
+                        hover_cb(action, window, cx);
+                    } else if hover_guard.get() == Some(span_slot) {
+                        hover_guard.set(None);
+                        hover_cb(ReadingViewAction::HoverEnd, window, cx);
                     }
                 })
                 .on_click(
@@ -3543,7 +3539,17 @@ fn render_rich_inline_text_from_layout(
                             }
                         }
                     },
-                ),
+                )
+                .on_right_click(move |range_idx, ev, window, cx| {
+                    let x = f32::from(ev.position.x);
+                    let y = f32::from(ev.position.y);
+                    if let Some(action) = right_click_targets
+                        .get(range_idx)
+                        .and_then(|target| resolve_inline_right_click_action(target, x, y))
+                    {
+                        right_cb(action, window, cx);
+                    }
+                }),
         )
     } else if !layout.highlights.is_empty() {
         div()
@@ -5572,14 +5578,17 @@ pub(crate) fn render_reading_view_cached(
         let hover_dispatch = Rc::clone(&dispatch);
         let host = div()
             .id("reading-hover-card")
+            .occlude()
+            .pt(px(6.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_hover(move |hovered: &bool, window, cx| {
                 hover_dispatch(ReadingViewAction::CardHover(*hovered), window, cx);
             })
             .child(card);
         root = root.child(deferred(
             anchored()
-                .position(gpui::point(px(ax - 12.0), px(ay + 8.0)))
+                .position(gpui::point(px(ax - 12.0), px(ay)))
                 .anchor(Anchor::TopLeft)
                 .snap_to_window_with_margin(px(8.))
                 .child(host),
@@ -7960,5 +7969,63 @@ mod tests {
             seq_ms,
             par_ms,
         );
+    }
+
+    #[test]
+    fn inline_links_preview_only_on_right_click_while_citations_and_figures_hover() {
+        let internal = InlineClickTarget::InternalLink {
+            source_page: 0,
+            link_index: 2,
+            target_page: 3,
+            target_y: Some(0.42),
+        };
+        let external = InlineClickTarget::ExternalLink {
+            source_page: 0,
+            link_index: 5,
+            url: "https://example.org/paper".to_owned(),
+        };
+        let citation = InlineClickTarget::Citation(4);
+        let figure = InlineClickTarget::FigureMention {
+            label: "Figure 2".to_owned(),
+            page_index: 1,
+        };
+
+        // Hovering links never produces a hover action; citations and figures still do.
+        assert_eq!(resolve_inline_hover_action(&internal, "Theorem 1", 100.0, 200.0), None);
+        assert_eq!(resolve_inline_hover_action(&external, "example.org", 100.0, 200.0), None);
+        assert!(matches!(
+            resolve_inline_hover_action(&citation, "[4]", 100.0, 200.0),
+            Some(ReadingViewAction::HoverCitation { ref_indices, .. }) if ref_indices == vec![4]
+        ));
+        assert!(matches!(
+            resolve_inline_hover_action(&figure, "Figure 2", 100.0, 200.0),
+            Some(ReadingViewAction::HoverFigure { label, page_index: 1, .. }) if label == "Figure 2"
+        ));
+
+        // Right-clicking links emits pinned preview actions with pointer coordinates;
+        // citations and figures do not emit link previews on right-click.
+        assert_eq!(
+            resolve_inline_right_click_action(&internal, 310.0, 220.0),
+            Some(ReadingViewAction::PreviewInternalLink {
+                source_page: 0,
+                link_index: 2,
+                target_page: 3,
+                target_y: Some(0.42),
+                x: 310.0,
+                y: 220.0,
+            })
+        );
+        assert_eq!(
+            resolve_inline_right_click_action(&external, 410.0, 260.0),
+            Some(ReadingViewAction::PreviewExternalLink {
+                source_page: 0,
+                link_index: 5,
+                url: "https://example.org/paper".to_owned(),
+                x: 410.0,
+                y: 260.0,
+            })
+        );
+        assert_eq!(resolve_inline_right_click_action(&citation, 100.0, 200.0), None);
+        assert_eq!(resolve_inline_right_click_action(&figure, 100.0, 200.0), None);
     }
 }

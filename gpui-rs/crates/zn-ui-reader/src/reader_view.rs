@@ -801,6 +801,7 @@ pub struct ReaderView {
     focus_handle: FocusHandle,
     page_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pane_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    popover_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     selection: Option<TextSelection>,
     selection_comment_open: bool,
     selection_comment_input: Entity<ZnTextInput>,
@@ -1220,6 +1221,7 @@ impl ReaderView {
             focus_handle: cx.focus_handle(),
             page_bounds: Rc::new(RefCell::new(HashMap::new())),
             pane_bounds: Rc::new(RefCell::new(None)),
+            popover_bounds: Rc::new(RefCell::new(None)),
             selection: None,
             selection_comment_open: false,
             selection_comment_input,
@@ -2318,14 +2320,12 @@ impl ReaderView {
         .detach();
     }
 
-    /// Open the card for an internal link on `page_index` that points to (`target_page`,
+    /// Open the pinned card for an internal link on `page_index` that points to (`target_page`,
     /// `target_y`): the target page alone at first, scrolled to the destination. The page comes
     /// from the reader's own page cache, rendered at `render_scale` if it is not there yet.
     ///
-    /// When `pin` is `false` (hover), the card stays open while the pointer is on the link or the
-    /// card and closes after a short grace period once the pointer leaves; it never clobbers a
-    /// different pinned card. When `pin` is `true` (right-click), the card stays open until
-    /// explicitly closed.
+    /// Triggered on right-click in both PDF view and Reading View; stays open until explicitly
+    /// dismissed via Escape, Close (`×`), or clicking outside the card.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_internal_link_card(
         &mut self,
@@ -2335,21 +2335,14 @@ impl ReaderView {
         target_page: usize,
         target_y: Option<f32>,
         render_scale: f32,
-        pin: bool,
         cx: &mut Context<Self>,
     ) {
         if self.popover_key.as_deref() == Some(key.as_str())
             && matches!(self.active_popover, Some(ActiveReaderPopover::InternalLink { .. }))
         {
-            self.popover_hit_hovered = true;
             self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
-            if pin && !self.popover_pinned {
-                self.popover_pinned = true;
-                cx.notify();
-            }
-            return;
-        }
-        if !pin && self.popover_pinned && self.popover_key.as_deref() != Some(key.as_str()) {
+            self.popover_pinned = true;
+            cx.notify();
             return;
         }
         let Some(doc) = self.doc.clone() else {
@@ -2377,12 +2370,27 @@ impl ReaderView {
             first_page: target_page,
             last_page: target_page,
         };
-        if pin {
-            self.pin_popover(key, popover, cx);
-        } else {
-            self.open_hover_popover(key, popover, cx);
-        }
+        self.pin_popover(key, popover, cx);
         self.ensure_page_rendered(target_page, render_scale, cx);
+    }
+
+    /// Follow a PDF link on left-click: close any open preview card, then either jump to the
+    /// internal destination (recording Back/Forward history) or open the external URL.
+    fn follow_pdf_link(
+        &mut self,
+        target_page: Option<usize>,
+        target_y: Option<f32>,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_popover(cx);
+        if let Some(pg) = target_page {
+            let y = target_y.map_or(0.0, |v| (v - 0.02).clamp(0.0, 1.0));
+            self.jump_to_page_at(pg, y, cx);
+            self.persist_session();
+        } else {
+            self.open_external_url(url, cx);
+        }
     }
 
     /// Lay out an open internal-link card, trigger rendering for its visible page(s) in the
@@ -3769,7 +3777,14 @@ impl ReaderView {
                 }
             }
             PopoverAction::OpenExternalUrl(url) => {
+                self.close_popover(cx);
                 self.open_external_url(&url, cx);
+            }
+            PopoverAction::CopyExternalUrl(url) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                self.state.update(cx, |s, cx| {
+                    s.toast("Copied link address", Some(url), ToastKind::Success, cx);
+                });
             }
             PopoverAction::ShowAdjacentPage { previous } => {
                 self.show_adjacent_link_page(previous, cx);
@@ -4002,10 +4017,10 @@ impl ReaderView {
         self.jump_to_page_at(page, y_frac, cx);
     }
 
-    /// Test hook: hover an internal link on `page` (at `rect`) that points to (`target_page`,
-    /// `target_y`), as the PDF view link overlay does, with pages rendered at `scale`.
+    /// Test hook: right-click an internal link on `page` (at `rect`) that points to
+    /// (`target_page`, `target_y`), opening its pinned preview card with pages rendered at `scale`.
     #[doc(hidden)]
-    pub fn hover_internal_link_for_test(
+    pub fn right_click_internal_link_for_test(
         &mut self,
         page: usize,
         rect: NormalizedRect,
@@ -4015,23 +4030,68 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         let key = format!("link:test:{page}:{target_page}");
-        self.open_internal_link_card(key, page, rect, target_page, target_y, scale, false, cx);
+        self.open_internal_link_card(key, page, rect, target_page, target_y, scale, cx);
     }
 
-    /// Test hook: click an internal link on `page` (at `rect`) that points to
-    /// (`target_page`, `target_y`), pinning its preview card (matching citations and figures).
+    /// Test hook: right-click an external link on `page` (at `rect`), opening its pinned URL
+    /// preview card.
     #[doc(hidden)]
-    pub fn click_internal_link_for_test(
+    pub fn right_click_external_link_for_test(
         &mut self,
         page: usize,
         rect: NormalizedRect,
-        target_page: usize,
-        target_y: Option<f32>,
-        scale: f32,
+        url: String,
         cx: &mut Context<Self>,
     ) {
-        let key = format!("link:test:{page}:{target_page}");
-        self.open_internal_link_card(key, page, rect, target_page, target_y, scale, true, cx);
+        let key = format!("link:test:ext:{page}:{url}");
+        self.pin_popover(
+            key,
+            ActiveReaderPopover::ExternalLink {
+                page_index: page,
+                anchor_rect: rect,
+                url,
+            },
+            cx,
+        );
+    }
+
+    /// Test hook: left-click an internal link in PDF view to follow it immediately (closing any
+    /// open preview card and recording Back/Forward history).
+    #[doc(hidden)]
+    pub fn left_click_internal_link_for_test(
+        &mut self,
+        target_page: usize,
+        target_y: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_pdf_link(Some(target_page), target_y, "", cx);
+    }
+
+    /// Test hook: the open external-link card's `(url, pinned)` state, if any.
+    #[doc(hidden)]
+    pub fn external_link_card_for_test(&self) -> Option<(String, bool)> {
+        match self.active_popover.as_ref()? {
+            ActiveReaderPopover::ExternalLink { url, .. } => {
+                Some((url.clone(), self.popover_pinned))
+            }
+            _ => None,
+        }
+    }
+
+    /// Test hook: simulate pressing Escape to dismiss an open reader popover.
+    #[doc(hidden)]
+    pub fn press_escape_for_test(&mut self, cx: &mut Context<Self>) {
+        if self.active_popover.is_some() {
+            self.close_popover(cx);
+        }
+    }
+
+    /// Test hook: simulate left-clicking outside an open popover on the PDF canvas.
+    #[doc(hidden)]
+    pub fn click_outside_popover_for_test(&mut self, cx: &mut Context<Self>) {
+        if self.active_popover.is_some() {
+            self.close_popover(cx);
+        }
     }
 
     /// Test hook: the open internal-link card, if any.
@@ -4292,6 +4352,18 @@ impl ReaderView {
         *self.pane_bounds.borrow()
     }
 
+    /// Test hook: painted window bounds of the anchored PDF hover/preview card host.
+    #[doc(hidden)]
+    pub fn popover_bounds_for_test(&self) -> Option<Bounds<Pixels>> {
+        *self.popover_bounds.borrow()
+    }
+
+    /// Test hook: normalized vertical coordinate of citation `c_idx` on `page`.
+    #[doc(hidden)]
+    pub fn citation_hit_y_for_test(&self, page: usize, c_idx: usize) -> Option<f32> {
+        self.doc_intel.citations_on_page(page).get(c_idx).map(|h| h.rect.y)
+    }
+
     /// Test hook: dispatch a former right-panel action into the reader view.
     #[doc(hidden)]
     pub fn right_panel_action_for_test(&mut self, action: RightPanelAction, cx: &mut Context<Self>) {
@@ -4339,9 +4411,9 @@ impl ReaderView {
             }
             hover_or_figure @ (ReadingViewAction::HoverCitation { .. }
             | ReadingViewAction::HoverFigure { .. }
-            | ReadingViewAction::HoverInternalLink { .. }
+            | ReadingViewAction::PreviewInternalLink { .. }
             | ReadingViewAction::ClickInternalLink { .. }
-            | ReadingViewAction::HoverExternalLink { .. }
+            | ReadingViewAction::PreviewExternalLink { .. }
             | ReadingViewAction::ClickExternalLink { .. }
             | ReadingViewAction::HoverEnd
             | ReadingViewAction::CardHover(_)
@@ -6059,6 +6131,14 @@ impl ReaderView {
                     }
                 },
             ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    if this.active_popover.is_some() {
+                        this.close_popover(cx);
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 this.update_drag_selection(ev.position, cx);
             }))
@@ -6677,20 +6757,18 @@ impl ReaderView {
                     );
                 }
 
-                // Clickable & hoverable URL / DOI / native PDF `/Link` annotations — follows the
-                // exact same interaction model as citations, figures, and supplementary mentions:
-                // hover opens the preview card; click pins it; use Go to / Open inside the card
-                // to follow the link.
+                // Clickable URL / DOI / native PDF `/Link` annotations:
+                // left-click follows the link directly; right-click opens a pinned preview card
+                // (without triggering any page context menu). Hovering a link does not open a card.
                 for (l_idx, hit) in self.doc_intel.links_on_page(page_idx).iter().enumerate() {
                     let r = hit.rect.rotate(rot);
                     let url = hit.target_url.clone();
-                    let hover_url = url.clone();
+                    let right_url = url.clone();
                     let target_page = hit.target_page;
                     let target_y = hit.target_y;
                     let anchor_rect = hit.rect;
                     let key = format!("link:{page_idx}:{l_idx}");
                     let is_active = active_pop_key.as_deref() == Some(key.as_str());
-                    let hover_key = key.clone();
                     sheet = sheet.child(
                         div()
                             .id(SharedString::from(format!("reader-link-{page_idx}-{l_idx}")))
@@ -6705,60 +6783,37 @@ impl ReaderView {
                             .border_color(link_border)
                             .cursor_pointer()
                             .hover(move |s| s.bg(link_hover_bg))
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                if *hovered {
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
                                     if let Some(pg) = target_page {
                                         this.open_internal_link_card(
-                                            hover_key.clone(),
+                                            key.clone(),
                                             page_idx,
                                             anchor_rect,
                                             pg,
                                             target_y,
                                             render_scale,
-                                            false,
                                             cx,
                                         );
                                     } else {
-                                        this.open_hover_popover(
-                                            hover_key.clone(),
+                                        this.pin_popover(
+                                            key.clone(),
                                             ActiveReaderPopover::ExternalLink {
                                                 page_index: page_idx,
                                                 anchor_rect,
-                                                url: hover_url.clone(),
+                                                url: right_url.clone(),
                                             },
                                             cx,
                                         );
                                     }
-                                } else {
-                                    this.popover_hit_hovered = false;
-                                    this.schedule_unpinned_popover_hide(cx);
-                                }
-                            }))
+                                }),
+                            )
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                if let Some(pg) = target_page {
-                                    this.open_internal_link_card(
-                                        key.clone(),
-                                        page_idx,
-                                        anchor_rect,
-                                        pg,
-                                        target_y,
-                                        render_scale,
-                                        true,
-                                        cx,
-                                    );
-                                } else {
-                                    this.pin_popover(
-                                        key.clone(),
-                                        ActiveReaderPopover::ExternalLink {
-                                            page_index: page_idx,
-                                            anchor_rect,
-                                            url: url.clone(),
-                                        },
-                                        cx,
-                                    );
-                                }
+                                this.follow_pdf_link(target_page, target_y, &url, cx);
                             })),
                     );
                 }
@@ -6999,6 +7054,7 @@ impl ReaderView {
 
             let mut host = div()
                 .id("reader-anchored-popover-host")
+                .occlude()
                 .absolute()
                 .left(px(placement.left))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -7011,15 +7067,28 @@ impl ReaderView {
                 }));
 
             if placement.placed_above {
-                let bottom_offset = (pane_h - (anchor_y_px - 8.0)).clamp(8.0, (pane_h - 40.0).max(8.0));
-                host = host.bottom(px(bottom_offset));
+                let bottom_offset = (pane_h - anchor_y_px).clamp(8.0, (pane_h - 40.0).max(8.0));
+                host = host.bottom(px(bottom_offset)).pb(px(6.));
             } else {
-                let top_offset = (anchor_y_px + anchor_h_px + 8.0).clamp(8.0, (pane_h - 40.0).max(8.0));
-                host = host.top(px(top_offset));
+                let top_offset = (anchor_y_px + anchor_h_px).clamp(8.0, (pane_h - 40.0).max(8.0));
+                host = host.top(px(top_offset)).pt(px(6.));
             }
 
-            Some(host.child(card))
+            Some(
+                host.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(PaneBoundsTracker {
+                            slot: Rc::clone(&self.popover_bounds),
+                        }),
+                )
+                .child(card),
+            )
         });
+        if citation_popover.is_none() {
+            *self.popover_bounds.borrow_mut() = None;
+        }
 
         // Anchored Per-Annotation Popup Card
         let annotation_popup_el = self.selected_annotation_id.as_ref().and_then(|sel_id| {

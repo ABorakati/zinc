@@ -172,8 +172,8 @@ pub enum ActiveReaderPopover {
         sites: Vec<(usize, NormalizedRect, String)>,
     },
     /// Native internal PDF `/Link` (LaTeX `\ref`, `\eqref`, theorem, section and footnote links),
-    /// opened on hover and pinned on click (matching citations and figure mentions): a scrollable
-    /// window onto the page it points to, which can grow to the pages before and after.
+    /// opened pinned on right-click: a scrollable window onto the page it points to, which can
+    /// grow to the pages before and after.
     InternalLink {
         page_index: usize,
         anchor_rect: NormalizedRect,
@@ -244,7 +244,7 @@ impl ActiveReaderPopover {
             Self::BibReverseJump { sites, .. } => (130.0 + (sites.len().min(4) as f32) * 34.0).min(290.0),
             // The reader sizes internal-link cards from the page (`internal_link_card_size`).
             Self::InternalLink { .. } => 260.0,
-            Self::ExternalLink { .. } => 46.0,
+            Self::ExternalLink { .. } => 88.0,
         }
     }
 }
@@ -333,6 +333,7 @@ pub enum PopoverAction {
     OpenLibraryItem(String),
     AddRefIndexToLibrary(usize),
     OpenExternalUrl(String),
+    CopyExternalUrl(String),
     /// Add the page before (`previous: true`) or after the pages an internal-link card shows.
     ShowAdjacentPage { previous: bool },
 }
@@ -1858,13 +1859,12 @@ pub fn render_citation_popover(
     }
 }
 
-/// Card opened on hover (or pinned on click) over an internal PDF link: a window onto the
-/// page it points to, scrolled to the destination (marked in blue), with the section heading and
-/// Go to.
+/// Card opened pinned on right-click over an internal PDF link: a window onto the page it points
+/// to, scrolled to the destination (marked in blue), with the section heading and Go to.
 ///
 /// The window scrolls through the whole page. Scrolling past its top or bottom edge, or clicking
 /// the "Show page N" row there, adds the page before or after, for a theorem or definition that
-/// a page break cuts. Clicking a page follows the link (or opens that page).
+/// a page break cuts. Clicking a page or Go to follows the link.
 pub fn render_internal_link_card(
     card: InternalLinkCard<'_>,
     pinned: bool,
@@ -2038,7 +2038,6 @@ pub fn render_internal_link_card(
     let (has_previous, has_next) = (card.has_previous, card.has_next);
     let window = div()
         .id("reader-link-card-window")
-        .occlude()
         .flex_none()
         .w(px(ww))
         .h(px(wh))
@@ -2071,8 +2070,8 @@ pub fn render_internal_link_card(
         )
 }
 
-/// One-line card opened on hover (or pinned on click) over an external link: where it goes,
-/// and Open.
+/// Card opened pinned on right-click over an external link: shows its full address, with Open
+/// and Copy.
 fn render_external_link_card(
     url: &str,
     pinned: bool,
@@ -2080,60 +2079,83 @@ fn render_external_link_card(
     on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let open_url = url.to_owned();
+    let copy_url = url.to_owned();
     let open_cb = on_action.clone();
-    let mut actions = div()
-        .flex()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(px(4.))
-        .child(popover_outline_btn(
-            "reader-external-link-open",
-            "Open",
-            "external-link",
-            theme,
-            move |window, cx| {
-                open_cb(PopoverAction::OpenExternalUrl(open_url.clone()), window, cx)
-            },
-        ));
-    if pinned {
-        actions = actions.child(
-            icon_button("reader-external-link-close", "x", 22., 12., false, false, theme)
-                .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                    cx.stop_propagation();
-                    on_action(PopoverAction::Close, window, cx);
-                }),
-        );
-    }
+    let copy_cb = on_action.clone();
+    let close_cb = on_action;
     popover_shell(pinned, theme).child(
         div()
             .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
+            .flex_col()
             .gap(px(8.))
-            .h(px(40.))
-            .px(px(10.))
+            .p(px(10.))
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(icon("external-link", 12., theme.primary))
+                    .items_start()
+                    .justify_between()
+                    .gap(px(8.))
                     .child(
                         div()
+                            .flex()
+                            .flex_1()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(6.))
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(11.5 * theme.scale))
-                            .text_color(theme.foreground)
-                            .child(url.to_owned()),
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .pt(px(2.))
+                                    .child(icon("external-link", 12., theme.primary)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .line_height(px(16. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child(url.to_owned()),
+                            ),
+                    )
+                    .child(
+                        icon_button("reader-external-link-close", "x", 22., 12., false, false, theme)
+                            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                cx.stop_propagation();
+                                close_cb(PopoverAction::Close, window, cx);
+                            }),
                     ),
             )
-            .child(actions),
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(popover_outline_btn(
+                        "reader-external-link-copy",
+                        "Copy",
+                        "copy",
+                        theme,
+                        move |window, cx| {
+                            copy_cb(PopoverAction::CopyExternalUrl(copy_url.clone()), window, cx)
+                        },
+                    ))
+                    .child(popover_primary_btn(
+                        "reader-external-link-open",
+                        "Open",
+                        "external-link",
+                        theme,
+                        move |window, cx| {
+                            open_cb(PopoverAction::OpenExternalUrl(open_url.clone()), window, cx)
+                        },
+                    )),
+            ),
     )
 }
 
@@ -2209,7 +2231,6 @@ fn render_citation_card(
 
     let mut body = div()
         .id("reader-citation-popover-body")
-        .occlude()
         .flex()
         .flex_col()
         .max_h(px(420.))
@@ -2847,6 +2868,7 @@ fn popover_shell_w(width: f32, pinned: bool, theme: &ThemeTokens) -> Div {
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
 
 fn popover_primary_btn(

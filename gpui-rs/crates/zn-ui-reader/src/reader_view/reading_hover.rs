@@ -1,7 +1,7 @@
-//! Reading View interactions for [`ReaderView`]: hover cards for in-text citations, figure /
-//! table mentions, and internal / external PDF links (the same cards the PDF view shows),
-//! enlarging a figure in place, and scrolling to a reference or link destination in Reading View.
-//! Also the small read-only probe used by the UI harness.
+//! Reading View interactions for [`ReaderView`]: hover cards for in-text citations and figure /
+//! table mentions, right-click pinned preview cards for internal and external PDF links (the same
+//! cards the PDF view shows), enlarging a figure in place, and following links or scrolling to a
+//! reference inside Reading View. Also the small read-only probe used by the UI harness.
 //!
 //! This is a child module of `reader_view` so it can use the reader's private state.
 
@@ -26,7 +26,8 @@ pub struct ReadingViewProbe {
     pub references: Vec<(usize, String)>,
     /// `(label, page)` of every figure / table found in the paper.
     pub figures: Vec<(String, usize)>,
-    /// `"citation"` or `"figure"` while a Reading View hover card is open.
+    /// `"citation"`, `"figure"`, `"internal_link"`, or `"external_link"` while a Reading View card
+    /// is open.
     pub hover_kind: Option<String>,
     /// Reference numbers the open citation card shows.
     pub hover_ref_indices: Vec<usize>,
@@ -94,7 +95,7 @@ impl ReaderView {
                 };
                 self.show_reading_hover(key, popover, x, y, cx);
             }
-            ReadingViewAction::HoverInternalLink {
+            ReadingViewAction::PreviewInternalLink {
                 source_page,
                 link_index,
                 target_page,
@@ -110,30 +111,18 @@ impl ReaderView {
                     target_y,
                     x,
                     y,
-                    false,
                     cx,
                 );
             }
             ReadingViewAction::ClickInternalLink {
-                source_page,
-                link_index,
                 target_page,
                 target_y,
+                ..
             } => {
-                let key = format!("{RV_KEY_PREFIX}link:{source_page}:{link_index}");
-                let (x, y) = self.reading_popover_anchor.unwrap_or((240.0, 200.0));
-                self.open_reading_internal_link(
-                    key,
-                    source_page,
-                    target_page,
-                    target_y,
-                    x,
-                    y,
-                    true,
-                    cx,
-                );
+                self.close_popover(cx);
+                self.jump_reading_to_page_at(target_page, target_y, cx);
             }
-            ReadingViewAction::HoverExternalLink {
+            ReadingViewAction::PreviewExternalLink {
                 source_page,
                 link_index,
                 url,
@@ -141,22 +130,7 @@ impl ReaderView {
                 y,
             } => {
                 let key = format!("{RV_KEY_PREFIX}ext:{source_page}:{link_index}");
-                let popover = ActiveReaderPopover::ExternalLink {
-                    page_index: source_page,
-                    anchor_rect: dummy_anchor(),
-                    url,
-                };
-                self.show_reading_hover(key, popover, x, y, cx);
-            }
-            ReadingViewAction::ClickExternalLink {
-                source_page,
-                link_index,
-                url,
-            } => {
-                let key = format!("{RV_KEY_PREFIX}ext:{source_page}:{link_index}");
-                if self.reading_popover_anchor.is_none() {
-                    self.reading_popover_anchor = Some((240.0, 200.0));
-                }
+                self.reading_popover_anchor = Some((x, y));
                 self.pin_popover(
                     key,
                     ActiveReaderPopover::ExternalLink {
@@ -166,6 +140,10 @@ impl ReaderView {
                     },
                     cx,
                 );
+            }
+            ReadingViewAction::ClickExternalLink { url, .. } => {
+                self.close_popover(cx);
+                self.open_external_url(&url, cx);
             }
             ReadingViewAction::HoverEnd => {
                 if self.active_popover.is_some() && self.popover_hit_hovered {
@@ -230,22 +208,15 @@ impl ReaderView {
         target_y: Option<f32>,
         x: f32,
         y: f32,
-        pin: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.active_popover.is_some() && self.popover_key.as_deref() == Some(key.as_str()) {
-            self.popover_hit_hovered = true;
-            self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
-            if pin && !self.popover_pinned {
-                self.popover_pinned = true;
-                cx.notify();
-            }
-            return;
-        }
-        if !pin && self.popover_pinned {
-            return;
-        }
         self.reading_popover_anchor = Some((x, y));
+        if self.active_popover.is_some() && self.popover_key.as_deref() == Some(key.as_str()) {
+            self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
+            self.popover_pinned = true;
+            cx.notify();
+            return;
+        }
         let scale = self.link_card_render_scale.clamp(0.4, 4.0);
         self.open_internal_link_card(
             key,
@@ -254,7 +225,6 @@ impl ReaderView {
             target_page,
             target_y,
             scale,
-            pin,
             cx,
         );
     }

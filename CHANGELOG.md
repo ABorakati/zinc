@@ -13,7 +13,11 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **No-Flicker PDF Zoom & Parallel Page Rendering:** zooming in PDF view keeps the scaled previous page visible until the crisp page finishes rendering, while nearby pages pre-render in parallel in the background.
 - **Bounded Reader Graphics Memory:** far-offscreen PDF pages and closed reader tabs now release their graphics memory automatically so long books stay light.
 
+### Changed
+- **Right-Click Link Previews & Left-Click Navigation in PDF and Reading View:** internal and external PDF links in both PDF view and Reading view now follow the link immediately on left-click (recording **Back / Forward** history for internal links) and open a persistent preview card on right-click — showing the scrollable destination page for internal links and the full address with **Open** and **Copy** for external links — until closed with `Esc`, `×`, or an outside click. Citations and figure mentions continue to open preview cards on hover.
+
 ### Fixed
+- **Hover Preview Cards Closing Under the Pointer:** moving the pointer into a citation or figure hover card body no longer triggers an early hide timer in PDF view or Reading view, and the gap between the link and card is smoothly bridged so you can scroll and click controls inside the card reliably.
 - **Taskbar & Dock Icons on Windows and Linux:** embedded the application icon directly into the Windows executable (fixing blank taskbar, Start Menu, and pinned shortcut icons in Velopack installs), packaged Linux releases with a matching application ID and icon, set window icons for X11, and registered the user desktop entry on Linux startup for Ubuntu Wayland.
 - **Smooth, Fast Scrolling in Reading View:** cached reflowed document blocks and inline spans, virtualized offscreen blocks, culled offscreen text lines during painting, stopped unnecessary re-renders when moving the pointer across plain text, and tuned wheel and keyboard scrolling (`PageUp`, `PageDown`, `Home`, `End`, arrows) in Reading View.
 - **Citation Formatting Fallback:** when the optional JavaScript citation runtime is not installed, document sessions now fall back to the built-in Rust formatter instead of dropping page numbers, prefixes, suffixes, author suppression, and footnote `ibid.` rules.

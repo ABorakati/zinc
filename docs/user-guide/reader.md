@@ -55,7 +55,7 @@ These follow Zotero 7's reader, for the tools Zinc has:
 
 Zotero's text and area tools, hand tool, undo/redo of annotation edits, select-all annotations and arrow-key moving or resizing of annotations have no counterpart in Zinc yet.
 
-Internal links in the PDF (contents, citations, cross-references) jump within the document, and web links open in your browser.
+Click an internal link in the PDF (contents, cross-references) to jump within the document, or right-click it to preview the destination without losing your place. Click a web link to open it in your browser, or right-click it to inspect or copy its address.
 
 ## The side panel
 
@@ -144,10 +144,10 @@ The reader analyses the paper in the background shortly after it opens and links
 | "Figure 2", "Table 3" | A figure card: a cropped picture of the figure or table, its caption and its page, with a **Go to figure** or **Go to table** button. |
 | Mention of supplementary material | A card listing the item's attachments that match, so you can open them. |
 | An entry in the bibliography | A card showing where the paper cites it, with the surrounding sentences. A click jumps to the first citation. |
-| Any other link inside the PDF (a reference to a theorem, lemma, equation, section or footnote, as LaTeX's `hyperref` makes) | A card onto the page it points to: shown at the size you are reading, scrolled to the destination, with a blue mark at the exact spot and, when the PDF has an outline, the section it falls under. Scroll inside the card to read the rest of the page; scroll past the top or bottom, or click **Show page N**, to add the page before or after (for a theorem or definition that a page break cuts). Click a page or **Go to** to follow the link (**Back** returns). Works in both PDF view and Reading view when the PDF has native links. |
-| A web link or DOI | A compact card showing its address, with **Open**. |
+| Any other link inside the PDF (a reference to a theorem, lemma, equation, section or footnote, as LaTeX's `hyperref` makes) | Right-click to open a pinned card onto the page it points to: shown at the size you are reading, scrolled to the destination, with a blue mark at the exact spot and, when the PDF has an outline, the section it falls under. Scroll inside the card to read the rest of the page; scroll past the top or bottom, or click **Show page N**, to add the page before or after (for a theorem or definition that a page break cuts). Click a page or **Go to** to jump, or left-click the link itself to follow it straight away (**Back** returns). Works in both PDF view and Reading view when the PDF has native links. |
+| A web link or DOI | Right-click to open a pinned card showing its full address, with **Open** and **Copy**. Left-click to open it directly. |
 
-Hover a mention or link to see its card; click it to pin the card. Press `Esc` or click elsewhere to close it.
+Hover a citation, figure, supplementary or bibliography mention to see its card; click it to pin the card. Right-click an internal or external PDF link to open its preview card (it stays open until you press `Esc`, click `×`, or click elsewhere), or left-click the link to follow it straight away.
 
 The side panels give the same information as lists:
 
