@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+- **Link Cards in the PDF Reader:** right-click an internal link in a PDF (a LaTeX `\ref` to a theorem, lemma, equation, section or footnote) to open a card showing the page it points to, at the size you are reading, scrolled to the destination, with a blue marker at the exact spot and the section heading. The card scrolls through the whole page. Scrolling past its top or bottom edge, or clicking **Show page N**, adds the page before or after, for a statement cut by a page break. Click a page or **Go to** to follow the link (**Back** returns); a left-click on the link still follows it directly. Right-click an external link to see its address, with **Open**. Pages come from the reader's own page cache and are rendered by `hayro` on a background thread only when needed (the target page first, a neighbour only on request), so a card adds at most three pages and never grows the cache past its limit.
+
 ## [0.4.8] - 2026-12-09
 
 ### Added

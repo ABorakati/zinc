@@ -144,8 +144,10 @@ The reader analyses the paper in the background shortly after it opens and links
 | "Figure 2", "Table 3" | A figure card: a cropped picture of the figure or table, its caption and its page, with a **Go to figure** or **Go to table** button. |
 | Mention of supplementary material | A card listing the item's attachments that match, so you can open them. |
 | An entry in the bibliography | A card showing where the paper cites it, with the surrounding sentences. A click jumps to the first citation. |
+| Any other link inside the PDF (a reference to a theorem, lemma, equation, section or footnote, as LaTeX's `hyperref` makes) | **Right-click** it for a card onto the page it points to: shown at the size you are reading, scrolled to the destination, with a blue mark at the exact spot and, when the PDF has an outline, the section it falls under. Scroll inside the card to read the rest of the page; scroll past the top or bottom, or click **Show page N**, to add the page before or after (for a theorem or definition that a page break cuts). Click a page or **Go to** to follow the link. This needs the PDF's own links (PDF view only). |
+| A web link or DOI | Right-click it to see its address, with **Open**. |
 
-Hover a mention to see its card; click it to pin the card. Press `Esc` or click elsewhere to close it.
+Hover a mention to see its card; click it to pin the card. A link is different: a click follows it and a right-click opens its card. Press `Esc` or click elsewhere to close a card.
 
 The side panels give the same information as lists:
 

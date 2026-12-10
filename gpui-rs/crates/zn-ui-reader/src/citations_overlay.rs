@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use gpui::{
     App, ClickEvent, Div, FontWeight, InteractiveElement, MouseButton, ObjectFit, ParentElement,
-    RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
-    px, rgb,
+    RenderImage, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, img, px, rgb,
 };
 use zn_ui_theme::{ThemeTokens, divider, icon, icon_button, with_alpha};
 
@@ -20,6 +20,14 @@ const MAX_REF_INDEX: usize = 500;
 const MAX_RANGE_EXPAND: usize = 12;
 /// Standard floating popover card width in CSS pixels.
 pub const POPOVER_CARD_WIDTH: f32 = 360.0;
+/// Padding around the page window inside an internal-link card, in CSS pixels.
+pub const LINK_PREVIEW_CARD_PADDING: f32 = 8.0;
+/// Height of an internal-link card's header row, in CSS pixels.
+pub const LINK_PREVIEW_HEADER_HEIGHT: f32 = 36.0;
+/// Gap between consecutive pages inside an internal-link card, in CSS pixels.
+pub const LINK_CARD_PAGE_GAP: f32 = 8.0;
+/// Height of the "Show page N" rows above and below the pages of an internal-link card.
+pub const LINK_CARD_MORE_ROW_HEIGHT: f32 = 26.0;
 
 /// Placement computed for an anchored floating card in container CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -163,6 +171,27 @@ pub enum ActiveReaderPopover {
         ref_index: usize,
         sites: Vec<(usize, NormalizedRect, String)>,
     },
+    /// Native internal PDF `/Link` (LaTeX `\ref`, `\eqref`, theorem, section and footnote links),
+    /// opened by right-clicking it: a scrollable window onto the page it points to, which can
+    /// grow to the pages before and after.
+    InternalLink {
+        page_index: usize,
+        anchor_rect: NormalizedRect,
+        target_page: usize,
+        target_y: Option<f32>,
+        /// Part of the target page the window shows first (see `pdf_engine::link_preview_region`);
+        /// its `x`/`w` crop every page to the text block.
+        region: NormalizedRect,
+        /// First and last page shown; both start at `target_page`.
+        first_page: usize,
+        last_page: usize,
+    },
+    /// External URL, DOI or `mailto:` link: the address it opens.
+    ExternalLink {
+        page_index: usize,
+        anchor_rect: NormalizedRect,
+        url: String,
+    },
 }
 
 impl ActiveReaderPopover {
@@ -187,6 +216,16 @@ impl ActiveReaderPopover {
                 page_index,
                 anchor_rect,
                 ..
+            }
+            | Self::InternalLink {
+                page_index,
+                anchor_rect,
+                ..
+            }
+            | Self::ExternalLink {
+                page_index,
+                anchor_rect,
+                ..
             } => (*page_index, *anchor_rect),
         }
     }
@@ -203,8 +242,70 @@ impl ActiveReaderPopover {
             Self::FigureMention { .. } => 330.0,
             Self::Supplementary { .. } => 140.0,
             Self::BibReverseJump { sites, .. } => (130.0 + (sites.len().min(4) as f32) * 34.0).min(290.0),
+            // The reader sizes internal-link cards from the page (`internal_link_card_size`).
+            Self::InternalLink { .. } => 260.0,
+            Self::ExternalLink { .. } => 46.0,
         }
     }
+}
+
+/// Size `(card_width, card_height, window_width, window_height)` in CSS px of an internal-link
+/// card whose window first shows `region` of a `page_w_pt` x `page_h_pt` page.
+///
+/// The page is drawn at `px_per_pt`, the zoom of the page being read, so the card's text is the
+/// same size as the text around the link (as in Evince), then shrunk if needed so the card fits
+/// in `max_w` x `max_h`. The window then scrolls through the rest of the page.
+pub fn internal_link_card_size(
+    region: NormalizedRect,
+    page_w_pt: f32,
+    page_h_pt: f32,
+    px_per_pt: f32,
+    max_w: f32,
+    max_h: f32,
+) -> (f32, f32, f32, f32) {
+    let chrome_w = 2.0 * LINK_PREVIEW_CARD_PADDING;
+    let chrome_h = LINK_PREVIEW_HEADER_HEIGHT + LINK_PREVIEW_CARD_PADDING;
+    let band_w = (region.w * page_w_pt).max(1.0);
+    let band_h = (region.h * page_h_pt).max(1.0);
+    let zoom = if px_per_pt.is_finite() && px_per_pt > 0.0 { px_per_pt } else { 1.0 };
+    let fit_w = ((max_w - chrome_w) / band_w).max(0.05);
+    let fit_h = ((max_h - chrome_h) / band_h).max(0.05);
+    // Never narrower than a standard card, unless the pane itself is narrower.
+    let min_zoom = ((POPOVER_CARD_WIDTH - chrome_w) / band_w).min(fit_w);
+    let s = zoom.max(min_zoom).min(fit_w).min(fit_h);
+    let (img_w, img_h) = (band_w * s, band_h * s);
+    (img_w + chrome_w, img_h + chrome_h, img_w, img_h)
+}
+
+/// One page inside an internal-link card.
+pub struct LinkCardPage {
+    pub page: usize,
+    /// Size the page is drawn at, in CSS px.
+    pub width: f32,
+    pub height: f32,
+    /// The page bitmap from the reader's page cache, once rendered.
+    pub image: Option<Arc<RenderImage>>,
+}
+
+/// What an internal-link card shows.
+pub struct InternalLinkCard<'a> {
+    pub target_page: usize,
+    pub target_y: Option<f32>,
+    /// Outline heading the destination falls under, if the PDF has an outline.
+    pub section: Option<&'a str>,
+    /// Consecutive pages from the first shown to the last shown.
+    pub pages: Vec<LinkCardPage>,
+    /// Whether the document has a page before the first shown / after the last shown.
+    pub has_previous: bool,
+    pub has_next: bool,
+    /// Size of the scrolling window, in CSS px.
+    pub window_w: f32,
+    pub window_h: f32,
+    /// Fraction of each page's width hidden on the left, so the window shows the text block.
+    pub crop_x: f32,
+    /// Destination marker position on the target page, as a fraction of its height.
+    pub marker_y: Option<f32>,
+    pub scroll: ScrollHandle,
 }
 
 /// Lightweight display projection of a resolved reference for floating popovers.
@@ -232,6 +333,8 @@ pub enum PopoverAction {
     OpenLibraryItem(String),
     AddRefIndexToLibrary(usize),
     OpenExternalUrl(String),
+    /// Add the page before (`previous: true`) or after the pages an internal-link card shows.
+    ShowAdjacentPage { previous: bool },
 }
 
 impl DocumentIntelligence {
@@ -1727,7 +1830,291 @@ pub fn render_citation_popover(
             ref_index,
             sites,
         } => render_bib_reverse_jump_card(*ref_index, sites, pinned, theme, on_action),
+        ActiveReaderPopover::InternalLink {
+            target_page,
+            target_y,
+            ..
+        } => render_internal_link_card(
+            InternalLinkCard {
+                target_page: *target_page,
+                target_y: *target_y,
+                section: None,
+                pages: Vec::new(),
+                has_previous: false,
+                has_next: false,
+                window_w: POPOVER_CARD_WIDTH - 2.0 * LINK_PREVIEW_CARD_PADDING,
+                window_h: 140.0,
+                crop_x: 0.0,
+                marker_y: None,
+                scroll: ScrollHandle::new(),
+            },
+            pinned,
+            theme,
+            on_action,
+        ),
+        ActiveReaderPopover::ExternalLink { url, .. } => {
+            render_external_link_card(url, pinned, theme, on_action)
+        }
     }
+}
+
+/// Card opened by right-clicking an internal PDF link: a window onto the page it points to,
+/// scrolled to the destination (marked in blue), with the section heading and Go to.
+///
+/// The window scrolls through the whole page. Scrolling past its top or bottom edge, or clicking
+/// the "Show page N" row there, adds the page before or after, for a theorem or definition that
+/// a page break cuts. Clicking a page follows the link (or opens that page).
+pub fn render_internal_link_card(
+    card: InternalLinkCard<'_>,
+    pinned: bool,
+    theme: &ThemeTokens,
+    on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let target_page = card.target_page;
+    let jump = PopoverAction::JumpToPageAt {
+        page: target_page,
+        y_frac: card.target_y.map_or(0.0, |y| (y - 0.02).clamp(0.0, 1.0)),
+    };
+    let title = match card.section.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(section) => format!("Page {} \u{b7} {section}", target_page + 1),
+        None => format!("Page {}", target_page + 1),
+    };
+
+    let go_cb = on_action.clone();
+    let go_action = jump.clone();
+    let close_cb = on_action.clone();
+    let header = div()
+        .flex()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .h(px(LINK_PREVIEW_HEADER_HEIGHT))
+        .px(px(LINK_PREVIEW_CARD_PADDING + 2.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .min_w_0()
+                .overflow_hidden()
+                .child(icon("link", 12., theme.primary))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(title),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .child(popover_outline_btn(
+                    "reader-link-preview-go",
+                    "Go to",
+                    "corner-down-right",
+                    theme,
+                    move |window, cx| go_cb(go_action.clone(), window, cx),
+                ))
+                .child(
+                    icon_button("reader-link-preview-close", "x", 22., 12., false, false, theme)
+                        .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                            cx.stop_propagation();
+                            close_cb(PopoverAction::Close, window, cx);
+                        }),
+                ),
+        );
+
+    let (ww, wh) = (card.window_w.max(1.0), card.window_h.max(1.0));
+    let more_row = |id: &'static str, label: String, icon_name: &'static str, previous: bool| {
+        let cb = on_action.clone();
+        let hover_bg = with_alpha(theme.foreground, 0.06);
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(5.))
+            .w(px(ww))
+            .h(px(LINK_CARD_MORE_ROW_HEIGHT))
+            .cursor_pointer()
+            .text_size(px(11. * theme.scale))
+            .text_color(theme.muted_foreground)
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                cb(PopoverAction::ShowAdjacentPage { previous }, window, cx);
+            })
+            .child(icon(icon_name, 11., theme.muted_foreground))
+            .child(label)
+    };
+
+    let mut column = div().flex().flex_col().w(px(ww));
+    if let (true, Some(first)) = (card.has_previous, card.pages.first()) {
+        column = column.child(more_row(
+            "reader-link-card-show-previous",
+            format!("Show page {}", first.page),
+            "chevron-up",
+            true,
+        ));
+    }
+    for (i, page) in card.pages.iter().enumerate() {
+        let is_target = page.page == target_page;
+        let page_jump = if is_target {
+            jump.clone()
+        } else {
+            PopoverAction::JumpToPageAt {
+                page: page.page,
+                y_frac: 0.0,
+            }
+        };
+        let page_cb = on_action.clone();
+        let mut sheet = div()
+            .id(SharedString::from(format!("reader-link-card-page-{}", page.page)))
+            .relative()
+            .flex_none()
+            .w(px(ww))
+            .h(px(page.height))
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                page_cb(page_jump.clone(), window, cx);
+            });
+        if i > 0 {
+            sheet = sheet.mt(px(LINK_CARD_PAGE_GAP));
+        }
+        sheet = match &page.image {
+            Some(image) => sheet.bg(rgb(0xFFFFFF)).child(
+                img(image.clone())
+                    .absolute()
+                    .top_0()
+                    .left(px(-card.crop_x * page.width))
+                    .w(px(page.width))
+                    .h(px(page.height))
+                    .object_fit(ObjectFit::Fill),
+            ),
+            None => sheet.bg(with_alpha(theme.foreground, 0.04)),
+        };
+        if is_target && let Some(frac) = card.marker_y {
+            sheet = sheet.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px((frac * page.height - 2.0).clamp(0.0, (page.height - 16.0).max(0.0))))
+                    .w(px(3.))
+                    .h(px(16.))
+                    .rounded(px(2.))
+                    .bg(theme.primary),
+            );
+        }
+        column = column.child(sheet);
+    }
+    if let (true, Some(last)) = (card.has_next, card.pages.last()) {
+        column = column.child(more_row(
+            "reader-link-card-show-next",
+            format!("Show page {}", last.page + 2),
+            "chevron-down",
+            false,
+        ));
+    }
+
+    // Scrolling on past the first or last page shown brings in the neighbouring page.
+    let scroll = card.scroll.clone();
+    let wheel_cb = on_action;
+    let (has_previous, has_next) = (card.has_previous, card.has_next);
+    let window = div()
+        .id("reader-link-card-window")
+        .occlude()
+        .flex_none()
+        .w(px(ww))
+        .h(px(wh))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.border_soft)
+        .overflow_y_scroll()
+        .track_scroll(&card.scroll)
+        .on_scroll(move |ev: &ScrollEvent, window: &mut Window, cx: &mut App| {
+            let dy = ev.delta.pixel_delta(px(16.)).y;
+            let offset = scroll.offset().y;
+            if has_previous && dy > px(0.) && offset >= px(-1.) {
+                wheel_cb(PopoverAction::ShowAdjacentPage { previous: true }, window, cx);
+            } else if has_next && dy < px(0.) && offset <= -scroll.max_offset().y + px(1.) {
+                wheel_cb(PopoverAction::ShowAdjacentPage { previous: false }, window, cx);
+            }
+        })
+        .child(column);
+
+    popover_shell_w(ww + 2.0 * LINK_PREVIEW_CARD_PADDING, pinned, theme)
+        .child(header)
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .px(px(LINK_PREVIEW_CARD_PADDING))
+                .pb(px(LINK_PREVIEW_CARD_PADDING))
+                .child(window),
+        )
+}
+
+/// One-line card opened by right-clicking an external link: where it goes, and Open.
+fn render_external_link_card(
+    url: &str,
+    pinned: bool,
+    theme: &ThemeTokens,
+    on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let open_url = url.to_owned();
+    popover_shell(pinned, theme).child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .h(px(40.))
+            .px(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(icon("external-link", 12., theme.primary))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.foreground)
+                            .child(url.to_owned()),
+                    ),
+            )
+            .child(popover_outline_btn(
+                "reader-external-link-open",
+                "Open",
+                "external-link",
+                theme,
+                move |window, cx| {
+                    on_action(PopoverAction::OpenExternalUrl(open_url.clone()), window, cx)
+                },
+            )),
+    )
 }
 
 fn render_citation_card(
@@ -2420,10 +2807,14 @@ fn render_bib_reverse_jump_card(
 }
 
 fn popover_shell(pinned: bool, theme: &ThemeTokens) -> Div {
+    popover_shell_w(POPOVER_CARD_WIDTH, pinned, theme)
+}
+
+fn popover_shell_w(width: f32, pinned: bool, theme: &ThemeTokens) -> Div {
     div()
         .flex()
         .flex_col()
-        .w(px(POPOVER_CARD_WIDTH))
+        .w(px(width))
         .bg(theme.card)
         .border_1()
         .border_color(if pinned {
