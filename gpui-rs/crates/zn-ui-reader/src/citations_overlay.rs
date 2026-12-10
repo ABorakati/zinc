@@ -172,8 +172,8 @@ pub enum ActiveReaderPopover {
         sites: Vec<(usize, NormalizedRect, String)>,
     },
     /// Native internal PDF `/Link` (LaTeX `\ref`, `\eqref`, theorem, section and footnote links),
-    /// opened by right-clicking it: a scrollable window onto the page it points to, which can
-    /// grow to the pages before and after.
+    /// opened on hover and pinned on click (matching citations and figure mentions): a scrollable
+    /// window onto the page it points to, which can grow to the pages before and after.
     InternalLink {
         page_index: usize,
         anchor_rect: NormalizedRect,
@@ -1858,8 +1858,9 @@ pub fn render_citation_popover(
     }
 }
 
-/// Card opened by right-clicking an internal PDF link: a window onto the page it points to,
-/// scrolled to the destination (marked in blue), with the section heading and Go to.
+/// Card opened on hover (or pinned on click) over an internal PDF link: a window onto the
+/// page it points to, scrolled to the destination (marked in blue), with the section heading and
+/// Go to.
 ///
 /// The window scrolls through the whole page. Scrolling past its top or bottom edge, or clicking
 /// the "Show page N" row there, adds the page before or after, for a theorem or definition that
@@ -2049,9 +2050,10 @@ pub fn render_internal_link_card(
         .on_scroll(move |ev: &ScrollEvent, window: &mut Window, cx: &mut App| {
             let dy = ev.delta.pixel_delta(px(16.)).y;
             let offset = scroll.offset().y;
+            let max_y = scroll.max_offset().y;
             if has_previous && dy > px(0.) && offset >= px(-1.) {
                 wheel_cb(PopoverAction::ShowAdjacentPage { previous: true }, window, cx);
-            } else if has_next && dy < px(0.) && offset <= -scroll.max_offset().y + px(1.) {
+            } else if has_next && dy < px(0.) && max_y > px(0.) && offset <= -max_y + px(1.) {
                 wheel_cb(PopoverAction::ShowAdjacentPage { previous: false }, window, cx);
             }
         })
@@ -2069,7 +2071,8 @@ pub fn render_internal_link_card(
         )
 }
 
-/// One-line card opened by right-clicking an external link: where it goes, and Open.
+/// One-line card opened on hover (or pinned on click) over an external link: where it goes,
+/// and Open.
 fn render_external_link_card(
     url: &str,
     pinned: bool,
@@ -2077,6 +2080,31 @@ fn render_external_link_card(
     on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let open_url = url.to_owned();
+    let open_cb = on_action.clone();
+    let mut actions = div()
+        .flex()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .child(popover_outline_btn(
+            "reader-external-link-open",
+            "Open",
+            "external-link",
+            theme,
+            move |window, cx| {
+                open_cb(PopoverAction::OpenExternalUrl(open_url.clone()), window, cx)
+            },
+        ));
+    if pinned {
+        actions = actions.child(
+            icon_button("reader-external-link-close", "x", 22., 12., false, false, theme)
+                .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    on_action(PopoverAction::Close, window, cx);
+                }),
+        );
+    }
     popover_shell(pinned, theme).child(
         div()
             .flex()
@@ -2105,15 +2133,7 @@ fn render_external_link_card(
                             .child(url.to_owned()),
                     ),
             )
-            .child(popover_outline_btn(
-                "reader-external-link-open",
-                "Open",
-                "external-link",
-                theme,
-                move |window, cx| {
-                    on_action(PopoverAction::OpenExternalUrl(open_url.clone()), window, cx)
-                },
-            )),
+            .child(actions),
     )
 }
 

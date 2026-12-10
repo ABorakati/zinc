@@ -1,13 +1,14 @@
-//! Reading View interactions for [`ReaderView`]: hover cards for in-text citations and figure /
-//! table mentions (the same card the PDF view shows), enlarging a figure in place, and scrolling
-//! to a reference in the Reading View. Also the small read-only probe used by the UI harness.
+//! Reading View interactions for [`ReaderView`]: hover cards for in-text citations, figure /
+//! table mentions, and internal / external PDF links (the same cards the PDF view shows),
+//! enlarging a figure in place, and scrolling to a reference or link destination in Reading View.
+//! Also the small read-only probe used by the UI harness.
 //!
 //! This is a child module of `reader_view` so it can use the reader's private state.
 
 use super::*;
 use crate::reading_view::{
     ReadingLightbox, ReadingOverlay, ReflowBlock, build_structured_blocks, canonical_figure_key,
-    extract_inline_citations,
+    extract_inline_citations, request_reading_page_jump,
 };
 
 /// Prefix of popover keys created by the Reading View (PDF view keys use `cite:` / `fig:`).
@@ -92,6 +93,79 @@ impl ReaderView {
                 };
                 self.show_reading_hover(key, popover, x, y, cx);
             }
+            ReadingViewAction::HoverInternalLink {
+                source_page,
+                link_index,
+                target_page,
+                target_y,
+                x,
+                y,
+            } => {
+                let key = format!("{RV_KEY_PREFIX}link:{source_page}:{link_index}");
+                self.open_reading_internal_link(
+                    key,
+                    source_page,
+                    target_page,
+                    target_y,
+                    x,
+                    y,
+                    false,
+                    cx,
+                );
+            }
+            ReadingViewAction::ClickInternalLink {
+                source_page,
+                link_index,
+                target_page,
+                target_y,
+            } => {
+                let key = format!("{RV_KEY_PREFIX}link:{source_page}:{link_index}");
+                let (x, y) = self.reading_popover_anchor.unwrap_or((240.0, 200.0));
+                self.open_reading_internal_link(
+                    key,
+                    source_page,
+                    target_page,
+                    target_y,
+                    x,
+                    y,
+                    true,
+                    cx,
+                );
+            }
+            ReadingViewAction::HoverExternalLink {
+                source_page,
+                link_index,
+                url,
+                x,
+                y,
+            } => {
+                let key = format!("{RV_KEY_PREFIX}ext:{source_page}:{link_index}");
+                let popover = ActiveReaderPopover::ExternalLink {
+                    page_index: source_page,
+                    anchor_rect: dummy_anchor(),
+                    url,
+                };
+                self.show_reading_hover(key, popover, x, y, cx);
+            }
+            ReadingViewAction::ClickExternalLink {
+                source_page,
+                link_index,
+                url,
+            } => {
+                let key = format!("{RV_KEY_PREFIX}ext:{source_page}:{link_index}");
+                if self.reading_popover_anchor.is_none() {
+                    self.reading_popover_anchor = Some((240.0, 200.0));
+                }
+                self.pin_popover(
+                    key,
+                    ActiveReaderPopover::ExternalLink {
+                        page_index: source_page,
+                        anchor_rect: dummy_anchor(),
+                        url,
+                    },
+                    cx,
+                );
+            }
             ReadingViewAction::HoverEnd => {
                 if self.active_popover.is_some() && self.popover_hit_hovered {
                     self.popover_hit_hovered = false;
@@ -107,6 +181,11 @@ impl ReaderView {
                 }
             }
             ReadingViewAction::Popover(act) => self.handle_reading_popover_action(act, cx),
+            ReadingViewAction::DismissPopover => {
+                if self.popover_pinned {
+                    self.close_popover(cx);
+                }
+            }
             ReadingViewAction::OpenFigure { label, page_index } => {
                 self.open_reading_figure(&label, page_index, cx);
             }
@@ -141,16 +220,128 @@ impl ReaderView {
         self.open_hover_popover(key, popover, cx);
     }
 
-    /// Buttons on the Reading View hover card. Everything except "Go to reference" / "Show in
-    /// References" behaves exactly as in the PDF view.
+    #[allow(clippy::too_many_arguments)]
+    fn open_reading_internal_link(
+        &mut self,
+        key: String,
+        source_page: usize,
+        target_page: usize,
+        target_y: Option<f32>,
+        x: f32,
+        y: f32,
+        pin: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_popover.is_some() && self.popover_key.as_deref() == Some(key.as_str()) {
+            self.popover_hit_hovered = true;
+            self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
+            if pin && !self.popover_pinned {
+                self.popover_pinned = true;
+                cx.notify();
+            }
+            return;
+        }
+        if !pin && self.popover_pinned {
+            return;
+        }
+        self.reading_popover_anchor = Some((x, y));
+        let scale = self.link_card_render_scale.clamp(0.4, 4.0);
+        self.open_internal_link_card(
+            key,
+            source_page,
+            dummy_anchor(),
+            target_page,
+            target_y,
+            scale,
+            pin,
+            cx,
+        );
+    }
+
+    /// Buttons on the Reading View hover card. "Go to reference" and internal-link "Go to"
+    /// stay inside Reading View (and record Back history); everything else behaves as in PDF view.
     fn handle_reading_popover_action(&mut self, act: PopoverAction, cx: &mut Context<Self>) {
         match act {
             PopoverAction::GoToReference(idx) => {
                 self.close_popover(cx);
                 self.scroll_reading_to_reference(idx, cx);
             }
+            PopoverAction::JumpToPageAt { page, y_frac } => {
+                self.close_popover(cx);
+                self.jump_reading_to_page_at(page, Some(y_frac), cx);
+            }
             other => self.handle_popover_action(other, cx),
         }
+    }
+
+    /// Extract a short destination text snippet on `page` near `y_frac` so Reading View jumps
+    /// land directly on the paragraph/theorem/equation rather than only the top of `page`.
+    fn destination_snippet_at(&self, page: usize, y_frac: Option<f32>) -> Option<String> {
+        let doc = self.doc.as_deref()?;
+        let words = doc.page_words.get(page)?;
+        let y = y_frac.filter(|v| v.is_finite())?;
+        let mut near: Vec<&TextWord> = words
+            .iter()
+            .filter(|w| w.y.is_finite() && w.y >= (y - 0.02).max(0.0) && w.y <= (y + 0.08).min(1.0))
+            .collect();
+        if near.is_empty() {
+            return None;
+        }
+        near.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.x.total_cmp(&b.x)));
+        let first_line = near[0].line;
+        let snippet = near
+            .into_iter()
+            .filter(|w| w.line <= first_line + 1)
+            .take(6)
+            .map(|w| w.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (snippet.len() >= 4).then_some(snippet)
+    }
+
+    /// Jump to `(target_page, target_y)` while staying in Reading View, pushing Back history.
+    pub(super) fn jump_reading_to_page_at(
+        &mut self,
+        target_page: usize,
+        target_y: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.page_count();
+        if count == 0 {
+            return;
+        }
+        self.push_nav_history();
+        let display_page = self
+            .display_page_for_raw(target_page)
+            .unwrap_or_else(|| target_page.min(count - 1));
+        self.current_page = display_page;
+        let snippet = self.destination_snippet_at(target_page, target_y);
+        let heading_at_y = self.doc.as_deref().and_then(|d| {
+            d.outline
+                .iter()
+                .find(|e| {
+                    e.page == target_page
+                        && target_y.is_none_or(|y| {
+                            (e.y_frac.unwrap_or(0.0) - y).abs() <= 0.06
+                        })
+                })
+                .map(|e| e.title.clone())
+        });
+        if let Some(new_y) = request_reading_page_jump(
+            &self.reading_ref_bounds,
+            &self.reading_scroll,
+            target_page,
+            target_y,
+            snippet,
+            heading_at_y,
+            self.doc.as_deref(),
+            &self.title,
+        ) {
+            self.last_scroll_y = new_y;
+        }
+        self.persist_session();
+        cx.notify();
     }
 
     /// Scroll the Reading View to the entry for reference `ref_index` in its reference list.
@@ -248,7 +439,12 @@ impl ReaderView {
     }
 
     /// Overlays to draw over the Reading View this frame.
-    pub(super) fn reading_overlay(&self) -> ReadingOverlay<'_> {
+    pub(super) fn reading_overlay<'a>(
+        &'a self,
+        link_card_layout: Option<LinkCardLayout>,
+        render_scale: f32,
+        link_card_section: Option<&'a str>,
+    ) -> ReadingOverlay<'a> {
         let popover = self.active_popover.as_ref().filter(|_| {
             self.popover_key
                 .as_deref()
@@ -266,12 +462,19 @@ impl ReaderView {
             }
             _ => None,
         };
+        let link_card = popover
+            .filter(|p| matches!(p, ActiveReaderPopover::InternalLink { .. }))
+            .and(link_card_layout)
+            .and_then(|layout| {
+                self.build_internal_link_card(layout, render_scale, link_card_section)
+            });
         ReadingOverlay {
             popover,
             popover_anchor: self.reading_popover_anchor,
             popover_pinned: self.popover_pinned,
             resolved_refs,
             popover_thumb,
+            link_card,
             lightbox: self.reading_lightbox.clone(),
             ref_bounds: Rc::clone(&self.reading_ref_bounds),
         }
@@ -307,6 +510,12 @@ impl ReaderView {
             ),
             Some(ActiveReaderPopover::FigureMention { label, .. }) => {
                 (Some("figure".to_owned()), Vec::new(), Vec::new(), Some(label.clone()))
+            }
+            Some(ActiveReaderPopover::InternalLink { .. }) => {
+                (Some("internal_link".to_owned()), Vec::new(), Vec::new(), None)
+            }
+            Some(ActiveReaderPopover::ExternalLink { .. }) => {
+                (Some("external_link".to_owned()), Vec::new(), Vec::new(), None)
             }
             _ => (None, Vec::new(), Vec::new(), None),
         };
