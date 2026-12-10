@@ -527,6 +527,26 @@ impl WrappedLine {
     }
 }
 
+/// Returns `true` when the entire vertical extent of the (possibly wrapped) line, including a
+/// generous ascent/descent safety margin, lies outside `window.content_mask().bounds`.
+fn line_is_outside_vertical_mask(
+    origin: Point<Pixels>,
+    layout: &LineLayout,
+    line_height: Pixels,
+    wrap_boundaries: &[WrapBoundary],
+    window: &Window,
+) -> bool {
+    let mask = window.content_mask().bounds;
+    let margin = line_height
+        .max(layout.ascent + layout.descent)
+        .max(layout.font_size)
+        .max(px(0.));
+    let line_span = line_height.max(px(0.)) * (wrap_boundaries.len() + 1);
+    let top = origin.y - margin;
+    let bottom = origin.y + line_span + margin;
+    bottom < mask.top() || top > mask.bottom()
+}
+
 fn paint_line(
     origin: Point<Pixels>,
     layout: &LineLayout,
@@ -545,6 +565,9 @@ fn paint_line(
         &mut Window,
     ),
 ) -> Result<()> {
+    if line_is_outside_vertical_mask(origin, layout, line_height, wrap_boundaries, window) {
+        return Ok(());
+    }
     window.paint_layer(|window| {
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
         let baseline_offset = point(px(0.), padding_top + layout.ascent);
@@ -822,6 +845,9 @@ fn paint_line_background(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
+    if line_is_outside_vertical_mask(origin, layout, line_height, wrap_boundaries, window) {
+        return Ok(());
+    }
     window.paint_layer(|window| {
         let all_decoration_runs = decoration_runs;
         let mut decoration_runs = decoration_runs.iter();

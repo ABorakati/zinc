@@ -42,6 +42,7 @@ zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 gpui_platform.workspace = true
+image.workspace = true
 zn-services = { path = "../zn-services" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-mcp.workspace = true
@@ -49,6 +50,11 @@ zn-base.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
 serde_json.workspace = true
 velopack = { workspace = true, optional = true }
+
+[build-dependencies]
+# Unconditional so build.rs compiles on all hosts/targets (including wasm32 cross-checks);
+# build.rs gates actual Windows resource compilation on CARGO_CFG_TARGET_OS == "windows".
+embed-resource = "3.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 zn-db.workspace = true

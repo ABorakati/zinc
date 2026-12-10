@@ -224,6 +224,7 @@ pub struct ZincApp {
     settings_view: Entity<SettingsView>,
     overlay_host: Entity<OverlayHostView>,
     reader_views: HashMap<String, Entity<ReaderView>>,
+    retired_reader_views: Vec<Entity<ReaderView>>,
     web_views: HashMap<String, Entity<WebTabView>>,
     image_views: HashMap<String, Entity<ImageViewerView>>,
     focus_handle: FocusHandle,
@@ -318,7 +319,8 @@ pub fn open_integration_dialog_window(
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
-            app_id: Some("org.zinc.app.citation".to_owned()),
+            app_id: Some("org.zinc.app".to_owned()),
+            icon: crate::zinc_window_icon(),
             window_min_size: Some(gpui::size(px(440.), px(200.))),
             window_decorations: Some(gpui::WindowDecorations::Server),
             window_background: gpui::WindowBackgroundAppearance::Blurred,
@@ -443,6 +445,7 @@ impl ZincApp {
             settings_view,
             overlay_host,
             reader_views: HashMap::new(),
+            retired_reader_views: Vec::new(),
             web_views: HashMap::new(),
             image_views: HashMap::new(),
             focus_handle: cx.focus_handle(),
@@ -646,8 +649,17 @@ impl ZincApp {
         // bitmap caches); active PDF tabs restore their persisted ReaderSession on demand.
         let active_pdf_id = active_reader_id
             .filter(|id| !open_web_ids.contains(*id) && !open_image_ids.contains(*id));
-        self.reader_views
-            .retain(|k, _| active_pdf_id == Some(k.as_str()));
+        let retired_ids: Vec<String> = self
+            .reader_views
+            .keys()
+            .filter(|k| active_pdf_id != Some(k.as_str()))
+            .cloned()
+            .collect();
+        for retired_id in retired_ids {
+            if let Some(rv) = self.reader_views.remove(&retired_id) {
+                self.retired_reader_views.push(rv);
+            }
+        }
 
         if let Some(active_id) = active_pdf_id {
             if !self.reader_views.contains_key(active_id) {
@@ -2181,6 +2193,11 @@ impl ZincApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        if !self.retired_reader_views.is_empty() {
+            for rv in self.retired_reader_views.drain(..) {
+                rv.update(cx, |v, cx| v.release_gpu_textures(window, cx));
+            }
+        }
         if !cx.has_active_drag() && self.dragging_pane.is_some() {
             self.dragging_pane = None;
         }

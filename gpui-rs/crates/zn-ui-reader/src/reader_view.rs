@@ -1,5 +1,7 @@
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -41,12 +43,13 @@ use crate::controls::{self, ScrollMode, SpreadMode, print_command};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::controls::{delete_pages_in_pdf, rotate_pages_in_pdf};
 use crate::pdf_engine::{
-    NormalizedRect, OutlineEntry, PageAppearance, PdfDocumentData, ReaderAnnotation, SearchMatch,
-    TextWord, crop_figure_thumbnails_batch, extract_page_to_file, link_preview_region,
+    NormalizedRect, OutlineEntry, PageAppearance, PdfDocumentData, PdfLoadError, ReaderAnnotation,
+    SearchMatch, TextWord, crop_figure_thumbnails_batch, extract_page_to_file, link_preview_region,
     pdf_scroll_offset_for_destination, rasterize_page,
 };
 use crate::reading_view::{
-    ReadingFigureAsset, ReadingViewAction, ReadingViewOptions, render_reading_view,
+    ReadingFigureAsset, ReadingViewAction, ReadingViewCache, ReadingViewOptions,
+    render_reading_view_cached,
 };
 use crate::references_engine::{
     CitedByEntry, ExtractedReference, ReaderDocumentAnalysis, demo_cited_by_for_title,
@@ -142,7 +145,272 @@ const SPREAD_GAP: f32 = 14.0;
 const CANVAS_PAD_Y: f32 = 16.0;
 const CANVAS_PAD_X: f32 = 24.0;
 const SIDEBAR_WIDTH: f32 = 236.0;
-const MAX_CACHED_PAGES: usize = 24;
+const MAX_CACHED_PAGES: usize = 18;
+const PAGE_CACHE_WINDOW_RADIUS: usize = 6;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn max_parallel_page_renders() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6))
+        .unwrap_or(4)
+}
+
+fn enqueue_unique_gpu_drop(pending_gpu_drops: &mut Vec<Arc<RenderImage>>, img: Arc<RenderImage>) {
+    if !pending_gpu_drops
+        .iter()
+        .any(|queued| Arc::ptr_eq(queued, &img))
+    {
+        pending_gpu_drops.push(img);
+    }
+}
+
+fn render_image_pixels(img: &RenderImage) -> u64 {
+    let sz = img.size(0);
+    (sz.width.0.max(0) as u64) * (sz.height.0.max(0) as u64)
+}
+
+/// Move rendered page bitmaps into `stale_page_cache` across zoom/DPI changes, preserving the
+/// highest-resolution bitmap per page so progressive zoom shows a scaled image instead of blank
+/// placeholders. Any superseded or mismatched bitmaps are queued for GPU eviction.
+fn demote_pages_for_zoom(
+    rendered_pages: &mut HashMap<RenderKey, Arc<RenderImage>>,
+    stale_page_cache: &mut HashMap<usize, Arc<RenderImage>>,
+    pending_gpu_drops: &mut Vec<Arc<RenderImage>>,
+    appearance: PageAppearance,
+    rot_for_page: impl Fn(usize) -> u16,
+) {
+    let drained: Vec<(RenderKey, Arc<RenderImage>)> = rendered_pages.drain().collect();
+    for (key, img) in drained {
+        if key.rotation != rot_for_page(key.page) || key.appearance != appearance {
+            enqueue_unique_gpu_drop(pending_gpu_drops, img);
+            continue;
+        }
+        let new_pixels = render_image_pixels(&img);
+        let replace = match stale_page_cache.get(&key.page) {
+            None => true,
+            Some(existing) => new_pixels >= render_image_pixels(existing),
+        };
+        if replace {
+            if let Some(old) = stale_page_cache.insert(key.page, img) {
+                enqueue_unique_gpu_drop(pending_gpu_drops, old);
+            }
+        } else {
+            enqueue_unique_gpu_drop(pending_gpu_drops, img);
+        }
+    }
+}
+
+/// Clear both active and stale page bitmaps on rotation, appearance, or document reload changes,
+/// queueing every dropped texture for GPU eviction so mis-rotated or wrong-theme bitmaps are
+/// never displayed.
+fn clear_pages_for_visual_change(
+    rendered_pages: &mut HashMap<RenderKey, Arc<RenderImage>>,
+    stale_page_cache: &mut HashMap<usize, Arc<RenderImage>>,
+    pending_gpu_drops: &mut Vec<Arc<RenderImage>>,
+) {
+    for (_, img) in rendered_pages.drain() {
+        enqueue_unique_gpu_drop(pending_gpu_drops, img);
+    }
+    for (_, img) in stale_page_cache.drain() {
+        enqueue_unique_gpu_drop(pending_gpu_drops, img);
+    }
+}
+
+fn page_distance_from_window(page: usize, window: (usize, usize)) -> usize {
+    let (lo, hi) = if window.0 <= window.1 {
+        window
+    } else {
+        (window.1, window.0)
+    };
+    if page < lo {
+        lo - page
+    } else if page > hi {
+        page - hi
+    } else {
+        0
+    }
+}
+
+/// Keep both `rendered_pages` and `stale_page_cache` bounded around the visible page window and
+/// within `MAX_CACHED_PAGES`, enqueuing every evicted `Arc<RenderImage>` for GPU eviction.
+fn trim_page_caches(
+    rendered_pages: &mut HashMap<RenderKey, Arc<RenderImage>>,
+    stale_page_cache: &mut HashMap<usize, Arc<RenderImage>>,
+    pending_gpu_drops: &mut Vec<Arc<RenderImage>>,
+    visible_window: (usize, usize),
+    link_card_range: Option<(usize, usize)>,
+    appearance: PageAppearance,
+    rot_for_page: impl Fn(usize) -> u16,
+) {
+    let in_card =
+        |page: usize| link_card_range.is_some_and(|(first, last)| (first..=last).contains(&page));
+
+    let mut evicted: Vec<Arc<RenderImage>> = Vec::new();
+
+    // 1. Immediately evict mismatched rotation/appearance or far-offscreen active pages.
+    let drop_keys: Vec<RenderKey> = rendered_pages
+        .keys()
+        .copied()
+        .filter(|k| {
+            k.rotation != rot_for_page(k.page)
+                || k.appearance != appearance
+                || (!in_card(k.page)
+                    && page_distance_from_window(k.page, visible_window)
+                        > PAGE_CACHE_WINDOW_RADIUS)
+        })
+        .collect();
+    for key in drop_keys {
+        if let Some(img) = rendered_pages.remove(&key) {
+            evicted.push(img);
+        }
+    }
+
+    // 2. Cap total active cached pages to `MAX_CACHED_PAGES`.
+    if rendered_pages.len() > MAX_CACHED_PAGES {
+        let mut keys: Vec<RenderKey> = rendered_pages.keys().copied().collect();
+        keys.sort_by_key(|k| {
+            let dist = if in_card(k.page) {
+                0
+            } else {
+                page_distance_from_window(k.page, visible_window)
+            };
+            (dist, k.page)
+        });
+        for stale_key in keys.into_iter().skip(MAX_CACHED_PAGES) {
+            if let Some(img) = rendered_pages.remove(&stale_key) {
+                evicted.push(img);
+            }
+        }
+    }
+
+    // 3. Evict far-offscreen or excess entries from `stale_page_cache`.
+    let drop_stale_pages: Vec<usize> = stale_page_cache
+        .keys()
+        .copied()
+        .filter(|&page| {
+            !in_card(page)
+                && page_distance_from_window(page, visible_window) > PAGE_CACHE_WINDOW_RADIUS
+        })
+        .collect();
+    for page in drop_stale_pages {
+        if let Some(img) = stale_page_cache.remove(&page) {
+            evicted.push(img);
+        }
+    }
+    if stale_page_cache.len() > MAX_CACHED_PAGES {
+        let mut pages: Vec<usize> = stale_page_cache.keys().copied().collect();
+        pages.sort_by_key(|&p| {
+            let dist = if in_card(p) {
+                0
+            } else {
+                page_distance_from_window(p, visible_window)
+            };
+            (dist, p)
+        });
+        for stale_page in pages.into_iter().skip(MAX_CACHED_PAGES) {
+            if let Some(img) = stale_page_cache.remove(&stale_page) {
+                evicted.push(img);
+            }
+        }
+    }
+
+    for img in evicted {
+        let still_cached = rendered_pages.values().any(|v| Arc::ptr_eq(v, &img))
+            || stale_page_cache.values().any(|v| Arc::ptr_eq(v, &img));
+        if !still_cached {
+            enqueue_unique_gpu_drop(pending_gpu_drops, img);
+        }
+    }
+}
+
+/// Build a deduplicated list of raw pages to rasterize, ordered by priority:
+/// 1) currently visible pages, 2) forward preload (+1..=+3), 3) backward preload (-1, -2).
+fn prioritized_preload_pages(
+    visible_disp_pages: &[usize],
+    page_count: usize,
+    raw_page_for_disp: impl Fn(usize) -> usize,
+) -> Vec<usize> {
+    if page_count == 0 || visible_disp_pages.is_empty() {
+        return Vec::new();
+    }
+    let last_disp = page_count - 1;
+    let vis_min = visible_disp_pages.iter().copied().min().unwrap_or(0).min(last_disp);
+    let vis_max = visible_disp_pages.iter().copied().max().unwrap_or(0).min(last_disp);
+
+    let mut out: Vec<usize> = Vec::with_capacity(visible_disp_pages.len() + 5);
+    let mut seen: HashSet<usize> = HashSet::with_capacity(visible_disp_pages.len() + 5);
+    let mut push_disp = |disp: usize| {
+        if disp <= last_disp {
+            let raw = raw_page_for_disp(disp);
+            if seen.insert(raw) {
+                out.push(raw);
+            }
+        }
+    };
+
+    for &disp in visible_disp_pages {
+        push_disp(disp);
+    }
+    for offset in 1..=3 {
+        if let Some(disp) = vis_max.checked_add(offset) {
+            if disp <= last_disp {
+                push_disp(disp);
+            }
+        }
+    }
+    for offset in 1..=2 {
+        if let Some(disp) = vis_min.checked_sub(offset) {
+            push_disp(disp);
+        }
+    }
+    out
+}
+
+/// Update locked/error state from a [`PdfLoadError`].
+fn apply_pdf_load_error_state(
+    err: PdfLoadError,
+    loading: &mut bool,
+    password_required: &mut bool,
+    password_error: &mut Option<String>,
+    needs_password_focus: &mut bool,
+) {
+    *loading = false;
+    *password_required = true;
+    *needs_password_focus = true;
+    *password_error = match err {
+        PdfLoadError::PasswordRequired => None,
+        PdfLoadError::WrongPassword => Some("Incorrect password. Please try again.".into()),
+        PdfLoadError::Other(msg) => Some(msg),
+    };
+}
+
+fn selection_anchor_rect(sel: &TextSelection) -> NormalizedRect {
+    if let Some(first) = sel.rects.first() {
+        let mut min_x = first.x;
+        let mut min_y = first.y;
+        let mut max_x = first.x + first.w;
+        let mut max_y = first.y + first.h;
+        for r in sel.rects.iter().skip(1) {
+            min_x = min_x.min(r.x);
+            min_y = min_y.min(r.y);
+            max_x = max_x.max(r.x + r.w);
+            max_y = max_y.max(r.y + r.h);
+        }
+        NormalizedRect {
+            x: min_x.clamp(0.0, 1.0),
+            y: min_y.clamp(0.0, 1.0),
+            w: (max_x - min_x).clamp(0.005, 1.0),
+            h: (max_y - min_y).clamp(0.005, 1.0),
+        }
+    } else {
+        NormalizedRect {
+            x: sel.anchor.0.clamp(0.0, 0.99),
+            y: sel.anchor.1.clamp(0.0, 0.99),
+            w: 0.01,
+            h: 0.01,
+        }
+    }
+}
 
 const ZOTERO_COLORS: [(&str, &str); 5] = [
     ("Yellow", "#FFD400"),
@@ -495,6 +763,14 @@ pub struct ReaderView {
 
     pub(crate) doc: Option<Arc<PdfDocumentData>>,
     loading: bool,
+    pdf_password_required: bool,
+    pdf_password_error: Option<String>,
+    pdf_password_input: Entity<ZnTextInput>,
+    needs_password_focus: bool,
+    pending_restore_page: usize,
+    pending_saved_rotations: Vec<(usize, u16)>,
+    pending_saved_order: Vec<usize>,
+    pending_saved_scroll_y: f32,
     pub(crate) annotations: Vec<ReaderAnnotation>,
     annotation_store: AnnotationStore,
     next_user_ann_id: usize,
@@ -592,8 +868,18 @@ pub struct ReaderView {
     pub(crate) active_match_idx: usize,
 
     rendered_pages: HashMap<RenderKey, Arc<RenderImage>>,
+    stale_page_cache: HashMap<usize, Arc<RenderImage>>,
     pending_pages: HashSet<RenderKey>,
+    pending_gpu_drops: Vec<Arc<RenderImage>>,
     cache_generation: u64,
+    last_canvas_scale_x100: Option<u32>,
+    last_canvas_appearance: PageAppearance,
+    last_canvas_rotation: u16,
+    visible_page_range: (usize, usize),
+    #[cfg(not(target_arch = "wasm32"))]
+    active_render_tasks: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    render_queue: Vec<(RenderKey, f32)>,
     thumb_cache: HashMap<ThumbKey, Arc<RenderImage>>,
     pending_thumbs: HashSet<ThumbKey>,
 
@@ -605,6 +891,11 @@ pub struct ReaderView {
     reading_lightbox: Option<crate::reading_view::ReadingLightbox>,
     /// Window bounds of each reference-list row in the Reading View (filled while painting).
     reading_ref_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// Two-tier document/span/height cache for smooth Reading View scrolling.
+    reading_cache: RefCell<ReadingViewCache>,
+    /// Cached figure asset list for Reading View (rebuilt only when figures or thumbnails change).
+    reading_figures_cache: Vec<ReadingFigureAsset>,
+    reading_figures_key: (usize, usize, u64),
     last_scroll_y: f32,
     pending_scroll_target: Option<(usize, f32)>,
 
@@ -748,6 +1039,11 @@ impl ReaderView {
                 .with_bordered()
                 .with_font_size(11.5)
         });
+        let pdf_password_input = cx.new(|cx| {
+            ZnTextInput::new("Password", cx)
+                .with_bordered()
+                .with_font_size(13.0)
+        });
 
         let sub_find = cx.subscribe(&find_input, |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
             TextInputEvent::Changed(q) => {
@@ -859,6 +1155,22 @@ impl ReaderView {
             }),
         );
 
+        let sub_pdf_password = cx.subscribe(
+            &pdf_password_input,
+            |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
+                TextInputEvent::Submit(_) => {
+                    this.submit_pdf_password(cx);
+                }
+                TextInputEvent::Changed(_) => {
+                    if this.pdf_password_error.is_some() {
+                        this.pdf_password_error = None;
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::Cancel => {}
+            }),
+        );
+
         let sub_state = cx.observe(&state, |this, st, cx| hot_call(|| {
             let items = st.read(cx).items.clone();
             match_references_to_library(&mut this.doc_analysis.references, &items);
@@ -868,121 +1180,21 @@ impl ReaderView {
             cx.notify();
         }));
 
-        let path_for_load = file_path.clone();
-        let title_for_load = title.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move {
-                    let doc = PdfDocumentData::load(path_for_load.as_deref(), &title_for_load);
-                    let refs = extract_references_from_pdf(&doc);
-                    let figures = extract_figures_from_pdf(&doc);
-                    let cited_by = if doc.is_demo {
-                        demo_cited_by_for_title(&title_for_load)
-                    } else {
-                        Vec::new()
-                    };
-                    let author_year_idx: Vec<(usize, String, Option<String>)> = refs
-                        .iter()
-                        .filter_map(|r| {
-                            let surname = r.authors.first()?.split([',', ' ']).next()?.trim().to_lowercase();
-                            if surname.len() >= 2 {
-                                Some((r.index, surname, r.year.clone()))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    let intel = DocumentIntelligence::analyze(&doc, &author_year_idx);
-                    let fig_targets: Vec<(String, usize, NormalizedRect)> = figures
-                        .iter()
-                        .map(|f| (f.id.clone(), f.page_index, f.rect))
-                        .collect();
-                    let fig_thumbs = crop_figure_thumbnails_batch(&doc.bytes, &fig_targets, 2.0);
-                    (doc, refs, figures, cited_by, intel, fig_thumbs)
-                })
-                .await;
-            let (doc_raw, mut refs, figures, mut cited_by, intel, fig_thumbs) = loaded;
-            let doc = Arc::new(doc_raw);
-            let _ = this.update(cx, |view, cx| {
-                let library_items = view.state.read(cx).items.clone();
-                match_references_to_library(&mut refs, &library_items);
-                match_cited_by_to_library(&mut cited_by, &library_items);
-                view.doc_analysis = ReaderDocumentAnalysis {
-                    references: refs,
-                    cited_by,
-                    figures,
-                };
-                view.doc_intel = intel;
-                view.figure_thumbs = fig_thumbs;
-                let stored_annotations = view
-                    .state
-                    .read(cx)
-                    .reader_annotations(&view.attachment_key)
-                    .unwrap_or_default();
-                view.annotations = view.annotation_store.load(
-                    &doc.annotations,
-                    &stored_annotations,
-                    &doc.page_dims,
-                );
-                view.next_user_ann_id = view
-                    .annotations
-                    .iter()
-                    .filter_map(|annotation| {
-                        ["USER_ANN_", "USER_INK_", "USER_AREA_"]
-                            .iter()
-                            .find_map(|prefix| annotation.id.strip_prefix(prefix))
-                            .and_then(|suffix| suffix.parse::<usize>().ok())
-                    })
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                let page_count = doc.page_count();
-                let mut seen = vec![false; page_count];
-                let order_is_valid = saved_order.len() == page_count
-                    && saved_order.iter().all(|&page| {
-                        if page >= page_count || seen[page] {
-                            false
-                        } else {
-                            seen[page] = true;
-                            true
-                        }
-                    });
-                view.page_order = if order_is_valid {
-                    saved_order.clone()
-                } else {
-                    (0..page_count).collect()
-                };
-                view.page_rotations = saved_rotations.iter().copied().collect();
-                view.last_scroll_y = saved_scroll_y.max(0.0);
-                view.doc = Some(doc);
-                view.canvas_scroll
-                    .set_offset(point(px(0.), px(-view.last_scroll_y)));
-                view.loading = false;
-                let max_p = view.page_order.len().saturating_sub(1);
-                view.apply_pending_sidebar_tab(cx);
-                if !view.apply_pending_reader_jump(cx) {
-                    view.current_page = restore_page.min(max_p);
-                    if view.current_page > 0 {
-                        view.pending_scroll_target = Some((view.current_page, 0.0));
-                    }
-                    if !view.find_query.trim().is_empty() {
-                        let q = view.find_query.clone();
-                        view.run_find(q, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-
-        Self {
+        let mut view = Self {
             attachment_key,
             title,
             file_path,
             state,
             doc: None,
             loading: true,
+            pdf_password_required: false,
+            pdf_password_error: None,
+            pdf_password_input,
+            needs_password_focus: false,
+            pending_restore_page: restore_page,
+            pending_saved_rotations: saved_rotations,
+            pending_saved_order: saved_order,
+            pending_saved_scroll_y: saved_scroll_y,
             annotations: Vec::new(),
             annotation_store: AnnotationStore::default(),
             next_user_ann_id: 1,
@@ -1056,8 +1268,18 @@ impl ReaderView {
             find_matches: Vec::new(),
             active_match_idx: 0,
             rendered_pages: HashMap::new(),
+            stale_page_cache: HashMap::new(),
             pending_pages: HashSet::new(),
+            pending_gpu_drops: Vec::new(),
             cache_generation: 0,
+            last_canvas_scale_x100: None,
+            last_canvas_appearance: appearance,
+            last_canvas_rotation: initial_rotation,
+            visible_page_range: (0, 0),
+            #[cfg(not(target_arch = "wasm32"))]
+            active_render_tasks: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            render_queue: Vec::new(),
             thumb_cache: HashMap::new(),
             pending_thumbs: HashSet::new(),
             canvas_scroll: ScrollHandle::new(),
@@ -1066,6 +1288,9 @@ impl ReaderView {
             reading_popover_anchor: None,
             reading_lightbox: None,
             reading_ref_bounds: Rc::new(RefCell::new(HashMap::new())),
+            reading_cache: RefCell::new(ReadingViewCache::default()),
+            reading_figures_cache: Vec::new(),
+            reading_figures_key: (0, 0, 0),
             last_scroll_y: 0.0,
             pending_scroll_target: None,
             _subscriptions: vec![
@@ -1076,9 +1301,273 @@ impl ReaderView {
                 sub_annot_tag,
                 sub_sel_comment,
                 sub_ann_comment,
+                sub_pdf_password,
                 sub_state,
             ],
+        };
+        view.start_load(None, cx);
+        view
+    }
+
+    fn start_load(&mut self, password: Option<String>, cx: &mut Context<Self>) {
+        self.loading = true;
+        self.pdf_password_error = None;
+        let path_for_load = self.file_path.clone();
+        let title_for_load = self.title.clone();
+        let has_password_attempt = password.is_some();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let doc_res = PdfDocumentData::try_load(
+                        path_for_load.as_deref(),
+                        &title_for_load,
+                        password.as_deref(),
+                    );
+                    let doc = match doc_res {
+                        Ok(doc) => doc,
+                        Err(PdfLoadError::Other(_)) if !has_password_attempt => {
+                            // Preserve synthetic demo fallback when opening missing or non-PDF
+                            // paths (such as test fixtures without a PDF file on disk).
+                            PdfDocumentData::load(None, &title_for_load)
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let refs = extract_references_from_pdf(&doc);
+                    let figures = extract_figures_from_pdf(&doc);
+                    let cited_by = if doc.is_demo {
+                        demo_cited_by_for_title(&title_for_load)
+                    } else {
+                        Vec::new()
+                    };
+                    let author_year_idx: Vec<(usize, String, Option<String>)> = refs
+                        .iter()
+                        .filter_map(|r| {
+                            let surname = r
+                                .authors
+                                .first()?
+                                .split([',', ' '])
+                                .next()?
+                                .trim()
+                                .to_lowercase();
+                            if surname.len() >= 2 {
+                                Some((r.index, surname, r.year.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let intel = DocumentIntelligence::analyze(&doc, &author_year_idx);
+                    let fig_targets: Vec<(String, usize, NormalizedRect)> = figures
+                        .iter()
+                        .map(|f| (f.id.clone(), f.page_index, f.rect))
+                        .collect();
+                    let fig_thumbs = crop_figure_thumbnails_batch(&doc.bytes, &fig_targets, 2.0);
+                    Ok((doc, refs, figures, cited_by, intel, fig_thumbs))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| match loaded {
+                Ok((doc_raw, mut refs, figures, mut cited_by, intel, fig_thumbs)) => {
+                    let doc = Arc::new(doc_raw);
+                    view.pdf_password_required = false;
+                    view.pdf_password_error = None;
+                    view.needs_password_focus = false;
+                    view.pdf_password_input
+                        .update(cx, |inp, cx| inp.set_text("", cx));
+
+                    let old_fig_thumbs: Vec<Arc<RenderImage>> =
+                        view.figure_thumbs.drain().map(|(_, img)| img).collect();
+                    let old_reading_figs: Vec<Arc<RenderImage>> = view
+                        .reading_figures_cache
+                        .drain(..)
+                        .filter_map(|f| f.image)
+                        .collect();
+                    view.reading_figures_key = (0, 0, 0);
+                    view.figure_thumbs = fig_thumbs;
+                    for img in old_fig_thumbs.into_iter().chain(old_reading_figs) {
+                        view.enqueue_gpu_drop(img);
+                    }
+
+                    let library_items = view.state.read(cx).items.clone();
+                    match_references_to_library(&mut refs, &library_items);
+                    match_cited_by_to_library(&mut cited_by, &library_items);
+                    view.doc_analysis = ReaderDocumentAnalysis {
+                        references: refs,
+                        cited_by,
+                        figures,
+                    };
+                    view.doc_intel = intel;
+                    let stored_annotations = view
+                        .state
+                        .read(cx)
+                        .reader_annotations(&view.attachment_key)
+                        .unwrap_or_default();
+                    view.annotations = view.annotation_store.load(
+                        &doc.annotations,
+                        &stored_annotations,
+                        &doc.page_dims,
+                    );
+                    view.next_user_ann_id = view
+                        .annotations
+                        .iter()
+                        .filter_map(|annotation| {
+                            ["USER_ANN_", "USER_INK_", "USER_AREA_"]
+                                .iter()
+                                .find_map(|prefix| annotation.id.strip_prefix(prefix))
+                                .and_then(|suffix| suffix.parse::<usize>().ok())
+                        })
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    let page_count = doc.page_count();
+                    let saved_order = &view.pending_saved_order;
+                    let mut seen = vec![false; page_count];
+                    let order_is_valid = saved_order.len() == page_count
+                        && saved_order.iter().all(|&page| {
+                            if page >= page_count || seen[page] {
+                                false
+                            } else {
+                                seen[page] = true;
+                                true
+                            }
+                        });
+                    view.page_order = if order_is_valid {
+                        saved_order.clone()
+                    } else {
+                        (0..page_count).collect()
+                    };
+                    view.page_rotations = view.pending_saved_rotations.iter().copied().collect();
+                    view.last_scroll_y = view.pending_saved_scroll_y.max(0.0);
+                    view.doc = Some(doc);
+                    view.canvas_scroll
+                        .set_offset(point(px(0.), px(-view.last_scroll_y)));
+                    view.loading = false;
+                    let max_p = view.page_order.len().saturating_sub(1);
+                    view.apply_pending_sidebar_tab(cx);
+                    if !view.apply_pending_reader_jump(cx) {
+                        view.current_page = view.pending_restore_page.min(max_p);
+                        if view.current_page > 0 {
+                            view.pending_scroll_target = Some((view.current_page, 0.0));
+                        }
+                        if !view.find_query.trim().is_empty() {
+                            let q = view.find_query.clone();
+                            view.run_find(q, cx);
+                        }
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    apply_pdf_load_error_state(
+                        err,
+                        &mut view.loading,
+                        &mut view.pdf_password_required,
+                        &mut view.pdf_password_error,
+                        &mut view.needs_password_focus,
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn submit_pdf_password(&mut self, cx: &mut Context<Self>) {
+        if !self.pdf_password_required || self.loading {
+            return;
         }
+        let password = self.pdf_password_input.read(cx).text().to_owned();
+        self.start_load(Some(password), cx);
+        cx.notify();
+    }
+
+    fn render_password_prompt(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let unlock_hover = with_alpha(theme.primary, 0.90);
+        let mut card = div()
+            .w(px(360.))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .p(px(24.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.card)
+            .shadow(theme.raised_shadow())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .size(px(40.))
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(theme.primary_soft)
+                            .child(icon("lock", 20., theme.primary)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(15. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("This PDF is password protected"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("Enter the password to open this document."),
+                    ),
+            )
+            .child(div().w_full().child(self.pdf_password_input.clone()));
+
+        if let Some(err) = &self.pdf_password_error {
+            card = card.child(
+                div()
+                    .id("reader-password-error")
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.destructive)
+                    .child(err.clone()),
+            );
+        }
+
+        card = card.child(
+            div()
+                .id("reader-password-unlock-btn")
+                .flex()
+                .h(px(34.))
+                .w_full()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .bg(theme.primary)
+                .hover(move |s| s.bg(unlock_hover))
+                .cursor_pointer()
+                .text_size(px(13. * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.primary_foreground)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.submit_pdf_password(cx);
+                }))
+                .child("Unlock"),
+        );
+
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .bg(theme.muted)
+            .p(px(24.))
+            .child(card)
     }
 
     pub fn attachment_key(&self) -> &str {
@@ -1089,13 +1578,170 @@ impl ReaderView {
         &self.title
     }
 
+    fn image_still_in_use(&self, img: &Arc<RenderImage>) -> bool {
+        self.rendered_pages.values().any(|v| Arc::ptr_eq(v, img))
+            || self.stale_page_cache.values().any(|v| Arc::ptr_eq(v, img))
+            || self.thumb_cache.values().any(|v| Arc::ptr_eq(v, img))
+            || self.figure_thumbs.values().any(|v| Arc::ptr_eq(v, img))
+            || self
+                .reading_figures_cache
+                .iter()
+                .any(|f| f.image.as_ref().is_some_and(|v| Arc::ptr_eq(v, img)))
+            || self
+                .reading_lightbox
+                .as_ref()
+                .and_then(|lb| lb.image.as_ref())
+                .is_some_and(|v| Arc::ptr_eq(v, img))
+    }
+
+    fn enqueue_gpu_drop(&mut self, img: Arc<RenderImage>) {
+        if self.image_still_in_use(&img) {
+            return;
+        }
+        enqueue_unique_gpu_drop(&mut self.pending_gpu_drops, img);
+    }
+
+    fn flush_pending_gpu_drops(&mut self, window: &mut Window) {
+        if self.pending_gpu_drops.is_empty() {
+            return;
+        }
+        let drops = std::mem::take(&mut self.pending_gpu_drops);
+        let mut dropped_ptrs: HashSet<usize> = HashSet::with_capacity(drops.len());
+        for img in drops {
+            if self.image_still_in_use(&img) {
+                continue;
+            }
+            let ptr = Arc::as_ptr(&img) as usize;
+            if dropped_ptrs.insert(ptr) {
+                let _ = window.drop_image(img);
+            }
+        }
+    }
+
+    /// Release all cached GPU textures held by this reader view (pages, stale zoom bitmaps,
+    /// sidebar thumbnails, figure thumbnails, reading view lightbox/figures, and queued drops).
+    pub fn release_gpu_textures(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        self.cache_generation = self.cache_generation.wrapping_add(1);
+        self.pending_pages.clear();
+        self.pending_thumbs.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.render_queue.clear();
+        }
+        let mut to_drop: Vec<Arc<RenderImage>> = std::mem::take(&mut self.pending_gpu_drops);
+        to_drop.extend(self.rendered_pages.drain().map(|(_, img)| img));
+        to_drop.extend(self.stale_page_cache.drain().map(|(_, img)| img));
+        to_drop.extend(self.thumb_cache.drain().map(|(_, img)| img));
+        to_drop.extend(self.figure_thumbs.drain().map(|(_, img)| img));
+        for fig in self.reading_figures_cache.drain(..) {
+            if let Some(img) = fig.image {
+                to_drop.push(img);
+            }
+        }
+        self.reading_figures_key = (0, 0, 0);
+        if let Some(lb) = self.reading_lightbox.take() {
+            if let Some(img) = lb.image {
+                to_drop.push(img);
+            }
+        }
+        *self.reading_cache.borrow_mut() = ReadingViewCache::default();
+
+        let mut dropped_ptrs: HashSet<usize> = HashSet::with_capacity(to_drop.len());
+        for img in to_drop {
+            let ptr = Arc::as_ptr(&img) as usize;
+            if dropped_ptrs.insert(ptr) {
+                let _ = window.drop_image(img);
+            }
+        }
+    }
+
+    fn visible_raw_page_window(&self) -> (usize, usize) {
+        let cur = self.raw_page_index(self.current_page);
+        let (lo, hi) = self.visible_page_range;
+        if lo == 0 && hi == 0 {
+            (cur, cur)
+        } else {
+            (lo.min(cur), hi.max(cur))
+        }
+    }
+
+    fn demote_rendered_pages_to_stale(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let has_queued = !self.render_queue.is_empty();
+        #[cfg(target_arch = "wasm32")]
+        let has_queued = false;
+
+        if !self.rendered_pages.is_empty() || !self.pending_pages.is_empty() || has_queued {
+            self.cache_generation = self.cache_generation.wrapping_add(1);
+            self.pending_pages.clear();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.render_queue.clear();
+            }
+        }
+        let app = self.appearance;
+        let base_rot = self.rotation;
+        let page_rotations = &self.page_rotations;
+        demote_pages_for_zoom(
+            &mut self.rendered_pages,
+            &mut self.stale_page_cache,
+            &mut self.pending_gpu_drops,
+            app,
+            |page| (base_rot + page_rotations.get(&page).copied().unwrap_or(0)) % 360,
+        );
+        self.trim_page_cache();
+    }
+
+    fn clear_page_bitmaps_for_visual_change(&mut self) {
+        self.cache_generation = self.cache_generation.wrapping_add(1);
+        self.pending_pages.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.render_queue.clear();
+        }
+        clear_pages_for_visual_change(
+            &mut self.rendered_pages,
+            &mut self.stale_page_cache,
+            &mut self.pending_gpu_drops,
+        );
+    }
+
+    fn on_appearance_changed(&mut self) {
+        self.last_canvas_appearance = self.appearance;
+        self.clear_page_bitmaps_for_visual_change();
+        let app = self.appearance;
+        let stale_thumbs: Vec<ThumbKey> = self
+            .thumb_cache
+            .keys()
+            .copied()
+            .filter(|k| k.appearance != app)
+            .collect();
+        for key in stale_thumbs {
+            if let Some(img) = self.thumb_cache.remove(&key) {
+                self.enqueue_gpu_drop(img);
+            }
+        }
+        self.pending_thumbs.retain(|k| k.appearance == app);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn clear_all_caches_for_document_reload(&mut self) {
+        self.clear_page_bitmaps_for_visual_change();
+        let thumbs: Vec<Arc<RenderImage>> = self.thumb_cache.drain().map(|(_, v)| v).collect();
+        for img in thumbs {
+            self.enqueue_gpu_drop(img);
+        }
+        self.pending_thumbs.clear();
+        self.last_canvas_scale_x100 = None;
+        self.last_canvas_rotation = self.rotation;
+        self.last_canvas_appearance = self.appearance;
+    }
+
     /// Release full-resolution rendered page bitmaps and clear in-flight page render tracking
     /// when this tab is inactive or under memory pressure, keeping lightweight thumbnails,
     /// outline, and annotations intact.
     pub fn evict_inactive_caches(&mut self) {
-        self.cache_generation = self.cache_generation.wrapping_add(1);
-        self.rendered_pages.clear();
-        self.pending_pages.clear();
+        self.clear_page_bitmaps_for_visual_change();
     }
 
     pub fn set_reading_view(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -1269,8 +1915,13 @@ impl ReaderView {
 
 
     fn zoom_by(&mut self, factor: f32, current_effective: f32, cx: &mut Context<Self>) {
+        let next = (current_effective * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        let changed = self.zoom_mode != ZoomMode::Custom || (self.zoom - next).abs() > 1e-4;
         self.zoom_mode = ZoomMode::Custom;
-        self.zoom = (current_effective * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom = next;
+        if changed {
+            self.demote_rendered_pages_to_stale();
+        }
         self.persist_session();
         cx.notify();
     }
@@ -1280,6 +1931,7 @@ impl ReaderView {
             ZoomMode::FitWidth => ZoomMode::FitPage,
             ZoomMode::FitPage | ZoomMode::Custom => ZoomMode::FitWidth,
         };
+        self.demote_rendered_pages_to_stale();
         self.persist_session();
         cx.notify();
     }
@@ -1294,12 +1946,15 @@ impl ReaderView {
                 self.zoom_mode = ZoomMode::FitWidth;
             }
         }
+        self.demote_rendered_pages_to_stale();
         self.persist_session();
         cx.notify();
     }
 
     fn cycle_appearance(&mut self, cx: &mut Context<Self>) {
         self.appearance = self.appearance.cycle();
+        self.on_appearance_changed();
+        self.persist_session();
         cx.notify();
     }
 
@@ -1334,6 +1989,7 @@ impl ReaderView {
             &self.annot_comment_input,
             &self.annot_tag_input,
             &self.popup_comment_input,
+            &self.pdf_password_input,
         ]
         .iter()
         .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
@@ -1364,6 +2020,9 @@ impl ReaderView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pdf_password_required {
+            return;
+        }
         let key = ev.keystroke.key.as_str();
         let mods = &ev.keystroke.modifiers;
 
@@ -1448,18 +2107,43 @@ impl ReaderView {
             mods.alt,
         ) {
             match action {
-                controls::ReaderKey::ScrollPages(delta)
-                | controls::ReaderKey::ScrollStep(delta)
-                | controls::ReaderKey::StepPage(delta) => self.step_page(delta, cx),
-                controls::ReaderKey::FirstRow => self.go_to_display_page(0, cx),
+                controls::ReaderKey::ScrollPages(delta) => {
+                    if self.reading_view {
+                        self.scroll_reading_view_by_pages(delta, cx);
+                    } else {
+                        self.step_page(delta, cx);
+                    }
+                }
+                controls::ReaderKey::ScrollStep(delta) => {
+                    if self.reading_view {
+                        self.scroll_reading_view_by_step(delta, cx);
+                    } else {
+                        self.step_page(delta, cx);
+                    }
+                }
+                controls::ReaderKey::StepPage(delta) => self.step_page(delta, cx),
+                controls::ReaderKey::FirstRow => {
+                    if self.reading_view {
+                        self.scroll_reading_view_to_edge(false, cx);
+                    } else {
+                        self.go_to_display_page(0, cx);
+                    }
+                }
                 controls::ReaderKey::LastRow => {
-                    let last = self.page_count().saturating_sub(1);
-                    self.go_to_display_page(last, cx);
+                    if self.reading_view {
+                        self.scroll_reading_view_to_edge(true, cx);
+                    } else {
+                        let last = self.page_count().saturating_sub(1);
+                        self.go_to_display_page(last, cx);
+                    }
                 }
                 controls::ReaderKey::ZoomIn => self.zoom_by(1.15, self.zoom, cx),
                 controls::ReaderKey::ZoomOut => self.zoom_by(1.0 / 1.15, self.zoom, cx),
                 controls::ReaderKey::FitWidth => {
-                    self.zoom_mode = ZoomMode::FitWidth;
+                    if self.zoom_mode != ZoomMode::FitWidth {
+                        self.zoom_mode = ZoomMode::FitWidth;
+                        self.demote_rendered_pages_to_stale();
+                    }
                     self.persist_session();
                     cx.notify();
                 }
@@ -1476,11 +2160,95 @@ impl ReaderView {
         }
         if key == "pagedown" {
             cx.stop_propagation();
-            self.step_page(1, cx);
+            if self.reading_view {
+                self.scroll_reading_view_by_pages(1, cx);
+            } else {
+                self.step_page(1, cx);
+            }
         } else if key == "pageup" {
             cx.stop_propagation();
-            self.step_page(-1, cx);
+            if self.reading_view {
+                self.scroll_reading_view_by_pages(-1, cx);
+            } else {
+                self.step_page(-1, cx);
+            }
         }
+    }
+
+    fn scroll_reading_view_by(&mut self, delta_y: f32, cx: &mut Context<Self>) {
+        crate::reading_view::clear_pending_reading_jump(&self.reading_ref_bounds);
+        let off = self.reading_scroll.offset();
+        let cur_y = (-f32::from(off.y)).max(0.0);
+        let max_y = f32::from(self.reading_scroll.max_offset().y).max(0.0);
+        let next_y = (cur_y + delta_y).clamp(0.0, max_y);
+        self.last_scroll_y = next_y;
+        self.reading_scroll.set_offset(point(off.x, px(-next_y)));
+        cx.notify();
+    }
+
+    fn scroll_reading_view_by_pages(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let vp_h = f32::from(self.reading_scroll.bounds().size.height);
+        let page_step = if vp_h > 1.0 {
+            (vp_h * 0.90).max(120.0)
+        } else {
+            540.0
+        };
+        self.scroll_reading_view_by(delta as f32 * page_step, cx);
+    }
+
+    fn scroll_reading_view_by_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let line_h = (self.reading_options.clamped_font_size() * 1.68).round();
+        let step = (line_h * 3.0).max(80.0);
+        self.scroll_reading_view_by(delta as f32 * step, cx);
+    }
+
+    fn scroll_reading_view_to_edge(&mut self, to_bottom: bool, cx: &mut Context<Self>) {
+        crate::reading_view::clear_pending_reading_jump(&self.reading_ref_bounds);
+        let off = self.reading_scroll.offset();
+        let target_y = if to_bottom {
+            f32::from(self.reading_scroll.max_offset().y).max(0.0)
+        } else {
+            0.0
+        };
+        self.last_scroll_y = target_y;
+        self.reading_scroll.set_offset(point(off.x, px(-target_y)));
+        cx.notify();
+    }
+
+    fn ensure_reading_figures(&mut self) {
+        let mut h = DefaultHasher::new();
+        self.doc_analysis.figures.len().hash(&mut h);
+        let mut loaded_count = 0usize;
+        for f in &self.doc_analysis.figures {
+            f.id.hash(&mut h);
+            f.kind.hash(&mut h);
+            f.number.hash(&mut h);
+            f.page_index.hash(&mut h);
+            f.caption.hash(&mut h);
+            let ptr = self.figure_thumbs.get(&f.id).map_or(0usize, |img| {
+                loaded_count += 1;
+                Arc::as_ptr(img) as usize
+            });
+            ptr.hash(&mut h);
+        }
+        let key = (self.doc_analysis.figures.len(), loaded_count, h.finish());
+        if self.reading_figures_key == key && self.reading_figures_cache.len() == key.0 {
+            return;
+        }
+        self.reading_figures_cache = self
+            .doc_analysis
+            .figures
+            .iter()
+            .map(|f| ReadingFigureAsset {
+                label: f.id.clone(),
+                kind: f.kind.clone(),
+                number: f.number,
+                page_index: f.page_index,
+                caption: f.caption.clone(),
+                image: self.figure_thumbs.get(&f.id).cloned(),
+            })
+            .collect();
+        self.reading_figures_key = key;
     }
 
     fn open_hover_popover(
@@ -1916,10 +2684,7 @@ impl ReaderView {
                             view.page_rotations.clear();
                             view.current_page = view.current_page.min(view.page_order.len().saturating_sub(1));
                             view.doc = Some(doc);
-                            view.rendered_pages.clear();
-                            view.pending_pages.clear();
-                            view.thumb_cache.clear();
-                            view.pending_thumbs.clear();
+                            view.clear_all_caches_for_document_reload();
                             view.pending_scroll_target = Some((view.current_page, 0.0));
                             view.persist_session();
                             view.state.update(cx, |state, cx| {
@@ -3358,6 +4123,7 @@ impl ReaderView {
         self.current_page = page.min(self.page_count().saturating_sub(1));
         self.last_scroll_y = scroll_y;
         if self.reading_view {
+            crate::reading_view::clear_pending_reading_jump(&self.reading_ref_bounds);
             self.reading_scroll
                 .set_offset(point(px(0.), px(-scroll_y.max(0.0))));
         }
@@ -3725,63 +4491,183 @@ impl ReaderView {
         }
     }
 
-    fn ensure_page_rendered(&mut self, raw_page: usize, render_scale: f32, cx: &mut Context<Self>) {
-        let Some(doc) = &self.doc else {
-            return;
-        };
+    fn make_render_key(&self, raw_page: usize, render_scale: f32) -> RenderKey {
         let rot = self.effective_page_rotation(raw_page);
-        let key = RenderKey {
+        RenderKey {
             page: raw_page,
             scale_x100: (render_scale * 100.0).round().max(10.0) as u32,
             rotation: rot,
             appearance: self.appearance,
+        }
+    }
+
+    fn install_rendered_page(&mut self, key: RenderKey, image: Arc<RenderImage>) {
+        // Evict any older-scale entries for this same page from `rendered_pages`.
+        let older_keys: Vec<RenderKey> = self
+            .rendered_pages
+            .keys()
+            .copied()
+            .filter(|k| k.page == key.page && *k != key)
+            .collect();
+        for old_key in older_keys {
+            if let Some(old_img) = self.rendered_pages.remove(&old_key) {
+                self.enqueue_gpu_drop(old_img);
+            }
+        }
+        if let Some(replaced) = self.rendered_pages.insert(key, image) {
+            self.enqueue_gpu_drop(replaced);
+        }
+        if let Some(stale) = self.stale_page_cache.remove(&key.page) {
+            self.enqueue_gpu_drop(stale);
+        }
+        self.trim_page_cache();
+    }
+
+    fn schedule_visible_renders(
+        &mut self,
+        prioritized_raw_pages: &[usize],
+        render_scale: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_none() || prioritized_raw_pages.is_empty() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut next_queue: Vec<(RenderKey, f32)> =
+                Vec::with_capacity(prioritized_raw_pages.len() + self.render_queue.len());
+            let mut seen: HashSet<RenderKey> =
+                HashSet::with_capacity(prioritized_raw_pages.len() + self.render_queue.len());
+            for &raw_page in prioritized_raw_pages {
+                let key = self.make_render_key(raw_page, render_scale);
+                if !self.rendered_pages.contains_key(&key)
+                    && !self.pending_pages.contains(&key)
+                    && seen.insert(key)
+                {
+                    next_queue.push((key, render_scale));
+                }
+            }
+            // Keep any non-duplicate queued requests (e.g. internal link-card pages) behind
+            // newly prioritized visible and adjacent preload pages.
+            for (key, scale) in self.render_queue.drain(..) {
+                if !self.rendered_pages.contains_key(&key)
+                    && !self.pending_pages.contains(&key)
+                    && seen.insert(key)
+                {
+                    next_queue.push((key, scale));
+                }
+            }
+            self.render_queue = next_queue;
+            self.pump_render_queue(cx);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            for &raw_page in prioritized_raw_pages {
+                self.ensure_page_rendered(raw_page, render_scale, cx);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pump_render_queue(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = &self.doc else {
+            self.render_queue.clear();
+            return;
         };
+        let limit = max_parallel_page_renders();
+        let bytes = Arc::clone(&doc.bytes);
+        let cache_gen = self.cache_generation;
+        while self.active_render_tasks < limit && !self.render_queue.is_empty() {
+            let (key, render_scale) = self.render_queue.remove(0);
+            if self.rendered_pages.contains_key(&key) || self.pending_pages.contains(&key) {
+                continue;
+            }
+            self.pending_pages.insert(key);
+            self.active_render_tasks += 1;
+            let bytes = Arc::clone(&bytes);
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rasterize_page(&bytes, key.page, render_scale, key.rotation, key.appearance)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.active_render_tasks = view.active_render_tasks.saturating_sub(1);
+                    if view.cache_generation == cache_gen {
+                        view.pending_pages.remove(&key);
+                        if let Some(image) = result {
+                            view.install_rendered_page(key, image);
+                            cx.notify();
+                        }
+                    }
+                    view.pump_render_queue(cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn ensure_page_rendered(&mut self, raw_page: usize, render_scale: f32, cx: &mut Context<Self>) {
+        if self.doc.is_none() {
+            return;
+        }
+        let key = self.make_render_key(raw_page, render_scale);
         if self.rendered_pages.contains_key(&key) || self.pending_pages.contains(&key) {
             return;
         }
-        self.pending_pages.insert(key);
-        let bytes = Arc::clone(&doc.bytes);
-        let cache_gen = self.cache_generation;
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    rasterize_page(&bytes, key.page, render_scale, key.rotation, key.appearance)
-                })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.pending_pages.remove(&key);
-                if view.cache_generation != cache_gen {
-                    return;
-                }
-                if let Some(image) = result {
-                    view.rendered_pages.insert(key, image);
-                    view.trim_page_cache();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.render_queue.iter().any(|(k, _)| *k == key) {
+                self.render_queue.push((key, render_scale));
+            }
+            self.pump_render_queue(cx);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let Some(doc) = &self.doc else {
+                return;
+            };
+            self.pending_pages.insert(key);
+            let bytes = Arc::clone(&doc.bytes);
+            let cache_gen = self.cache_generation;
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rasterize_page(&bytes, key.page, render_scale, key.rotation, key.appearance)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.cache_generation != cache_gen {
+                        return;
+                    }
+                    view.pending_pages.remove(&key);
+                    if let Some(image) = result {
+                        view.install_rendered_page(key, image);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn trim_page_cache(&mut self) {
-        if self.rendered_pages.len() <= MAX_CACHED_PAGES {
-            return;
-        }
-        let cur = self.raw_page_index(self.current_page);
-        let app = self.appearance;
-        // Pages an open link card shows count as being on screen.
+        let visible_window = self.visible_raw_page_window();
         let card = self.link_card_page_range();
-        let mut keys: Vec<RenderKey> = self.rendered_pages.keys().copied().collect();
-        keys.sort_by_key(|k| {
-            let expected_rot = self.effective_page_rotation(k.page);
-            let mismatch = usize::from(k.rotation != expected_rot || k.appearance != app) * 10_000;
-            let in_card = card.is_some_and(|(first, last)| (first..=last).contains(&k.page));
-            mismatch + if in_card { 0 } else { k.page.abs_diff(cur) }
-        });
-        for stale in keys.into_iter().skip(MAX_CACHED_PAGES) {
-            self.rendered_pages.remove(&stale);
-        }
+        let app = self.appearance;
+        let base_rot = self.rotation;
+        let page_rotations = &self.page_rotations;
+        trim_page_caches(
+            &mut self.rendered_pages,
+            &mut self.stale_page_cache,
+            &mut self.pending_gpu_drops,
+            visible_window,
+            card,
+            app,
+            |page| (base_rot + page_rotations.get(&page).copied().unwrap_or(0)) % 360,
+        );
     }
 
     fn cached_page(&self, raw_page: usize, render_scale: f32) -> Option<Arc<RenderImage>> {
@@ -3795,7 +4681,11 @@ impl ReaderView {
         if let Some(hit) = self.rendered_pages.get(&exact) {
             return Some(Arc::clone(hit));
         }
-        // While zooming, reuse any rendered bitmap for the same page/rotation/appearance as a crisp placeholder.
+        // During progressive zoom, keep the scaled previous bitmap visible until the crisp
+        // rasterization at the new scale lands.
+        if let Some(stale) = self.stale_page_cache.get(&raw_page) {
+            return Some(Arc::clone(stale));
+        }
         self.rendered_pages
             .iter()
             .find(|(k, _)| k.page == raw_page && k.rotation == rot && k.appearance == self.appearance)
@@ -3820,6 +4710,7 @@ impl ReaderView {
         let (pw, _) = doc.rotated_dims(raw_page, rot);
         let thumb_scale = (180.0 / pw).clamp(0.15, 0.65);
         let bytes = Arc::clone(&doc.bytes);
+        let doc_bytes_ptr = Arc::as_ptr(&bytes) as usize;
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx
                 .background_executor()
@@ -3829,8 +4720,20 @@ impl ReaderView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.pending_thumbs.remove(&key);
+                let same_doc = view
+                    .doc
+                    .as_ref()
+                    .is_some_and(|d| Arc::as_ptr(&d.bytes) as usize == doc_bytes_ptr);
+                if !same_doc
+                    || view.appearance != key.appearance
+                    || view.effective_page_rotation(key.page) != key.rotation
+                {
+                    return;
+                }
                 if let Some(image) = result {
-                    view.thumb_cache.insert(key, image);
+                    if let Some(old) = view.thumb_cache.insert(key, image) {
+                        view.enqueue_gpu_drop(old);
+                    }
                     cx.notify();
                 }
             });
@@ -4718,9 +5621,15 @@ impl ReaderView {
         wrapper
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_floating_annotation_bar(
         &self,
         theme: &ThemeTokens,
+        norm_in_pane: NormalizedRect,
+        anchor_y_px: f32,
+        anchor_h_px: f32,
+        pane_w: f32,
+        pane_h: f32,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let sel = self.selection.as_ref()?;
@@ -4743,6 +5652,7 @@ impl ReaderView {
                 format!("“{}”", safe_truncate_chars(trimmed, 34))
             }
         };
+        let snippet_chars = snippet.chars().count();
 
         let mut swatch_row = div()
             .flex()
@@ -4946,16 +5856,28 @@ impl ReaderView {
             );
         }
 
-        Some(
-            div()
-                .absolute()
-                .top(px(12.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(bar),
-        )
+        let max_bar_w = (pane_w - 16.0).max(200.0);
+        let est_bar_w = (310.0 + (snippet_chars.min(36) as f32) * 6.0)
+            .clamp(340.0, 480.0)
+            .min(max_bar_w);
+        let est_bar_h = if comment_open { 86.0 } else { 44.0 };
+        let placement = place_floating_card(norm_in_pane, pane_w, pane_h, est_bar_w, est_bar_h);
+
+        let mut host = div()
+            .absolute()
+            .left(px(placement.left))
+            .max_w(px((pane_w - placement.left - 8.0).max(200.0)));
+        if placement.placed_above {
+            let bottom_offset =
+                (pane_h - (anchor_y_px - 8.0)).clamp(8.0, (pane_h - 40.0).max(8.0));
+            host = host.bottom(px(bottom_offset));
+        } else {
+            let top_offset =
+                (anchor_y_px + anchor_h_px + 8.0).clamp(8.0, (pane_h - 40.0).max(8.0));
+            host = host.top(px(top_offset));
+        }
+
+        Some(host.child(bar))
     }
 
     fn render_pdf_canvas(
@@ -4970,6 +5892,23 @@ impl ReaderView {
         let rows = self.build_rows(viewport_w, eff_zoom);
         let paper_bg = self.appearance.paper_color();
         let render_scale = (eff_zoom * CSS_PER_PT * dpr).clamp(0.4, 4.0);
+        let scale_x100 = (render_scale * 100.0).round().max(10.0) as u32;
+        if self.last_canvas_appearance != self.appearance
+            || self.last_canvas_rotation != self.rotation
+        {
+            self.clear_page_bitmaps_for_visual_change();
+            self.last_canvas_appearance = self.appearance;
+            self.last_canvas_rotation = self.rotation;
+            self.last_canvas_scale_x100 = Some(scale_x100);
+        } else if self
+            .last_canvas_scale_x100
+            .is_some_and(|prev| prev != scale_x100)
+        {
+            self.demote_rendered_pages_to_stale();
+            self.last_canvas_scale_x100 = Some(scale_x100);
+        } else if self.last_canvas_scale_x100.is_none() {
+            self.last_canvas_scale_x100 = Some(scale_x100);
+        }
 
         let horizontal = self.scroll_mode.is_horizontal();
         let mut row_tops: Vec<f32> = Vec::with_capacity(rows.len());
@@ -5051,24 +5990,43 @@ impl ReaderView {
         };
         let viewport_main = if horizontal { viewport_w } else { viewport_h };
         let scroll_y = (-f32::from(self.canvas_scroll.offset().y)).max(0.0);
-        let vis_lo = (scroll_main - 500.0).max(0.0);
-        let vis_hi = scroll_main + viewport_main + 700.0;
-        let mut to_render = Vec::new();
+        let strict_lo = scroll_main;
+        let strict_hi = scroll_main + viewport_main;
+        let mut visible_disp_pages: Vec<usize> = Vec::new();
         for (row_idx, row) in rows.iter().enumerate() {
             let top = row_tops[row_idx];
             let bot = top + row_heights[row_idx];
-            if bot >= vis_lo && top <= vis_hi {
+            if bot >= strict_lo && top <= strict_hi {
                 for &disp_idx in row {
-                    to_render.push(self.raw_page_index(disp_idx));
+                    visible_disp_pages.push(disp_idx);
                 }
             }
         }
-        if to_render.is_empty() && self.page_count() > 0 {
-            to_render.push(self.raw_page_index(self.current_page));
+        if visible_disp_pages.is_empty() && self.page_count() > 0 {
+            visible_disp_pages.push(self.current_page.min(self.page_count() - 1));
         }
-        for raw_page in to_render {
-            self.ensure_page_rendered(raw_page, render_scale, cx);
+        let next_window = if visible_disp_pages.is_empty() {
+            let cur = self.raw_page_index(self.current_page);
+            (cur, cur)
+        } else {
+            let mut min_raw = usize::MAX;
+            let mut max_raw = 0usize;
+            for &disp_idx in &visible_disp_pages {
+                let raw = self.raw_page_index(disp_idx);
+                min_raw = min_raw.min(raw);
+                max_raw = max_raw.max(raw);
+            }
+            (min_raw, max_raw)
+        };
+        if self.visible_page_range != next_window {
+            self.visible_page_range = next_window;
+            self.trim_page_cache();
         }
+        let prioritized =
+            prioritized_preload_pages(&visible_disp_pages, self.page_count(), |d| {
+                self.raw_page_index(d)
+            });
+        self.schedule_visible_renders(&prioritized, render_scale, cx);
 
         let mut canvas = div()
             .id("reader-pdf-canvas")
@@ -5927,7 +6885,14 @@ impl ReaderView {
                 _ => ((pane_w - disp_w) * 0.5).max(8.0),
             };
             // Exact current-frame vertical coordinate using row_top - scroll_y (zero scroll lag!)
-            let page_top_in_pane = row_top - scroll_y;
+            let page_top_in_pane = if horizontal {
+                match (self.page_bounds.borrow().get(&raw_page).copied(), pane_b_opt) {
+                    (Some(pb), Some(paneb)) => f32::from(pb.top()) - f32::from(paneb.top()),
+                    _ => CANVAS_PAD_Y,
+                }
+            } else {
+                row_top - scroll_y
+            };
 
             let ax = page_left_in_pane + r.x * disp_w;
             let ay = page_top_in_pane + r.y * disp_h;
@@ -5950,7 +6915,23 @@ impl ReaderView {
             Some((norm_in_pane, ay, ah))
         };
 
-        let floating_bar = self.render_floating_annotation_bar(theme, cx);
+        let floating_bar = self.selection.as_ref().and_then(|sel| {
+            if sel.dragging || (sel.rects.is_empty() && !sel.is_note_pin) {
+                return None;
+            }
+            let anchor_rect = selection_anchor_rect(sel);
+            let (norm_in_pane, anchor_y_px, anchor_h_px) =
+                anchor_to_pane(sel.page_index, anchor_rect)?;
+            self.render_floating_annotation_bar(
+                theme,
+                norm_in_pane,
+                anchor_y_px,
+                anchor_h_px,
+                pane_w,
+                pane_h,
+                cx,
+            )
+        });
 
         // Anchored floating Citation / Figure / Supplementary / Bib Reverse-Jump / Link popover
         let link_preview_doc = self.doc.clone();
@@ -6332,9 +7313,15 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        self.flush_pending_gpu_drops(window);
         // Reading View hover cards / enlarged figures never outlive the Reading View.
         self.drop_stale_reading_overlays();
         // Focus deferred inputs once they are mounted in the element tree.
+        if self.pdf_password_required && !self.loading && self.needs_password_focus {
+            let fh = self.pdf_password_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            self.needs_password_focus = false;
+        }
         if self.find_open && self.needs_find_focus {
             let fh = self.find_input.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
@@ -6399,9 +7386,15 @@ impl ReaderView {
                             div()
                                 .text_size(px(13. * theme.scale))
                                 .text_color(theme.muted_foreground)
-                                .child("Opening PDF…"),
+                                .child(if self.pdf_password_required {
+                                    "Unlocking PDF…"
+                                } else {
+                                    "Opening PDF…"
+                                }),
                         ),
                 )
+        } else if self.pdf_password_required {
+            self.render_password_prompt(&theme, cx)
         } else {
             let mut row = div()
                 .relative()
@@ -6480,36 +7473,20 @@ impl ReaderView {
                         .and_then(|d| outline_section_for(&d.outline, *target_page, *target_y)),
                     _ => None,
                 };
-                let reading_figures: Vec<ReadingFigureAsset> = self
-                    .doc_analysis
-                    .figures
-                    .iter()
-                    .map(|f| ReadingFigureAsset {
-                        label: f.id.clone(),
-                        kind: f.kind.clone(),
-                        number: f.number,
-                        page_index: f.page_index,
-                        caption: f.caption.clone(),
-                        image: self.figure_thumbs.get(&f.id).cloned(),
-                    })
-                    .collect();
+                self.ensure_reading_figures();
                 let reading_overlay = self.reading_overlay(
                     link_card_layout,
                     reading_render_scale,
                     link_card_section.as_deref(),
                 );
                 let nav_pills = self.render_nav_history_pills(&theme, cx);
-                let mut rv_pane = div()
-                    .relative()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(render_reading_view(
+                let reading_view_el = {
+                    let mut reading_cache = self.reading_cache.borrow_mut();
+                    render_reading_view_cached(
                         &self.title,
                         self.doc.as_deref(),
                         &self.annotations,
-                        &reading_figures,
+                        &self.reading_figures_cache,
                         self.doc_intel.links_by_page.as_slice(),
                         self.find_query.as_str(),
                         self.appearance,
@@ -6517,11 +7494,21 @@ impl ReaderView {
                         &self.reading_options,
                         &theme,
                         &rd_scroll,
+                        reading_pane_w,
+                        &mut reading_cache,
                         reading_overlay,
                         move |act, _win, cx| {
                             entity.update(cx, |this, cx| this.handle_reading_view_action(act, cx));
                         },
-                    ));
+                    )
+                };
+                let mut rv_pane = div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(reading_view_el);
                 if let Some(pills) = nav_pills {
                     rv_pane = rv_pane.child(pills);
                 }
@@ -6773,5 +7760,233 @@ mod tests {
         assert_eq!(at(4, Some(0.19)).as_deref(), Some("3 Proofs"));
         assert_eq!(at(0, Some(0.05)), None);
         assert_eq!(outline_section_for(&[], 3, None), None);
+    }
+
+    fn make_test_render_image(w: u32, h: u32) -> Arc<RenderImage> {
+        let rgba = image::RgbaImage::from_raw(w, h, vec![255u8; (w * h * 4) as usize])
+            .expect("valid rgba dimensions");
+        Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(rgba)]))
+    }
+
+    #[test]
+    fn stale_page_cache_preserved_across_zoom_and_cleared_on_rotation_or_appearance() {
+        let mut rendered_pages: HashMap<RenderKey, Arc<RenderImage>> = HashMap::new();
+        let mut stale_page_cache: HashMap<usize, Arc<RenderImage>> = HashMap::new();
+        let mut pending_gpu_drops: Vec<Arc<RenderImage>> = Vec::new();
+
+        let low_p0 = make_test_render_image(4, 4);
+        let high_p0 = make_test_render_image(8, 8);
+        let p1 = make_test_render_image(6, 6);
+        let wrong_app_p2 = make_test_render_image(6, 6);
+
+        rendered_pages.insert(
+            RenderKey {
+                page: 0,
+                scale_x100: 100,
+                rotation: 0,
+                appearance: PageAppearance::Normal,
+            },
+            Arc::clone(&low_p0),
+        );
+        rendered_pages.insert(
+            RenderKey {
+                page: 0,
+                scale_x100: 200,
+                rotation: 0,
+                appearance: PageAppearance::Normal,
+            },
+            Arc::clone(&high_p0),
+        );
+        rendered_pages.insert(
+            RenderKey {
+                page: 1,
+                scale_x100: 150,
+                rotation: 0,
+                appearance: PageAppearance::Normal,
+            },
+            Arc::clone(&p1),
+        );
+        rendered_pages.insert(
+            RenderKey {
+                page: 2,
+                scale_x100: 150,
+                rotation: 0,
+                appearance: PageAppearance::Dark,
+            },
+            Arc::clone(&wrong_app_p2),
+        );
+
+        // Zoom transition preserves highest-res matching bitmaps in stale_page_cache.
+        demote_pages_for_zoom(
+            &mut rendered_pages,
+            &mut stale_page_cache,
+            &mut pending_gpu_drops,
+            PageAppearance::Normal,
+            |_| 0,
+        );
+        assert!(rendered_pages.is_empty());
+        assert!(Arc::ptr_eq(
+            stale_page_cache.get(&0).expect("page 0 stale preserved"),
+            &high_p0
+        ));
+        assert!(Arc::ptr_eq(
+            stale_page_cache.get(&1).expect("page 1 stale preserved"),
+            &p1
+        ));
+        assert!(!stale_page_cache.contains_key(&2));
+        assert!(pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &low_p0)));
+        assert!(pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &wrong_app_p2)));
+        assert!(!pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &high_p0)));
+
+        // Rotation or appearance change clears stale_page_cache and queues those bitmaps for drop.
+        clear_pages_for_visual_change(
+            &mut rendered_pages,
+            &mut stale_page_cache,
+            &mut pending_gpu_drops,
+        );
+        assert!(stale_page_cache.is_empty());
+        assert!(pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &high_p0)));
+        assert!(pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &p1)));
+        assert_eq!(pending_gpu_drops.len(), 4);
+    }
+
+    #[test]
+    fn trim_page_cache_enqueues_evicted_textures_for_gpu_drop() {
+        let mut rendered_pages: HashMap<RenderKey, Arc<RenderImage>> = HashMap::new();
+        let mut stale_page_cache: HashMap<usize, Arc<RenderImage>> = HashMap::new();
+        let mut pending_gpu_drops: Vec<Arc<RenderImage>> = Vec::new();
+
+        let mut imgs: Vec<Arc<RenderImage>> = Vec::new();
+        for p in 0..24 {
+            let img = make_test_render_image(4, 4);
+            rendered_pages.insert(
+                RenderKey {
+                    page: p,
+                    scale_x100: 150,
+                    rotation: 0,
+                    appearance: PageAppearance::Normal,
+                },
+                Arc::clone(&img),
+            );
+            imgs.push(img);
+        }
+        let far_stale = make_test_render_image(3, 3);
+        stale_page_cache.insert(22, Arc::clone(&far_stale));
+
+        // Visible window [10..=11] (+/- 6 => 4..=17), plus link card pinning page 20.
+        trim_page_caches(
+            &mut rendered_pages,
+            &mut stale_page_cache,
+            &mut pending_gpu_drops,
+            (10, 11),
+            Some((20, 20)),
+            PageAppearance::Normal,
+            |_| 0,
+        );
+
+        assert!(rendered_pages.len() <= MAX_CACHED_PAGES);
+        assert!(rendered_pages.keys().any(|k| k.page == 10));
+        assert!(rendered_pages.keys().any(|k| k.page == 11));
+        assert!(rendered_pages.keys().any(|k| k.page == 20));
+        assert!(!rendered_pages.keys().any(|k| k.page == 0));
+        assert!(!rendered_pages.keys().any(|k| k.page == 23));
+        assert!(!stale_page_cache.contains_key(&22));
+
+        // Evicted textures were queued for GPU drop; retained textures were not.
+        assert!(pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &imgs[0])));
+        assert!(pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &imgs[23])));
+        assert!(pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &far_stale)));
+        assert!(!pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &imgs[10])));
+        assert!(!pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &imgs[20])));
+    }
+
+    #[test]
+    fn password_load_error_transitions_for_required_and_wrong_password() {
+        let mut loading = true;
+        let mut password_required = false;
+        let mut password_error: Option<String> = Some("stale".into());
+        let mut needs_focus = false;
+
+        apply_pdf_load_error_state(
+            PdfLoadError::PasswordRequired,
+            &mut loading,
+            &mut password_required,
+            &mut password_error,
+            &mut needs_focus,
+        );
+        assert!(!loading);
+        assert!(password_required);
+        assert_eq!(password_error, None);
+        assert!(needs_focus);
+
+        loading = true;
+        needs_focus = false;
+        apply_pdf_load_error_state(
+            PdfLoadError::WrongPassword,
+            &mut loading,
+            &mut password_required,
+            &mut password_error,
+            &mut needs_focus,
+        );
+        assert!(!loading);
+        assert!(password_required);
+        assert_eq!(
+            password_error.as_deref(),
+            Some("Incorrect password. Please try again.")
+        );
+        assert!(needs_focus);
+    }
+
+    #[test]
+    fn prioritized_preload_orders_visible_then_forward_then_backward() {
+        let order = prioritized_preload_pages(&[5, 6], 20, |d| d);
+        assert_eq!(order, vec![5, 6, 7, 8, 9, 4, 3]);
+
+        let start = prioritized_preload_pages(&[0], 3, |d| d);
+        assert_eq!(start, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn selection_anchor_rect_bounds_multi_line_selection_and_note_pin() {
+        let sel = TextSelection {
+            page_index: 0,
+            anchor: (0.2, 0.5),
+            focus: (0.7, 0.55),
+            dragging: false,
+            is_note_pin: false,
+            rects: vec![
+                NormalizedRect {
+                    x: 0.4,
+                    y: 0.50,
+                    w: 0.3,
+                    h: 0.02,
+                },
+                NormalizedRect {
+                    x: 0.2,
+                    y: 0.53,
+                    w: 0.25,
+                    h: 0.02,
+                },
+            ],
+            text: "transplant".into(),
+        };
+        let bounds = selection_anchor_rect(&sel);
+        assert!((bounds.x - 0.2).abs() < 1e-4);
+        assert!((bounds.y - 0.5).abs() < 1e-4);
+        assert!((bounds.w - 0.5).abs() < 1e-4);
+        assert!((bounds.h - 0.05).abs() < 1e-4);
+
+        let pin = TextSelection {
+            page_index: 1,
+            anchor: (0.35, 0.72),
+            focus: (0.35, 0.72),
+            dragging: false,
+            is_note_pin: true,
+            rects: Vec::new(),
+            text: String::new(),
+        };
+        let pin_bounds = selection_anchor_rect(&pin);
+        assert!((pin_bounds.x - 0.35).abs() < 1e-4);
+        assert!((pin_bounds.y - 0.72).abs() < 1e-4);
     }
 }

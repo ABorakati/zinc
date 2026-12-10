@@ -704,7 +704,14 @@ fn the_word_sidebar_requests_get_entries_with_ids_uncited_items_and_style_facts(
             }),
         );
         assert_eq!(st, 200, "{engine}: {open}");
-        assert_eq!(open["engine"], engine, "{open}");
+        if engine == "citeproc-js" {
+            assert!(
+                matches!(open["engine"].as_str(), Some("citeproc-js" | "citeproc-rs")),
+                "citeproc-js runs when bundled and falls back to citeproc-rs otherwise: {open}"
+            );
+        } else {
+            assert_eq!(open["engine"], engine, "{open}");
+        }
         let detail = &open["bibliographyDetail"];
         let entries = detail["entries"].as_array().unwrap_or_else(|| panic!("{engine}: no entries in {open}"));
         let ids: Vec<Vec<String>> = entries

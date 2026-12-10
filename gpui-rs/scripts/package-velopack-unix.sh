@@ -330,27 +330,68 @@ else
     exit 1
   fi
 
-  cat > "$STAGE_DIR/org.zinc.app.desktop" <<'EOF'
+  # Assemble a complete .AppDir so vpk uses our org.zinc.app.desktop (with
+  # StartupWMClass=org.zinc.app and Icon=org.zinc.app) and standard hicolor
+  # 256x256 PNG icon instead of generating Zinc.desktop (StartupWMClass=Zinc).
+  # Verified against vpk 1.2.161 (Velopack.Packaging.Unix.dll): when --packDir
+  # ends in .AppDir, LinuxPackCommandRunner.PreprocessPackDir copies our AppDir
+  # and still locates usr/bin/zinc-gpui, writes sq.version, and injects UpdateNix
+  # afterwards so Linux Velopack auto-updates work identically.
+  APPDIR="$GPUI_RS_ROOT/dist/Zinc.AppDir"
+  rm -rf "$APPDIR"
+  mkdir -p \
+    "$APPDIR/usr/bin" \
+    "$APPDIR/usr/share/applications" \
+    "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+
+  cp "$BUNDLE_DIR/zinc-gpui" "$APPDIR/usr/bin/zinc-gpui"
+  chmod 755 "$APPDIR/usr/bin/zinc-gpui"
+  cp -R "$BUNDLE_DIR/vendor" "$APPDIR/usr/bin/vendor"
+  printf '%s\n' "$BUILD_STAMP" > "$APPDIR/usr/bin/version.txt"
+
+  cat > "$APPDIR/org.zinc.app.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Zinc
 GenericName=Reference Manager
 Comment=A fast reference manager that works with your Zotero library
+X-AppImage-Version=${VERSION}
 Exec=zinc-gpui %U
-Icon=zinc
+Icon=org.zinc.app
 Terminal=false
 Categories=Office;Education;Science;
 Keywords=zotero;references;citations;bibliography;pdf;
 StartupWMClass=org.zinc.app
 MimeType=x-scheme-handler/zinc;
 EOF
+  cp "$APPDIR/org.zinc.app.desktop" "$APPDIR/usr/share/applications/org.zinc.app.desktop"
+  cp "$APPDIR/org.zinc.app.desktop" "$STAGE_DIR/org.zinc.app.desktop"
+
+  cp "$ICON_PNG" "$APPDIR/org.zinc.app.png"
+  cp "$ICON_PNG" "$APPDIR/.DirIcon"
+  cp "$ICON_PNG" "$APPDIR/usr/share/icons/hicolor/256x256/apps/org.zinc.app.png"
+
+  cat > "$APPDIR/AppRun" <<'EOF'
+#!/bin/sh
+if [ -n "${APPIMAGE:-}" ] && [ -n "${APPDIR:-}" ]; then
+  MD5=$(printf '%s' "file://$APPIMAGE" | md5sum | cut -d' ' -f1)
+  mkdir -p "$HOME/.cache/thumbnails/normal" "$HOME/.cache/thumbnails/large" >/dev/null 2>&1 || true
+  cp "$APPDIR/org.zinc.app.png" "$HOME/.cache/thumbnails/normal/$MD5.png" >/dev/null 2>&1 || true
+  cp "$APPDIR/org.zinc.app.png" "$HOME/.cache/thumbnails/large/$MD5.png" >/dev/null 2>&1 || true
+  xdg-icon-resource forceupdate >/dev/null 2>&1 || true
+fi
+HERE="$(dirname "$(readlink -f "$0")")"
+export PATH="${HERE}/usr/bin:${PATH}"
+exec "${HERE}/usr/bin/zinc-gpui" "$@"
+EOF
+  chmod 755 "$APPDIR/AppRun"
 
   PACK_ARGS=(
     pack
     --packId Zinc
     --packTitle Zinc
     --packVersion "$VERSION"
-    --packDir "$STAGE_DIR"
+    --packDir "$APPDIR"
     --mainExe zinc-gpui
     --icon "$ICON_PNG"
     --categories "Office;Education;Science;"
@@ -364,6 +405,7 @@ EOF
 
   echo "[package-velopack] Running: vpk ${PACK_ARGS[*]}"
   "$VPK_BIN" "${PACK_ARGS[@]}"
+  rm -rf "$APPDIR"
 
   if [ ! -f "$OUT_DIR/releases.${CHANNEL}.json" ]; then
     echo "Error: expected Velopack feed not found at $OUT_DIR/releases.${CHANNEL}.json" >&2

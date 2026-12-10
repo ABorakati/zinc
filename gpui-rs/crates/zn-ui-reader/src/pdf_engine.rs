@@ -1,6 +1,8 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use gpui::{Hsla, RenderImage, rgb};
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
@@ -9,7 +11,7 @@ use hayro::hayro_interpret::{
     BlendMode, ClipPath, Context as InterpretContext, Device, DrawMode, DrawProps, Image,
     ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask, TransformExt, interpret_page,
 };
-use hayro::hayro_syntax::Pdf;
+use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, ObjRef, Object, ObjectIdentifier, String as PdfString,
 };
@@ -204,10 +206,107 @@ pub struct NativePdfLink {
     pub target: PdfLinkTarget,
 }
 
+/// Typed error returned when loading or unlocking a PDF document fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PdfLoadError {
+    /// The PDF is encrypted and requires a password (failed with no password or an empty password).
+    PasswordRequired,
+    /// A non-empty password was supplied, but decryption still failed.
+    WrongPassword,
+    /// Another error occurred (I/O failure, corrupt or unsupported PDF, or parser error).
+    Other(String),
+}
+
+impl fmt::Display for PdfLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PasswordRequired => {
+                write!(f, "This PDF is password-protected. Enter the password to open it.")
+            }
+            Self::WrongPassword => write!(f, "Incorrect password. Please try again."),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for PdfLoadError {}
+
+/// Parse PDF bytes via `hayro-syntax`, passing `password` (or `""` when `None`).
+fn parse_pdf(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<Pdf, LoadPdfError> {
+    Pdf::new_with_password(bytes, password.unwrap_or(""))
+}
+
+fn map_load_pdf_error(err: LoadPdfError, password: Option<&str>) -> PdfLoadError {
+    let has_non_empty_password = password.is_some_and(|p| !p.is_empty());
+    match err {
+        LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
+            if has_non_empty_password {
+                PdfLoadError::WrongPassword
+            } else {
+                PdfLoadError::PasswordRequired
+            }
+        }
+        LoadPdfError::Decryption(DecryptionError::UnsupportedAlgorithm) => PdfLoadError::Other(
+            "This PDF uses an unsupported encryption method and cannot be opened.".to_owned(),
+        ),
+        LoadPdfError::Decryption(DecryptionError::InvalidEncryption) => PdfLoadError::Other(
+            "This PDF has invalid encryption metadata and cannot be opened.".to_owned(),
+        ),
+        LoadPdfError::Decryption(DecryptionError::MissingIDEntry) => PdfLoadError::Other(
+            "This encrypted PDF is missing its document identifier and cannot be opened."
+                .to_owned(),
+        ),
+        LoadPdfError::Invalid => PdfLoadError::Other(
+            "Unable to open this PDF file. It may be damaged or unsupported.".to_owned(),
+        ),
+    }
+}
+
 static MEMORY_PDF_REGISTRY: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
+static PDF_PASSWORD_REGISTRY: OnceLock<Mutex<HashMap<usize, (Weak<Vec<u8>>, String)>>> =
+    OnceLock::new();
 
 fn memory_pdf_registry() -> &'static Mutex<HashMap<String, Vec<u8>>> {
     MEMORY_PDF_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pdf_password_registry() -> &'static Mutex<HashMap<usize, (Weak<Vec<u8>>, String)>> {
+    PDF_PASSWORD_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Associate an unlocked password with the owning `Arc<Vec<u8>>` allocation so re-parsing
+/// helpers (`rasterize_page`, `rasterize_page_bgra`, `crop_figure_thumbnails_batch`,
+/// `pdf_page_sizes`, etc.) automatically unlock the same document bytes. Entries are
+/// automatically reclaimed once all strong references to `bytes` are dropped.
+fn register_pdf_password(bytes: &Arc<Vec<u8>>, password: Option<&str>) {
+    let Some(pw) = password.filter(|p| !p.is_empty()) else {
+        return;
+    };
+    if let Ok(mut guard) = pdf_password_registry().lock() {
+        guard.retain(|_, (weak, _)| weak.strong_count() > 0);
+        guard.insert(
+            Arc::as_ptr(bytes) as usize,
+            (Arc::downgrade(bytes), pw.to_owned()),
+        );
+    }
+}
+
+fn lookup_pdf_password(bytes: &Arc<Vec<u8>>) -> Option<String> {
+    let guard = pdf_password_registry().lock().ok()?;
+    let key = Arc::as_ptr(bytes) as usize;
+    let (weak, pw) = guard.get(&key)?;
+    if weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(bytes)) {
+        Some(pw.clone())
+    } else {
+        None
+    }
+}
+
+fn resolve_password<'a>(bytes: &Arc<Vec<u8>>, explicit: Option<&'a str>) -> Option<Cow<'a, str>> {
+    match explicit {
+        Some(pw) if !pw.is_empty() => Some(Cow::Borrowed(pw)),
+        _ => lookup_pdf_password(bytes).map(Cow::Owned),
+    }
 }
 
 /// Register raw PDF bytes under `key_or_path` (for example `"mem://demo-article.pdf"`) so
@@ -262,6 +361,71 @@ impl PdfDocumentData {
         Self::build_demo(title)
     }
 
+    /// Attempt to load a PDF from the in-memory PDF registry or disk using an optional `password`,
+    /// returning a typed [`PdfLoadError`] instead of silently falling back to the demo PDF.
+    ///
+    /// When `file_path` is `None`, builds and returns the synthetic demo document.
+    pub fn try_load(
+        file_path: Option<&str>,
+        title: &str,
+        password: Option<&str>,
+    ) -> Result<Self, PdfLoadError> {
+        if let Some(path) = file_path {
+            if let Some(raw) = lookup_memory_pdf(path) {
+                return Self::from_pdf_bytes_with_password(raw, false, title, password);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let raw = std::fs::read(path)
+                    .map_err(|e| PdfLoadError::Other(format!("Could not read PDF file: {e}")))?;
+                return Self::from_pdf_bytes_with_password(raw, false, title, password);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                return Err(PdfLoadError::Other(
+                    "PDF file is not available in browser memory.".to_owned(),
+                ));
+            }
+        }
+        Ok(Self::build_demo(title))
+    }
+
+    /// Parse a PDF from raw bytes without a password.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        Self::from_bytes_with_password(bytes, None).map_err(|e| e.to_string())
+    }
+
+    /// Parse a PDF from raw bytes using an optional `password`, returning a typed [`PdfLoadError`].
+    pub fn from_bytes_with_password(
+        bytes: Vec<u8>,
+        password: Option<&str>,
+    ) -> Result<Self, PdfLoadError> {
+        Self::from_pdf_bytes_with_password(bytes, false, "", password)
+    }
+
+    /// Read and parse a PDF from `path` without a password.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_path(path: &std::path::Path) -> Result<Self, String> {
+        Self::from_path_with_password(path, None).map_err(|e| e.to_string())
+    }
+
+    /// Read and parse a PDF from `path` using an optional `password`, returning a typed [`PdfLoadError`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_path_with_password(
+        path: &std::path::Path,
+        password: Option<&str>,
+    ) -> Result<Self, PdfLoadError> {
+        let raw = std::fs::read(path)
+            .map_err(|e| PdfLoadError::Other(format!("Could not read PDF file: {e}")))?;
+        let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        Self::from_pdf_bytes_with_password(raw, false, title, password)
+    }
+
+    /// Return the password used to unlock this PDF document, if a non-empty password was supplied.
+    pub fn password(&self) -> Option<String> {
+        lookup_pdf_password(&self.bytes)
+    }
+
     pub fn page_count(&self) -> usize {
         self.page_dims.len()
     }
@@ -280,14 +444,36 @@ impl PdfDocumentData {
     }
 
     fn from_pdf_bytes(raw: Vec<u8>, is_demo: bool, title: &str) -> Option<Self> {
+        Self::from_pdf_bytes_with_password(raw, is_demo, title, None).ok()
+    }
+
+    fn from_pdf_bytes_with_password(
+        raw: Vec<u8>,
+        is_demo: bool,
+        title: &str,
+        password: Option<&str>,
+    ) -> Result<Self, PdfLoadError> {
         let bytes = Arc::new(raw);
-        let parsed = catch_unwind(AssertUnwindSafe(|| Pdf::new(Arc::clone(&bytes))))
-            .ok()?
-            .ok()?;
+        let parsed = match catch_unwind(AssertUnwindSafe(|| {
+            parse_pdf(Arc::clone(&bytes), password)
+        })) {
+            Ok(Ok(pdf)) => pdf,
+            Ok(Err(err)) => return Err(map_load_pdf_error(err, password)),
+            Err(_) => {
+                return Err(PdfLoadError::Other(
+                    "Unable to open this PDF file due to an internal parser error.".to_owned(),
+                ));
+            }
+        };
         let pages = parsed.pages();
         if pages.is_empty() {
-            return None;
+            return Err(PdfLoadError::Other(
+                "This PDF file contains no readable pages.".to_owned(),
+            ));
         }
+
+        register_pdf_password(&bytes, password);
+        let has_password = password.is_some_and(|p| !p.is_empty());
 
         let page_dims: Vec<(f32, f32)> = pages
             .iter()
@@ -325,13 +511,28 @@ impl PdfDocumentData {
             }
         }
 
-        // Fallback via `zn-pdf` if per-page word extraction yielded no text at all.
-        if page_texts.iter().all(|t| t.trim().is_empty()) {
-            if let Ok(extracted) = zn_pdf::pdf_hayro::extract_pdf_text(&bytes, Some(64), Some(200_000))
-            {
-                if !extracted.text.trim().is_empty() && !page_texts.is_empty() {
-                    page_texts[0] = extracted.text;
+        // Fallback if per-page word extraction yielded no text at all.
+        // `zn-pdf` does not accept a decryption password, so encrypted PDFs fall back directly
+        // to our own hayro text extractor running on the already-unlocked `parsed` document.
+        if page_texts.iter().all(|t| t.trim().is_empty()) && !page_texts.is_empty() {
+            let mut fallback_text = None;
+            if !has_password {
+                if let Ok(extracted) =
+                    zn_pdf::pdf_hayro::extract_pdf_text(&bytes, Some(64), Some(200_000))
+                {
+                    if !extracted.text.trim().is_empty() {
+                        fallback_text = Some(extracted.text);
+                    }
                 }
+            }
+            if fallback_text.is_none() {
+                let unlocked = extract_fallback_text_from_pdf(&parsed, 64, 200_000);
+                if !unlocked.trim().is_empty() {
+                    fallback_text = Some(unlocked);
+                }
+            }
+            if let Some(text) = fallback_text {
+                page_texts[0] = text;
             }
         }
 
@@ -342,14 +543,21 @@ impl PdfDocumentData {
             outline = fallback_outline(page_dims.len(), title);
         }
 
-        // Import embedded PDF annotations via `zn-pdf-annot`.
-        let imported = zn_pdf_annot::read_pdf_annotations(&bytes).unwrap_or_default();
+        // Import embedded PDF annotations via `zn-pdf-annot` (unencrypted PDFs only).
+        let imported = if has_password {
+            Vec::new()
+        } else {
+            catch_unwind(AssertUnwindSafe(|| zn_pdf_annot::read_pdf_annotations(&bytes)))
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        };
         let annotations = imported
             .into_iter()
             .map(|ann| convert_pdf_annotation(ann, &page_dims, &page_words))
             .collect();
 
-        Some(Self {
+        Ok(Self {
             bytes,
             is_demo,
             page_dims,
@@ -598,12 +806,14 @@ impl PdfDocumentData {
         rect: NormalizedRect,
         scale: f32,
     ) -> Option<Arc<RenderImage>> {
-        let (w, h, bgra) = rasterize_page_bgra(
+        let password = self.password();
+        let (w, h, bgra) = rasterize_page_bgra_with_password(
             &self.bytes,
             page_index,
             scale,
             0,
             PageAppearance::Normal,
+            password.as_deref(),
         )?;
         crop_region_from_bgra(w, h, &bgra, rect)
     }
@@ -616,8 +826,9 @@ impl PdfDocumentData {
             return vec![Vec::new(); page_count];
         }
         let bytes = Arc::clone(&self.bytes);
+        let password = self.password();
         catch_unwind(AssertUnwindSafe(move || {
-            let Ok(pdf) = Pdf::new(bytes) else {
+            let Ok(pdf) = parse_pdf(bytes, password.as_deref()) else {
                 return vec![Vec::new(); page_count];
             };
             extract_native_pdf_links(&pdf, page_count)
@@ -635,6 +846,19 @@ pub fn rasterize_page_bgra(
     rotation: u16,
     appearance: PageAppearance,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    rasterize_page_bgra_with_password(bytes, page_index, scale, rotation, appearance, None)
+}
+
+/// Rasterize one PDF page at `scale` (device px / pt) with `rotation`, `appearance`, and an
+/// optional decryption `password` into raw BGRA8 pixels `(width, height, bgra_bytes)`.
+pub fn rasterize_page_bgra_with_password(
+    bytes: &Arc<Vec<u8>>,
+    page_index: usize,
+    scale: f32,
+    rotation: u16,
+    appearance: PageAppearance,
+    password: Option<&str>,
+) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.is_empty() {
         let mut buf = vec![255u8; 612 * 792 * 4];
         recolor_rgba_to_bgra(&mut buf, appearance);
@@ -642,8 +866,9 @@ pub fn rasterize_page_bgra(
     }
 
     let bytes_clone = Arc::clone(bytes);
+    let resolved_pw = resolve_password(bytes, password).map(Cow::into_owned);
     catch_unwind(AssertUnwindSafe(move || {
-        let pdf = Pdf::new(bytes_clone).ok()?;
+        let pdf = parse_pdf(bytes_clone, resolved_pw.as_deref()).ok()?;
         let pages = pdf.pages();
         let page = pages.get(page_index)?;
         let (pw, ph) = page.render_dimensions();
@@ -929,6 +1154,17 @@ pub fn crop_figure_thumbnails_batch(
     targets: &[(String, usize, NormalizedRect)],
     scale: f32,
 ) -> HashMap<String, Arc<RenderImage>> {
+    crop_figure_thumbnails_batch_with_password(bytes, targets, scale, None)
+}
+
+/// Batch-crop figure/table thumbnails from `bytes` using an optional decryption `password`,
+/// rasterizing each unique page only once.
+pub fn crop_figure_thumbnails_batch_with_password(
+    bytes: &Arc<Vec<u8>>,
+    targets: &[(String, usize, NormalizedRect)],
+    scale: f32,
+    password: Option<&str>,
+) -> HashMap<String, Arc<RenderImage>> {
     let mut out = HashMap::new();
     if bytes.is_empty() || targets.is_empty() {
         return out;
@@ -936,7 +1172,14 @@ pub fn crop_figure_thumbnails_batch(
     let mut page_cache: HashMap<usize, Option<(u32, u32, Vec<u8>)>> = HashMap::new();
     for (key, page_index, rect) in targets {
         let rendered = page_cache.entry(*page_index).or_insert_with(|| {
-            rasterize_page_bgra(bytes, *page_index, scale, 0, PageAppearance::Normal)
+            rasterize_page_bgra_with_password(
+                bytes,
+                *page_index,
+                scale,
+                0,
+                PageAppearance::Normal,
+                password,
+            )
         });
         if let Some((w, h, bgra)) = rendered.as_ref() {
             if let Some(img) = crop_figure_from_bgra(*w, *h, bgra, *rect) {
@@ -955,10 +1198,24 @@ pub fn rasterize_page(
     rotation: u16,
     appearance: PageAppearance,
 ) -> Option<Arc<RenderImage>> {
+    rasterize_page_with_password(bytes, page_index, scale, rotation, appearance, None)
+}
+
+/// Rasterize one PDF page at `scale` (device px / pt) with `rotation`, `appearance`, and an
+/// optional decryption `password` directly into a GPUI `RenderImage` (BGRA8).
+pub fn rasterize_page_with_password(
+    bytes: &Arc<Vec<u8>>,
+    page_index: usize,
+    scale: f32,
+    rotation: u16,
+    appearance: PageAppearance,
+    password: Option<&str>,
+) -> Option<Arc<RenderImage>> {
     if bytes.is_empty() {
         return render_placeholder_sheet(612, 792, appearance);
     }
-    let (w, h, bgra_bytes) = rasterize_page_bgra(bytes, page_index, scale, rotation, appearance)?;
+    let (w, h, bgra_bytes) =
+        rasterize_page_bgra_with_password(bytes, page_index, scale, rotation, appearance, password)?;
     let rgba_img = RgbaImage::from_raw(w, h, bgra_bytes)?;
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
 }
@@ -966,9 +1223,19 @@ pub fn rasterize_page(
 /// Width and height (in points) of every page, read without extracting text or notes, so a
 /// preview can lay out all of a long PDF cheaply. `None` when the file cannot be read.
 pub fn pdf_page_sizes(bytes: &Arc<Vec<u8>>) -> Option<Vec<(f32, f32)>> {
+    pdf_page_sizes_with_password(bytes, None)
+}
+
+/// Width and height (in points) of every page, using an optional decryption `password`.
+/// `None` when the file cannot be read or decrypted.
+pub fn pdf_page_sizes_with_password(
+    bytes: &Arc<Vec<u8>>,
+    password: Option<&str>,
+) -> Option<Vec<(f32, f32)>> {
     let bytes_clone = Arc::clone(bytes);
+    let resolved_pw = resolve_password(bytes, password).map(Cow::into_owned);
     catch_unwind(AssertUnwindSafe(move || {
-        let pdf = Pdf::new(bytes_clone).ok()?;
+        let pdf = parse_pdf(bytes_clone, resolved_pw.as_deref()).ok()?;
         let sizes: Vec<(f32, f32)> = pdf
             .pages()
             .iter()
@@ -1345,6 +1612,66 @@ fn words_to_plain_text(words: &[TextWord]) -> String {
         }
         out.push_str(&w.text);
         last_line = Some(w.line);
+    }
+    out
+}
+
+/// Fallback plain-text extraction directly from an already-unlocked `hayro_syntax::Pdf` when
+/// per-page word extraction produced no text (used for password-protected PDFs where `zn-pdf`
+/// cannot decrypt raw bytes, or when text begins after the initial 120-page scan window).
+fn extract_fallback_text_from_pdf(pdf: &Pdf, max_pages: usize, max_chars: usize) -> String {
+    if max_pages == 0 || max_chars == 0 {
+        return String::new();
+    }
+    let pages = pdf.pages();
+    let start_page = if pages.len() > 120 { 120 } else { 0 };
+    let mut out = String::new();
+    let mut char_count = 0usize;
+
+    for page in pages.iter().skip(start_page).take(max_pages) {
+        let page_text = catch_unwind(AssertUnwindSafe(|| {
+            let cache = InterpreterCache::new();
+            let words = extract_page_words(page, &cache);
+            let text = words_to_plain_text(&words);
+            if !text.trim().is_empty() {
+                return text;
+            }
+            let (pw, ph) = page.render_dimensions();
+            if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
+                return String::new();
+            }
+            let initial = page.initial_transform(true).to_kurbo();
+            let mut ctx = InterpretContext::new(
+                initial,
+                Rect::new(0.0, 0.0, pw as f64, ph as f64),
+                &cache,
+                page.xref(),
+                InterpreterSettings::default(),
+            );
+            let mut col = TextCollector {
+                glyphs: Vec::new(),
+                run: 0,
+            };
+            interpret_page(page, &mut ctx, &mut col);
+            col.glyphs.into_iter().map(|g| g.text).collect::<String>()
+        }))
+        .unwrap_or_default();
+
+        let trimmed = page_text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+            char_count += 1;
+        }
+        for ch in trimmed.chars() {
+            if char_count >= max_chars {
+                return out;
+            }
+            out.push(ch);
+            char_count += 1;
+        }
     }
     out
 }
@@ -2421,7 +2748,7 @@ pub fn extract_single_page_pdf_bytes(orig_bytes: &[u8], page_index: usize) -> Op
         return None;
     }
     let prev_xref = find_last_startxref(orig_bytes)?;
-    let parsed = Pdf::new(Arc::new(orig_bytes.to_vec())).ok()?;
+    let parsed = parse_pdf(Arc::new(orig_bytes.to_vec()), None).ok()?;
     let pages = parsed.pages();
     let page = pages.get(page_index)?;
     let page_id = page.raw().obj_id()?;
@@ -2468,7 +2795,7 @@ pub fn extract_single_page_pdf_bytes(orig_bytes: &[u8], page_index: usize) -> Op
     );
 
     // Verify hayro parses it cleanly with exactly 1 page before returning.
-    let verify = Pdf::new(Arc::new(out.clone())).ok()?;
+    let verify = parse_pdf(Arc::new(out.clone()), None).ok()?;
     if verify.pages().len() == 1 {
         Some(out)
     } else {
@@ -2515,7 +2842,8 @@ pub fn extract_page_to_file(
     };
 
     let page_num = page_index + 1;
-    if rotation % 360 == 0 {
+    let password = doc.password();
+    if rotation % 360 == 0 && password.is_none() {
         if let Some(pdf_bytes) = extract_single_page_pdf_bytes(&doc.bytes, page_index) {
             let out_path = dir.join(format!("{stem}_page_{page_num}.pdf"));
             std::fs::write(&out_path, pdf_bytes)?;
@@ -2523,12 +2851,13 @@ pub fn extract_page_to_file(
         }
     }
 
-    let (w, h, bgra) = rasterize_page_bgra(
+    let (w, h, bgra) = rasterize_page_bgra_with_password(
         &doc.bytes,
         page_index,
         2.0,
         rotation,
         PageAppearance::Normal,
+        password.as_deref(),
     )
     .ok_or_else(|| anyhow::anyhow!("failed to rasterize page {page_num}"))?;
     let mut rgba = vec![0u8; bgra.len()];
@@ -2906,5 +3235,471 @@ mod tests {
         assert_eq!(pdf_scroll_offset_for_destination(16.0, 1000.0, Some(-0.5), 16.0), 0.0);
         assert_eq!(pdf_scroll_offset_for_destination(16.0, 1000.0, Some(f32::NAN), 16.0), 0.0);
         assert_eq!(pdf_scroll_offset_for_destination(16.0, 1000.0, Some(1.5), 16.0), 1000.0);
+    }
+
+    // Minimal RFC 1321 MD5 for constructing synthetic RC4-40 encrypted PDF test fixtures offline.
+    fn test_md5(data: &[u8]) -> [u8; 16] {
+        const S: [u32; 64] = [
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+            5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+            4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        ];
+        const K: [u32; 64] = [
+            0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
+            0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+            0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+            0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+            0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+            0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+            0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+            0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+            0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+            0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+            0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
+            0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+            0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
+            0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+            0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+            0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+        ];
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_le_bytes());
+
+        let (mut a0, mut b0, mut c0, mut d0) = (
+            0x6745_2301_u32,
+            0xefcd_ab89_u32,
+            0x98ba_dcfe_u32,
+            0x1032_5476_u32,
+        );
+        for chunk in msg.chunks_exact(64) {
+            let mut m = [0u32; 16];
+            for (i, word) in m.iter_mut().enumerate() {
+                *word = u32::from_le_bytes([
+                    chunk[4 * i],
+                    chunk[4 * i + 1],
+                    chunk[4 * i + 2],
+                    chunk[4 * i + 3],
+                ]);
+            }
+            let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+            for i in 0..64 {
+                let (f, g) = match i {
+                    0..=15 => ((b & c) | (!b & d), i),
+                    16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                    32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                    _ => (c ^ (b | !d), (7 * i) % 16),
+                };
+                let temp = d;
+                d = c;
+                c = b;
+                let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+                b = b.wrapping_add(sum.rotate_left(S[i]));
+                a = temp;
+            }
+            a0 = a0.wrapping_add(a);
+            b0 = b0.wrapping_add(b);
+            c0 = c0.wrapping_add(c);
+            d0 = d0.wrapping_add(d);
+        }
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&a0.to_le_bytes());
+        out[4..8].copy_from_slice(&b0.to_le_bytes());
+        out[8..12].copy_from_slice(&c0.to_le_bytes());
+        out[12..16].copy_from_slice(&d0.to_le_bytes());
+        out
+    }
+
+    fn test_rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut s = [0u8; 256];
+        for (i, slot) in s.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        let mut j = 0u8;
+        for i in 0..256 {
+            j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+            s.swap(i, j as usize);
+        }
+        let mut i = 0u8;
+        j = 0;
+        let mut out = Vec::with_capacity(data.len());
+        for &byte in data {
+            i = i.wrapping_add(1);
+            j = j.wrapping_add(s[i as usize]);
+            s.swap(i as usize, j as usize);
+            let k = s[s[i as usize].wrapping_add(s[j as usize]) as usize];
+            out.push(byte ^ k);
+        }
+        out
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            s.push_str(&format!("{b:02x}"));
+        }
+        s
+    }
+
+    /// Build a spec-valid PDF 1.4 document encrypted with Standard Security Handler (V=1, R=2,
+    /// RC4-40) using `user_password`, containing decrypted text, an outline entry, and a URI link.
+    fn build_rc4_encrypted_test_pdf(user_password: &str) -> Vec<u8> {
+        const PDF_PADDING: [u8; 32] = [
+            0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41,
+            0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+            0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80,
+            0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+        ];
+        let owner_entry = [0x11u8; 32];
+        let permissions_i32: i32 = -4;
+        let file_id: [u8; 16] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+            0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+        ];
+
+        // Algorithm 2 (revision 2, 40-bit key = 5 bytes).
+        let pw_bytes = user_password.as_bytes();
+        let mut padded_pw = [0u8; 32];
+        let copy_len = pw_bytes.len().min(32);
+        padded_pw[..copy_len].copy_from_slice(&pw_bytes[..copy_len]);
+        if copy_len < 32 {
+            padded_pw[copy_len..].copy_from_slice(&PDF_PADDING[..(32 - copy_len)]);
+        }
+        let mut key_input = Vec::with_capacity(84);
+        key_input.extend_from_slice(&padded_pw);
+        key_input.extend_from_slice(&owner_entry);
+        key_input.extend_from_slice(&permissions_i32.to_le_bytes());
+        key_input.extend_from_slice(&file_id);
+        let file_key_hash = test_md5(&key_input);
+        let file_key = &file_key_hash[..5];
+
+        // Algorithm 4 (revision 2 U entry).
+        let user_entry = test_rc4(file_key, &PDF_PADDING);
+
+        let encrypt_obj = |obj_num: u32, gen_num: u16, plaintext: &[u8]| -> Vec<u8> {
+            let mut obj_key_in = Vec::with_capacity(file_key.len() + 5);
+            obj_key_in.extend_from_slice(file_key);
+            obj_key_in.extend_from_slice(&obj_num.to_le_bytes()[..3]);
+            obj_key_in.extend_from_slice(&gen_num.to_le_bytes()[..2]);
+            let obj_key_len = (file_key.len() + 5).min(16);
+            let obj_key_hash = test_md5(&obj_key_in);
+            let obj_key = &obj_key_hash[..obj_key_len];
+            test_rc4(obj_key, plaintext)
+        };
+
+        let plain_stream =
+            b"BT /F1 12 Tf 72 720 Td (Confidential Research Manuscript) Tj ET\n";
+        let enc_stream = encrypt_obj(5, 0, plain_stream);
+        let enc_uri = encrypt_obj(6, 0, b"https://example.org/protected");
+        let enc_outline_title = encrypt_obj(9, 0, b"Encrypted Section");
+
+        let mut out = Vec::new();
+        let mut offsets = vec![0usize; 10];
+        out.extend_from_slice(b"%PDF-1.4\n");
+
+        offsets[1] = out.len();
+        out.extend_from_slice(
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>\nendobj\n",
+        );
+        offsets[2] = out.len();
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [ 4 0 R ] /Count 1 >>\nendobj\n");
+        offsets[3] = out.len();
+        out.extend_from_slice(
+            b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        );
+        offsets[4] = out.len();
+        out.extend_from_slice(
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R /Annots [ 6 0 R ] >>\nendobj\n",
+        );
+        offsets[5] = out.len();
+        out.extend_from_slice(
+            format!("5 0 obj\n<< /Length {} >>\nstream\n", enc_stream.len()).as_bytes(),
+        );
+        out.extend_from_slice(&enc_stream);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+
+        offsets[6] = out.len();
+        out.extend_from_slice(
+            format!(
+                "6 0 obj\n<< /Type /Annot /Subtype /Link /Rect [72 680 240 700] /A << /S /URI /URI <{}> >> >>\nendobj\n",
+                hex_encode(&enc_uri)
+            )
+            .as_bytes(),
+        );
+        offsets[7] = out.len();
+        out.extend_from_slice(
+            format!(
+                "7 0 obj\n<< /Filter /Standard /V 1 /R 2 /P {permissions_i32} /O <{}> /U <{}> >>\nendobj\n",
+                hex_encode(&owner_entry),
+                hex_encode(&user_entry)
+            )
+            .as_bytes(),
+        );
+        offsets[8] = out.len();
+        out.extend_from_slice(
+            b"8 0 obj\n<< /Type /Outlines /First 9 0 R /Last 9 0 R /Count 1 >>\nendobj\n",
+        );
+        offsets[9] = out.len();
+        out.extend_from_slice(
+            format!(
+                "9 0 obj\n<< /Title <{}> /Parent 8 0 R /Dest [ 4 0 R /Fit ] >>\nendobj\n",
+                hex_encode(&enc_outline_title)
+            )
+            .as_bytes(),
+        );
+
+        let xref_off = out.len();
+        out.extend_from_slice(b"xref\n0 10\n0000000000 65535 f \n");
+        for off in &offsets[1..10] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        let id_hex = hex_encode(&file_id);
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 10 /Root 1 0 R /Encrypt 7 0 R /ID [<{id_hex}> <{id_hex}>] >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn pdf_load_error_classification_and_display() {
+        assert_eq!(
+            map_load_pdf_error(LoadPdfError::Decryption(DecryptionError::PasswordProtected), None),
+            PdfLoadError::PasswordRequired
+        );
+        assert_eq!(
+            map_load_pdf_error(
+                LoadPdfError::Decryption(DecryptionError::PasswordProtected),
+                Some("")
+            ),
+            PdfLoadError::PasswordRequired
+        );
+        assert_eq!(
+            map_load_pdf_error(
+                LoadPdfError::Decryption(DecryptionError::PasswordProtected),
+                Some("wrong")
+            ),
+            PdfLoadError::WrongPassword
+        );
+        assert!(matches!(
+            map_load_pdf_error(
+                LoadPdfError::Decryption(DecryptionError::UnsupportedAlgorithm),
+                Some("pw")
+            ),
+            PdfLoadError::Other(_)
+        ));
+        assert!(matches!(
+            map_load_pdf_error(
+                LoadPdfError::Decryption(DecryptionError::InvalidEncryption),
+                None
+            ),
+            PdfLoadError::Other(_)
+        ));
+        assert!(matches!(
+            map_load_pdf_error(
+                LoadPdfError::Decryption(DecryptionError::MissingIDEntry),
+                None
+            ),
+            PdfLoadError::Other(_)
+        ));
+        assert!(matches!(
+            map_load_pdf_error(LoadPdfError::Invalid, Some("pw")),
+            PdfLoadError::Other(_)
+        ));
+
+        assert!(
+            PdfLoadError::PasswordRequired
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("password")
+        );
+        assert!(
+            PdfLoadError::WrongPassword
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("incorrect password")
+        );
+        assert_eq!(
+            PdfLoadError::Other("Custom error".to_owned()).to_string(),
+            "Custom error"
+        );
+    }
+
+    #[test]
+    fn invalid_pdf_bytes_return_other_error() {
+        assert!(matches!(
+            PdfDocumentData::from_bytes_with_password(b"not a valid pdf".to_vec(), None),
+            Err(PdfLoadError::Other(_))
+        ));
+        assert!(matches!(
+            PdfDocumentData::from_bytes_with_password(b"not a valid pdf".to_vec(), Some("secret")),
+            Err(PdfLoadError::Other(_))
+        ));
+        assert!(PdfDocumentData::from_bytes(b"not a valid pdf".to_vec()).is_err());
+    }
+
+    #[test]
+    fn encrypted_pdf_unlock_render_text_outline_and_links() {
+        // Sanity-check RFC 1321 MD5 test vectors used by the synthetic fixture builder.
+        assert_eq!(
+            hex_encode(&test_md5(b"")),
+            "d41d8cd98f00b204e9800998ecf8427e"
+        );
+        assert_eq!(
+            hex_encode(&test_md5(b"abc")),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+
+        let encrypted = build_rc4_encrypted_test_pdf("zinc-secret");
+
+        // 1. Missing or empty password -> PasswordRequired.
+        assert_eq!(
+            PdfDocumentData::from_bytes_with_password(encrypted.clone(), None).err(),
+            Some(PdfLoadError::PasswordRequired)
+        );
+        assert_eq!(
+            PdfDocumentData::from_bytes_with_password(encrypted.clone(), Some("")).err(),
+            Some(PdfLoadError::PasswordRequired)
+        );
+
+        // 2. Non-empty wrong password -> WrongPassword.
+        assert_eq!(
+            PdfDocumentData::from_bytes_with_password(encrypted.clone(), Some("wrong-pw")).err(),
+            Some(PdfLoadError::WrongPassword)
+        );
+
+        // 3. Backwards-compatible `from_bytes` reports a readable error string.
+        let legacy_err = PdfDocumentData::from_bytes(encrypted.clone())
+            .err()
+            .expect("from_bytes without password must fail on encrypted PDF");
+        assert!(legacy_err.to_ascii_lowercase().contains("password"));
+
+        // 4. Correct password unlocks full document pipeline.
+        let doc = PdfDocumentData::from_bytes_with_password(encrypted.clone(), Some("zinc-secret"))
+            .expect("correct password must unlock encrypted PDF");
+        assert_eq!(doc.password().as_deref(), Some("zinc-secret"));
+        assert_eq!(doc.page_count(), 1);
+        assert_eq!(doc.page_dims, vec![(612.0, 792.0)]);
+
+        // Text extraction & in-document search work on the decrypted content stream.
+        let hits = doc.search_document("Confidential Research");
+        assert!(
+            !hits.is_empty(),
+            "expected decrypted text search match, got page_texts={:?}",
+            doc.page_texts
+        );
+        assert!(!hits[0].rects.is_empty());
+
+        // Outline extraction decodes encrypted outline titles.
+        assert_eq!(doc.outline.len(), 1);
+        assert_eq!(doc.outline[0].title, "Encrypted Section");
+        assert_eq!(doc.outline[0].page, 0);
+
+        // Link extraction decodes encrypted URI annotation strings.
+        let links = doc.extract_pdf_links();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].len(), 1);
+        assert_eq!(
+            links[0][0].target,
+            PdfLinkTarget::Uri("https://example.org/protected".to_owned())
+        );
+
+        // Page rasterization, cropping, and page-size inspection automatically use the stored password.
+        assert!(
+            rasterize_page(&doc.bytes, 0, 1.0, 0, PageAppearance::Normal).is_some(),
+            "rasterize_page(&doc.bytes, ...) should use the unlocked password"
+        );
+        assert!(
+            doc.crop_region_image(
+                0,
+                NormalizedRect {
+                    x: 0.05,
+                    y: 0.05,
+                    w: 0.80,
+                    h: 0.25,
+                },
+                1.0,
+            )
+            .is_some(),
+            "crop_region_image should work on unlocked encrypted PDF"
+        );
+        assert_eq!(pdf_page_sizes(&doc.bytes), Some(vec![(612.0, 792.0)]));
+
+        // Standalone raw bytes (not registered via `doc`) require explicit password.
+        let raw_arc = Arc::new(encrypted.clone());
+        assert!(pdf_page_sizes(&raw_arc).is_none());
+        assert_eq!(
+            pdf_page_sizes_with_password(&raw_arc, Some("zinc-secret")),
+            Some(vec![(612.0, 792.0)])
+        );
+        assert!(rasterize_page(&raw_arc, 0, 1.0, 0, PageAppearance::Normal).is_none());
+        assert!(
+            rasterize_page_with_password(
+                &raw_arc,
+                0,
+                1.0,
+                0,
+                PageAppearance::Normal,
+                Some("zinc-secret"),
+            )
+            .is_some()
+        );
+
+        // `try_load` via in-memory PDF registry propagates typed errors and unlocks cleanly.
+        let mem_key = "mem://test-encrypted-pdf-engine.pdf";
+        register_memory_pdf(mem_key, encrypted);
+        assert_eq!(
+            PdfDocumentData::try_load(Some(mem_key), "Secret", None).err(),
+            Some(PdfLoadError::PasswordRequired)
+        );
+        assert_eq!(
+            PdfDocumentData::try_load(Some(mem_key), "Secret", Some("bad")).err(),
+            Some(PdfLoadError::WrongPassword)
+        );
+        let unlocked = PdfDocumentData::try_load(Some(mem_key), "Secret", Some("zinc-secret"))
+            .expect("try_load with correct password must succeed");
+        assert_eq!(unlocked.page_count(), 1);
+        assert_eq!(unlocked.password().as_deref(), Some("zinc-secret"));
+        unregister_memory_pdf(mem_key);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn from_path_with_password_handles_missing_and_encrypted_files() {
+        let missing = std::env::temp_dir().join("zinc_nonexistent_encrypted_pdf_test.pdf");
+        assert!(matches!(
+            PdfDocumentData::from_path_with_password(&missing, None),
+            Err(PdfLoadError::Other(_))
+        ));
+
+        let encrypted = build_rc4_encrypted_test_pdf("disk-pass");
+        let tmp = std::env::temp_dir().join(format!(
+            "zinc_encrypted_pdf_test_{}.pdf",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &encrypted).expect("write temp encrypted pdf");
+
+        assert!(PdfDocumentData::from_path(&tmp).is_err());
+        assert_eq!(
+            PdfDocumentData::from_path_with_password(&tmp, None).err(),
+            Some(PdfLoadError::PasswordRequired)
+        );
+        assert_eq!(
+            PdfDocumentData::from_path_with_password(&tmp, Some("nope")).err(),
+            Some(PdfLoadError::WrongPassword)
+        );
+        let doc = PdfDocumentData::from_path_with_password(&tmp, Some("disk-pass"))
+            .expect("from_path_with_password should unlock encrypted PDF");
+        assert_eq!(doc.page_count(), 1);
+        assert_eq!(doc.password().as_deref(), Some("disk-pass"));
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

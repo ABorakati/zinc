@@ -3,6 +3,8 @@ pub mod app;
 pub mod global_hotkey;
 pub mod layout_editor;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod linux_desktop;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod mcp_cite;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rich_clipboard;
@@ -36,3 +38,31 @@ pub fn sync_native_window_theme(tokens: &zn_ui_theme::ThemeTokens) {
 
 #[cfg(target_arch = "wasm32")]
 pub fn sync_native_window_theme(_tokens: &zn_ui_theme::ThemeTokens) {}
+
+/// Embedded Zinc application icon PNG used for X11 `_NET_WM_ICON` and Linux desktop integration.
+#[cfg(not(target_arch = "wasm32"))]
+pub const ZINC_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
+
+/// Decode and cache the Zinc window icon once for `gpui::WindowOptions.icon` (X11 `_NET_WM_ICON`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn zinc_window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    static ICON: std::sync::OnceLock<Option<std::sync::Arc<image::RgbaImage>>> =
+        std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        image::load_from_memory_with_format(ZINC_ICON_PNG, image::ImageFormat::Png)
+            .ok()
+            .map(|img| std::sync::Arc::new(img.to_rgba8()))
+    })
+    .clone()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod icon_tests {
+    use super::zinc_window_icon;
+
+    #[test]
+    fn zinc_window_icon_decodes_embedded_png() {
+        let icon = zinc_window_icon().expect("embedded icon.png should decode");
+        assert!(icon.width() > 0 && icon.height() > 0);
+    }
+}

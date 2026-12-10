@@ -239,7 +239,7 @@ else
   echo "[bundle-standalone] Skipping QuickJS bytecode precompilation (no shipped JS staged; citeproc-rs and native HTML metadata extraction are built in)"
 fi
 
-# 9. Copy window icon (icon.ico)
+# 9. Copy window icons (icon.ico + icon.png)
 ICON_ICO_SRC=""
 for candidate in \
   "$GPUI_RS_ROOT/assets/icon.ico"; do
@@ -253,6 +253,21 @@ if [ -n "$ICON_ICO_SRC" ]; then
   echo "[bundle-standalone] Staged vendor/icon.ico from $ICON_ICO_SRC"
 else
   echo "[bundle-standalone] Warning: icon.ico not found in gpui-rs/assets" >&2
+fi
+
+ICON_PNG_SRC=""
+for candidate in \
+  "$GPUI_RS_ROOT/assets/icon.png"; do
+  if [ -f "$candidate" ]; then
+    ICON_PNG_SRC="$candidate"
+    break
+  fi
+done
+if [ -n "$ICON_PNG_SRC" ]; then
+  cp "$ICON_PNG_SRC" "$VENDOR_DIR/icon.png"
+  echo "[bundle-standalone] Staged vendor/icon.png from $ICON_PNG_SRC"
+else
+  echo "[bundle-standalone] Warning: icon.png not found in gpui-rs/assets" >&2
 fi
 
 # 10. Audit: confirm zero bun, node, or node_modules exist in dist/zinc

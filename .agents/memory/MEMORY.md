@@ -1,4 +1,5 @@
 - [Test the real app before release](test-real-app-before-release.md) — install and look at the packaged app before shipping; harness differences are bugs
 - [Work on main](work-on-main.md) — commit straight to main; no feature branches unless the user says so
 - [Open UI-harness work](open-ui-harness-work.md) — note scenarios block the UI pass record; fuzz timeouts; main checkout runs the fork addon
-- [Use Gemini Neon subagents](use-gemini-neon-subagents.md) — delegate via agy with gemini-4-neon-*, not Claude subagents
+- [Use Gemini Neon subagents](use-gemini-neon-subagents.md) — delegate via Paseo `antigravity/gemini-4-neon` (unmodified `agy`), never `omp/antigravity-cli/*`
+- [Spawn subagents via Paseo only](spawn-subagents-via-paseo.md) — always use `mcp_paseo_create_agent` (never internal `invoke_subagent`) so subagents are visible in Paseo

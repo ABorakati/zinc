@@ -144,7 +144,7 @@ Name=Zinc
 GenericName=Reference Manager
 Comment=A fast reference manager that works with your Zotero library
 Exec=zinc-gpui %U
-Icon=zinc
+Icon=org.zinc.app
 Terminal=false
 Categories=Office;Education;Science;
 Keywords=zotero;references;citations;bibliography;pdf;
@@ -162,9 +162,9 @@ for candidate in \
   fi
 done
 if [ -n "$ICON_PNG" ]; then
-  cp "$ICON_PNG" "$APPDIR/zinc.png"
-  cp "$ICON_PNG" "$APPDIR/usr/share/icons/hicolor/256x256/apps/zinc.png"
-  ln -sf "zinc.png" "$APPDIR/.DirIcon"
+  cp "$ICON_PNG" "$APPDIR/org.zinc.app.png"
+  cp "$ICON_PNG" "$APPDIR/usr/share/icons/hicolor/256x256/apps/org.zinc.app.png"
+  ln -sf "org.zinc.app.png" "$APPDIR/.DirIcon"
 fi
 
 # 4. Build AppImage if appimagetool is available (no FUSE required via --appimage-extract-and-run)

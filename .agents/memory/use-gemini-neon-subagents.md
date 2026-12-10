@@ -8,7 +8,7 @@ metadata:
   modified: 2026-12-05T20:00:00.000Z
 ---
 
-**Restored 2026-12-05:** Neon is usable again. Call it only through the Antigravity harness (the unmodified `agy` CLI, below); never through omp, Paseo or any other harness. It was suspended from 2026-12-02 to 2026-12-05 after the ban described below.
+**Restored 2026-12-05:** Neon is usable again. Call it only through the Antigravity harness (Paseo's `antigravity` provider `antigravity/gemini-4-neon`, which runs the unmodified `agy` CLI on the host, or `agy` directly); never through `omp/antigravity-cli/*` or any proxy harness. Always spawn subagents via Paseo (`mcp_paseo_create_agent`) for visibility (see `spawn-subagents-via-paseo.md`). It was suspended from 2026-12-02 to 2026-12-05 after the ban described below.
 
 For delegated/subagent work, use Gemini 4 Neon via Google's Antigravity CLI (`agy`) instead of spawning Claude subagents (stated 2026-12-01).
 

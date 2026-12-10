@@ -603,6 +603,10 @@ impl CiteRuntime {
                         );
                     }
                 }
+            } else {
+                // citeproc-js is not bundled/available; use pure-Rust citeproc-rs so document
+                // sessions keep full CSL parity (locators, affixes, suppress-author, note/ibid).
+                engine = CiteRuntimeEngine::CiteprocRs;
             }
         }
         // Persistent citeproc-rs session (one-shot `once` calls skip allocating a kept session and
@@ -1366,6 +1370,21 @@ impl CiteRuntime {
                 key.format,
             )?;
             (t, b, d, CiteRuntimeEngine::CiteprocRs)
+        } else if s.engine == CiteRuntimeEngine::Hayagriva {
+            // Preserve locators, affixes, suppress-author, note numbers and uncited items in
+            // Hayagriva document sessions as well.
+            let (style_xml, lang) =
+                self.styles.resolve_style_and_locale(&key.style_id, key.locale.as_deref())?;
+            let csl: Vec<Value> = self.library_items_to_csl(&s.items);
+            let (t, b) = self.format_document_clusters_hayagriva(
+                &style_xml,
+                &lang,
+                csl,
+                &s.clusters,
+                &s.uncited,
+                key.format,
+            )?;
+            (t, b, None, CiteRuntimeEngine::Hayagriva)
         } else {
             let (t, b, e) = self.format_document_with_engine(
                 s.engine,

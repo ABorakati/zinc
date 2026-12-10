@@ -8,7 +8,8 @@
 use super::*;
 use crate::reading_view::{
     ReadingLightbox, ReadingOverlay, ReflowBlock, build_structured_blocks, canonical_figure_key,
-    extract_inline_citations, request_reading_page_jump,
+    clear_pending_reading_jump, extract_inline_citations, request_reading_page_jump,
+    request_reading_reference_jump,
 };
 
 /// Prefix of popover keys created by the Reading View (PDF view keys use `cite:` / `fig:`).
@@ -344,25 +345,43 @@ impl ReaderView {
         cx.notify();
     }
 
-    /// Scroll the Reading View to the entry for reference `ref_index` in its reference list.
-    /// Falls back to the References panel if the entry has not been laid out.
+    /// Scroll the Reading View to the entry for reference `ref_index` in its reference list,
+    /// using cached virtualized item offsets when the reference is currently offscreen.
+    /// Falls back to the References panel if the entry does not exist in the Reading View list.
     fn scroll_reading_to_reference(&mut self, ref_index: usize, cx: &mut Context<Self>) {
         let bounds = self.reading_ref_bounds.borrow().get(&ref_index).copied();
-        let Some(b) = bounds else {
-            self.sidebar_open = true;
-            self.sidebar_tab = SidebarTab::References;
+        let view = self.reading_scroll.bounds();
+        if let Some(b) = bounds
+            && f32::from(view.size.height) > 1.0
+        {
+            clear_pending_reading_jump(&self.reading_ref_bounds);
+            let off = self.reading_scroll.offset();
+            let max_y = f32::from(self.reading_scroll.max_offset().y).max(0.0);
+            let dy = f32::from(b.origin.y) - f32::from(view.origin.y);
+            let new_y = (f32::from(off.y) - dy + 24.0).clamp(-max_y, 0.0);
+            self.last_scroll_y = (-new_y).max(0.0);
+            self.reading_scroll.set_offset(point(off.x, px(new_y)));
+            self.expanded_ref_index = Some(ref_index);
+            cx.notify();
+            return;
+        }
+        if let Some(target_y) = request_reading_reference_jump(
+            &self.reading_ref_bounds,
+            &self.reading_scroll,
+            ref_index,
+            self.doc.as_deref(),
+            &self.title,
+        ) {
+            self.last_scroll_y = target_y;
             self.expanded_ref_index = Some(ref_index);
             self.persist_session();
             cx.notify();
             return;
-        };
-        let view = self.reading_scroll.bounds();
-        let off = self.reading_scroll.offset();
-        let max_y = f32::from(self.reading_scroll.max_offset().y).max(0.0);
-        let dy = f32::from(b.origin.y) - f32::from(view.origin.y);
-        let new_y = (f32::from(off.y) - dy + 24.0).clamp(-max_y, 0.0);
-        self.reading_scroll.set_offset(point(off.x, px(new_y)));
+        }
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::References;
         self.expanded_ref_index = Some(ref_index);
+        self.persist_session();
         cx.notify();
     }
 

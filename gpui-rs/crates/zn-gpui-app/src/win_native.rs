@@ -63,6 +63,7 @@ mod imp {
     use std::path::PathBuf;
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     use super::{build_cf_html, rgb_to_colorref};
 
@@ -198,6 +199,7 @@ mod imp {
             cy: i32,
             fu_load: u32,
         ) -> *mut c_void;
+        fn DestroyIcon(hicon: *mut c_void) -> i32;
         fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
         fn GetSystemMetricsForDpi(n_index: i32, dpi: u32) -> i32;
         fn SetClassLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
@@ -353,6 +355,77 @@ mod imp {
         candidates.into_iter().find(|p| p.is_file())
     }
 
+    struct CachedIconPair {
+        sm_cx: i32,
+        big_cx: i32,
+        small: isize,
+        big: isize,
+    }
+
+    static CACHED_ICONS: OnceLock<Mutex<Vec<CachedIconPair>>> = OnceLock::new();
+
+    unsafe fn cached_or_load_icons(
+        wide_path: &[u16],
+        sm_cx: i32,
+        big_cx: i32,
+    ) -> Option<(isize, isize)> {
+        let cache = CACHED_ICONS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(entry) = guard
+                .iter()
+                .find(|entry| entry.sm_cx == sm_cx && entry.big_cx == big_cx)
+            {
+                return Some((entry.small, entry.big));
+            }
+        }
+
+        let small = LoadImageW(
+            null_mut(),
+            wide_path.as_ptr(),
+            IMAGE_ICON,
+            sm_cx,
+            sm_cx,
+            LR_LOADFROMFILE,
+        );
+        let big = LoadImageW(
+            null_mut(),
+            wide_path.as_ptr(),
+            IMAGE_ICON,
+            big_cx,
+            big_cx,
+            LR_LOADFROMFILE,
+        );
+        if small.is_null() || big.is_null() {
+            if !small.is_null() {
+                DestroyIcon(small);
+            }
+            if !big.is_null() {
+                DestroyIcon(big);
+            }
+            return None;
+        }
+
+        let pair = (small as isize, big as isize);
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(existing) = guard
+                .iter()
+                .find(|entry| entry.sm_cx == sm_cx && entry.big_cx == big_cx)
+            {
+                let res = (existing.small, existing.big);
+                DestroyIcon(small);
+                DestroyIcon(big);
+                return Some(res);
+            }
+            guard.push(CachedIconPair {
+                sm_cx,
+                big_cx,
+                small: pair.0,
+                big: pair.1,
+            });
+        }
+        Some(pair)
+    }
+
     pub fn apply_window_icon() {
         let Some(path) = find_icon_path() else {
             return;
@@ -361,7 +434,8 @@ mod imp {
         let wide_path = wide(&path_str);
 
         // SAFETY: Called on the GUI thread; `wide_path` is NUL-terminated UTF-16, `hwnd` is
-        // checked non-null before Win32 icon messages, and returned `HICON` handles are checked.
+        // checked non-null before Win32 icon messages, and loaded `HICON` handles are cached for
+        // the process lifetime so repeated calls never leak or destroy shared handles.
         unsafe {
             let hwnd = find_zinc_hwnd();
             if hwnd.is_null() {
@@ -380,30 +454,14 @@ mod imp {
                 _ => 32,
             };
 
-            let small = LoadImageW(
-                null_mut(),
-                wide_path.as_ptr(),
-                IMAGE_ICON,
-                sm_cx,
-                sm_cx,
-                LR_LOADFROMFILE,
-            );
-            let big = LoadImageW(
-                null_mut(),
-                wide_path.as_ptr(),
-                IMAGE_ICON,
-                big_cx,
-                big_cx,
-                LR_LOADFROMFILE,
-            );
-            if small.is_null() || big.is_null() {
+            let Some((small, big)) = cached_or_load_icons(&wide_path, sm_cx, big_cx) else {
                 return;
-            }
+            };
 
-            SetClassLongPtrW(hwnd, GCLP_HICON, big as isize);
-            SetClassLongPtrW(hwnd, GCLP_HICONSM, small as isize);
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small as isize);
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG, big as isize);
+            SetClassLongPtrW(hwnd, GCLP_HICON, big);
+            SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, big);
         }
     }
 

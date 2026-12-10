@@ -11120,8 +11120,10 @@ name = "zn-gpui-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "gpui-platform-gpui-unofficial",
  "gpui-unofficial",
+ "image",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

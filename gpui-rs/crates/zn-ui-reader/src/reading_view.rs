@@ -1,5 +1,7 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -406,8 +408,12 @@ struct ReadingNavSlot {
     owner: Weak<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     anchors: Vec<ReadingBlockAnchor>,
     block_texts: Vec<String>,
+    ref_index_to_item_idx: HashMap<usize, usize>,
     child_tops: Vec<f32>,
     pending_jump: Option<ReadingOutlineRequest>,
+    pending_ref_jump: Option<usize>,
+    /// `(target_item_idx, attempts)` to snap to exact measured bounds after mounting an offscreen jump.
+    pending_refine_item: Option<(usize, u8)>,
     last_matched: Option<ReadingBlockAnchor>,
 }
 
@@ -430,8 +436,11 @@ fn with_reading_nav_slot<R>(
                 owner: Rc::downgrade(owner),
                 anchors: Vec::new(),
                 block_texts: Vec::new(),
+                ref_index_to_item_idx: HashMap::new(),
                 child_tops: Vec::new(),
                 pending_jump: None,
+                pending_ref_jump: None,
+                pending_refine_item: None,
                 last_matched: None,
             });
             let last = slots.len() - 1;
@@ -443,7 +452,11 @@ fn with_reading_nav_slot<R>(
 fn build_reading_anchors_for_doc(
     doc: &PdfDocumentData,
     title: &str,
-) -> (Vec<ReadingBlockAnchor>, Vec<String>) {
+) -> (
+    Vec<ReadingBlockAnchor>,
+    Vec<String>,
+    HashMap<usize, usize>,
+) {
     let mut blocks = build_structured_blocks(doc);
     let norm_title = normalize_outline_title(title);
     if norm_title.len() >= 12 {
@@ -468,8 +481,9 @@ fn build_reading_anchors_for_doc(
         }
     }
 
-    let mut anchors = Vec::with_capacity(blocks.len() + 1);
-    let mut block_texts = Vec::with_capacity(blocks.len() + 1);
+    let mut anchors = Vec::with_capacity(blocks.len() + 2);
+    let mut block_texts = Vec::with_capacity(blocks.len() + 2);
+    let mut ref_index_to_item_idx: HashMap<usize, usize> = HashMap::new();
     anchors.push(ReadingBlockAnchor {
         child_index: 0,
         page_index: 0,
@@ -478,24 +492,8 @@ fn build_reading_anchors_for_doc(
     block_texts.push(normalize_outline_title(title));
     let mut next_child_idx = 1usize;
     let mut references_section_started = false;
-    let mut refs_first_page: Option<usize> = None;
-    let mut refs_header = false;
-    let mut refs_text = String::new();
 
     for block in blocks {
-        let is_ref_item = matches!(block, ReflowBlock::ReferenceListItem { .. });
-        if !is_ref_item {
-            if let Some(pg) = refs_first_page.take() {
-                anchors.push(ReadingBlockAnchor {
-                    child_index: next_child_idx,
-                    page_index: pg,
-                    heading: refs_header.then(|| "References".to_owned()),
-                });
-                block_texts.push(normalize_outline_title(&refs_text));
-                refs_text.clear();
-                next_child_idx += 1;
-            }
-        }
         match block {
             ReflowBlock::Heading {
                 page_index, text, ..
@@ -512,17 +510,28 @@ fn build_reading_anchors_for_doc(
                 next_child_idx += 1;
             }
             ReflowBlock::ReferenceListItem {
-                page_index, text, ..
+                page_index,
+                index,
+                text,
             } => {
-                if refs_first_page.is_none() {
-                    refs_first_page = Some(page_index);
-                    refs_header = !references_section_started;
+                if !references_section_started {
                     references_section_started = true;
+                    anchors.push(ReadingBlockAnchor {
+                        child_index: next_child_idx,
+                        page_index,
+                        heading: Some("References".to_owned()),
+                    });
+                    block_texts.push("references".to_owned());
+                    next_child_idx += 1;
                 }
-                if !refs_text.is_empty() {
-                    refs_text.push(' ');
-                }
-                refs_text.push_str(&text);
+                ref_index_to_item_idx.entry(index).or_insert(next_child_idx);
+                anchors.push(ReadingBlockAnchor {
+                    child_index: next_child_idx,
+                    page_index,
+                    heading: None,
+                });
+                block_texts.push(normalize_outline_title(&text));
+                next_child_idx += 1;
             }
             ReflowBlock::Paragraph {
                 page_index, text, ..
@@ -569,15 +578,7 @@ fn build_reading_anchors_for_doc(
             }
         }
     }
-    if let Some(pg) = refs_first_page.take() {
-        anchors.push(ReadingBlockAnchor {
-            child_index: next_child_idx,
-            page_index: pg,
-            heading: refs_header.then(|| "References".to_owned()),
-        });
-        block_texts.push(normalize_outline_title(&refs_text));
-    }
-    (anchors, block_texts)
+    (anchors, block_texts, ref_index_to_item_idx)
 }
 
 fn match_reading_destination(
@@ -655,6 +656,8 @@ fn apply_reading_nav_request(
                     let off = scroll_handle.offset();
                     scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
                     slot.pending_jump = None;
+                    slot.pending_ref_jump = None;
+                    slot.pending_refine_item = Some((child_idx, 0));
                     slot.last_matched = slot
                         .anchors
                         .iter()
@@ -668,7 +671,8 @@ fn apply_reading_nav_request(
         let (fallback_anchors, fallback_texts) = if !slot.anchors.is_empty() {
             (slot.anchors.clone(), slot.block_texts.clone())
         } else if let Some(d) = doc {
-            build_reading_anchors_for_doc(d, doc_title)
+            let (a, t, _) = build_reading_anchors_for_doc(d, doc_title);
+            (a, t)
         } else {
             (Vec::new(), Vec::new())
         };
@@ -676,6 +680,55 @@ fn apply_reading_nav_request(
             match_reading_destination(&fallback_anchors, &fallback_texts, &req)
                 .and_then(|idx| fallback_anchors.into_iter().find(|a| a.child_index == idx));
         slot.pending_jump = Some(req);
+        slot.pending_ref_jump = None;
+        slot.pending_refine_item = None;
+        None
+    })
+}
+
+/// Scroll Reading View to reference `ref_index` even if its row is currently virtualized offscreen.
+/// Returns `Some(target_y)` if the reference exists in the Reading View reference list (either
+/// scrolled immediately via cached item offsets or queued for the next render), or `None` when
+/// the document's Reading View has no entry for `ref_index`.
+pub(crate) fn request_reading_reference_jump(
+    owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    scroll_handle: &ScrollHandle,
+    ref_index: usize,
+    doc: Option<&PdfDocumentData>,
+    doc_title: &str,
+) -> Option<f32> {
+    with_reading_nav_slot(owner, |slot| {
+        if let Some(&item_idx) = slot.ref_index_to_item_idx.get(&ref_index) {
+            if let Some(&top) = slot.child_tops.get(item_idx) {
+                let max_y = f32::from(scroll_handle.max_offset().y);
+                let target_y = reading_scroll_offset_for_child(
+                    item_idx,
+                    top,
+                    (max_y > 0.0).then_some(max_y),
+                );
+                let off = scroll_handle.offset();
+                scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
+                slot.pending_jump = None;
+                slot.pending_ref_jump = None;
+                slot.pending_refine_item = Some((item_idx, 0));
+                return Some(target_y);
+            }
+            slot.pending_jump = None;
+            slot.pending_ref_jump = Some(ref_index);
+            slot.pending_refine_item = None;
+            return Some(0.0);
+        }
+        if slot.anchors.is_empty()
+            && let Some(d) = doc
+        {
+            let (_, _, ref_map) = build_reading_anchors_for_doc(d, doc_title);
+            if ref_map.contains_key(&ref_index) {
+                slot.pending_jump = None;
+                slot.pending_ref_jump = Some(ref_index);
+                slot.pending_refine_item = None;
+                return Some(0.0);
+            }
+        }
         None
     })
 }
@@ -735,6 +788,8 @@ pub(crate) fn request_reading_page_jump(
 pub(crate) fn clear_pending_reading_jump(owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>) {
     with_reading_nav_slot(owner, |slot| {
         slot.pending_jump = None;
+        slot.pending_ref_jump = None;
+        slot.pending_refine_item = None;
     });
 }
 
@@ -2331,69 +2386,87 @@ pub(crate) fn build_reading_link_candidates(
     out
 }
 
-/// Find occurrences of `needle` inside `haystack` (case-insensitive, collapsing internal
-/// whitespace runs) on valid UTF-8 boundaries.
-fn find_whitespace_folded_ranges(haystack: &str, needle: &str) -> Vec<Range<usize>> {
-    let norm_needle: String = needle
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .flat_map(char::to_lowercase)
-        .collect();
-    if norm_needle.is_empty() || haystack.is_empty() {
-        return Vec::new();
-    }
-    // Build folded haystack collapsing whitespace runs to a single space while tracking original
-    // byte spans.
-    let mut folded = String::with_capacity(haystack.len());
-    let mut orig_starts: Vec<usize> = Vec::with_capacity(haystack.len());
-    let mut orig_ends: Vec<usize> = Vec::with_capacity(haystack.len());
-    let mut in_ws = false;
-    for (byte_idx, ch) in haystack.char_indices() {
-        let ch_end = byte_idx + ch.len_utf8();
-        if ch.is_whitespace() {
-            if !in_ws {
-                folded.push(' ');
-                orig_starts.push(byte_idx);
-                orig_ends.push(ch_end);
-                in_ws = true;
-            } else if let Some(last_end) = orig_ends.last_mut() {
-                *last_end = ch_end;
-            }
-        } else {
-            in_ws = false;
-            for lc in ch.to_lowercase() {
-                let mut buf = [0u8; 4];
-                let s = lc.encode_utf8(&mut buf);
-                for b in s.as_bytes() {
-                    folded.push(*b as char);
+/// Pre-folded paragraph buffer collapsing whitespace runs to single ASCII spaces and lowercasing
+/// Unicode characters, while mapping each folded byte back to its original UTF-8 byte span.
+struct WhitespaceFoldedText {
+    folded: String,
+    orig_starts: Vec<usize>,
+    orig_ends: Vec<usize>,
+}
+
+impl WhitespaceFoldedText {
+    fn new(haystack: &str) -> Self {
+        let mut folded = String::with_capacity(haystack.len());
+        let mut orig_starts: Vec<usize> = Vec::with_capacity(haystack.len());
+        let mut orig_ends: Vec<usize> = Vec::with_capacity(haystack.len());
+        let mut in_ws = false;
+        for (byte_idx, ch) in haystack.char_indices() {
+            let ch_end = byte_idx + ch.len_utf8();
+            if ch.is_whitespace() {
+                if !in_ws {
+                    folded.push(' ');
                     orig_starts.push(byte_idx);
                     orig_ends.push(ch_end);
+                    in_ws = true;
+                } else if let Some(last_end) = orig_ends.last_mut() {
+                    *last_end = ch_end;
+                }
+            } else {
+                in_ws = false;
+                for lc in ch.to_lowercase() {
+                    let mut buf = [0u8; 4];
+                    let encoded = lc.encode_utf8(&mut buf);
+                    folded.push_str(encoded);
+                    for _ in 0..encoded.len() {
+                        orig_starts.push(byte_idx);
+                        orig_ends.push(ch_end);
+                    }
                 }
             }
         }
-    }
-    let mut out = Vec::new();
-    let mut offset = 0usize;
-    let n_len = norm_needle.len();
-    while offset + n_len <= folded.len() {
-        let Some(rel) = folded[offset..].find(&norm_needle) else {
-            break;
-        };
-        let f_start = offset + rel;
-        let f_end = f_start + n_len;
-        if let (Some(&s), Some(&e)) = (orig_starts.get(f_start), orig_ends.get(f_end - 1))
-            && s < e
-            && e <= haystack.len()
-            && haystack.is_char_boundary(s)
-            && haystack.is_char_boundary(e)
-        {
-            out.push(s..e);
+        Self {
+            folded,
+            orig_starts,
+            orig_ends,
         }
-        offset = f_end;
     }
-    out
+
+    fn find_ranges(&self, haystack: &str, needle: &str) -> Vec<Range<usize>> {
+        let norm_needle: String = needle
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect();
+        if norm_needle.is_empty() || self.folded.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        let n_len = norm_needle.len();
+        while offset + n_len <= self.folded.len() {
+            let Some(rel) = self.folded[offset..].find(&norm_needle) else {
+                break;
+            };
+            let f_start = offset + rel;
+            let f_end = f_start + n_len;
+            if let (Some(&s), Some(&e)) =
+                (self.orig_starts.get(f_start), self.orig_ends.get(f_end - 1))
+                && s < e
+                && e <= haystack.len()
+                && haystack.is_char_boundary(s)
+                && haystack.is_char_boundary(e)
+            {
+                out.push(s..e);
+            }
+            offset = f_end.max(offset + 1);
+            while offset < self.folded.len() && !self.folded.is_char_boundary(offset) {
+                offset += 1;
+            }
+        }
+        out
+    }
 }
 
 fn is_crossref_keyword(word: &str) -> bool {
@@ -2572,11 +2645,25 @@ fn find_inline_pdf_link_spans(
     if text.is_empty() || candidates_by_page.is_empty() {
         return Vec::new();
     }
+    let pages_to_check = [
+        Some(page_index),
+        (page_index + 1 < candidates_by_page.len()).then_some(page_index + 1),
+    ];
+    let has_any_candidate = pages_to_check.iter().any(|opt_page| {
+        opt_page
+            .and_then(|p| candidates_by_page.get(p))
+            .is_some_and(|cands| !cands.is_empty())
+    });
+    if !has_any_candidate {
+        return Vec::new();
+    }
+
+    // Build the whitespace-folded paragraph buffer once for all link candidates on this block.
+    let ws_folded = WhitespaceFoldedText::new(text);
     let mut out: Vec<(Range<usize>, InlineClickTarget)> = Vec::new();
     let mut used: Vec<Range<usize>> = claimed.to_vec();
 
     // Check current page and next page (in case this paragraph was stitched across a page break).
-    let pages_to_check = [Some(page_index), (page_index + 1 < candidates_by_page.len()).then_some(page_index + 1)];
     for opt_page in pages_to_check {
         let Some(src_page) = opt_page else {
             continue;
@@ -2605,7 +2692,7 @@ fn find_inline_pdf_link_spans(
             let mut best: Option<(usize, Range<usize>)> = None;
 
             for needle in needles {
-                for r in find_whitespace_folded_ranges(text, needle) {
+                for r in ws_folded.find_ranges(text, needle) {
                     if !token_boundary_ok(text, &r) {
                         continue;
                     }
@@ -2663,6 +2750,7 @@ fn find_inline_pdf_link_spans(
 struct InlineSpanLayout {
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     click_targets: Vec<(Range<usize>, InlineClickTarget)>,
+    rtl: bool,
 }
 
 pub(crate) fn canonical_figure_key(label: &str) -> Option<String> {
@@ -2709,59 +2797,73 @@ fn figure_asset_key(asset: &ReadingFigureAsset) -> String {
     format!("{kind} {}", asset.number)
 }
 
-/// Unicode-safe case-insensitive substring matcher returning strictly non-overlapping byte ranges
-/// on valid UTF-8 char boundaries in `text`.
-fn find_case_insensitive_ranges(text: &str, raw_query: &str) -> Vec<Range<usize>> {
-    let query_lower: String = raw_query.trim().chars().flat_map(char::to_lowercase).collect();
-    if query_lower.is_empty() || text.is_empty() {
-        return Vec::new();
-    }
+/// Pre-folded Unicode-safe case-insensitive paragraph buffer reused across all annotations and
+/// search queries for a single block.
+struct CaseFoldedText {
+    folded: String,
+    orig_starts: Vec<usize>,
+    orig_ends: Vec<usize>,
+}
 
-    // Map each byte in `folded` back to `(orig_start, orig_end)` in `text`.
-    let mut folded = String::with_capacity(text.len());
-    let mut orig_starts: Vec<usize> = Vec::with_capacity(text.len());
-    let mut orig_ends: Vec<usize> = Vec::with_capacity(text.len());
+impl CaseFoldedText {
+    fn new(text: &str) -> Self {
+        let mut folded = String::with_capacity(text.len());
+        let mut orig_starts: Vec<usize> = Vec::with_capacity(text.len());
+        let mut orig_ends: Vec<usize> = Vec::with_capacity(text.len());
 
-    for (orig_start, ch) in text.char_indices() {
-        let orig_end = orig_start + ch.len_utf8();
-        for lower_ch in ch.to_lowercase() {
-            let mut buf = [0u8; 4];
-            let encoded = lower_ch.encode_utf8(&mut buf);
-            folded.push_str(encoded);
-            for _ in 0..encoded.len() {
-                orig_starts.push(orig_start);
-                orig_ends.push(orig_end);
-            }
-        }
-    }
-
-    let mut ranges = Vec::new();
-    let mut search_from = 0usize;
-    while search_from < folded.len() {
-        let Some(rel) = folded[search_from..].find(&query_lower) else {
-            break;
-        };
-        let f_start = search_from + rel;
-        let f_end = f_start + query_lower.len();
-        if f_end > 0 && f_end <= orig_ends.len() {
-            let o_start = orig_starts[f_start];
-            let o_end = orig_ends[f_end - 1];
-            if o_start < o_end
-                && o_end <= text.len()
-                && text.is_char_boundary(o_start)
-                && text.is_char_boundary(o_end)
-            {
-                if ranges.last().is_none_or(|prev: &Range<usize>| prev.end <= o_start) {
-                    ranges.push(o_start..o_end);
+        for (orig_start, ch) in text.char_indices() {
+            let orig_end = orig_start + ch.len_utf8();
+            for lower_ch in ch.to_lowercase() {
+                let mut buf = [0u8; 4];
+                let encoded = lower_ch.encode_utf8(&mut buf);
+                folded.push_str(encoded);
+                for _ in 0..encoded.len() {
+                    orig_starts.push(orig_start);
+                    orig_ends.push(orig_end);
                 }
             }
         }
-        search_from = f_end.max(search_from + 1);
-        while search_from < folded.len() && !folded.is_char_boundary(search_from) {
-            search_from += 1;
+        Self {
+            folded,
+            orig_starts,
+            orig_ends,
         }
     }
-    ranges
+
+    fn find_ranges(&self, orig_text: &str, raw_query: &str) -> Vec<Range<usize>> {
+        let query_lower: String = raw_query.trim().chars().flat_map(char::to_lowercase).collect();
+        if query_lower.is_empty() || self.folded.is_empty() {
+            return Vec::new();
+        }
+        let mut ranges = Vec::new();
+        let mut search_from = 0usize;
+        while search_from < self.folded.len() {
+            let Some(rel) = self.folded[search_from..].find(&query_lower) else {
+                break;
+            };
+            let f_start = search_from + rel;
+            let f_end = f_start + query_lower.len();
+            if f_end > 0 && f_end <= self.orig_ends.len() {
+                let o_start = self.orig_starts[f_start];
+                let o_end = self.orig_ends[f_end - 1];
+                if o_start < o_end
+                    && o_end <= orig_text.len()
+                    && orig_text.is_char_boundary(o_start)
+                    && orig_text.is_char_boundary(o_end)
+                    && ranges
+                        .last()
+                        .is_none_or(|prev: &Range<usize>| prev.end <= o_start)
+                {
+                    ranges.push(o_start..o_end);
+                }
+            }
+            search_from = f_end.max(search_from + 1);
+            while search_from < self.folded.len() && !self.folded.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+        }
+        ranges
+    }
 }
 
 fn find_inline_numeric_citation_spans(text: &str) -> Vec<(Range<usize>, usize)> {
@@ -2990,6 +3092,7 @@ fn find_inline_figure_mention_spans(
     out
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_inline_text_spans(
     text: &str,
@@ -3004,10 +3107,43 @@ fn build_inline_text_spans(
     fallback_ann_color: Hsla,
     appearance: PageAppearance,
 ) -> InlineSpanLayout {
+    build_inline_text_spans_iter(
+        text,
+        page_index,
+        find_query,
+        annotations
+            .iter()
+            .filter(|ann| ann.page_index == page_index || ann.page_index == page_index + 1),
+        figure_page_lookup,
+        ref_lookup,
+        link_candidates,
+        cite_color,
+        fig_color,
+        fallback_ann_color,
+        appearance,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_inline_text_spans_iter<'a>(
+    text: &str,
+    page_index: usize,
+    find_query: &str,
+    page_annotations: impl Iterator<Item = &'a ReaderAnnotation>,
+    figure_page_lookup: &HashMap<String, usize>,
+    ref_lookup: &[(usize, String)],
+    link_candidates: &[Vec<ReadingLinkCandidate>],
+    cite_color: Hsla,
+    fig_color: Hsla,
+    fallback_ann_color: Hsla,
+    appearance: PageAppearance,
+) -> InlineSpanLayout {
+    let rtl = is_rtl(text);
     if text.is_empty() {
         return InlineSpanLayout {
             highlights: Vec::new(),
             click_targets: Vec::new(),
+            rtl,
         };
     }
 
@@ -3053,29 +3189,41 @@ fn build_inline_text_spans(
         }
     }
 
-    // 2. Collect matching user annotations (`annotations` whose `text` appears in this paragraph).
+    // 2. Collect matching user annotations on `page_index` or `page_index + 1` (for cross-page
+    //    stitched paragraphs) reusing a single lazily constructed case-folded paragraph buffer.
+    let mut case_folded: Option<CaseFoldedText> = None;
     let mut ann_spans: Vec<(Range<usize>, Hsla, bool)> = Vec::new();
-    for ann in annotations {
+    for ann in page_annotations {
+        if ann.page_index != page_index && ann.page_index != page_index + 1 {
+            continue;
+        }
         let Some(selected) = ann.text.as_deref().map(str::trim) else {
             continue;
         };
         if selected.len() < 3 {
             continue;
         }
+        let folded = case_folded.get_or_insert_with(|| CaseFoldedText::new(text));
         let color = parse_hex_color(&ann.color).unwrap_or(fallback_ann_color);
         let is_underline = ann.annotation_type.eq_ignore_ascii_case("underline");
-        for r in find_case_insensitive_ranges(text, selected) {
+        for r in folded.find_ranges(text, selected) {
             ann_spans.push((r, color, is_underline));
         }
     }
 
-    // 3. Collect active search match ranges.
-    let search_spans = find_case_insensitive_ranges(text, find_query);
+    // 3. Collect active search match ranges using the same case-folded buffer.
+    let search_spans = if find_query.trim().is_empty() {
+        Vec::new()
+    } else {
+        let folded = case_folded.get_or_insert_with(|| CaseFoldedText::new(text));
+        folded.find_ranges(text, find_query)
+    };
 
     if click_targets.is_empty() && ann_spans.is_empty() && search_spans.is_empty() {
         return InlineSpanLayout {
             highlights: Vec::new(),
             click_targets,
+            rtl,
         };
     }
 
@@ -3204,6 +3352,7 @@ fn build_inline_text_spans(
     InlineSpanLayout {
         highlights,
         click_targets,
+        rtl,
     }
 }
 
@@ -3217,52 +3366,34 @@ fn format_bidi_display(text: &str) -> (String, bool) {
     (display, rtl)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_rich_inline_text(
+fn render_rich_inline_text_from_layout(
     element_id: String,
-    text: String,
-    page_index: usize,
-    find_query: &str,
-    annotations: &[ReaderAnnotation],
-    figure_page_lookup: &HashMap<String, usize>,
-    ref_lookup: &[(usize, String)],
-    link_candidates: &[Vec<ReadingLinkCandidate>],
-    cite_color: Hsla,
-    fig_color: Hsla,
-    fallback_ann_color: Hsla,
-    appearance: PageAppearance,
+    span_slot: usize,
+    text: &str,
+    layout: &InlineSpanLayout,
+    active_hover_slot: &Rc<Cell<Option<usize>>>,
     dispatch: &Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
 ) -> Div {
-    let rtl = is_rtl(&text);
-    let layout = build_inline_text_spans(
-        &text,
-        page_index,
-        find_query,
-        annotations,
-        figure_page_lookup,
-        ref_lookup,
-        link_candidates,
-        cite_color,
-        fig_color,
-        fallback_ann_color,
-        appearance,
-    );
+    let rtl = layout.rtl;
 
     if !layout.click_targets.is_empty() {
-        let hover_text = text.clone();
+        let owned_text = text.to_owned();
+        let hover_text = owned_text.clone();
         // Preserve `text` verbatim so InteractiveText clickable byte ranges stay 100% exact;
         // right-align the container when the paragraph is RTL.
         let styled = if layout.highlights.is_empty() {
-            StyledText::new(text)
+            StyledText::new(owned_text)
         } else {
-            StyledText::new(text).with_highlights(layout.highlights)
+            StyledText::new(owned_text).with_highlights(layout.highlights.clone())
         };
-        let ranges: Vec<Range<usize>> = layout.click_targets.iter().map(|(r, _)| r.clone()).collect();
+        let ranges: Vec<Range<usize>> =
+            layout.click_targets.iter().map(|(r, _)| r.clone()).collect();
         let targets: Vec<InlineClickTarget> =
-            layout.click_targets.into_iter().map(|(_, t)| t).collect();
+            layout.click_targets.iter().map(|(_, t)| t.clone()).collect();
         let hover_ranges = ranges.clone();
         let hover_targets = targets.clone();
         let hover_cb = Rc::clone(dispatch);
+        let hover_guard = Rc::clone(active_hover_slot);
         let cb = Rc::clone(dispatch);
         div().when(rtl, |d| d.text_right()).child(
             InteractiveText::new(SharedString::from(element_id), styled)
@@ -3274,6 +3405,7 @@ fn render_rich_inline_text(
                     let y = f32::from(ev.position.y);
                     match hit {
                         Some((h, InlineClickTarget::Citation(first))) => {
+                            hover_guard.set(Some(span_slot));
                             let raw = hover_text
                                 .get(hover_ranges[h].clone())
                                 .unwrap_or_default()
@@ -3294,6 +3426,7 @@ fn render_rich_inline_text(
                             );
                         }
                         Some((_, InlineClickTarget::FigureMention { label, page_index })) => {
+                            hover_guard.set(Some(span_slot));
                             hover_cb(
                                 ReadingViewAction::HoverFigure {
                                     label: label.clone(),
@@ -3314,6 +3447,7 @@ fn render_rich_inline_text(
                                 target_y,
                             },
                         )) => {
+                            hover_guard.set(Some(span_slot));
                             hover_cb(
                                 ReadingViewAction::HoverInternalLink {
                                     source_page: *source_page,
@@ -3335,6 +3469,7 @@ fn render_rich_inline_text(
                                 url,
                             },
                         )) => {
+                            hover_guard.set(Some(span_slot));
                             hover_cb(
                                 ReadingViewAction::HoverExternalLink {
                                     source_page: *source_page,
@@ -3347,7 +3482,12 @@ fn render_rich_inline_text(
                                 cx,
                             );
                         }
-                        None => hover_cb(ReadingViewAction::HoverEnd, window, cx),
+                        None => {
+                            if hover_guard.get() == Some(span_slot) {
+                                hover_guard.set(None);
+                                hover_cb(ReadingViewAction::HoverEnd, window, cx);
+                            }
+                        }
                     }
                 })
                 .on_click(
@@ -3408,12 +3548,12 @@ fn render_rich_inline_text(
     } else if !layout.highlights.is_empty() {
         div()
             .when(rtl, |d| d.text_right())
-            .child(StyledText::new(text).with_highlights(layout.highlights))
+            .child(StyledText::new(text.to_owned()).with_highlights(layout.highlights.clone()))
     } else {
         let display = if rtl {
-            bidi_isolate(&text, Dir::Rtl)
+            bidi_isolate(text, Dir::Rtl)
         } else {
-            text
+            text.to_owned()
         };
         div().when(rtl, |d| d.text_right()).child(display)
     }
@@ -3720,42 +3860,457 @@ fn figure_inline_display_size(image: &RenderImage, col_max_width: f32) -> (f32, 
     (w.round().max(1.0), h.round().max(1.0))
 }
 
-/// Render the continuous full-width Quiet Paper scholarly Reading View with sticky typography bar,
-/// multi-column reflowed prose, true inline clickable citations & figure/table mentions,
-/// inline cropped figures, publication-grade tables, search highlights, and annotation highlights.
-#[allow(clippy::too_many_arguments)]
-pub fn render_reading_view(
+const READING_OVERSCAN_ABOVE: f32 = 600.0;
+const READING_OVERSCAN_BELOW: f32 = 800.0;
+const READING_FALLBACK_WINDOW_H: f32 = 2400.0;
+const READING_SMALL_DOC_ITEM_LIMIT: usize = 40;
+
+fn hsla_bits(c: Hsla) -> [u32; 4] {
+    [c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()]
+}
+
+fn fingerprint_page_links(page_links: &[Vec<PdfLinkHit>]) -> u64 {
+    let mut h = DefaultHasher::new();
+    page_links.len().hash(&mut h);
+    for links in page_links {
+        links.len().hash(&mut h);
+        for hit in links {
+            hit.page_index.hash(&mut h);
+            hit.target_page.hash(&mut h);
+            hit.target_y.map(f32::to_bits).hash(&mut h);
+            hit.target_url.hash(&mut h);
+            hit.rect.x.to_bits().hash(&mut h);
+            hit.rect.y.to_bits().hash(&mut h);
+            hit.rect.w.to_bits().hash(&mut h);
+            hit.rect.h.to_bits().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn fingerprint_figures(figures: &[ReadingFigureAsset]) -> (usize, usize, u64) {
+    let mut h = DefaultHasher::new();
+    let mut loaded_count = 0usize;
+    figures.len().hash(&mut h);
+    for asset in figures {
+        asset.label.hash(&mut h);
+        asset.kind.hash(&mut h);
+        asset.number.hash(&mut h);
+        asset.page_index.hash(&mut h);
+        asset.caption.hash(&mut h);
+        let img_ptr = asset
+            .image
+            .as_ref()
+            .map_or(0usize, |img| {
+                loaded_count += 1;
+                Arc::as_ptr(img) as usize
+            });
+        img_ptr.hash(&mut h);
+    }
+    (figures.len(), loaded_count, h.finish())
+}
+
+fn fingerprint_annotations(annotations: &[ReaderAnnotation]) -> (usize, u64) {
+    let mut h = DefaultHasher::new();
+    annotations.len().hash(&mut h);
+    for ann in annotations {
+        ann.id.hash(&mut h);
+        ann.annotation_type.hash(&mut h);
+        ann.page_index.hash(&mut h);
+        ann.color.hash(&mut h);
+        ann.text.hash(&mut h);
+    }
+    (annotations.len(), h.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TierAKey {
+    doc_ptr: usize,
+    doc_pages_len: usize,
+    doc_words_total: usize,
+    title: String,
+    page_links_len: usize,
+    page_links_fingerprint: u64,
+    figures_count: usize,
+    figures_loaded_count: usize,
+    figures_fingerprint: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TierBKey {
+    tier_a_gen: u64,
+    annotations_len: usize,
+    annotations_fingerprint: u64,
+    find_query: String,
+    appearance: PageAppearance,
+    accent_bits: [u32; 4],
+    fig_teal_bits: [u32; 4],
+    fallback_ann_bits: [u32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LayoutKey {
+    tier_a_gen: u64,
+    font_family: String,
+    font_size_bits: u32,
+    col_max_width_bits: u32,
+    full_width: bool,
+    pane_width_bucket: u32,
+    theme_scale_bits: u32,
+}
+
+#[derive(Debug, Clone)]
+enum CachedReadingItem {
+    TitleHeader {
+        meta_text: String,
+        display_title: String,
+        title_rtl: bool,
+    },
+    EmptyNotice,
+    Heading {
+        level: u8,
+        display_text: String,
+        rtl: bool,
+        is_references: bool,
+    },
+    Paragraph {
+        item_idx: usize,
+        text: String,
+        span_slot: usize,
+    },
+    Figure {
+        item_idx: usize,
+        page_index: usize,
+        label: String,
+        caption: String,
+        image: Option<Arc<RenderImage>>,
+        caption_span_slot: Option<usize>,
+    },
+    Table {
+        item_idx: usize,
+        page_index: usize,
+        label: Option<String>,
+        display_caption: Option<(String, bool)>,
+        headers: Vec<(String, bool)>,
+        rows: Vec<Vec<(String, bool)>>,
+        fallback_image: Option<Arc<RenderImage>>,
+    },
+    SynthesizedReferencesHeader,
+    ReferenceItem {
+        item_idx: usize,
+        page_index: usize,
+        ref_index: usize,
+        text: String,
+        span_slot: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SpanSourceKind {
+    Paragraph,
+    FigureCaption,
+    Reference,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpanSourceRef {
+    item_vec_idx: usize,
+    page_index: usize,
+    kind: SpanSourceKind,
+}
+
+#[derive(Debug, Clone)]
+struct ReadingDocModel {
+    items: Vec<CachedReadingItem>,
+    span_sources: Vec<SpanSourceRef>,
+    link_candidates: Vec<Vec<ReadingLinkCandidate>>,
+    figure_page_lookup: HashMap<String, usize>,
+    ref_lookup: Vec<(usize, String)>,
+    anchors: Vec<ReadingBlockAnchor>,
+    block_texts: Vec<String>,
+    ref_index_to_item_idx: HashMap<usize, usize>,
+}
+
+#[derive(Debug, Default)]
+struct ReadingHeightStore {
+    layout_gen: u64,
+    item_heights: Vec<f32>,
+    measured: Vec<bool>,
+    notes_height: f32,
+    notes_measured_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VisibleSlice {
+    start: usize,
+    end: usize,
+    top_spacer: f32,
+    bottom_spacer: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    total_height: f32,
+}
+
+/// Two-tier persistent cache for Reading View (`Tier A`: reflowed document model, anchors, and
+/// figure/link lookups; `Tier B`: inline highlight & click-target spans; plus measured item
+/// heights for viewport virtualization).
+pub struct ReadingViewCache {
+    tier_a_key: Option<TierAKey>,
+    tier_a: Option<ReadingDocModel>,
+    tier_a_gen: u64,
+    tier_b_key: Option<TierBKey>,
+    tier_b_spans: Vec<InlineSpanLayout>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    tier_b_gen: u64,
+    layout_key: Option<LayoutKey>,
+    layout_gen: u64,
+    heights: Rc<RefCell<ReadingHeightStore>>,
+    synced_nav: Option<(usize, u64, u64)>,
+    active_hover_slot: Rc<Cell<Option<usize>>>,
+}
+
+impl Default for ReadingViewCache {
+    fn default() -> Self {
+        Self {
+            tier_a_key: None,
+            tier_a: None,
+            tier_a_gen: 0,
+            tier_b_key: None,
+            tier_b_spans: Vec::new(),
+            tier_b_gen: 0,
+            layout_key: None,
+            layout_gen: 0,
+            heights: Rc::new(RefCell::new(ReadingHeightStore::default())),
+            synced_nav: None,
+            active_hover_slot: Rc::new(Cell::new(None)),
+        }
+    }
+}
+
+fn item_gap_below(items: &[CachedReadingItem], idx: usize) -> f32 {
+    if idx + 1 >= items.len() {
+        return 0.0;
+    }
+    match (&items[idx], &items[idx + 1]) {
+        (CachedReadingItem::SynthesizedReferencesHeader, _) => 10.0,
+        (
+            CachedReadingItem::ReferenceItem { .. },
+            CachedReadingItem::ReferenceItem { .. },
+        ) => 10.0,
+        _ => 18.0,
+    }
+}
+
+fn compute_child_tops(heights: &[f32]) -> Vec<f32> {
+    let mut tops = Vec::with_capacity(heights.len());
+    let mut y = ARTICLE_PAD_TOP;
+    for &h in heights {
+        tops.push(y);
+        y += h;
+    }
+    tops
+}
+
+fn compute_visible_slice(
+    heights: &[f32],
+    scroll_y: f32,
+    viewport_h: f32,
+    overscan_above: f32,
+    overscan_below: f32,
+) -> VisibleSlice {
+    if heights.is_empty() {
+        return VisibleSlice {
+            start: 0,
+            end: 0,
+            top_spacer: 0.0,
+            bottom_spacer: 0.0,
+            total_height: 0.0,
+        };
+    }
+
+    let total_height: f32 = heights.iter().copied().sum();
+    if viewport_h <= 1.0 && heights.len() <= READING_SMALL_DOC_ITEM_LIMIT {
+        return VisibleSlice {
+            start: 0,
+            end: heights.len(),
+            top_spacer: 0.0,
+            bottom_spacer: 0.0,
+            total_height,
+        };
+    }
+
+    let clamped_scroll = if scroll_y.is_finite() {
+        scroll_y.max(0.0)
+    } else {
+        0.0
+    };
+    let effective_vp_h = if viewport_h <= 1.0 {
+        READING_FALLBACK_WINDOW_H
+    } else {
+        viewport_h
+    };
+    let win_top = (clamped_scroll - overscan_above).max(0.0);
+    let win_bot = clamped_scroll + effective_vp_h + overscan_below;
+
+    let mut y = ARTICLE_PAD_TOP;
+    let mut start = heights.len() - 1;
+    let mut top_spacer = 0.0f32;
+    let mut found_start = false;
+    for (i, &h) in heights.iter().enumerate() {
+        let next_y = y + h;
+        if next_y > win_top {
+            start = i;
+            top_spacer = (y - ARTICLE_PAD_TOP).max(0.0);
+            found_start = true;
+            break;
+        }
+        y = next_y;
+    }
+    if !found_start {
+        top_spacer = heights[..start].iter().copied().sum();
+    }
+
+    let mut end = start + 1;
+    let mut cur_y = ARTICLE_PAD_TOP + top_spacer + heights[start];
+    while end < heights.len() && cur_y < win_bot {
+        cur_y += heights[end];
+        end += 1;
+    }
+
+    let bottom_spacer: f32 = heights[end..].iter().copied().sum();
+    VisibleSlice {
+        start,
+        end,
+        top_spacer,
+        bottom_spacer,
+        total_height,
+    }
+}
+
+fn estimate_wrapped_lines(text: &str, avail_w: f32, font_size: f32) -> f32 {
+    let char_w = (font_size * 0.50).max(4.0);
+    let chars_per_line = (avail_w / char_w).max(12.0);
+    let mut lines = 0.0f32;
+    for seg in text.split('\n') {
+        let count = seg.chars().count().max(1) as f32;
+        lines += (count / chars_per_line).ceil().max(1.0);
+    }
+    lines.max(1.0)
+}
+
+fn estimate_item_height(
+    item: &CachedReadingItem,
+    gap_below: f32,
+    effective_text_w: f32,
+    col_max_width: f32,
+    font_size: f32,
+    line_height: f32,
+    theme_scale: f32,
+) -> f32 {
+    let base = match item {
+        CachedReadingItem::TitleHeader { display_title, .. } => {
+            let title_sz = (font_size * 1.65).clamp(24.0, 34.0);
+            let title_lh = (title_sz * 1.28).round();
+            let title_lines = estimate_wrapped_lines(display_title, effective_text_w, title_sz);
+            (11.0 * theme_scale * 1.4).round() + 8.0 + title_lines * title_lh + 21.0
+        }
+        CachedReadingItem::EmptyNotice => 48.0 + 2.0 * line_height,
+        CachedReadingItem::Heading {
+            level,
+            display_text,
+            is_references,
+            ..
+        } => {
+            if *is_references {
+                let h_sz = font_size + 4.5;
+                let h_lh = (h_sz * 1.3).round();
+                21.0 + estimate_wrapped_lines(display_text, effective_text_w, h_sz) * h_lh
+            } else {
+                let (size_delta, top_pad) = match level {
+                    1 => (5.0, 14.0),
+                    2 => (2.5, 10.0),
+                    _ => (1.0, 6.0),
+                };
+                let h_sz = font_size + size_delta;
+                let h_lh = (h_sz * 1.34).round();
+                top_pad + estimate_wrapped_lines(display_text, effective_text_w, h_sz) * h_lh
+            }
+        }
+        CachedReadingItem::Paragraph { text, .. } => {
+            estimate_wrapped_lines(text, effective_text_w, font_size) * line_height
+        }
+        CachedReadingItem::Figure { caption, image, .. } => {
+            let mut h = 12.0; // my(6.)
+            if let Some(img) = image {
+                let (_, disp_h) = figure_inline_display_size(img, col_max_width);
+                h += disp_h + 26.0 + 10.0 + 22.0;
+            } else {
+                h += 30.0 + 22.0;
+            }
+            if !caption.trim().is_empty() {
+                let cap_sz = (font_size - 2.0).max(12.5);
+                let cap_lh = (cap_sz * 1.55).round();
+                h += 4.0 + estimate_wrapped_lines(caption.trim(), effective_text_w, cap_sz) * cap_lh;
+            }
+            h
+        }
+        CachedReadingItem::Table {
+            display_caption,
+            headers,
+            rows,
+            fallback_image,
+            ..
+        } => {
+            let mut h = 16.0 + 24.0 + 8.0; // my(8.) + header bar + gap
+            if let Some((cap, _)) = display_caption {
+                let cap_sz = (font_size - 2.0).max(12.5);
+                let cap_lh = (cap_sz * 1.5).round();
+                h += 3.0 + estimate_wrapped_lines(cap, effective_text_w, cap_sz) * cap_lh;
+            }
+            if headers.len() >= 2 && !rows.is_empty() {
+                let cell_sz = (font_size - 3.0).max(12.0);
+                let cell_lh = (cell_sz * 1.42).round();
+                let col_w = ((effective_text_w
+                    - 24.0
+                    - 12.0 * (headers.len().saturating_sub(1) as f32))
+                    / headers.len() as f32)
+                    .max(48.0);
+                let head_lines = headers
+                    .iter()
+                    .map(|(s, _)| estimate_wrapped_lines(s, col_w, cell_sz))
+                    .fold(1.0f32, f32::max);
+                h += 3.0 + 17.0 + head_lines * cell_lh;
+                for row in rows {
+                    let row_lines = row
+                        .iter()
+                        .map(|(s, _)| estimate_wrapped_lines(s, col_w, cell_sz))
+                        .fold(1.0f32, f32::max);
+                    h += 15.0 + row_lines * cell_lh;
+                }
+            } else if let Some(img) = fallback_image {
+                let (_, disp_h) = figure_inline_display_size(img, col_max_width);
+                h += disp_h + 26.0;
+            }
+            h
+        }
+        CachedReadingItem::SynthesizedReferencesHeader => {
+            21.0 + ((font_size + 3.5) * 1.3).round()
+        }
+        CachedReadingItem::ReferenceItem { text, .. } => {
+            let ref_sz = (font_size - 2.5).max(12.5);
+            let ref_lh = (ref_sz * 1.54).round();
+            let ref_w = (effective_text_w - 110.0).max(160.0);
+            (estimate_wrapped_lines(text, ref_w, ref_sz) * ref_lh).max(24.0)
+        }
+    };
+    (base + gap_below).max(12.0)
+}
+
+fn build_reading_doc_model(
     title: &str,
     doc: Option<&PdfDocumentData>,
-    annotations: &[ReaderAnnotation],
     figures: &[ReadingFigureAsset],
     page_links: &[Vec<PdfLinkHit>],
-    find_query: &str,
-    appearance: PageAppearance,
-    current_page: usize,
-    options: &ReadingViewOptions,
-    theme: &ThemeTokens,
-    scroll_handle: &ScrollHandle,
-    overlay: ReadingOverlay<'_>,
-    on_action: impl Fn(ReadingViewAction, &mut Window, &mut App) + 'static,
-) -> Div {
-    let dispatch: Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)> = Rc::new(on_action);
-
-    let palette = ReadingPalette::build(appearance, theme);
-    let paper_bg = palette.paper_bg;
-    let ink = palette.ink;
-    let muted_ink = palette.muted_ink;
-    let rule_color = palette.rule_color;
-    let strong_rule_color = palette.strong_rule_color;
-    let hover_bg = palette.hover_bg;
-    let figure_frame_bg = palette.figure_frame_bg;
-    let table_header_bg = palette.table_header_bg;
-    let table_alt_bg = palette.table_alt_bg;
-    let accent = palette.accent;
-    let cite_bg = palette.cite_bg;
-    let cite_hover_bg = palette.cite_hover_bg;
-    let fig_teal = palette.fig_teal;
-
+) -> ReadingDocModel {
     let blocks = doc.map(build_structured_blocks).unwrap_or_default();
     let link_candidates = doc
         .map(|d| build_reading_link_candidates(d, page_links))
@@ -3798,6 +4353,588 @@ pub fn render_reading_view(
         }
     }
 
+    let meta_text = if has_two_col {
+        format!(
+            "Reading view · {} page{} · 2-column reflow",
+            page_count,
+            if page_count == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "Reading view · {} page{}",
+            page_count,
+            if page_count == 1 { "" } else { "s" }
+        )
+    };
+    let (display_title, title_rtl) = format_bidi_display(title);
+
+    let mut render_items = interleave_unmatched_figures(blocks, figures);
+
+    // Avoid duplicating the document title banner when page 1 starts with the same title lines.
+    let norm_title = normalize_outline_title(title);
+    if norm_title.len() >= 12 {
+        let mut skip_leading = 0usize;
+        for item in &render_items {
+            if let RenderItem::Block(ReflowBlock::Heading {
+                page_index: 0,
+                text,
+                ..
+            }) = item
+            {
+                let norm_h = normalize_outline_title(text);
+                if norm_h.len() >= 6 && norm_title.contains(&norm_h) {
+                    skip_leading += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if skip_leading > 0 {
+            render_items.drain(..skip_leading);
+        }
+    }
+
+    let mut items: Vec<CachedReadingItem> = Vec::with_capacity(render_items.len() + 2);
+    let mut span_sources: Vec<SpanSourceRef> = Vec::new();
+    let mut anchors: Vec<ReadingBlockAnchor> = Vec::with_capacity(render_items.len() + 2);
+    let mut block_texts: Vec<String> = Vec::with_capacity(render_items.len() + 2);
+    let mut ref_index_to_item_idx: HashMap<usize, usize> = HashMap::new();
+
+    items.push(CachedReadingItem::TitleHeader {
+        meta_text,
+        display_title,
+        title_rtl,
+    });
+    anchors.push(ReadingBlockAnchor {
+        child_index: 0,
+        page_index: 0,
+        heading: Some(title.to_owned()),
+    });
+    block_texts.push(norm_title);
+
+    if render_items.is_empty() {
+        items.push(CachedReadingItem::EmptyNotice);
+    } else {
+        let mut references_section_started = false;
+        let mut used_assets: HashSet<usize> = HashSet::new();
+
+        for (item_idx, item) in render_items.into_iter().enumerate() {
+            match item {
+                RenderItem::InjectedAsset(asset) => {
+                    let child_index = items.len();
+                    anchors.push(ReadingBlockAnchor {
+                        child_index,
+                        page_index: asset.page_index,
+                        heading: None,
+                    });
+                    block_texts.push(normalize_outline_title(&format!(
+                        "{} {}",
+                        asset.label, asset.caption
+                    )));
+                    let trimmed_caption = asset.caption.trim().to_owned();
+                    let caption_span_slot = if trimmed_caption.is_empty() {
+                        None
+                    } else {
+                        let slot = span_sources.len();
+                        span_sources.push(SpanSourceRef {
+                            item_vec_idx: child_index,
+                            page_index: asset.page_index,
+                            kind: SpanSourceKind::FigureCaption,
+                        });
+                        Some(slot)
+                    };
+                    items.push(CachedReadingItem::Figure {
+                        item_idx,
+                        page_index: asset.page_index,
+                        label: asset.label.clone(),
+                        caption: trimmed_caption,
+                        image: asset.image.clone(),
+                        caption_span_slot,
+                    });
+                }
+                RenderItem::Block(block) => match block {
+                    ReflowBlock::Heading {
+                        page_index,
+                        level,
+                        text,
+                    } => {
+                        let child_index = items.len();
+                        let is_refs = is_references_heading(&text);
+                        if is_refs {
+                            references_section_started = true;
+                        }
+                        anchors.push(ReadingBlockAnchor {
+                            child_index,
+                            page_index,
+                            heading: Some(text.clone()),
+                        });
+                        block_texts.push(normalize_outline_title(&text));
+                        let (display_text, rtl) = format_bidi_display(&text);
+                        items.push(CachedReadingItem::Heading {
+                            level,
+                            display_text,
+                            rtl,
+                            is_references: is_refs,
+                        });
+                    }
+                    ReflowBlock::Paragraph {
+                        page_index,
+                        text,
+                        inline_citations: _,
+                    } => {
+                        let child_index = items.len();
+                        anchors.push(ReadingBlockAnchor {
+                            child_index,
+                            page_index,
+                            heading: None,
+                        });
+                        block_texts.push(normalize_outline_title(&text));
+                        let span_slot = span_sources.len();
+                        span_sources.push(SpanSourceRef {
+                            item_vec_idx: child_index,
+                            page_index,
+                            kind: SpanSourceKind::Paragraph,
+                        });
+                        items.push(CachedReadingItem::Paragraph {
+                            item_idx,
+                            text,
+                            span_slot,
+                        });
+                    }
+                    ReflowBlock::FigureCallout {
+                        page_index,
+                        label,
+                        caption,
+                    } => {
+                        let child_index = items.len();
+                        anchors.push(ReadingBlockAnchor {
+                            child_index,
+                            page_index,
+                            heading: None,
+                        });
+                        block_texts.push(normalize_outline_title(&format!("{label} {caption}")));
+                        let kind = if label.to_ascii_lowercase().starts_with("table") {
+                            "table"
+                        } else {
+                            "figure"
+                        };
+                        let matched_img = match_figure_asset_index(
+                            Some(&label),
+                            Some(kind),
+                            page_index,
+                            figures,
+                            &used_assets,
+                        )
+                        .and_then(|idx| {
+                            used_assets.insert(idx);
+                            figures.get(idx)
+                        });
+                        let effective_caption = if caption.trim().is_empty() {
+                            matched_img
+                                .map(|a| a.caption.trim().to_owned())
+                                .unwrap_or_default()
+                        } else {
+                            caption.trim().to_owned()
+                        };
+                        let caption_span_slot = if effective_caption.is_empty() {
+                            None
+                        } else {
+                            let slot = span_sources.len();
+                            span_sources.push(SpanSourceRef {
+                                item_vec_idx: child_index,
+                                page_index,
+                                kind: SpanSourceKind::FigureCaption,
+                            });
+                            Some(slot)
+                        };
+                        items.push(CachedReadingItem::Figure {
+                            item_idx,
+                            page_index,
+                            label,
+                            caption: effective_caption,
+                            image: matched_img.and_then(|a| a.image.clone()),
+                            caption_span_slot,
+                        });
+                    }
+                    ReflowBlock::Table {
+                        page_index,
+                        label,
+                        caption,
+                        headers,
+                        rows,
+                    } => {
+                        let child_index = items.len();
+                        anchors.push(ReadingBlockAnchor {
+                            child_index,
+                            page_index,
+                            heading: None,
+                        });
+                        block_texts.push(normalize_outline_title(&format!(
+                            "{} {}",
+                            label.as_deref().unwrap_or(""),
+                            caption.as_deref().unwrap_or("")
+                        )));
+                        let matched_asset = match_figure_asset_index(
+                            label.as_deref(),
+                            Some("table"),
+                            page_index,
+                            figures,
+                            &used_assets,
+                        )
+                        .and_then(|idx| {
+                            used_assets.insert(idx);
+                            figures.get(idx)
+                        });
+                        let eff_label = label.or_else(|| matched_asset.map(|a| a.label.clone()));
+                        let eff_caption = caption
+                            .or_else(|| matched_asset.map(|a| a.caption.clone()))
+                            .filter(|c| !c.trim().is_empty());
+                        let display_caption = eff_caption
+                            .as_deref()
+                            .map(|c| format_bidi_display(c.trim()));
+                        let fmt_headers: Vec<(String, bool)> =
+                            headers.iter().map(|h| format_bidi_display(h)).collect();
+                        let fmt_rows: Vec<Vec<(String, bool)>> = rows
+                            .iter()
+                            .map(|r| {
+                                (0..headers.len())
+                                    .map(|c_idx| {
+                                        let cell = r.get(c_idx).map(String::as_str).unwrap_or("");
+                                        format_bidi_display(cell)
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        items.push(CachedReadingItem::Table {
+                            item_idx,
+                            page_index,
+                            label: eff_label,
+                            display_caption,
+                            headers: fmt_headers,
+                            rows: fmt_rows,
+                            fallback_image: matched_asset.and_then(|a| a.image.clone()),
+                        });
+                    }
+                    ReflowBlock::ReferenceListItem {
+                        page_index,
+                        index,
+                        text,
+                    } => {
+                        if !references_section_started {
+                            references_section_started = true;
+                            let hdr_idx = items.len();
+                            anchors.push(ReadingBlockAnchor {
+                                child_index: hdr_idx,
+                                page_index,
+                                heading: Some("References".to_owned()),
+                            });
+                            block_texts.push("references".to_owned());
+                            items.push(CachedReadingItem::SynthesizedReferencesHeader);
+                        }
+                        let child_index = items.len();
+                        ref_index_to_item_idx.entry(index).or_insert(child_index);
+                        anchors.push(ReadingBlockAnchor {
+                            child_index,
+                            page_index,
+                            heading: None,
+                        });
+                        block_texts.push(normalize_outline_title(&text));
+                        let span_slot = span_sources.len();
+                        span_sources.push(SpanSourceRef {
+                            item_vec_idx: child_index,
+                            page_index,
+                            kind: SpanSourceKind::Reference,
+                        });
+                        items.push(CachedReadingItem::ReferenceItem {
+                            item_idx,
+                            page_index,
+                            ref_index: index,
+                            text,
+                            span_slot,
+                        });
+                    }
+                },
+            }
+        }
+    }
+
+    ReadingDocModel {
+        items,
+        span_sources,
+        link_candidates,
+        figure_page_lookup,
+        ref_lookup,
+        anchors,
+        block_texts,
+        ref_index_to_item_idx,
+    }
+}
+
+impl ReadingViewCache {
+    fn ensure_tier_a(
+        &mut self,
+        title: &str,
+        doc: Option<&PdfDocumentData>,
+        figures: &[ReadingFigureAsset],
+        page_links: &[Vec<PdfLinkHit>],
+    ) {
+        let (doc_ptr, doc_pages_len, doc_words_total) = doc.map_or((0, 0, 0), |d| {
+            (
+                d as *const PdfDocumentData as usize,
+                d.page_words.len(),
+                d.page_words.iter().map(Vec::len).sum(),
+            )
+        });
+        let (figures_count, figures_loaded_count, figures_fingerprint) =
+            fingerprint_figures(figures);
+        let page_links_fingerprint = fingerprint_page_links(page_links);
+        let key = TierAKey {
+            doc_ptr,
+            doc_pages_len,
+            doc_words_total,
+            title: title.to_owned(),
+            page_links_len: page_links.len(),
+            page_links_fingerprint,
+            figures_count,
+            figures_loaded_count,
+            figures_fingerprint,
+        };
+        if self.tier_a_key.as_ref() == Some(&key) && self.tier_a.is_some() {
+            return;
+        }
+        self.tier_a = Some(build_reading_doc_model(title, doc, figures, page_links));
+        self.tier_a_key = Some(key);
+        self.tier_a_gen = self.tier_a_gen.wrapping_add(1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_tier_b(
+        &mut self,
+        annotations: &[ReaderAnnotation],
+        find_query: &str,
+        appearance: PageAppearance,
+        cite_color: Hsla,
+        fig_color: Hsla,
+        fallback_ann_color: Hsla,
+    ) {
+        let (annotations_len, annotations_fingerprint) = fingerprint_annotations(annotations);
+        let key = TierBKey {
+            tier_a_gen: self.tier_a_gen,
+            annotations_len,
+            annotations_fingerprint,
+            find_query: find_query.to_owned(),
+            appearance,
+            accent_bits: hsla_bits(cite_color),
+            fig_teal_bits: hsla_bits(fig_color),
+            fallback_ann_bits: hsla_bits(fallback_ann_color),
+        };
+        if self.tier_b_key.as_ref() == Some(&key) {
+            return;
+        }
+        let Some(model) = self.tier_a.as_ref() else {
+            self.tier_b_spans.clear();
+            self.tier_b_key = Some(key);
+            return;
+        };
+
+        // Pre-index annotations by page so each block only scans annotations on its page or the
+        // immediately following page (for cross-page stitched paragraphs).
+        let mut anns_by_page: HashMap<usize, Vec<&ReaderAnnotation>> = HashMap::new();
+        for ann in annotations {
+            if ann
+                .text
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| s.len() >= 3)
+            {
+                anns_by_page.entry(ann.page_index).or_default().push(ann);
+            }
+        }
+
+        let mut spans = Vec::with_capacity(model.span_sources.len());
+        for src in &model.span_sources {
+            let text = match (&model.items[src.item_vec_idx], src.kind) {
+                (CachedReadingItem::Paragraph { text, .. }, SpanSourceKind::Paragraph) => {
+                    text.as_str()
+                }
+                (CachedReadingItem::Figure { caption, .. }, SpanSourceKind::FigureCaption) => {
+                    caption.as_str()
+                }
+                (CachedReadingItem::ReferenceItem { text, .. }, SpanSourceKind::Reference) => {
+                    text.as_str()
+                }
+                _ => "",
+            };
+            let cur_page_anns = anns_by_page
+                .get(&src.page_index)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let next_page_anns = anns_by_page
+                .get(&(src.page_index + 1))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let layout = build_inline_text_spans_iter(
+                text,
+                src.page_index,
+                find_query,
+                cur_page_anns.iter().chain(next_page_anns.iter()).copied(),
+                &model.figure_page_lookup,
+                &model.ref_lookup,
+                &model.link_candidates,
+                cite_color,
+                fig_color,
+                fallback_ann_color,
+                appearance,
+            );
+            spans.push(layout);
+        }
+
+        self.tier_b_spans = spans;
+        self.tier_b_key = Some(key);
+        self.tier_b_gen = self.tier_b_gen.wrapping_add(1);
+    }
+
+    fn ensure_layout(
+        &mut self,
+        options: &ReadingViewOptions,
+        pane_width: f32,
+        theme_scale: f32,
+    ) {
+        let font_size = options.clamped_font_size();
+        let col_max_width = options.clamped_max_width();
+        let full_width = options.is_full_width();
+        let effective_text_w = if full_width {
+            (pane_width - 96.0).max(240.0)
+        } else {
+            (pane_width - 96.0).clamp(240.0, col_max_width)
+        };
+        let pane_width_bucket = (effective_text_w / 24.0).round().max(1.0) as u32;
+        let key = LayoutKey {
+            tier_a_gen: self.tier_a_gen,
+            font_family: options.font_family.clone(),
+            font_size_bits: font_size.to_bits(),
+            col_max_width_bits: col_max_width.to_bits(),
+            full_width,
+            pane_width_bucket,
+            theme_scale_bits: theme_scale.to_bits(),
+        };
+        if self.layout_key.as_ref() == Some(&key) {
+            return;
+        }
+        let line_height = (font_size * 1.68).round();
+        self.layout_gen = self.layout_gen.wrapping_add(1);
+        let mut store = self.heights.borrow_mut();
+        store.layout_gen = self.layout_gen;
+        store.item_heights.clear();
+        store.measured.clear();
+        store.notes_measured_count = 0;
+        if let Some(model) = self.tier_a.as_ref() {
+            store.item_heights.reserve(model.items.len());
+            store.measured.resize(model.items.len(), false);
+            for (idx, item) in model.items.iter().enumerate() {
+                let gap = item_gap_below(&model.items, idx);
+                let est = estimate_item_height(
+                    item,
+                    gap,
+                    effective_text_w,
+                    col_max_width,
+                    font_size,
+                    line_height,
+                    theme_scale,
+                );
+                store.item_heights.push(est);
+            }
+        }
+        self.layout_key = Some(key);
+    }
+}
+
+/// Render the continuous full-width Quiet Paper scholarly Reading View with sticky typography bar,
+/// multi-column reflowed prose, true inline clickable citations & figure/table mentions,
+/// inline cropped figures, publication-grade tables, search highlights, and annotation highlights.
+#[allow(clippy::too_many_arguments)]
+pub fn render_reading_view(
+    title: &str,
+    doc: Option<&PdfDocumentData>,
+    annotations: &[ReaderAnnotation],
+    figures: &[ReadingFigureAsset],
+    page_links: &[Vec<PdfLinkHit>],
+    find_query: &str,
+    appearance: PageAppearance,
+    current_page: usize,
+    options: &ReadingViewOptions,
+    theme: &ThemeTokens,
+    scroll_handle: &ScrollHandle,
+    overlay: ReadingOverlay<'_>,
+    on_action: impl Fn(ReadingViewAction, &mut Window, &mut App) + 'static,
+) -> Div {
+    let mut local_cache = ReadingViewCache::default();
+    render_reading_view_cached(
+        title,
+        doc,
+        annotations,
+        figures,
+        page_links,
+        find_query,
+        appearance,
+        current_page,
+        options,
+        theme,
+        scroll_handle,
+        options.clamped_max_width() + 96.0,
+        &mut local_cache,
+        overlay,
+        on_action,
+    )
+}
+
+/// Cached, viewport-virtualized renderer for the Quiet Paper scholarly Reading View.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_reading_view_cached(
+    title: &str,
+    doc: Option<&PdfDocumentData>,
+    annotations: &[ReaderAnnotation],
+    figures: &[ReadingFigureAsset],
+    page_links: &[Vec<PdfLinkHit>],
+    find_query: &str,
+    appearance: PageAppearance,
+    current_page: usize,
+    options: &ReadingViewOptions,
+    theme: &ThemeTokens,
+    scroll_handle: &ScrollHandle,
+    pane_width: f32,
+    cache: &mut ReadingViewCache,
+    overlay: ReadingOverlay<'_>,
+    on_action: impl Fn(ReadingViewAction, &mut Window, &mut App) + 'static,
+) -> Div {
+    let dispatch: Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)> = Rc::new(on_action);
+
+    let palette = ReadingPalette::build(appearance, theme);
+    let paper_bg = palette.paper_bg;
+    let ink = palette.ink;
+    let muted_ink = palette.muted_ink;
+    let rule_color = palette.rule_color;
+    let strong_rule_color = palette.strong_rule_color;
+    let hover_bg = palette.hover_bg;
+    let figure_frame_bg = palette.figure_frame_bg;
+    let table_header_bg = palette.table_header_bg;
+    let table_alt_bg = palette.table_alt_bg;
+    let accent = palette.accent;
+    let cite_bg = palette.cite_bg;
+    let cite_hover_bg = palette.cite_hover_bg;
+    let fig_teal = palette.fig_teal;
+
+    cache.ensure_tier_a(title, doc, figures, page_links);
+    cache.ensure_tier_b(
+        annotations,
+        find_query,
+        appearance,
+        accent,
+        fig_teal,
+        theme.amber,
+    );
+    cache.ensure_layout(options, pane_width, theme.scale);
+
     let font_size = options.clamped_font_size();
     let max_width = options.clamped_max_width();
     let full_width = options.is_full_width();
@@ -3812,561 +4949,431 @@ pub fn render_reading_view(
         &dispatch,
     );
 
+    let owner_ptr = Rc::as_ptr(&overlay.ref_bounds) as usize;
+    let need_nav_tier_a = cache
+        .synced_nav
+        .is_none_or(|(ptr, a_gen, _)| ptr != owner_ptr || a_gen != cache.tier_a_gen);
+    let need_nav_layout = cache
+        .synced_nav
+        .is_none_or(|(ptr, a_gen, l_gen)| {
+            ptr != owner_ptr || a_gen != cache.tier_a_gen || l_gen != cache.layout_gen
+        });
+
+    if need_nav_tier_a || need_nav_layout {
+        let tops = compute_child_tops(&cache.heights.borrow().item_heights);
+        let model_for_sync = cache
+            .tier_a
+            .as_ref()
+            .expect("ensure_tier_a always populates tier_a");
+        with_reading_nav_slot(&overlay.ref_bounds, |slot| {
+            if need_nav_tier_a {
+                slot.anchors = model_for_sync.anchors.clone();
+                slot.block_texts = model_for_sync.block_texts.clone();
+                slot.ref_index_to_item_idx = model_for_sync.ref_index_to_item_idx.clone();
+            }
+            slot.child_tops = tops;
+        });
+        cache.synced_nav = Some((owner_ptr, cache.tier_a_gen, cache.layout_gen));
+    }
+
+    let model = cache
+        .tier_a
+        .as_ref()
+        .expect("ensure_tier_a always populates tier_a");
+
+    // If an outline/page/reference jump was queued before this frame, resolve its target offset
+    // right now from cached item heights so this very frame mounts the destination slice.
+    with_reading_nav_slot(&overlay.ref_bounds, |slot| {
+        if let Some(req) = slot.pending_jump.take() {
+            if let Some(child_idx) =
+                match_reading_destination(&slot.anchors, &slot.block_texts, &req)
+                && let Some(&top) = slot.child_tops.get(child_idx)
+            {
+                let max_y = f32::from(scroll_handle.max_offset().y);
+                let target_y = reading_scroll_offset_for_child(
+                    child_idx,
+                    top,
+                    (max_y > 0.0).then_some(max_y),
+                );
+                let off = scroll_handle.offset();
+                scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
+                slot.last_matched = slot
+                    .anchors
+                    .iter()
+                    .find(|a| a.child_index == child_idx)
+                    .cloned();
+                slot.pending_refine_item = Some((child_idx, 0));
+            }
+        } else if let Some(ref_idx) = slot.pending_ref_jump.take()
+            && let Some(&item_idx) = slot.ref_index_to_item_idx.get(&ref_idx)
+            && let Some(&top) = slot.child_tops.get(item_idx)
+        {
+            let max_y = f32::from(scroll_handle.max_offset().y);
+            let target_y = reading_scroll_offset_for_child(
+                item_idx,
+                top,
+                (max_y > 0.0).then_some(max_y),
+            );
+            let off = scroll_handle.offset();
+            scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
+            slot.pending_refine_item = Some((item_idx, 0));
+        }
+    });
+
+    if overlay.popover.is_none() {
+        cache.active_hover_slot.set(None);
+    }
+
+    let scroll_y = (-f32::from(scroll_handle.offset().y)).max(0.0);
+    let viewport_h = f32::from(scroll_handle.bounds().size.height);
+    let (slice, notes_placeholder_h) = {
+        let mut store = cache.heights.borrow_mut();
+        let slice = compute_visible_slice(
+            &store.item_heights,
+            scroll_y,
+            viewport_h,
+            READING_OVERSCAN_ABOVE,
+            READING_OVERSCAN_BELOW,
+        );
+        let notes_h = if annotations.is_empty() {
+            0.0
+        } else {
+            if store.notes_measured_count != annotations.len() || store.notes_height <= 0.0 {
+                store.notes_height = 18.0 + 52.0 + (annotations.len() as f32) * 76.0;
+                store.notes_measured_count = 0;
+            }
+            store.notes_height
+        };
+        (slice, notes_h)
+    };
+
+    let mount_notes = !annotations.is_empty() && slice.end >= model.items.len();
+    let effective_bottom_spacer =
+        slice.bottom_spacer + if !annotations.is_empty() && !mount_notes {
+            notes_placeholder_h
+        } else {
+            0.0
+        };
+    let has_top_spacer = slice.top_spacer > 0.0;
+    let has_bottom_spacer = effective_bottom_spacer > 0.0;
+
     // Seamless full-width editorial column centered on the Quiet Paper surface (zero card border/shadow).
+    // `article` explicitly sets `.line_height(px(line_height))` so the larger wheel-scroll line height
+    // configured on `reader-reading-canvas` never leaks into prose typography.
     let mut article = div()
         .flex()
         .flex_col()
         .w_full()
         .when(!full_width, |d| d.max_w(px(max_width + 96.0)))
         .px(px(48.))
-        .pt(px(32.))
+        .pt(px(ARTICLE_PAD_TOP))
         .pb(px(72.))
-        .gap(px(18.));
+        .line_height(px(line_height));
 
-    let meta_text = if has_two_col {
-        format!(
-            "Reading view · {} page{} · 2-column reflow",
-            page_count,
-            if page_count == 1 { "" } else { "s" }
-        )
-    } else {
-        format!(
-            "Reading view · {} page{}",
-            page_count,
-            if page_count == 1 { "" } else { "s" }
-        )
-    };
-
-    let mut article_anchors: Vec<ReadingBlockAnchor> = Vec::new();
-    let mut article_block_texts: Vec<String> = Vec::new();
-    article_anchors.push(ReadingBlockAnchor {
-        child_index: 0,
-        page_index: 0,
-        heading: Some(title.to_owned()),
-    });
-    article_block_texts.push(normalize_outline_title(title));
-    let mut next_child_idx = 1usize;
-
-    // Document title header separated cleanly by a subtle hairline.
-    let (display_title, title_rtl) = format_bidi_display(title);
-    article = article.child(
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap(px(8.))
-            .pb(px(20.))
-            .border_b_1()
-            .border_color(rule_color)
-            .child(
-                div()
-                    .text_size(px(11. * theme.scale))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(muted_ink)
-                    .child(meta_text),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .when(title_rtl, |d| d.text_right())
-                    .font_family(SharedString::from("Source Serif 4"))
-                    .text_size(px((font_size * 1.65).clamp(24.0, 34.0)))
-                    .line_height(px(((font_size * 1.65).clamp(24.0, 34.0) * 1.28).round()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ink)
-                    .child(display_title),
-            ),
-    );
-
-    let mut render_items = interleave_unmatched_figures(blocks, figures);
-
-    // Avoid duplicating the document title banner when page 1 starts with the same title lines.
-    let norm_title: String = title
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    if norm_title.len() >= 12 {
-        let mut skip_leading = 0usize;
-        for item in &render_items {
-            if let RenderItem::Block(ReflowBlock::Heading {
-                page_index: 0,
-                text,
-                ..
-            }) = item
-            {
-                let norm_h: String = text
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-                    .collect::<String>()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_ascii_lowercase();
-                if norm_h.len() >= 6 && norm_title.contains(&norm_h) {
-                    skip_leading += 1;
-                    continue;
-                }
-            }
-            break;
-        }
-        if skip_leading > 0 {
-            render_items.drain(..skip_leading);
-        }
+    if has_top_spacer {
+        article = article.child(div().w_full().flex_none().h(px(slice.top_spacer)));
     }
 
-    if render_items.is_empty() {
-        article = article.child(
-            div()
+    let mut mounted_refs: Vec<(usize, usize)> = Vec::new();
+    let empty_layout = InlineSpanLayout {
+        highlights: Vec::new(),
+        click_targets: Vec::new(),
+        rtl: false,
+    };
+
+    for (rel_idx, vec_idx) in (slice.start..slice.end).enumerate() {
+        let gap_below = item_gap_below(&model.items, vec_idx);
+        let child_el = match &model.items[vec_idx] {
+            CachedReadingItem::TitleHeader {
+                meta_text,
+                display_title,
+                title_rtl,
+            } => {
+                let title_sz = (font_size * 1.65).clamp(24.0, 34.0);
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(8.))
+                    .pb(px(20.))
+                    .border_b_1()
+                    .border_color(rule_color)
+                    .child(
+                        div()
+                            .text_size(px(11. * theme.scale))
+                            .line_height(px((11. * theme.scale * 1.4).round()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted_ink)
+                            .child(meta_text.clone()),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .when(*title_rtl, |d| d.text_right())
+                            .font_family(SharedString::from("Source Serif 4"))
+                            .text_size(px(title_sz))
+                            .line_height(px((title_sz * 1.28).round()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink)
+                            .child(display_title.clone()),
+                    )
+            }
+            CachedReadingItem::EmptyNotice => div()
                 .py(px(24.))
                 .font_family(body_font.clone())
                 .text_size(px(font_size))
                 .line_height(px(line_height))
                 .text_color(muted_ink)
                 .child("No extractable text was found in this document. Switch back to PDF view to inspect scanned pages or vector graphics."),
-        );
-    } else {
-        let mut references_section_started = false;
-        let mut refs_container: Option<Div> = None;
-        let mut refs_order: Vec<usize> = Vec::new();
-        let mut refs_first_page: Option<usize> = None;
-        let mut refs_header = false;
-        let mut refs_text = String::new();
-        let mut used_assets: HashSet<usize> = HashSet::new();
-
-        for (item_idx, item) in render_items.into_iter().enumerate() {
-            match item {
-                RenderItem::InjectedAsset(asset) => {
-                    if let Some(rc) = refs_container.take() {
-                        article_anchors.push(ReadingBlockAnchor {
-                            child_index: next_child_idx,
-                            page_index: refs_first_page.take().unwrap_or(0),
-                            heading: refs_header.then(|| "References".to_owned()),
-                        });
-                        article_block_texts.push(normalize_outline_title(&refs_text));
-                        refs_text.clear();
-                        next_child_idx += 1;
-                        article = article.child(attach_ref_bounds(
-                            rc,
-                            std::mem::take(&mut refs_order),
-                            refs_header,
-                            &overlay.ref_bounds,
-                        ));
-                    }
-                    article_anchors.push(ReadingBlockAnchor {
-                        child_index: next_child_idx,
-                        page_index: asset.page_index,
-                        heading: None,
-                    });
-                    article_block_texts
-                        .push(normalize_outline_title(&format!("{} {}", asset.label, asset.caption)));
-                    next_child_idx += 1;
-                    article = article.child(render_inline_figure_block(
-                        item_idx,
-                        asset.page_index,
-                        &asset.label,
-                        &asset.caption,
-                        asset.image.as_ref(),
-                        &body_font,
-                        font_size,
-                        max_width,
-                        ink,
-                        muted_ink,
-                        rule_color,
-                        figure_frame_bg,
-                        hover_bg,
-                        find_query,
-                        annotations,
-                        &figure_page_lookup,
-                        &ref_lookup,
-                        &link_candidates,
-                        accent,
-                        fig_teal,
-                        theme.amber,
-                        appearance,
-                        theme,
-                        &dispatch,
-                    ));
-                }
-                RenderItem::Block(block) => {
-                    let is_ref_item = matches!(block, ReflowBlock::ReferenceListItem { .. });
-                    if !is_ref_item {
-                        if let Some(rc) = refs_container.take() {
-                            article_anchors.push(ReadingBlockAnchor {
-                                child_index: next_child_idx,
-                                page_index: refs_first_page.take().unwrap_or(0),
-                                heading: refs_header.then(|| "References".to_owned()),
-                            });
-                            article_block_texts.push(normalize_outline_title(&refs_text));
-                            refs_text.clear();
-                            next_child_idx += 1;
-                            article = article.child(attach_ref_bounds(
-                                rc,
-                                std::mem::take(&mut refs_order),
-                                refs_header,
-                                &overlay.ref_bounds,
-                            ));
-                        }
-                    }
-
-                    match block {
-                        ReflowBlock::Heading {
-                            page_index,
-                            level,
-                            text,
-                        } => {
-                            article_anchors.push(ReadingBlockAnchor {
-                                child_index: next_child_idx,
-                                page_index,
-                                heading: Some(text.clone()),
-                            });
-                            article_block_texts.push(normalize_outline_title(&text));
-                            next_child_idx += 1;
-                            let (display_heading, heading_rtl) = format_bidi_display(&text);
-                            if is_references_heading(&text) {
-                                references_section_started = true;
-                                article = article.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .w_full()
-                                        .pt(px(20.))
-                                        .border_t_1()
-                                        .border_color(rule_color)
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .when(heading_rtl, |d| d.text_right())
-                                                .font_family(SharedString::from("Source Serif 4"))
-                                                .text_size(px(font_size + 4.5))
-                                                .line_height(px(((font_size + 4.5) * 1.3).round()))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(ink)
-                                                .child(display_heading),
-                                        ),
-                                );
-                            } else {
-                                let (size_delta, top_pad, weight) = match level {
-                                    1 => (5.0, 14.0, FontWeight::SEMIBOLD),
-                                    2 => (2.5, 10.0, FontWeight::SEMIBOLD),
-                                    _ => (1.0, 6.0, FontWeight::MEDIUM),
-                                };
-                                let h_size = font_size + size_delta;
-                                article = article.child(
-                                    div()
-                                        .w_full()
-                                        .pt(px(top_pad))
-                                        .when(heading_rtl, |d| d.text_right())
-                                        .font_family(SharedString::from("Source Serif 4"))
-                                        .text_size(px(h_size))
-                                        .line_height(px((h_size * 1.34).round()))
-                                        .font_weight(weight)
-                                        .text_color(ink)
-                                        .child(display_heading),
-                                );
-                            }
-                        }
-                        ReflowBlock::Paragraph {
-                            page_index,
-                            text,
-                            inline_citations: _,
-                        } => {
-                            article_anchors.push(ReadingBlockAnchor {
-                                child_index: next_child_idx,
-                                page_index,
-                                heading: None,
-                            });
-                            article_block_texts.push(normalize_outline_title(&text));
-                            next_child_idx += 1;
-                            let rich = render_rich_inline_text(
-                                format!("reading-para-{item_idx}"),
-                                text,
-                                page_index,
-                                find_query,
-                                annotations,
-                                &figure_page_lookup,
-                                &ref_lookup,
-                                &link_candidates,
-                                accent,
-                                fig_teal,
-                                theme.amber,
-                                appearance,
-                                &dispatch,
-                            );
-                            article = article.child(
-                                rich.w_full()
-                                    .font_family(body_font.clone())
-                                    .text_size(px(font_size))
-                                    .line_height(px(line_height))
-                                    .text_color(ink),
-                            );
-                        }
-                        ReflowBlock::FigureCallout {
-                            page_index,
-                            label,
-                            caption,
-                        } => {
-                            article_anchors.push(ReadingBlockAnchor {
-                                child_index: next_child_idx,
-                                page_index,
-                                heading: None,
-                            });
-                            article_block_texts
-                                .push(normalize_outline_title(&format!("{label} {caption}")));
-                            next_child_idx += 1;
-                            let kind = if label.to_ascii_lowercase().starts_with("table") {
-                                "table"
-                            } else {
-                                "figure"
-                            };
-                            let matched_img = match_figure_asset_index(
-                                Some(&label),
-                                Some(kind),
-                                page_index,
-                                figures,
-                                &used_assets,
-                            )
-                            .and_then(|idx| {
-                                used_assets.insert(idx);
-                                figures.get(idx)
-                            });
-                            let effective_caption = if caption.trim().is_empty() {
-                                matched_img
-                                    .map(|a| a.caption.as_str())
-                                    .unwrap_or("")
-                            } else {
-                                caption.as_str()
-                            };
-                            article = article.child(render_inline_figure_block(
-                                item_idx,
-                                page_index,
-                                &label,
-                                effective_caption,
-                                matched_img.and_then(|a| a.image.as_ref()),
-                                &body_font,
-                                font_size,
-                                max_width,
-                                ink,
-                                muted_ink,
-                                rule_color,
-                                figure_frame_bg,
-                                hover_bg,
-                                find_query,
-                                annotations,
-                                &figure_page_lookup,
-                                &ref_lookup,
-                                &link_candidates,
-                                accent,
-                                fig_teal,
-                                theme.amber,
-                                appearance,
-                                theme,
-                                &dispatch,
-                            ));
-                        }
-                        ReflowBlock::Table {
-                            page_index,
-                            label,
-                            caption,
-                            headers,
-                            rows,
-                        } => {
-                            article_anchors.push(ReadingBlockAnchor {
-                                child_index: next_child_idx,
-                                page_index,
-                                heading: None,
-                            });
-                            article_block_texts.push(normalize_outline_title(&format!(
-                                "{} {}",
-                                label.as_deref().unwrap_or(""),
-                                caption.as_deref().unwrap_or("")
-                            )));
-                            next_child_idx += 1;
-                            let matched_asset = match_figure_asset_index(
-                                label.as_deref(),
-                                Some("table"),
-                                page_index,
-                                figures,
-                                &used_assets,
-                            )
-                            .and_then(|idx| {
-                                used_assets.insert(idx);
-                                figures.get(idx)
-                            });
-                            article = article.child(render_inline_table_block(
-                                item_idx,
-                                page_index,
-                                label.as_deref().or_else(|| matched_asset.map(|a| a.label.as_str())),
-                                caption
-                                    .as_deref()
-                                    .or_else(|| matched_asset.map(|a| a.caption.as_str())),
-                                &headers,
-                                &rows,
-                                matched_asset.and_then(|a| a.image.as_ref()),
-                                &body_font,
-                                font_size,
-                                max_width,
-                                ink,
-                                muted_ink,
-                                rule_color,
-                                strong_rule_color,
-                                table_header_bg,
-                                table_alt_bg,
-                                figure_frame_bg,
-                                hover_bg,
-                                accent,
-                                theme,
-                                &dispatch,
-                            ));
-                        }
-                        ReflowBlock::ReferenceListItem {
-                            page_index,
-                            index,
-                            text,
-                        } => {
-                            refs_first_page.get_or_insert(page_index);
-                            refs_order.push(index);
-                            if !refs_text.is_empty() {
-                                refs_text.push(' ');
-                            }
-                            refs_text.push_str(&text);
-                            let container = refs_container.get_or_insert_with(|| {
-                                let mut c = div().flex().flex_col().w_full().gap(px(10.));
-                                refs_header = !references_section_started;
-                                if !references_section_started {
-                                    references_section_started = true;
-                                    c = c.pt(px(20.)).border_t_1().border_color(rule_color).child(
-                                        div()
-                                            .font_family(SharedString::from("Source Serif 4"))
-                                            .text_size(px(font_size + 3.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(ink)
-                                            .child("References"),
-                                    );
-                                }
-                                c
-                            });
-
-                            let cite_cb = Rc::clone(&dispatch);
-                            let page_cb = Rc::clone(&dispatch);
-                            let ref_size = (font_size - 2.5).max(12.5);
-                            let ref_lh = (ref_size * 1.54).round();
-
-                            let ref_text_el = render_rich_inline_text(
-                                format!("reading-ref-text-{item_idx}"),
-                                text,
-                                page_index,
-                                find_query,
-                                annotations,
-                                &figure_page_lookup,
-                                &ref_lookup,
-                                &link_candidates,
-                                accent,
-                                fig_teal,
-                                theme.amber,
-                                appearance,
-                                &dispatch,
-                            );
-
-                            let row = div()
-                                .flex()
-                                .flex_row()
-                                .items_start()
+            CachedReadingItem::Heading {
+                level,
+                display_text,
+                rtl,
+                is_references,
+            } => {
+                if *is_references {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .pt(px(20.))
+                        .border_t_1()
+                        .border_color(rule_color)
+                        .child(
+                            div()
                                 .w_full()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "reading-ref-cite-{item_idx}"
-                                        )))
-                                        .flex()
-                                        .flex_none()
-                                        .min_w(px(30.))
-                                        .h(px(20.))
-                                        .mt(px(2.))
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(4.))
-                                        .bg(cite_bg)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(cite_hover_bg))
-                                        .on_click(move |_, window, cx| {
-                                            cite_cb(
-                                                ReadingViewAction::ClickCitation(index),
-                                                window,
-                                                cx,
-                                            );
-                                        })
-                                        .text_size(px(10.5 * theme.scale))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(accent)
-                                        .child(format!("[{index}]")),
-                                )
-                                .child(
-                                    ref_text_el
-                                        .flex_1()
-                                        .min_w_0()
-                                        .font_family(body_font.clone())
-                                        .text_size(px(ref_size))
-                                        .line_height(px(ref_lh))
-                                        .text_color(ink),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "reading-ref-page-{item_idx}"
-                                        )))
-                                        .flex()
-                                        .flex_none()
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .mt(px(2.))
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(hover_bg))
-                                        .on_click(move |_, window, cx| {
-                                            page_cb(
-                                                ReadingViewAction::JumpToPdfPage(page_index),
-                                                window,
-                                                cx,
-                                            );
-                                        })
-                                        .text_size(px(10.5 * theme.scale))
-                                        .text_color(muted_ink)
-                                        .whitespace_nowrap()
-                                        .child(format!("PDF p. {}", page_index + 1)),
-                                );
-
-                            *container = std::mem::replace(container, div()).child(row);
-                        }
-                    }
+                                .when(*rtl, |d| d.text_right())
+                                .font_family(SharedString::from("Source Serif 4"))
+                                .text_size(px(font_size + 4.5))
+                                .line_height(px(((font_size + 4.5) * 1.3).round()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink)
+                                .child(display_text.clone()),
+                        )
+                } else {
+                    let (size_delta, top_pad, weight) = match level {
+                        1 => (5.0, 14.0, FontWeight::SEMIBOLD),
+                        2 => (2.5, 10.0, FontWeight::SEMIBOLD),
+                        _ => (1.0, 6.0, FontWeight::MEDIUM),
+                    };
+                    let h_size = font_size + size_delta;
+                    div()
+                        .w_full()
+                        .pt(px(top_pad))
+                        .when(*rtl, |d| d.text_right())
+                        .font_family(SharedString::from("Source Serif 4"))
+                        .text_size(px(h_size))
+                        .line_height(px((h_size * 1.34).round()))
+                        .font_weight(weight)
+                        .text_color(ink)
+                        .child(display_text.clone())
                 }
             }
-        }
+            CachedReadingItem::Paragraph {
+                item_idx,
+                text,
+                span_slot,
+            } => {
+                let layout = cache
+                    .tier_b_spans
+                    .get(*span_slot)
+                    .unwrap_or(&empty_layout);
+                render_rich_inline_text_from_layout(
+                    format!("reading-para-{item_idx}"),
+                    *span_slot,
+                    text,
+                    layout,
+                    &cache.active_hover_slot,
+                    &dispatch,
+                )
+                .w_full()
+                .font_family(body_font.clone())
+                .text_size(px(font_size))
+                .line_height(px(line_height))
+                .text_color(ink)
+            }
+            CachedReadingItem::Figure {
+                item_idx,
+                page_index,
+                label,
+                caption,
+                image,
+                caption_span_slot,
+            } => {
+                let cap_layout = caption_span_slot
+                    .and_then(|s| cache.tier_b_spans.get(s).map(|l| (s, l)));
+                render_inline_figure_block(
+                    *item_idx,
+                    *page_index,
+                    label,
+                    caption,
+                    image.as_ref(),
+                    cap_layout,
+                    &cache.active_hover_slot,
+                    &body_font,
+                    font_size,
+                    max_width,
+                    ink,
+                    muted_ink,
+                    rule_color,
+                    figure_frame_bg,
+                    hover_bg,
+                    accent,
+                    fig_teal,
+                    theme,
+                    &dispatch,
+                )
+            }
+            CachedReadingItem::Table {
+                item_idx,
+                page_index,
+                label,
+                display_caption,
+                headers,
+                rows,
+                fallback_image,
+            } => render_inline_table_block(
+                *item_idx,
+                *page_index,
+                label.as_deref(),
+                display_caption.as_ref(),
+                headers,
+                rows,
+                fallback_image.as_ref(),
+                &body_font,
+                font_size,
+                max_width,
+                ink,
+                muted_ink,
+                rule_color,
+                strong_rule_color,
+                table_header_bg,
+                table_alt_bg,
+                figure_frame_bg,
+                hover_bg,
+                accent,
+                theme,
+                &dispatch,
+            ),
+            CachedReadingItem::SynthesizedReferencesHeader => div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .pt(px(20.))
+                .border_t_1()
+                .border_color(rule_color)
+                .child(
+                    div()
+                        .font_family(SharedString::from("Source Serif 4"))
+                        .text_size(px(font_size + 3.5))
+                        .line_height(px(((font_size + 3.5) * 1.3).round()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink)
+                        .child("References"),
+                ),
+            CachedReadingItem::ReferenceItem {
+                item_idx,
+                page_index,
+                ref_index,
+                text,
+                span_slot,
+            } => {
+                mounted_refs.push((rel_idx, *ref_index));
+                let cite_cb = Rc::clone(&dispatch);
+                let page_cb = Rc::clone(&dispatch);
+                let ref_idx = *ref_index;
+                let pg_idx = *page_index;
+                let ref_size = (font_size - 2.5).max(12.5);
+                let ref_lh = (ref_size * 1.54).round();
+                let layout = cache
+                    .tier_b_spans
+                    .get(*span_slot)
+                    .unwrap_or(&empty_layout);
+                let ref_text_el = render_rich_inline_text_from_layout(
+                    format!("reading-ref-text-{item_idx}"),
+                    *span_slot,
+                    text,
+                    layout,
+                    &cache.active_hover_slot,
+                    &dispatch,
+                );
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .w_full()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("reading-ref-cite-{item_idx}")))
+                            .flex()
+                            .flex_none()
+                            .min_w(px(30.))
+                            .h(px(20.))
+                            .mt(px(2.))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .bg(cite_bg)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(cite_hover_bg))
+                            .on_click(move |_, window, cx| {
+                                cite_cb(ReadingViewAction::ClickCitation(ref_idx), window, cx);
+                            })
+                            .text_size(px(10.5 * theme.scale))
+                            .line_height(px((10.5 * theme.scale * 1.35).round()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(accent)
+                            .child(format!("[{ref_idx}]")),
+                    )
+                    .child(
+                        ref_text_el
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(body_font.clone())
+                            .text_size(px(ref_size))
+                            .line_height(px(ref_lh))
+                            .text_color(ink),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("reading-ref-page-{item_idx}")))
+                            .flex()
+                            .flex_none()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .mt(px(2.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(move |_, window, cx| {
+                                page_cb(ReadingViewAction::JumpToPdfPage(pg_idx), window, cx);
+                            })
+                            .text_size(px(10.5 * theme.scale))
+                            .line_height(px((10.5 * theme.scale * 1.4).round()))
+                            .text_color(muted_ink)
+                            .whitespace_nowrap()
+                            .child(format!("PDF p. {}", pg_idx + 1)),
+                    )
+            }
+        };
 
-        if let Some(rc) = refs_container.take() {
-            article_anchors.push(ReadingBlockAnchor {
-                child_index: next_child_idx,
-                page_index: refs_first_page.take().unwrap_or(0),
-                heading: refs_header.then(|| "References".to_owned()),
-            });
-            article_block_texts.push(normalize_outline_title(&refs_text));
-            next_child_idx += 1;
-            article = article.child(attach_ref_bounds(
-                rc,
-                std::mem::take(&mut refs_order),
-                refs_header,
-                &overlay.ref_bounds,
-            ));
-        }
+        article = article.child(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .when(gap_below > 0.0, |d| d.pb(px(gap_below)))
+                .child(child_el),
+        );
     }
-    let _ = next_child_idx;
 
-    // Reader Annotations summary at bottom
-    if !annotations.is_empty() {
+    if has_bottom_spacer {
+        article = article.child(div().w_full().flex_none().h(px(effective_bottom_spacer)));
+    }
+
+    // Reader Annotations summary at bottom (mounted only when scrolled to the bottom window).
+    if mount_notes {
         let mut notes_block = div()
             .flex()
             .flex_col()
@@ -4379,6 +5386,7 @@ pub fn render_reading_view(
                 div()
                     .font_family(SharedString::from("Source Serif 4"))
                     .text_size(px(15.))
+                    .line_height(px(21.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ink)
                     .child(format!("Reader Annotations ({})", annotations.len())),
@@ -4428,6 +5436,7 @@ pub fn render_reading_view(
                             .rounded_full()
                             .bg(with_alpha(ink, 0.08))
                             .text_size(px(10. * theme.scale))
+                            .line_height(px((10. * theme.scale * 1.4).round()))
                             .text_color(muted_ink)
                             .child(t.clone()),
                     );
@@ -4460,6 +5469,7 @@ pub fn render_reading_view(
                                 jump_cb(ReadingViewAction::JumpToPdfPage(page_index), window, cx);
                             })
                             .text_size(px(10.5 * theme.scale))
+                            .line_height(px((10.5 * theme.scale * 1.4).round()))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(muted_ink)
                             .whitespace_nowrap()
@@ -4467,19 +5477,35 @@ pub fn render_reading_view(
                     ),
             );
         }
-        article = article.child(notes_block);
+        article = article.child(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .pt(px(18.))
+                .child(notes_block),
+        );
     }
 
-    let article = attach_reading_nav_bounds(
+    let article = attach_virtualized_reading_nav_bounds(
         article,
-        article_anchors,
-        article_block_texts,
+        slice,
+        has_top_spacer,
+        has_bottom_spacer,
+        mount_notes,
+        annotations.len(),
+        mounted_refs,
+        cache.layout_gen,
+        &cache.heights,
         &overlay.ref_bounds,
         scroll_handle,
     );
 
     let dismiss_cb = Rc::clone(&dispatch);
     let has_pinned_popover = overlay.popover_pinned;
+    // Wheel scroll uses `window.line_height()` on the scroll container (~120px per 3-line notch);
+    // `article` resets `.line_height(px(line_height))` so prose spacing stays untouched.
+    let wheel_line_height = (line_height * 1.4).max(40.0);
     let scroll_canvas = div()
         .id("reader-reading-canvas")
         .flex()
@@ -4490,6 +5516,7 @@ pub fn render_reading_view(
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(scroll_handle)
+        .line_height(px(wheel_line_height))
         .bg(paper_bg)
         .items_center()
         .when(has_pinned_popover, |d| {
@@ -4695,73 +5722,154 @@ pub fn render_reading_view(
     root
 }
 
-/// Record the content-space top offset of every direct child of `article` after layout so
-/// outline clicks in Reading View scroll directly to the matched heading or page block.
-fn attach_reading_nav_bounds(
+/// Measure mounted virtualized items after layout, update cached item heights and mounted
+/// reference bounds, refine offscreen jumps to exact measured positions, and compensate scroll
+/// offset when newly mounted items above the viewport differ from their height estimate.
+#[allow(clippy::too_many_arguments)]
+fn attach_virtualized_reading_nav_bounds(
     article: Div,
-    anchors: Vec<ReadingBlockAnchor>,
-    block_texts: Vec<String>,
+    slice: VisibleSlice,
+    has_top_spacer: bool,
+    has_bottom_spacer: bool,
+    has_notes_block: bool,
+    annotations_len: usize,
+    mounted_refs: Vec<(usize, usize)>,
+    expected_layout_gen: u64,
+    heights: &Rc<RefCell<ReadingHeightStore>>,
     owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     scroll_handle: &ScrollHandle,
 ) -> Div {
-    with_reading_nav_slot(owner, |slot| {
-        slot.anchors = anchors;
-        slot.block_texts = block_texts;
-    });
+    let heights = Rc::clone(heights);
     let owner = Rc::clone(owner);
     let scroll_handle = scroll_handle.clone();
+    let item_offset = usize::from(has_top_spacer);
+
     article.on_children_prepainted(move |bounds, window, _| {
-        let origin_y = bounds
+        // Record fresh window bounds for every currently mounted reference row.
+        {
+            let mut ref_map = owner.borrow_mut();
+            ref_map.clear();
+            for &(rel_idx, ref_index) in &mounted_refs {
+                if let Some(&b) = bounds.get(item_offset + rel_idx) {
+                    ref_map.insert(ref_index, b);
+                }
+            }
+        }
+
+        let cur_scroll_y = (-f32::from(scroll_handle.offset().y)).max(0.0);
+        let mut heights_changed = false;
+        let mut above_viewport_delta = 0.0f32;
+        let updated_tops = {
+            let mut store = heights.borrow_mut();
+            if store.layout_gen != expected_layout_gen {
+                return;
+            }
+            let mut old_prefix_top = ARTICLE_PAD_TOP + slice.top_spacer;
+            for (rel_idx, item_idx) in (slice.start..slice.end).enumerate() {
+                let Some(&b) = bounds.get(item_offset + rel_idx) else {
+                    break;
+                };
+                if item_idx >= store.item_heights.len() {
+                    break;
+                }
+                let old_h = store.item_heights[item_idx];
+                let old_bottom = old_prefix_top + old_h;
+                old_prefix_top = old_bottom;
+
+                let measured_h = f32::from(b.size.height);
+                if !measured_h.is_finite() || measured_h <= 0.0 {
+                    continue;
+                }
+                let was_measured = store.measured[item_idx];
+                let delta = measured_h - old_h;
+                let threshold = if was_measured { 1.0 } else { 0.5 };
+                if !was_measured || delta.abs() > threshold {
+                    store.item_heights[item_idx] = measured_h;
+                    store.measured[item_idx] = true;
+                    heights_changed = true;
+                    if cur_scroll_y > 1.0 && old_bottom <= cur_scroll_y + 1.0 {
+                        above_viewport_delta += delta;
+                    }
+                }
+            }
+
+            if has_notes_block {
+                let notes_idx = item_offset + (slice.end - slice.start) + usize::from(has_bottom_spacer);
+                if let Some(&nb) = bounds.get(notes_idx) {
+                    let nh = f32::from(nb.size.height);
+                    if nh.is_finite() && nh > 0.0 {
+                        store.notes_height = nh;
+                        store.notes_measured_count = annotations_len;
+                    }
+                }
+            }
+
+            heights_changed.then(|| compute_child_tops(&store.item_heights))
+        };
+
+        let article_origin_y = bounds
             .first()
             .map(|b| f32::from(b.origin.y) - ARTICLE_PAD_TOP)
             .unwrap_or(0.0);
-        let tops: Vec<f32> = bounds
-            .iter()
-            .map(|b| (f32::from(b.origin.y) - origin_y).max(0.0))
-            .collect();
-        let scrolled = with_reading_nav_slot(&owner, |slot| {
-            slot.child_tops = tops;
-            let req = slot.pending_jump.take()?;
-            let child_idx =
-                match_reading_destination(&slot.anchors, &slot.block_texts, &req)?;
-            let top = slot.child_tops.get(child_idx).copied()?;
-            let max_y = f32::from(scroll_handle.max_offset().y);
-            let target_y = reading_scroll_offset_for_child(
-                child_idx,
-                top,
-                (max_y > 0.0).then_some(max_y),
-            );
-            let off = scroll_handle.offset();
-            scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
-            slot.last_matched = slot
-                .anchors
-                .iter()
-                .find(|a| a.child_index == child_idx)
-                .cloned();
-            Some(())
-        });
-        if scrolled.is_some() {
-            window.refresh();
-        }
-    })
-}
 
-/// Record the window bounds of each reference-list row after layout so the reader can scroll
-/// the Reading View to a reference.
-fn attach_ref_bounds(
-    container: Div,
-    order: Vec<usize>,
-    has_header: bool,
-    sink: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
-) -> Div {
-    let sink = Rc::clone(sink);
-    container.on_children_prepainted(move |bounds, _, _| {
-        let skip = usize::from(has_header);
-        let mut map = sink.borrow_mut();
-        for (i, idx) in order.iter().enumerate() {
-            if let Some(b) = bounds.get(i + skip) {
-                map.insert(*idx, *b);
+        let needs_refresh = with_reading_nav_slot(&owner, |slot| {
+            if let Some(tops) = updated_tops {
+                slot.child_tops = tops;
             }
+
+            if let Some((target_idx, attempts)) = slot.pending_refine_item.take() {
+                let max_y = f32::from(scroll_handle.max_offset().y);
+                if (slice.start..slice.end).contains(&target_idx) {
+                    let rel_idx = target_idx - slice.start;
+                    if let Some(&b) = bounds.get(item_offset + rel_idx) {
+                        let exact_top = (f32::from(b.origin.y) - article_origin_y).max(0.0);
+                        let refined_y = reading_scroll_offset_for_child(
+                            target_idx,
+                            exact_top,
+                            (max_y > 0.0).then_some(max_y),
+                        );
+                        if (refined_y - cur_scroll_y).abs() > 2.0 {
+                            let off = scroll_handle.offset();
+                            scroll_handle.set_offset(gpui::point(off.x, px(-refined_y)));
+                            return true;
+                        }
+                    }
+                    return false;
+                } else if attempts < 2
+                    && let Some(&top) = slot.child_tops.get(target_idx)
+                {
+                    let target_y = reading_scroll_offset_for_child(
+                        target_idx,
+                        top,
+                        (max_y > 0.0).then_some(max_y),
+                    );
+                    let off = scroll_handle.offset();
+                    scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
+                    slot.pending_refine_item = Some((target_idx, attempts + 1));
+                    return true;
+                }
+                return false;
+            }
+
+            if above_viewport_delta.abs() > 1.0 && slot.pending_jump.is_none() && slot.pending_ref_jump.is_none() {
+                let off = scroll_handle.offset();
+                let max_y = f32::from(scroll_handle.max_offset().y).max(0.0);
+                let upper = if max_y > 0.0 {
+                    max_y + above_viewport_delta.max(0.0)
+                } else {
+                    f32::MAX
+                };
+                let adjusted_y = (cur_scroll_y + above_viewport_delta).clamp(0.0, upper);
+                if (adjusted_y - cur_scroll_y).abs() > 1.0 {
+                    scroll_handle.set_offset(gpui::point(off.x, px(-adjusted_y)));
+                    return true;
+                }
+            }
+            false
+        });
+
+        if needs_refresh {
+            window.refresh();
         }
     })
 }
@@ -4773,6 +5881,8 @@ fn render_inline_figure_block(
     label: &str,
     caption: &str,
     image: Option<&Arc<RenderImage>>,
+    caption_span: Option<(usize, &InlineSpanLayout)>,
+    active_hover_slot: &Rc<Cell<Option<usize>>>,
     body_font: &SharedString,
     font_size: f32,
     col_max_width: f32,
@@ -4781,15 +5891,8 @@ fn render_inline_figure_block(
     rule_color: Hsla,
     figure_frame_bg: Hsla,
     hover_bg: Hsla,
-    find_query: &str,
-    annotations: &[ReaderAnnotation],
-    figure_page_lookup: &HashMap<String, usize>,
-    ref_lookup: &[(usize, String)],
-    link_candidates: &[Vec<ReadingLinkCandidate>],
     cite_color: Hsla,
     fig_color: Hsla,
-    fallback_ann_color: Hsla,
-    appearance: PageAppearance,
     theme: &ThemeTokens,
     dispatch: &Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
 ) -> Div {
@@ -4875,6 +5978,7 @@ fn render_inline_figure_block(
                         .child(
                             div()
                                 .text_size(px(12.5 * theme.scale))
+                                .line_height(px((12.5 * theme.scale * 1.4).round()))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ink)
                                 .child(label.to_owned()),
@@ -4897,6 +6001,7 @@ fn render_inline_figure_block(
                             jump_cb(ReadingViewAction::JumpToPdfPage(page_index), window, cx);
                         })
                         .text_size(px(11. * theme.scale))
+                        .line_height(px((11. * theme.scale * 1.4).round()))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(cite_color)
                         .whitespace_nowrap()
@@ -4904,20 +6009,15 @@ fn render_inline_figure_block(
                 ),
         );
 
-    if !caption.trim().is_empty() {
-        let cap_rich = render_rich_inline_text(
+    if let Some((slot, layout)) = caption_span
+        && !caption.trim().is_empty()
+    {
+        let cap_rich = render_rich_inline_text_from_layout(
             format!("reading-fig-cap-{item_idx}"),
-            caption.trim().to_owned(),
-            page_index,
-            find_query,
-            annotations,
-            figure_page_lookup,
-            ref_lookup,
-            link_candidates,
-            cite_color,
-            fig_color,
-            fallback_ann_color,
-            appearance,
+            slot,
+            caption.trim(),
+            layout,
+            active_hover_slot,
             dispatch,
         );
         meta = meta.child(
@@ -4938,9 +6038,9 @@ fn render_inline_table_block(
     item_idx: usize,
     page_index: usize,
     label: Option<&str>,
-    caption: Option<&str>,
-    headers: &[String],
-    rows: &[Vec<String>],
+    display_caption: Option<&(String, bool)>,
+    headers: &[(String, bool)],
+    rows: &[Vec<(String, bool)>],
     fallback_image: Option<&Arc<RenderImage>>,
     body_font: &SharedString,
     font_size: f32,
@@ -4993,6 +6093,7 @@ fn render_inline_table_block(
                         .child(
                             div()
                                 .text_size(px(12.5 * theme.scale))
+                                .line_height(px((12.5 * theme.scale * 1.4).round()))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ink)
                                 .child(display_label.to_owned()),
@@ -5012,6 +6113,7 @@ fn render_inline_table_block(
                             jump_cb(ReadingViewAction::JumpToPdfPage(page_index), window, cx);
                         })
                         .text_size(px(11. * theme.scale))
+                        .line_height(px((11. * theme.scale * 1.4).round()))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(accent)
                         .whitespace_nowrap()
@@ -5019,17 +6121,16 @@ fn render_inline_table_block(
                 ),
         );
 
-    if let Some(cap) = caption.filter(|c| !c.trim().is_empty()) {
-        let (display_cap, cap_rtl) = format_bidi_display(cap.trim());
+    if let Some((display_cap, cap_rtl)) = display_caption {
         header_meta = header_meta.child(
             div()
                 .w_full()
-                .when(cap_rtl, |d| d.text_right())
+                .when(*cap_rtl, |d| d.text_right())
                 .font_family(body_font.clone())
                 .text_size(px(caption_size))
                 .line_height(px((caption_size * 1.5).round()))
                 .text_color(muted_ink)
-                .child(display_cap),
+                .child(display_cap.clone()),
         );
     }
     wrap = wrap.child(header_meta);
@@ -5055,18 +6156,17 @@ fn render_inline_table_block(
             .px(px(12.))
             .py(px(8.))
             .gap(px(12.));
-        for h in headers {
-            let (display_h, h_rtl) = format_bidi_display(h);
+        for (display_h, h_rtl) in headers {
             head_row = head_row.child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .when(h_rtl, |d| d.text_right())
+                    .when(*h_rtl, |d| d.text_right())
                     .text_size(px(cell_size))
                     .line_height(px(cell_lh))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ink)
-                    .child(display_h),
+                    .child(display_h.clone()),
             );
         }
         table = table.child(head_row);
@@ -5086,8 +6186,10 @@ fn render_inline_table_block(
                     d.border_b_1().border_color(with_alpha(rule_color, 0.7))
                 });
             for c_idx in 0..headers.len() {
-                let cell_text = row_cells.get(c_idx).map(String::as_str).unwrap_or("");
-                let (display_cell, cell_rtl) = format_bidi_display(cell_text);
+                let (display_cell, cell_rtl) = row_cells
+                    .get(c_idx)
+                    .map(|(s, r)| (s.clone(), *r))
+                    .unwrap_or_else(|| (String::new(), false));
                 tr = tr.child(
                     div()
                         .flex_1()
@@ -6281,5 +7383,582 @@ mod tests {
             },
         );
         assert_eq!(by_y, Some(3));
+    }
+
+    #[test]
+    fn reading_view_cache_reuses_and_invalidates_across_tiers() {
+        let doc = PdfDocumentData::load(None, "Demo Paper");
+        let opts = ReadingViewOptions::default();
+        let accent: Hsla = rgb(0x2563EB).into();
+        let fig_teal: Hsla = rgb(0x0D9488).into();
+        let amber: Hsla = rgb(0xF59E0B).into();
+
+        let mut figures = vec![ReadingFigureAsset {
+            label: "Figure 1".into(),
+            kind: "figure".into(),
+            number: 1,
+            page_index: 1,
+            caption: "Architecture diagram.".into(),
+            image: None,
+        }];
+        let mut links: Vec<Vec<PdfLinkHit>> = vec![Vec::new(); doc.page_count()];
+
+        let mut cache = ReadingViewCache::default();
+        cache.ensure_tier_a("Demo Paper", Some(&doc), &figures, &links);
+        cache.ensure_tier_b(&[], "", PageAppearance::Normal, accent, fig_teal, amber);
+        cache.ensure_layout(&opts, 1100.0, 1.0);
+        let (a0, b0, l0) = (cache.tier_a_gen, cache.tier_b_gen, cache.layout_gen);
+        assert_eq!((a0, b0, l0), (1, 1, 1));
+
+        // Identical inputs reuse all three tiers with zero rebuilds.
+        cache.ensure_tier_a("Demo Paper", Some(&doc), &figures, &links);
+        cache.ensure_tier_b(&[], "", PageAppearance::Normal, accent, fig_teal, amber);
+        cache.ensure_layout(&opts, 1100.0, 1.0);
+        assert_eq!((cache.tier_a_gen, cache.tier_b_gen, cache.layout_gen), (a0, b0, l0));
+
+        // Changing find_query or annotations invalidates Tier B only (Tier A & layout stay cached).
+        cache.ensure_tier_a("Demo Paper", Some(&doc), &figures, &links);
+        cache.ensure_tier_b(&[], "neural", PageAppearance::Normal, accent, fig_teal, amber);
+        cache.ensure_layout(&opts, 1100.0, 1.0);
+        assert_eq!(cache.tier_a_gen, a0);
+        assert_eq!(cache.tier_b_gen, b0 + 1);
+        assert_eq!(cache.layout_gen, l0);
+
+        let b1 = cache.tier_b_gen;
+        let ann = ReaderAnnotation {
+            id: "A1".into(),
+            annotation_type: "highlight".into(),
+            text: Some("clinical".into()),
+            comment: String::new(),
+            color: "#ffd400".into(),
+            page_index: 0,
+            rects: Vec::new(),
+            author_name: String::new(),
+            tags: Vec::new(),
+            ink_paths: Vec::new(),
+        };
+        cache.ensure_tier_b(&[ann], "neural", PageAppearance::Dark, accent, fig_teal, amber);
+        assert_eq!(cache.tier_a_gen, a0);
+        assert_eq!(cache.tier_b_gen, b1 + 1);
+
+        // Changing font size invalidates layout height cache only.
+        let mut larger_opts = opts.clone();
+        larger_opts.font_size = 20.0;
+        cache.ensure_layout(&larger_opts, 1100.0, 1.0);
+        assert_eq!(cache.tier_a_gen, a0);
+        assert_eq!(cache.layout_gen, l0 + 1);
+
+        // Async figure image arrival (None -> Some) MUST invalidate Tier A (and cascade to Tier B & layout).
+        let rgba = image::RgbaImage::from_raw(2, 2, vec![255u8; 16]).expect("2x2 rgba");
+        let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(rgba)]));
+        figures[0].image = Some(img);
+        cache.ensure_tier_a("Demo Paper", Some(&doc), &figures, &links);
+        cache.ensure_tier_b(&[], "neural", PageAppearance::Dark, accent, fig_teal, amber);
+        cache.ensure_layout(&larger_opts, 1100.0, 1.0);
+        assert_eq!(cache.tier_a_gen, a0 + 1);
+        assert_eq!(cache.tier_b_gen, b1 + 2);
+        assert_eq!(cache.layout_gen, l0 + 2);
+
+        // Adding a page link also invalidates Tier A.
+        let a_after_fig = cache.tier_a_gen;
+        if let Some(p0) = links.first_mut() {
+            p0.push(PdfLinkHit {
+                page_index: 0,
+                rect: crate::pdf_engine::NormalizedRect {
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.1,
+                    h: 0.02,
+                },
+                target_url: "https://example.org".into(),
+                target_page: None,
+                target_y: None,
+            });
+        }
+        cache.ensure_tier_a("Demo Paper", Some(&doc), &figures, &links);
+        assert_eq!(cache.tier_a_gen, a_after_fig + 1);
+    }
+
+    #[test]
+    fn fast_inline_spans_filter_annotations_by_page_and_preserve_utf8_boundaries() {
+        let text = "Über-fast  reflow cites Theorem 2 and Café-style rendering across pages.";
+        let ann_same_page = ReaderAnnotation {
+            id: "P0".into(),
+            annotation_type: "highlight".into(),
+            text: Some("Café-style".into()),
+            comment: String::new(),
+            color: "#ffd400".into(),
+            page_index: 0,
+            rects: Vec::new(),
+            author_name: String::new(),
+            tags: Vec::new(),
+            ink_paths: Vec::new(),
+        };
+        let ann_next_page = ReaderAnnotation {
+            id: "P1".into(),
+            annotation_type: "underline".into(),
+            text: Some("across pages".into()),
+            comment: String::new(),
+            color: "#2ea8e5".into(),
+            page_index: 1,
+            rects: Vec::new(),
+            author_name: String::new(),
+            tags: Vec::new(),
+            ink_paths: Vec::new(),
+        };
+        let ann_distant_page = ReaderAnnotation {
+            id: "P5".into(),
+            annotation_type: "highlight".into(),
+            text: Some("Über-fast".into()),
+            comment: String::new(),
+            color: "#ff6666".into(),
+            page_index: 5,
+            rects: Vec::new(),
+            author_name: String::new(),
+            tags: Vec::new(),
+            ink_paths: Vec::new(),
+        };
+
+        let layout = build_inline_text_spans(
+            text,
+            0,
+            "rendering",
+            &[ann_same_page, ann_next_page, ann_distant_page],
+            &HashMap::new(),
+            &[],
+            &[],
+            rgb(0x2563EB).into(),
+            rgb(0x0D9488).into(),
+            rgb(0xF59E0B).into(),
+            PageAppearance::Normal,
+        );
+
+        let highlighted_slices: Vec<&str> = layout
+            .highlights
+            .iter()
+            .map(|(r, _)| &text[r.clone()])
+            .collect();
+        assert!(
+            highlighted_slices.contains(&"Café-style"),
+            "same-page annotation must match: {highlighted_slices:?}"
+        );
+        assert!(
+            highlighted_slices.contains(&"across pages"),
+            "page_index + 1 stitched annotation must match: {highlighted_slices:?}"
+        );
+        assert!(
+            highlighted_slices.contains(&"rendering"),
+            "search query must match: {highlighted_slices:?}"
+        );
+        assert!(
+            !highlighted_slices.contains(&"Über-fast"),
+            "distant-page annotation must be skipped: {highlighted_slices:?}"
+        );
+
+        // Verify WhitespaceFoldedText handles multi-byte UTF-8 and collapsed whitespace runs.
+        let ws = WhitespaceFoldedText::new(text);
+        let found = ws.find_ranges(text, "über-fast reflow");
+        assert_eq!(found.len(), 1);
+        assert_eq!(&text[found[0].clone()], "Über-fast  reflow");
+    }
+
+    #[test]
+    fn virtualized_visible_slice_handles_small_large_and_unmeasured_viewports() {
+        // Small document (<= 40 items) with unmeasured viewport renders every item.
+        let small = vec![100.0f32; 25];
+        let small_slice = compute_visible_slice(&small, 0.0, 0.0, 600.0, 800.0);
+        assert_eq!((small_slice.start, small_slice.end), (0, 25));
+        assert_eq!(small_slice.top_spacer, 0.0);
+        assert_eq!(small_slice.bottom_spacer, 0.0);
+        assert_eq!(small_slice.total_height, 2500.0);
+
+        // Large document (> 40 items) with unmeasured viewport mounts a bounded initial window.
+        let large = vec![100.0f32; 200];
+        let init_slice = compute_visible_slice(&large, 0.0, 0.0, 600.0, 800.0);
+        assert_eq!(init_slice.start, 0);
+        assert!(init_slice.end < 50 && init_slice.end >= 20);
+        let init_vis: f32 = large[init_slice.start..init_slice.end].iter().sum();
+        assert!((init_slice.top_spacer + init_vis + init_slice.bottom_spacer - init_slice.total_height).abs() < 1e-2);
+
+        // Scrolled to middle of a large document with real viewport height.
+        let mid = compute_visible_slice(&large, 8000.0, 700.0, 600.0, 800.0);
+        assert!(mid.start > 60 && mid.start < 80, "got mid={mid:?}");
+        assert!(mid.end > 90 && mid.end < 110, "got mid={mid:?}");
+        let mid_vis: f32 = large[mid.start..mid.end].iter().sum();
+        assert!((mid.top_spacer + mid_vis + mid.bottom_spacer - mid.total_height).abs() < 1e-2);
+
+        // Scrolled past the very bottom still mounts the last item without panicking.
+        let end = compute_visible_slice(&large, 99_999.0, 700.0, 600.0, 800.0);
+        assert_eq!(end.end, 200);
+        assert_eq!(end.start, 199);
+        assert_eq!(end.bottom_spacer, 0.0);
+    }
+
+    #[test]
+    fn virtualized_references_and_outline_jump_offsets_resolve_offscreen_targets() {
+        // Build a synthetic multi-page doc with headings, paragraphs, and numbered references.
+        let p0 = vec![
+            mk_word("1.", 0.10, 0.12, 0.03, 0.024, 0),
+            mk_word("Introduction", 0.14, 0.12, 0.16, 0.024, 0),
+            mk_word("Body", 0.10, 0.22, 0.06, 0.015, 1),
+            mk_word("text", 0.17, 0.22, 0.05, 0.015, 1),
+            mk_word("cites", 0.23, 0.22, 0.06, 0.015, 1),
+            mk_word("[2].", 0.30, 0.22, 0.04, 0.015, 1),
+        ];
+        let p1 = vec![
+            mk_word("References", 0.10, 0.10, 0.14, 0.024, 0),
+            mk_word("[1]", 0.10, 0.18, 0.04, 0.014, 1),
+            mk_word("Alpha", 0.15, 0.18, 0.07, 0.014, 1),
+            mk_word("et", 0.23, 0.18, 0.03, 0.014, 1),
+            mk_word("al.", 0.27, 0.18, 0.04, 0.014, 1),
+            mk_word("(2020).", 0.32, 0.18, 0.08, 0.014, 1),
+            mk_word("First", 0.41, 0.18, 0.06, 0.014, 1),
+            mk_word("paper.", 0.48, 0.18, 0.08, 0.014, 1),
+            mk_word("[2]", 0.10, 0.26, 0.04, 0.014, 2),
+            mk_word("Beta", 0.15, 0.26, 0.06, 0.014, 2),
+            mk_word("et", 0.22, 0.26, 0.03, 0.014, 2),
+            mk_word("al.", 0.26, 0.26, 0.04, 0.014, 2),
+            mk_word("(2024).", 0.31, 0.26, 0.08, 0.014, 2),
+            mk_word("Second", 0.40, 0.26, 0.08, 0.014, 2),
+            mk_word("paper.", 0.49, 0.26, 0.08, 0.014, 2),
+        ];
+        let doc = mk_doc(vec![p0, p1]);
+        let mut cache = ReadingViewCache::default();
+        cache.ensure_tier_a("Test Study", Some(&doc), &[], &[]);
+        cache.ensure_layout(&ReadingViewOptions::default(), 1000.0, 1.0);
+
+        let model = cache.tier_a.as_ref().expect("tier A built");
+        let heights = cache.heights.borrow();
+        let tops = compute_child_tops(&heights.item_heights);
+        assert_eq!(tops.len(), model.items.len());
+        for w in tops.windows(2) {
+            assert!(w[1] > w[0], "cumulative item tops must strictly increase: {tops:?}");
+        }
+
+        // References are split into individual virtualized items with exact index lookup.
+        let ref1_idx = *model
+            .ref_index_to_item_idx
+            .get(&1)
+            .expect("reference 1 mapped");
+        let ref2_idx = *model
+            .ref_index_to_item_idx
+            .get(&2)
+            .expect("reference 2 mapped");
+        assert!(ref2_idx > ref1_idx);
+
+        // Outline match resolves both "Introduction" and "References" headings.
+        let intro_idx = match_outline_to_reading_anchor(&model.anchors, "Introduction", 0)
+            .expect("Introduction matched");
+        let refs_idx = match_outline_to_reading_anchor(&model.anchors, "References", 1)
+            .expect("References matched");
+        assert!(refs_idx > intro_idx);
+        assert!(ref1_idx > refs_idx);
+
+        // Offscreen jump offset for reference 2 exceeds reference 1 and Introduction.
+        let intro_y = reading_scroll_offset_for_child(intro_idx, tops[intro_idx], None);
+        let ref1_y = reading_scroll_offset_for_child(ref1_idx, tops[ref1_idx], None);
+        let ref2_y = reading_scroll_offset_for_child(ref2_idx, tops[ref2_idx], None);
+        assert!(ref2_y > ref1_y && ref1_y > intro_y);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "manual speed benchmark: cargo test --offline -p zn-ui-reader perf_benchmark_reading_view_and_pdf_raster -- --ignored --nocapture"]
+    fn perf_benchmark_reading_view_and_pdf_raster() {
+        use std::time::Instant;
+
+        let accent: Hsla = rgb(0x2563EB).into();
+        let fig_teal: Hsla = rgb(0x0D9488).into();
+        let amber: Hsla = rgb(0xF59E0B).into();
+        let opts = ReadingViewOptions::default();
+
+        // 1. Real bundled demo-article.pdf
+        let demo_doc = PdfDocumentData::load(None, "Demo Paper");
+        let demo_links: Vec<Vec<PdfLinkHit>> = demo_doc
+            .extract_pdf_links()
+            .into_iter()
+            .enumerate()
+            .map(|(p, links)| {
+                links
+                    .into_iter()
+                    .map(|l| match l.target {
+                        crate::pdf_engine::PdfLinkTarget::Uri(u) => PdfLinkHit {
+                            page_index: p,
+                            rect: l.rect,
+                            target_url: u,
+                            target_page: None,
+                            target_y: None,
+                        },
+                        crate::pdf_engine::PdfLinkTarget::Page { page, y_frac } => PdfLinkHit {
+                            page_index: p,
+                            rect: l.rect,
+                            target_url: String::new(),
+                            target_page: Some(page),
+                            target_y: y_frac,
+                        },
+                    })
+                    .collect()
+            })
+            .collect();
+        let demo_anns: Vec<ReaderAnnotation> = (0..10)
+            .map(|i| ReaderAnnotation {
+                id: format!("D{i}"),
+                annotation_type: "highlight".into(),
+                text: Some("transplant".into()),
+                comment: String::new(),
+                color: "#ffd400".into(),
+                page_index: i % demo_doc.page_count().max(1),
+                rects: Vec::new(),
+                author_name: String::new(),
+                tags: Vec::new(),
+                ink_paths: Vec::new(),
+            })
+            .collect();
+
+        let demo_iters = 10usize;
+        let t0 = Instant::now();
+        let mut demo_block_count = 0usize;
+        for _ in 0..demo_iters {
+            let blocks = build_structured_blocks(&demo_doc);
+            let link_candidates = build_reading_link_candidates(&demo_doc, &demo_links);
+            let fig_lookup = HashMap::new();
+            let ref_lookup: Vec<(usize, String)> = Vec::new();
+            demo_block_count = blocks.len();
+            for b in &blocks {
+                if let ReflowBlock::Paragraph {
+                    page_index, text, ..
+                } = b
+                {
+                    let _ = build_inline_text_spans(
+                        text,
+                        *page_index,
+                        "",
+                        &demo_anns,
+                        &fig_lookup,
+                        &ref_lookup,
+                        &link_candidates,
+                        accent,
+                        fig_teal,
+                        amber,
+                        PageAppearance::Normal,
+                    );
+                }
+            }
+        }
+        let demo_before_ms = t0.elapsed().as_secs_f64() * 1000.0 / demo_iters as f64;
+
+        let mut demo_cache = ReadingViewCache::default();
+        demo_cache.ensure_tier_a("Demo Paper", Some(&demo_doc), &[], &demo_links);
+        demo_cache.ensure_tier_b(&demo_anns, "", PageAppearance::Normal, accent, fig_teal, amber);
+        demo_cache.ensure_layout(&opts, 1100.0, 1.0);
+        let demo_total_items = demo_cache.tier_a.as_ref().map_or(0, |m| m.items.len());
+
+        let scroll_iters = 200usize;
+        let mut demo_mounted_sum = 0usize;
+        let t1 = Instant::now();
+        for i in 0..scroll_iters {
+            demo_cache.ensure_tier_a("Demo Paper", Some(&demo_doc), &[], &demo_links);
+            demo_cache.ensure_tier_b(&demo_anns, "", PageAppearance::Normal, accent, fig_teal, amber);
+            demo_cache.ensure_layout(&opts, 1100.0, 1.0);
+            let heights = demo_cache.heights.borrow();
+            let slice = compute_visible_slice(
+                &heights.item_heights,
+                (i as f32) * 45.0,
+                760.0,
+                600.0,
+                800.0,
+            );
+            demo_mounted_sum += slice.end - slice.start;
+        }
+        let demo_after_ms = t1.elapsed().as_secs_f64() * 1000.0 / scroll_iters as f64;
+
+        // 2. Large 20-page academic paper (160 paragraphs, 80 refs, 40 links, 30 annotations)
+        let mut pages = Vec::new();
+        for p in 0..16usize {
+            let mut words = Vec::new();
+            let mut line_idx = 0u32;
+            words.push(mk_word(&format!("{}.", p + 1), 0.10, 0.10, 0.03, 0.022, line_idx));
+            words.push(mk_word("Section", 0.14, 0.10, 0.09, 0.022, line_idx));
+            words.push(mk_word("Analysis", 0.24, 0.10, 0.11, 0.022, line_idx));
+            line_idx += 1;
+            for para in 0..10usize {
+                let base_y = 0.14 + (para as f32) * 0.078;
+                for row in 0..3usize {
+                    let y = base_y + (row as f32) * 0.018;
+                    let tokens = [
+                        "Clinical", "outcomes", "in", "cohort", "studies", "show", "marked",
+                        "survival", "gains", "as", "reported", "by", "[12, 15]", "and",
+                        "Figure", "1.",
+                    ];
+                    for (j, tok) in tokens.iter().enumerate() {
+                        words.push(mk_word(tok, 0.10 + (j as f32) * 0.05, y, 0.045, 0.013, line_idx));
+                    }
+                    line_idx += 1;
+                }
+            }
+            pages.push(words);
+        }
+        for rp in 0..4usize {
+            let mut words = Vec::new();
+            let mut line_idx = 0u32;
+            if rp == 0 {
+                words.push(mk_word("References", 0.10, 0.08, 0.14, 0.024, line_idx));
+                line_idx += 1;
+            }
+            for k in 0..20usize {
+                let ref_num = rp * 20 + k + 1;
+                let y = 0.12 + (k as f32) * 0.04;
+                let num = format!("[{ref_num}]");
+                let toks = [num.as_str(), "Smith", "et", "al.", "(2022).", "Transplant", "survival", "analysis."];
+                for (j, tok) in toks.iter().enumerate() {
+                    words.push(mk_word(tok, 0.10 + (j as f32) * 0.08, y, 0.07, 0.013, line_idx));
+                }
+                line_idx += 1;
+            }
+            pages.push(words);
+        }
+        let big_doc = mk_doc(pages);
+        let big_links: Vec<Vec<PdfLinkHit>> = (0..big_doc.page_count())
+            .map(|p| {
+                vec![
+                    PdfLinkHit {
+                        page_index: p,
+                        rect: crate::pdf_engine::NormalizedRect { x: 0.10, y: 0.14, w: 0.25, h: 0.02 },
+                        target_url: "https://example.org/study".into(),
+                        target_page: None,
+                        target_y: None,
+                    },
+                    PdfLinkHit {
+                        page_index: p,
+                        rect: crate::pdf_engine::NormalizedRect { x: 0.55, y: 0.22, w: 0.12, h: 0.02 },
+                        target_url: String::new(),
+                        target_page: Some(16),
+                        target_y: Some(0.2),
+                    },
+                ]
+            })
+            .collect();
+        let big_anns: Vec<ReaderAnnotation> = (0..30)
+            .map(|i| ReaderAnnotation {
+                id: format!("B{i}"),
+                annotation_type: "highlight".into(),
+                text: Some("survival gains".into()),
+                comment: String::new(),
+                color: "#ffd400".into(),
+                page_index: i % 16,
+                rects: Vec::new(),
+                author_name: String::new(),
+                tags: Vec::new(),
+                ink_paths: Vec::new(),
+            })
+            .collect();
+
+        let big_iters = 5usize;
+        let t2 = Instant::now();
+        let mut big_block_count = 0usize;
+        for _ in 0..big_iters {
+            let blocks = build_structured_blocks(&big_doc);
+            let link_candidates = build_reading_link_candidates(&big_doc, &big_links);
+            let fig_lookup = HashMap::new();
+            let ref_lookup: Vec<(usize, String)> = Vec::new();
+            big_block_count = blocks.len();
+            for b in &blocks {
+                if let ReflowBlock::Paragraph {
+                    page_index, text, ..
+                } = b
+                {
+                    let _ = build_inline_text_spans(
+                        text,
+                        *page_index,
+                        "",
+                        &big_anns,
+                        &fig_lookup,
+                        &ref_lookup,
+                        &link_candidates,
+                        accent,
+                        fig_teal,
+                        amber,
+                        PageAppearance::Normal,
+                    );
+                }
+            }
+        }
+        let big_before_ms = t2.elapsed().as_secs_f64() * 1000.0 / big_iters as f64;
+
+        let mut big_cache = ReadingViewCache::default();
+        let t_cold = Instant::now();
+        big_cache.ensure_tier_a("20-Page Paper", Some(&big_doc), &[], &big_links);
+        big_cache.ensure_tier_b(&big_anns, "", PageAppearance::Normal, accent, fig_teal, amber);
+        big_cache.ensure_layout(&opts, 1100.0, 1.0);
+        let big_cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+        let big_total_items = big_cache.tier_a.as_ref().map_or(0, |m| m.items.len());
+
+        let mut big_mounted_sum = 0usize;
+        let t3 = Instant::now();
+        for i in 0..scroll_iters {
+            big_cache.ensure_tier_a("20-Page Paper", Some(&big_doc), &[], &big_links);
+            big_cache.ensure_tier_b(&big_anns, "", PageAppearance::Normal, accent, fig_teal, amber);
+            big_cache.ensure_layout(&opts, 1100.0, 1.0);
+            let heights = big_cache.heights.borrow();
+            let slice = compute_visible_slice(
+                &heights.item_heights,
+                (i as f32) * 120.0,
+                760.0,
+                600.0,
+                800.0,
+            );
+            big_mounted_sum += slice.end - slice.start;
+        }
+        let big_after_ms = t3.elapsed().as_secs_f64() * 1000.0 / scroll_iters as f64;
+
+        // 3. Parallel vs sequential PDF rasterization on demo-article.pdf
+        let raster_pages = demo_doc.page_count().min(6);
+        let t_seq = Instant::now();
+        for p in 0..raster_pages {
+            let _ = crate::pdf_engine::rasterize_page(
+                &demo_doc.bytes,
+                p,
+                1.5,
+                0,
+                PageAppearance::Normal,
+            );
+        }
+        let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
+
+        let t_par = Instant::now();
+        std::thread::scope(|s| {
+            for p in 0..raster_pages {
+                let bytes = Arc::clone(&demo_doc.bytes);
+                s.spawn(move || {
+                    let _ = crate::pdf_engine::rasterize_page(
+                        &bytes,
+                        p,
+                        1.5,
+                        0,
+                        PageAppearance::Normal,
+                    );
+                });
+            }
+        });
+        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+
+        println!("BENCH_JSON={{\"demo_pages\":{},\"demo_blocks\":{},\"demo_total_items\":{},\"demo_avg_mounted\":{:.1},\"demo_before_ms\":{:.3},\"demo_after_ms\":{:.4},\"big_pages\":{},\"big_blocks\":{},\"big_total_items\":{},\"big_avg_mounted\":{:.1},\"big_before_ms\":{:.3},\"big_cold_ms\":{:.3},\"big_after_ms\":{:.4},\"pdf_pages\":{},\"pdf_seq_ms\":{:.2},\"pdf_par_ms\":{:.2}}}",
+            demo_doc.page_count(),
+            demo_block_count,
+            demo_total_items,
+            demo_mounted_sum as f64 / scroll_iters as f64,
+            demo_before_ms,
+            demo_after_ms,
+            big_doc.page_count(),
+            big_block_count,
+            big_total_items,
+            big_mounted_sum as f64 / scroll_iters as f64,
+            big_before_ms,
+            big_cold_ms,
+            big_after_ms,
+            raster_pages,
+            seq_ms,
+            par_ms,
+        );
     }
 }

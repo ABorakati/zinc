@@ -23,8 +23,8 @@ pub use ink_and_area::{
 };
 pub use pdf_engine::{
     lookup_memory_pdf, register_memory_pdf, unregister_memory_pdf, NativePdfLink, NormalizedRect,
-    OutlineEntry, PageAppearance, PageSection, PdfDocumentData, PdfLinkTarget, ReaderAnnotation,
-    SearchMatch, TextWord,
+    OutlineEntry, PageAppearance, PageSection, PdfDocumentData, PdfLinkTarget, PdfLoadError,
+    ReaderAnnotation, SearchMatch, TextWord,
 };
 pub use reader_view::{LinkCardProbe, ReaderView, ReadingViewProbe};
 pub use reading_view::{ReadingFigureAsset, ReadingViewAction, ReadingViewOptions, ReflowBlock};

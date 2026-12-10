@@ -924,6 +924,10 @@ fn main() {
         }
     }
 
+    if !is_automation {
+        zn_gpui_app::linux_desktop::ensure_desktop_integration();
+    }
+
     gpui_platform::application()
         .with_assets(ZincAssets::discover())
         .run(move |cx: &mut App| {
@@ -1293,6 +1297,7 @@ fn main() {
                         display_id,
                         titlebar: Some(build_titlebar_options()),
                         app_id: Some("org.zinc.app".to_owned()),
+                        icon: zn_gpui_app::zinc_window_icon(),
                         window_min_size: Some(size(
                             px(WINDOW_MIN_SIZE.0),
                             px(WINDOW_MIN_SIZE.1),

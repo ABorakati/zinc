@@ -1566,6 +1566,30 @@ impl CiteRuntime {
         clusters: &[Vec<String>],
         format: CiteOutputFormat,
     ) -> Result<(Vec<String>, String)> {
+        let full_clusters: Vec<CiteCluster> = clusters
+            .iter()
+            .enumerate()
+            .map(|(idx, ids)| CiteCluster::from_ids(format!("c{idx}"), ids))
+            .collect();
+        self.format_document_clusters_hayagriva(
+            style_xml,
+            lang,
+            csl_items,
+            &full_clusters,
+            &[],
+            format,
+        )
+    }
+
+    pub(crate) fn format_document_clusters_hayagriva(
+        &self,
+        style_xml: &str,
+        lang: &str,
+        csl_items: Vec<Value>,
+        clusters: &[CiteCluster],
+        uncited: &[String],
+        format: CiteOutputFormat,
+    ) -> Result<(Vec<String>, String)> {
         let mut items_map: HashMap<String, Value> = HashMap::with_capacity(csl_items.len());
         for (idx, mut item) in csl_items.into_iter().enumerate() {
             let id = item
@@ -1583,23 +1607,30 @@ impl CiteRuntime {
         let citations_input: Vec<zn_cite::driver::DocCitationInput> = clusters
             .iter()
             .enumerate()
-            .map(|(idx, ids)| zn_cite::driver::DocCitationInput {
+            .map(|(idx, c)| zn_cite::driver::DocCitationInput {
                 citation_id: format!("c{idx}"),
-                note_index: 0,
-                unsorted: false,
-                items: ids
+                note_index: c.note_index.unwrap_or(0) as usize,
+                unsorted: c.unsorted,
+                items: c
+                    .items
                     .iter()
-                    .map(|id| zn_cite::driver::DocCitationItemInput {
-                        id: id.clone(),
-                        locator: None,
-                        label: None,
-                        prefix: None,
-                        suffix: None,
-                        suppress_author: false,
-                        author_only: false,
+                    .map(|i| zn_cite::driver::DocCitationItemInput {
+                        id: i.id.clone(),
+                        locator: i.locator.clone(),
+                        label: i.label.clone(),
+                        prefix: i.prefix.clone(),
+                        suffix: i.suffix.clone(),
+                        suppress_author: i.suppress_author,
+                        author_only: i.author_only,
                     })
                     .collect(),
             })
+            .collect();
+
+        let uncited_ids: Vec<String> = uncited
+            .iter()
+            .filter(|id| items_map.contains_key(id.as_str()))
+            .cloned()
             .collect();
 
         let resp = zn_cite::format_doc(zn_cite::driver::FormatDocRequest {
@@ -1608,7 +1639,7 @@ impl CiteRuntime {
             lang: lang.to_owned(),
             citations: citations_input,
             items: items_map,
-            uncited: Vec::new(),
+            uncited: uncited_ids,
             want_bibliography: true,
         })
         .map_err(|e| anyhow!("Hayagriva document formatting failed: {e}"))?;
