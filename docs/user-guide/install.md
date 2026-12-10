@@ -1,139 +1,162 @@
 # Install
 
-Zinc runs on Windows, Linux and macOS. Each release on the **Releases** page of the repository has one download per system. The repository and its releases are public, so downloading needs no GitHub sign-in.
+Zinc runs on Windows, Linux, macOS, and directly in your browser. Each release on the **Releases** page of the repository is public and needs no GitHub sign-in.
 
-| System | Download | Needs |
-| --- | --- | --- |
-| Windows 10 or 11, 64-bit | `Zinc-<version>-win-x64-setup.exe` | Nothing else. No administrator rights. |
-| Linux, 64-bit (x86-64) | `Zinc-<version>-x86_64.AppImage` | A desktop on X11 or Wayland (through XWayland). For snapshots, EPUBs and the note editor: GTK 4 and WebKitGTK 6. |
-| macOS 13 or later, Apple Silicon | `Zinc-<version>-arm64.dmg` | Nothing else. Intel Macs are not supported. |
+| Platform | Recommended download | Also available | Needs |
+| --- | --- | --- | --- |
+| Windows 10 or 11, 64-bit | `Zinc-win-Setup.exe` | `Zinc-win-Portable.zip` | Nothing else. No administrator rights. |
+| Linux, 64-bit (x86-64) | `Zinc-linux-x64.AppImage` | `Zinc-<version>-linux-x64.tar.gz` | X11 or Wayland. Optional `libwebkit2gtk-4.1-0` for embedded web tabs. |
+| macOS 13+, Apple Silicon | `Zinc-osx-arm64-Setup.pkg` | `Zinc-osx-arm64-Portable.zip` | Nothing else. Intel Macs are not supported. |
+| Browser / Web (All OS) | `Zinc-Extension-<version>.zip` | `Zinc-Web-v<version>.zip` | Chrome, Edge, or Firefox. Zero local server required for the extension. |
 
-Some parts are Windows only for now: the Microsoft Word COM add-in, the Zinc browser connector's native-messaging helper, and the built-in sign-in window for Find Full Text. On Windows, Linux and macOS, Zinc works directly with the official Zotero Connector, the official LibreOffice Zotero plugin, WordCraft, Better BibTeX tools and Zotero 10 Local API tools over Zotero's standard local ports — including with the window closed when you turn on the background daemon or system tray (see [Existing Zotero plugins & tools](zotero-plugins.md)).
+On Windows, Linux, and macOS, Zinc works with the **Zinc Browser Extension** (including one-click native-messaging host registration in **Settings > Integrations**), the official Zotero Connector (`:23119`), LibreOffice Writer / WordCraft (`:23116`), Better BibTeX tools, and Zotero 10 Local API tools — including with the window closed when the background daemon or system tray is enabled (see [Existing Zotero plugins & tools](zotero-plugins.md)). The Microsoft Word COM add-in is Windows-only; on macOS and Linux, use LibreOffice/WordCraft, Quick Cite Anywhere (`Cmd+Shift+Y` / `Ctrl+Alt+K`), or the Document Citation Scanner.
 
 ## Windows
 
-1. Download `Zinc-<version>-win-x64-setup.exe`. Earlier releases were named `Zinc-Setup-<version>.exe` (version 0.1.2 and earlier: `ZoteroNext-Setup-<version>.exe`).
-2. Run it. If Windows shows **Windows protected your PC** (SmartScreen), click **More info**, then **Run anyway**. The installer is not code-signed yet, so Windows does not know the publisher.
-3. Choose the components and tasks:
-   - **Word add-in**: ticked by default. See [The Word add-in](word.md). Untick it if you do not use Word.
-   - **Browser connector**: ticked by default. It saves pages from Chrome or Edge even when Zinc is closed. You load the extension yourself once; see [Adding items](adding-items.md).
-   - A desktop shortcut (optional).
-4. Finish. Start **Zinc** from the Start menu.
+1. Download `Zinc-win-Setup.exe` (or `Zinc-win-Portable.zip` for a portable folder).
+2. Run `Zinc-win-Setup.exe`. If Windows SmartScreen warns about an unknown publisher, click **More info**, then **Run anyway**.
+3. Follow the **First-Run Setup** wizard to create/import a library, choose your citation engine, and set up the Word add-in and browser connector.
 
-The program goes into `%LOCALAPPDATA%\Programs\Zinc`, with a Start-menu shortcut and an entry named **Zinc** in **Apps & features** (under the current user). Older builds used `%LOCALAPPDATA%\Programs\Zotero Next`. The installer never touches your library, your settings or your logs.
+The Velopack installer places Zinc in `%LOCALAPPDATA%\Zinc` without administrator rights and never touches your library, settings, or logs on upgrade or uninstall.
 
-### Upgrading
+### Upgrading & Uninstalling
 
-Run a newer installer over the old one, or let the app update itself ([Updates](updates.md); versions 0.1.11 and later can do this, earlier ones need the installer). Files are replaced in place and your choice of components is remembered. If Zinc is running, the installer asks to close it. A silent install closes it for you and fails if the app does not close. If Word is open, the installer leaves an installed add-in as it is. If a copy from an older Zinc installer is found, the new installer closes Zinc, removes that copy and installs the new one. Your library, attachments and settings are kept, and you never end up with two copies of Zinc.
-
-### Silent install
-
-For scripted installs:
-
-```
-Zinc-<version>-win-x64-setup.exe /S
-```
-
-Useful extras: `/COMPONENTS="app"`, `"app,word"` or `"app,word,connector"`, `/TASKS="desktopicon"`, `/ZNRELAUNCH` (start Zinc again after a silent install) and `/DIR="<folder>"`. The standard NSIS switch `/D=<folder>` also works, but it must be the last switch and takes no quotes. Without `/COMPONENTS`, an update keeps the components you already have, and a new install gets all three. The earlier switches `/VERYSILENT`, `/SILENT` and `/SUPPRESSMSGBOXES` still mean silent, and `/NORESTART` and `/LOG=` are ignored, so Zinc copies installed with the older installer can still update. The installer has no log switch.
-
-### Uninstall
-
-Use **Apps & features** (the entry is **Zinc**), or run `uninstall.exe /S` from the install folder. Add `/REMOVEDATA` to remove settings and logs too. The uninstaller removes the program files and its registry entries (and the Word add-in's registration). Run by hand, it then asks whether to also remove settings and logs (the default is No). A silent run keeps them unless you pass `/REMOVEDATA`. Removing them deletes `%APPDATA%\zotero-next-gpui` apart from any `*.sqlite` and `*.db` files, the web tabs' WebView2 profile, and the Word add-in's own data folders. A library is never removed.
+Zinc checks for and applies Velopack delta updates automatically ([Updates](updates.md)). You can also run a newer `Zinc-win-Setup.exe` over an existing install. To uninstall, use **Apps & features** (the entry is **Zinc**) — your library files are never removed.
 
 ## Linux
 
-The AppImage is one file that runs without installing anything.
+The AppImage is a single file that runs without root or administrator rights.
 
-1. Download `Zinc-<version>-x86_64.AppImage`.
-2. Make it executable: `chmod +x Zinc-<version>-x86_64.AppImage`, or allow it to run as a program in the file manager's properties.
-3. Run it. Linux shows no warning for it.
+1. Download `Zinc-linux-x64.AppImage`.
+2. Make it executable: `chmod +x Zinc-linux-x64.AppImage`, or enable *Allow executing file as program* in your file manager.
+3. Run it. If FUSE is unavailable, download `Zinc-<version>-linux-x64.tar.gz`, extract it, and run `./Zinc/zinc-gpui`.
 
-To add Zinc to the applications menu, use an AppImage manager such as Gear Lever or AppImageLauncher, or keep the file somewhere permanent and create a launcher for it.
+To add Zinc to your applications menu, keep the AppImage in a permanent folder (such as `~/AppImages` or `~/Applications`) and use Gear Lever, AppImageLauncher, or a `.desktop` launcher. PDFs, citations, and imports are 100% built-in; embedded web tabs use WebKitGTK (`libwebkit2gtk-4.1-0`).
 
-Zinc runs on X11, and on Wayland desktops through XWayland, because it places the web view's window itself. Snapshots, EPUBs and the rich note editor need GTK 4 and WebKitGTK 6 (on Debian and Ubuntu, the package `libwebkitgtk-6.0-4`). Without them, those open in their default app instead; the library, the PDF reader and sync do not need them. Printing uses GTK's print dialog and CUPS.
-
-Zinc updates itself ([Updates](updates.md)) if you can write to the folder that holds the AppImage. To update by hand, download the newer AppImage and replace the old file. To uninstall, delete the file. Settings and logs stay in `~/.config/zotero-next-gpui`, and a library you created stays where you put it (by default `~/.local/share/zotero-next/library.sqlite`).
+Zinc updates itself in place via Velopack ([Updates](updates.md)) when the AppImage lives in a writable folder. Settings and logs stay in `~/.config/zotero-next-gpui`, and libraries stay where you create them (by default `~/.local/share/zotero-next/library.sqlite`).
 
 ## macOS
 
-1. Download `Zinc-<version>-arm64.dmg` and open it.
-2. Drag **Zinc** to **Applications**.
-3. The app is not notarised by Apple yet, so macOS says it cannot check it. The first time, open the **Applications** folder, right-click **Zinc** and choose **Open**, then **Open** again. On macOS 15 and later, if there is no **Open** button, try to open Zinc once, then go to **System Settings > Privacy & Security** and click **Open Anyway**.
+1. Download `Zinc-osx-arm64-Setup.pkg` and run it (or unzip `Zinc-osx-arm64-Portable.zip` and drag **Zinc.app** to `/Applications`).
+2. Because the build is ad-hoc signed rather than Apple-notarized yet, approve the first launch in Gatekeeper: right-click **Zinc.app** → **Open** → **Open**. On macOS 15+, try opening it once, then open **System Settings → Privacy & Security** and click **Open Anyway**.
+3. Follow First-Run Setup to open or import a library and configure connectors.
 
-Zinc updates itself ([Updates](updates.md)) once it is in Applications or another folder you can write to. To update by hand, drag the newer Zinc over the old one. To uninstall, move Zinc to the Bin. Settings and logs stay in `~/Library/Application Support/zotero-next-gpui`, and a library you created stays where you put it (by default `~/Library/Application Support/zotero-next/library.sqlite`).
+Zinc updates itself via Velopack ([Updates](updates.md)). Settings and logs stay in `~/Library/Application Support/zotero-next-gpui`.
 
-## The browser edition
+## Browser Extension & Web Edition (All Platforms)
 
-Each release also has `Zinc-Web-<tag>.zip`: the same interface and core built for the browser, with GPUI, SQLite and PDFium compiled to WebAssembly and Zotero's layout analysis for the reader. It runs in a recent Chrome, Edge, Firefox or Safari on any system.
+### Browser Extension (Recommended default)
 
-1. Download `Zinc-Web-<tag>.zip` (`ZoteroNext-Web-<tag>.zip` up to 0.1.2) from the **Releases** page and unzip it.
-2. In the unzipped folder, start a static web server, for example `python3 -m http.server 8080`. Browsers only run WebAssembly and workers over `http://`, so opening `index.html` from disk does not work.
-3. Open `http://localhost:8080`. Add `?open=demo` to open the demo article in the PDF reader, and `&view=reading` for its reading view.
+`Zinc-Extension-<version>.zip` bundles the clean-room MV3 browser connector **and** the full pure-Rust WebAssembly Zinc app (library, PDF reader, reading view, and `citeproc-rs` citations) inside Chrome, Edge, or Firefox with **zero local server**:
 
-For now the browser edition opens a demo library of well-known papers and keeps changes only until you close the tab. Web tabs, sync, importing files and anything else that needs your disk are in the desktop app only. The same build runs on the website's Demo page.
+1. Download `Zinc-Extension-<version>.zip` from the **Releases** page and extract it to a permanent folder (for example `~/Applications/Zinc-Extension` or `%LOCALAPPDATA%\Zinc\extension`). Do not delete this folder after loading it.
+2. Open your browser's extensions page:
+   - Chrome: `chrome://extensions`
+   - Edge: `edge://extensions`
+   - Firefox: `about:debugging#/runtime/this-firefox`
+3. In Chrome/Edge, enable **Developer mode** and click **Load unpacked**, then choose the extracted folder. (In Firefox, click **Load Temporary Add-on** and select `manifest.json`.)
+4. Pin the **Zinc** toolbar button. Click it on any journal article, preprint, or PDF to save; right-click it and choose **Open Zinc library** to open your full offline library in a browser tab. When Desktop Zinc is open (or its native-messaging host is registered in **Settings → Integrations**), saved items go straight into your desktop library.
+
+### Self-Hosted Static Web Bundle (`Zinc-Web-v<version>.zip`)
+
+If you want to host Zinc on a static web server, university intranet, or `localhost`:
+
+1. Download `Zinc-Web-v<version>.zip` and unzip it.
+2. Upload the unzipped folder to any static host (GitHub Pages, Cloudflare Pages, Netlify, Nginx, Caddy) or run `python3 -m http.server 8080` inside the folder and open `http://localhost:8080` (browsers block WebAssembly over `file://`; no COOP/COEP headers are required).
+3. Your library persists in that origin's IndexedDB (`zinc-web-storage`). Append `?open=demo` to jump into the reader or `?theme=system` to follow OS light/dark mode.
 
 ## Install with an AI agent
 
-An agent with a shell, such as Claude Code, can do the install for you. Give it this page and ask it to follow this section. The **Download** page has a prompt to copy.
+An agent with a shell (such as Claude Code, Codex, or Antigravity) can install Zinc and the Browser Extension for you. Give it this page and ask it to follow this section. The **Download** page has a ready-to-copy prompt.
 
 The steps below are written for the agent.
 
-1. **Find the system.** Windows (x64), Linux (x86-64) or macOS (Apple Silicon). Any other system or CPU is not supported: tell the user and stop.
-2. **Ask the user first.** On Windows, ask which parts they want: the app, the Word add-in and the browser connector (the default is all three). If they want the Word add-in, ask them to close Word. A silent install leaves the add-in as it is while Word is open.
-3. **Download the release asset** from the latest release, https://github.com/ABorakati/zinc/releases/latest (public, no sign-in needed). With the GitHub CLI:
+1. **Detect the platform.** Identify whether the user is on Windows (x64), Linux (x86-64), macOS (Apple Silicon), or wants a browser-only install (any OS, including ChromeOS / Intel Mac). If the user wants a desktop build on an unsupported CPU (such as Intel Mac or Linux ARM64), tell them and offer the Browser Extension instead.
+2. **Ask the user what they want installed.**
+   - **Desktop app + Browser Extension** (recommended default on Windows, Linux, and macOS),
+   - **Browser Extension only** (`Zinc-Extension-*.zip`, works offline in Chrome/Edge/Firefox with zero local server), or
+   - **Desktop app only** (plus optional self-hosted `Zinc-Web-*.zip` if they ask for it).
+   - On Windows, if they plan to set up the Microsoft Word COM add-in, ask them to close Word first.
+3. **Download the release asset(s)** from the latest release, https://github.com/ABorakati/zinc/releases/latest (public, no sign-in needed). With the GitHub CLI:
 
    ```sh
-   # pattern: Windows "Zinc-*-win-x64-setup.exe", Linux "Zinc-*-x86_64.AppImage", macOS "Zinc-*-arm64.dmg"
+   # Desktop asset patterns:
+   #   Windows: "Zinc-win-Setup.exe" (or "Zinc-win-Portable.zip")
+   #   Linux:   "Zinc-linux-x64.AppImage" (or "Zinc-*-linux-x64.tar.gz")
+   #   macOS:   "Zinc-osx-arm64-Setup.pkg" (or "Zinc-osx-arm64-Portable.zip")
+   # Browser Extension (recommended default for browser/web):
+   #   All OS:  "Zinc-Extension-*.zip"
+   # Optional self-hosted static web bundle:
+   #   All OS:  "Zinc-Web-*.zip"
    gh release download --repo ABorakati/zinc --pattern "<pattern>" --dir <temporary folder> --clobber
    ```
 
-   Without `gh`, read the file names from https://api.github.com/repos/ABorakati/zinc/releases/latest (`assets[].browser_download_url`) and download the one that matches.
+   Also download the matching `*.sha256` file for desktop assets and verify the SHA-256 checksum (or run `gh attestation verify <file> -R ABorakati/zinc`). Without `gh`, fetch `https://api.github.com/repos/ABorakati/zinc/releases/latest` and download matching `assets[].browser_download_url` entries.
 
-4. **Install it.**
-   - **Windows** (PowerShell), with the parts the user chose:
+4. **Install the Desktop app** (if selected):
+   - **Windows** (PowerShell):
 
      ```powershell
-     $setup = Get-ChildItem <temporary folder> -Filter "Zinc-*-win-x64-setup.exe" | Select-Object -Last 1
-     Start-Process $setup.FullName -Wait -ArgumentList '/S', '/COMPONENTS="app,word,connector"'
-     Test-Path "$env:LOCALAPPDATA\Programs\Zinc\zinc-gpui.exe"   # must be True; if not, tell the user the install failed
+     $setup = Get-ChildItem <temporary folder> -Filter "Zinc-win-Setup.exe" | Select-Object -Last 1
+     Start-Process $setup.FullName -Wait -ArgumentList '--silent'
+     Test-Path "$env:LOCALAPPDATA\Zinc\current\zinc-gpui.exe"   # must be True; if not, report failure
      ```
 
-     There is no administrator prompt, and a silent install shows no SmartScreen warning.
-   - **Linux**: move the AppImage to a folder the user agrees to (for example `~/Applications`), then `chmod +x` it. Check that WebKitGTK 6 is installed (`ldconfig -p | grep libwebkitgtk-6.0`). If it is not, tell the user which package provides it on their distribution; do not install system packages without asking.
-   - **macOS**: mount the image, copy the app, and unmount it:
+   - **Linux**: move `Zinc-linux-x64.AppImage` to a permanent folder the user agrees to (for example `~/AppImages/Zinc-linux-x64.AppImage` or `~/Applications/Zinc-linux-x64.AppImage`) and run `chmod +x` on it. Optionally check whether `libwebkit2gtk-4.1.so.0` is installed (`ldconfig -p | grep libwebkit2gtk-4.1`); if missing, mention it as optional for embedded web tabs — never install system packages without asking.
+   - **macOS**: either install the `.pkg` with user confirmation or unzip `Zinc-osx-arm64-Portable.zip` into `/Applications/Zinc.app`:
 
      ```sh
-     hdiutil attach -nobrowse -mountpoint /tmp/zinc-dmg <temporary folder>/Zinc-*-arm64.dmg
-     ditto /tmp/zinc-dmg/Zinc.app /Applications/Zinc.app
-     hdiutil detach /tmp/zinc-dmg
+     ditto -xk <temporary folder>/Zinc-osx-arm64-Portable.zip /tmp/zinc-mac
+     ditto /tmp/zinc-mac/Zinc.app /Applications/Zinc.app
      ```
 
-     Do not remove the quarantine flag or change Gatekeeper settings. Tell the user to open Zinc the first time with right-click > **Open**.
-5. **Never touch security settings.** Do not change SmartScreen, Gatekeeper or any other security setting.
-6. **Hand over to the user.** These steps need a person:
-   - **Start Zinc** and choose a library (see [First run](first-run.md)). Importing from Zotero only reads the Zotero data folder. Do not copy, move or edit the Zotero data folder or a library file yourself.
-   - **Windows, if they chose the browser connector: load the extension.** A browser does not let a program add an extension. Tell the user: open `edge://extensions` or `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**, and pick `%LOCALAPPDATA%\Programs\Zinc\connector\extension`. The extension id must be `pakgagonakcalfbmckaolkpidcojacaf`.
-   - **Linux and macOS: saving from the browser and citing in LibreOffice / WordCraft.** Suggest the official Zotero Connector (and the official LibreOffice Zotero plugin or WordCraft). They work with Zinc over Zotero's ports (`23119` and `23116`), and turning on **Background daemon** or **System tray** under **Settings > Integrations** keeps them working when Zinc's window is closed ([Existing Zotero plugins & tools](zotero-plugins.md)).
-7. **Connect the agent to the library (optional).** Ask the user first. When Zinc is running, its library MCP server answers on `http://127.0.0.1:23120/mcp` on every system. For Claude Code:
+     Do not strip quarantine flags or change Gatekeeper settings. Tell the user to open Zinc the first time with right-click → **Open** (or **System Settings → Privacy & Security → Open Anyway** on macOS 15+).
+
+5. **Extract the Browser Extension** (if selected — recommended on all platforms):
+   - Extract `Zinc-Extension-*.zip` into a **permanent** directory (never leave it in `/tmp`, because Chrome/Edge reads unpacked extensions from disk on every launch):
+     - **Linux / macOS**: `~/Applications/Zinc-Extension` (or `~/.local/share/zinc-extension`)
+     - **Windows**: `%LOCALAPPDATA%\Zinc\extension`
+   - Verify `manifest.json` exists directly inside that folder:
+
+     ```sh
+     mkdir -p ~/Applications/Zinc-Extension
+     unzip -qo <temporary folder>/Zinc-Extension-*.zip -d ~/Applications/Zinc-Extension
+     test -f ~/Applications/Zinc-Extension/manifest.json
+     ```
+
+     ```powershell
+     $extDir = "$env:LOCALAPPDATA\Zinc\extension"
+     New-Item -ItemType Directory -Force -Path $extDir | Out-Null
+     Expand-Archive -Path (Get-ChildItem <temporary folder> -Filter "Zinc-Extension-*.zip" | Select-Object -First 1).FullName -DestinationPath $extDir -Force
+     Test-Path "$extDir\manifest.json"
+     ```
+
+   - If the user also requested the optional **self-hosted static Web bundle** (`Zinc-Web-*.zip`), extract it to a permanent folder they choose and show them the static server command (`python3 -m http.server 8080`).
+
+6. **Never touch security settings.** Do not change SmartScreen, Gatekeeper, browser policies, or any OS security setting.
+7. **Hand over the final browser & first-run steps to the user.** Browsers do not allow external scripts to sideload unpacked extensions, so tell the user the exact path you extracted and these steps:
+   - **Load the Browser Extension:** open `chrome://extensions` or `edge://extensions`, turn on **Developer mode**, click **Load unpacked**, and select the permanent extension folder (for Firefox, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and choose `manifest.json` inside that folder). Pin the Zinc toolbar icon to save pages or right-click → **Open Zinc library** to use Zinc in a browser tab with zero server.
+   - **Start Desktop Zinc** (if installed) and complete the 4-step **First-Run Setup** wizard (choose or import a library, pick a citation engine, register Word / LibreOffice / browser native-messaging connectors, and optionally connect Zotero Sync). Do not copy, move, or edit the user's Zotero data folder or existing library files yourself.
+8. **Connect the agent to the library via MCP (optional).** Ask the user first. When Desktop Zinc is running, its MCP server listens on `http://127.0.0.1:23120/mcp` (and stdio is available via `--mcp-stdio`) on Windows, Linux, and macOS:
 
    ```sh
-   claude mcp add --transport http zotero-next-http --scope user http://127.0.0.1:23120/mcp
+   claude mcp add --transport http zinc --scope user http://127.0.0.1:23120/mcp
    ```
 
-   On Windows the Word add-in has its own MCP server, which needs a token from a file. Follow [MCP for AI agents](mcp.md) and never print the token.
-8. **Clean up.** Delete the temporary folder (the download and the log) once the install has worked.
+   See [MCP for AI agents](mcp.md) for stdio and Word MCP options; never print secret tokens.
+9. **Clean up.** Delete the temporary download folder once verification succeeds (keep the permanent AppImage and Browser Extension folders intact).
 
 ## Checking a download
 
-The Linux AppImage, the macOS disk image, the Zinc Connector zips and the browser edition's zip are built by GitHub Actions, and from 0.1.18 each comes with a GitHub attestation: a signed record of the workflow and commit that built it. With the [GitHub CLI](https://cli.github.com/) installed:
+All desktop packages, `Zinc-Extension-<version>.zip`, and `Zinc-Web-v<version>.zip` are built in GitHub Actions and ship with GitHub build provenance attestations (and `.sha256` checksum files for desktop binaries). Verify any downloaded file with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-gh attestation verify Zinc-0.1.18-x86_64.AppImage -R ABorakati/zinc
+gh attestation verify Zinc-linux-x64.AppImage -R ABorakati/zinc
+gh attestation verify Zinc-Extension-0.4.8.zip -R ABorakati/zinc
 ```
-
-The Windows installer is built outside GitHub Actions and has no attestation. Its SHA-256 is in the `.json` file next to it on the release page.
 
 ## Notes
 
-- Windows: web tabs and the rich note editor use Microsoft Edge WebView2, preinstalled on Windows 11; see [Troubleshooting](troubleshooting.md) if they do not appear. The Word add-in is built for .NET Framework 4.8 and works with desktop Word.
-- macOS: web tabs and the note editor use the system's WebKit; nothing to install.
+- **Windows:** web tabs and the rich note editor use Microsoft Edge WebView2 (preinstalled on Windows 11); the Word COM add-in uses .NET Framework 4.8.
+- **macOS:** web tabs use the system's WebKit; nothing extra to install.
+- **Linux:** PDFs, EPUBs, citations, and imports are pure Rust with no WebKit requirement; embedded web tabs use WebKitGTK (`libwebkit2gtk-4.1-0`).

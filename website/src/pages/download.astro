@@ -20,7 +20,7 @@ const extZip = `${dlBase}/Zinc-Extension-${version}.zip`;
 const releases = `https://github.com/ABorakati/zinc/releases/tag/v${version}`;
 // what to paste into an agent; the page's address is filled in by the script below (the site has no fixed origin)
 const agentGuide = `${base}user-guide/install.md`;
-const agentPrompt = (url: string) => `Install Zinc on this computer for me. Follow the steps under "Install with an AI agent" in ${url} . Ask me before anything that needs my choice, and do not change any security settings.`;
+const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser extension) on this computer for me. Follow the steps under "Install with an AI agent" in ${url} . Ask me before anything that needs my choice, and do not change any security settings.`;
 ---
 <Site page="download" title="Download" description="Download Zinc, free and open source, for Windows, macOS, Linux, or the standalone Web Edition. Set up the Word add-in and browser connector, or let an AI agent install it.">
 	<section class="hero">
@@ -227,7 +227,7 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 		<div class="wrap volume" style="align-items: start">
 			<div class="prose">
 				<h2 class="h2" style="margin-bottom: 1.1rem">Install with an agent</h2>
-				<p>An AI agent with a shell, such as Claude Code, can install Zinc for you on Windows, Linux, or macOS. It downloads the right release with the GitHub CLI, installs it, checks it, and hands back the steps that need you: choosing a library and loading the browser extension.</p>
+				<p>An AI agent with a shell, such as Claude Code, can install Desktop Zinc and extract the Browser Extension for you on Windows, Linux, or macOS (or set up the Browser Extension alone on any platform). It downloads and verifies the latest release with the GitHub CLI, installs it, and hands back the steps that need you: loading the unpacked extension folder in your browser and choosing a library.</p>
 				<p>Copy the prompt and paste it into the agent. The steps it follows are written out at the end of the <a href={`${base}user-guide/install/#install-with-an-ai-agent`}>install guide</a>, so you can read exactly what it will do first.</p>
 			</div>
 			<div class="card">
@@ -263,7 +263,7 @@ const agentPrompt = (url: string) => `Install Zinc on this computer for me. Foll
 		</div>
 	</section>
 
-	<script is:inline define:vars={{ version, winSetup, winPortable, macPkg, macPortable, linuxAppImage, linuxTarGz, webZip }}>
+	<script is:inline define:vars={{ version, winSetup, winPortable, macPkg, macPortable, linuxAppImage, linuxTarGz, webZip, extZip }}>
 		(() => {
 			// Platform detection + switcher
 			const meta = {
