@@ -5,15 +5,17 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use gpui::{
-    Anchor, App, Bounds, Div, FontWeight, Pixels, anchored, deferred, HighlightStyle, Hsla, InteractiveElement, InteractiveText, ObjectFit,
-    ParentElement, RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, StyledText, UnderlineStyle, Window, div, img, px, rgb,
+    Anchor, App, Bounds, Div, FontWeight, HighlightStyle, Hsla, InteractiveElement,
+    InteractiveText, MouseButton, ObjectFit, ParentElement, Pixels, RenderImage, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, StyledText, UnderlineStyle,
+    Window, anchored, deferred, div, img, px, rgb,
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, is_rtl, safe_truncate_chars};
 use zn_ui_theme::{ColorSchemeId, ThemeTokens, WhenExt, icon, parse_hex_color, with_alpha};
 
 use crate::citations_overlay::{
-    ActiveReaderPopover, PopoverAction, PopoverRefView, render_citation_popover,
+    ActiveReaderPopover, InternalLinkCard, PdfLinkHit, PopoverAction, PopoverRefView,
+    render_citation_popover, render_internal_link_card,
 };
 use crate::pdf_engine::{PageAppearance, PdfDocumentData, ReaderAnnotation, TextWord};
 
@@ -135,12 +137,44 @@ pub enum ReadingViewAction {
         x: f32,
         y: f32,
     },
+    /// Mouse is over an internal PDF link (theorem, equation, section, footnote).
+    HoverInternalLink {
+        source_page: usize,
+        link_index: usize,
+        target_page: usize,
+        target_y: Option<f32>,
+        x: f32,
+        y: f32,
+    },
+    /// Click on an internal PDF link: pin its preview card (matching PDF view & citations).
+    ClickInternalLink {
+        source_page: usize,
+        link_index: usize,
+        target_page: usize,
+        target_y: Option<f32>,
+    },
+    /// Mouse is over an external URL or DOI link.
+    HoverExternalLink {
+        source_page: usize,
+        link_index: usize,
+        url: String,
+        x: f32,
+        y: f32,
+    },
+    /// Click on an external URL or DOI link: pin its address card.
+    ClickExternalLink {
+        source_page: usize,
+        link_index: usize,
+        url: String,
+    },
     /// Mouse left every hoverable span.
     HoverEnd,
     /// Mouse entered (`true`) or left (`false`) the floating hover card itself.
     CardHover(bool),
     /// Button pressed inside the floating hover card.
     Popover(PopoverAction),
+    /// Click outside a pinned hover card to close it.
+    DismissPopover,
     /// Enlarge a figure or table picture in place.
     OpenFigure { label: String, page_index: usize },
     /// Close the enlarged figure.
@@ -157,13 +191,15 @@ pub struct ReadingLightbox {
 }
 
 /// Transient overlays and shared layout state owned by the reader and drawn on top of the
-/// Reading View (hover card for citations / figure mentions, enlarged figure).
+/// Reading View (hover card for citations, figure mentions, internal/external links, and
+/// enlarged figure).
 pub struct ReadingOverlay<'a> {
     pub popover: Option<&'a ActiveReaderPopover>,
     pub popover_anchor: Option<(f32, f32)>,
     pub popover_pinned: bool,
     pub resolved_refs: Vec<PopoverRefView>,
     pub popover_thumb: Option<Arc<RenderImage>>,
+    pub link_card: Option<InternalLinkCard<'a>>,
     pub lightbox: Option<ReadingLightbox>,
     /// Filled while painting: window bounds of each reference-list row, keyed by reference
     /// number, so the reader can scroll to a reference.
@@ -362,11 +398,14 @@ pub fn reading_scroll_offset_for_child(
 struct ReadingOutlineRequest {
     title: String,
     page: usize,
+    y_frac: Option<f32>,
+    snippet: Option<String>,
 }
 
 struct ReadingNavSlot {
     owner: Weak<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     anchors: Vec<ReadingBlockAnchor>,
+    block_texts: Vec<String>,
     child_tops: Vec<f32>,
     pending_jump: Option<ReadingOutlineRequest>,
     last_matched: Option<ReadingBlockAnchor>,
@@ -390,6 +429,7 @@ fn with_reading_nav_slot<R>(
             slots.push(ReadingNavSlot {
                 owner: Rc::downgrade(owner),
                 anchors: Vec::new(),
+                block_texts: Vec::new(),
                 child_tops: Vec::new(),
                 pending_jump: None,
                 last_matched: None,
@@ -400,7 +440,10 @@ fn with_reading_nav_slot<R>(
     })
 }
 
-fn build_reading_anchors_for_doc(doc: &PdfDocumentData, title: &str) -> Vec<ReadingBlockAnchor> {
+fn build_reading_anchors_for_doc(
+    doc: &PdfDocumentData,
+    title: &str,
+) -> (Vec<ReadingBlockAnchor>, Vec<String>) {
     let mut blocks = build_structured_blocks(doc);
     let norm_title = normalize_outline_title(title);
     if norm_title.len() >= 12 {
@@ -426,15 +469,18 @@ fn build_reading_anchors_for_doc(doc: &PdfDocumentData, title: &str) -> Vec<Read
     }
 
     let mut anchors = Vec::with_capacity(blocks.len() + 1);
+    let mut block_texts = Vec::with_capacity(blocks.len() + 1);
     anchors.push(ReadingBlockAnchor {
         child_index: 0,
         page_index: 0,
         heading: Some(title.to_owned()),
     });
+    block_texts.push(normalize_outline_title(title));
     let mut next_child_idx = 1usize;
     let mut references_section_started = false;
     let mut refs_first_page: Option<usize> = None;
     let mut refs_header = false;
+    let mut refs_text = String::new();
 
     for block in blocks {
         let is_ref_item = matches!(block, ReflowBlock::ReferenceListItem { .. });
@@ -445,6 +491,8 @@ fn build_reading_anchors_for_doc(doc: &PdfDocumentData, title: &str) -> Vec<Read
                     page_index: pg,
                     heading: refs_header.then(|| "References".to_owned()),
                 });
+                block_texts.push(normalize_outline_title(&refs_text));
+                refs_text.clear();
                 next_child_idx += 1;
             }
         }
@@ -455,6 +503,7 @@ fn build_reading_anchors_for_doc(doc: &PdfDocumentData, title: &str) -> Vec<Read
                 if is_references_heading(&text) {
                     references_section_started = true;
                 }
+                block_texts.push(normalize_outline_title(&text));
                 anchors.push(ReadingBlockAnchor {
                     child_index: next_child_idx,
                     page_index,
@@ -462,19 +511,60 @@ fn build_reading_anchors_for_doc(doc: &PdfDocumentData, title: &str) -> Vec<Read
                 });
                 next_child_idx += 1;
             }
-            ReflowBlock::ReferenceListItem { page_index, .. } => {
+            ReflowBlock::ReferenceListItem {
+                page_index, text, ..
+            } => {
                 if refs_first_page.is_none() {
                     refs_first_page = Some(page_index);
                     refs_header = !references_section_started;
                     references_section_started = true;
                 }
+                if !refs_text.is_empty() {
+                    refs_text.push(' ');
+                }
+                refs_text.push_str(&text);
             }
-            other => {
+            ReflowBlock::Paragraph {
+                page_index, text, ..
+            } => {
                 anchors.push(ReadingBlockAnchor {
                     child_index: next_child_idx,
-                    page_index: block_page_index(&other),
+                    page_index,
                     heading: None,
                 });
+                block_texts.push(normalize_outline_title(&text));
+                next_child_idx += 1;
+            }
+            ReflowBlock::FigureCallout {
+                page_index,
+                label,
+                caption,
+            } => {
+                anchors.push(ReadingBlockAnchor {
+                    child_index: next_child_idx,
+                    page_index,
+                    heading: None,
+                });
+                block_texts.push(normalize_outline_title(&format!("{label} {caption}")));
+                next_child_idx += 1;
+            }
+            ReflowBlock::Table {
+                page_index,
+                label,
+                caption,
+                ..
+            } => {
+                anchors.push(ReadingBlockAnchor {
+                    child_index: next_child_idx,
+                    page_index,
+                    heading: None,
+                });
+                let summary = format!(
+                    "{} {}",
+                    label.as_deref().unwrap_or(""),
+                    caption.as_deref().unwrap_or("")
+                );
+                block_texts.push(normalize_outline_title(&summary));
                 next_child_idx += 1;
             }
         }
@@ -485,24 +575,75 @@ fn build_reading_anchors_for_doc(doc: &PdfDocumentData, title: &str) -> Vec<Read
             page_index: pg,
             heading: refs_header.then(|| "References".to_owned()),
         });
+        block_texts.push(normalize_outline_title(&refs_text));
     }
-    anchors
+    (anchors, block_texts)
 }
 
-/// Scroll Reading View to the section matching an outline entry (immediately when layout bounds
-/// are already measured, or queued to apply right after the next prepaint otherwise).
-pub(crate) fn request_reading_outline_jump(
+fn match_reading_destination(
+    anchors: &[ReadingBlockAnchor],
+    block_texts: &[String],
+    req: &ReadingOutlineRequest,
+) -> Option<usize> {
+    if anchors.is_empty() {
+        return None;
+    }
+    // 1. If a destination text snippet was provided (internal PDF link), prefer a block on or
+    //    adjacent to `req.page` whose text contains it.
+    if let Some(raw_snip) = req.snippet.as_deref() {
+        let needle = normalize_outline_title(raw_snip);
+        if needle.len() >= 4 {
+            let mut best: Option<(usize, usize)> = None;
+            for (idx, anchor) in anchors.iter().enumerate() {
+                let page_dist = anchor.page_index.abs_diff(req.page);
+                if page_dist > 1 {
+                    continue;
+                }
+                let Some(norm_block) = block_texts.get(idx) else {
+                    continue;
+                };
+                if norm_block.contains(&needle) {
+                    let key = (page_dist, anchor.child_index);
+                    if best.is_none_or(|b| key < b) {
+                        best = Some(key);
+                    }
+                }
+            }
+            if let Some((_, child_idx)) = best {
+                return Some(child_idx);
+            }
+        }
+    }
+    // 2. Heading match (outline jump or link pointing at a heading).
+    if !req.title.trim().is_empty() {
+        return match_outline_to_reading_anchor(anchors, &req.title, req.page);
+    }
+    // 3. Proportional block on `req.page` when `y_frac` is known.
+    let on_page: Vec<&ReadingBlockAnchor> = anchors
+        .iter()
+        .filter(|a| a.page_index == req.page)
+        .collect();
+    if !on_page.is_empty() {
+        if let Some(y) = req.y_frac.filter(|v| v.is_finite()) {
+            let pick = ((y.clamp(0.0, 0.999)) * on_page.len() as f32) as usize;
+            return Some(on_page[pick.min(on_page.len() - 1)].child_index);
+        }
+        return Some(on_page[0].child_index);
+    }
+    match_outline_to_reading_anchor(anchors, "", req.page)
+}
+
+fn apply_reading_nav_request(
     owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     scroll_handle: &ScrollHandle,
-    outline_title: &str,
-    target_page: usize,
+    req: ReadingOutlineRequest,
     doc: Option<&PdfDocumentData>,
     doc_title: &str,
 ) -> Option<f32> {
     with_reading_nav_slot(owner, |slot| {
         if !slot.anchors.is_empty() && slot.child_tops.len() >= slot.anchors.len() {
             if let Some(child_idx) =
-                match_outline_to_reading_anchor(&slot.anchors, outline_title, target_page)
+                match_reading_destination(&slot.anchors, &slot.block_texts, &req)
             {
                 if let Some(&top) = slot.child_tops.get(child_idx) {
                     let max_y = f32::from(scroll_handle.max_offset().y);
@@ -524,22 +665,71 @@ pub(crate) fn request_reading_outline_jump(
             }
         }
 
-        slot.pending_jump = Some(ReadingOutlineRequest {
-            title: outline_title.to_owned(),
-            page: target_page,
-        });
-        let fallback_anchors = if !slot.anchors.is_empty() {
-            slot.anchors.clone()
+        let (fallback_anchors, fallback_texts) = if !slot.anchors.is_empty() {
+            (slot.anchors.clone(), slot.block_texts.clone())
         } else if let Some(d) = doc {
             build_reading_anchors_for_doc(d, doc_title)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         slot.last_matched =
-            match_outline_to_reading_anchor(&fallback_anchors, outline_title, target_page)
+            match_reading_destination(&fallback_anchors, &fallback_texts, &req)
                 .and_then(|idx| fallback_anchors.into_iter().find(|a| a.child_index == idx));
+        slot.pending_jump = Some(req);
         None
     })
+}
+
+/// Scroll Reading View to the section matching an outline entry (immediately when layout bounds
+/// are already measured, or queued to apply right after the next prepaint otherwise).
+pub(crate) fn request_reading_outline_jump(
+    owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    scroll_handle: &ScrollHandle,
+    outline_title: &str,
+    target_page: usize,
+    doc: Option<&PdfDocumentData>,
+    doc_title: &str,
+) -> Option<f32> {
+    apply_reading_nav_request(
+        owner,
+        scroll_handle,
+        ReadingOutlineRequest {
+            title: outline_title.to_owned(),
+            page: target_page,
+            y_frac: None,
+            snippet: None,
+        },
+        doc,
+        doc_title,
+    )
+}
+
+/// Scroll Reading View to an internal PDF link destination `(target_page, target_y)`, using the
+/// destination snippet / nearby outline heading to land on the right block without leaving
+/// Reading View.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_reading_page_jump(
+    owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    scroll_handle: &ScrollHandle,
+    target_page: usize,
+    target_y: Option<f32>,
+    snippet: Option<String>,
+    heading_title: Option<String>,
+    doc: Option<&PdfDocumentData>,
+    doc_title: &str,
+) -> Option<f32> {
+    apply_reading_nav_request(
+        owner,
+        scroll_handle,
+        ReadingOutlineRequest {
+            title: heading_title.unwrap_or_default(),
+            page: target_page,
+            y_frac: target_y,
+            snippet,
+        },
+        doc,
+        doc_title,
+    )
 }
 
 pub(crate) fn clear_pending_reading_jump(owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>) {
@@ -1990,10 +2180,483 @@ pub fn build_blocks_for_page(doc: &PdfDocumentData, page_index: usize) -> Vec<Re
 // Inline clickable citations, figure/table mentions, search highlights, and annotations
 // ------------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum InlineClickTarget {
     Citation(usize),
     FigureMention { label: String, page_index: usize },
+    InternalLink {
+        source_page: usize,
+        link_index: usize,
+        target_page: usize,
+        target_y: Option<f32>,
+    },
+    ExternalLink {
+        source_page: usize,
+        link_index: usize,
+        url: String,
+    },
+}
+
+/// A native PDF `/Link` (or detected URL/DOI) projected onto its source-page text words and
+/// surrounding context so reflowed Reading View paragraphs can surface interactive hover/click
+/// spans without false positives on bare numbers.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReadingLinkCandidate {
+    pub page_index: usize,
+    pub link_index: usize,
+    pub link_text: String,
+    pub prefix_words: Vec<String>,
+    pub suffix_words: Vec<String>,
+    pub target_url: String,
+    pub target_page: Option<usize>,
+    pub target_y: Option<f32>,
+}
+
+fn normalize_context_token(raw: &str) -> String {
+    raw.trim_matches(|c: char| !c.is_alphanumeric())
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn word_overlaps_link_rect(w: &TextWord, rect: crate::pdf_engine::NormalizedRect) -> bool {
+    if !w.x.is_finite() || !w.y.is_finite() || !w.w.is_finite() || !w.h.is_finite() {
+        return false;
+    }
+    let pad_x = 0.004;
+    let pad_y = 0.004;
+    let rx0 = (rect.x - pad_x).max(0.0);
+    let ry0 = (rect.y - pad_y).max(0.0);
+    let rx1 = (rect.x + rect.w + pad_x).min(1.0);
+    let ry1 = (rect.y + rect.h + pad_y).min(1.0);
+    let wx0 = w.x;
+    let wy0 = w.y;
+    let wx1 = w.x + w.w.max(0.001);
+    let wy1 = w.y + w.h.max(0.001);
+    let ox = (wx1.min(rx1) - wx0.max(rx0)).max(0.0);
+    let oy = (wy1.min(ry1) - wy0.max(ry0)).max(0.0);
+    if ox <= 0.0 || oy <= 0.0 {
+        return false;
+    }
+    let cx = (wx0 + wx1) * 0.5;
+    let cy = (wy0 + wy1) * 0.5;
+    let center_inside = cx >= rx0 && cx <= rx1 && cy >= ry0 && cy <= ry1;
+    let w_area_ok = oy >= (wy1 - wy0) * 0.35 && ox >= (wx1 - wx0) * 0.25;
+    let r_area_ok = oy >= (ry1 - ry0) * 0.35 && ox >= (rx1 - rx0) * 0.25;
+    center_inside || w_area_ok || r_area_ok
+}
+
+/// Extract text and surrounding context words for every PDF link on each page so Reading View
+/// can match internal cross-references (theorems, equations, sections, footnotes) and external
+/// URLs back onto reflowed paragraphs.
+pub(crate) fn build_reading_link_candidates(
+    doc: &PdfDocumentData,
+    links_by_page: &[Vec<PdfLinkHit>],
+) -> Vec<Vec<ReadingLinkCandidate>> {
+    let mut out = Vec::with_capacity(links_by_page.len());
+    for (page_index, page_links) in links_by_page.iter().enumerate() {
+        let words = doc
+            .page_words
+            .get(page_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        // Order words in reading order (line, then x) for reliable prefix/suffix context.
+        let mut ordered: Vec<usize> = (0..words.len()).collect();
+        ordered.sort_by(|&a, &b| {
+            words[a]
+                .line
+                .cmp(&words[b].line)
+                .then_with(|| words[a].x.total_cmp(&words[b].x))
+        });
+
+        let mut page_out = Vec::new();
+        for (link_index, hit) in page_links.iter().enumerate() {
+            let mut matched_positions: Vec<usize> = Vec::new();
+            for (ord_pos, &w_idx) in ordered.iter().enumerate() {
+                if word_overlaps_link_rect(&words[w_idx], hit.rect) {
+                    matched_positions.push(ord_pos);
+                }
+            }
+            let (link_text, prefix_words, suffix_words) = if !matched_positions.is_empty() {
+                let first_pos = matched_positions[0];
+                let last_pos = *matched_positions.last().unwrap_or(&first_pos);
+                let joined = matched_positions
+                    .iter()
+                    .map(|&p| words[ordered[p]].text.trim())
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut prefix: Vec<String> = Vec::new();
+                let mut p = first_pos;
+                while p > 0 && prefix.len() < 3 {
+                    p -= 1;
+                    let tok = normalize_context_token(&words[ordered[p]].text);
+                    if !tok.is_empty() {
+                        prefix.push(tok);
+                    }
+                }
+                prefix.reverse();
+                let mut suffix: Vec<String> = Vec::new();
+                let mut s = last_pos + 1;
+                while s < ordered.len() && suffix.len() < 3 {
+                    let tok = normalize_context_token(&words[ordered[s]].text);
+                    if !tok.is_empty() {
+                        suffix.push(tok);
+                    }
+                    s += 1;
+                }
+                (joined, prefix, suffix)
+            } else if hit.target_page.is_none() && !hit.target_url.trim().is_empty() {
+                (hit.target_url.trim().to_owned(), Vec::new(), Vec::new())
+            } else {
+                continue;
+            };
+            let trimmed = link_text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            page_out.push(ReadingLinkCandidate {
+                page_index,
+                link_index,
+                link_text: trimmed.to_owned(),
+                prefix_words,
+                suffix_words,
+                target_url: hit.target_url.clone(),
+                target_page: hit.target_page,
+                target_y: hit.target_y,
+            });
+        }
+        out.push(page_out);
+    }
+    out
+}
+
+/// Find occurrences of `needle` inside `haystack` (case-insensitive, collapsing internal
+/// whitespace runs) on valid UTF-8 boundaries.
+fn find_whitespace_folded_ranges(haystack: &str, needle: &str) -> Vec<Range<usize>> {
+    let norm_needle: String = needle
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect();
+    if norm_needle.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    // Build folded haystack collapsing whitespace runs to a single space while tracking original
+    // byte spans.
+    let mut folded = String::with_capacity(haystack.len());
+    let mut orig_starts: Vec<usize> = Vec::with_capacity(haystack.len());
+    let mut orig_ends: Vec<usize> = Vec::with_capacity(haystack.len());
+    let mut in_ws = false;
+    for (byte_idx, ch) in haystack.char_indices() {
+        let ch_end = byte_idx + ch.len_utf8();
+        if ch.is_whitespace() {
+            if !in_ws {
+                folded.push(' ');
+                orig_starts.push(byte_idx);
+                orig_ends.push(ch_end);
+                in_ws = true;
+            } else if let Some(last_end) = orig_ends.last_mut() {
+                *last_end = ch_end;
+            }
+        } else {
+            in_ws = false;
+            for lc in ch.to_lowercase() {
+                let mut buf = [0u8; 4];
+                let s = lc.encode_utf8(&mut buf);
+                for b in s.as_bytes() {
+                    folded.push(*b as char);
+                    orig_starts.push(byte_idx);
+                    orig_ends.push(ch_end);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let n_len = norm_needle.len();
+    while offset + n_len <= folded.len() {
+        let Some(rel) = folded[offset..].find(&norm_needle) else {
+            break;
+        };
+        let f_start = offset + rel;
+        let f_end = f_start + n_len;
+        if let (Some(&s), Some(&e)) = (orig_starts.get(f_start), orig_ends.get(f_end - 1))
+            && s < e
+            && e <= haystack.len()
+            && haystack.is_char_boundary(s)
+            && haystack.is_char_boundary(e)
+        {
+            out.push(s..e);
+        }
+        offset = f_end;
+    }
+    out
+}
+
+fn is_crossref_keyword(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "section"
+            | "sections"
+            | "sec."
+            | "sec"
+            | "subsection"
+            | "theorem"
+            | "theorems"
+            | "thm."
+            | "thm"
+            | "lemma"
+            | "lemmas"
+            | "lem."
+            | "lem"
+            | "proposition"
+            | "propositions"
+            | "prop."
+            | "prop"
+            | "corollary"
+            | "corollaries"
+            | "cor."
+            | "cor"
+            | "definition"
+            | "definitions"
+            | "def."
+            | "def"
+            | "equation"
+            | "equations"
+            | "eq."
+            | "eqs."
+            | "eq"
+            | "appendix"
+            | "app."
+            | "remark"
+            | "remarks"
+            | "rem."
+            | "example"
+            | "examples"
+            | "ex."
+            | "algorithm"
+            | "alg."
+            | "part"
+            | "chapter"
+            | "ch."
+            | "footnote"
+            | "listing"
+            | "claim"
+            | "axiom"
+            | "assumption"
+            | "problem"
+            | "property"
+            | "§"
+    )
+}
+
+fn is_bare_crossref_label(text: &str) -> bool {
+    let trimmed = text.trim();
+    let char_count = trimmed.chars().count();
+    if char_count == 0 || char_count > 10 {
+        return false;
+    }
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+        .unwrap_or(trimmed);
+    !inner.is_empty()
+        && inner.chars().any(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+        && inner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | 'a'..='z'))
+}
+
+fn expand_preceding_crossref_keyword(
+    text: &str,
+    range: Range<usize>,
+    blocked: &[Range<usize>],
+) -> Range<usize> {
+    let before = &text[..range.start];
+    let trimmed_end = before.trim_end_matches([' ', '\u{00a0}']);
+    if trimmed_end.len() == before.len() || trimmed_end.is_empty() {
+        return range;
+    }
+    // Only cross a single whitespace separator (never newlines/tabs).
+    let sep = &before[trimmed_end.len()..];
+    if sep.chars().count() > 2 {
+        return range;
+    }
+    let word_start = trimmed_end
+        .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | ',' | ';'))
+        .map_or(0, |i| i + trimmed_end[i..].chars().next().map_or(1, char::len_utf8));
+    let word = &trimmed_end[word_start..];
+    if !is_crossref_keyword(word) {
+        return range;
+    }
+    let expanded = word_start..range.end;
+    if blocked
+        .iter()
+        .any(|b| b.start < expanded.end && expanded.start < b.end)
+    {
+        return range;
+    }
+    expanded
+}
+
+fn token_boundary_ok(text: &str, range: &Range<usize>) -> bool {
+    let slice = &text[range.clone()];
+    let starts_alnum = slice.chars().next().is_some_and(char::is_alphanumeric);
+    let ends_alnum = slice.chars().next_back().is_some_and(char::is_alphanumeric);
+    if starts_alnum
+        && let Some(prev) = text[..range.start].chars().next_back()
+        && prev.is_alphanumeric()
+    {
+        return false;
+    }
+    if ends_alnum
+        && let Some(next) = text[range.end..].chars().next()
+        && next.is_alphanumeric()
+    {
+        return false;
+    }
+    true
+}
+
+fn context_match_score(
+    text: &str,
+    range: &Range<usize>,
+    prefix_words: &[String],
+    suffix_words: &[String],
+) -> usize {
+    let mut score = 0usize;
+    if !prefix_words.is_empty() {
+        let before_tokens: Vec<String> = text[..range.start]
+            .split_whitespace()
+            .rev()
+            .filter_map(|w| {
+                let t = normalize_context_token(w);
+                (!t.is_empty()).then_some(t)
+            })
+            .take(prefix_words.len())
+            .collect();
+        for (got, want) in before_tokens.iter().zip(prefix_words.iter().rev()) {
+            if got == want {
+                score += 1;
+            }
+        }
+    }
+    if !suffix_words.is_empty() {
+        let after_tokens: Vec<String> = text[range.end..]
+            .split_whitespace()
+            .filter_map(|w| {
+                let t = normalize_context_token(w);
+                (!t.is_empty()).then_some(t)
+            })
+            .take(suffix_words.len())
+            .collect();
+        for (got, want) in after_tokens.iter().zip(suffix_words.iter()) {
+            if got == want {
+                score += 1;
+            }
+        }
+    }
+    score
+}
+
+fn find_inline_pdf_link_spans(
+    text: &str,
+    page_index: usize,
+    candidates_by_page: &[Vec<ReadingLinkCandidate>],
+    claimed: &[Range<usize>],
+) -> Vec<(Range<usize>, InlineClickTarget)> {
+    if text.is_empty() || candidates_by_page.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(Range<usize>, InlineClickTarget)> = Vec::new();
+    let mut used: Vec<Range<usize>> = claimed.to_vec();
+
+    // Check current page and next page (in case this paragraph was stitched across a page break).
+    let pages_to_check = [Some(page_index), (page_index + 1 < candidates_by_page.len()).then_some(page_index + 1)];
+    for opt_page in pages_to_check {
+        let Some(src_page) = opt_page else {
+            continue;
+        };
+        let is_next_page = src_page != page_index;
+        let Some(candidates) = candidates_by_page.get(src_page) else {
+            continue;
+        };
+        for cand in candidates {
+            let mut needles: Vec<&str> = vec![cand.link_text.as_str()];
+            let stripped_url = cand
+                .target_url
+                .strip_prefix("https://")
+                .or_else(|| cand.target_url.strip_prefix("http://"))
+                .or_else(|| cand.target_url.strip_prefix("mailto:"));
+            if cand.target_page.is_none()
+                && let Some(s) = stripped_url
+                && !s.is_empty()
+                && s != cand.link_text
+            {
+                needles.push(s);
+            }
+
+            let short_token = cand.link_text.chars().count() <= 4;
+            let has_context = !cand.prefix_words.is_empty() || !cand.suffix_words.is_empty();
+            let mut best: Option<(usize, Range<usize>)> = None;
+
+            for needle in needles {
+                for r in find_whitespace_folded_ranges(text, needle) {
+                    if !token_boundary_ok(text, &r) {
+                        continue;
+                    }
+                    if used.iter().any(|u| u.start < r.end && r.start < u.end) {
+                        continue;
+                    }
+                    let score =
+                        context_match_score(text, &r, &cand.prefix_words, &cand.suffix_words);
+                    if short_token && has_context && score == 0 {
+                        continue;
+                    }
+                    if is_next_page && score == 0 && needle.chars().count() < 10 {
+                        continue;
+                    }
+                    if best
+                        .as_ref()
+                        .is_none_or(|(best_score, best_r)| {
+                            score > *best_score
+                                || (score == *best_score && r.start < best_r.start)
+                        })
+                    {
+                        best = Some((score, r));
+                    }
+                }
+            }
+
+            let Some((_, mut matched_range)) = best else {
+                continue;
+            };
+            if cand.target_page.is_some() && is_bare_crossref_label(&text[matched_range.clone()]) {
+                matched_range = expand_preceding_crossref_keyword(text, matched_range, &used);
+            }
+            used.push(matched_range.clone());
+            let target = if let Some(target_page) = cand.target_page {
+                InlineClickTarget::InternalLink {
+                    source_page: cand.page_index,
+                    link_index: cand.link_index,
+                    target_page,
+                    target_y: cand.target_y,
+                }
+            } else {
+                InlineClickTarget::ExternalLink {
+                    source_page: cand.page_index,
+                    link_index: cand.link_index,
+                    url: cand.target_url.clone(),
+                }
+            };
+            out.push((matched_range, target));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -2335,6 +2998,7 @@ fn build_inline_text_spans(
     annotations: &[ReaderAnnotation],
     figure_page_lookup: &HashMap<String, usize>,
     ref_lookup: &[(usize, String)],
+    link_candidates: &[Vec<ReadingLinkCandidate>],
     cite_color: Hsla,
     fig_color: Hsla,
     fallback_ann_color: Hsla,
@@ -2347,7 +3011,9 @@ fn build_inline_text_spans(
         };
     }
 
-    // 1. Collect clickable spans (citations + figure/table mentions) and deduplicate overlaps.
+    // 1. Collect clickable spans (citations + figure/table mentions + native PDF internal/external
+    //    links) and deduplicate overlaps. Citations and figure mentions take priority over raw
+    //    PDF link spans, matching PDF view.
     let mut raw_clicks: Vec<(Range<usize>, InlineClickTarget)> = Vec::new();
     for (r, idx) in find_inline_numeric_citation_spans(text) {
         raw_clicks.push((r, InlineClickTarget::Citation(idx)));
@@ -2365,6 +3031,11 @@ fn build_inline_text_spans(
                 page_index: target_page,
             },
         ));
+    }
+    let claimed_ranges: Vec<Range<usize>> = raw_clicks.iter().map(|(r, _)| r.clone()).collect();
+    for (r, target) in find_inline_pdf_link_spans(text, page_index, link_candidates, &claimed_ranges)
+    {
+        raw_clicks.push((r, target));
     }
     raw_clicks.sort_by(|(a, _), (b, _)| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
 
@@ -2494,6 +3165,19 @@ fn build_inline_text_spans(
                             style.background_color = Some(with_alpha(fig_color, fig_bg_alpha));
                         }
                     }
+                    InlineClickTarget::InternalLink { .. }
+                    | InlineClickTarget::ExternalLink { .. } => {
+                        style.color = Some(cite_color);
+                        style.underline = Some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(with_alpha(cite_color, 0.50)),
+                            wavy: false,
+                        });
+                        if style.background_color.is_none() {
+                            style.background_color =
+                                Some(with_alpha(cite_color, cite_bg_alpha * 0.65));
+                        }
+                    }
                 }
                 touched = true;
                 break;
@@ -2542,6 +3226,7 @@ fn render_rich_inline_text(
     annotations: &[ReaderAnnotation],
     figure_page_lookup: &HashMap<String, usize>,
     ref_lookup: &[(usize, String)],
+    link_candidates: &[Vec<ReadingLinkCandidate>],
     cite_color: Hsla,
     fig_color: Hsla,
     fallback_ann_color: Hsla,
@@ -2556,6 +3241,7 @@ fn render_rich_inline_text(
         annotations,
         figure_page_lookup,
         ref_lookup,
+        link_candidates,
         cite_color,
         fig_color,
         fallback_ann_color,
@@ -2619,31 +3305,105 @@ fn render_rich_inline_text(
                                 cx,
                             );
                         }
+                        Some((
+                            _,
+                            InlineClickTarget::InternalLink {
+                                source_page,
+                                link_index,
+                                target_page,
+                                target_y,
+                            },
+                        )) => {
+                            hover_cb(
+                                ReadingViewAction::HoverInternalLink {
+                                    source_page: *source_page,
+                                    link_index: *link_index,
+                                    target_page: *target_page,
+                                    target_y: *target_y,
+                                    x,
+                                    y,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                        Some((
+                            _,
+                            InlineClickTarget::ExternalLink {
+                                source_page,
+                                link_index,
+                                url,
+                            },
+                        )) => {
+                            hover_cb(
+                                ReadingViewAction::HoverExternalLink {
+                                    source_page: *source_page,
+                                    link_index: *link_index,
+                                    url: url.clone(),
+                                    x,
+                                    y,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
                         None => hover_cb(ReadingViewAction::HoverEnd, window, cx),
                     }
                 })
                 .on_click(
-                ranges,
-                move |range_idx, window, cx| {
-                    if let Some(target) = targets.get(range_idx) {
-                        match target {
-                            InlineClickTarget::Citation(ref_idx) => {
-                                cb(ReadingViewAction::ClickCitation(*ref_idx), window, cx);
-                            }
-                            InlineClickTarget::FigureMention { label, page_index } => {
-                                cb(
-                                    ReadingViewAction::ClickFigureMention {
-                                        label: label.clone(),
-                                        page_index: *page_index,
-                                    },
-                                    window,
-                                    cx,
-                                );
+                    ranges,
+                    move |range_idx, window, cx| {
+                        if let Some(target) = targets.get(range_idx) {
+                            match target {
+                                InlineClickTarget::Citation(ref_idx) => {
+                                    cb(ReadingViewAction::ClickCitation(*ref_idx), window, cx);
+                                }
+                                InlineClickTarget::FigureMention { label, page_index } => {
+                                    cb(
+                                        ReadingViewAction::ClickFigureMention {
+                                            label: label.clone(),
+                                            page_index: *page_index,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                InlineClickTarget::InternalLink {
+                                    source_page,
+                                    link_index,
+                                    target_page,
+                                    target_y,
+                                } => {
+                                    cb(
+                                        ReadingViewAction::ClickInternalLink {
+                                            source_page: *source_page,
+                                            link_index: *link_index,
+                                            target_page: *target_page,
+                                            target_y: *target_y,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                InlineClickTarget::ExternalLink {
+                                    source_page,
+                                    link_index,
+                                    url,
+                                } => {
+                                    cb(
+                                        ReadingViewAction::ClickExternalLink {
+                                            source_page: *source_page,
+                                            link_index: *link_index,
+                                            url: url.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }
                         }
-                    }
-                },
-            ),
+                    },
+                ),
         )
     } else if !layout.highlights.is_empty() {
         div()
@@ -2969,13 +3729,14 @@ pub fn render_reading_view(
     doc: Option<&PdfDocumentData>,
     annotations: &[ReaderAnnotation],
     figures: &[ReadingFigureAsset],
+    page_links: &[Vec<PdfLinkHit>],
     find_query: &str,
     appearance: PageAppearance,
     current_page: usize,
     options: &ReadingViewOptions,
     theme: &ThemeTokens,
     scroll_handle: &ScrollHandle,
-    overlay: &ReadingOverlay<'_>,
+    overlay: ReadingOverlay<'_>,
     on_action: impl Fn(ReadingViewAction, &mut Window, &mut App) + 'static,
 ) -> Div {
     let dispatch: Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)> = Rc::new(on_action);
@@ -2996,6 +3757,9 @@ pub fn render_reading_view(
     let fig_teal = palette.fig_teal;
 
     let blocks = doc.map(build_structured_blocks).unwrap_or_default();
+    let link_candidates = doc
+        .map(|d| build_reading_link_candidates(d, page_links))
+        .unwrap_or_default();
     let page_count = doc.map_or(0, PdfDocumentData::page_count);
     let has_two_col = doc.is_some_and(|d| {
         d.page_words
@@ -3074,11 +3838,13 @@ pub fn render_reading_view(
     };
 
     let mut article_anchors: Vec<ReadingBlockAnchor> = Vec::new();
+    let mut article_block_texts: Vec<String> = Vec::new();
     article_anchors.push(ReadingBlockAnchor {
         child_index: 0,
         page_index: 0,
         heading: Some(title.to_owned()),
     });
+    article_block_texts.push(normalize_outline_title(title));
     let mut next_child_idx = 1usize;
 
     // Document title header separated cleanly by a subtle hairline.
@@ -3168,6 +3934,7 @@ pub fn render_reading_view(
         let mut refs_order: Vec<usize> = Vec::new();
         let mut refs_first_page: Option<usize> = None;
         let mut refs_header = false;
+        let mut refs_text = String::new();
         let mut used_assets: HashSet<usize> = HashSet::new();
 
         for (item_idx, item) in render_items.into_iter().enumerate() {
@@ -3179,6 +3946,8 @@ pub fn render_reading_view(
                             page_index: refs_first_page.take().unwrap_or(0),
                             heading: refs_header.then(|| "References".to_owned()),
                         });
+                        article_block_texts.push(normalize_outline_title(&refs_text));
+                        refs_text.clear();
                         next_child_idx += 1;
                         article = article.child(attach_ref_bounds(
                             rc,
@@ -3192,6 +3961,8 @@ pub fn render_reading_view(
                         page_index: asset.page_index,
                         heading: None,
                     });
+                    article_block_texts
+                        .push(normalize_outline_title(&format!("{} {}", asset.label, asset.caption)));
                     next_child_idx += 1;
                     article = article.child(render_inline_figure_block(
                         item_idx,
@@ -3211,6 +3982,7 @@ pub fn render_reading_view(
                         annotations,
                         &figure_page_lookup,
                         &ref_lookup,
+                        &link_candidates,
                         accent,
                         fig_teal,
                         theme.amber,
@@ -3228,6 +4000,8 @@ pub fn render_reading_view(
                                 page_index: refs_first_page.take().unwrap_or(0),
                                 heading: refs_header.then(|| "References".to_owned()),
                             });
+                            article_block_texts.push(normalize_outline_title(&refs_text));
+                            refs_text.clear();
                             next_child_idx += 1;
                             article = article.child(attach_ref_bounds(
                                 rc,
@@ -3249,6 +4023,7 @@ pub fn render_reading_view(
                                 page_index,
                                 heading: Some(text.clone()),
                             });
+                            article_block_texts.push(normalize_outline_title(&text));
                             next_child_idx += 1;
                             let (display_heading, heading_rtl) = format_bidi_display(&text);
                             if is_references_heading(&text) {
@@ -3304,6 +4079,7 @@ pub fn render_reading_view(
                                 page_index,
                                 heading: None,
                             });
+                            article_block_texts.push(normalize_outline_title(&text));
                             next_child_idx += 1;
                             let rich = render_rich_inline_text(
                                 format!("reading-para-{item_idx}"),
@@ -3313,6 +4089,7 @@ pub fn render_reading_view(
                                 annotations,
                                 &figure_page_lookup,
                                 &ref_lookup,
+                                &link_candidates,
                                 accent,
                                 fig_teal,
                                 theme.amber,
@@ -3337,6 +4114,8 @@ pub fn render_reading_view(
                                 page_index,
                                 heading: None,
                             });
+                            article_block_texts
+                                .push(normalize_outline_title(&format!("{label} {caption}")));
                             next_child_idx += 1;
                             let kind = if label.to_ascii_lowercase().starts_with("table") {
                                 "table"
@@ -3379,6 +4158,7 @@ pub fn render_reading_view(
                                 annotations,
                                 &figure_page_lookup,
                                 &ref_lookup,
+                                &link_candidates,
                                 accent,
                                 fig_teal,
                                 theme.amber,
@@ -3399,6 +4179,11 @@ pub fn render_reading_view(
                                 page_index,
                                 heading: None,
                             });
+                            article_block_texts.push(normalize_outline_title(&format!(
+                                "{} {}",
+                                label.as_deref().unwrap_or(""),
+                                caption.as_deref().unwrap_or("")
+                            )));
                             next_child_idx += 1;
                             let matched_asset = match_figure_asset_index(
                                 label.as_deref(),
@@ -3444,6 +4229,10 @@ pub fn render_reading_view(
                         } => {
                             refs_first_page.get_or_insert(page_index);
                             refs_order.push(index);
+                            if !refs_text.is_empty() {
+                                refs_text.push(' ');
+                            }
+                            refs_text.push_str(&text);
                             let container = refs_container.get_or_insert_with(|| {
                                 let mut c = div().flex().flex_col().w_full().gap(px(10.));
                                 refs_header = !references_section_started;
@@ -3474,6 +4263,7 @@ pub fn render_reading_view(
                                 annotations,
                                 &figure_page_lookup,
                                 &ref_lookup,
+                                &link_candidates,
                                 accent,
                                 fig_teal,
                                 theme.amber,
@@ -3563,6 +4353,7 @@ pub fn render_reading_view(
                 page_index: refs_first_page.take().unwrap_or(0),
                 heading: refs_header.then(|| "References".to_owned()),
             });
+            article_block_texts.push(normalize_outline_title(&refs_text));
             next_child_idx += 1;
             article = article.child(attach_ref_bounds(
                 rc,
@@ -3682,10 +4473,13 @@ pub fn render_reading_view(
     let article = attach_reading_nav_bounds(
         article,
         article_anchors,
+        article_block_texts,
         &overlay.ref_bounds,
         scroll_handle,
     );
 
+    let dismiss_cb = Rc::clone(&dispatch);
+    let has_pinned_popover = overlay.popover_pinned;
     let scroll_canvas = div()
         .id("reader-reading-canvas")
         .flex()
@@ -3698,6 +4492,11 @@ pub fn render_reading_view(
         .track_scroll(scroll_handle)
         .bg(paper_bg)
         .items_center()
+        .when(has_pinned_popover, |d| {
+            d.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                dismiss_cb(ReadingViewAction::DismissPopover, window, cx);
+            })
+        })
         .child(article);
 
     // Seamless full-viewport Quiet Paper surface: sticky 1px-hairline top bar + continuous scroll canvas.
@@ -3713,22 +4512,40 @@ pub fn render_reading_view(
         .child(typography_bar)
         .child(scroll_canvas);
 
-    // Floating hover card for citations and figure / table mentions (same card as the PDF view).
-    if let (Some(pop), Some((ax, ay))) = (overlay.popover, overlay.popover_anchor) {
+    // Floating hover / pinned card for citations, figure / table mentions, and internal / external
+    // links (the same cards the PDF view shows).
+    let ReadingOverlay {
+        popover,
+        popover_anchor,
+        popover_pinned,
+        resolved_refs,
+        popover_thumb,
+        link_card,
+        lightbox,
+        ref_bounds: _,
+    } = overlay;
+    if let (Some(pop), Some((ax, ay))) = (popover, popover_anchor) {
         let action_dispatch = Rc::clone(&dispatch);
-        let card = render_citation_popover(
-            pop,
-            &overlay.resolved_refs,
-            overlay.popover_thumb.clone(),
-            overlay.popover_pinned,
-            theme,
-            move |act, window, cx| {
-                action_dispatch(ReadingViewAction::Popover(act), window, cx);
-            },
-        );
+        let on_popover_action = move |act: PopoverAction, window: &mut Window, cx: &mut App| {
+            action_dispatch(ReadingViewAction::Popover(act), window, cx);
+        };
+        let card = match (pop, link_card) {
+            (ActiveReaderPopover::InternalLink { .. }, Some(lc)) => {
+                render_internal_link_card(lc, popover_pinned, theme, on_popover_action)
+            }
+            _ => render_citation_popover(
+                pop,
+                &resolved_refs,
+                popover_thumb,
+                popover_pinned,
+                theme,
+                on_popover_action,
+            ),
+        };
         let hover_dispatch = Rc::clone(&dispatch);
         let host = div()
             .id("reading-hover-card")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_hover(move |hovered: &bool, window, cx| {
                 hover_dispatch(ReadingViewAction::CardHover(*hovered), window, cx);
             })
@@ -3743,7 +4560,7 @@ pub fn render_reading_view(
     }
 
     // Enlarged figure: stays inside Reading View; "Show in PDF" is an explicit, labelled control.
-    if let Some(lb) = overlay.lightbox.clone() {
+    if let Some(lb) = lightbox {
         let scrim_cb = Rc::clone(&dispatch);
         let close_cb = Rc::clone(&dispatch);
         let pdf_cb = Rc::clone(&dispatch);
@@ -3883,11 +4700,13 @@ pub fn render_reading_view(
 fn attach_reading_nav_bounds(
     article: Div,
     anchors: Vec<ReadingBlockAnchor>,
+    block_texts: Vec<String>,
     owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     scroll_handle: &ScrollHandle,
 ) -> Div {
     with_reading_nav_slot(owner, |slot| {
         slot.anchors = anchors;
+        slot.block_texts = block_texts;
     });
     let owner = Rc::clone(owner);
     let scroll_handle = scroll_handle.clone();
@@ -3904,7 +4723,7 @@ fn attach_reading_nav_bounds(
             slot.child_tops = tops;
             let req = slot.pending_jump.take()?;
             let child_idx =
-                match_outline_to_reading_anchor(&slot.anchors, &req.title, req.page)?;
+                match_reading_destination(&slot.anchors, &slot.block_texts, &req)?;
             let top = slot.child_tops.get(child_idx).copied()?;
             let max_y = f32::from(scroll_handle.max_offset().y);
             let target_y = reading_scroll_offset_for_child(
@@ -3966,6 +4785,7 @@ fn render_inline_figure_block(
     annotations: &[ReaderAnnotation],
     figure_page_lookup: &HashMap<String, usize>,
     ref_lookup: &[(usize, String)],
+    link_candidates: &[Vec<ReadingLinkCandidate>],
     cite_color: Hsla,
     fig_color: Hsla,
     fallback_ann_color: Hsla,
@@ -4093,6 +4913,7 @@ fn render_inline_figure_block(
             annotations,
             figure_page_lookup,
             ref_lookup,
+            link_candidates,
             cite_color,
             fig_color,
             fallback_ann_color,
@@ -4747,6 +5568,7 @@ mod tests {
             &[],
             &fig_pages,
             &ref_lookup,
+            &[],
             rgb(0x2563EB).into(),
             rgb(0x0D9488).into(),
             rgb(0xF59E0B).into(),
@@ -4826,6 +5648,7 @@ mod tests {
             "figure",
             &[ann],
             &fig_pages,
+            &[],
             &[],
             rgb(0x2563EB).into(),
             rgb(0x0D9488).into(),
@@ -5052,6 +5875,7 @@ mod tests {
                 &[ann],
                 &fig_pages,
                 &[],
+                &[],
                 rgb(0x2563EB).into(),
                 rgb(0x0D9488).into(),
                 rgb(0xF59E0B).into(),
@@ -5268,5 +6092,194 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reading_link_candidates_and_inline_spans_match_crossrefs_and_external_urls() {
+        use crate::pdf_engine::NormalizedRect;
+
+        let mk_word = |text: &str, x: f32, y: f32, w: f32, line: u32| TextWord {
+            text: text.to_owned(),
+            x,
+            y,
+            w,
+            h: 0.015,
+            line,
+        };
+        let page0_words = vec![
+            mk_word("After", 0.10, 0.20, 0.06, 0),
+            mk_word("2", 0.17, 0.20, 0.02, 0),
+            mk_word("hours", 0.20, 0.20, 0.06, 0),
+            mk_word("see", 0.27, 0.20, 0.04, 0),
+            mk_word("Theorem", 0.32, 0.20, 0.09, 0),
+            mk_word("2", 0.42, 0.20, 0.02, 0),
+            mk_word("for", 0.45, 0.20, 0.04, 0),
+            mk_word("details", 0.50, 0.20, 0.07, 0),
+            mk_word("at", 0.58, 0.20, 0.03, 0),
+            mk_word("https://example.org/proof.", 0.62, 0.20, 0.22, 0),
+        ];
+        let doc = PdfDocumentData {
+            bytes: Arc::new(Vec::new()),
+            is_demo: true,
+            page_dims: vec![(612.0, 792.0), (612.0, 792.0)],
+            page_words: vec![page0_words, Vec::new()],
+            page_texts: vec![String::new(), String::new()],
+            outline: Vec::new(),
+            annotations: Vec::new(),
+        };
+        let links_by_page = vec![
+            vec![
+                PdfLinkHit {
+                    page_index: 0,
+                    rect: NormalizedRect {
+                        x: 0.418,
+                        y: 0.198,
+                        w: 0.024,
+                        h: 0.018,
+                    },
+                    target_url: "page:2".to_owned(),
+                    target_page: Some(1),
+                    target_y: Some(0.35),
+                },
+                PdfLinkHit {
+                    page_index: 0,
+                    rect: NormalizedRect {
+                        x: 0.618,
+                        y: 0.198,
+                        w: 0.224,
+                        h: 0.018,
+                    },
+                    target_url: "https://example.org/proof".to_owned(),
+                    target_page: None,
+                    target_y: None,
+                },
+            ],
+            Vec::new(),
+        ];
+
+        let candidates = build_reading_link_candidates(&doc, &links_by_page);
+        assert_eq!(candidates[0].len(), 2);
+        assert_eq!(candidates[0][0].link_text, "2");
+        assert_eq!(candidates[0][0].prefix_words, vec!["hours", "see", "theorem"]);
+        assert_eq!(candidates[0][0].suffix_words, vec!["for", "details", "at"]);
+
+        let paragraph =
+            "After 2 hours see Theorem 2 for details [1] at https://example.org/proof.";
+        let layout = build_inline_text_spans(
+            paragraph,
+            0,
+            "",
+            &[],
+            &HashMap::new(),
+            &[],
+            &candidates,
+            rgb(0x2563EB).into(),
+            rgb(0x0D9488).into(),
+            rgb(0xF59E0B).into(),
+            PageAppearance::Normal,
+        );
+
+        let extracted: Vec<(&str, InlineClickTarget)> = layout
+            .click_targets
+            .iter()
+            .map(|(r, t)| (&paragraph[r.clone()], t.clone()))
+            .collect();
+
+        // Bare "2" right after "Theorem" expands to "Theorem 2", skips "2 hours", keeps "[1]"
+        // as Citation, and highlights the external URL.
+        assert_eq!(
+            extracted,
+            vec![
+                (
+                    "Theorem 2",
+                    InlineClickTarget::InternalLink {
+                        source_page: 0,
+                        link_index: 0,
+                        target_page: 1,
+                        target_y: Some(0.35),
+                    }
+                ),
+                ("[1]", InlineClickTarget::Citation(1)),
+                (
+                    "https://example.org/proof.",
+                    InlineClickTarget::ExternalLink {
+                        source_page: 0,
+                        link_index: 1,
+                        url: "https://example.org/proof".to_owned(),
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn reading_destination_matches_snippet_heading_and_proportional_y() {
+        let anchors = vec![
+            ReadingBlockAnchor {
+                child_index: 0,
+                page_index: 0,
+                heading: Some("Paper Title".into()),
+            },
+            ReadingBlockAnchor {
+                child_index: 1,
+                page_index: 1,
+                heading: Some("2 Main Results".into()),
+            },
+            ReadingBlockAnchor {
+                child_index: 2,
+                page_index: 1,
+                heading: None,
+            },
+            ReadingBlockAnchor {
+                child_index: 3,
+                page_index: 1,
+                heading: None,
+            },
+        ];
+        let texts = vec![
+            "paper title".to_owned(),
+            "2 main results".to_owned(),
+            "preliminary discussion before the theorem".to_owned(),
+            "theorem 1 every convergent sequence is bounded".to_owned(),
+        ];
+
+        // Snippet match lands directly on the Theorem 1 paragraph (child 3).
+        let by_snippet = match_reading_destination(
+            &anchors,
+            &texts,
+            &ReadingOutlineRequest {
+                title: String::new(),
+                page: 1,
+                y_frac: Some(0.75),
+                snippet: Some("Theorem 1. Every convergent".to_owned()),
+            },
+        );
+        assert_eq!(by_snippet, Some(3));
+
+        // Heading match lands on the heading (child 1).
+        let by_heading = match_reading_destination(
+            &anchors,
+            &texts,
+            &ReadingOutlineRequest {
+                title: "2 Main Results".to_owned(),
+                page: 1,
+                y_frac: Some(0.1),
+                snippet: None,
+            },
+        );
+        assert_eq!(by_heading, Some(1));
+
+        // Without snippet or heading, proportional y_frac selects the matching slice of page 1.
+        let by_y = match_reading_destination(
+            &anchors,
+            &texts,
+            &ReadingOutlineRequest {
+                title: String::new(),
+                page: 1,
+                y_frac: Some(0.85),
+                snippet: None,
+            },
+        );
+        assert_eq!(by_y, Some(3));
     }
 }

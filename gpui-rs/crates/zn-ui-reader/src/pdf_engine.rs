@@ -743,6 +743,65 @@ pub fn crop_region_from_bgra(
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
 }
 
+// ------------------------------------------------------------------------------------------------
+// Internal-link cards
+// ------------------------------------------------------------------------------------------------
+
+/// Page-height fraction a link preview shows above its destination point. TeX (hyperref) puts
+/// anchors a line or so above the theorem, equation or heading they name, so a little context
+/// above keeps the label in view.
+const LINK_PREVIEW_ABOVE: f32 = 0.05;
+/// Page-height fraction a link card's window shows before any scrolling (Evince caps its popup at
+/// about a third of the view for the same reason: enough context, without hiding the page).
+const LINK_PREVIEW_BAND: f32 = 0.24;
+
+/// Choose the part of a page that an internal-link card shows first.
+///
+/// Horizontally the band spans the page's text block, so both columns of a two-column paper stay
+/// visible (a link gives only one point, and equation numbers sit at the right while headings sit
+/// at the left). Robust percentiles keep a rotated arXiv stamp or line numbers in the margin from
+/// widening it. Vertically the band starts a little above `dest_y`; with no `dest_y` (a `/Fit`
+/// destination) it starts at the top of the text. `words` are the target page's words.
+pub fn link_preview_region(words: &[TextWord], dest_y: Option<f32>) -> NormalizedRect {
+    let finite: Vec<&TextWord> = words
+        .iter()
+        .filter(|w| w.x.is_finite() && w.y.is_finite() && w.w.is_finite() && w.h.is_finite())
+        .collect();
+    let (mut x0, mut x1, text_top) = if finite.is_empty() {
+        (0.06, 0.94, None)
+    } else {
+        let mut lefts: Vec<f32> = finite.iter().map(|w| w.x).collect();
+        let mut rights: Vec<f32> = finite.iter().map(|w| w.x + w.w).collect();
+        lefts.sort_by(f32::total_cmp);
+        rights.sort_by(f32::total_cmp);
+        let top = finite.iter().map(|w| w.y).fold(f32::MAX, f32::min);
+        let n = finite.len();
+        // Below ~50 words every word counts; above, ignore the outer 2%.
+        let k = if n >= 50 { n / 50 } else { 0 };
+        (
+            (lefts[k] - 0.015).clamp(0.0, 1.0),
+            (rights[n - 1 - k] + 0.015).clamp(0.0, 1.0),
+            Some(top),
+        )
+    };
+    if x1 - x0 < 0.3 {
+        let centre = ((x0 + x1) * 0.5).clamp(0.15, 0.85);
+        x0 = centre - 0.15;
+        x1 = centre + 0.15;
+    }
+    let start = match dest_y {
+        Some(y) if y.is_finite() => y.clamp(0.0, 1.0) - LINK_PREVIEW_ABOVE,
+        _ => text_top.map_or(0.04, |t| t - 0.01),
+    };
+    let y0 = start.clamp(0.0, 1.0 - LINK_PREVIEW_BAND);
+    NormalizedRect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: LINK_PREVIEW_BAND,
+    }
+}
+
 /// Estimate the page paper color `(b, g, r)` from the rendered page's four corners.
 fn estimate_page_bg_bgr(w: u32, h: u32, bgra: &[u8]) -> (u8, u8, u8) {
     if w == 0 || h == 0 {
@@ -2656,6 +2715,55 @@ mod tests {
             links[0][1].target,
             PdfLinkTarget::Page { page: 1, .. }
         ));
+    }
+
+    fn word(x: f32, y: f32, w: f32) -> TextWord {
+        TextWord {
+            text: "word".to_owned(),
+            x,
+            y,
+            w,
+            h: 0.012,
+            line: 0,
+        }
+    }
+
+    #[test]
+    fn link_preview_region_spans_text_block_and_starts_above_destination() {
+        // A text block from x = 0.12 to 0.88, lines from y = 0.1 to 0.9.
+        let mut words = Vec::new();
+        for line in 0..60 {
+            let y = 0.1 + line as f32 * 0.0135;
+            words.push(word(0.12, y, 0.2));
+            words.push(word(0.68, y, 0.2));
+        }
+        let r = link_preview_region(&words, Some(0.5));
+        assert!((r.x - 0.105).abs() < 1e-4, "left edge {}", r.x);
+        assert!((r.x + r.w - 0.895).abs() < 1e-4, "right edge {}", r.x + r.w);
+        assert!((r.y - (0.5 - LINK_PREVIEW_ABOVE)).abs() < 1e-4);
+        assert!((r.h - LINK_PREVIEW_BAND).abs() < 1e-6);
+
+        // Near the bottom the band slides up to stay on the page.
+        let bottom = link_preview_region(&words, Some(0.97));
+        assert!((bottom.y + bottom.h - 1.0).abs() < 1e-4);
+        // A `/Fit` destination (no y) shows the top of the text.
+        let fit = link_preview_region(&words, None);
+        assert!((fit.y - 0.09).abs() < 1e-4);
+        // A page with no text falls back to fixed margins.
+        let empty = link_preview_region(&[], Some(0.3));
+        assert!((empty.x - 0.06).abs() < 1e-6 && (empty.w - 0.88).abs() < 1e-6);
+    }
+
+    #[test]
+    fn link_preview_region_ignores_a_margin_stamp() {
+        let mut words: Vec<TextWord> = (0..200)
+            .map(|i| word(0.15 + (i % 4) as f32 * 0.18, 0.1 + (i / 4) as f32 * 0.016, 0.15))
+            .collect();
+        // A rotated arXiv identifier down the left margin.
+        words.push(word(0.02, 0.3, 0.01));
+        words.push(word(0.02, 0.5, 0.01));
+        let r = link_preview_region(&words, Some(0.4));
+        assert!(r.x > 0.13, "margin stamp widened the band to x = {}", r.x);
     }
 
     #[test]

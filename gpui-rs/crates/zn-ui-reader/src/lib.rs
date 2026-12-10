@@ -26,7 +26,7 @@ pub use pdf_engine::{
     OutlineEntry, PageAppearance, PageSection, PdfDocumentData, PdfLinkTarget, ReaderAnnotation,
     SearchMatch, TextWord,
 };
-pub use reader_view::{ReaderView, ReadingViewProbe};
+pub use reader_view::{LinkCardProbe, ReaderView, ReadingViewProbe};
 pub use reading_view::{ReadingFigureAsset, ReadingViewAction, ReadingViewOptions, ReflowBlock};
 pub use references_engine::{
     CitedByEntry, ExtractedFigure, ExtractedReference, ReaderDocumentAnalysis,
