@@ -6,8 +6,13 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-10
+
 ### Added
-- **Link Cards in PDF View & Reading View:** hover an internal PDF link (a LaTeX `\ref` to a theorem, lemma, equation, section or footnote) in either PDF view or Reading view to open a card showing the page it points to, at the size you are reading, scrolled to the destination, with a blue marker at the exact spot and the section heading — following the same hover-to-preview, click-to-pin model as citation and figure cards. The card scrolls through the whole page; scrolling past its top or bottom edge, or clicking **Show page N**, adds the page before or after for statements cut by a page break. Click a page or **Go to** to follow the link (staying inside Reading view when active, with **Back** to return). Hover an external link to see its address, with **Open**. Pages come from the reader's own page cache and are rendered by `hayro` on a background thread only when needed.
+- **Link Cards in PDF View & Reading View (#17, thanks to @ashutoshjangle):** hover an internal PDF link (a LaTeX `\ref` to a theorem, lemma, equation, section or footnote) in either PDF view or Reading view to open a card showing the page it points to, at the size you are reading, scrolled to the destination, with a blue marker at the exact spot and the section heading — following the same hover-to-preview, click-to-pin model as citation and figure cards. The card scrolls through the whole page; scrolling past its top or bottom edge, or clicking **Show page N**, adds the page before or after for statements cut by a page break. Click a page or **Go to** to follow the link (staying inside Reading view when active, with floating **Back / Forward** history pills to return). Hover an external link to see its address, with **Open**. Pages come from the reader's own page cache (with instant thumbnail fallback) and are rendered by `hayro` on a background thread only when needed.
+
+### Changed
+- **Browser Extension as Default Web Option & Agent Install Guide:** promoted `Zinc-Extension-<version>.zip` as the default browser/web download on the website and updated the AI agent install guide with both Desktop and Browser Extension installation steps and current Velopack release filenames.
 
 ## [0.4.8] - 2026-12-09
 
@@ -697,7 +702,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.8...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.9...HEAD
+[0.4.9]: https://github.com/ABorakati/zinc/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/ABorakati/zinc/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/ABorakati/zinc/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/ABorakati/zinc/compare/v0.4.5...v0.4.6
