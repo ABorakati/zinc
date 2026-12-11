@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::search::query::sanitize_query;
+use crate::search::query::{fts5_escape_trigram, sanitize_query};
 use crate::searches::types::{
     MatchMode, Operator, SearchCondition, SearchDefinition, SearchOptions, DEFAULT_OPTIONS,
     MAX_CONDITIONS, MAX_VALUE_LEN,
@@ -730,6 +730,7 @@ pub fn system_now_ms() -> i64 {
 
 struct Ctx<'a> {
     db: Option<&'a dyn SqlBackend>,
+    has_quick_all: bool,
     opts: SearchOptions,
     now_ms: i64,
     ps: Vec<SqlValue>,
@@ -772,7 +773,7 @@ fn is_prefilter_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '+' | '&' | '@' | '#')
 }
 
-fn json_prefilter(c: &mut Ctx<'_>, a: &str, v: &str) -> String {
+fn best_prefilter_token(v: &str) -> Option<&str> {
     let mut best: Option<&str> = None;
     let mut best_len = 0usize;
     for tok in v.split(|ch: char| is_js_ws(ch) || ch == ',') {
@@ -785,8 +786,16 @@ fn json_prefilter(c: &mut Ctx<'_>, a: &str, v: &str) -> String {
             best_len = u16_len;
         }
     }
-    match best {
+    best
+}
+
+fn json_prefilter(c: &mut Ctx<'_>, a: &str, v: &str) -> String {
+    match best_prefilter_token(v) {
         Some(token) => {
+            if c.has_quick_all && a == "i" && token.is_ascii() && token.len() >= 3 {
+                let p = c.push_text(fts5_escape_trigram(token));
+                return format!("i.rowid IN (SELECT rowid FROM quick_all WHERE quick_all MATCH {p}) AND ");
+            }
             let p = c.push_text(format!("%{}%", like_esc(token)));
             format!("{a}.data LIKE {p} {ESC} AND ")
         }
@@ -794,7 +803,13 @@ fn json_prefilter(c: &mut Ctx<'_>, a: &str, v: &str) -> String {
     }
 }
 
-fn creator_pred(c: &mut Ctx<'_>, a: &str, op: Operator, v: &str) -> CoreResult<String> {
+fn creator_pred_inner(
+    c: &mut Ctx<'_>,
+    a: &str,
+    op: Operator,
+    v: &str,
+    with_prefilter: bool,
+) -> CoreResult<String> {
     const L: &str = "json_extract(j.value, '$.lastName')";
     const F: &str = "json_extract(j.value, '$.firstName')";
     const N: &str = "json_extract(j.value, '$.name')";
@@ -804,7 +819,11 @@ fn creator_pred(c: &mut Ctx<'_>, a: &str, op: Operator, v: &str) -> CoreResult<S
     if op == Operator::Is {
         exprs.push(&lf);
     }
-    let pre = json_prefilter(c, a, v);
+    let pre = if with_prefilter {
+        json_prefilter(c, a, v)
+    } else {
+        String::new()
+    };
     let mut parts = Vec::with_capacity(exprs.len());
     for e in exprs {
         parts.push(text_match(c, e, op, v)?);
@@ -813,6 +832,10 @@ fn creator_pred(c: &mut Ctx<'_>, a: &str, op: Operator, v: &str) -> CoreResult<S
         "({pre}EXISTS (SELECT 1 FROM json_each({a}.data, '$.creators') j WHERE {}))",
         parts.join(" OR ")
     ))
+}
+
+fn creator_pred(c: &mut Ctx<'_>, a: &str, op: Operator, v: &str) -> CoreResult<String> {
+    creator_pred_inner(c, a, op, v, true)
 }
 
 fn is_valid_year_str(v: &str) -> bool {
@@ -904,20 +927,52 @@ fn tag_pred(c: &mut Ctx<'_>, a: &str, op: Operator, v: &str) -> CoreResult<Strin
 }
 
 fn any_field_pred(c: &mut Ctx<'_>, a: &str, op: Operator, v: &str) -> CoreResult<String> {
+    let field_match_fast = op == Operator::Contains
+        && c.has_quick_all
+        && a == "i"
+        && !v.chars().any(|ch| ch.is_whitespace() || ch == '\0');
+    if field_match_fast
+        && let Some(token) = best_prefilter_token(v)
+        && token.is_ascii()
+        && token.len() >= 3
+    {
+        // `quick_all` already concatenates every non-skipped text field and creator name with
+        // single spaces, so a whitespace-free substring cannot match across field boundaries.
+        // Fall back to `json_each` only if a stored value contains a NUL byte that truncates LIKE.
+        let p_match = c.push_text(fts5_escape_trigram(token));
+        let p_like = c.push_text(format!("%{}%", like_esc(v)));
+        let field_match = text_match(c, "j.value", op, v)?;
+        let fields = format!(
+            "EXISTS (SELECT 1 FROM json_each(i.data) j WHERE j.type = 'text' AND j.key NOT IN {ANY_SKIP} AND {field_match})"
+        );
+        let creators = creator_pred_inner(c, a, op, v, false)?;
+        let tags = tag_pred(c, a, op, v)?;
+        return Ok(format!(
+            "((i.rowid IN (SELECT rowid FROM quick_all WHERE quick_all MATCH {p_match}) AND COALESCE((SELECT CASE WHEN q.b LIKE {p_like} {ESC} THEN 1 WHEN instr(q.b, char(0)) > 0 THEN ({fields} OR {creators}) ELSE 0 END FROM quick_all q WHERE q.rowid = i.rowid), 0)) OR {tags})"
+        ));
+    }
+
     let pre = json_prefilter(c, a, v);
     let field_match = text_match(c, "j.value", op, v)?;
     let fields = format!(
         "EXISTS (SELECT 1 FROM json_each({a}.data) j WHERE j.type = 'text' AND j.key NOT IN {ANY_SKIP} AND {field_match})"
     );
-    let creators = creator_pred(c, a, op, v)?;
+    let creators = creator_pred_inner(c, a, op, v, false)?;
     let tags = tag_pred(c, a, op, v)?;
-    Ok(format!("({pre}({fields} OR {creators} OR {tags}))"))
+    // Keep `tags` outside `quick_all` since `quick_all` indexes `items.data` fields & creators,
+    // whereas `item_tags` can contain tags not mirrored in `items.data`.
+    if pre.contains("quick_all") {
+        Ok(format!("(({pre}({fields} OR {creators})) OR {tags})"))
+    } else {
+        Ok(format!("({pre}({fields} OR {creators} OR {tags}))"))
+    }
 }
 
 /// Shared helper for `quick.rs` (`fields` and `everything` modes).
 pub fn compile_any_field_contains(v: &str, params: &mut Vec<SqlValue>) -> CoreResult<String> {
     let mut ctx = Ctx {
         db: None,
+        has_quick_all: false,
         opts: DEFAULT_OPTIONS,
         now_ms: 0,
         ps: std::mem::take(params),
@@ -1130,6 +1185,18 @@ fn no_lift(kind: FieldKind) -> bool {
     )
 }
 
+fn guaranteed_non_null_pred(kind: FieldKind) -> bool {
+    matches!(
+        kind,
+        FieldKind::Creator
+            | FieldKind::Tag
+            | FieldKind::Collection
+            | FieldKind::Fulltext
+            | FieldKind::FileType
+            | FieldKind::Any
+    )
+}
+
 fn condition_clause(c: &mut Ctx<'_>, cond: &SearchCondition) -> CoreResult<String> {
     let spec = resolve_field(&cond.field)?;
     if !allowed(spec.kind, cond.operator) {
@@ -1158,7 +1225,13 @@ fn condition_clause(c: &mut Ctx<'_>, cond: &SearchCondition) -> CoreResult<Strin
             "(COALESCE({own}, 0) OR i.key IN (SELECT ch.parent_key FROM items ch WHERE ch.parent_key IS NOT NULL AND ch.item_type <> 'annotation' {trash}AND COALESCE({child}, 0)))"
         ));
     }
-    Ok(format!("COALESCE({own}, 0)"))
+    // Avoid wrapping already-boolean EXISTS/IN predicates in COALESCE(..., 0), which prevents
+    // SQLite from driving queries via FTS5 `quick_all` / `search` rowid IN sets.
+    if guaranteed_non_null_pred(spec.kind) {
+        Ok(own)
+    } else {
+        Ok(format!("COALESCE({own}, 0)"))
+    }
 }
 
 /// Compile a `SearchDefinition` at explicit UTC timestamp `now_ms` (wasm32-safe).
@@ -1182,8 +1255,10 @@ pub fn compile_search(
             empty: true,
         });
     }
+    let has_quick_all = zn_db::migrations::has_quick_all(db).unwrap_or(false);
     let mut c = Ctx {
         db: Some(db),
+        has_quick_all,
         opts: normalized.options,
         now_ms,
         ps: Vec::new(),
