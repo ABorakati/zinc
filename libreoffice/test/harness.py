@@ -159,6 +159,8 @@ class Harness:
             if "on" in p:
                 self.document.setPropertyValue("RecordChanges", bool(p["on"]))
             return {"on": bool(self.document.getPropertyValue("RecordChanges")), "redlines": self.document.getRedlines().createEnumeration().hasMoreElements()}
+        if method == "h.locked":
+            return {"locked": bool(self.document.hasControllersLocked())}
         if method == "h.undo":
             um = self.document.getUndoManager()
             for _ in range(int(p.get("times", 1))):

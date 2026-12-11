@@ -151,6 +151,8 @@ class Pane:
             elif "method" in msg:
                 self.main.post(lambda m=msg: self._handle(m))
         log("pane process ended")
+        # a refresh cut off between doc.begin and doc.end would leave the document's views locked
+        self.main.post(self.lodoc.reset_batch)
 
     def _handle(self, req):
         rid = req.get("id")

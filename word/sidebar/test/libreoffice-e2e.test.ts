@@ -200,6 +200,32 @@ d("sidebar controller driving a headless LibreOffice", () => {
 		expect((await h.raw<{ text: string }>("h.text")).text).toContain("Written by Zotero (1)");
 	}, 60_000);
 
+	test("writes lock the document's views, one undo step each, and never leave them locked", async () => {
+		await h.raw("h.newDoc");
+		await h.raw("h.type", { text: "Locked " });
+		await h.raw("h.rawMark", { name: `ZOTERO_ITEM CSL_CITATION {"citationID":"lk","citationItems":[]} RND${"L".repeat(10)}`, text: "(1)" });
+		const locked = async () => (await h.raw<{ locked: boolean }>("h.locked")).locked;
+		// a refresh's doc.begin ... doc.end bracket (nested batches only count)
+		await h.raw("doc.begin", { name: "Refresh" });
+		await h.raw("doc.begin", { name: "inner" });
+		expect(await locked()).toBe(true);
+		await h.raw("doc.end");
+		expect(await locked()).toBe(true);
+		await h.raw("doc.end");
+		expect(await locked()).toBe(false);
+		// a doc.setMany on its own is a batch too: one undo step, unlocked afterwards
+		const f = await h.raw<any[]>("doc.fields");
+		await h.raw("doc.setMany", { items: [{ ref: { story: f[0].story, idx: f[0].idx, kind: f[0].kind }, runs: [{ t: "(9)" }] }] });
+		expect(await locked()).toBe(false);
+		expect((await h.raw<{ text: string }>("h.text")).text).toBe("Locked (9)");
+		await h.raw("h.undo", { times: 1 });
+		expect((await h.raw<{ text: string }>("h.text")).text).toBe("Locked (1)");
+		// a write that fails part-way still unlocks
+		await expect(h.raw("doc.setMany", { items: [{ ref: { story: "main", idx: 99, kind: "item" }, runs: [{ t: "x" }] }] })).rejects.toThrow();
+		await expect(h.raw("doc.set", { ref: { story: "main", idx: 99, kind: "item" }, runs: [{ t: "x" }] })).rejects.toThrow();
+		expect(await locked()).toBe(false);
+	}, 60_000);
+
 	test("speed: a 40-citation document reads and refreshes with few round trips", async () => {
 		await h.raw("h.newDoc");
 		for (let i = 0; i < 40; i++) {

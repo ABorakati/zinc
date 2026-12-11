@@ -60,6 +60,8 @@ class LoDoc:
         self._entries = None  # last scan, in document order
         self._depth = 0
         self._locked = None
+        # lock the document's views (no relayout or repaint) while a batch writes; off only to measure what it saves
+        self.lock_view = True
         self.writes = 0
 
     # ------------------------------------------------------------------ documents
@@ -497,7 +499,7 @@ class LoDoc:
     def set(self, p):
         d = self.doc()
         e = self._find(p.get("ref") or {})
-        self._untracked(d, lambda: self._write_field(d, e, p))
+        self._batched(lambda: self._untracked(d, lambda: self._write_field(d, e, p)))
         self.writes += 1
         return {"ok": True}
 
@@ -515,7 +517,7 @@ class LoDoc:
             for e, it in todo:
                 self._write_field(d, e, it)
 
-        self._untracked(d, run)
+        self._batched(lambda: self._untracked(d, run))
         self.writes += 1
         return {"ok": True, "count": len(todo)}
 
@@ -781,44 +783,66 @@ class LoDoc:
 
     # ------------------------------------------------------------------ batching
 
-    def begin(self, p):
+    def _open(self, name):
+        """Enter a batch: the outermost one locks the document's views and opens one undo step. Nested batches only count."""
         if self._depth == 0:
             d = self.doc()
+            self._locked = None
+            if self.lock_view:
+                try:
+                    d.lockControllers()
+                    self._locked = d
+                except Exception:
+                    self._locked = None
             try:
-                d.lockControllers()
-                self._locked = d
-            except Exception:
-                self._locked = None
-            try:
-                d.getUndoManager().enterUndoContext((p or {}).get("name") or "Zinc")
+                d.getUndoManager().enterUndoContext(name or "Zinc")
             except Exception:
                 pass
         self._depth += 1
+
+    def _close(self):
+        if self._depth <= 0:
+            return
+        self._depth -= 1
+        if self._depth > 0:
+            return
+        d = self._locked
+        self._locked = None
+        try:
+            (d or self.doc()).getUndoManager().leaveUndoContext()
+        except Exception:
+            pass
+        if d is not None:
+            try:
+                d.unlockControllers()
+            except Exception:
+                pass
+
+    def _batched(self, fn, name="Zinc"):
+        """Run fn as a batch of its own (views locked, one undo step), unlocking even when fn fails. Inside doc.begin/end it is
+        part of that batch."""
+        self._open(name)
+        try:
+            return fn()
+        finally:
+            self._close()
+
+    def begin(self, p):
+        self._open((p or {}).get("name") or "Zinc")
         return {"ok": True}
 
     def end(self, p=None):
-        if self._depth > 0:
-            self._depth -= 1
-            if self._depth == 0:
-                d = self._locked
-                try:
-                    (d or self.doc()).getUndoManager().leaveUndoContext()
-                except Exception:
-                    pass
-                if d is not None:
-                    try:
-                        d.unlockControllers()
-                    except Exception:
-                        pass
-                self._locked = None
+        self._close()
         self.writes += 1
         return {"ok": True}
 
     def reset_batch(self):
+        """Close a batch the page left open (its process ended between doc.begin and doc.end), so the views do not stay
+        locked."""
         self._target = None
         if self._depth > 0:
             self._depth = 1
-            self.end()
+            self._close()
 
     def save(self, p):
         self.doc().store()

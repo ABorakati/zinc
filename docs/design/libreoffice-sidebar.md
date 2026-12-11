@@ -125,6 +125,43 @@ The sidebar keeps speaking Word's code form (`ADDIN ZOTERO_ITEM …`); `codes.py
 | read + rewrite all 40 citations (one `doc.setMany`) | 80–116 ms | — |
 | a refresh's `doc.*` calls | `fields, state, begin, setMany, setPrefs, end` — never one per citation | |
 
+### Locked views during a refresh (2026-11-20)
+
+Every write batch locks the document's views with `XModel.lockControllers()`, so Writer does not relayout or repaint the
+document between writes. JabRef does the same in `UnoScreenRefresh`. Each batch also opens one undo context, so undo takes the
+whole refresh back in one step.
+- The batch is a refresh's `doc.begin … doc.end`. A `doc.set` or `doc.setMany` sent on its own is a batch of its own.
+- The unlock is in a `finally`, so a failed write cannot leave the view frozen.
+- If the pane process ends between `doc.begin` and `doc.end`, `pane.py` closes the open batch.
+- An e2e test checks that the view is locked during a batch and unlocked after it, also after a failed write, and that undo is one step.
+
+`libreoffice/test/bench-lock.ps1` measures it on 150 body citations and 300 footnote citations (14 pages):
+- Each `doc.*` call runs as its own main-thread job, as the pane sends them.
+- "Total" runs up to the point where LibreOffice is idle again (`Toolkit.processEventsToIdle`), so the layout deferred to the unlock is included.
+- The figures are medians of 6 runs (all citations) or 24 runs (3 citations).
+
+| Refresh (450 citations) | Mode | Not locked | Locked |
+| --- | --- | --- | --- |
+| all citations, new text | windowed, run 1 | 1197 ms | 702 ms |
+| | windowed, run 2 | 2025 ms (`setMany` 1607) | 1020 ms (`setMany` 588) |
+| | headless | 1711 ms | 994 ms |
+| all citations, new text and new code (a style change) | windowed, run 1 | 1426 ms | 1300 ms |
+| | windowed, run 2 | 1392 ms (`setMany` 1072) | 975 ms (`setMany` 542) |
+| | headless | 1736 ms | 982 ms |
+| 3 citations, new text | windowed, run 1 | 268 ms | 270 ms |
+| | windowed, run 2 | 311 ms (`doc.fields` 310) | 220 ms (`doc.fields` 205) |
+| | headless | 343 ms | 326 ms |
+
+- **Many citations:** locking cuts the write (`doc.setMany`) by 2–3×. Some of that work comes back as layout after the unlock,
+  but the total is still 30–50% lower in five of the six large-batch measurements. The windowed style-change case in run 1
+  moved only 9%, within run-to-run noise.
+- **A few citations:** the write itself takes 5–13 ms, so locking changes little. Nearly all of the time is reading the 450
+  citations (`doc.fields`, 200–300 ms). Making that read cheaper, or skipping it when nothing has moved, is the next speed-up
+  for long documents.
+- **Caveats:**
+  - Run-to-run noise is large; the two windowed runs differ by up to 1.7× for the same case.
+  - The hidden desktop is not composited, so real painting is probably cheaper there than on screen. On screen, locking can only help more.
+
 Opening the deck cold (first WebView2 profile) took about 3.3 s until the page had loaded. This was measured on the hidden
 desktop. Reopening it reuses the pane's running browser process; that case was not timed.
 
@@ -134,9 +171,10 @@ desktop. Reopening it reuses the pane's running browser process; that case was n
 | --- | --- | --- |
 | `libreoffice/test/test_codes.py` | the storage format | `python -m unittest discover -s libreoffice/test -p "test_*.py"` |
 | `word/sidebar/test/app.test.ts` (new case) | `fieldType` from `host.info` | `bun test` in `word/sidebar` |
-| `word/sidebar/test/libreoffice-e2e.test.ts` | 9 cases with the real `App` against a private headless LibreOffice: insert, bibliography, Zotero names and prefs, save/reopen ODT, style change with formatting, Track Changes, footnotes there and back, merge/split, a Zotero-written document, unlink, speed | `ZN_LO_E2E=1 ZN_LO_PROGRAM=<LibreOffice>/program bun test test/libreoffice-e2e.test.ts` |
+| `word/sidebar/test/libreoffice-e2e.test.ts` | 10 cases with the real `App` against a private headless LibreOffice: insert, bibliography, Zotero names and prefs, save/reopen ODT, style change with formatting, Track Changes, footnotes there and back, merge/split, a Zotero-written document, unlink, locked views and one undo step per batch, speed | `ZN_LO_E2E=1 ZN_LO_PROGRAM=<LibreOffice>/program bun test test/libreoffice-e2e.test.ts` |
 | `word/sidebar/test/libreoffice-pane.test.ts` | the real page in the pane (off-screen window): search through the C# library code, a click inserts a citation, Insert bibliography, Refresh | same variables, after `pwsh libreoffice/build.ps1` |
 | `word/sidebar/test/libreoffice-extension.test.ts` | `unopkg add` of the `.oxt` into a temp profile; components load; deck, panel, menu and commands are registered | same |
+| `libreoffice/test/bench-lock.ps1` | refresh timing with and without locked views, 150 body + 300 footnote citations, windowed on a hidden desktop (or `-Headless`) | `pwsh libreoffice/test/bench-lock.ps1 -Program <LibreOffice>\program -Out <dir>` |
 | `libreoffice/test/gui-check.ps1` | a windowed LibreOffice on a **hidden Windows desktop** (never shown): the deck opens, the pane docks into the panel window, a click in the page cites, the menu inserts the bibliography and refreshes, the cursor shows "Cited here"; saves the picture above | `pwsh libreoffice/test/gui-check.ps1 -Program <LibreOffice>\program -Out <dir>` |
 
 ## Not done or not verified
