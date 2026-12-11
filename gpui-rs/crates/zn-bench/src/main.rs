@@ -6,6 +6,11 @@
 //! figure cropping, continuous Reading View reflow), web translator discovery & QuickJS
 //! execution, and optional end-to-end GPUI startup + RAM profiling (`--exe`).
 
+// Pure-Rust mimalloc-style global allocator on desktop; matches `zinc-gpui`.
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -3,6 +3,12 @@
 // the pipes their caller hands them.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// Pure-Rust mimalloc-style global allocator on desktop; wasm32 stays on default dlmalloc
+// to avoid a 32 MiB initial segment alignment pad in browser linear memory.
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
+
 #[cfg(target_arch = "wasm32")]
 fn main() {}
 

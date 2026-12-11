@@ -23,6 +23,9 @@ zn-ui-reader = { path = "../zn-ui-reader" }
 zn-ui-theme = { path = "../zn-ui-theme" }
 ureq.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rusty_alloc-api.workspace = true
+
 [[bin]]
 name = "zinc-cite-bench"
 path = "src/bin/cite_engines.rs"

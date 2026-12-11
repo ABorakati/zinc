@@ -17,6 +17,11 @@
 //! the first engine pays for process-wide one-time costs (the citeproc-rs style cache is shared by
 //! the process).
 
+// Match the desktop app's global allocator when benchmarking citation engines.
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
+
 use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};

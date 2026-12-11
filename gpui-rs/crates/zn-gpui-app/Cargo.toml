@@ -50,6 +50,7 @@ zn-base.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
 serde_json.workspace = true
 velopack = { workspace = true, optional = true }
+rusty_alloc-api.workspace = true
 
 [build-dependencies]
 # Unconditional so build.rs compiles on all hosts/targets (including wasm32 cross-checks);
