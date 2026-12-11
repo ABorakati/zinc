@@ -5543,7 +5543,12 @@ pub(crate) fn render_reading_view_cached(
         .min_h_0()
         .bg(paper_bg)
         .child(typography_bar)
-        .child(scroll_canvas);
+        .child(scroll_canvas)
+        .child(crate::scrollbar::reader_scrollbar(
+            scroll_handle,
+            gpui::Axis::Vertical,
+            ink,
+        ));
 
     // Floating hover / pinned card for citations, figure / table mentions, and internal / external
     // links (the same cards the PDF view shows).

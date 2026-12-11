@@ -7266,6 +7266,15 @@ impl ReaderView {
             .min_w_0()
             .min_h_0()
             .child(canvas)
+            .child(crate::scrollbar::reader_scrollbar(
+                &self.canvas_scroll,
+                if horizontal {
+                    gpui::Axis::Horizontal
+                } else {
+                    gpui::Axis::Vertical
+                },
+                theme.foreground,
+            ))
             .child(
                 div()
                     .absolute()

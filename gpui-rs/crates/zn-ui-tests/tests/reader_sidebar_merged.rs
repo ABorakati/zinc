@@ -1,4 +1,4 @@
-//! Headless UI tests for merging the PDF reader's right panel into the left sidebar.
+//! Headless UI tests for the PDF reader's sidebar and document scrollbars.
 //!
 //! Opens the demo PDF in a real `ReaderView` window, verifies all 8 sidebar tabs sit on one row
 //! inside the left sidebar with a divider between navigation tabs and the former right-panel tabs,
@@ -25,7 +25,7 @@ struct Rig<'a> {
     _env: EnvIsolationGuard,
 }
 
-fn open_reader_rig<'a>(cx: &'a mut TestAppContext, label: &str) -> Rig<'a> {
+fn open_reader_rig<'a>(cx: &'a mut TestAppContext, label: &str, scroll_mode: &str) -> Rig<'a> {
     let fixture = TempLibraryFixture::seeded(label).expect("seeded fixture");
     let env = EnvIsolationGuard::enter(Some(&fixture));
     let pdf = find_repo_demo_pdf()
@@ -34,8 +34,9 @@ fn open_reader_rig<'a>(cx: &'a mut TestAppContext, label: &str) -> Rig<'a> {
         .into_owned();
 
     cx.executor().allow_parking();
-    let app_state = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+    let mut app_state = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
         .expect("open temp library");
+    app_state.reader_scroll_mode = scroll_mode.to_owned();
     cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
     let state = cx.update(|cx| cx.new(|_| app_state));
     let st = state.clone();
@@ -119,7 +120,7 @@ impl Rig<'_> {
 fn left_sidebar_opens_each_former_right_panel_tab_and_no_right_panel_exists(
     cx: &mut TestAppContext,
 ) {
-    let mut r = open_reader_rig(cx, "reader-sidebar-merged");
+    let mut r = open_reader_rig(cx, "reader-sidebar-merged", "vertical");
 
     // All 8 tabs must be painted on a single row inside the left sidebar.
     let mut row_y: Option<f32> = None;
@@ -218,6 +219,62 @@ fn left_sidebar_opens_each_former_right_panel_tab_and_no_right_panel_exists(
     );
 }
 
+#[gpui::test]
+fn drag_reader_scrollbar_in_pdf_and_reading_view(cx: &mut TestAppContext) {
+    let mut r = open_reader_rig(cx, "reader-scrollbar", "vertical");
+    let pane = r.pane_bounds();
+    let track = point(pane.right() - px(7.), pane.center().y);
+    // Drift out of the strip while dragging, then release over the document.
+    let bottom = point(track.x - px(80.), pane.bottom() - px(1.));
+    for reading in [false, true] {
+        r.reader
+            .update(r.cx, |v, cx| v.set_reading_view(reading, cx));
+        r.settle();
+        let offset = |r: &Rig<'_>| {
+            r.cx.read(|cx| {
+                let view = r.reader.read(cx);
+                if reading {
+                    view.reading_scroll_y_for_test()
+                } else {
+                    view.nav_location_for_test().1
+                }
+            })
+        };
+        r.cx.simulate_mouse_down(track, MouseButton::Left, Modifiers::default());
+        r.settle();
+        let middle = offset(&r);
+        assert!(middle > 0., "track press should jump, reading={reading}");
+        r.cx.simulate_mouse_move(bottom, Some(MouseButton::Left), Modifiers::default());
+        r.settle();
+        let end = offset(&r);
+        assert!(end > middle, "drag should scroll, reading={reading}");
+        r.cx.simulate_mouse_up(bottom, MouseButton::Left, Modifiers::default());
+        r.cx.simulate_mouse_move(track, None, Modifiers::default());
+        r.settle();
+        assert_eq!(offset(&r), end, "release should end the drag");
+        r.cx.simulate_event(gpui::ScrollEvent {
+            position: track,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(200.))),
+            ..Default::default()
+        });
+        r.settle();
+        assert!(offset(&r) < end, "the wheel should work over the scrollbar");
+    }
+}
+
+#[gpui::test]
+fn horizontal_pdf_scrollbar_drags_from_the_bottom_edge(cx: &mut TestAppContext) {
+    let mut r = open_reader_rig(cx, "reader-scrollbar-horizontal", "horizontal");
+    let pane = r.pane_bounds();
+    let grab = point(pane.left() + px(10.), pane.bottom() - px(7.));
+    let end = point(pane.right() - px(1.), grab.y);
+    r.cx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::default());
+    r.settle();
+    r.cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+    r.cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    r.settle();
+    assert!(r.cx.read(|cx| r.reader.read(cx).current_page_for_test()) > 0);
+}
 #[test]
 fn legacy_saved_right_panel_tabs_map_to_merged_sidebar_tabs() {
     for (saved_id, expected_tab) in [
