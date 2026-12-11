@@ -1102,6 +1102,8 @@ pub(crate) struct StyleRegistry {
     inner: std::sync::RwLock<StyleRegistryInner>,
     #[cfg(not(target_arch = "wasm32"))]
     disk_styles_loaded: std::sync::atomic::AtomicBool,
+    #[cfg(not(target_arch = "wasm32"))]
+    disk_load_lock: std::sync::Mutex<()>,
 }
 
 // ---- Bundled official CSL styles ----------------------------------------------------------------
@@ -1493,11 +1495,16 @@ impl StyleRegistry {
     }
 
     /// Scan candidate style folders on disk once and merge them into the registry.
-    /// Safe to call from a background thread; disk I/O runs outside the write lock.
+    /// Safe to call from a background thread; disk I/O runs outside the write lock and is
+    /// serialized so concurrent callers never perform duplicate disk scans.
     pub(crate) fn ensure_disk_styles_loaded(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             use std::sync::atomic::Ordering;
+            if self.disk_styles_loaded.load(Ordering::Acquire) {
+                return;
+            }
+            let _load_guard = self.disk_load_lock.lock().unwrap_or_else(|p| p.into_inner());
             if self.disk_styles_loaded.load(Ordering::Acquire) {
                 return;
             }
@@ -1514,11 +1521,10 @@ impl StyleRegistry {
             }
             let ordered_ids = build_ordered_ids(&styles);
             let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-            if !self.disk_styles_loaded.swap(true, Ordering::AcqRel) {
-                guard.styles = styles;
-                guard.locales = locales;
-                guard.ordered_ids = ordered_ids;
-            }
+            guard.styles = styles;
+            guard.locales = locales;
+            guard.ordered_ids = ordered_ids;
+            self.disk_styles_loaded.store(true, Ordering::Release);
         }
     }
 
@@ -1581,6 +1587,8 @@ impl StyleRegistry {
             }),
             #[cfg(not(target_arch = "wasm32"))]
             disk_styles_loaded: std::sync::atomic::AtomicBool::new(disk_loaded_flag),
+            #[cfg(not(target_arch = "wasm32"))]
+            disk_load_lock: std::sync::Mutex::new(()),
         }
     }
 }

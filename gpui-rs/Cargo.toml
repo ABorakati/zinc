@@ -50,7 +50,7 @@ anyhow = "1"
 log = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
-hayro = "0.8"
+hayro = "0.10"
 rquickjs = { version = "0.15", features = ["array-buffer"] }
 # Unicode collation (CLDR data compiled in) for citeproc-js sorting on the desktop QuickJS engine.
 icu_collator = "2.1"

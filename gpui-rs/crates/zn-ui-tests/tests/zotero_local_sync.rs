@@ -475,7 +475,12 @@ fn edit_title(db: &dyn SqlBackend, key: &str, title: &str, modified: Option<&str
     .unwrap();
 }
 
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+fn wait_for(what: &str, done: impl FnMut() -> bool) {
+    wait_for_or_report(what, done, String::new);
+}
+
+/// `wait_for`, and on a timeout the panic message also carries `report()` (the state that never arrived).
+fn wait_for_or_report(what: &str, mut done: impl FnMut() -> bool, report: impl FnOnce() -> String) {
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(60) {
         if done() {
@@ -483,7 +488,34 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    panic!("timed out waiting for {what}");
+    panic!("timed out waiting for {what}\n{}", report());
+}
+
+/// What the sync knows about one item on both sides, for a timeout message.
+fn sync_report(db: &dyn SqlBackend, z: &ZoteroDir, key: &str, status: String) -> String {
+    let rows = |sql: &str| -> Vec<String> {
+        db.query_rows(sql, &[SqlValue::Text(key.to_owned())])
+            .unwrap_or_default()
+            .iter()
+            .map(|r| format!("{r:?}"))
+            .collect()
+    };
+    let zotero: Vec<String> = z
+        .query(
+            "SELECT dateModified, clientDateModified, synced FROM items WHERE key = ?",
+            &[SqlValue::Text(key.to_owned())],
+        )
+        .iter()
+        .map(|r| format!("{r:?}"))
+        .collect();
+    format!(
+        "status: {status}\nzotero title: {:?}\nzotero row: {zotero:?}\nzinc item: {:?}\nzinc outbox: {:?}\nzinc base: {:?}\nzinc conflicts: {:?}",
+        z.title(key),
+        rows("SELECT title, date_modified FROM items WHERE key = ?"),
+        rows("SELECT seq, type, op, at FROM sync_outbox WHERE key = ?"),
+        rows("SELECT date_modified FROM sync_base WHERE key = ?"),
+        rows("SELECT resolved, remote, at FROM sync_conflicts WHERE key = ?"),
+    )
 }
 
 #[test]
@@ -1282,13 +1314,19 @@ fn the_app_reads_on_start_writes_after_edits_and_remembers_its_settings() {
 
         // after changes: a later edit goes out by itself
         edit_title(&db, "PAPER001", "Edited again", Some("2030-01-01T00:00:00Z"));
-        wait_for("the second edit to reach Zotero", || {
-            poll(cx);
-            let status = state.read(cx).zotero_local_view().status;
-            z.title("PAPER001").as_deref() == Some("Edited again")
-                && status.pending == 0
-                && !status.busy
-        });
+        let last_status = std::cell::RefCell::new(String::new());
+        wait_for_or_report(
+            "the second edit to reach Zotero",
+            || {
+                poll(cx);
+                let status = state.read(cx).zotero_local_view().status;
+                *last_status.borrow_mut() = format!("{status:?}");
+                z.title("PAPER001").as_deref() == Some("Edited again")
+                    && status.pending == 0
+                    && !status.busy
+            },
+            || sync_report(&db, &z, "PAPER001", last_status.borrow().clone()),
+        );
 
         // Zotero's own change arrives by itself as well and the lists reload
         let mut article = paper_data("Changed inside Zotero", None);

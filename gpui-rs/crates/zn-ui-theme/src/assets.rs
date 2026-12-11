@@ -3,8 +3,6 @@ use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashSet;
 use std::path::PathBuf;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Mutex, OnceLock};
 use std::sync::RwLock;
 
 use gpui::{App, AssetSource, Hsla, Result, SharedString, Styled, Svg, px, svg};
@@ -354,19 +352,22 @@ fn font_files_for_family(family: &str) -> &'static [&'static str] {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-static REGISTERED_FONT_FILES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+#[derive(Default)]
+struct RegisteredFontFiles(HashSet<&'static str>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl gpui::Global for RegisteredFontFiles {}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn register_desktop_font_files(cx: &mut App, files: &[&'static str]) {
-    let loaded = REGISTERED_FONT_FILES.get_or_init(|| Mutex::new(HashSet::new()));
-    let pending: Vec<&'static str> = {
-        let guard = loaded.lock().unwrap_or_else(|p| p.into_inner());
-        files
-            .iter()
-            .copied()
-            .filter(|f| !guard.contains(f))
-            .collect()
-    };
+    let mut pending: Vec<&'static str> = Vec::new();
+    let already_loaded = cx.try_global::<RegisteredFontFiles>();
+    for &file in files {
+        if already_loaded.is_some_and(|g| g.0.contains(file)) || pending.contains(&file) {
+            continue;
+        }
+        pending.push(file);
+    }
     if pending.is_empty() {
         return;
     }
@@ -392,10 +393,9 @@ fn register_desktop_font_files(cx: &mut App, files: &[&'static str]) {
 
     if !fonts.is_empty() {
         let _ = cx.text_system().add_fonts(fonts);
-        let mut guard = loaded.lock().unwrap_or_else(|p| p.into_inner());
-        for f in actually_loaded {
-            guard.insert(f);
-        }
+        cx.default_global::<RegisteredFontFiles>()
+            .0
+            .extend(actually_loaded);
     }
 }
 

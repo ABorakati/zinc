@@ -67,8 +67,10 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     CARGO_ARGS+=(--offline)
   fi
 
-  echo "[bundle-standalone] Running: cargo ${CARGO_ARGS[*]}"
-  cargo "${CARGO_ARGS[@]}"
+  # ZN_CARGO selects a Cargo-compatible driver (CI's Linux and macOS jobs set it to `forge`).
+  BUILD_CARGO="${ZN_CARGO:-cargo}"
+  echo "[bundle-standalone] Running: $BUILD_CARGO ${CARGO_ARGS[*]}"
+  "$BUILD_CARGO" "${CARGO_ARGS[@]}"
 fi
 
 BINARY_SRC="$TARGET_DIR/$PROFILE_DIR/zinc-gpui"

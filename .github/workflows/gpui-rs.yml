@@ -88,6 +88,44 @@ jobs:
           restore-keys: |
             cargo-registry-${{ runner.os }}-
 
+      # Linux and macOS compile with Forge (https://github.com/0xtlt/forge), a Rust code generator that replaces
+      # LLVM. In the forge-bench comparison it made clean, test and release builds of zn-gpui-app 35-55% faster on
+      # both, with every test passing; on Windows it is slower (most crates fall back to LLVM), so Windows stays
+      # on LLVM and kache. A crate Forge cannot compile falls back to LLVM (one `forge: warning:` line each).
+      # Forge has its own build cache (a local store plus the same S3 bucket under `forge/`), so kache is
+      # skipped where Forge runs.
+      - &install-forge
+        name: Install Forge (Linux, macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          FORGE_INSTALL_SHA: 3d67651fed3d7c99d6664f549d66b2c7a3504063 # v0.2.0
+          S3_BUCKET: ${{ secrets.KACHE_S3_BUCKET }}
+          S3_ENDPOINT: ${{ secrets.KACHE_S3_ENDPOINT }}
+          S3_ACCESS_KEY_ID: ${{ secrets.KACHE_S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.KACHE_S3_SECRET_ACCESS_KEY }}
+          S3_REGION: ${{ vars.KACHE_S3_REGION || 'auto' }}
+          S3_WRITE: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          # The install script is pinned to the v0.2.0 commit SHA and checks the archive's SHA-256.
+          curl --proto '=https' --tlsv1.2 -fsSL "https://raw.githubusercontent.com/0xtlt/forge/$FORGE_INSTALL_SHA/install.sh" | sh
+          echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          {
+            echo "RUSTUP_TOOLCHAIN=1.100.1" # Forge's backend plugin must match rustc exactly
+            echo "ZN_CARGO=forge"           # read by gpui-rs/scripts/bundle-standalone.sh and the test steps
+            if [ -n "$S3_BUCKET" ]; then
+              echo "FORGE_STORE_S3_BUCKET=$S3_BUCKET"
+              echo "FORGE_STORE_S3_ENDPOINT=$S3_ENDPOINT"
+              echo "FORGE_STORE_S3_REGION=$S3_REGION"
+              echo "FORGE_STORE_S3_ACCESS_KEY_ID=$S3_ACCESS_KEY_ID"
+              echo "FORGE_STORE_S3_SECRET_ACCESS_KEY=$S3_SECRET_ACCESS_KEY"
+              echo "FORGE_STORE_S3_PATH_STYLE=true"
+              echo "FORGE_STORE_S3_PREFIX=forge/$GITHUB_JOB"
+              if [ "$S3_WRITE" = true ]; then echo "FORGE_STORE_S3_READ_ONLY=false"; else echo "FORGE_STORE_S3_READ_ONLY=true"; fi
+            fi
+          } >> "$GITHUB_ENV"
+          "$HOME/.forge/bin/forge" doctor
+
       - name: Configure Windows rust-lld directly (for kache)
         if: matrix.os == 'windows-latest'
         shell: pwsh
@@ -101,6 +139,7 @@ jobs:
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C linker-flavor=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Set up kache Rust build cache
+        if: runner.os == 'Windows'
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           s3-bucket: ${{ secrets.KACHE_S3_BUCKET }}
@@ -116,6 +155,7 @@ jobs:
           save-cache: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
 
       - name: Install cargo-nextest
+        if: runner.os == 'Windows'
         uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         with:
           tool: nextest@0.9.152
@@ -138,14 +178,21 @@ jobs:
         # app's 30 s per-request limit; give the tests room so they test output, not speed.
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
-        run: cargo nextest run --manifest-path gpui-rs/Cargo.toml --workspace --locked --profile ci --target-dir gpui-rs/target
+        # On Linux and macOS, `forge test --fast` does what nextest's `ci` profile does (each test in its own process, in
+        # parallel, every test run, slow tests reported after 60 s); `forge nextest` would skip the Forge backend.
+        run: |
+          if [ "${ZN_CARGO:-}" = forge ]; then
+            forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --workspace --locked --target-dir gpui-rs/target
+          else
+            cargo nextest run --manifest-path gpui-rs/Cargo.toml --workspace --locked --profile ci --target-dir gpui-rs/target
+          fi
 
       - name: Run gpui-rs doctests
         if: ${{ !cancelled() && (steps.workspace-tests.outcome == 'success' || steps.workspace-tests.outcome == 'failure') }}
         shell: bash
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
-        run: cargo test --manifest-path gpui-rs/Cargo.toml --workspace --locked --doc --no-fail-fast --target-dir gpui-rs/target
+        run: ${ZN_CARGO:-cargo} test --manifest-path gpui-rs/Cargo.toml --workspace --locked --doc --no-fail-fast --target-dir gpui-rs/target
 
   wasm32:
     name: wasm32 check
@@ -243,6 +290,7 @@ jobs:
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - *cache-cargo-registry
+      - *install-forge
 
       - name: Configure Windows rust-lld directly (for kache)
         if: matrix.os == 'windows-latest'
@@ -257,6 +305,7 @@ jobs:
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C linker-flavor=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Set up kache Rust build cache (release packaging)
+        if: runner.os == 'Windows'
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           s3-bucket: ${{ secrets.KACHE_S3_BUCKET }}
@@ -367,20 +416,7 @@ jobs:
 
       - *verify-release-tag
       - *cache-cargo-registry
-
-      - name: Set up kache Rust build cache (macOS release packaging)
-        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
-        with:
-          s3-bucket: ${{ secrets.KACHE_S3_BUCKET }}
-          s3-region: ${{ vars.KACHE_S3_REGION || 'auto' }}
-          s3-endpoint: ${{ secrets.KACHE_S3_ENDPOINT }}
-          s3-access-key-id: ${{ secrets.KACHE_S3_ACCESS_KEY_ID }}
-          s3-secret-access-key: ${{ secrets.KACHE_S3_SECRET_ACCESS_KEY }}
-          manifest-key: gpui-pkg-macOS
-          cache-key-prefix: kache-gpui-pkg
-          max-size: ${{ secrets.KACHE_S3_BUCKET != '' && '4GiB' || '1.5GiB' }}
-          pr-comment: false
-          save-cache: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
+      - *install-forge
 
       - name: Verify static vendor assets (icons from gpui-rs/assets/icons)
         shell: bash

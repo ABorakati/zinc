@@ -3,8 +3,9 @@
 //! Zero external fuzzing crate dependencies: uses a clean, deterministic `Rng64` (`xorshift64*`)
 //! driven by environment variables:
 //! - `ZN_FUZZ_RUNS`: cases per target (default `200` for fast `cargo test`; `5000+` in nightly CI)
-//! - `ZN_FUZZ_SEED`: explicit `u64` seed (decimal or `0x...` hex). Defaults to a fixed deterministic
-//!   seed locally, or a fresh wall-clock seed when `CI` is set and `ZN_FUZZ_SEED` is empty.
+//! - `ZN_FUZZ_SEED`: explicit `u64` seed (decimal or `0x...` hex), or `random` for a fresh wall-clock
+//!   seed (the nightly fuzz workflow). Unset or empty: a fixed seed, so ordinary `cargo test` and PR
+//!   CI runs give the same result every time and a new crash cannot appear by chance on an unrelated PR.
 //! - `ZN_FUZZ_CASE`: optional single case index to replay an exact failure in O(1).
 //!
 //! Any panic or assertion failure prints:
@@ -360,21 +361,15 @@ fn parse_seed_str(raw: &str) -> Option<u64> {
 }
 
 fn resolve_fuzz_seed() -> u64 {
-    if let Ok(raw) = std::env::var("ZN_FUZZ_SEED") {
-        if let Some(parsed) = parse_seed_str(&raw) {
-            return parsed;
-        }
-    }
-    // In CI (nightly fuzz runs), default to a fresh wall-clock seed when ZN_FUZZ_SEED is empty;
-    // locally, default to a stable deterministic seed so `cargo test` is 100% reproducible.
-    if std::env::var_os("CI").is_some() {
-        SystemTime::now()
+    let raw = std::env::var("ZN_FUZZ_SEED").unwrap_or_default();
+    if raw.trim().eq_ignore_ascii_case("random") {
+        // Nightly fuzzing explores new inputs on every run; its failures are uploaded as replay lines.
+        return SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64 ^ (u64::from(std::process::id()) << 32))
-            .unwrap_or(DEFAULT_FUZZ_SEED)
-    } else {
-        DEFAULT_FUZZ_SEED
+            .unwrap_or(DEFAULT_FUZZ_SEED);
     }
+    parse_seed_str(&raw).unwrap_or(DEFAULT_FUZZ_SEED)
 }
 
 fn resolve_fuzz_runs() -> usize {

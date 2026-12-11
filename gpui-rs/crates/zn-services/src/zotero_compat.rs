@@ -337,12 +337,32 @@ pub fn windows_run_registry_value(exe: &Path, mode: BackgroundServiceMode) -> St
     format!("\"{}\" {args}", exe.to_string_lossy())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_start_at_login_exe_with<F>(
+    appimage: Option<&str>,
+    current_exe: F,
+) -> anyhow::Result<PathBuf>
+where
+    F: FnOnce() -> std::io::Result<PathBuf>,
+{
+    if let Some(path) = appimage.map(str::trim).filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    current_exe().context("failed to determine current executable path")
+}
+
 /// Register or unregister Zinc's background service at OS login using the current executable.
+///
+/// On Linux AppImage launches, prefers `$APPIMAGE` over `std::env::current_exe()` so the
+/// persisted autostart entry does not point at an ephemeral `/tmp/.mount_*` path.
 pub fn apply_start_at_login(enabled: bool, mode: BackgroundServiceMode) -> anyhow::Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let exe =
-            std::env::current_exe().context("failed to determine current executable path")?;
+        #[cfg(target_os = "linux")]
+        let appimage = std::env::var("APPIMAGE").ok();
+        #[cfg(not(target_os = "linux"))]
+        let appimage: Option<String> = None;
+        let exe = resolve_start_at_login_exe_with(appimage.as_deref(), std::env::current_exe)?;
         apply_start_at_login_for_exe(enabled, mode, &exe)
     }
     #[cfg(target_arch = "wasm32")]
@@ -1185,6 +1205,29 @@ mod tests {
         // Removing again when already absent is a no-op.
         apply_linux_autostart_in(&autostart, false, BackgroundServiceMode::SystemTray, exe)
             .expect("idempotent remove");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn start_at_login_exe_prefers_appimage_when_present() {
+        let appimage = "/home/user/AppImages/zinc.appimage";
+        let resolved = resolve_start_at_login_exe_with(Some("  /home/user/AppImages/zinc.appimage  "), || {
+            Ok(PathBuf::from("/tmp/.mount_zinc123/usr/bin/zinc-gpui"))
+        })
+        .expect("resolve with APPIMAGE");
+        assert_eq!(resolved, PathBuf::from(appimage));
+
+        let fallback = resolve_start_at_login_exe_with(Some("   "), || {
+            Ok(PathBuf::from("/usr/bin/zinc-gpui"))
+        })
+        .expect("fallback on blank APPIMAGE");
+        assert_eq!(fallback, PathBuf::from("/usr/bin/zinc-gpui"));
+
+        let none = resolve_start_at_login_exe_with(None, || {
+            Ok(PathBuf::from("/usr/bin/zinc-gpui"))
+        })
+        .expect("fallback on missing APPIMAGE");
+        assert_eq!(none, PathBuf::from("/usr/bin/zinc-gpui"));
     }
 
     #[test]

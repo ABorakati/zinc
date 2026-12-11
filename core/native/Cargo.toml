@@ -48,8 +48,8 @@ unicode-normalization = "0.1"
 thiserror = "2"
 flate2 = "1"
 crc32fast = "1"
-hayro-interpret = "0.8"
-hayro-syntax = "0.8"
+hayro-interpret = "0.10"
+hayro-syntax = "0.10"
 kurbo = "0.13"
 rusqlite = { version = "0.37", features = ["bundled", "modern_sqlite"] }
 napi = { version = "3.12", default-features = false, features = ["napi8"] }
