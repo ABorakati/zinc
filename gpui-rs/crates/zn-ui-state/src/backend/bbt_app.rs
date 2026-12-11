@@ -16,6 +16,8 @@ use gpui::{AsyncApp, WeakEntity};
 use gpui::{ClipboardItem, Context};
 use serde_json::{Map, Value};
 use zn_base::error::CoreError;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_base::traits::SqlBackend;
 use zn_db::db::items::ItemDetail;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::rusqlite_backend::RusqliteBackend;
@@ -73,6 +75,24 @@ fn message_of(e: &CoreError) -> String {
         CoreError::Http { message, .. } => message.clone(),
         other => other.to_string(),
     }
+}
+
+/// Opens an already-migrated library database for a short-lived background BBT worker.
+///
+/// Skips schema migration checks (already run by the main UI connection) and disables
+/// SQLite's 256 MiB per-connection mmap / 64 MiB page cache so startup backfill does not
+/// double-map `library.sqlite` and spike process `VmHWM`.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_bbt_worker_db(path: &str) -> Result<RusqliteBackend, CoreError> {
+    let db = if path == ":memory:" {
+        RusqliteBackend::open_in_memory()?
+    } else {
+        RusqliteBackend::open_file(path)?
+    };
+    db.execute_batch(
+        "PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; PRAGMA cache_size = -4096; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 0;",
+    )?;
+    Ok(db)
 }
 
 impl AppState {
@@ -155,7 +175,7 @@ impl AppState {
                     let spawned = std::thread::Builder::new()
                         .name("zn-bbt-backfill".into())
                         .spawn(move || {
-                            let Ok(db) = RusqliteBackend::open_library(&db_path) else {
+                            let Ok(db) = open_bbt_worker_db(&db_path) else {
                                 let _ = tx.send(0);
                                 return;
                             };
@@ -427,8 +447,7 @@ impl AppState {
             .name("zinc-bbt-refresh".to_owned())
             .spawn(move || {
                 let outcome = (|| -> Result<usize, String> {
-                    let db =
-                        RusqliteBackend::open_existing(&worker_path).map_err(|e| message_of(&e))?;
+                    let db = open_bbt_worker_db(&worker_path).map_err(|e| message_of(&e))?;
                     bbt_service::refresh_citation_keys_with_progress(&db, None, |done, total| {
                         let _ = tx.send(BbtRefreshMsg::Progress(done, total));
                     })
@@ -784,5 +803,55 @@ impl AppState {
             }
             Err(e) => self.bbt_report("Export failed", &e, cx),
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use zn_base::traits::SqlValue;
+
+    #[test]
+    fn open_bbt_worker_db_disables_mmap_and_skips_migrations() {
+        let dir = std::env::temp_dir().join(format!(
+            "zinc-bbt-worker-db-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_file = dir.join("empty.sqlite");
+        let _ = std::fs::remove_file(&db_file);
+        let db_path = db_file.to_string_lossy().into_owned();
+
+        let db = open_bbt_worker_db(&db_path).expect("open worker db");
+
+        let mmap = db
+            .query_rows("PRAGMA mmap_size;", &[])
+            .expect("query mmap_size");
+        assert_eq!(mmap[0].get("mmap_size"), Some(&SqlValue::Integer(0)));
+
+        let cache = db
+            .query_rows("PRAGMA cache_size;", &[])
+            .expect("query cache_size");
+        assert_eq!(cache[0].get("cache_size"), Some(&SqlValue::Integer(-4096)));
+
+        let fk = db
+            .query_rows("PRAGMA foreign_keys;", &[])
+            .expect("query foreign_keys");
+        assert_eq!(fk[0].get("foreign_keys"), Some(&SqlValue::Integer(1)));
+
+        let tables = db
+            .query_rows(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'items';",
+                &[],
+            )
+            .expect("query sqlite_master");
+        assert!(
+            tables.is_empty(),
+            "worker db should not run schema migrations"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&db_file);
+        let _ = std::fs::remove_dir(&dir);
     }
 }
