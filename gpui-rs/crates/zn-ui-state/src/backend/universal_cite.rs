@@ -267,6 +267,8 @@ impl AppState {
 
     /// Read an input Markdown or RTF file, scan & format its citations through `citeproc-rs`,
     /// and write the formatted output to a new non-destructive file (`<name> (cited).<ext>`).
+    /// An existing cited copy is never overwritten: the export uses `<name> (cited 2).<ext>`,
+    /// `<name> (cited 3).<ext>`, … instead.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn scan_document_file_and_export(
         &self,
@@ -276,11 +278,65 @@ impl AppState {
         let content = std::fs::read_to_string(input_path)
             .with_context(|| format!("failed to read {}", input_path.display()))?;
         let result = self.scan_document_citations(&content, Some(input_path), style_id)?;
-        let out_path = default_scanned_output_path(input_path);
-        std::fs::write(&out_path, &result.output)
-            .with_context(|| format!("failed to write {}", out_path.display()))?;
+        let out_path = write_new_cited_file(input_path, &result.output)?;
         Ok((out_path, result))
     }
+}
+
+/// Most numbered cited copies (`(cited 2)` … `(cited N)`) one source file may accumulate.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CITED_COPIES: u32 = 10_000;
+
+/// Destination for the `copy`-th cited export of `input`: `<name> (cited).<ext>` for the first,
+/// `<name> (cited 2).<ext>` for the second, and so on.
+#[cfg(not(target_arch = "wasm32"))]
+fn numbered_cited_output_path(input: &Path, copy: u32) -> PathBuf {
+    let first = default_scanned_output_path(input);
+    if copy <= 1 {
+        return first;
+    }
+    let stem = first
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document (cited)");
+    let base = stem.strip_suffix(" (cited)").unwrap_or(stem);
+    let name = match first.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{base} (cited {copy}).{ext}"),
+        _ => format!("{base} (cited {copy})"),
+    };
+    first.with_file_name(name)
+}
+
+/// Write `contents` to the first free cited destination of `input` and return its path.
+///
+/// The file is created with `create_new`, so an existing file (for example a cited copy the user
+/// edited by hand) is never truncated, even if another process creates it concurrently.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_new_cited_file(input: &Path, contents: &str) -> Result<PathBuf> {
+    use std::io::Write as _;
+
+    for copy in 1..=MAX_CITED_COPIES {
+        let path = numbered_cited_output_path(input, copy);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(contents.as_bytes())
+                    .with_context(|| format!("failed to write {}", path.display()))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to create {}", path.display()));
+            }
+        }
+    }
+    anyhow::bail!(
+        "too many cited copies of {} already exist; remove or rename some first",
+        input.display()
+    )
 }
 
 #[cfg(test)]
@@ -313,5 +369,112 @@ mod tests {
             Some(UniversalCiteFormat::Latex)
         );
         assert_eq!(parsed.universal_picker_latex_command, "\\parencite");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod export_tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "zinc-cited-export-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn assert_repeat_exports_never_clobber(dir: &TempDir, input_name: &str, expected: [&str; 3]) {
+        let input = dir.0.join(input_name);
+        std::fs::write(&input, "source").expect("write source");
+
+        let first = write_new_cited_file(&input, "export 1").expect("first export");
+        assert_eq!(first, dir.0.join(expected[0]));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "export 1");
+
+        // The user edits the cited copy by hand, then exports the same source again.
+        std::fs::write(&first, "export 1 + manual edits").expect("edit cited copy");
+        let second = write_new_cited_file(&input, "export 2").expect("second export");
+        assert_eq!(second, dir.0.join(expected[1]));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "export 1 + manual edits");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "export 2");
+
+        let third = write_new_cited_file(&input, "export 3").expect("third export");
+        assert_eq!(third, dir.0.join(expected[2]));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "export 1 + manual edits");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "export 2");
+        assert_eq!(std::fs::read_to_string(&third).unwrap(), "export 3");
+        assert_eq!(std::fs::read_to_string(&input).unwrap(), "source");
+    }
+
+    #[test]
+    fn repeat_markdown_export_keeps_manually_edited_cited_copies() {
+        let dir = TempDir::new("md");
+        assert_repeat_exports_never_clobber(
+            &dir,
+            "paper.md",
+            ["paper (cited).md", "paper (cited 2).md", "paper (cited 3).md"],
+        );
+    }
+
+    #[test]
+    fn repeat_rtf_export_keeps_manually_edited_cited_copies() {
+        let dir = TempDir::new("rtf");
+        assert_repeat_exports_never_clobber(
+            &dir,
+            "manuscript.rtf",
+            [
+                "manuscript (cited).rtf",
+                "manuscript (cited 2).rtf",
+                "manuscript (cited 3).rtf",
+            ],
+        );
+    }
+
+    #[test]
+    fn repeat_export_of_extensionless_and_dotted_names_is_numbered() {
+        let dir = TempDir::new("names");
+        assert_repeat_exports_never_clobber(
+            &dir,
+            "notes",
+            ["notes (cited)", "notes (cited 2)", "notes (cited 3)"],
+        );
+        assert_repeat_exports_never_clobber(
+            &dir,
+            "draft v1.2.md",
+            [
+                "draft v1.2 (cited).md",
+                "draft v1.2 (cited 2).md",
+                "draft v1.2 (cited 3).md",
+            ],
+        );
+    }
+
+    #[test]
+    fn export_skips_numbers_taken_by_other_files() {
+        let dir = TempDir::new("gap");
+        let input = dir.0.join("paper.md");
+        std::fs::write(&input, "source").unwrap();
+        std::fs::write(dir.0.join("paper (cited).md"), "a").unwrap();
+        std::fs::write(dir.0.join("paper (cited 3).md"), "c").unwrap();
+
+        let out = write_new_cited_file(&input, "new").unwrap();
+        assert_eq!(out, dir.0.join("paper (cited 2).md"));
+        let out = write_new_cited_file(&input, "newer").unwrap();
+        assert_eq!(out, dir.0.join("paper (cited 4).md"));
+        assert_eq!(std::fs::read_to_string(dir.0.join("paper (cited 3).md")).unwrap(), "c");
     }
 }

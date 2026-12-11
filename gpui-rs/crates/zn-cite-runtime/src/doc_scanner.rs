@@ -140,6 +140,9 @@ pub struct ScanDocumentResult {
     pub output: String,
     pub total_clusters: usize,
     pub matched_clusters: usize,
+    /// Clusters with at least one resolved and at least one unresolved source. They are left
+    /// unformatted in the output and are not counted in `matched_clusters`.
+    pub partial_clusters: usize,
     pub unmatched_markers: Vec<UnmatchedMarker>,
     pub bibliography_inserted: bool,
     pub used_placeholder: bool,
@@ -152,6 +155,8 @@ pub struct ScanPreviewResult {
     pub kind: ScanDocumentKind,
     pub total_clusters: usize,
     pub matched_clusters: usize,
+    /// Clusters with at least one resolved and at least one unresolved source.
+    pub partial_clusters: usize,
     pub unmatched_markers: Vec<UnmatchedMarker>,
     pub preview: Vec<ScanPreviewRow>,
 }
@@ -1478,6 +1483,7 @@ impl CiteRuntime {
         let index = LibraryIndex::build(library_items);
 
         let mut matched_clusters = 0usize;
+        let mut partial_clusters = 0usize;
         let mut unmatched_markers = Vec::new();
         let mut preview = Vec::with_capacity(scanned.len());
 
@@ -1508,8 +1514,10 @@ impl CiteRuntime {
                 }
             }
 
-            if !matched_keys.is_empty() {
+            if !cluster.items.is_empty() && unmatched_queries.is_empty() {
                 matched_clusters += 1;
+            } else if !matched_keys.is_empty() {
+                partial_clusters += 1;
             }
             preview.push(ScanPreviewRow {
                 line: cluster.line,
@@ -1524,6 +1532,7 @@ impl CiteRuntime {
             kind,
             total_clusters: scanned.len(),
             matched_clusters,
+            partial_clusters,
             unmatched_markers,
             preview,
         }
@@ -1558,6 +1567,7 @@ impl CiteRuntime {
         let mut referenced_keys: HashSet<String> = HashSet::new();
         let mut referenced_values: Vec<Value> = Vec::new();
         let mut unmatched_markers = Vec::new();
+        let mut partial_clusters = 0usize;
         let mut preview = Vec::with_capacity(scanned.len());
 
         for (span_idx, cluster) in scanned.iter().enumerate() {
@@ -1565,6 +1575,7 @@ impl CiteRuntime {
             let mut matched_titles = Vec::new();
             let mut unmatched_queries = Vec::new();
             let mut csl_items = Vec::new();
+            let mut resolved_values: HashMap<String, Value> = HashMap::new();
 
             for item in &cluster.items {
                 if let Some(found) = index.resolve(item) {
@@ -1574,9 +1585,9 @@ impl CiteRuntime {
                     } else {
                         found.title.clone()
                     });
-                    if referenced_keys.insert(found.item_key.clone()) {
-                        referenced_values.push(found.value.clone());
-                    }
+                    resolved_values
+                        .entry(found.item_key.clone())
+                        .or_insert_with(|| found.value.clone());
                     csl_items.push(CiteClusterItem {
                         id: found.item_key.clone(),
                         locator: item.locator.clone(),
@@ -1600,7 +1611,16 @@ impl CiteRuntime {
                 }
             }
 
-            if !csl_items.is_empty() {
+            // A cluster with any unresolved item is left byte-for-byte in the document: replacing
+            // it with only the resolved citations would silently delete the unresolved source.
+            if !csl_items.is_empty() && unmatched_queries.is_empty() {
+                for item in &csl_items {
+                    if referenced_keys.insert(item.id.clone()) {
+                        if let Some(found) = resolved_values.remove(&item.id) {
+                            referenced_values.push(found);
+                        }
+                    }
+                }
                 let note_index = if is_note_style {
                     Some((cite_clusters.len() + 1) as u32)
                 } else {
@@ -1613,6 +1633,8 @@ impl CiteRuntime {
                     unsorted: false,
                 });
                 cluster_to_span_idx.push(span_idx);
+            } else if !matched_keys.is_empty() {
+                partial_clusters += 1;
             }
 
             preview.push(ScanPreviewRow {
@@ -1631,6 +1653,7 @@ impl CiteRuntime {
                 output: content.to_owned(),
                 total_clusters: scanned.len(),
                 matched_clusters: 0,
+                partial_clusters,
                 unmatched_markers,
                 bibliography_inserted: false,
                 used_placeholder: false,
@@ -1760,6 +1783,7 @@ impl CiteRuntime {
             output,
             total_clusters: scanned.len(),
             matched_clusters,
+            partial_clusters,
             unmatched_markers,
             bibliography_inserted,
             used_placeholder,
@@ -2074,6 +2098,100 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
             default_scanned_output_path(Path::new("/tmp/paper.md")),
             PathBuf::from("/tmp/paper (cited).md")
         );
+    }
+
+    fn scan_apa(rt: &CiteRuntime, doc: &str, path: &str) -> ScanDocumentResult {
+        rt.scan_and_format_document(
+            doc,
+            &sample_library(),
+            Some(Path::new(path)),
+            &ScanDocumentOptions {
+                style_id: "apa".into(),
+                locale: Some("en-US".into()),
+                kind: None,
+                include_bibliography: true,
+            },
+        )
+        .expect("scan document")
+    }
+
+    #[test]
+    fn mixed_cluster_keeps_unresolved_source_in_either_order() {
+        let rt = CiteRuntime::new();
+        for marker in ["[@smith2020a; @missing]", "[@missing; @smith2020a]"] {
+            let doc = format!("Claim {marker}.\n");
+            let res = scan_apa(&rt, &doc, "mixed.md");
+            assert_eq!(res.total_clusters, 1, "{marker}");
+            assert_eq!(res.matched_clusters, 0, "partial cluster is not matched: {marker}");
+            assert_eq!(res.partial_clusters, 1, "{marker}");
+            assert_eq!(res.unmatched_markers.len(), 1, "{marker}");
+            assert_eq!(res.unmatched_markers[0].query, "missing");
+            assert_eq!(res.output, doc, "no citation text may be lost: {marker}");
+            assert!(!res.bibliography_inserted);
+            assert_eq!(res.preview[0].matched_keys.len(), 1);
+            assert_eq!(res.preview[0].unmatched_queries, vec!["missing".to_owned()]);
+
+            let preview = rt.preview_scan_document(
+                &doc,
+                &sample_library(),
+                Some(Path::new("mixed.md")),
+                None,
+            );
+            assert_eq!(preview.total_clusters, 1);
+            assert_eq!(preview.matched_clusters, 0);
+            assert_eq!(preview.partial_clusters, 1);
+            assert_eq!(preview.unmatched_markers.len(), 1);
+        }
+    }
+
+    #[test]
+    fn fully_resolved_and_fully_unresolved_clusters_are_counted_exactly() {
+        let rt = CiteRuntime::new();
+
+        let ok = scan_apa(&rt, "Claim [@smith2020a; @jones2021].\n", "ok.md");
+        assert_eq!(ok.matched_clusters, 1);
+        assert_eq!(ok.partial_clusters, 0);
+        assert!(ok.unmatched_markers.is_empty());
+        assert!(!ok.output.contains('@'), "formatted: {}", ok.output);
+        assert!(ok.bibliography_inserted);
+
+        let doc = "Claim [@missing; @gone].\n";
+        let none = scan_apa(&rt, doc, "none.md");
+        assert_eq!(none.matched_clusters, 0);
+        assert_eq!(none.partial_clusters, 0);
+        assert_eq!(none.unmatched_markers.len(), 2);
+        assert_eq!(none.output, doc);
+    }
+
+    #[test]
+    fn mixed_cluster_stays_raw_next_to_formatted_clusters() {
+        let rt = CiteRuntime::new();
+        let res = scan_apa(
+            &rt,
+            "A [@jones2021]. B [@smith2020a; @missing]. C [@missing; @gone].\n",
+            "doc.md",
+        );
+        assert_eq!(res.total_clusters, 3);
+        assert_eq!(res.matched_clusters, 1);
+        assert_eq!(res.partial_clusters, 1);
+        assert_eq!(res.unmatched_markers.len(), 3);
+        assert!(res.output.contains("B [@smith2020a; @missing]."), "{}", res.output);
+        assert!(res.output.contains("C [@missing; @gone]."), "{}", res.output);
+        assert!(!res.output.contains("[@jones2021]"), "{}", res.output);
+        // Only the formatted cluster's source reaches the bibliography.
+        assert!(res.output.contains("Clinical Trial Design"), "{}", res.output);
+        assert!(!res.output.contains("First study on hepatic resection"), "{}", res.output);
+    }
+
+    #[test]
+    fn mixed_cluster_is_preserved_in_rtf() {
+        let rt = CiteRuntime::new();
+        let rtf = "{\\rtf1\\ansi\\pard Claim [@smith2020a; @missing].\\par}";
+        let res = scan_apa(&rt, rtf, "mixed.rtf");
+        assert_eq!(res.kind, ScanDocumentKind::Rtf);
+        assert_eq!(res.matched_clusters, 0);
+        assert_eq!(res.partial_clusters, 1);
+        assert_eq!(res.output, rtf);
     }
 
     #[test]
