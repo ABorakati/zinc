@@ -855,3 +855,151 @@ describe("ZincTransport 3-tier waterfall", () => {
 		});
 	});
 });
+
+describe("ZincTransport collection override and PDF attachment outcome", () => {
+	type Recorded = { path: string; body: Record<string, unknown> };
+
+	function desktopFetch(
+		onAdd: (path: string, body: Record<string, unknown>) => Response,
+		recorded: Recorded[] = [],
+	): typeof fetch {
+		return (async (input: string | URL | Request, init?: RequestInit) => {
+			const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+			if (path === "/api/health") return jsonResponse({ error: "not found" }, 404);
+			if (path === "/connector/ping") return jsonResponse({ zinc: true, version: "0.9.0" }, 200);
+			if (path.startsWith("/api/add/")) {
+				const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+				recorded.push({ path, body });
+				return onAdd(path, body);
+			}
+			return jsonResponse({ error: "not found" }, 404);
+		}) as typeof fetch;
+	}
+
+	const withDefault: ExtensionSettings = {
+		...DEFAULT_SETTINGS,
+		mode: "desktop",
+		defaultCollectionKey: "C1",
+	};
+	const articlePage = {
+		url: "https://journal.example/paper",
+		title: "Paper",
+		html: "<html></html>",
+		isPdf: false,
+		pdfUrl: "https://journal.example/files/paper.pdf",
+	};
+	const saved = (extra: Record<string, unknown> = {}) =>
+		jsonResponse({ item: { data: { key: "ITEM1", title: "Paper" } }, ...extra }, 201);
+
+	test("an explicit empty collectionKey saves to My Library instead of the default; omitted inherits it", async () => {
+		const recorded: Recorded[] = [];
+		const transport = new ZincTransport({
+			fetch: desktopFetch((path) =>
+				path === "/api/add/url"
+					? saved()
+					: jsonResponse({ added: [{ data: { key: "D1", title: "Id" } }], existing: [], failed: [] }),
+			recorded),
+		});
+
+		await transport.savePage(withDefault, articlePage, { collectionKey: "" });
+		await transport.saveIdentifier(withDefault, "10.1000/a1", { collectionKey: "" });
+		expect(recorded.map((r) => r.body.collectionKey)).toEqual([undefined, undefined]);
+
+		await transport.savePage(withDefault, articlePage, {});
+		await transport.saveIdentifier(withDefault, "10.1000/a1");
+		expect(recorded.slice(2).map((r) => r.body.collectionKey)).toEqual(["C1", "C1"]);
+
+		await transport.savePage(withDefault, articlePage, { collectionKey: "C2" });
+		expect(recorded.at(-1)?.body.collectionKey).toBe("C2");
+	});
+
+	test("asks Desktop to attach the advertised PDF and reports an attached PDF", async () => {
+		const recorded: Recorded[] = [];
+		const transport = new ZincTransport({
+			fetch: desktopFetch(
+				() => saved({ pdfAttached: true, pdfAttachmentKey: "ATT1" }),
+				recorded,
+			),
+		});
+		const res = await transport.savePage(withDefault, articlePage, { includePdf: true });
+		expect(recorded[0]?.body).toMatchObject({
+			pdfUrl: "https://journal.example/files/paper.pdf",
+			attachPdf: true,
+		});
+		expect(res).toMatchObject({ ok: true, key: "ITEM1", pdfAttached: true });
+		expect(res.ok && res.pdfError).toBeFalsy();
+	});
+
+	test("a direct PDF page attaches its own URL", async () => {
+		const recorded: Recorded[] = [];
+		const transport = new ZincTransport({
+			fetch: desktopFetch(() => saved({ pdfAttached: true }), recorded),
+		});
+		await transport.savePage(
+			withDefault,
+			{ url: "https://journal.example/direct.pdf", title: "Direct", isPdf: true },
+			{ includePdf: true },
+		);
+		expect(recorded[0]?.body).toMatchObject({
+			pdfUrl: "https://journal.example/direct.pdf",
+			attachPdf: true,
+		});
+	});
+
+	test("includePdf false never sends a PDF URL or attach flag", async () => {
+		const recorded: Recorded[] = [];
+		const transport = new ZincTransport({ fetch: desktopFetch(() => saved(), recorded) });
+		const res = await transport.savePage(withDefault, articlePage, { includePdf: false });
+		expect(recorded[0]?.body).not.toHaveProperty("pdfUrl");
+		expect(recorded[0]?.body).not.toHaveProperty("attachPdf");
+		expect(res).toMatchObject({ ok: true });
+		expect(res.ok && res.pdfAttached).toBeUndefined();
+	});
+
+	test("a failed PDF download keeps the saved item and reports pdfAttached false with the error", async () => {
+		const transport = new ZincTransport({
+			fetch: desktopFetch(() =>
+				saved({ pdfAttached: false, pdfError: "PDF download failed: not found (HTTP 404)" }),
+			),
+		});
+		const res = await transport.savePage(withDefault, articlePage, { includePdf: true });
+		expect(res).toMatchObject({
+			ok: true,
+			key: "ITEM1",
+			pdfAttached: false,
+			pdfError: "PDF download failed: not found (HTTP 404)",
+		});
+	});
+
+	test("a backend that saved metadata only is not reported as having attached the PDF", async () => {
+		const transport = new ZincTransport({ fetch: desktopFetch(() => saved()) });
+		const res = await transport.savePage(withDefault, articlePage, { includePdf: true });
+		expect(res).toMatchObject({ ok: true, key: "ITEM1", pdfAttached: false });
+		expect(res.ok && res.pdfError).toContain("did not download the PDF");
+	});
+
+	test("a duplicate save never claims a PDF outcome", async () => {
+		const transport = new ZincTransport({
+			fetch: desktopFetch(() => jsonResponse({ existingKey: "OLD1", title: "Paper" }, 200)),
+		});
+		const res = await transport.savePage(withDefault, articlePage, { includePdf: true });
+		expect(res).toMatchObject({ ok: true, key: "OLD1", duplicate: true });
+		expect(res.ok && res.pdfAttached).toBeUndefined();
+		expect(res.ok && res.pdfError).toBeUndefined();
+	});
+
+	test("the legacy saveItems fallback reports the PDF as not attached", async () => {
+		const mockFetch = (async (input: string | URL | Request) => {
+			const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+			if (path === "/api/health") return jsonResponse({ error: "not found" }, 404);
+			if (path === "/connector/ping") return jsonResponse({ zinc: true, version: "0.4.11" }, 200);
+			if (path === "/api/add/url") return jsonResponse({ error: "forbidden origin" }, 403);
+			if (path === "/connector/saveItems") return jsonResponse({ ok: true }, 201);
+			return jsonResponse({ items: [{ key: "LEG1", title: "Paper" }] });
+		}) as typeof fetch;
+		const transport = new ZincTransport({ fetch: mockFetch });
+		const res = await transport.savePage(withDefault, articlePage, { includePdf: true });
+		expect(res).toMatchObject({ ok: true, pdfAttached: false });
+		expect(res.ok && res.pdfError).toContain("Update Zinc Desktop");
+	});
+});

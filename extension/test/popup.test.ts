@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -10,6 +10,7 @@ import {
   formatItemType,
   formatRelativeTime,
   getStatusBadgeInfo,
+  initPopup,
   isSavableUrl,
   normalizeIdentifier,
   parseTags,
@@ -355,4 +356,129 @@ describe("MV3 CSP compliance & icon assets", () => {
       expect(buf.readUInt32BE(20)).toBe(size);
     });
   }
+});
+
+describe("popup save forms", () => {
+  type FakeNode = Record<string, any>;
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  const originalChrome = (globalThis as { chrome?: unknown }).chrome;
+
+  afterEach(() => {
+    (globalThis as { document?: unknown }).document = originalDocument;
+    (globalThis as { chrome?: unknown }).chrome = originalChrome;
+  });
+
+  async function mountPopup(saveResponse: Record<string, unknown>) {
+    const sent: Array<Record<string, unknown>> = [];
+    const settings = { ...DEFAULT_SETTINGS, defaultCollectionKey: "C1" };
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: {
+        lastError: undefined,
+        sendMessage: (msg: Record<string, unknown>, cb: (res: unknown) => void) => {
+          sent.push(msg);
+          switch (msg.type) {
+            case "zinc:getSettings":
+              return cb({ ok: true, settings });
+            case "zinc:getState":
+              return cb({
+                ok: true,
+                mode: "desktop",
+                collections: [{ key: "C1", name: "Reads" }, { key: "C2", name: "Later" }],
+                recentSaves: [],
+                activeTab: { id: 7, url: "https://journal.example/study", title: "Study" },
+                settings,
+              });
+            default:
+              return cb(saveResponse);
+          }
+        },
+      },
+      tabs: { query: (_info: unknown, cb: (tabs: Array<{ id: number }>) => void) => cb([{ id: 7 }]) },
+    };
+
+    const nodes: Record<string, FakeNode> = {};
+    const makeNode = (): FakeNode => ({
+      value: "",
+      className: "",
+      textContent: "",
+      classList: { toggle() {}, add() {}, remove() {} },
+      addEventListener(name: string, fn: unknown) {
+        this[name] = fn;
+      },
+      replaceChildren() {},
+      appendChild(child: FakeNode) {
+        if (child.selected) this.value = child.value;
+      },
+      focus() {},
+    });
+    (globalThis as { document?: unknown }).document = {
+      getElementById: (id: string) => (nodes[id] ??= makeNode()),
+      createElement: makeNode,
+      addEventListener() {},
+    };
+
+    await initPopup();
+    const submit = async (form: string, type: string) => {
+      const before = sent.filter((m) => m.type === type).length;
+      nodes[form]!.submit({ preventDefault() {} });
+      for (let i = 0; i < 200 && sent.filter((m) => m.type === type).length === before; i++) {
+        await Bun.sleep(5);
+      }
+      await Bun.sleep(5);
+      return sent.filter((m) => m.type === type).at(-1)!;
+    };
+    return { nodes, submit };
+  }
+
+  test("choosing My Library sends an explicit empty collectionKey from both forms, even with a default collection", async () => {
+    const { nodes, submit } = await mountPopup({ ok: true, key: "K1", title: "Study", mode: "desktop" });
+    expect(nodes["collection-select"]!.value).toBe("C1");
+
+    nodes["collection-select"]!.value = "";
+    const page = await submit("save-page-form", "zinc:saveCurrentTab");
+    expect(page).toHaveProperty("collectionKey", "");
+
+    nodes["identifier-input"]!.value = "10.1000/xyz123";
+    const identifier = await submit("identifier-form", "zinc:saveIdentifier");
+    expect(identifier).toHaveProperty("collectionKey", "");
+  });
+
+  test("a concrete collection is sent unchanged from both forms", async () => {
+    const { nodes, submit } = await mountPopup({ ok: true, key: "K1", title: "Study", mode: "desktop" });
+    nodes["collection-select"]!.value = "C2";
+    expect(await submit("save-page-form", "zinc:saveCurrentTab")).toHaveProperty("collectionKey", "C2");
+    nodes["identifier-input"]!.value = "10.1000/xyz123";
+    expect(await submit("identifier-form", "zinc:saveIdentifier")).toHaveProperty("collectionKey", "C2");
+  });
+
+  test("the save banner distinguishes an attached PDF, a PDF failure, and a plain save", async () => {
+    const attached = await mountPopup({
+      ok: true,
+      key: "K1",
+      title: "Study",
+      mode: "desktop",
+      pdfAttached: true,
+    });
+    await attached.submit("save-page-form", "zinc:saveCurrentTab");
+    expect(attached.nodes["save-feedback"]!.className).toBe("feedback feedback-success");
+    expect(attached.nodes["save-feedback"]!.textContent).toBe("Saved to Desktop: Study (PDF attached)");
+
+    const failed = await mountPopup({
+      ok: true,
+      key: "K1",
+      title: "Study",
+      mode: "desktop",
+      pdfAttached: false,
+      pdfError: "PDF download failed: not found (HTTP 404)",
+    });
+    await failed.submit("save-page-form", "zinc:saveCurrentTab");
+    expect(failed.nodes["save-feedback"]!.className).toBe("feedback feedback-warning");
+    expect(failed.nodes["save-feedback"]!.textContent).toBe(
+      "Saved to Desktop: Study (PDF not attached: PDF download failed: not found (HTTP 404))",
+    );
+
+    const plain = await mountPopup({ ok: true, key: "K1", title: "Study", mode: "desktop" });
+    await plain.submit("save-page-form", "zinc:saveCurrentTab");
+    expect(plain.nodes["save-feedback"]!.textContent).toBe("Saved to Desktop: Study");
+  });
 });

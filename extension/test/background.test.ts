@@ -590,6 +590,113 @@ describe("background.ts — service worker message routing & storage proxy secur
 		expect(recents.map((r) => r.key)).toEqual(["DOI1", "SAVED1"]);
 	});
 
+	test("explicit My Library (collectionKey \"\") overrides the default collection; an omitted key inherits it", async () => {
+		await saveSettings({ mode: "desktop", desktopPort: 23120, defaultCollectionKey: "C1" });
+
+		const bodies: Array<{ path: string; body: Record<string, unknown> }> = [];
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (url.endsWith("/api/health")) return jsonResp({ error: "not found" }, 404);
+			if (url.endsWith("/connector/ping")) return jsonResp({ zinc: true, version: "0.9.0" }, 200);
+			if (url.endsWith("/api/add/url") || url.endsWith("/api/add/identifier")) {
+				bodies.push({
+					path: new URL(url).pathname,
+					body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+				});
+				return url.endsWith("/api/add/url")
+					? jsonResp({ item: { data: { key: "SAVED1", title: "Study" } } }, 201)
+					: jsonResp({ added: [{ data: { key: "DOI1", title: "Paper" } }], existing: [], failed: [] });
+			}
+			return jsonResp({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		mock.tabsById.set(2, { id: 2, url: "https://journal.example/study", title: "Study" });
+		mock.activeTab = mock.tabsById.get(2);
+		mock.scriptInjectSucceeds = false;
+
+		const savedCollectionOf = (path: string): unknown =>
+			bodies.filter((b) => b.path === path).at(-1)?.body.collectionKey;
+
+		// Popup chose "My Library": the empty string reaches the backend as no collection.
+		await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 2, collectionKey: "" });
+		expect(savedCollectionOf("/api/add/url")).toBeUndefined();
+		await mock.dispatchMessage({ type: "zinc:saveIdentifier", identifier: "10.1000/a1", collectionKey: "" });
+		expect(savedCollectionOf("/api/add/identifier")).toBeUndefined();
+
+		// Context-menu / shortcut style saves omit the key and inherit the configured default.
+		await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 2 });
+		expect(savedCollectionOf("/api/add/url")).toBe("C1");
+		await mock.dispatchMessage({ type: "zinc:saveIdentifier", identifier: "10.1000/a2" });
+		expect(savedCollectionOf("/api/add/identifier")).toBe("C1");
+
+		// A concrete popup selection wins over the default.
+		await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 2, collectionKey: "C2" });
+		expect(savedCollectionOf("/api/add/url")).toBe("C2");
+
+		// The recent-save record shows "My Library" (no collection) for the explicit choice.
+		const recents = await loadRecentSaves();
+		expect(recents.find((r) => r.identifier === "10.1000/a1")?.collectionKey).toBeUndefined();
+		expect(recents.find((r) => r.identifier === "10.1000/a2")?.collectionKey).toBe("C1");
+	});
+
+	test("zinc:saveCurrentTab surfaces whether the PDF was really attached in the result and the page toast", async () => {
+		await saveSettings({ mode: "desktop", desktopPort: 23120 });
+
+		let addUrlResponse: Record<string, unknown> = {};
+		const addUrlBodies: Array<Record<string, unknown>> = [];
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (url.endsWith("/api/health")) return jsonResp({ error: "not found" }, 404);
+			if (url.endsWith("/connector/ping")) return jsonResp({ zinc: true, version: "0.9.0" }, 200);
+			if (url.endsWith("/api/add/url")) {
+				addUrlBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+				return jsonResp(addUrlResponse, 201);
+			}
+			return jsonResp({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		mock.tabsById.set(2, { id: 2, url: "https://journal.example/study.pdf", title: "Study PDF" });
+		mock.activeTab = mock.tabsById.get(2);
+		mock.scriptInjectSucceeds = false;
+		const lastToast = () =>
+			mock.tabMessages
+				.filter((m) => (m.message as { status?: string }).status === "success")
+				.at(-1)?.message as { detail?: string } | undefined;
+
+		addUrlResponse = {
+			item: { data: { key: "SAVED1", title: "Study" } },
+			pdfAttached: true,
+			pdfAttachmentKey: "ATT1",
+		};
+		const attached = await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 2, includePdf: true });
+		expect(attached.response).toMatchObject({ ok: true, pdfAttached: true });
+		expect(addUrlBodies.at(-1)).toMatchObject({
+			attachPdf: true,
+			pdfUrl: "https://journal.example/study.pdf",
+		});
+		expect(lastToast()?.detail).toContain("PDF attached");
+
+		addUrlResponse = {
+			item: { data: { key: "SAVED2", title: "Study 2" } },
+			pdfAttached: false,
+			pdfError: "PDF download failed: not found (HTTP 404)",
+		};
+		const failed = await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 2, includePdf: true });
+		expect(failed.response).toMatchObject({
+			ok: true,
+			pdfAttached: false,
+			pdfError: "PDF download failed: not found (HTTP 404)",
+		});
+		expect(lastToast()?.detail).toContain("PDF not attached: PDF download failed");
+
+		// Opting out of the PDF never asks Desktop to download one.
+		addUrlResponse = { item: { data: { key: "SAVED3", title: "Study 3" } } };
+		const optOut = await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 2, includePdf: false });
+		expect(addUrlBodies.at(-1)).not.toHaveProperty("attachPdf");
+		expect(addUrlBodies.at(-1)).not.toHaveProperty("pdfUrl");
+		expect((optOut.response as { pdfError?: string }).pdfError).toBeUndefined();
+	});
+
 	test("registers 3 context menus on install and handles link & selection clicks", async () => {
 		await saveSettings({ mode: "desktop", desktopPort: 23120 });
 

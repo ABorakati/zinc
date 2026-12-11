@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::additems::sources::{
-    add_by_identifier, add_by_url, create_parent, retrieve_metadata, AddByUrlRequest,
-    CreateParentRequest, RetrieveOptions,
+    add_by_identifier, add_by_url, create_parent, retrieve_metadata, validate_fetch_url,
+    AddByUrlRequest, CreateParentRequest, RetrieveOptions,
 };
 use zn_db::db::attachments::insert_attachment_row;
 use zn_db::db::collections::collection_exists;
@@ -40,7 +40,7 @@ use zn_db::files::storage::{
     stored_form_for_new_link, FilesConfig, StorageView, TargetRequest,
 };
 use zn_base::http::{error_response, header, json_response};
-use crate::references::sources::{mailto_for, NetOptions};
+use crate::references::sources::{http_get_bytes, mailto_for, NetOptions};
 use zn_search::search::fts::index_item;
 use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
 use zn_base::types::{ApiRequest, ApiResponse};
@@ -802,6 +802,53 @@ fn read_json_object(req: &ApiRequest) -> CoreResult<Map<String, Value>> {
     }
 }
 
+fn core_error_message(e: CoreError) -> String {
+    match e {
+        CoreError::Http { message, .. } => message,
+        other => other.to_string(),
+    }
+}
+
+/// File name for a downloaded PDF: the URL's last path segment when it names a `.pdf`, else `document.pdf`.
+fn pdf_name_from_url(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let seg = path.rsplit('/').next().unwrap_or("");
+    if seg.to_ascii_lowercase().ends_with(".pdf") && seg.len() > 4 {
+        seg.to_owned()
+    } else {
+        "document.pdf".to_owned()
+    }
+}
+
+/// Download `pdf_url` through `http` and store it as an imported PDF attachment of `parent_key`.
+/// Errors are user-facing messages: the parent item is already saved when this runs.
+fn attach_pdf_from_url(
+    db: &dyn SqlBackend,
+    http: &dyn HttpBackend,
+    fs: &dyn FsBackend,
+    env: &AddFileEnv,
+    net_opts: &NetOptions,
+    parent_key: &str,
+    pdf_url: &str,
+) -> Result<ItemDetail, String> {
+    let url = validate_fetch_url(pdf_url).map_err(core_error_message)?;
+    let bytes = http_get_bytes(http, &url, "application/pdf, */*;q=0.5", net_opts)
+        .map_err(|e| format!("PDF download failed: {}", core_error_message(e)))?
+        .ok_or_else(|| "PDF download failed: not found (HTTP 404)".to_owned())?;
+    if !bytes.starts_with(b"%PDF-") {
+        return Err("The PDF link did not return a PDF file".to_owned());
+    }
+    let req = AddFileRequest {
+        mode: Some("imported_file".into()),
+        name: Some(pdf_name_from_url(&url)),
+        content_type: Some("application/pdf".into()),
+        parent_key: Some(parent_key.to_owned()),
+        ..Default::default()
+    };
+    add_file_with(db, fs, &req, Some(&bytes), env)
+        .map_err(|e| format!("Could not store the PDF: {}", core_error_message(e)))
+}
+
 pub fn handle_add_items_api(
     db: &dyn SqlBackend,
     http: &dyn HttpBackend,
@@ -869,7 +916,26 @@ pub fn handle_add_items_api(
                 if lib.is_some() {
                     parsed.library_id = lib;
                 }
-                let r = add_by_url(db, http, &parsed, mailto.as_deref(), net_opts)?;
+                let mut r = add_by_url(db, http, &parsed, mailto.as_deref(), net_opts)?;
+                if parsed.attach_pdf == Some(true)
+                    && let Some(parent_key) = r
+                        .item
+                        .as_ref()
+                        .and_then(|i| i.data.get("key").and_then(Value::as_str))
+                        .map(str::to_owned)
+                {
+                    r.pdf_attached = Some(false);
+                    if let Some(pdf_url) = r.pdf_url.clone() {
+                        match attach_pdf_from_url(db, http, fs, env, net_opts, &parent_key, &pdf_url) {
+                            Ok(att) => {
+                                r.pdf_attached = Some(true);
+                                r.pdf_attachment_key =
+                                    att.data.get("key").and_then(Value::as_str).map(str::to_owned);
+                            }
+                            Err(msg) => r.pdf_error = Some(msg),
+                        }
+                    }
+                }
                 let status = if r.item.is_some() { 201 } else { 200 };
                 Ok(json_response(status, &r))
             }
@@ -1357,5 +1423,157 @@ mod tests {
         assert_eq!(r2.status, 200);
         let j2: Value = serde_json::from_slice(&r2.body).unwrap();
         assert_eq!(j2["existingKey"], j1["item"]["data"]["key"]);
+    }
+
+    struct PdfHttp {
+        status: u16,
+        body: Vec<u8>,
+        urls: RefCell<Vec<String>>,
+    }
+    impl HttpBackend for PdfHttp {
+        fn send(&self, req: zn_base::traits::HttpRequest) -> CoreResult<zn_base::traits::HttpResponse> {
+            self.urls.borrow_mut().push(req.url);
+            Ok(zn_base::traits::HttpResponse {
+                status: self.status,
+                headers: BTreeMap::new(),
+                body: self.body.clone(),
+            })
+        }
+    }
+
+    fn add_url_with_pdf(
+        db: &RusqliteBackend,
+        fs: &MemFs,
+        http: &PdfHttp,
+        body: Value,
+    ) -> Value {
+        let env = AddFileEnv {
+            own_storage_dir: Some("/mem/storage".into()),
+            ..Default::default()
+        };
+        let net = NetOptions {
+            retries: 0,
+            backoff_ms: 0,
+            ..Default::default()
+        };
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        let req = ApiRequest {
+            method: "POST".into(),
+            path: "/api/add/url".into(),
+            query: BTreeMap::new(),
+            headers,
+            body: Some(serde_json::to_vec(&body).unwrap()),
+        };
+        let res = handle_add_items_api(db, http, fs, &req, &env, &net, None).unwrap();
+        assert_eq!(res.status, 201, "{}", String::from_utf8_lossy(&res.body));
+        serde_json::from_slice(&res.body).unwrap()
+    }
+
+    const PDF_PAGE: &str = concat!(
+        "<meta name=\"citation_title\" content=\"Attach Me\">",
+        "<meta name=\"citation_author\" content=\"Ada Lovelace\">",
+        "<meta name=\"citation_pdf_url\" content=\"/files/paper.pdf\">"
+    );
+
+    fn child_keys(db: &RusqliteBackend, parent: &str) -> Vec<String> {
+        db.query_rows(
+            "SELECT key FROM items WHERE parent_key = ?",
+            &[SqlValue::Text(parent.to_owned())],
+        )
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.get_str("key").map(str::to_owned))
+        .collect()
+    }
+
+    #[test]
+    fn add_url_attach_pdf_downloads_and_stores_the_pdf_as_a_child_attachment() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let fs = MemFs::new();
+        let http = PdfHttp {
+            status: 200,
+            body: b"%PDF-1.4\n%%EOF\n".to_vec(),
+            urls: RefCell::new(Vec::new()),
+        };
+        let j = add_url_with_pdf(
+            &db,
+            &fs,
+            &http,
+            json!({
+                "url": "https://journal.example/paper",
+                "html": PDF_PAGE,
+                "enrich": false,
+                "attachPdf": true
+            }),
+        );
+        assert_eq!(j["pdfAttached"], true);
+        assert!(j.get("pdfError").is_none());
+        assert_eq!(
+            http.urls.borrow().as_slice(),
+            ["https://journal.example/files/paper.pdf"]
+        );
+        let parent = j["item"]["data"]["key"].as_str().unwrap();
+        let kids = child_keys(&db, parent);
+        assert_eq!(kids, vec![j["pdfAttachmentKey"].as_str().unwrap().to_owned()]);
+        let att = get_item_detail(&db, &kids[0]).unwrap().unwrap();
+        assert_eq!(att.data["contentType"], "application/pdf");
+        assert_eq!(att.data["parentItem"], parent);
+        assert_eq!(
+            fs.read_bytes(&format!("/mem/storage/{}/paper.pdf", kids[0])).unwrap(),
+            b"%PDF-1.4\n%%EOF\n"
+        );
+    }
+
+    #[test]
+    fn add_url_attach_pdf_failure_keeps_the_item_and_reports_the_error() {
+        for (status, body, expected) in [
+            (404u16, Vec::new(), "404"),
+            (200, b"<html>login</html>".to_vec(), "did not return a PDF"),
+        ] {
+            let db = RusqliteBackend::open_library(":memory:").unwrap();
+            let fs = MemFs::new();
+            let http = PdfHttp {
+                status,
+                body,
+                urls: RefCell::new(Vec::new()),
+            };
+            let j = add_url_with_pdf(
+                &db,
+                &fs,
+                &http,
+                json!({
+                    "url": "https://journal.example/paper",
+                    "html": PDF_PAGE,
+                    "enrich": false,
+                    "attachPdf": true
+                }),
+            );
+            assert_eq!(j["item"]["data"]["title"], "Attach Me");
+            assert_eq!(j["pdfAttached"], false);
+            let err = j["pdfError"].as_str().unwrap();
+            assert!(err.contains(expected), "{err}");
+            assert!(child_keys(&db, j["item"]["data"]["key"].as_str().unwrap()).is_empty());
+        }
+    }
+
+    #[test]
+    fn add_url_without_attach_pdf_never_downloads() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let fs = MemFs::new();
+        let http = PdfHttp {
+            status: 200,
+            body: b"%PDF-1.4\n%%EOF\n".to_vec(),
+            urls: RefCell::new(Vec::new()),
+        };
+        let j = add_url_with_pdf(
+            &db,
+            &fs,
+            &http,
+            json!({ "url": "https://journal.example/paper", "html": PDF_PAGE, "enrich": false }),
+        );
+        assert!(j.get("pdfAttached").is_none());
+        assert!(http.urls.borrow().is_empty());
+        assert_eq!(j["pdfUrl"], "https://journal.example/files/paper.pdf");
     }
 }

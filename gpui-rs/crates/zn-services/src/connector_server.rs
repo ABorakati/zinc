@@ -5617,6 +5617,128 @@ mod reader_tests {
         }
     }
 
+    /// Serve `/files/paper.pdf` (real PDF bytes), `/files/page.pdf` (HTML, not a PDF) and 404 for
+    /// everything else on a loopback port. Returns the base URL; the thread ends after `requests` hits.
+    fn spawn_pdf_fixture(requests: usize) -> (String, std::thread::JoinHandle<()>) {
+        let server = Server::http("127.0.0.1:0").expect("fixture server");
+        let base = format!("http://{}", server.server_addr().to_ip().expect("ip"));
+        let worker = std::thread::spawn(move || {
+            for request in server.incoming_requests().take(requests) {
+                let response = match request.url() {
+                    "/files/paper.pdf" => Response::from_data(b"%PDF-1.4\n%%EOF\n".to_vec())
+                        .with_header(
+                            Header::from_bytes(&b"Content-Type"[..], &b"application/pdf"[..])
+                                .unwrap(),
+                        ),
+                    "/files/page.pdf" => Response::from_data(b"<html>login</html>".to_vec()),
+                    _ => Response::from_data(Vec::new()).with_status_code(StatusCode(404)),
+                };
+                let _ = request.respond(response);
+            }
+        });
+        (base, worker)
+    }
+
+    #[test]
+    fn desktop_http_add_url_attach_pdf_downloads_the_pdf_and_reports_failures() {
+        use zn_base::traits::{SqlBackend, SqlValue};
+
+        let dir = std::env::temp_dir().join(format!(
+            "zn-desktop-http-add-url-pdf-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path_str = dir.join("library.sqlite").to_string_lossy().into_owned();
+        {
+            let _ = RusqliteBackend::open_library(&db_path_str).expect("init sqlite");
+        }
+
+        let (fixture, worker) = spawn_pdf_fixture(3);
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: Some(db_path_str.clone()),
+        })
+        .expect("start connector server");
+        let base = server.base_url();
+
+        let add = |title: &str, pdf_path: &str| -> Value {
+            let payload = json!({
+                "url": format!("https://journal.example/{title}"),
+                "html": format!(
+                    "<meta name=\"citation_title\" content=\"{title}\">\
+                     <meta name=\"citation_author\" content=\"Smith, Alice\">\
+                     <meta name=\"citation_pdf_url\" content=\"{fixture}{pdf_path}\">"
+                ),
+                "enrich": false,
+                "attachPdf": true
+            });
+            let mut resp = ureq::post(&format!("{base}/api/add/url"))
+                .header("Content-Type", "application/json")
+                .send(payload.to_string())
+                .expect("POST /api/add/url");
+            assert_eq!(resp.status().as_u16(), 201);
+            serde_json::from_str(&resp.body_mut().read_to_string().expect("body")).expect("json")
+        };
+
+        let ok = add("Good Paper", "/files/paper.pdf");
+        let missing = add("Missing Paper", "/files/missing.pdf");
+        let not_pdf = add("Login Wall", "/files/page.pdf");
+        worker.join().expect("fixture thread");
+
+        assert_eq!(ok["pdfAttached"], true);
+        assert!(ok.get("pdfError").is_none(), "{ok}");
+        for failed in [&missing, &not_pdf] {
+            // The metadata item is still saved; only the attachment failed.
+            assert!(failed["item"]["data"]["key"].is_string(), "{failed}");
+            assert_eq!(failed["pdfAttached"], false);
+        }
+        assert!(
+            missing["pdfError"].as_str().is_some_and(|e| e.contains("404")),
+            "{missing}"
+        );
+        assert!(
+            not_pdf["pdfError"].as_str().is_some_and(|e| e.contains("did not return a PDF")),
+            "{not_pdf}"
+        );
+
+        // The downloaded bytes are stored as a child attachment of the saved item.
+        let db = RusqliteBackend::open_library(&db_path_str).expect("reopen sqlite");
+        let parent = ok["item"]["data"]["key"].as_str().expect("parent key");
+        let kids = db
+            .query_rows(
+                "SELECT i.key, a.content_type, a.path FROM items i JOIN attachments a ON a.item_key = i.key WHERE i.parent_key = ?",
+                &[SqlValue::Text(parent.to_owned())],
+            )
+            .expect("children");
+        assert_eq!(kids.len(), 1);
+        assert_eq!(kids[0].get_str("key"), ok["pdfAttachmentKey"].as_str());
+        assert_eq!(kids[0].get_str("content_type"), Some("application/pdf"));
+        let stored = std::fs::read(
+            dir.join("storage")
+                .join(ok["pdfAttachmentKey"].as_str().unwrap())
+                .join("paper.pdf"),
+        )
+        .expect("stored PDF file");
+        assert_eq!(stored, b"%PDF-1.4\n%%EOF\n");
+        for key in [&missing, &not_pdf].map(|v| v["item"]["data"]["key"].as_str().unwrap().to_owned()) {
+            let n = db
+                .query_rows(
+                    "SELECT key FROM items WHERE parent_key = ?",
+                    &[SqlValue::Text(key)],
+                )
+                .expect("children")
+                .len();
+            assert_eq!(n, 0);
+        }
+
+        server.stop();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn translators_status_and_sync_endpoints_roundtrip() {
         let mut server = ConnectorServerHandle::start(ConnectorServerConfig {

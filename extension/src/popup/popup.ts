@@ -68,6 +68,8 @@ export type SaveTabResponse =
       title: string;
       duplicate?: boolean;
       mode: string;
+      pdfAttached?: boolean;
+      pdfError?: string;
     }
   | {
       ok: false;
@@ -593,7 +595,7 @@ function openOptionsPage(): void {
 
 function setFeedback(
   el: HTMLElement,
-  tone: "success" | "duplicate" | "error" | null,
+  tone: "success" | "duplicate" | "warning" | "error" | null,
   message: string,
 ): void {
   if (!tone || !message) {
@@ -837,7 +839,8 @@ export async function initPopup(): Promise<void> {
     setFeedback(saveFeedback, null, "");
     setSaveBusy(true);
 
-    const collectionKey = collectionSelect.value || undefined;
+    // An empty string is an explicit "My Library" choice and must override the configured default.
+    const collectionKey = collectionSelect.value;
     const tags = parseTags(tagsInput.value);
     const includePdf = includePdfCheckbox.checked;
 
@@ -845,7 +848,7 @@ export async function initPopup(): Promise<void> {
       const res = await sendRuntimeMessage<SaveTabResponse>({
         type: "zinc:saveCurrentTab",
         ...(activeTabId !== undefined ? { tabId: activeTabId } : {}),
-        ...(collectionKey ? { collectionKey } : {}),
+        collectionKey,
         ...(tags.length > 0 ? { tags } : {}),
         includePdf,
       });
@@ -856,7 +859,14 @@ export async function initPopup(): Promise<void> {
           setFeedback(saveFeedback, "duplicate", `Already in Library: ${title}`);
         } else {
           const target = getStatusBadgeInfo(res.mode || currentMode).label;
-          setFeedback(saveFeedback, "success", `Saved to ${target}: ${title}`);
+          const saved = `Saved to ${target}: ${title}`;
+          if (res.pdfError) {
+            setFeedback(saveFeedback, "warning", `${saved} (PDF not attached: ${res.pdfError})`);
+          } else if (res.pdfAttached) {
+            setFeedback(saveFeedback, "success", `${saved} (PDF attached)`);
+          } else {
+            setFeedback(saveFeedback, "success", saved);
+          }
         }
         await refreshState(collectionSelect.value);
       } else {
@@ -884,14 +894,15 @@ export async function initPopup(): Promise<void> {
     setFeedback(identifierFeedback, null, "");
     setIdentifierBusy(true);
 
-    const collectionKey = collectionSelect.value || undefined;
+    // An empty string is an explicit "My Library" choice and must override the configured default.
+    const collectionKey = collectionSelect.value;
     const tags = parseTags(tagsInput.value);
 
     try {
       const res = await sendRuntimeMessage<SaveIdentifierResponse>({
         type: "zinc:saveIdentifier",
         identifier: parsed.normalized,
-        ...(collectionKey ? { collectionKey } : {}),
+        collectionKey,
         ...(tags.length > 0 ? { tags } : {}),
       });
 

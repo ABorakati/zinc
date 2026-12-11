@@ -176,6 +176,9 @@ pub struct AddByUrlRequest {
     /// Optional PDF URL detected by the browser extension.
     #[serde(default)]
     pub pdf_url: Option<String>,
+    /// When `true`, download the page's PDF and attach it to the newly created item.
+    #[serde(default, alias = "includePdf")]
+    pub attach_pdf: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -196,6 +199,16 @@ pub struct AddByUrlResult {
     /// Set to `true` when explicit request `tags` were persisted on the created item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags_applied: Option<bool>,
+    /// `true` when the PDF was downloaded and attached; `false` when an attachment was requested
+    /// but none was stored. Absent when no attachment was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_attached: Option<bool>,
+    /// Why a requested PDF attachment failed (the metadata item is still saved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_error: Option<String>,
+    /// Key of the created PDF attachment item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_attachment_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1498,7 +1511,7 @@ pub fn add_by_identifier(
 // Native URL & HTML metadata capture (html_meta.rs + identifier enrichment)
 // -----------------------------------------------------------------------------
 
-fn validate_fetch_url(raw: &str) -> CoreResult<String> {
+pub(crate) fn validate_fetch_url(raw: &str) -> CoreResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CoreError::http(400, "url is required"));
@@ -1625,6 +1638,9 @@ pub fn add_by_url(
             sources: resolved.extracted.sources,
             enriched_via: resolved.enriched_via,
             tags_applied: None,
+            pdf_attached: None,
+            pdf_error: None,
+            pdf_attachment_key: None,
         });
     }
 
@@ -1700,6 +1716,9 @@ pub fn add_by_url(
         sources: resolved.extracted.sources,
         enriched_via: resolved.enriched_via,
         tags_applied,
+        pdf_attached: None,
+        pdf_error: None,
+        pdf_attachment_key: None,
     })
 }
 

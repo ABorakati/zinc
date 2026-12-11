@@ -175,6 +175,9 @@ function parseAddUrlResponse(
 		(typeof obj.itemType === "string" && obj.itemType) ||
 		undefined;
 	const pdfUrl = typeof obj.pdfUrl === "string" ? obj.pdfUrl : undefined;
+	const pdfAttached = typeof obj.pdfAttached === "boolean" ? obj.pdfAttached : undefined;
+	const pdfError =
+		typeof obj.pdfError === "string" && obj.pdfError.trim() ? obj.pdfError.trim() : undefined;
 
 	if (!key) {
 		return {
@@ -192,7 +195,27 @@ function parseAddUrlResponse(
 		duplicate: duplicate || undefined,
 		mode,
 		...(pdfUrl ? { pdfUrl } : {}),
+		...(pdfAttached !== undefined ? { pdfAttached } : {}),
+		...(pdfError ? { pdfError } : {}),
 	};
+}
+
+const PDF_NOT_REPORTED_ERROR =
+	"This Zinc backend did not download the PDF. Update Zinc Desktop to attach PDFs.";
+
+/**
+ * Make the PDF attachment outcome explicit. A save that asked for a PDF is only reported as
+ * attached when the backend said so: backends that predate PDF attachment (or run offline) saved
+ * metadata only, and the caller must not show that as a clean success.
+ */
+function withPdfOutcome(result: SaveResult, pdfRequested: boolean, fallbackError: string): SaveResult {
+	if (!result.ok || result.duplicate) return result;
+	if (result.pdfAttached === true) {
+		const { pdfError: _ignored, ...rest } = result;
+		return rest;
+	}
+	if (!pdfRequested && result.pdfError === undefined) return result;
+	return { ...result, pdfAttached: false, pdfError: result.pdfError ?? fallbackError };
 }
 
 function parseAddIdentifierResponse(
@@ -634,9 +657,15 @@ export class ZincTransport {
 		}
 
 		const backend = resolved.backend;
-		const collectionKey = (options.collectionKey ?? settings.defaultCollectionKey ?? "").trim();
+		// `""` is an explicit "My Library"; only an omitted key inherits the configured default.
+		const collectionKey = (
+			options.collectionKey !== undefined
+				? options.collectionKey
+				: (settings.defaultCollectionKey ?? "")
+		).trim();
 		const tags = normalizeTags(options.tags);
 		const includePdf = options.includePdf ?? settings.autoAttachPdf;
+		const pdfUrl = includePdf ? page.pdfUrl || (page.isPdf ? page.url : undefined) : undefined;
 
 		const payload: Record<string, unknown> = {
 			url: page.canonicalUrl || page.url,
@@ -646,8 +675,9 @@ export class ZincTransport {
 			tags: tags.length > 0 ? tags : undefined,
 			enrich: true,
 		};
-		if (includePdf && page.pdfUrl) {
-			payload.pdfUrl = page.pdfUrl;
+		if (pdfUrl) {
+			payload.pdfUrl = pdfUrl;
+			payload.attachPdf = true;
 		}
 
 		try {
@@ -656,11 +686,10 @@ export class ZincTransport {
 			// Legacy / older Desktop fallback if `/api/add/url` is not mounted (404) or
 			// rejected extension origins before the `zn-base` Origin fix (403 forbidden origin).
 			if ((res.status === 404 || res.status === 403) && backend.callMethod) {
-				return await this.savePageViaConnectorSaveItems(
-					backend,
-					page,
-					collectionKey,
-					tags,
+				return withPdfOutcome(
+					await this.savePageViaConnectorSaveItems(backend, page, collectionKey, tags),
+					Boolean(pdfUrl),
+					"This Zinc version cannot attach PDFs from the extension. Update Zinc Desktop.",
 				);
 			}
 
@@ -688,7 +717,7 @@ export class ZincTransport {
 				}
 			}
 
-			return parsed;
+			return withPdfOutcome(parsed, Boolean(pdfUrl), PDF_NOT_REPORTED_ERROR);
 		} catch (err) {
 			return {
 				ok: false,
@@ -718,7 +747,12 @@ export class ZincTransport {
 		}
 
 		const backend = resolved.backend;
-		const collectionKey = (options.collectionKey ?? settings.defaultCollectionKey ?? "").trim();
+		// `""` is an explicit "My Library"; only an omitted key inherits the configured default.
+		const collectionKey = (
+			options.collectionKey !== undefined
+				? options.collectionKey
+				: (settings.defaultCollectionKey ?? "")
+		).trim();
 		const tags = normalizeTags(options.tags);
 
 		const payload: Record<string, unknown> = {

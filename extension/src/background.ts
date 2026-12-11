@@ -359,7 +359,10 @@ async function handleSaveCurrentTab(opts: {
 		detail: page.title,
 	});
 
-	const collectionKey = opts.collectionKey ?? settings.defaultCollectionKey;
+	// `""` is an explicit "My Library" choice from the popup; only an omitted key (context menu,
+	// shortcut) inherits the configured default collection.
+	const collectionKey =
+		opts.collectionKey !== undefined ? opts.collectionKey : settings.defaultCollectionKey;
 	const result = await transport.savePage(settings, page, {
 		collectionKey,
 		tags: opts.tags,
@@ -369,6 +372,11 @@ async function handleSaveCurrentTab(opts: {
 	if (result.ok) {
 		let finalResult: SaveResult = result;
 		let toastDetail = result.title;
+		const pdfNote = result.pdfError
+			? ` · PDF not attached: ${result.pdfError}`
+			: result.pdfAttached
+				? " · PDF attached"
+				: "";
 
 		const isSparseWebpage =
 			!result.duplicate &&
@@ -458,7 +466,7 @@ async function handleSaveCurrentTab(opts: {
 		await sendTabToast(tab.id, settings, {
 			status: finalResult.duplicate ? "duplicate" : "success",
 			title: finalResult.duplicate ? "Already in Zinc" : "Saved to Zinc",
-			detail: toastDetail,
+			detail: finalResult.duplicate ? toastDetail : toastDetail + pdfNote,
 		});
 		return finalResult;
 	} else {
@@ -480,7 +488,8 @@ async function handleSaveIdentifier(opts: {
 	tabId?: number;
 }): Promise<SaveResult> {
 	const settings = await loadSettings();
-	const collectionKey = opts.collectionKey ?? settings.defaultCollectionKey;
+	const collectionKey =
+		opts.collectionKey !== undefined ? opts.collectionKey : settings.defaultCollectionKey;
 
 	const result = await transport.saveIdentifier(settings, opts.identifier, {
 		collectionKey,

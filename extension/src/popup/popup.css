@@ -504,7 +504,8 @@ body {
   color: var(--success-ink);
 }
 
-.feedback-duplicate {
+.feedback-duplicate,
+.feedback-warning {
   background: var(--warning-bg);
   color: var(--warning-ink);
 }

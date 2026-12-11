@@ -92,6 +92,10 @@ export type SaveResult =
 			duplicate?: boolean;
 			mode: TransportMode;
 			pdfUrl?: string;
+			/** `true` only when Zinc downloaded the PDF and stored it as an attachment. */
+			pdfAttached?: boolean;
+			/** Why a requested PDF could not be attached; the item itself was still saved. */
+			pdfError?: string;
 			matchedTranslator?: MatchedTranslatorSummary;
 	  }
 	| {
