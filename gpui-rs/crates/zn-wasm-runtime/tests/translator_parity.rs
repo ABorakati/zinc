@@ -7,8 +7,8 @@
 //! HTTP request cap, sandbox isolation, real Import `testCases`, Export +
 //! round-trip parity across all key formats, and Search/COinS translators).
 //!
-//! Tests that depend on `core/vendor/zotero/translators/` gracefully skip when
-//! the git-ignored vendor bundle is absent.
+//! Tests that depend on `core/vendor/zotero/translators/` gracefully skip locally
+//! when the git-ignored vendor bundle is absent, and fail fast when `CI` is set.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -130,12 +130,30 @@ fn ris_for(id: &str) -> String {
     )
 }
 
-#[test]
-fn vendored_catalog_counts_and_types() {
+fn require_catalog() -> Option<TranslatorCatalog> {
     let catalog = TranslatorCatalog::discover();
     if catalog.is_empty() {
-        return;
+        if std::env::var_os("CI").is_some() {
+            panic!(
+                "vendored Zotero translator catalog is empty under CI \
+                 (fetch core/vendor/zotero via `bash scripts/zinc-vendor.sh fetch` \
+                 or set ZN_TRANSLATORS_DIR)"
+            );
+        }
+        eprintln!(
+            "translator_parity: vendored Zotero translators unavailable, skipping \
+             (run `bash scripts/zinc-vendor.sh fetch` to enable)"
+        );
+        return None;
     }
+    Some(catalog)
+}
+
+#[test]
+fn vendored_catalog_counts_and_types() {
+    let Some(catalog) = require_catalog() else {
+        return;
+    };
     assert!(
         catalog.list_web().len() > 400,
         "expected > 400 web translators, got {}",
@@ -160,10 +178,9 @@ fn vendored_catalog_counts_and_types() {
 
 #[test]
 fn real_web_fixture_highwire_embedded_metadata_and_plain_webpage_fallback() {
-    let catalog = TranslatorCatalog::discover();
-    if catalog.is_empty() {
+    let Some(catalog) = require_catalog() else {
         return;
-    }
+    };
 
     let highwire_html = r#"<!doctype html>
     <html>
@@ -248,15 +265,17 @@ fn real_web_fixture_highwire_embedded_metadata_and_plain_webpage_fallback() {
 
 #[test]
 fn real_web_fixture_atypon_multi_item_choices_ris_chaining_and_request_cap() {
-    let catalog = TranslatorCatalog::discover();
-    if catalog.is_empty() {
+    let Some(catalog) = require_catalog() else {
         return;
-    }
+    };
     let Some(atypon) = catalog
         .list_web()
         .into_iter()
         .find(|t| t.label == "Atypon Journals")
     else {
+        if std::env::var_os("CI").is_some() {
+            panic!("expected vendored web translator 'Atypon Journals' under CI");
+        }
         return;
     };
     let atypon_id = atypon.translator_id.clone();
@@ -406,10 +425,9 @@ fn sandbox_isolation_hides_node_bun_and_global_fetch() {
 
 #[test]
 fn real_export_and_roundtrip_parity_across_all_formats() {
-    let catalog = TranslatorCatalog::discover();
-    if catalog.is_empty() {
+    let Some(catalog) = require_catalog() else {
         return;
-    }
+    };
 
     let items: Vec<Value> = vec![
         json!({
@@ -541,10 +559,9 @@ fn real_export_and_roundtrip_parity_across_all_formats() {
 
 #[test]
 fn real_search_and_coins_translators_work_offline() {
-    let catalog = TranslatorCatalog::discover();
-    if catalog.is_empty() {
+    let Some(catalog) = require_catalog() else {
         return;
-    }
+    };
 
     // 1. Real COinS.js web translator offline
     let coins_html = r#"<!doctype html>

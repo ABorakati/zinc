@@ -1142,8 +1142,8 @@ mod tests {
     const VANCOUVER: &str = include_str!("../tests/fixtures/vancouver.csl");
     const LOCALE: &str = include_str!("../tests/fixtures/locales-en-US.xml");
 
-    fn citeproc_path() -> Option<PathBuf> {
-        crate::styles::discover_citeproc_js()
+    fn require_citeproc_path() -> Option<PathBuf> {
+        crate::require_citeproc_path()
     }
 
     fn temp_cache(name: &str) -> PathBuf {
@@ -1221,7 +1221,7 @@ mod tests {
 
     #[test]
     fn source_and_snapshot_workers_match_golden_and_collation_output() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let dir = temp_cache("golden");
         let first = V8Worker::spawn_with(&path, opts(None)).unwrap();
         assert_kind(&first, StartKind::Source);
@@ -1240,7 +1240,7 @@ mod tests {
 
     #[test]
     fn corrupt_or_foreign_snapshot_is_not_used() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let dir = temp_cache("corrupt");
         fs::create_dir_all(&dir).unwrap();
         let source = fs::read_to_string(&path).unwrap();
@@ -1281,7 +1281,7 @@ mod tests {
 
     #[test]
     fn shipped_snapshot_is_written_and_used() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let dir = temp_cache("shipped");
         fs::create_dir_all(&dir).unwrap();
         let js = dir.join("citeproc_commonjs.js");
@@ -1303,7 +1303,7 @@ mod tests {
 
     #[test]
     fn warm_snapshot_holds_a_built_engine() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let dir = temp_cache("warm");
         fs::create_dir_all(&dir).unwrap();
         let warm = vec![(APA.to_owned(), LOCALE.to_owned())];
@@ -1330,7 +1330,7 @@ mod tests {
 
     #[test]
     fn prewarm_builds_the_engine_once_and_leaves_output_unchanged() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
         let items = golden["items"].to_string();
         let w = V8Worker::spawn_with(&path, opts(None)).unwrap();
@@ -1351,7 +1351,7 @@ mod tests {
     /// aborting the process, and the worker keeps formatting afterwards.
     #[test]
     fn heap_limit_terminates_runaway_script_and_worker_recovers() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let w = V8Worker::spawn_with(
             &path,
             V8Options {
@@ -1388,7 +1388,7 @@ mod tests {
     /// A job that panics fails with an error; the worker survives and keeps formatting.
     #[test]
     fn panicking_job_fails_alone_and_worker_keeps_working() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let w = V8Worker::spawn_with(&path, opts(None)).unwrap();
         let items = golden_items();
         let want = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
@@ -1410,7 +1410,7 @@ mod tests {
     /// A request that never ends is terminated at the time limit; the next request works.
     #[test]
     fn runaway_request_is_stopped_and_next_request_works() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         // Legitimate requests get a limit no machine reaches (the first APA citation builds the
         // engine: seconds in a loaded debug run, and again after each stop clears the cache);
         // the runaway ones a short limit.
@@ -1467,7 +1467,7 @@ mod tests {
     /// A worker whose thread exited answers every request with an error instead of hanging.
     #[test]
     fn stopped_worker_answers_with_an_error() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let w = V8Worker::spawn_with(&path, opts(None)).unwrap();
         w.shut_down_for_test();
         let err = w.format_items(APA, LOCALE, "[]", "both", "text").unwrap_err();
@@ -1482,7 +1482,7 @@ mod tests {
     /// (V8 allows one snapshot per process at a time, so later ones join the first).
     #[test]
     fn concurrent_workers_with_different_snapshots_all_work() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let dir = temp_cache("concurrent");
         fs::create_dir_all(&dir).unwrap();
         let source = fs::read_to_string(&path).unwrap();
@@ -1521,7 +1521,7 @@ mod tests {
     #[test]
     #[ignore]
     fn v8_cold_start_timing() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let dir = temp_cache("timing");
         let items = {
             let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();

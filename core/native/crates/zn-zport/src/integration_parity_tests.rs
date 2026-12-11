@@ -1115,5 +1115,9 @@ fn parity_an_unanswered_dialog_expires_and_frees_the_lock() {
     state.tick_timeouts(1501);
     assert!(!state.in_progress());
     assert!(state.pending_dialog.is_none());
-    assert!(state.exec_command("refresh", 1501).is_ok());
+    let next = state
+        .exec_command("refresh", 1501)
+        .expect("expired dialog should release lock for new command");
+    assert_eq!(next.command, "Application.getActiveDocument");
+    assert!(state.in_progress());
 }

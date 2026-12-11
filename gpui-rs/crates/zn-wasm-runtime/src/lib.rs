@@ -567,12 +567,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn real_zotero_translators_execute_offline_in_quickjs() {
+    fn require_catalog() -> Option<TranslatorCatalog> {
         let catalog = TranslatorCatalog::discover();
         if catalog.is_empty() {
-            return;
+            if std::env::var_os("CI").is_some() {
+                panic!(
+                    "vendored Zotero translator catalog is empty under CI \
+                     (fetch core/vendor/zotero via `bash scripts/zinc-vendor.sh fetch` \
+                     or set ZN_TRANSLATORS_DIR)"
+                );
+            }
+            return None;
         }
+        Some(catalog)
+    }
+
+    #[test]
+    fn real_zotero_translators_execute_offline_in_quickjs() {
+        let Some(catalog) = require_catalog() else {
+            return;
+        };
 
         // 1. Real `arXiv.org.js`: detectWeb works purely from HTML DOM; detect_and_translate_page
         // falls back cleanly to embedded metadata when allow_network = false.

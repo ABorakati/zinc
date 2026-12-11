@@ -644,7 +644,12 @@ fn rs_session_disambiguates_renumbers_and_validates_errors() {
         rem.changes
     );
 
-    // Duplicate id in update -> ZN_SESSION_BAD (session stays open).
+    let before_bad = rt
+        .session_citations(&apa_key)
+        .expect("session citations before ZN_SESSION_BAD");
+    assert_eq!(before_bad, vec![("c0".to_owned(), initial.clone())]);
+
+    // Duplicate id in update -> ZN_SESSION_BAD (session stays open and unchanged).
     let dup_err = rt
         .session_update_citation(
             &apa_key,
@@ -656,7 +661,10 @@ fn rs_session_disambiguates_renumbers_and_validates_errors() {
         )
         .unwrap_err();
     assert_eq!(session_error_kind(&dup_err), Some(CiteSessionErrorKind::Bad));
-    assert!(rt.session_citations(&apa_key).is_ok());
+    let after_bad = rt
+        .session_citations(&apa_key)
+        .expect("session should stay open after ZN_SESSION_BAD");
+    assert_eq!(after_bad, before_bad);
 
     // Unknown citation in context -> ZN_SESSION_STALE (and session is dropped).
     let stale_err = rt

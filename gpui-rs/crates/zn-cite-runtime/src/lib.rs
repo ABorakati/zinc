@@ -1918,6 +1918,20 @@ mod wasm_document_api {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn require_citeproc_path() -> Option<PathBuf> {
+    if let Some(path) = crate::styles::discover_citeproc_js() {
+        return Some(path);
+    }
+    if std::env::var_os("CI").is_some() || std::env::var_os("ZN_PARITY_REQUIRE_JS").is_some() {
+        panic!(
+            "citeproc_commonjs.js not found while CI or ZN_PARITY_REQUIRE_JS is set \
+             (set ZN_CITEPROC_JS or install citeproc_commonjs.js)"
+        );
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1925,6 +1939,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn require_citeproc_available(runtime: &CiteRuntime) -> bool {
+        if runtime.citeproc_available() {
+            return true;
+        }
+        if std::env::var_os("CI").is_some() || std::env::var_os("ZN_PARITY_REQUIRE_JS").is_some() {
+            panic!(
+                "citeproc_commonjs.js not found while CI or ZN_PARITY_REQUIRE_JS is set \
+                 (set ZN_CITEPROC_JS or install citeproc_commonjs.js)"
+            );
+        }
+        false
+    }
 
     fn sample_zotero_article() -> Value {
         json!({
@@ -2032,7 +2059,7 @@ mod tests {
     fn citeproc_js_formats_apa_journal_article() {
         for backend in CiteJsBackend::built_in() {
             let runtime = CiteRuntime::with_js_backend(backend);
-            if !runtime.citeproc_available() {
+            if !require_citeproc_available(&runtime) {
                 return;
             }
 
@@ -2614,7 +2641,7 @@ mod tests {
     fn citeproc_js_survives_repeated_50_item_documents() {
         for backend in CiteJsBackend::built_in() {
             let runtime = CiteRuntime::with_js_backend(backend);
-            if !runtime.citeproc_available() {
+            if !require_citeproc_available(&runtime) {
                 return;
             }
             let items: Vec<Value> = (0..50)
@@ -2687,7 +2714,7 @@ mod tests {
     fn concurrent_prewarm_and_format_build_one_engine_with_correct_output() {
         for backend in CiteJsBackend::built_in() {
             let cold = CiteRuntime::with_js_backend(backend);
-            if !cold.citeproc_available() {
+            if !require_citeproc_available(&cold) {
                 return;
             }
             let items = vec![sample_zotero_article(), sample_zotero_book()];
@@ -2727,8 +2754,18 @@ mod tests {
                 assert_eq!(got.citation, expected.citation);
                 assert_eq!(got.bibliography, expected.bibliography);
             }
-            // Prewarm requests are queued by their own threads; let any late one land.
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            // Each detached `zn-cite-prewarm` thread holds an `Arc<CiteRuntime>` until its
+            // request is queued on the worker; poll until all prewarm threads exit, then let
+            // `citeproc_engine_builds()` drain the FIFO worker queue.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Arc::strong_count(&runtime) > 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                Arc::strong_count(&runtime),
+                1,
+                "detached prewarm threads did not finish within deadline"
+            );
             assert_eq!(runtime.citeproc_engine_builds(), Some(1));
         }
     }

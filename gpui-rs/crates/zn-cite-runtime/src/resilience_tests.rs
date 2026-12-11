@@ -27,12 +27,18 @@ fn items() -> Vec<Value> {
     ]
 }
 
-/// A runtime on `backend` with citeproc-js on disk (`None`: citeproc-js not installed here),
-/// with a time limit no legitimate request reaches on a slow machine.
+/// A runtime on `backend` with citeproc-js on disk (`None` locally when citeproc-js is absent;
+/// panics under `CI` or `ZN_PARITY_REQUIRE_JS`), with a time limit no legitimate request reaches
+/// on a slow machine.
 fn runtime(backend: CiteJsBackend) -> Option<CiteRuntime> {
+    crate::require_citeproc_path()?;
     let mut rt = CiteRuntime::with_js_backend(backend);
     rt.js_timeout = GENEROUS;
-    rt.current_citeproc_path().is_some().then_some(rt)
+    assert!(
+        rt.current_citeproc_path().is_some(),
+        "citeproc_commonjs.js discovered but missing on CiteRuntime"
+    );
+    Some(rt)
 }
 
 fn cite(rt: &CiteRuntime) -> FormattedCitation {
@@ -204,14 +210,18 @@ fn failed_worker_start_is_retried() {
     fs::create_dir_all(&dir).unwrap();
     let late = dir.join("citeproc_commonjs.js");
     rt.set_citeproc_path(Some(late.clone()));
-    rt.spawn_retry_after = Duration::from_secs(2);
+    // Large backoff so the initial suppression check cannot flake on a slow runner.
+    rt.spawn_retry_after = Duration::from_secs(60);
 
     let out = cite(&rt);
     assert_eq!(out.engine_used, CiteRuntimeEngine::Hayagriva);
     assert!(!rt.citeproc_available(), "just failed to start");
 
     fs::copy(&real, &late).unwrap();
-    std::thread::sleep(Duration::from_millis(2200));
+    assert!(!rt.citeproc_available(), "still inside spawn retry backoff");
+
+    // Expire the retry window deterministically without sleeping on wall-clock time.
+    rt.spawn_retry_after = Duration::ZERO;
     assert!(rt.citeproc_available());
     assert_eq!(cite(&rt).engine_used, CiteRuntimeEngine::CiteprocJs);
     let _ = fs::remove_dir_all(&dir);

@@ -296,14 +296,24 @@ fn run_random(
 }
 
 /// One runtime per JavaScript engine built in (V8 with the `v8` feature, and QuickJS); empty
-/// when citeproc-js is missing.
+/// locally when citeproc-js is missing, and fails fast under `CI` or `ZN_PARITY_REQUIRE_JS`.
 fn runtimes() -> Vec<CiteRuntime> {
     let mut out = Vec::new();
     for backend in CiteJsBackend::built_in() {
         let rt = CiteRuntime::with_js_backend(backend);
         if !rt.citeproc_available() {
+            if std::env::var_os("CI").is_some()
+                || std::env::var_os("ZN_PARITY_REQUIRE_JS").is_some()
+            {
+                panic!(
+                    "citeproc_commonjs.js not found while CI or ZN_PARITY_REQUIRE_JS is set \
+                     (set ZN_CITEPROC_JS or install citeproc_commonjs.js)"
+                );
+            }
             if out.is_empty() {
-                eprintln!("citeproc_commonjs.js not found; skipping (run `bun install` in core/)");
+                eprintln!(
+                    "citeproc_commonjs.js not found; skipping (set ZN_PARITY_REQUIRE_JS=1 to fail)"
+                );
             }
             return Vec::new();
         }

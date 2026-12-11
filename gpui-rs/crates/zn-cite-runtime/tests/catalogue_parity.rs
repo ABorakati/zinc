@@ -450,8 +450,9 @@ fn preview_of_an_independent_style_fetches_it_once_and_installs_nothing() {
     let again = resolve_repo_preview_xml("zz-preview-only.csl", &|id| {
         assert_eq!(id, "zz-preview-only");
         Ok(independent("zz-preview-only", "Preview Only"))
-    });
-    assert!(again.is_ok());
+    })
+    .expect("preview xml with trailing .csl");
+    assert_eq!(again, xml);
 }
 
 #[test]

@@ -316,10 +316,15 @@ fn writes_are_atomic_no_temp_files_are_left_and_an_unchanged_export_does_not_tou
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&ae.path)
+        .and_then(|f| f.set_modified(past))
+        .expect("set past mtime");
     let before = fs::metadata(&ae.path)
         .and_then(|m| m.modified())
         .expect("mtime");
-    std::thread::sleep(std::time::Duration::from_millis(30));
     let again = run_auto_export(&db, ae.id, None).expect("export now");
     assert_eq!(again.status, AutoExportStatus::Done);
     let after = fs::metadata(&ae.path)

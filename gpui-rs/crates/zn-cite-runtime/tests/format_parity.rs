@@ -39,6 +39,13 @@ fn runtime_and_engines() -> (CiteRuntime, Vec<CiteRuntimeEngine>) {
     let mut engines = vec![CiteRuntimeEngine::Hayagriva, CiteRuntimeEngine::CiteprocRs];
     if rt.citeproc_available() {
         engines.insert(0, CiteRuntimeEngine::CiteprocJs);
+    } else if std::env::var_os("CI").is_some()
+        || std::env::var_os("ZN_PARITY_REQUIRE_JS").is_some()
+    {
+        panic!(
+            "citeproc_commonjs.js not found while CI or ZN_PARITY_REQUIRE_JS is set \
+             (set ZN_CITEPROC_JS or install citeproc_commonjs.js)"
+        );
     }
     (rt, engines)
 }

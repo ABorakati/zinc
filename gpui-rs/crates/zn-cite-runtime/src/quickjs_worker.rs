@@ -860,8 +860,8 @@ mod tests {
     const VANCOUVER: &str = include_str!("../tests/fixtures/vancouver.csl");
     const LOCALE: &str = include_str!("../tests/fixtures/locales-en-US.xml");
 
-    fn citeproc_path() -> Option<PathBuf> {
-        crate::styles::discover_citeproc_js()
+    fn require_citeproc_path() -> Option<PathBuf> {
+        crate::require_citeproc_path()
     }
 
     fn temp_cache(name: &str) -> PathBuf {
@@ -941,7 +941,7 @@ mod tests {
 
     #[test]
     fn source_and_cached_workers_match_browser_golden_output() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let dir = temp_cache("golden");
         let first = CiteprocWorker::spawn_with_cache(&path, Some(dir.clone())).unwrap();
         assert!(!first.loaded_from_cache());
@@ -961,7 +961,7 @@ mod tests {
 
     #[test]
     fn corrupt_cache_falls_back_and_is_rewritten() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let dir = temp_cache("corrupt");
         let key = key_for(&path);
         drop(CiteprocWorker::spawn_with_cache(&path, Some(dir.clone())).unwrap());
@@ -1009,7 +1009,7 @@ mod tests {
 
     #[test]
     fn mismatched_key_is_ignored() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let dir = temp_cache("key");
         let key = key_for(&path);
         drop(CiteprocWorker::spawn_with_cache(&path, Some(dir.clone())).unwrap());
@@ -1035,7 +1035,7 @@ mod tests {
 
     #[test]
     fn compile_mode_writes_loadable_shipped_bytecode_that_is_used() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let dir = temp_cache("shipped");
         fs::create_dir_all(&dir).unwrap();
         let qbc = js_bytecode::shipped_path(&dir.join("citeproc_commonjs.js"));
@@ -1079,7 +1079,7 @@ mod tests {
     /// recorded by `js/citeproc_collation.test.ts` under Bun), from source and from bytecode.
     #[test]
     fn collation_matches_icu_oracle() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let golden: serde_json::Value =
             serde_json::from_str(include_str!("../js/citeproc_collation_golden.json")).unwrap();
         let items = golden["items"].to_string();
@@ -1111,7 +1111,7 @@ mod tests {
 
     #[test]
     fn prewarm_builds_the_engine_once_and_leaves_output_unchanged() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
         let items = golden["items"].to_string();
         let w = CiteprocWorker::spawn_with_cache(&path, None).unwrap();
@@ -1152,7 +1152,7 @@ mod tests {
     /// The macro index in `citeproc_helpers.js` changes speed only: every style formats exactly
     /// as with citeproc-js's own tree walk, from source and from bytecode.
     fn assert_macro_index_leaves_output_identical(use_bytecode: bool) {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
         let mut items: Vec<serde_json::Value> = golden["items"].as_array().unwrap().clone();
         items.extend(serde_json::from_str::<Vec<serde_json::Value>>(&synthetic_items(8)).unwrap());
@@ -1218,7 +1218,7 @@ mod tests {
     /// The counting allocator tracks what QuickJS itself counts against the memory limit.
     #[test]
     fn heap_meter_tracks_quickjs_malloc_size() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let w = CiteprocWorker::spawn_with_cache(&path, None).unwrap();
         let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
         let items = golden["items"].to_string();
@@ -1242,7 +1242,7 @@ mod tests {
     /// requests and after session jobs alike.
     #[test]
     fn memory_policy_evicts_cached_engines() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
         let items = golden["items"].to_string();
 
@@ -1288,7 +1288,7 @@ mod tests {
     #[test]
     #[ignore]
     fn cold_first_citation_timing() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let dir = temp_cache("timing");
         fs::create_dir_all(&dir).unwrap();
         let qbc = dir.join("citeproc_commonjs.qbc");
@@ -1347,7 +1347,7 @@ mod tests {
     /// A job that panics fails with an error; the worker survives and keeps formatting.
     #[test]
     fn panicking_job_fails_alone_and_worker_keeps_working() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let w = CiteprocWorker::spawn_with_cache(&path, None).unwrap();
         let items = golden_items();
         let want = w.format_items(APA, LOCALE, &items, "both", "text").unwrap();
@@ -1369,7 +1369,7 @@ mod tests {
     /// A request that never ends is stopped at the time limit; the next request works.
     #[test]
     fn runaway_request_is_stopped_and_next_request_works() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         // Legitimate requests get a limit no machine reaches (the first APA citation builds the
         // engine: seconds in a loaded debug run, and again after each stop clears the cache);
         // the runaway ones a short limit.
@@ -1416,7 +1416,7 @@ mod tests {
     /// A worker whose thread exited answers every request with an error instead of hanging.
     #[test]
     fn stopped_worker_answers_with_an_error() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let w = CiteprocWorker::spawn_with_cache(&path, None).unwrap();
         w.shut_down_for_test();
         let err = w.format_items(APA, LOCALE, "[]", "both", "text").unwrap_err();
@@ -1434,7 +1434,7 @@ mod tests {
     #[test]
     #[ignore]
     fn apa_request_timing() {
-        let Some(path) = citeproc_path() else { return };
+        let Some(path) = require_citeproc_path() else { return };
         let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
         let one = synthetic_items(1);
         let three = synthetic_items(3);
