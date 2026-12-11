@@ -388,7 +388,27 @@ async function handleSaveCurrentTab(opts: {
 						html: page.html,
 						translator: cached,
 					});
-					const executed = Boolean(execResult?.ok);
+					const extractedItems =
+						execResult?.ok && Array.isArray(execResult.items) ? execResult.items : [];
+					const primaryItem = extractedItems[0];
+					const detectedType =
+						typeof execResult?.detectedType === "string" &&
+						execResult.detectedType.trim().length > 0
+							? execResult.detectedType.trim()
+							: undefined;
+					const executed = Boolean(
+						execResult?.ok && (extractedItems.length > 0 || Boolean(detectedType)),
+					);
+					const extractedTitle =
+						typeof primaryItem?.title === "string" && primaryItem.title.trim().length > 0
+							? primaryItem.title.trim()
+							: undefined;
+					const extractedItemType =
+						typeof primaryItem?.itemType === "string" &&
+						primaryItem.itemType.trim().length > 0 &&
+						primaryItem.itemType.trim() !== "webpage"
+							? primaryItem.itemType.trim()
+							: undefined;
 					const targetRuntime: MatchedTranslatorSummary["targetRuntime"] = executed
 						? "wasm"
 						: result.mode === "desktop" || result.mode === "native"
@@ -400,16 +420,23 @@ async function handleSaveCurrentTab(opts: {
 						cached: true,
 						executed,
 						targetRuntime,
+						...(detectedType ? { detectedType } : {}),
+						...(primaryItem ? { extractedItem: primaryItem } : {}),
 					};
-					finalResult = { ...result, matchedTranslator };
+					finalResult = {
+						...result,
+						...(extractedTitle ? { title: extractedTitle } : {}),
+						...(extractedItemType ? { itemType: extractedItemType } : {}),
+						matchedTranslator,
+					};
 					if (executed) {
-						toastDetail = `${result.title} · Translator: ${cached.header.label}`;
+						toastDetail = `${finalResult.title} · Translator: ${cached.header.label}`;
 					} else if (result.mode === "desktop") {
-						toastDetail = `${result.title} · Cached translator "${cached.header.label}" (ready for Zinc Desktop)`;
+						toastDetail = `${finalResult.title} · Cached translator "${cached.header.label}" (ready for Zinc Desktop)`;
 					} else if (result.mode === "native") {
-						toastDetail = `${result.title} · Cached translator "${cached.header.label}" (ready for Native Host)`;
+						toastDetail = `${finalResult.title} · Cached translator "${cached.header.label}" (ready for Native Host)`;
 					} else {
-						toastDetail = `${result.title} · Cached translator "${cached.header.label}" (ready for Zinc Desktop / Native Host)`;
+						toastDetail = `${finalResult.title} · Cached translator "${cached.header.label}" (ready for Zinc Desktop / Native Host)`;
 					}
 				}
 			} catch {

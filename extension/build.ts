@@ -26,6 +26,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 
 const EXT_DIR = import.meta.dir;
@@ -304,6 +305,24 @@ function copyFileClean(src: string, dest: string): void {
 	cpSync(src, dest, { force: true });
 }
 
+function resolveQuickJsWasmSource(): string {
+	const localPath = join(
+		EXT_DIR,
+		"node_modules",
+		"@jitl",
+		"quickjs-wasmfile-release-sync",
+		"dist",
+		"emscripten-module.wasm",
+	);
+	if (existsSync(localPath)) return localPath;
+	try {
+		const resolved = import.meta.resolve("@jitl/quickjs-wasmfile-release-sync/wasm");
+		return resolved.startsWith("file://") ? fileURLToPath(resolved) : resolved;
+	} catch {
+		return localPath;
+	}
+}
+
 async function buildReader(outDir: string, minify: boolean): Promise<string> {
 	const readerSrcDir = join(EXT_DIR, "reader");
 	const readerTs = join(readerSrcDir, "reader.ts");
@@ -468,6 +487,7 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 	const optionsHtml = join(optionsDir, "options.html");
 	const optionsCss = join(optionsDir, "options.css");
 	const assetsDir = join(EXT_DIR, "assets");
+	const quickJsWasmSrc = resolveQuickJsWasmSource();
 
 	// Fail early with clear diagnostics if any required source entry is missing.
 	assertExists(manifestPath, "file", "manifest (manifest.json)");
@@ -480,6 +500,11 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 	assertExists(optionsHtml, "file", "options page (src/options/options.html)");
 	assertExists(optionsCss, "file", "options stylesheet (src/options/options.css)");
 	assertExists(assetsDir, "dir", "assets directory (assets/)");
+	assertExists(
+		quickJsWasmSrc,
+		"file",
+		"QuickJS WASM binary (@jitl/quickjs-wasmfile-release-sync; run 'cd extension && bun install')",
+	);
 	if (opts.libraryDir) {
 		assertExists(opts.libraryDir, "dir", `WASM library directory (--library ${opts.libraryDir})`);
 	}
@@ -548,6 +573,7 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 
 	await buildReader(opts.outDir, opts.minify);
 
+	copyFileClean(quickJsWasmSrc, join(opts.outDir, "wasm", "quickjs.wasm"));
 	cpSync(assetsDir, join(opts.outDir, "assets"), { recursive: true, force: true });
 	writeFileSync(join(opts.outDir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
 

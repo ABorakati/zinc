@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
+	findLeadingJsonBlockRange,
+	runTranslatorInQuickJs,
+	stripTranslatorHeader,
+} from "./translators_wasm.ts";
+import {
 	STORAGE_KEY_TRANSLATOR_CACHE,
 	type TranslatorCatalogStatus,
 } from "./types.ts";
+
+export { stripTranslatorHeader };
 
 /** Upstream Zotero translators repository (AGPL-3.0; never bundled, opt-in download only). */
 export const TRANSLATORS_REPO = "zotero/translators";
@@ -87,6 +94,9 @@ export interface TranslatorExecutionContext {
 export interface TranslatorExecutionResult {
 	ok: boolean;
 	items?: Array<Record<string, unknown>>;
+	detectedType?: string | null;
+	translatorId?: string;
+	translatorLabel?: string;
 	error?: string;
 }
 
@@ -173,77 +183,10 @@ export async function requestTranslatorHostPermission(): Promise<boolean> {
 // Pure Leading JSON Header Parser (Zero eval())
 // ---------------------------------------------------------------------------
 
-function skipLeadingWhitespaceAndComments(src: string, start: number): number {
-	let i = start;
-	const len = src.length;
-	while (i < len) {
-		const ch = src.charCodeAt(i);
-		// Whitespace: space, tab, LF, CR, VT, FF
-		if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 11 || ch === 12) {
-			i++;
-			continue;
-		}
-		// Single-line comment //
-		if (ch === 47 && i + 1 < len && src.charCodeAt(i + 1) === 47) {
-			i += 2;
-			while (i < len && src.charCodeAt(i) !== 10 && src.charCodeAt(i) !== 13) {
-				i++;
-			}
-			continue;
-		}
-		// Block comment /* ... */
-		if (ch === 47 && i + 1 < len && src.charCodeAt(i + 1) === 42) {
-			const end = src.indexOf("*/", i + 2);
-			if (end === -1) return len;
-			i = end + 2;
-			continue;
-		}
-		break;
-	}
-	return i;
-}
-
 function extractLeadingJsonBlock(source: string): string | null {
-	if (typeof source !== "string" || source.length === 0) return null;
-	let start = source.charCodeAt(0) === 0xfeff ? 1 : 0;
-	start = skipLeadingWhitespaceAndComments(source, start);
-	if (start >= source.length || source.charCodeAt(start) !== 123 /* '{' */) {
-		return null;
-	}
-
-	let depth = 0;
-	let inString = false;
-	let escaped = false;
-
-	for (let i = start; i < source.length; i++) {
-		const ch = source.charCodeAt(i);
-		if (inString) {
-			if (escaped) {
-				escaped = false;
-			} else if (ch === 92 /* '\\' */) {
-				escaped = true;
-			} else if (ch === 34 /* '"' */) {
-				inString = false;
-			}
-			continue;
-		}
-
-		if (ch === 34 /* '"' */) {
-			inString = true;
-		} else if (ch === 123 /* '{' */) {
-			depth++;
-		} else if (ch === 125 /* '}' */) {
-			depth--;
-			if (depth === 0) {
-				return source.slice(start, i + 1);
-			}
-			if (depth < 0) {
-				return null;
-			}
-		}
-	}
-
-	return null;
+	const range = findLeadingJsonBlockRange(source);
+	if (!range) return null;
+	return source.slice(range.start, range.end);
 }
 
 function sanitizeHeaderObject(raw: unknown): TranslatorHeader | null {
@@ -1015,14 +958,16 @@ export class TranslatorManager {
 	}
 
 	/**
-	 * Execute a cached translator via the injected or globally registered
-	 * QuickJS-WASM runner hook. Returns `null` if no JS sandbox runtime is plugged in.
+	 * Execute a cached translator via the injected or globally registered runner
+	 * hook, falling back to the lazy-loaded QuickJS-WASM sandbox by default.
 	 */
 	async executeIfAvailable(
 		context: TranslatorExecutionContext,
 	): Promise<TranslatorExecutionResult | null> {
 		const runner = this.runTranslatorJsOverride ?? registeredJsRunner;
-		if (!runner) return null;
-		return await runner(context);
+		if (runner) {
+			return await runner(context);
+		}
+		return await runTranslatorInQuickJs(context);
 	}
 }

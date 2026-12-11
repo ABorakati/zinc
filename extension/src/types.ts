@@ -67,6 +67,8 @@ export interface MatchedTranslatorSummary {
 	cached: boolean;
 	executed: boolean;
 	targetRuntime?: "desktop" | "native" | "wasm";
+	detectedType?: string;
+	extractedItem?: Record<string, unknown>;
 }
 
 export interface TranslatorCatalogStatus {

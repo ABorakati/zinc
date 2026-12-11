@@ -458,7 +458,7 @@ describe("TranslatorManager — on-demand download, opt-in guard, 7-day TTL, cac
 		});
 		expect(wiki).not.toBeNull();
 
-		// No hook registered -> returns null cleanly
+		// No override registered -> falls back to default lazy QuickJS-WASM runner
 		expect(getTranslatorJsRunner()).toBeNull();
 		expect(
 			await manager.executeIfAvailable({
@@ -466,7 +466,13 @@ describe("TranslatorManager — on-demand download, opt-in guard, 7-day TTL, cac
 				title: "Zotero",
 				translator: wiki!,
 			}),
-		).toBeNull();
+		).toEqual({
+			ok: true,
+			items: [],
+			detectedType: "encyclopediaArticle",
+			translatorId: "wiki-001",
+			translatorLabel: "Wikipedia",
+		});
 
 		// Global QuickJS-WASM runner hook
 		setTranslatorJsRunner(async ({ translator }) => ({

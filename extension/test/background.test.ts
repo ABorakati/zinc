@@ -726,7 +726,14 @@ describe("background.ts — service worker message routing & storage proxy secur
 			"translatorType": 4,
 			"lastUpdated": "2026-01-01 00:00:00"
 		}
-		function detectWeb() { return "newspaperArticle"; }`;
+		function detectWeb() { return "newspaperArticle"; }
+		function doWeb(doc, url) {
+			var item = new Zotero.Item("newspaperArticle");
+			item.title = ZU.trimInternal(doc.querySelector("h1").textContent);
+			item.creators.push(ZU.cleanAuthor("Jane Reporter", "author"));
+			item.url = url;
+			item.complete();
+		}`;
 
 		const requestedUrls: string[] = [];
 		globalThis.fetch = (async (input: string | URL | Request) => {
@@ -775,7 +782,7 @@ describe("background.ts — service worker message routing & storage proxy secur
 			page: {
 				url: "https://www.bbc.co.uk/news/articles/c12345",
 				title: "BBC Sparse Story",
-				html: "<html><body><h1>BBC Sparse Story</h1></body></html>",
+				html: "<html><body><h1>BBC Enriched Headline</h1></body></html>",
 				isPdf: false,
 			},
 		};
@@ -787,12 +794,44 @@ describe("background.ts — service worker message routing & storage proxy secur
 		expect((optOutSave.response as { matchedTranslator?: unknown }).matchedTranslator).toBeUndefined();
 		expect(requestedUrls.some((u) => u.includes("github"))).toBe(false);
 
-		// 2. Opt-in autoDownloadTranslators=true -> fetches tree & BBC News.js on demand
+		// 2. Opt-in autoDownloadTranslators=true -> fetches BBC News.js and executes it in QuickJS-WASM
 		await saveSettings({ autoDownloadTranslators: true });
 		const optInSave = await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 99 });
 		expect(optInSave.response).toMatchObject({
 			ok: true,
 			key: "WEBPAGE1",
+			title: "BBC Enriched Headline",
+			itemType: "newspaperArticle",
+			matchedTranslator: {
+				id: "bbc-news-id",
+				label: "BBC News",
+				cached: true,
+				executed: true,
+				targetRuntime: "wasm",
+				detectedType: "newspaperArticle",
+				extractedItem: {
+					itemType: "newspaperArticle",
+					title: "BBC Enriched Headline",
+					creators: [{ firstName: "Jane", lastName: "Reporter", creatorType: "author" }],
+				},
+			},
+		});
+		expect(mock.storageData[STORAGE_KEY_TRANSLATOR_CACHE]).toBeTruthy();
+		expect(
+			mock.tabMessages.some(
+				(m) =>
+					(m.message as { status?: string; detail?: string }).status === "success" &&
+					String((m.message as { detail?: string }).detail).includes("Translator: BBC News"),
+			),
+		).toBe(true);
+
+		// 3. Failed sandbox execution degrades cleanly to cached-translator fallback without failing save
+		setTranslatorJsRunner(async () => ({ ok: false, error: "sandbox timeout" }));
+		const fallbackSave = await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 99 });
+		expect(fallbackSave.response).toMatchObject({
+			ok: true,
+			key: "WEBPAGE1",
+			title: "BBC Sparse Story",
 			matchedTranslator: {
 				id: "bbc-news-id",
 				label: "BBC News",
@@ -801,7 +840,6 @@ describe("background.ts — service worker message routing & storage proxy secur
 				targetRuntime: "desktop",
 			},
 		});
-		expect(mock.storageData[STORAGE_KEY_TRANSLATOR_CACHE]).toBeTruthy();
 		expect(
 			mock.tabMessages.some(
 				(m) =>
@@ -810,16 +848,18 @@ describe("background.ts — service worker message routing & storage proxy secur
 			),
 		).toBe(true);
 
-		// 3. Pluggable QuickJS-WASM hook runs when registered
+		// 4. Pluggable runner override still works when explicitly registered
 		let runnerCalledWith = "";
 		setTranslatorJsRunner(async ({ translator }) => {
 			runnerCalledWith = translator.header.label;
-			return { ok: true, items: [{ itemType: "newspaperArticle" }] };
+			return { ok: true, items: [{ itemType: "newspaperArticle", title: "Override Title" }] };
 		});
 		const hookSave = await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 99 });
 		expect(runnerCalledWith).toBe("BBC News");
 		expect(hookSave.response).toMatchObject({
 			ok: true,
+			title: "Override Title",
+			itemType: "newspaperArticle",
 			matchedTranslator: {
 				id: "bbc-news-id",
 				label: "BBC News",

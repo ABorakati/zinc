@@ -9,5 +9,9 @@
 		"build": "bun build.ts",
 		"test": "bun test",
 		"typecheck": "bun check"
+	},
+	"dependencies": {
+		"@jitl/quickjs-wasmfile-release-sync": "^0.32.0",
+		"quickjs-emscripten-core": "^0.32.0"
 	}
 }

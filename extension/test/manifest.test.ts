@@ -279,6 +279,26 @@ describe("build.ts — version stamping and ZIP packaging helpers", () => {
 				"zinc-connector@zinc.app",
 			);
 			expect(existsSync(join(firefoxDir, "background.js"))).toBe(true);
+
+			// QuickJS WASM binary is staged into both Chrome and Firefox MV3 bundles (not --reader-only)
+			for (const dir of [chromeDir, firefoxDir]) {
+				const wasmPath = join(dir, "wasm", "quickjs.wasm");
+				expect(existsSync(wasmPath)).toBe(true);
+				const wasmBytes = readFileSync(wasmPath);
+				expect(Array.from(wasmBytes.subarray(0, 4))).toEqual([0x00, 0x61, 0x73, 0x6d]);
+				const bgSource = readFileSync(join(dir, "background.js"), "utf8");
+				expect(bgSource).not.toMatch(/\beval\s*\(/);
+				expect(bgSource).not.toMatch(/\bnew\s+Function\s*\(/);
+			}
+
+			const readerOnlyDir = join(tmpRoot, "reader-only");
+			await buildExtension({
+				outDir: readerOnlyDir,
+				readerOnly: true,
+				minify: false,
+			});
+			expect(existsSync(join(readerOnlyDir, "reader", "reader.js"))).toBe(true);
+			expect(existsSync(join(readerOnlyDir, "wasm", "quickjs.wasm"))).toBe(false);
 		} finally {
 			rmSync(tmpRoot, { recursive: true, force: true });
 		}
