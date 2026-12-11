@@ -544,14 +544,23 @@ pub fn complete_push(
 ) -> CoreResult<Completion> {
     let mut failed_keys: HashMap<String, String> = HashMap::new();
     let mut path_by_key: HashMap<String, String> = HashMap::new();
+    // The dateModified Zotero now holds for each written object. It can differ from the one Zinc sent:
+    // when the two are equal to the second, the writer stamps the current time instead.
+    let mut written_dm: HashMap<String, String> = HashMap::new();
     for r in results {
         if !r.ok {
             failed_keys.insert(
                 r.key.clone(),
                 r.error.clone().unwrap_or_else(|| "write failed".to_owned()),
             );
-        } else if let Some(p) = &r.path {
+            continue;
+        }
+        if let Some(p) = &r.path {
             path_by_key.insert(r.key.clone(), p.clone());
+        }
+        if let Some(dm) = &r.date_modified {
+            // the last write of a key (e.g. a trash after its upsert) is what Zotero holds
+            written_dm.insert(r.key.clone(), dm.clone());
         }
     }
 
@@ -609,7 +618,10 @@ pub fn complete_push(
                     ],
                 )?;
                 let id = (g.entity_type, g.key.clone());
-                if let Some(dm) = plan.base.get(&id) {
+                if let Some(planned) = plan.base.get(&id) {
+                    // The baseline must be what Zotero holds; otherwise the next write of this object
+                    // sees a "newer" Zotero copy and is refused as changed in Zotero, every time.
+                    let dm = written_dm.get(&g.key).unwrap_or(planned);
                     db.execute(
                         "INSERT OR REPLACE INTO sync_base(type, key, date_modified) VALUES(?, ?, ?)",
                         &[
@@ -1056,6 +1068,26 @@ mod tests {
         let plan = build(&db, &z, 1);
         assert_eq!(write_of(&plan, "PAPER001", WriteOp::Upsert).baseline.as_deref(), Some(T1));
         assert_eq!(plan.base.get(&(EntityType::Item, "PAPER001".to_owned())).map(String::as_str), Some(T2));
+    }
+
+    #[test]
+    fn completion_records_the_date_zotero_actually_holds() {
+        // Zotero's writer stamps its own time when the sent dateModified equals the one it has (to the
+        // second). The baseline must follow Zotero, or every later write of the item is refused as
+        // "changed in Zotero since the last sync".
+        let db = library();
+        let z = Zdir::new();
+        article(&db, "PAPER001", "Edited here");
+        let plan = build(&db, &z, 1);
+        let mut written = ok_result("PAPER001", None);
+        written.date_modified = Some(T2.to_owned());
+        complete_push(&db, &plan, &[written], None).unwrap();
+        assert_eq!(text(&db, "SELECT date_modified FROM sync_base WHERE key = 'PAPER001'").as_deref(), Some(T2));
+
+        // the next edit's write carries that date as its baseline
+        db.execute("UPDATE items SET title = 'Edited again' WHERE key = 'PAPER001'", &[]).unwrap();
+        let plan = build(&db, &z, 1);
+        assert_eq!(write_of(&plan, "PAPER001", WriteOp::Upsert).baseline.as_deref(), Some(T2));
     }
 
     #[test]
