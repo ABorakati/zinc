@@ -67,7 +67,7 @@ jobs:
       - name: Fuzz Rust suite
         env:
           ZN_FUZZ_RUNS: ${{ inputs.runs || '5000' }}
-          ZN_FUZZ_SEED: ${{ inputs.seed }}
+          ZN_FUZZ_SEED: ${{ inputs.seed || 'random' }}
         run: |
           set -o pipefail
           cargo test --manifest-path gpui-rs/Cargo.toml --target-dir gpui-rs/target -p zn-ui-tests --test fuzz_rust -- --nocapture 2>&1 | tee "$RUNNER_TEMP/fuzz-rust.log"
