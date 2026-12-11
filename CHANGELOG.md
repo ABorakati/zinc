@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Fixed
+- **Restart to Update on macOS:** a Zinc.app installed from the `.pkg` now asks for an administrator password once and updates, instead of starting the old version again with no message.
+
 ## [0.4.11] - 2026-12-11
 
 ### Changed

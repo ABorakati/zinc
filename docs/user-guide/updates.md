@@ -32,6 +32,7 @@ How the update is installed:
 - **Windows**: the installer runs silently, in place.
 - **Linux**: the new AppImage is downloaded into the same folder as the one you run, as a hidden `.zinc-update-<version>.AppImage.download` file. When Zinc quits it takes the place of the old file, under the old file's name. So Zinc must be started from its AppImage, and you must be able to write to that folder.
 - **macOS**: the new Zinc.app is downloaded and unpacked into a hidden `.zinc-update` folder next to Zinc.app. When Zinc quits, a small helper swaps the two apps and removes the folder. So Zinc must be in a folder you can write to, such as Applications, and not opened from the disk image.
+- **macOS, installed from `Zinc-osx-arm64-Setup.pkg`**: the installer puts Zinc.app in Applications as the system's, not yours, so the first **Restart to Update** asks for an administrator password. The updated Zinc.app is then yours, and later updates don't ask.
 
 If Zinc cannot replace itself (it is not running from an AppImage, or the folder is read-only), it still tells you about the new version, says why it cannot install it, and you install it by hand.
 

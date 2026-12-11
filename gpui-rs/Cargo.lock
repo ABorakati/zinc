@@ -11487,6 +11487,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
+ "libc",
  "log",
  "serde",
  "serde_json",

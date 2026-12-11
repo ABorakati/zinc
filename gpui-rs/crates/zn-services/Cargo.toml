@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 # Velopack desktop auto-updater backend (trial; off by default).
-velopack = ["dep:velopack"]
+velopack = ["dep:velopack", "dep:libc"]
 
 [dependencies]
 anyhow.workspace = true
@@ -36,6 +36,10 @@ ureq.workspace = true
 # The library API routes (items, collections, searches, maintenance, ...) of the browser host.
 zn-connector-host.workspace = true
 velopack = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Asks whether this user may replace Zinc.app before a silent Velopack update.
+libc = { version = "0.2", optional = true }
 
 # Starts the app's local server and a separate browser-connector host process on one library.
 # Own `main` (no libtest harness): the test binary re-runs itself as the host process.

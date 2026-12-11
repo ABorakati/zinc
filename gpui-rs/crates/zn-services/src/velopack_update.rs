@@ -13,7 +13,7 @@
 //! - [`check_for_update`] caches the returned [`velopack::UpdateInfo`] so [`download_update`]
 //!   and [`wait_exit_then_apply_updates`] reuse it without leaking Velopack types into UI crates.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
 
 use crate::updater::{
@@ -225,6 +225,47 @@ pub fn download_update(on_progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf,
     })
 }
 
+/// Whether Velopack's updater may run silently, with no window of its own.
+///
+/// Silent mode also forbids the updater from asking for an administrator password. On macOS
+/// the `.pkg` installer puts `Zinc.app` in `/Applications` owned by the system, so the updater
+/// cannot replace it as the signed-in user: a silent update fails after Zinc has quit, and the
+/// old version starts again without a word. When this copy cannot be replaced without that
+/// password, the updater runs normally instead, so macOS asks for it. The new copy then belongs
+/// to the user, so later updates are silent again. Elsewhere, and when the install location is
+/// unknown, updates stay silent.
+fn apply_silently(install_root: Option<&Path>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        install_root.is_none_or(can_replace_bundle)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = install_root;
+        true
+    }
+}
+
+/// `UpdateMac` swaps the whole `Zinc.app` folder for the new one. Moving a folder needs write
+/// access to the folder itself (its `..` entry changes) and to the folder it sits in.
+#[cfg(target_os = "macos")]
+fn can_replace_bundle(bundle: &Path) -> bool {
+    bundle.parent().is_some_and(is_writable) && is_writable(bundle)
+}
+
+/// Whether the signed-in user may write to `path` (owner, group and access lists included).
+#[cfg(target_os = "macos")]
+fn is_writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a NUL-terminated string that outlives the call, and `access` only
+    // reads it.
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
+}
+
 /// Spawn Velopack's platform updater (`Update.exe` on Windows, `UpdateMac` on macOS,
 /// `UpdateNix` on Linux) so it waits for Zinc to exit cleanly, swaps the installed app
 /// with zero progress dialog or installer window, and relaunches Zinc.
@@ -234,7 +275,9 @@ pub fn download_update(on_progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf,
 /// progress dialog on Windows, and calls `process::exit(0)` without letting GPUI run quit
 /// hooks). On Windows, requires a per-user install (`%LOCALAPPDATA%\Zinc`, never `Program Files`,
 /// where UAC elevation would break silence); `Update.exe` automatically stops any other
-/// processes running from the install root (including `--mcp-stdio` servers).
+/// processes running from the install root (including `--mcp-stdio` servers). The one
+/// exception is a macOS `Zinc.app` the user cannot replace ([`apply_silently`]): there the
+/// updater asks for an administrator password rather than failing unseen.
 ///
 /// The caller must trigger a clean GPUI quit (`cx.quit()`, which flushes pending note edits
 /// and window state) immediately upon `Ok(())`.
@@ -250,11 +293,24 @@ pub fn wait_exit_then_apply_updates() -> Result<(), UpdateError> {
             )
         })?;
 
+    let install_root = velopack::locator::auto_locate_app_manifest(
+        velopack::locator::LocationContext::FromCurrentExe,
+    )
+    .ok()
+    .map(|locator| locator.get_root_dir());
+    let silent = apply_silently(install_root.as_deref());
+    if !silent {
+        log::info!(
+            "zn-services: {install_root:?} cannot be replaced by this user; the updater will \
+             ask for an administrator password"
+        );
+    }
+
     let um = open_manager(&staged.source)?;
     um.wait_exit_then_apply_updates(
         &staged.info,
-        true, /* silent: no native progress window */
-        true, /* restart: relaunch Zinc after swap */
+        silent, /* no native progress window, unless a password is needed */
+        true,   /* restart: relaunch Zinc after swap */
         Vec::<String>::new(),
     )
     .map_err(|e| UpdateError::Installer(format!("Velopack apply failed: {e}")))
@@ -307,6 +363,45 @@ mod tests {
             Some(DEFAULT_VELOPACK_SOURCE.to_owned())
         );
         assert_eq!(resolve_source(None, None, false, false), None);
+    }
+
+    #[test]
+    fn unknown_install_location_keeps_updates_silent() {
+        assert!(apply_silently(None));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn windows_and_linux_updates_stay_silent() {
+        assert!(apply_silently(Some(Path::new("/nonexistent/Zinc"))));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_bundle_the_user_cannot_replace_asks_for_a_password() {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("zn-velopack-silent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bundle = dir.join("Zinc.app");
+        fs::create_dir_all(&bundle).expect("temp bundle");
+        let user_owned = apply_silently(Some(&bundle));
+
+        // As the `.pkg` installer leaves it: the user cannot write to `Zinc.app`.
+        fs::set_permissions(&bundle, Permissions::from_mode(0o555)).expect("lock bundle");
+        let locked_bundle = apply_silently(Some(&bundle));
+        fs::set_permissions(&bundle, Permissions::from_mode(0o755)).expect("unlock bundle");
+
+        // Nor to the folder `Zinc.app` sits in.
+        fs::set_permissions(&dir, Permissions::from_mode(0o555)).expect("lock folder");
+        let locked_folder = apply_silently(Some(&bundle));
+        fs::set_permissions(&dir, Permissions::from_mode(0o755)).expect("unlock folder");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(user_owned, "a bundle the user can replace updates silently");
+        assert!(!locked_bundle, "a bundle the user cannot write asks for a password");
+        assert!(!locked_folder, "a bundle in a folder the user cannot write asks for a password");
     }
 
     #[test]
