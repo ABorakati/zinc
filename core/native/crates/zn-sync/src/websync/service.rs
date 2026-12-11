@@ -717,10 +717,13 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
             let base = get_file_base(ctx.db, &a.key)?;
             let mtime = file_mtime_ms(path).unwrap_or(0);
             let size = ctx.fs.file_size(path).unwrap_or(0);
+            // The cached (size, mtime) only vouches for the file when the remote is also unchanged:
+            // a same-size edit inside one mtime tick must never let a remote copy replace it.
             let local = if let Some(ref b) = base
                 && mtime > 0
                 && b.mtime == mtime
                 && b.size == size
+                && remote == b.md5
             {
                 b.md5.clone()
             } else {
@@ -2811,6 +2814,82 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains(OPAQUE_REDIRECT_MESSAGE));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remote_update_never_overwrites_same_size_same_mtime_local_edit() {
+        let tmp = std::env::temp_dir().join(format!("zn-websync-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("storage/ATT00001")).unwrap();
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let ks = Arc::new(MemoryKeyStore::new(None));
+        let http = FullMockHttp::new();
+        let svc = WebSyncService::new(
+            &db,
+            WebSyncOptions {
+                key_store: Some(ks),
+                data_dir: Some(tmp.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        let attachment = |md5: &str| {
+            let mut af = Map::new();
+            af.insert("itemType".into(), json!("attachment"));
+            af.insert("parentItem".into(), json!("PARENT01"));
+            af.insert("linkMode".into(), json!("imported_file"));
+            af.insert("contentType".into(), json!("text/plain"));
+            af.insert("filename".into(), json!("one.txt"));
+            af.insert("md5".into(), json!(md5));
+            af
+        };
+
+        let synced = b"aaaa";
+        {
+            let mut st = http.state.lock().unwrap();
+            let mut pf = Map::new();
+            pf.insert("title".into(), json!("P"));
+            st.put_user("item", "PARENT01", pf);
+            st.put_user("item", "ATT00001", attachment(&md5_bytes(synced)));
+            st.files.insert("ATT00001".into(), synced.to_vec());
+        }
+        let file = tmp.join("storage/ATT00001/one.txt");
+        std::fs::write(&file, synced).unwrap();
+
+        svc.set_key(&db, &http, "k").unwrap();
+        svc.set_options(&db, None, Some(FilesMode::Sync)).unwrap();
+        svc.sync_now(&db, &NativeFs, &http).unwrap();
+        assert_eq!(svc.status(&db).unwrap().conflicts, 0);
+
+        // Edit locally with the same length and put the old mtime back, so the cached
+        // (size, mtime) still describes the file Zinc last synced.
+        let synced_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, b"bbbb").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(synced_mtime)
+            .unwrap();
+
+        let srv = b"server edit";
+        {
+            let mut st = http.state.lock().unwrap();
+            st.put_user("item", "ATT00001", attachment(&md5_bytes(srv)));
+            st.files.insert("ATT00001".into(), srv.to_vec());
+        }
+        svc.sync_now(&db, &NativeFs, &http).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bbbb");
+        let copies: Vec<_> = std::fs::read_dir(tmp.join("storage/ATT00001"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".conflict-"))
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read_to_string(copies[0].path()).unwrap(), "server edit");
+        assert_eq!(svc.status(&db).unwrap().conflicts, 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

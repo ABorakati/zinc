@@ -295,9 +295,6 @@ pub fn normalize_title(raw: &str) -> String {
 }
 
 fn extract_doi_from_extra(extra: &str) -> Option<&str> {
-    if !extra.contains("DOI") {
-        return None;
-    }
     for line in extra.split('\n') {
         let trimmed = line.trim_start();
         if trimmed.len() >= 4 && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"doi:") {
@@ -2560,6 +2557,57 @@ mod tests {
         let after = detect_duplicates(&db, DetectOptions::default()).unwrap();
         assert_eq!(after.total, 1);
         assert_eq!(after.sets[0].keys, vec!["OLDER001", "NEWER001"]);
+    }
+
+    #[test]
+    fn extra_doi_label_matches_in_any_letter_case() {
+        let expected = Some("10.1234/abc".to_owned());
+        for label in ["DOI:", "doi:", "Doi:", "dOi:"] {
+            let extra = format!("PMID: 1\n{label} 10.1234/ABC");
+            assert_eq!(normalize_doi(None, Some(&extra)), expected, "label {label}");
+        }
+        assert_eq!(normalize_doi(None, Some("note: no identifier")), None);
+    }
+
+    #[test]
+    fn lowercase_extra_doi_label_detects_duplicate_of_uppercase_label() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, item_type, title, extra) in [
+            (
+                "LOWER001",
+                "journalArticle",
+                "Highly accurate protein structure prediction with AlphaFold",
+                "doi:10.1234/abc",
+            ),
+            (
+                "UPPER001",
+                "preprint",
+                "Highly accurate protein structure prediction with AlphaFold: preprint",
+                "DOI: 10.1234/abc",
+            ),
+            (
+                "MIXED001",
+                "conferencePaper",
+                "Highly Accurate Protein Structure Prediction with AlphaFold",
+                "Doi: 10.1234/ABC",
+            ),
+        ] {
+            insert_item(
+                &db,
+                json!({
+                    "key": key,
+                    "itemType": item_type,
+                    "title": title,
+                    "extra": extra,
+                }),
+                None,
+                0,
+            );
+        }
+        let res = detect_duplicates(&db, DetectOptions::default()).unwrap();
+        assert_eq!(res.total, 1);
+        assert_eq!(res.sets[0].reason, DuplicateReason::Doi);
+        assert_eq!(res.sets[0].keys.len(), 3);
     }
 
     include!("duplicates_parity_tests.rs");

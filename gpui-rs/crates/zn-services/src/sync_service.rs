@@ -88,6 +88,12 @@ pub struct FullSyncSummary {
     /// Errors that prevented an attachment sync step from completing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_errors: Vec<String>,
+    /// Local metadata writes zotero.org rejected one by one; they stay queued for the next sync.
+    #[serde(default)]
+    pub rejected_writes: usize,
+    /// The first rejection zotero.org reported, when any write was rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_write_error: Option<String>,
     pub conflicts: Vec<SyncConflict>,
     pub library_version: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -440,6 +446,8 @@ pub fn run_full_zotero_sync_with_http(
 
     // 2. Push pending local outbox mutations when the API key allows writing.
     let mut pushed_items = 0usize;
+    let mut rejected_writes = 0usize;
+    let mut first_write_error: Option<String> = None;
     let can_write = status.account.can_write.unwrap_or(false);
     let pending = pending_count(db, USER_LIBRARY).unwrap_or(0);
     if can_write && pending > 0 {
@@ -482,6 +490,8 @@ pub fn run_full_zotero_sync_with_http(
             Err(e) => return Err(anyhow::anyhow!("Zotero Web API push failed: {e}")),
         };
         pushed_items = push_res.pushed;
+        rejected_writes = push_res.failed;
+        first_write_error = push_res.error.clone();
         if push_res.conflicted {
             if let Ok(post_pull) = pull_once(&PullContext {
                 db,
@@ -587,8 +597,21 @@ pub fn run_full_zotero_sync_with_http(
     } else {
         format!(", {} conflict(s)", conflicts.len())
     };
+    let rejected_note = if rejected_writes == 0 {
+        String::new()
+    } else {
+        let detail = first_write_error
+            .clone()
+            .unwrap_or_else(|| format!("{rejected_writes} change(s) not accepted by zotero.org"));
+        format!("; {detail} (kept queued for the next sync)")
+    };
+    let verb = if rejected_writes == 0 {
+        "Synced"
+    } else {
+        "Partially synced"
+    };
     let message = format!(
-        "Synced @{who} (v{library_version}): pulled {pulled_items} item(s), pushed {pushed_items} item(s){file_note}{conflict_note}{webdav_note}"
+        "{verb} @{who} (v{library_version}): pulled {pulled_items} item(s), pushed {pushed_items} item(s){file_note}{conflict_note}{rejected_note}{webdav_note}"
     );
 
     Ok(FullSyncSummary {
@@ -598,6 +621,8 @@ pub fn run_full_zotero_sync_with_http(
         files_uploaded: attachments.counts.uploaded,
         files_failed: attachments.counts.failed,
         attachment_errors: attachments.phase_errors,
+        rejected_writes,
+        first_write_error,
         conflicts,
         library_version,
         message,
@@ -1464,5 +1489,83 @@ mod tests {
                 .message
                 .contains("files ↓0/↑1, 3 attachment file operations failed")
         );
+    }
+
+    #[test]
+    fn full_zotero_sync_reports_rejected_metadata_writes_as_partial_success() {
+        use zn_base::error::CoreResult;
+        use zn_base::traits::HttpResponse;
+
+        struct RejectingHttp;
+
+        impl HttpBackend for RejectingHttp {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                let mut headers = BTreeMap::new();
+                headers.insert("Last-Modified-Version".to_owned(), "10".to_owned());
+                let body = if req.url.ends_with("/keys/current") {
+                    json!({
+                        "userID": 42,
+                        "access": { "user": { "library": true, "write": true, "files": false } }
+                    })
+                } else if req.method == "POST" && req.url.contains("/items") {
+                    // HTTP 200, yet zotero.org refused the one item in the batch.
+                    json!({
+                        "successful": {},
+                        "unchanged": {},
+                        "failed": { "0": { "code": 400, "message": "Invalid value for field 'title'" } }
+                    })
+                } else if req.url.contains("format=versions") {
+                    json!({})
+                } else {
+                    panic!("unexpected request: {} {}", req.method, req.url);
+                };
+                Ok(HttpResponse {
+                    status: 200,
+                    headers,
+                    body: serde_json::to_vec(&body).unwrap(),
+                })
+            }
+        }
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        create_item(
+            &db,
+            json!({ "itemType": "journalArticle", "title": "Refused" })
+                .as_object()
+                .unwrap(),
+            Some(USER_LIBRARY),
+            CreateItemOptions {
+                key: Some("REJECT01".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cfg = ZoteroSyncConfig {
+            api_key: "test-api-key".to_owned(),
+            user_id: "42".to_owned(),
+            username: "ada".to_owned(),
+            ..Default::default()
+        };
+
+        let summary = crate::ServicesManager::new()
+            .sync_zotero_with_http(&db, None, &cfg, &RejectingHttp)
+            .expect("a per-item rejection must not fail the whole sync");
+
+        assert_eq!(summary.pushed_items, 0);
+        assert_eq!(summary.rejected_writes, 1);
+        let first = summary.first_write_error.as_deref().expect("first rejection kept");
+        assert!(first.contains("REJECT01") && first.contains("Invalid value"), "{first}");
+        assert!(summary.message.starts_with("Partially synced"), "{}", summary.message);
+        assert!(summary.message.contains("REJECT01"), "{}", summary.message);
+        assert_eq!(pending_count(&db, USER_LIBRARY).unwrap(), 1, "rejected edit stays queued");
+
+        // Older stored summaries lack the new fields and must still load.
+        let old: FullSyncSummary = serde_json::from_value(json!({
+            "pulledItems": 1, "pushedItems": 2, "filesDownloaded": 0, "filesUploaded": 0,
+            "conflicts": [], "libraryVersion": 3
+        }))
+        .unwrap();
+        assert_eq!(old.rejected_writes, 0);
+        assert_eq!(old.first_write_error, None);
     }
 }

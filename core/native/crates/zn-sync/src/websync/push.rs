@@ -74,8 +74,13 @@ pub struct ZoteroWrite {
     pub baseline: Option<String>,
 }
 
+/// A write completion is identified by entity type and key: collections and items
+/// draw their 8-character keys from separate spaces, so a key alone can collide.
+type WriteId = (EntityType, String);
+
 #[derive(Debug, Clone)]
 pub struct ZoteroWriteResult {
+    pub entity_type: EntityType,
     pub key: String,
     pub ok: bool,
     pub error: Option<String>,
@@ -589,30 +594,32 @@ pub fn complete_push(
     results: &[ZoteroWriteResult],
     own_storage_dir: Option<&str>,
 ) -> CoreResult<PushCompletion> {
-    let mut failed_keys: HashMap<&str, String> = HashMap::new();
-    let mut path_by_key: HashMap<&str, &str> = HashMap::new();
+    // Collections and items share the 8-character key space, so a completion is
+    // identified by `(entity_type, key)`, never by key alone.
+    let mut failed_keys: HashMap<(EntityType, &str), String> = HashMap::new();
+    let mut path_by_key: HashMap<(EntityType, &str), &str> = HashMap::new();
     for r in results {
         if !r.ok {
             failed_keys.insert(
-                r.key.as_str(),
+                (r.entity_type, r.key.as_str()),
                 r.error
                     .clone()
                     .unwrap_or_else(|| "write failed".to_owned()),
             );
-        } else if let Some(ref p) = r.path {
-            path_by_key.insert(r.key.as_str(), p.as_str());
+        } else if let Some(p) = &r.path {
+            path_by_key.insert((r.entity_type, r.key.as_str()), p.as_str());
         }
     }
 
     let mut out = PushCompletion::default();
-    let mut handoffs: Vec<(String, String)> = Vec::new();
+    let mut handoffs: Vec<(EntityType, String, String)> = Vec::new();
 
     db.begin_transaction()?;
     let tx_res: CoreResult<()> = (|| {
         db.execute("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')", &[])?;
         let inner: CoreResult<()> = (|| {
             for g in &plan.groups {
-                if let Some(err) = failed_keys.get(g.key.as_str()) {
+                if let Some(err) = failed_keys.get(&(g.entity_type, g.key.as_str())) {
                     out.failed.push(PushFailedEntry {
                         key: g.key.clone(),
                         error: err.clone(),
@@ -681,9 +688,10 @@ pub fn complete_push(
                         ],
                     )?;
                 }
-                if let (Some(&new_path), Some(old_path)) =
-                    (path_by_key.get(g.key.as_str()), plan.files.get(&g.key))
-                {
+                if let (Some(&new_path), Some(old_path)) = (
+                    path_by_key.get(&(g.entity_type, g.key.as_str())),
+                    plan.files.get(&g.key),
+                ) {
                     db.execute(
                         "UPDATE attachments SET path = ? WHERE item_key = ?",
                         &[
@@ -691,7 +699,7 @@ pub fn complete_push(
                             SqlValue::Text(g.key.clone()),
                         ],
                     )?;
-                    handoffs.push((g.key.clone(), old_path.clone()));
+                    handoffs.push((g.entity_type, g.key.clone(), old_path.clone()));
                 }
                 out.done += 1;
             }
@@ -720,8 +728,8 @@ pub fn complete_push(
     }
 
     if let Some(own) = own_storage_dir {
-        for (key, old_path) in handoffs {
-            let Some(&new_path) = path_by_key.get(key.as_str()) else {
+        for (entity_type, key, old_path) in handoffs {
+            let Some(&new_path) = path_by_key.get(&(entity_type, key.as_str())) else {
                 continue;
             };
             if new_path == old_path || !is_inside(&old_path, own) {
@@ -795,13 +803,13 @@ fn payload_for(w: &ZoteroWrite, versions: &HashMap<String, i64>) -> Payload {
     }
 }
 
-fn sub_plan(plan: &PushPlan, keys: &HashSet<&str>) -> PushPlan {
+fn sub_plan(plan: &PushPlan, ids: &HashSet<(EntityType, &str)>) -> PushPlan {
     PushPlan {
         writes: Vec::new(),
         groups: plan
             .groups
             .iter()
-            .filter(|g| keys.contains(g.key.as_str()))
+            .filter(|g| ids.contains(&(g.entity_type, g.key.as_str())))
             .cloned()
             .collect(),
         dropped: Vec::new(),
@@ -908,8 +916,8 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
 
     let mut coll_up: Vec<Payload> = Vec::new();
     let mut item_up: Vec<Payload> = Vec::new();
-    let mut item_del: Vec<String> = Vec::new();
-    let mut coll_del: Vec<String> = Vec::new();
+    let mut item_del: Vec<WriteId> = Vec::new();
+    let mut coll_del: Vec<WriteId> = Vec::new();
 
     for w in &plan.writes {
         match w.op {
@@ -919,8 +927,10 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
                 EntityType::Item => item_up.push(payload_for(w, &item_versions)),
             },
             WriteOp::Erase => match w.entity_type {
-                EntityType::Collection => coll_del.push(w.key.clone()),
-                EntityType::Item | EntityType::Annotation => item_del.push(w.key.clone()),
+                EntityType::Collection => coll_del.push((w.entity_type, w.key.clone())),
+                EntityType::Item | EntityType::Annotation => {
+                    item_del.push((w.entity_type, w.key.clone()));
+                }
             },
             WriteOp::Trash | WriteOp::Restore => {}
         }
@@ -933,19 +943,22 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
     let mut v = web_versions(db, ref_lib.id)?.write;
     let u = &ref_lib.prefix;
 
-    let mut finish = |keys: &[String], failed: &HashMap<String, String>| -> CoreResult<()> {
-        let key_set: HashSet<&str> = keys.iter().map(String::as_str).collect();
-        let results: Vec<ZoteroWriteResult> = keys
+    let mut finish = |ids: &[WriteId], failed: &HashMap<WriteId, String>| -> CoreResult<()> {
+        let id_set: HashSet<(EntityType, &str)> =
+            ids.iter().map(|(ty, k)| (*ty, k.as_str())).collect();
+        let results: Vec<ZoteroWriteResult> = ids
             .iter()
-            .map(|k| match failed.get(k) {
+            .map(|id| match failed.get(id) {
                 Some(err) => ZoteroWriteResult {
-                    key: k.clone(),
+                    entity_type: id.0,
+                    key: id.1.clone(),
                     ok: false,
                     error: Some(err.clone()),
                     path: None,
                 },
                 None => ZoteroWriteResult {
-                    key: k.clone(),
+                    entity_type: id.0,
+                    key: id.1.clone(),
                     ok: true,
                     error: None,
                     path: None,
@@ -955,7 +968,7 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
         let done = complete_push(
             db,
             ctx.fs,
-            &sub_plan(&plan, &key_set),
+            &sub_plan(&plan, &id_set),
             &results,
             ctx.own_storage_dir,
         )?;
@@ -1001,7 +1014,7 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
             set_web_versions(db, ref_lib.id, None, Some(v))?;
 
             let parsed: WriteResponseBody = serde_json::from_slice(&res.body)?;
-            let mut failed_map: HashMap<String, String> = HashMap::new();
+            let mut failed_map: HashMap<WriteId, String> = HashMap::new();
             let mut seen: Vec<VersionRecord> = Vec::new();
             let mut item_v: HashMap<String, i64> = HashMap::new();
             let mut coll_v: HashMap<String, i64> = HashMap::new();
@@ -1036,13 +1049,16 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
                             Some(code) => format!("write failed ({code})"),
                             None => "write failed".to_owned(),
                         });
-                    failed_map.insert(p.key.clone(), msg);
+                    failed_map.insert((p.entity_type, p.key.clone()), msg);
                 }
             }
             record_versions(db, &seen)?;
             set_server_versions(db, &item_v, &coll_v)?;
-            let batch_keys: Vec<String> = batch.iter().map(|p| p.key.clone()).collect();
-            finish(&batch_keys, &failed_map)?;
+            let batch_ids: Vec<WriteId> = batch
+                .iter()
+                .map(|p| (p.entity_type, p.key.clone()))
+                .collect();
+            finish(&batch_ids, &failed_map)?;
         }
     }
 
@@ -1054,7 +1070,8 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
             } else {
                 "collectionKey"
             };
-            query.insert(qkey.to_owned(), batch.join(","));
+            let batch_keys: Vec<&str> = batch.iter().map(|(_, k)| k.as_str()).collect();
+            query.insert(qkey.to_owned(), batch_keys.join(","));
             let mut headers = BTreeMap::new();
             headers.insert("If-Unmodified-Since-Version".to_owned(), v.to_string());
 
@@ -1076,14 +1093,14 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
 
             let mut forget = Vec::new();
             if kind == "collections" {
-                for key in batch {
+                for (_, key) in batch {
                     forget.push(KeyRecord {
                         entity_type: EntityType::Collection,
                         key: key.clone(),
                     });
                 }
             } else {
-                for key in batch {
+                for (_, key) in batch {
                     forget.push(KeyRecord {
                         entity_type: EntityType::Item,
                         key: key.clone(),
@@ -1095,8 +1112,7 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
                 }
             }
             forget_versions(db, &forget)?;
-            let batch_keys: Vec<String> = batch.to_vec();
-            finish(&batch_keys, &HashMap::new())?;
+            finish(batch, &HashMap::new())?;
         }
     }
 
@@ -1240,5 +1256,87 @@ mod tests {
         };
         let err = push_once(&ctx).unwrap_err();
         assert!(is_precondition_failed(&err));
+    }
+
+    #[test]
+    fn collection_upload_does_not_clear_pending_item_sharing_its_key() {
+        use zn_db::db::collections::CreateCollectionOptions;
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        set_web_versions(&db, 1, Some(1), Some(1)).unwrap();
+
+        create_collection(
+            &db,
+            "Shared",
+            None,
+            None,
+            CreateCollectionOptions {
+                key: Some("SAMEKEY1".into()),
+            },
+        )
+        .unwrap();
+        let mut m = Map::new();
+        m.insert("itemType".into(), json!("journalArticle"));
+        m.insert("title".into(), json!("Same key"));
+        create_item(
+            &db,
+            &m,
+            None,
+            CreateItemOptions {
+                key: Some("SAMEKEY1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pending_count(&db, 1).unwrap(), 2);
+
+        let client = ZoteroWebClient::new(ClientOptions::with_key_getter(Arc::new(|| {
+            Ok(Some("k".into()))
+        })));
+        let http = TestHttp {
+            handler: Box::new(|req| {
+                let kind = req.url.split('/').next_back().unwrap().to_owned();
+                let body = if kind == "collections" {
+                    json!({
+                        "successful": {"0": {"key": "SAMEKEY1", "version": 2, "data": {"version": 2}}},
+                        "unchanged": {},
+                        "failed": {}
+                    })
+                } else {
+                    json!({
+                        "successful": {},
+                        "unchanged": {},
+                        "failed": {"0": {"code": 400, "message": "rejected"}}
+                    })
+                };
+                let mut headers = BTreeMap::new();
+                headers.insert("Last-Modified-Version".into(), "2".to_owned());
+                HttpResponse {
+                    status: 200,
+                    headers,
+                    body: serde_json::to_vec(&body).unwrap(),
+                }
+            }),
+        };
+        let ctx = PushContext {
+            db: &db,
+            fs: &NativeFs,
+            http: &http,
+            client: &client,
+            user_id: 42,
+            ref_lib: None,
+            data_dir: "/tmp",
+            own_storage_dir: None,
+            files_config: None,
+            zotero_base: None,
+            now_iso: Some("2026-06-01T00:00:00Z"),
+        };
+
+        let res = push_once(&ctx).unwrap();
+        assert_eq!(res.pushed, 1);
+        assert_eq!(res.failed, 1);
+        let groups = read_groups(&db, 1).unwrap();
+        assert_eq!(groups.len(), 1, "only the rejected item stays queued: {groups:?}");
+        assert_eq!(groups[0].entity_type, EntityType::Item);
+        assert_eq!(groups[0].key, "SAMEKEY1");
     }
 }

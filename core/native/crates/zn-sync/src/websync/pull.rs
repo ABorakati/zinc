@@ -283,26 +283,35 @@ struct ApplyCtx<'a> {
     batch_items: HashSet<String>,
     batch_collections: HashSet<String>,
     batch_parent: HashMap<String, Option<String>>,
+    /// Upserts that were not applied because a prerequisite is missing or the write was
+    /// rolled back. They stay on the retry queue and their versions are not recorded.
+    deferred: HashSet<(EntityType, String)>,
 }
 
-fn safely<F>(c: &mut ApplyCtx<'_>, f: F)
+fn safely<F>(c: &mut ApplyCtx<'_>, id: Option<(EntityType, &str)>, f: F)
 where
     F: FnOnce(&mut ApplyCtx<'_>) -> CoreResult<()>,
 {
-    if c.db.execute_batch("SAVEPOINT ws_apply_sp").is_err() {
+    let defer = |c: &mut ApplyCtx<'_>| {
         c.report.skipped += 1;
+        if let Some((entity_type, key)) = id {
+            c.deferred.insert((entity_type, key.to_owned()));
+        }
+    };
+    if c.db.execute_batch("SAVEPOINT ws_apply_sp").is_err() {
+        defer(c);
         return;
     }
     match f(c) {
         Ok(()) => {
             if c.db.execute_batch("RELEASE SAVEPOINT ws_apply_sp").is_err() {
                 let _ = c.db.execute_batch("ROLLBACK TO SAVEPOINT ws_apply_sp; RELEASE SAVEPOINT ws_apply_sp");
-                c.report.skipped += 1;
+                defer(c);
             }
         }
         Err(_) => {
             let _ = c.db.execute_batch("ROLLBACK TO SAVEPOINT ws_apply_sp; RELEASE SAVEPOINT ws_apply_sp");
-            c.report.skipped += 1;
+            defer(c);
         }
     }
 }
@@ -716,6 +725,7 @@ fn upsert_item(
             )?;
             if rows.is_empty() {
                 c.report.skipped += 1;
+                c.deferred.insert((EntityType::Item, key.to_owned()));
                 return Ok(());
             }
         }
@@ -963,6 +973,7 @@ fn upsert_annotation(
             .is_empty()
     {
         c.report.skipped += 1;
+        c.deferred.insert((EntityType::Annotation, key.to_owned()));
         return Ok(());
     }
     if !c
@@ -1285,6 +1296,7 @@ pub fn apply_changes(
         batch_items,
         batch_collections,
         batch_parent,
+        deferred: HashSet::new(),
     };
 
     db.begin_transaction()?;
@@ -1294,13 +1306,15 @@ pub fn apply_changes(
         let inner_res: CoreResult<()> = (|| {
             for u in &upserts {
                 if u.entity_type == EntityType::Collection {
-                    safely(&mut c, |ctx| upsert_collection(ctx, &u.key, &u.data, &u.date_modified));
+                    let id = Some((u.entity_type, u.key.as_str()));
+                    safely(&mut c, id, |ctx| upsert_collection(ctx, &u.key, &u.data, &u.date_modified));
                 }
             }
             break_collection_loops(&mut c)?;
             for u in &upserts {
                 if u.entity_type == EntityType::Item {
-                    safely(&mut c, |ctx| upsert_item(ctx, &u.key, &u.data, &u.date_modified));
+                    let id = Some((u.entity_type, u.key.as_str()));
+                    safely(&mut c, id, |ctx| upsert_item(ctx, &u.key, &u.data, &u.date_modified));
                 }
             }
             db.execute(
@@ -1315,22 +1329,23 @@ pub fn apply_changes(
             )?;
             for u in &upserts {
                 if u.entity_type == EntityType::Annotation {
-                    safely(&mut c, |ctx| upsert_annotation(ctx, &u.key, &u.data, &u.date_modified));
+                    let id = Some((u.entity_type, u.key.as_str()));
+                    safely(&mut c, id, |ctx| upsert_annotation(ctx, &u.key, &u.data, &u.date_modified));
                 }
             }
             for d in &deletes {
                 if d.entity_type == EntityType::Annotation {
-                    safely(&mut c, |ctx| delete_remote(ctx, d.entity_type, &d.key));
+                    safely(&mut c, None, |ctx| delete_remote(ctx, d.entity_type, &d.key));
                 }
             }
             for d in &deletes {
                 if d.entity_type == EntityType::Item {
-                    safely(&mut c, |ctx| delete_remote(ctx, d.entity_type, &d.key));
+                    safely(&mut c, None, |ctx| delete_remote(ctx, d.entity_type, &d.key));
                 }
             }
             for d in &deletes {
                 if d.entity_type == EntityType::Collection {
-                    safely(&mut c, |ctx| delete_remote(ctx, d.entity_type, &d.key));
+                    safely(&mut c, None, |ctx| delete_remote(ctx, d.entity_type, &d.key));
                 }
             }
             Ok(())
@@ -1356,15 +1371,20 @@ pub fn apply_changes(
         if erased.contains(&(u.entity_type, u.key.as_str())) {
             continue;
         }
-        let sql = format!("SELECT 1 FROM {} WHERE key = ?", u.entity_type.table_name());
-        if !db
-            .query_rows(&sql, &[SqlValue::Text(u.key.clone())])?
-            .is_empty()
-        {
-            continue;
-        }
-        if has_outbox(db, u.entity_type, &u.key)? {
-            continue;
+        // A deferred write stays queued even when an older local copy exists: the remote
+        // version was not applied, so it must be fetched again once its prerequisite arrives.
+        let deferred = c.deferred.contains(&(u.entity_type, u.key.clone()));
+        if !deferred {
+            let sql = format!("SELECT 1 FROM {} WHERE key = ?", u.entity_type.table_name());
+            if !db
+                .query_rows(&sql, &[SqlValue::Text(u.key.clone())])?
+                .is_empty()
+            {
+                continue;
+            }
+            if has_outbox(db, u.entity_type, &u.key)? {
+                continue;
+            }
         }
         failed.push(FailedEntity {
             entity_type: u.entity_type,
@@ -2010,6 +2030,107 @@ mod tests {
         let known = known_versions(&db, EntityType::Item).unwrap();
         assert!(known.contains_key("PARENT01"));
         assert!(!known.contains_key("ORPHAN01"));
+    }
+
+    #[test]
+    fn existing_item_reparented_to_missing_parent_is_retried_not_lost() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let client = ZoteroWebClient::new(ClientOptions::with_key_getter(Arc::new(|| {
+            Ok(Some("k".into()))
+        })));
+        let stage = Arc::new(Mutex::new(1u8));
+        let stage_c = Arc::clone(&stage);
+
+        let note = |version: i64, parent: &str, modified: &str| {
+            json!({"key": "NOTE0001", "version": version, "data": {
+                "key": "NOTE0001", "version": version, "itemType": "note",
+                "parentItem": parent, "note": "<p>x</p>", "dateModified": modified
+            }})
+        };
+        let http = TestHttp {
+            handler: Box::new(move |req| {
+                let st = *stage_c.lock().unwrap();
+                let mut headers = BTreeMap::new();
+                headers.insert("Last-Modified-Version".into(), st.to_string());
+                let body = if req.url.contains("/deleted") || req.url.contains("/collections") {
+                    json!({})
+                } else if req.url.contains("format=versions") {
+                    match st {
+                        1 => json!({"PARENTA1": 1, "NOTE0001": 1}),
+                        2 => json!({"NOTE0001": 2}),
+                        _ => json!({"PARENTB1": 3}),
+                    }
+                } else {
+                    let all = match st {
+                        1 => vec![
+                            json!({"key": "PARENTA1", "version": 1, "data": {"key": "PARENTA1", "version": 1, "itemType": "journalArticle", "title": "A"}}),
+                            note(1, "PARENTA1", "2026-01-01T00:00:00Z"),
+                        ],
+                        2 => vec![note(2, "PARENTB1", "2026-02-01T00:00:00Z")],
+                        _ => vec![
+                            json!({"key": "PARENTB1", "version": 3, "data": {"key": "PARENTB1", "version": 3, "itemType": "journalArticle", "title": "B"}}),
+                            note(2, "PARENTB1", "2026-02-01T00:00:00Z"),
+                        ],
+                    };
+                    // Only the keys the client asked for come back.
+                    let asked: Vec<Value> = all
+                        .into_iter()
+                        .filter(|o| req.url.contains(o["key"].as_str().unwrap()))
+                        .collect();
+                    Value::Array(asked)
+                };
+                HttpResponse {
+                    status: 200,
+                    headers,
+                    body: serde_json::to_vec(&body).unwrap(),
+                }
+            }),
+        };
+        let ctx = PullContext {
+            db: &db,
+            fs: &NativeFs,
+            http: &http,
+            client: &client,
+            user_id: 42,
+            ref_lib: None,
+            data_dir: "/tmp",
+            files_config: None,
+            zotero_base: None,
+            now_iso: Some("2026-06-01T00:00:00Z"),
+        };
+        let parent_of = |key: &str| -> Option<String> {
+            db.query_rows(
+                "SELECT parent_key FROM items WHERE key = ?",
+                &[SqlValue::Text(key.to_owned())],
+            )
+            .unwrap()
+            .first()
+            .and_then(|r| r.get_str("parent_key"))
+            .map(str::to_owned)
+        };
+
+        pull_once(&ctx).unwrap();
+        assert_eq!(parent_of("NOTE0001").as_deref(), Some("PARENTA1"));
+
+        // The note moves under a parent that has not arrived yet.
+        *stage.lock().unwrap() = 2;
+        pull_once(&ctx).unwrap();
+        assert_eq!(parent_of("NOTE0001").as_deref(), Some("PARENTA1"));
+        assert_eq!(
+            retry_keys(&db, 1).unwrap(),
+            vec![FailedEntity {
+                entity_type: EntityType::Item,
+                key: "NOTE0001".into()
+            }]
+        );
+        assert_eq!(known_versions(&db, EntityType::Item).unwrap().get("NOTE0001"), Some(&1));
+
+        // The parent arrives: the version list no longer names the note, only the retry queue does.
+        *stage.lock().unwrap() = 3;
+        pull_once(&ctx).unwrap();
+        assert_eq!(parent_of("NOTE0001").as_deref(), Some("PARENTB1"));
+        assert!(retry_keys(&db, 1).unwrap().is_empty());
+        assert_eq!(known_versions(&db, EntityType::Item).unwrap().get("NOTE0001"), Some(&2));
     }
 
     #[test]
