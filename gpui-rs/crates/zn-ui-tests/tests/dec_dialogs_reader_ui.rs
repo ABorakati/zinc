@@ -4,7 +4,7 @@
 //! 1. Floating citation picker & document preferences integration dialogs (`OverlayHostView`,
 //!    `IntegrationDialogView`, `with_standalone_integration_dialog`, dynamic window sizing,
 //!    search/selection, and close/answer lifecycle).
-//! 2. Top Bar Local Tools vs Sync status badge split across `SyncState` variants and widths,
+//! 2. Top Bar layout without redundant status badges across `SyncState` variants and widths,
 //!    plus `MenuAction::OpenZoteroSignIn` -> `ActiveDialog::ZoteroSignIn`.
 //! 3. Reading View `PageAppearance` theming (`Normal`, `Dark`, `Sepia`) in Light and Dark app
 //!    themes, plus opening, serving, and mounting a minimal valid EPUB attachment tab.
@@ -503,14 +503,14 @@ fn standalone_integration_dialog_flag_suppresses_main_overlay_and_resizes_floati
 }
 
 // ============================================================================
-// 2. Top Bar Local Tools vs Sync status badge split & ZoteroSignIn dialog
+// 2. Top Bar layout (without redundant status badges) & ZoteroSignIn dialog
 // ============================================================================
 
 #[gpui::test]
-fn top_bar_local_tools_and_sync_badges_render_across_sync_states_and_widths(
+fn top_bar_renders_compact_right_controls_without_status_badges_across_widths(
     cx: &mut TestAppContext,
 ) {
-    let fixture = TempLibraryFixture::empty("dec-topbar-sync-badges").expect("fixture");
+    let fixture = TempLibraryFixture::empty("dec-topbar-compact").expect("fixture");
     let _env = EnvIsolationGuard::enter(Some(&fixture));
     let app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
     cx.update(|cx| cx.set_global(app.build_theme_tokens()));
@@ -552,14 +552,29 @@ fn top_bar_local_tools_and_sync_badges_render_across_sync_states_and_widths(
                     .debug_bounds("topbar-right-controls")
                     .expect("topbar-right-controls rendered");
 
+                assert!(
+                    vcx.debug_bounds("topbar-service-status").is_none(),
+                    "redundant local-tools status pill must not render in top bar"
+                );
+                assert!(
+                    vcx.debug_bounds("topbar-sync-btn").is_none(),
+                    "redundant sync status pill must not render in top bar"
+                );
+
                 let row_w = f32::from(main_row.size.width);
                 let tab_right = f32::from(tab_strip.origin.x) + f32::from(tab_strip.size.width);
                 let right_left = f32::from(right_controls.origin.x);
-                let right_edge = right_left + f32::from(right_controls.size.width);
+                let right_w = f32::from(right_controls.size.width);
+                let right_edge = right_left + right_w;
+                let expected_right_w = if viewport_w < 500.0 { 58.0 } else { 60.0 };
 
                 assert!(
                     row_w <= viewport_w + 0.5 && f32::from(main_row.size.height) > 0.0,
                     "main row bounds invalid at width={viewport_w} sync={sync_state:?}: {main_row:?}"
+                );
+                assert!(
+                    (right_w - expected_right_w).abs() <= 1.5,
+                    "right controls should only hold pane toggle + settings gear (~{expected_right_w}px), got {right_w:.1}px at width={viewport_w} sync={sync_state:?}"
                 );
                 assert!(
                     right_edge <= viewport_w + 0.5,
