@@ -162,6 +162,20 @@ fn dispatch_inner(db: &dyn SqlBackend, req: &ApiRequest) -> CoreResult<Option<Ap
         let status = if res.item.is_some() { 201 } else { 200 };
         return Ok(Some(json_response(status, &res)));
     }
+    if method == "POST"
+        && (path == "/api/add/identifier"
+            || path == "/api/add/identifier/"
+            || path == "/api/add/identifiers"
+            || path == "/api/add/identifiers/")
+    {
+        // Core/WASM router has no outbound HttpBackend for Crossref/PubMed/OpenAlex lookup.
+        return Ok(Some(json_response(
+            501,
+            &serde_json::json!({
+                "error": "Identifier lookup requires Zinc Desktop or online access"
+            }),
+        )));
+    }
     Ok(None)
 }
 
@@ -381,5 +395,27 @@ mod tests {
 
         let (st_bad, _) = post_add_url(&db, serde_json::json!({}));
         assert_eq!(st_bad, 400);
+    }
+
+    #[test]
+    fn add_identifier_returns_501_without_http_backend() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for path in [
+            "/api/add/identifier",
+            "/api/add/identifier/",
+            "/api/add/identifiers",
+        ] {
+            let mut r = req("POST", path);
+            r.headers
+                .insert("Content-Type".into(), "application/json".into());
+            r.body = Some(br#"{"text":"10.1038/s41586-020-2649-2"}"#.to_vec());
+            let res = route_core_api(&db, &r).expect("/api/add/identifier must be routed");
+            assert_eq!(res.status, 501, "expected 501 for {path}");
+            let json: Value = serde_json::from_slice(&res.body).unwrap();
+            assert_eq!(
+                json["error"],
+                "Identifier lookup requires Zinc Desktop or online access"
+            );
+        }
     }
 }

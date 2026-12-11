@@ -534,4 +534,23 @@ describeContract("Browser-WASM contract: ZincTransport <-> real zn-core-wasm", (
 		expect(addUrlCalls.every((c) => c.status === 200 || c.status === 201)).toBe(true);
 		expect(harness.recordedCalls.some((c) => c.method === "saveItems")).toBe(false);
 	});
+
+	test("saveIdentifier returns structured 501 error from zn-core-wasm without 404 fallback chain", async () => {
+		const beforeCount = harness.recordedCalls.length;
+		const res = await transport.saveIdentifier(browserSettings, "10.1038/s41586-020-2649-2");
+		expect(res).toEqual({
+			ok: false,
+			mode: "browser",
+			error: "Identifier lookup requires Zinc Desktop or online access",
+		});
+
+		const calls = harness.recordedCalls.slice(beforeCount);
+		expect(calls).toHaveLength(1);
+		expect(calls[0]).toMatchObject({
+			method: "api",
+			http: "POST",
+			path: "/api/add/identifier",
+			status: 501,
+		});
+	});
 });

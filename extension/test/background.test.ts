@@ -13,6 +13,7 @@ import {
 import {
 	DEFAULT_SETTINGS,
 	MAX_RECENT_SAVES,
+	STORAGE_KEY_RECENT_SAVES,
 	STORAGE_KEY_SETTINGS,
 	type ChromeApi,
 	type ChromeContextMenuInfo,
@@ -485,9 +486,14 @@ describe("background.ts — service worker message routing & storage proxy secur
 	test("routes zinc:getState, zinc:saveCurrentTab (rejects internal URLs & saves valid pages), and zinc:saveIdentifier", async () => {
 		await saveSettings({ mode: "desktop", desktopPort: 23120 });
 
+		// Mirrors production Desktop `connector_server.rs` (404 on /api/health, 200 on /connector/ping,
+		// 201 on /api/add/url insert, 200 on /api/add/identifier).
 		globalThis.fetch = (async (input: string | URL | Request) => {
 			const url = typeof input === "string" ? input : input.toString();
-			if (url.endsWith("/api/health")) return jsonResp({ ok: true, version: "0.9.0" });
+			if (url.endsWith("/api/health")) return jsonResp({ error: "not found", path: "/api/health" }, 404);
+			if (url.endsWith("/connector/ping")) {
+				return jsonResp({ zinc: true, version: "0.9.0", gpui: true }, 200);
+			}
 			if (url.endsWith("/api/collections")) {
 				return jsonResp([{ key: "C1", name: "Reads", parentKey: null }]);
 			}
@@ -495,7 +501,14 @@ describe("background.ts — service worker message routing & storage proxy secur
 				return jsonResp({ item: { data: { key: "SAVED1", title: "Clinical Study" } } }, 201);
 			}
 			if (url.endsWith("/api/add/identifier")) {
-				return jsonResp({ added: [{ data: { key: "DOI1", title: "DOI Paper" } }] }, 201);
+				return jsonResp(
+					{
+						added: [{ data: { key: "DOI1", title: "DOI Paper" } }],
+						existing: [],
+						failed: [],
+					},
+					200,
+				);
 			}
 			return jsonResp({ error: "not found" }, 404);
 		}) as typeof fetch;
@@ -569,16 +582,54 @@ describe("background.ts — service worker message routing & storage proxy secur
 	test("registers 3 context menus on install and handles link & selection clicks", async () => {
 		await saveSettings({ mode: "desktop", desktopPort: 23120 });
 
+		const createDeferred = () => {
+			let resolve!: () => void;
+			const promise = new Promise<void>((r) => {
+				resolve = r;
+			});
+			return { promise, resolve };
+		};
+
+		let linkFetchDone = createDeferred();
+		let selectionFetchDone = createDeferred();
+		let linkSavedDone = createDeferred();
+		let selectionSavedDone = createDeferred();
+
+		// Hook storage.local.set to deterministically await completion of fire-and-forget click handlers
+		// after recordRecentSave() persists the saved key (no wall-clock setTimeout sleeps).
+		const origStorageSet = mock.chrome.storage.local.set.bind(mock.chrome.storage.local);
+		mock.chrome.storage.local.set = async (items) => {
+			await origStorageSet(items);
+			const recents = items[STORAGE_KEY_RECENT_SAVES] as Array<{ key?: string }> | undefined;
+			if (Array.isArray(recents)) {
+				if (recents.some((r) => r.key === "LINK1")) linkSavedDone.resolve();
+				if (recents.some((r) => r.key === "SEL1")) selectionSavedDone.resolve();
+			}
+		};
+
 		const calledPaths: string[] = [];
 		globalThis.fetch = (async (input: string | URL | Request) => {
 			const url = typeof input === "string" ? input : input.toString();
-			calledPaths.push(new URL(url).pathname);
-			if (url.endsWith("/api/health")) return jsonResp({ ok: true, version: "0.9.0" });
-			if (url.endsWith("/api/add/url")) {
+			const path = new URL(url).pathname;
+			calledPaths.push(path);
+			if (path === "/api/health") return jsonResp({ error: "not found", path }, 404);
+			if (path === "/connector/ping") {
+				return jsonResp({ zinc: true, version: "0.9.0", gpui: true }, 200);
+			}
+			if (path === "/api/add/url") {
+				linkFetchDone.resolve();
 				return jsonResp({ item: { data: { key: "LINK1", title: "Linked Paper" } } }, 201);
 			}
-			if (url.endsWith("/api/add/identifier")) {
-				return jsonResp({ added: [{ data: { key: "SEL1", title: "Selected DOI" } }] }, 201);
+			if (path === "/api/add/identifier") {
+				selectionFetchDone.resolve();
+				return jsonResp(
+					{
+						added: [{ data: { key: "SEL1", title: "Selected DOI" } }],
+						existing: [],
+						failed: [],
+					},
+					200,
+				);
 			}
 			return jsonResp({ error: "not found" }, 404);
 		}) as typeof fetch;
@@ -595,15 +646,17 @@ describe("background.ts — service worker message routing & storage proxy secur
 			{ menuItemId: "zinc-save-link", linkUrl: "https://example.org/linked.pdf" },
 			{ id: 10 },
 		);
-		await new Promise((r) => setTimeout(r, 20));
+		await Promise.all([linkFetchDone.promise, linkSavedDone.promise]);
+		expect(calledPaths).toContain("/connector/ping");
 		expect(calledPaths).toContain("/api/add/url");
 
 		clickHandler(
 			{ menuItemId: "zinc-save-selection", selectionText: "10.1056/NEJMoa2034577" },
 			{ id: 10 },
 		);
-		await new Promise((r) => setTimeout(r, 20));
+		await Promise.all([selectionFetchDone.promise, selectionSavedDone.promise]);
 		expect(calledPaths).toContain("/api/add/identifier");
+		expect((await loadRecentSaves()).map((r) => r.key)).toEqual(["SEL1", "LINK1"]);
 	});
 
 	test("degrades gracefully without throwing TypeError when chrome.offscreen is absent (Firefox MV3)", async () => {

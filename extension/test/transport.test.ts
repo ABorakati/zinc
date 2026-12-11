@@ -160,9 +160,12 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("ZincTransport 3-tier waterfall", () => {
-	test("Tier 1 (Desktop HTTP): probes /api/health, lists collections, saves URL & identifier", async () => {
+	test("Tier 1 (Desktop HTTP): probes /connector/ping after /api/health 404, lists collections, saves URL & identifier", async () => {
 		const requests: Array<{ url: string; method: string; body?: unknown }> = [];
 
+		// Mirrors real Desktop `connector_server.rs`: /api/health is not mounted (404),
+		// health probes succeed via /connector/ping (200), /api/add/url returns 201 on insert,
+		// and /api/add/identifier returns 200 with { added, existing, failed }.
 		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
 			const url = typeof input === "string" ? input : input.toString();
 			const method = init?.method ?? "GET";
@@ -170,7 +173,10 @@ describe("ZincTransport 3-tier waterfall", () => {
 			requests.push({ url, method, body });
 
 			if (url.endsWith("/api/health")) {
-				return jsonResponse({ ok: true, version: "0.4.2" });
+				return jsonResponse({ error: "not found", path: "/api/health" }, 404);
+			}
+			if (url.endsWith("/connector/ping")) {
+				return jsonResponse({ zinc: true, version: "0.4.2", gpui: true }, 200);
 			}
 			if (url.endsWith("/api/collections")) {
 				return jsonResponse([
@@ -192,14 +198,14 @@ describe("ZincTransport 3-tier waterfall", () => {
 				return jsonResponse({ ok: true }, 200);
 			}
 			if (url.endsWith("/api/add/identifier")) {
-				return jsonResponse({ error: "not found" }, 404);
-			}
-			if (url.endsWith("/api/add/identifiers")) {
-				return jsonResponse({
-					added: [{ data: { key: "DOI12345", title: "Attention Is All You Need" } }],
-					existing: [],
-					failed: [],
-				});
+				return jsonResponse(
+					{
+						added: [{ data: { key: "DOI12345", title: "Attention Is All You Need" } }],
+						existing: [],
+						failed: [],
+					},
+					200,
+				);
 			}
 			return jsonResponse({ error: "not found" }, 404);
 		}) as typeof fetch;
@@ -212,6 +218,8 @@ describe("ZincTransport 3-tier waterfall", () => {
 		expect(cols.desktopVersion).toBe("0.4.2");
 		expect(cols.collections).toHaveLength(2);
 		expect(cols.collections[1]!.parentKey).toBe("COL1");
+		expect(requests.some((r) => r.url.endsWith("/api/health"))).toBe(true);
+		expect(requests.some((r) => r.url.endsWith("/connector/ping"))).toBe(true);
 
 		const saved = await transport.savePage(
 			settings,
@@ -250,21 +258,24 @@ describe("ZincTransport 3-tier waterfall", () => {
 			title: "Attention Is All You Need",
 			mode: "desktop",
 		});
+		expect(requests.some((r) => r.url.endsWith("/api/add/identifier"))).toBe(true);
+		expect(requests.some((r) => r.url.endsWith("/api/add/identifiers"))).toBe(false);
 	});
 
-	test("Tier 1 fallback: accepts /connector/ping when /api/health returns 404", async () => {
+	test("Tier 1 (proxy / future server): accepts /api/health 200 without hitting /connector/ping", async () => {
+		const hitPaths: string[] = [];
 		const mockFetch = (async (input: string | URL | Request) => {
 			const url = typeof input === "string" ? input : input.toString();
-			if (url.endsWith("/api/health")) return jsonResponse({ error: "not found" }, 404);
-			if (url.endsWith("/connector/ping")) {
-				return jsonResponse({ zinc: true, version: "0.5.0", gpui: true });
-			}
+			const path = new URL(url).pathname;
+			hitPaths.push(path);
+			if (path === "/api/health") return jsonResponse({ ok: true, version: "0.5.0" }, 200);
 			return jsonResponse({ error: "not found" }, 404);
 		}) as typeof fetch;
 
 		const transport = new ZincTransport({ fetch: mockFetch });
 		const probe = await transport.probe(DEFAULT_SETTINGS);
 		expect(probe).toEqual({ mode: "desktop", desktopVersion: "0.5.0" });
+		expect(hitPaths).toEqual(["/api/health"]);
 	});
 
 	test("Tier 2 (Native Messaging Host): falls back when Desktop HTTP is unreachable", async () => {
@@ -543,7 +554,12 @@ describe("ZincTransport 3-tier waterfall", () => {
 			if (typeof init?.body === "string") {
 				seenBodies[path] = JSON.parse(init.body);
 			}
-			if (path === "/api/health") return jsonResponse({ ok: true, version: "0.8.0" });
+			if (path === "/api/health") {
+				return jsonResponse({ error: "not found", path }, 404);
+			}
+			if (path === "/connector/ping") {
+				return jsonResponse({ zinc: true, version: "0.8.0", gpui: true }, 200);
+			}
 			if (path === "/api/collections") {
 				return jsonResponse({
 					collections: [
@@ -598,36 +614,58 @@ describe("ZincTransport 3-tier waterfall", () => {
 		expect(idErr).toEqual({ ok: false, mode: "desktop", error: "Internal failure" });
 	});
 
-	test("saveIdentifier validates blank input, handles 3-route 404 fallback, existing[], and failed[]", async () => {
+	test("saveIdentifier validates blank input, handles legacy 404 fallback routes, existing[], and failed[]", async () => {
 		const hitPaths: string[] = [];
-		let mode: "fallback" | "existing" | "failed" = "fallback";
+		let mode: "legacy-identifiers" | "legacy-add" | "existing" | "failed" = "legacy-identifiers";
 
 		const mockFetch = (async (input: string | URL | Request) => {
 			const url = typeof input === "string" ? input : input.toString();
 			const path = new URL(url).pathname;
 			hitPaths.push(path);
-			if (path === "/api/health") return jsonResponse({ ok: true });
-			if (mode === "fallback") {
+			if (path === "/api/health") return jsonResponse({ error: "not found", path }, 404);
+			if (path === "/connector/ping") return jsonResponse({ zinc: true, version: "0.8.0", gpui: true }, 200);
+			if (mode === "legacy-identifiers") {
+				if (path === "/api/add/identifier") {
+					return jsonResponse({ error: "not found" }, 404);
+				}
+				if (path === "/api/add/identifiers") {
+					return jsonResponse(
+						{
+							added: [{ data: { key: "LEGACY_PLURAL", title: "Legacy Plural Route Item" } }],
+							existing: [],
+							failed: [],
+						},
+						200,
+					);
+				}
+			}
+			if (mode === "legacy-add") {
 				if (path === "/api/add/identifier" || path === "/api/add/identifiers") {
 					return jsonResponse({ error: "not found" }, 404);
 				}
 				if (path === "/api/add") {
-					return jsonResponse({ key: "LEGACY1", title: "Legacy Route Item" });
+					return jsonResponse({ key: "LEGACY1", title: "Legacy Route Item" }, 200);
 				}
 			}
-			if (mode === "existing") {
-				return jsonResponse({
-					added: [],
-					existing: [{ key: "EX1", title: "Existing Paper" }],
-					failed: [],
-				});
+			if (mode === "existing" && path === "/api/add/identifier") {
+				return jsonResponse(
+					{
+						added: [],
+						existing: [{ key: "EX1", title: "Existing Paper" }],
+						failed: [],
+					},
+					200,
+				);
 			}
-			if (mode === "failed") {
-				return jsonResponse({
-					added: [],
-					existing: [],
-					failed: [{ error: "DOI not found" }, { error: "Crossref timeout" }],
-				});
+			if (mode === "failed" && path === "/api/add/identifier") {
+				return jsonResponse(
+					{
+						added: [],
+						existing: [],
+						failed: [{ error: "DOI not found" }, { error: "Crossref timeout" }],
+					},
+					200,
+				);
 			}
 			return jsonResponse({ error: "not found" }, 404);
 		}) as typeof fetch;
@@ -640,6 +678,19 @@ describe("ZincTransport 3-tier waterfall", () => {
 		expect(blank.ok).toBe(false);
 		expect(hitPaths).toHaveLength(0);
 
+		// Legacy fallback 1: /api/add/identifier (404) -> /api/add/identifiers (200)
+		const viaIdentifiers = await transport.saveIdentifier(settings, "10.1000/legacy-plural");
+		expect(viaIdentifiers).toEqual({
+			ok: true,
+			key: "LEGACY_PLURAL",
+			title: "Legacy Plural Route Item",
+			mode: "desktop",
+		});
+		expect(hitPaths).toContain("/api/add/identifier");
+		expect(hitPaths).toContain("/api/add/identifiers");
+
+		// Legacy fallback 2: /api/add/identifier (404) -> /api/add/identifiers (404) -> /api/add (200)
+		mode = "legacy-add";
 		const viaAdd = await transport.saveIdentifier(settings, "10.1000/legacy");
 		expect(viaAdd).toEqual({
 			ok: true,
@@ -648,10 +699,9 @@ describe("ZincTransport 3-tier waterfall", () => {
 			duplicate: undefined,
 			mode: "desktop",
 		});
-		expect(hitPaths).toContain("/api/add/identifier");
-		expect(hitPaths).toContain("/api/add/identifiers");
 		expect(hitPaths).toContain("/api/add");
 
+		// Production /api/add/identifier (200) existing[] and failed[] payloads
 		mode = "existing";
 		const dup = await transport.saveIdentifier(settings, "10.1000/dup");
 		expect(dup).toEqual({
