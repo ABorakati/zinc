@@ -110,6 +110,9 @@ export interface ActiveTabSummary {
 	title?: string;
 	favIconUrl?: string;
 	isPdf?: boolean;
+	detectedItemType?: string;
+	detectedLabel?: string;
+	hasPdf?: boolean;
 }
 
 export interface PopupState {
@@ -403,8 +406,12 @@ export interface ChromeApi {
 		}): Promise<ChromeTab[]>;
 		get(tabId: number): Promise<ChromeTab>;
 		create(createProperties: { url: string; active?: boolean }): Promise<ChromeTab>;
-		update(tabId: number, updateProperties: { active?: boolean }): Promise<ChromeTab>;
+		update(tabId: number, updateProperties: { active?: boolean; url?: string }): Promise<ChromeTab>;
 		sendMessage<T = unknown>(tabId: number, message: unknown): Promise<T>;
+		onRemoved?: ChromeEvent<(tabId: number) => void>;
+		onUpdated?: ChromeEvent<
+			(tabId: number, changeInfo: { status?: string; url?: string }, tab: ChromeTab) => void
+		>;
 	};
 	windows?: {
 		update(windowId: number, updateInfo: { focused?: boolean }): Promise<unknown>;
@@ -426,6 +433,8 @@ export interface ChromeApi {
 		onClicked: ChromeEvent<(info: ChromeContextMenuInfo, tab?: ChromeTab) => void>;
 	};
 	action?: {
+		setIcon?(details: { path?: Record<string, string>; tabId?: number }): Promise<void> | void;
+		setTitle?(details: { title: string; tabId?: number }): Promise<void> | void;
 		setBadgeText(details: { text: string; tabId?: number }): Promise<void> | void;
 		setBadgeBackgroundColor(details: { color: string; tabId?: number }): Promise<void> | void;
 		setBadgeTextColor?(details: { color: string; tabId?: number }): Promise<void> | void;

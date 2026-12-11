@@ -232,6 +232,12 @@ function createMockChrome(): MockChromeHarness {
 			},
 		},
 		action: {
+			setIcon(details) {
+				badgeCalls.push({ fn: "setIcon", details });
+			},
+			setTitle(details) {
+				badgeCalls.push({ fn: "setTitle", details });
+			},
 			setBadgeText(details) {
 				badgeCalls.push({ fn: "setBadgeText", details });
 			},
@@ -995,5 +1001,55 @@ describe("background.ts — service worker message routing & storage proxy secur
 			status: { installed: false, availableCount: 0, cachedCount: 0 },
 		});
 		expect(mock.storageData[STORAGE_KEY_TRANSLATOR_CACHE]).toBeUndefined();
+	});
+
+	test("updates toolbar icon and tooltip dynamically on zinc:pageDetected and surfaces detection in zinc:getState", async () => {
+		const tabUrl = "https://www.thelancet.com/journals/lancet/article/PIIS0140-6736(25)00001-X/fulltext";
+		mock.tabsById.set(77, { id: 77, url: tabUrl, title: "Lancet Study" });
+
+		const res = await mock.dispatchMessage(
+			{
+				type: "zinc:pageDetected",
+				url: tabUrl,
+				itemType: "journalArticle",
+				iconKey: "article",
+				label: "Journal Article",
+				isPdf: false,
+				hasPdf: true,
+			},
+			{ id: EXT_ID, tab: { id: 77, url: tabUrl } },
+		);
+		expect(res.response).toEqual({ ok: true, iconKey: "article" });
+
+		const iconCall = mock.badgeCalls.find((c) => c.fn === "setIcon");
+		const titleCall = mock.badgeCalls.find((c) => c.fn === "setTitle");
+		expect(iconCall?.details).toEqual({
+			tabId: 77,
+			path: { "16": "assets/types/article-16.png", "32": "assets/types/article-32.png" },
+		});
+		expect(titleCall?.details).toEqual({
+			tabId: 77,
+			title: "Save to Zinc (Journal Article + PDF)",
+		});
+
+		await saveSettings({ mode: "desktop", desktopPort: 23120 });
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (url.endsWith("/api/health")) return jsonResp({ ok: true, version: "0.4.12" }, 200);
+			if (url.endsWith("/api/collections")) return jsonResp([], 200);
+			return jsonResp({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		const stateRes = await mock.dispatchMessage({ type: "zinc:getState", tabId: 77 });
+		expect(stateRes.response).toMatchObject({
+			ok: true,
+			activeTab: {
+				id: 77,
+				url: tabUrl,
+				detectedItemType: "journalArticle",
+				detectedLabel: "Journal Article",
+				hasPdf: true,
+			},
+		});
 	});
 });

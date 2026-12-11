@@ -137,6 +137,23 @@ describe("manifest.json — MV3 validity, least-privilege permissions, and CSP",
 			}
 		}
 
+		// Dynamic item-type toolbar icons exist on disk (16px and 32px)
+		for (const iconKey of [
+			"article",
+			"preprint",
+			"pdf",
+			"book",
+			"newspaper",
+			"encyclopedia",
+			"blog",
+			"video",
+			"multiple",
+			"webpage",
+		]) {
+			expect(existsSync(resolve(EXT_ROOT, `assets/types/${iconKey}-16.png`))).toBe(true);
+			expect(existsSync(resolve(EXT_ROOT, `assets/types/${iconKey}-32.png`))).toBe(true);
+		}
+
 		// Popup and options HTML sources exist
 		expect(manifest.action?.default_popup).toBe("popup/popup.html");
 		expect(existsSync(resolve(EXT_ROOT, "src", "popup", "popup.html"))).toBe(true);
@@ -279,6 +296,9 @@ describe("build.ts — version stamping and ZIP packaging helpers", () => {
 				"zinc-connector@zinc.app",
 			);
 			expect(existsSync(join(firefoxDir, "background.js"))).toBe(true);
+			expect(existsSync(join(firefoxDir, "detect.js"))).toBe(true);
+			expect(existsSync(join(chromeDir, "detect.js"))).toBe(true);
+			expect(existsSync(join(chromeDir, "assets", "types", "article-32.png"))).toBe(true);
 
 			// QuickJS WASM binary is staged into both Chrome and Firefox MV3 bundles (not --reader-only)
 			for (const dir of [chromeDir, firefoxDir]) {

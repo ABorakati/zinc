@@ -1,7 +1,6 @@
 use serde_json::json;
-use zn_base::traits::SqlBackend;
+use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::{
-    attachments::insert_attachment_row,
     collections::{CreateCollectionOptions, add_items_to_collection, create_collection},
     items::{CreateItemOptions, create_item},
     tags::{add_tags, set_tag_colors},
@@ -11,6 +10,12 @@ use zn_search::search::fts::rebuild_search_index;
 /// Seeds a throwaway `:memory:` library with rich realistic academic items, collections,
 /// tags, tag colors, notes, and a sample PDF attachment (never touches `data/library.sqlite`).
 pub fn seed_demo_library(db: &dyn SqlBackend, sample_pdf_path: Option<&str>) {
+    if db
+        .query_rows("SELECT 1 FROM items LIMIT 1", &[])
+        .is_ok_and(|rows| !rows.is_empty())
+    {
+        return;
+    }
     let col_ml = create_collection(db, "Clinical AI & Imaging", None, Some(1), CreateCollectionOptions { key: Some("COL00001".into()) }).ok();
     let col_sub = create_collection(db, "Diagnostic Meta-Analyses", Some("COL00001"), Some(1), CreateCollectionOptions { key: Some("COL00002".into()) }).ok();
     let col_sys = create_collection(db, "Systems & Compilers", None, Some(1), CreateCollectionOptions { key: Some("COL00003".into()) }).ok();
@@ -184,14 +189,13 @@ pub fn seed_demo_library(db: &dyn SqlBackend, sample_pdf_path: Option<&str>) {
                 });
                 if let Some(amap) = att_data.as_object() {
                     if create_item(db, amap, Some(1), CreateItemOptions { key: Some(att_key.clone()), now_iso: None }).is_ok() {
-                        let _ = insert_attachment_row(
-                            db,
-                            &att_key,
-                            "imported_file",
-                            Some("application/pdf"),
-                            sample_pdf_path,
-                            None,
-                        );
+                        // `create_item` already inserts the `attachments` row; only attach `path` if provided.
+                        if let Some(pdf_path) = sample_pdf_path {
+                            let _ = db.execute(
+                                "UPDATE attachments SET path = ? WHERE item_key = ?",
+                                &[SqlValue::Text(pdf_path.to_owned()), SqlValue::Text(att_key)],
+                            );
+                        }
                     }
                 }
             }

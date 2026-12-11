@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { iconKeyForItemType, labelForItemType, type ItemIconKey } from "./detect.ts";
 import { TranslatorManager } from "./translators.ts";
 import { ZincTransport } from "./transport.ts";
 import {
@@ -34,8 +35,60 @@ const MENU_SAVE_SELECTION = "zinc-save-selection";
 const BADGE_GREEN = "#1F7A4C";
 const BADGE_RED = "#B91C1C";
 
+const DEFAULT_ACTION_ICON_PATHS: Record<string, string> = {
+	"16": "assets/icon-16.png",
+	"32": "assets/icon-32.png",
+	"48": "assets/icon-48.png",
+	"128": "assets/icon-128.png",
+};
+
+interface TabPageDetection {
+	url: string;
+	itemType: string;
+	iconKey: ItemIconKey;
+	label: string;
+	isPdf: boolean;
+	hasPdf: boolean;
+}
+
 let creatingOffscreen: Promise<void> | null = null;
 const badgeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const tabDetections = new Map<number, TabPageDetection>();
+
+export function actionIconPathsForItemType(itemType: string | undefined): Record<string, string> {
+	const key = iconKeyForItemType(itemType);
+	return {
+		"16": `assets/types/${key}-16.png`,
+		"32": `assets/types/${key}-32.png`,
+	};
+}
+
+function updateTabActionAppearance(tabId: number, detection: TabPageDetection): void {
+	const action = globalThis.chrome?.action;
+	if (!action) return;
+	const path = actionIconPathsForItemType(detection.itemType);
+	const suffix =
+		detection.hasPdf && !detection.isPdf ? `${detection.label} + PDF` : detection.label;
+	const title = `Save to Zinc (${suffix})`;
+	try {
+		void action.setIcon?.({ tabId, path });
+		void action.setTitle?.({ tabId, title });
+	} catch {
+		// Tab may already have closed.
+	}
+}
+
+function resetTabActionAppearance(tabId: number): void {
+	tabDetections.delete(tabId);
+	const action = globalThis.chrome?.action;
+	if (!action) return;
+	try {
+		void action.setIcon?.({ tabId, path: DEFAULT_ACTION_ICON_PATHS });
+		void action.setTitle?.({ tabId, title: "Save to Zinc" });
+	} catch {
+		// Tab may already have closed.
+	}
+}
 
 /** Returns true when the Chromium `chrome.offscreen` API is available in this browser. */
 export function hasOffscreenApi(): boolean {
@@ -315,13 +368,25 @@ async function handleGetState(tabId?: number): Promise<PopupState> {
 
 	const collectionsRes = await transport.listCollections(settings);
 
+	const detected = tab?.id !== undefined ? tabDetections.get(tab.id) : undefined;
+	const detectedMatchesTab = Boolean(detected && tab?.url && detected.url === tab.url);
+
 	const activeTab: ActiveTabSummary | undefined = tab
 		? {
 				id: tab.id,
 				url: tab.url,
 				title: tab.title,
 				favIconUrl: tab.favIconUrl,
-				isPdf: tab.url ? looksLikePdfUrl(tab.url) : false,
+				isPdf:
+					(detectedMatchesTab && detected?.isPdf) ||
+					(tab.url ? looksLikePdfUrl(tab.url) : false),
+				...(detectedMatchesTab && detected
+					? {
+							detectedItemType: detected.itemType,
+							detectedLabel: detected.label,
+							hasPdf: detected.hasPdf,
+						}
+					: {}),
 			}
 		: undefined;
 
@@ -462,6 +527,18 @@ async function handleSaveCurrentTab(opts: {
 			duplicate: finalResult.duplicate,
 			savedAt: Date.now(),
 		});
+		if (tab.id !== undefined && finalResult.itemType) {
+			const refined: TabPageDetection = {
+				url: tab.url,
+				itemType: finalResult.itemType,
+				iconKey: iconKeyForItemType(finalResult.itemType),
+				label: labelForItemType(finalResult.itemType),
+				isPdf: Boolean(page.isPdf),
+				hasPdf: Boolean(page.isPdf || page.pdfUrl || finalResult.pdfAttached),
+			};
+			tabDetections.set(tab.id, refined);
+			updateTabActionAppearance(tab.id, refined);
+		}
 		flashBadge(true, tab.id);
 		await sendTabToast(tab.id, settings, {
 			status: finalResult.duplicate ? "duplicate" : "success",
@@ -759,6 +836,16 @@ export function installBackgroundListeners(): void {
 		void handleContextMenuClick(info, tab);
 	});
 
+	api.tabs?.onRemoved?.addListener((tabId) => {
+		tabDetections.delete(tabId);
+	});
+
+	api.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
+		if (typeof changeInfo.url === "string" && !isCapturableUrl(changeInfo.url)) {
+			resetTabActionAppearance(tabId);
+		}
+	});
+
 	api.runtime.onMessage.addListener((raw, sender, sendResponse) => {
 		if (!raw || typeof raw !== "object") return false;
 		const msg = raw as Record<string, unknown>;
@@ -799,6 +886,33 @@ export function installBackgroundListeners(): void {
 
 		// Popup & Options RPC messages
 		switch (msg.type) {
+			case "zinc:pageDetected": {
+				const tabId = sender.tab?.id;
+				const url = typeof msg.url === "string" ? msg.url : sender.tab?.url || "";
+				if (tabId !== undefined && isCapturableUrl(url)) {
+					const itemType =
+						typeof msg.itemType === "string" && msg.itemType.trim().length > 0
+							? msg.itemType.trim()
+							: "webpage";
+					const detection: TabPageDetection = {
+						url,
+						itemType,
+						iconKey: iconKeyForItemType(itemType),
+						label:
+							typeof msg.label === "string" && msg.label.trim().length > 0
+								? msg.label.trim()
+								: labelForItemType(itemType),
+						isPdf: msg.isPdf === true,
+						hasPdf: msg.hasPdf === true || msg.isPdf === true,
+					};
+					tabDetections.set(tabId, detection);
+					updateTabActionAppearance(tabId, detection);
+					sendResponse({ ok: true, iconKey: detection.iconKey });
+				} else {
+					sendResponse({ ok: false });
+				}
+				return false;
+			}
 			case "zinc:getState": {
 				const tabId = typeof msg.tabId === "number" ? msg.tabId : undefined;
 				handleGetState(tabId).then(

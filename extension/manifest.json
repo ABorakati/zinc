@@ -28,6 +28,13 @@
 		"service_worker": "background.js",
 		"type": "module"
 	},
+	"content_scripts": [
+		{
+			"matches": ["http://*/*", "https://*/*"],
+			"js": ["detect.js"],
+			"run_at": "document_idle"
+		}
+	],
 	"action": {
 		"default_popup": "popup/popup.html",
 		"default_title": "Save to Zinc",

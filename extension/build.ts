@@ -478,6 +478,7 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 	const manifestPath = join(EXT_DIR, "manifest.json");
 	const backgroundTs = join(EXT_DIR, "src", "background.ts");
 	const contentTs = join(EXT_DIR, "src", "content.ts");
+	const detectTs = join(EXT_DIR, "src", "detect.ts");
 	const popupDir = join(EXT_DIR, "src", "popup");
 	const popupTs = join(popupDir, "popup.ts");
 	const popupHtml = join(popupDir, "popup.html");
@@ -493,6 +494,7 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 	assertExists(manifestPath, "file", "manifest (manifest.json)");
 	assertExists(backgroundTs, "file", "background entrypoint (src/background.ts)");
 	assertExists(contentTs, "file", "content entrypoint (src/content.ts)");
+	assertExists(detectTs, "file", "page detector entrypoint (src/detect.ts)");
 	assertExists(popupTs, "file", "popup entrypoint (src/popup/popup.ts)");
 	assertExists(popupHtml, "file", "popup page (src/popup/popup.html)");
 	assertExists(popupCss, "file", "popup stylesheet (src/popup/popup.css)");
@@ -545,6 +547,14 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 		entry: contentTs,
 		outDir: opts.outDir,
 		outFileName: "content.js",
+		format: "iife",
+		minify: opts.minify,
+	});
+
+	await bundleEntry({
+		entry: detectTs,
+		outDir: opts.outDir,
+		outFileName: "detect.js",
 		format: "iife",
 		minify: opts.minify,
 	});

@@ -33,6 +33,9 @@ export interface ActiveTabInfo {
   url?: string;
   title?: string;
   isPdf?: boolean;
+  detectedItemType?: string;
+  detectedLabel?: string;
+  hasPdf?: boolean;
 }
 
 export interface ExtensionSettings {
@@ -775,9 +778,13 @@ export async function initPopup(): Promise<void> {
     const savable = isSavableUrl(tab.url);
     canSaveCurrentTab = savable;
     pageTitleEl.textContent = tab.title?.trim() || extractHost(tab.url) || "Untitled page";
-    pageHostEl.textContent = extractHost(tab.url) || tab.url;
+    const host = extractHost(tab.url) || tab.url;
+    pageHostEl.textContent =
+      tab.detectedLabel && tab.detectedLabel !== "PDF Document"
+        ? `${host} · ${tab.detectedLabel}`
+        : host;
 
-    if (tab.isPdf) {
+    if (tab.isPdf || tab.hasPdf) {
       pdfPillEl.classList.remove("hidden");
     } else {
       pdfPillEl.classList.add("hidden");
