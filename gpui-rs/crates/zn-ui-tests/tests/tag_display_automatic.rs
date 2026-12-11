@@ -2,13 +2,13 @@
 //! (Zotero's tag type 1) are hidden while it is off, coloured tags stay, and the choice is kept
 //! when the library is opened again. Every test uses a throwaway library and config folder.
 
-use gpui::AppContext as _;
+use gpui::{AppContext as _, TestAppContext};
 use serde_json::json;
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::items::{create_item, CreateItemOptions};
 use zn_db::db::tags::{add_tags, set_tag_colors};
 use zn_ui_state::{AppState, MenuAction};
-use zn_ui_tests::{run_headless_gpui_with_fixture, TempLibraryFixture};
+use zn_ui_tests::TempLibraryFixture;
 
 fn put_item(db: &dyn SqlBackend, key: &str) {
     let mut map = json!({ "itemType": "journalArticle", "title": key })
@@ -72,10 +72,9 @@ fn names(s: &AppState) -> Vec<String> {
     s.visible_tags().into_iter().map(|t| t.tag).collect()
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn display_automatic_on_lists_every_tag() {
-    run_headless_gpui_with_fixture(fixture("auto-tags-on"), |fixture, _cx| {
+#[gpui::test]
+fn display_automatic_on_lists_every_tag(cx: &mut TestAppContext) {
+    crate::run_test_app_with_fixture(cx, fixture("auto-tags-on"), |fixture, _cx| {
         let mut s = open(fixture);
         s.show_auto_tags = true;
         let mut all = names(&s);
@@ -84,10 +83,9 @@ fn display_automatic_on_lists_every_tag() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn display_automatic_off_hides_only_tags_that_are_automatic_everywhere() {
-    run_headless_gpui_with_fixture(fixture("auto-tags-off"), |fixture, _cx| {
+#[gpui::test]
+fn display_automatic_off_hides_only_tags_that_are_automatic_everywhere(cx: &mut TestAppContext) {
+    crate::run_test_app_with_fixture(cx, fixture("auto-tags-off"), |fixture, _cx| {
         let mut s = open(fixture);
         s.show_auto_tags = false;
         let mut shown = names(&s);
@@ -100,10 +98,9 @@ fn display_automatic_off_hides_only_tags_that_are_automatic_everywhere() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn the_tags_menu_switch_flips_the_list_and_survives_reopening() {
-    run_headless_gpui_with_fixture(fixture("auto-tags-persist"), |fixture, cx| {
+#[gpui::test]
+fn the_tags_menu_switch_flips_the_list_and_survives_reopening(cx: &mut TestAppContext) {
+    crate::run_test_app_with_fixture(cx, fixture("auto-tags-persist"), |fixture, cx| {
         {
             let state = cx.new(|_| open(fixture));
             state.update(cx, |s, cx| {

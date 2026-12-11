@@ -673,9 +673,19 @@ fn fuzz_notes_html_markdown_and_xss_sanitizer() {
         let _ = escape_html_text(&raw_html);
         let _ = escape_html_attr(&raw_html);
 
-        // Batch JSON API never panics on valid or invalid JSON
+        // Batch JSON API matches single-item conversions and never panics on invalid JSON
         let batch_in = json!([&raw_html, &back_html]).to_string();
-        assert!(batch_html_to_markdown_json(&batch_in).is_ok());
+        let batch_out = batch_html_to_markdown_json(&batch_in)
+            .expect("batch_html_to_markdown_json must succeed on valid JSON array");
+        let parsed_batch: Vec<String> = serde_json::from_str(&batch_out)
+            .expect("batch_html_to_markdown_json must return a JSON string array");
+        assert_eq!(
+            parsed_batch.len(),
+            2,
+            "batch output length must match input array length"
+        );
+        assert_eq!(parsed_batch[0], md);
+        assert_eq!(parsed_batch[1], html_to_markdown(&back_html));
         let _ = batch_html_to_markdown_json(&raw_html);
 
         // B. Structured XSS payloads: sanitized HTML output MUST strip `<script` and `javascript:`

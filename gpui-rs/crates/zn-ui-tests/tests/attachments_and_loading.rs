@@ -19,8 +19,7 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_state::{ActiveTab, AppState, GroupBy, ToastKind};
 use zn_ui_tests::{
-    EnvIsolationGuard, TempLibraryFixture, ZnTestHarness, run_headless_gpui_with_fixture,
-    seed_large_library,
+    EnvIsolationGuard, TempLibraryFixture, ZnTestHarness, seed_large_library,
 };
 use zn_ui_webview::{
     ImageViewerView, WebTabKind, WebTabView, build_web_tab_url, is_image_tab_content_type,
@@ -248,9 +247,8 @@ fn opening_a_snapshot_before_services_are_up_waits_and_then_uses_the_bound_port(
 // (b) files that do not open inside Zinc
 // ---------------------------------------------------------------------------------------------
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-#[test]
-fn word_documents_open_with_the_default_app_not_the_pdf_reader() {
+#[gpui::test]
+fn word_documents_open_with_the_default_app_not_the_pdf_reader(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("attach-docx").expect("fixture");
     seed_parent(&fixture);
     let docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -263,7 +261,7 @@ fn word_documents_open_with_the_default_app_not_the_pdf_reader() {
     let sheet = write_linked(&fixture, "data.xlsx", b"PK");
     seed_attachment(&fixture, "XLSX0001", "linked_file", "", "data.xlsx", Some(&sheet));
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open temp library");
         let opened = capture_external_opens(&h, cx);
 
@@ -278,9 +276,10 @@ fn word_documents_open_with_the_default_app_not_the_pdf_reader() {
     });
 }
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-#[test]
-fn programs_and_scripts_are_never_launched_and_unknown_images_go_to_the_default_app() {
+#[gpui::test]
+fn programs_and_scripts_are_never_launched_and_unknown_images_go_to_the_default_app(
+    cx: &mut TestAppContext,
+) {
     let fixture = TempLibraryFixture::empty("attach-exe").expect("fixture");
     seed_parent(&fixture);
     let exe = write_linked(&fixture, "setup.exe", b"MZ");
@@ -288,7 +287,7 @@ fn programs_and_scripts_are_never_launched_and_unknown_images_go_to_the_default_
     let heic = write_linked(&fixture, "photo.heic", b"....");
     seed_attachment(&fixture, "HEIC0001", "linked_file", "image/heic", "photo.heic", Some(&heic));
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open temp library");
         let opened = capture_external_opens(&h, cx);
 
@@ -312,9 +311,8 @@ fn programs_and_scripts_are_never_launched_and_unknown_images_go_to_the_default_
 // (b2) images open in the image viewer
 // ---------------------------------------------------------------------------------------------
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-#[test]
-fn images_open_in_the_image_viewer_tab() {
+#[gpui::test]
+fn images_open_in_the_image_viewer_tab(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("attach-image").expect("fixture");
     seed_parent(&fixture);
     seed_attachment(&fixture, "IMGPNG01", "imported_file", "image/png", "figure.png", None);
@@ -326,7 +324,7 @@ fn images_open_in_the_image_viewer_tab() {
     let broken = write_linked(&fixture, "broken.tiff", b"not an image");
     seed_attachment(&fixture, "IMGBAD01", "linked_file", "", "broken.tiff", Some(&broken));
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open temp library");
         let opened = capture_external_opens(&h, cx);
 
@@ -377,9 +375,8 @@ fn the_image_viewer_draws_good_and_damaged_images_without_panicking(cx: &mut Tes
 // (c) missing files
 // ---------------------------------------------------------------------------------------------
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-#[test]
-fn a_missing_file_is_reported_and_never_replaced_by_the_demo_article() {
+#[gpui::test]
+fn a_missing_file_is_reported_and_never_replaced_by_the_demo_article(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("attach-missing").expect("fixture");
     seed_parent(&fixture);
     let missing = fixture.dir.join("linked-files").join("gone.pdf");
@@ -388,7 +385,7 @@ fn a_missing_file_is_reported_and_never_replaced_by_the_demo_article() {
     // No path and nothing in the storage folder either.
     seed_attachment(&fixture, "PDFGONE2", "imported_file", "application/pdf", "lost.pdf", None);
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open temp library");
         assert!(!h.state.read(cx).is_demo, "the test library is not the demo library");
 
@@ -444,11 +441,10 @@ fn wait_for_full_load(h: &ZnTestHarness, cx: &mut App) {
     }
 }
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-#[test]
-fn a_big_library_streams_in_more_than_one_batch() {
+#[gpui::test]
+fn a_big_library_streams_in_more_than_one_batch(cx: &mut TestAppContext) {
     let fixture = seed_large_library(BIG).expect("seed temp library");
-    run_headless_gpui_with_fixture(fixture, |fx, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fx, cx| {
         let h = ZnTestHarness::from_fixture(fx, cx).expect("mount harness");
         wait_for_full_load(&h, cx);
 
@@ -469,24 +465,37 @@ fn a_big_library_streams_in_more_than_one_batch() {
     });
 }
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-#[test]
-fn changing_the_grouping_mid_load_discards_the_stale_load() {
+#[gpui::test]
+fn changing_the_grouping_mid_load_discards_the_stale_load(cx: &mut TestAppContext) {
     let fixture = seed_large_library(BIG).expect("seed temp library");
-    run_headless_gpui_with_fixture(fixture, |fx, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fx, cx| {
         let h = ZnTestHarness::from_fixture(fx, cx).expect("mount harness");
         wait_for_full_load(&h, cx);
 
-        // Start one load, let part of it arrive, then switch to a different view.
+        // Start one load, wait deterministically for at least one streamed batch, then switch views.
         h.state.update(cx, |st, cx| st.set_group_by(GroupBy::ItemType, cx));
-        poll(&h, cx);
-        std::thread::sleep(Duration::from_millis(3));
-        poll(&h, cx);
+        let mid_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            poll(&h, cx);
+            let st = h.state.read(cx);
+            if st.bg_hydrate_batches >= 1
+                || (st.total_items > 0 && st.items.len() as i64 >= st.total_items)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < mid_deadline,
+                "first streamed batch never arrived for superseded load"
+            );
+            std::thread::yield_now();
+        }
         h.state.update(cx, |st, cx| st.set_group_by(GroupBy::Publication, cx));
         wait_for_full_load(&h, cx);
-        // Give any stale thread time to (wrongly) deliver something, then look again.
-        std::thread::sleep(Duration::from_millis(150));
-        poll(&h, cx);
+        // Drain any trailing channel events across a few yields without a blind wall-clock sleep.
+        for _ in 0..4 {
+            std::thread::yield_now();
+            poll(&h, cx);
+        }
 
         let st = h.state.read(cx);
         assert!(st.group_by == GroupBy::Publication);
@@ -512,11 +521,10 @@ fn changing_the_grouping_mid_load_discards_the_stale_load() {
 // (e) month grouping with odd dates
 // ---------------------------------------------------------------------------------------------
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-#[test]
-fn month_grouping_copes_with_short_and_non_ascii_dates() {
+#[gpui::test]
+fn month_grouping_copes_with_short_and_non_ascii_dates(cx: &mut TestAppContext) {
     let fixture = seed_large_library(24).expect("seed temp library");
-    run_headless_gpui_with_fixture(fixture, |fx, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fx, cx| {
         let h = ZnTestHarness::from_fixture(fx, cx).expect("mount harness");
         h.state.update(cx, |st, cx| st.set_group_by(GroupBy::DateAdded, cx));
 

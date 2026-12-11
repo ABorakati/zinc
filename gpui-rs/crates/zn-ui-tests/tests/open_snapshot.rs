@@ -7,10 +7,11 @@
 
 use std::fs;
 
+use gpui::TestAppContext;
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_state::ActiveTab;
-use zn_ui_tests::{TempLibraryFixture, ZnTestHarness, run_headless_gpui_with_fixture};
+use zn_ui_tests::{TempLibraryFixture, ZnTestHarness};
 use zn_ui_webview::{WebTabKind, build_web_tab_url, is_web_tab_content_type};
 
 const PARENT_KEY: &str = "PARENT01";
@@ -115,14 +116,13 @@ fn assert_snapshot_tab(expected_path: &str, cx: &mut gpui::App, h: &ZnTestHarnes
 }
 
 /// The saved page has no path in the database; its file is in `storage/<key>/index.html`.
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
-#[test]
-fn open_snapshot_finds_page_stored_in_library_storage_folder() {
+#[gpui::test]
+fn open_snapshot_finds_page_stored_in_library_storage_folder(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("open-snapshot-storage").expect("fixture");
     seed_snapshot(&fixture, None);
     let expected = write_stored_snapshot(&fixture);
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open temp library");
         // Same call the Open snapshot button, row double-click and attachment list make.
         h.state.update(cx, |st, cx| {
@@ -133,14 +133,13 @@ fn open_snapshot_finds_page_stored_in_library_storage_folder() {
 }
 
 /// The row records the file's full path: it must be used as is.
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
-#[test]
-fn open_snapshot_uses_recorded_path() {
+#[gpui::test]
+fn open_snapshot_uses_recorded_path(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("open-snapshot-path").expect("fixture");
     let expected = write_stored_snapshot(&fixture);
     seed_snapshot(&fixture, Some(&expected));
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open temp library");
         h.state.update(cx, |st, cx| {
             st.open_attachment_tab(SNAP_KEY, "A saved web page", PARENT_KEY, cx);

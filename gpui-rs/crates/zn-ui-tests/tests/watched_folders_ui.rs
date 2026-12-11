@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     AppContext as _, Entity, IntoElement, TestAppContext, VisualTestContext, point, px, size,
@@ -366,6 +366,16 @@ fn scan_now_imports_valid_pdf_ignores_partials_matches_metadata_and_updates_ui(
         .expect("write .crdownload");
     fs::write(&partial_ff, pdf_with_text("Partial Firefox download"))
         .expect("write .part");
+    // Backdate mtimes well past DEFAULT_SETTLE_DURATION (1 s) so Scan Now is deterministic
+    // without sleeping for real wall-clock time.
+    let settled_mtime = SystemTime::now() - Duration::from_secs(60);
+    for path in [&valid_pdf, &partial_cr, &partial_ff] {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(settled_mtime))
+            .expect("backdate watched test file mtime");
+    }
 
     let mut app_state = open_fixture_state(&fixture);
     app_state.metadata_http_hook = Some(Arc::new(MockCrossrefHttp));
@@ -401,8 +411,7 @@ fn scan_now_imports_valid_pdf_ignores_partials_matches_metadata_and_updates_ui(
         );
     });
 
-    // Ensure file mtime is older than DEFAULT_SETTLE_DURATION (1s), then trigger Scan Now.
-    std::thread::sleep(Duration::from_millis(1_200));
+    // Files were backdated past DEFAULT_SETTLE_DURATION (1s), so trigger Scan Now immediately.
     state.update(vcx, |s, cx| {
         s.scan_watched_folder_now(Some(folder_id.clone()), cx);
     });

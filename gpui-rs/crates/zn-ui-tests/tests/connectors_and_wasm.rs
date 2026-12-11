@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use gpui::TestAppContext;
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Affine;
@@ -35,8 +36,7 @@ use zn_services::{ServicesManager, DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT};
 use zn_sync::websync::zip::{write_zip, ZipWriteEntry};
 use zn_ui_state::ActiveTab;
 use zn_ui_tests::{
-    find_repo_demo_pdf, run_headless_gpui_with_fixture, seed_keys, EnvIsolationGuard,
-    TempLibraryFixture, ZnTestHarness,
+    find_repo_demo_pdf, seed_keys, EnvIsolationGuard, TempLibraryFixture, ZnTestHarness,
 };
 use zn_ui_webview::percent_encode_query_value;
 
@@ -1772,15 +1772,11 @@ fn test_2_live_word_com_and_officejs_dual_port_http_contract() {
 // (`POST /connector/saveItems`, `/api/ui/reveal`, `/reader/snapshot`, `/reader/epub`, BBT, MCP)
 // =================================================================================================
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
-)]
-#[test]
-fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state() {
+#[gpui::test]
+fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::seeded("t3-connector-gpui").expect("seed fixture");
 
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("mount ZnTestHarness");
         let (running, port, initial_count) = {
             let st = h.state.read(cx);

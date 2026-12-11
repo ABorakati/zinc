@@ -3,9 +3,9 @@
 //! Every test runs against a throwaway library and a throwaway config folder, never the real
 //! `data/library.sqlite` or the person's own preferences.
 
-use gpui::{AppContext as _, WindowAppearance};
+use gpui::{AppContext as _, TestAppContext, WindowAppearance};
 use zn_ui_state::AppState;
-use zn_ui_tests::{run_headless_gpui_with_fixture, TempLibraryFixture};
+use zn_ui_tests::TempLibraryFixture;
 use zn_ui_theme::tokens::{ColorSchemeId, FontChoice, ThemeMode, ThemeTokens};
 
 fn open(fixture: &TempLibraryFixture) -> AppState {
@@ -32,10 +32,10 @@ fn system_theme_is_dark_only_when_the_computer_is_dark() {
     assert!(tokens(ThemeMode::Dark, false).dark);
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn system_theme_restyles_the_app_when_the_computer_switches() {
-    run_headless_gpui_with_fixture(
+#[gpui::test]
+fn system_theme_restyles_the_app_when_the_computer_switches(cx: &mut TestAppContext) {
+    crate::run_test_app_with_fixture(
+        cx,
         TempLibraryFixture::empty("settings-system-theme").unwrap(),
         |fixture, cx| {
             let mut app_state = open(fixture);
@@ -66,10 +66,10 @@ fn system_theme_restyles_the_app_when_the_computer_switches() {
     );
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn reader_defaults_survive_a_restart() {
-    run_headless_gpui_with_fixture(
+#[gpui::test]
+fn reader_defaults_survive_a_restart(cx: &mut TestAppContext) {
+    crate::run_test_app_with_fixture(
+        cx,
         TempLibraryFixture::empty("settings-reader").unwrap(),
         |fixture, _cx| {
             {
@@ -91,10 +91,10 @@ fn reader_defaults_survive_a_restart() {
     );
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn import_and_link_settings_survive_a_restart() {
-    run_headless_gpui_with_fixture(
+#[gpui::test]
+fn import_and_link_settings_survive_a_restart(cx: &mut TestAppContext) {
+    crate::run_test_app_with_fixture(
+        cx,
         TempLibraryFixture::empty("settings-import").unwrap(),
         |fixture, _cx| {
             {
@@ -113,10 +113,10 @@ fn import_and_link_settings_survive_a_restart() {
     );
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn sidebar_and_menu_bar_choices_survive_a_restart() {
-    run_headless_gpui_with_fixture(
+#[gpui::test]
+fn sidebar_and_menu_bar_choices_survive_a_restart(cx: &mut TestAppContext) {
+    crate::run_test_app_with_fixture(
+        cx,
         TempLibraryFixture::empty("settings-sidebar").unwrap(),
         |fixture, cx| {
             {
@@ -140,10 +140,10 @@ fn sidebar_and_menu_bar_choices_survive_a_restart() {
     );
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn a_preferences_file_from_an_older_version_keeps_the_old_behaviour() {
-    run_headless_gpui_with_fixture(
+#[gpui::test]
+fn a_preferences_file_from_an_older_version_keeps_the_old_behaviour(cx: &mut TestAppContext) {
+    crate::run_test_app_with_fixture(
+        cx,
         TempLibraryFixture::empty("settings-legacy").unwrap(),
         |fixture, _cx| {
             open(fixture).save_prefs_now();

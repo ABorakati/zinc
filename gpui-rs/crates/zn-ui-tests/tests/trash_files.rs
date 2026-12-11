@@ -4,6 +4,7 @@
 
 use std::fs;
 
+use gpui::TestAppContext;
 use serde_json::json;
 use zn_base::error::CoreError;
 use zn_base::traits::{SqlBackend as _, SqlValue};
@@ -13,7 +14,7 @@ use zn_db::db::collections::{
 };
 use zn_db::files::storage::{StoragePatch, set_storage};
 use zn_ui_state::{TrashConfirm, erase_items_with_storage, trash_counts_now};
-use zn_ui_tests::{TempLibraryFixture, ZnTestHarness, run_headless_gpui_with_fixture};
+use zn_ui_tests::{TempLibraryFixture, ZnTestHarness};
 
 const PARENT: &str = "TRASHP01";
 
@@ -283,18 +284,14 @@ fn remove_from_collection_keeps_the_item_in_the_library() {
     }
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread"
-)]
-#[test]
-fn confirming_delete_permanently_erases_and_clears_the_selection() {
+#[gpui::test]
+fn confirming_delete_permanently_erases_and_clears_the_selection(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("trash-confirm").expect("fixture");
     seed_parent(&fixture, PARENT, 1, 1);
     let (file, _) = stored_file(&fixture, "ATT30001", "paper.pdf");
     seed_attachment(&fixture, "ATT30001", PARENT, "imported_file", &file, 1);
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         h.state.update(cx, |st, cx| {
             st.set_view(zn_ui_state::LibraryView::Trash, cx)
@@ -344,12 +341,8 @@ fn confirming_delete_permanently_erases_and_clears_the_selection() {
     });
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread"
-)]
-#[test]
-fn removing_items_from_a_collection_through_the_app_keeps_them() {
+#[gpui::test]
+fn removing_items_from_a_collection_through_the_app_keeps_them(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("trash-app-remove-collection").expect("fixture");
     seed_parent(&fixture, PARENT, 1, 0);
     let coll_key = {
@@ -366,7 +359,7 @@ fn removing_items_from_a_collection_through_the_app_keeps_them() {
         coll.key
     };
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         let view = zn_ui_state::LibraryView::Collection(coll_key.clone());
         h.state.update(cx, |st, cx| st.set_view(view.clone(), cx));

@@ -19,9 +19,7 @@ use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, ExtraState, ItemMenuEntry, LibraryView, PersistedPrefs,
     PopupMenuItem, ReaderTabInfo,
 };
-use zn_ui_tests::{
-    run_headless_gpui_with_fixture, EnvIsolationGuard, TempLibraryFixture, ZnTestHarness,
-};
+use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, ZnTestHarness};
 
 const ALPHA: &str = "MENUA001";
 const BETA: &str = "MENUB002";
@@ -207,12 +205,13 @@ fn toast_titles(h: &ZnTestHarness, cx: &mut gpui::App) -> Vec<String> {
 
 // ---------------------------------------------------------------- the menu
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn item_menu_keeps_the_entries_the_old_app_had_at_the_top_level_or_in_more() {
+#[gpui::test]
+fn item_menu_keeps_the_entries_the_old_app_had_at_the_top_level_or_in_more(
+    cx: &mut TestAppContext,
+) {
     let fixture = TempLibraryFixture::empty("menus-extra-entries").expect("fixture");
     seed_three(&fixture);
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         open_menu_for(&h, cx, ALPHA);
         let top = menu_labels(&h, cx);
@@ -240,12 +239,11 @@ fn item_menu_keeps_the_entries_the_old_app_had_at_the_top_level_or_in_more() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn open_goes_to_the_link_then_the_doi_and_says_when_there_is_nothing() {
+#[gpui::test]
+fn open_goes_to_the_link_then_the_doi_and_says_when_there_is_nothing(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("menus-extra-open").expect("fixture");
     seed_three(&fixture);
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         let seen = capture_urls(&h, cx);
 
@@ -270,9 +268,8 @@ fn open_goes_to_the_link_then_the_doi_and_says_when_there_is_nothing() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn locate_submenu_follows_the_engine_list_and_the_list_is_kept() {
+#[gpui::test]
+fn locate_submenu_follows_the_engine_list_and_the_list_is_kept(cx: &mut TestAppContext) {
     const OPEN_SEARCH: &str = r#"<?xml version="1.0"?>
 <OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/" xmlns:z="http://www.zotero.org/namespaces/openSearch#">
   <ShortName>Example</ShortName>
@@ -284,7 +281,7 @@ fn locate_submenu_follows_the_engine_list_and_the_list_is_kept() {
 
     let fixture = TempLibraryFixture::empty("menus-extra-locate").expect("fixture");
     seed_three(&fixture);
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         let seen = capture_urls(&h, cx);
 
@@ -393,9 +390,8 @@ fn locate_submenu_follows_the_engine_list_and_the_list_is_kept() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn engines_import_from_zotero_by_name() {
+#[gpui::test]
+fn engines_import_from_zotero_by_name(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("menus-extra-import").expect("fixture");
     let zotero = fixture.dir.join("zotero-data");
     std::fs::create_dir_all(zotero.join("locate")).expect("locate folder");
@@ -407,7 +403,7 @@ fn engines_import_from_zotero_by_name() {
         ]"#,
     )
     .expect("write engines.json");
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         let dir = fixture.dir.join("zotero-data");
         h.state
@@ -434,9 +430,8 @@ fn engines_import_from_zotero_by_name() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn collection_entries_add_show_and_tick() {
+#[gpui::test]
+fn collection_entries_add_show_and_tick(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("menus-extra-collections").expect("fixture");
     seed_three(&fixture);
     let (child_key, solo_key) = {
@@ -469,7 +464,7 @@ fn collection_entries_add_show_and_tick() {
             .expect("alpha in solo");
         (child.key, solo.key)
     };
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
 
         // The tree: a collection with subcollections opens a list that starts with itself.
@@ -543,12 +538,11 @@ fn collection_entries_add_show_and_tick() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn read_marks_my_publications_export_and_references_entries_act() {
+#[gpui::test]
+fn read_marks_my_publications_export_and_references_entries_act(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("menus-extra-acts").expect("fixture");
     seed_three(&fixture);
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         let unread = |cx: &mut gpui::App| {
             let st = h.state.read(cx);
@@ -615,9 +609,8 @@ fn read_marks_my_publications_export_and_references_entries_act() {
 
 // ---------------------------------------------------------------- read state
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn read_state_follows_the_old_rule_and_format() {
+#[gpui::test]
+fn read_state_follows_the_old_rule_and_format(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("menus-extra-read-state").expect("fixture");
     // The file the old app wrote: it began in 2020, and it knows ALPHA is read.
     std::fs::write(
@@ -636,7 +629,7 @@ fn read_state_follows_the_old_rule_and_format() {
         0,
         None,
     );
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         let is_unread = |cx: &mut gpui::App, key: &str| {
             let st = h.state.read(cx);
@@ -679,9 +672,8 @@ fn read_state_follows_the_old_rule_and_format() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn read_state_survives_a_restart() {
+#[gpui::test]
+fn read_state_survives_a_restart(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("menus-extra-read-restart").expect("fixture");
     seed_three(&fixture);
     seed_item(
@@ -694,7 +686,7 @@ fn read_state_survives_a_restart() {
         0,
         None,
     );
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         let unread_of = |st: &AppState, key: &str| {
             let item = st.items.iter().find(|i| i.key == key).unwrap();
@@ -734,9 +726,10 @@ fn read_state_survives_a_restart() {
 
 // ---------------------------------------------------------------- tags
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn tag_rename_and_delete_reach_child_trashed_and_over_five_thousand_items() {
+#[gpui::test]
+fn tag_rename_and_delete_reach_child_trashed_and_over_five_thousand_items(
+    cx: &mut TestAppContext,
+) {
     let fixture = TempLibraryFixture::empty("menus-extra-tags").expect("fixture");
     {
         let db = fixture.open_db().expect("open fixture");
@@ -780,7 +773,7 @@ fn tag_rename_and_delete_reach_child_trashed_and_over_five_thousand_items() {
         }
         db.commit().expect("commit");
     }
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         let count = |tag: &str| -> i64 {
             let db = fixture.open_db().expect("open fixture");
@@ -810,11 +803,10 @@ fn tag_rename_and_delete_reach_child_trashed_and_over_five_thousand_items() {
 
 // ---------------------------------------------------------------- tabs at the state level
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn tab_functions_walk_library_documents_and_settings() {
+#[gpui::test]
+fn tab_functions_walk_library_documents_and_settings(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("menus-extra-tabs-state").expect("fixture");
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         let tab = |id: &str| ReaderTabInfo {
             id: id.to_owned(),
@@ -1072,9 +1064,8 @@ fn strs(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn default_item_menu_has_exactly_zotero_s_groups_and_a_more_submenu() {
+#[gpui::test]
+fn default_item_menu_has_exactly_zotero_s_groups_and_a_more_submenu(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("menus-extra-default-shape").expect("fixture");
     seed_three(&fixture);
     seed_item(
@@ -1087,7 +1078,7 @@ fn default_item_menu_has_exactly_zotero_s_groups_and_a_more_submenu() {
         0,
         None,
     );
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
 
         // A regular item: open, attach, collect and copy, then the Trash, then More.
@@ -1127,12 +1118,11 @@ fn default_item_menu_has_exactly_zotero_s_groups_and_a_more_submenu() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn everything_the_old_menu_offered_is_still_reachable() {
+#[gpui::test]
+fn everything_the_old_menu_offered_is_still_reachable(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("menus-extra-reachable").expect("fixture");
     seed_three(&fixture);
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         open_menu_for(&h, cx, ALPHA);
         let mut reachable = menu_labels(&h, cx);
@@ -1185,13 +1175,12 @@ fn everything_the_old_menu_offered_is_still_reachable() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn trash_and_selection_conditions_still_apply() {
+#[gpui::test]
+fn trash_and_selection_conditions_still_apply(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("menus-extra-conditions").expect("fixture");
     seed_three(&fixture);
     seed_item(&fixture, "GONE0001", "book", "Thrown away", json!({}), OLD, 1, None);
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
 
         // In the Trash: Restore and Delete Permanently take the place of Move to Trash.
@@ -1225,12 +1214,11 @@ fn trash_and_selection_conditions_still_apply() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn add_note_and_add_attachment_act_on_the_item() {
+#[gpui::test]
+fn add_note_and_add_attachment_act_on_the_item(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("menus-extra-add-note").expect("fixture");
     seed_three(&fixture);
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
 
         open_menu_for(&h, cx, BETA);
@@ -1270,12 +1258,11 @@ fn add_note_and_add_attachment_act_on_the_item() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn hiding_and_reordering_entries_changes_the_menu_and_is_saved() {
+#[gpui::test]
+fn hiding_and_reordering_entries_changes_the_menu_and_is_saved(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("menus-extra-customise").expect("fixture");
     seed_three(&fixture);
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         open_menu_for(&h, cx, ALPHA);
         let default_shape = menu_shape(&h, cx);
@@ -1357,12 +1344,11 @@ fn hiding_and_reordering_entries_changes_the_menu_and_is_saved() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn the_popup_never_grows_past_the_window_and_scrolls_when_it_must() {
+#[gpui::test]
+fn the_popup_never_grows_past_the_window_and_scrolls_when_it_must(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("menus-extra-popup-height").expect("fixture");
     seed_three(&fixture);
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         open_menu_for(&h, cx, ALPHA);
         click(&h, cx, "More ›");

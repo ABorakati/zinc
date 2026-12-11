@@ -1,32 +1,23 @@
 //! GPUI View Mount, Observer Propagation & Event Lifecycle Tests (`zn-ui-tests`).
 //!
-//! Note on `gpui::TestAppContext` / `#[gpui::test]`:
-//! Enabling `gpui/test-support` pulls in `gpui_util/test-support` -> `git2`, which is unavailable
-//! in offline builds without network access. Instead, these integration tests drive GPUI's native
-//! `gpui::Application::headless()` runtime (`run_headless_gpui`), mounting genuine GPUI entities
+//! Drives GPUI's `#[gpui::test]` (`TestAppContext`) runtime, mounting genuine GPUI entities
 //! (`AppState`, `TopBarView`, `SidebarView`, `ItemsPaneView`, `ItemPaneView`, `ReaderView`,
 //! `SettingsView`, `OverlayHostView`) and verifying state transitions, observers, theme globals,
-//! menu actions, dialogs, toasts, and cross-view synchronization deterministically.
+//! menu actions, dialogs, toasts, and cross-view synchronization deterministically on all OSes.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
+use gpui::TestAppContext;
 use zn_ui_state::{
     ActiveDialog, ActiveTab, GroupBy, LibraryView, MenuAction, QuickSearchMode, SortDir, ViewMode,
 };
-use zn_ui_tests::{
-    TempLibraryFixture, ZnTestHarness, find_repo_demo_pdf, run_headless_gpui,
-    run_headless_gpui_with_fixture, seed_keys,
-};
+use zn_ui_tests::{TempLibraryFixture, ZnTestHarness, find_repo_demo_pdf, seed_keys};
 use zn_ui_theme::tokens::{ColorSchemeId, ThemeMode, ThemeTokens};
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
-)]
-#[test]
-fn mounts_all_real_gpui_views_on_demo_library_and_propagates_observers() {
-    run_headless_gpui(|cx| {
+#[gpui::test]
+fn mounts_all_real_gpui_views_on_demo_library_and_propagates_observers(cx: &mut TestAppContext) {
+    crate::run_test_app(cx, |cx| {
         let h = ZnTestHarness::demo(cx).expect("demo harness mounts cleanly");
 
         let notify_count = Rc::new(Cell::new(0usize));
@@ -86,16 +77,14 @@ fn mounts_all_real_gpui_views_on_demo_library_and_propagates_observers() {
     });
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
-)]
-#[test]
-fn theme_globals_dialogs_menus_toasts_settings_and_reader_tabs_work_end_to_end() {
+#[gpui::test]
+fn theme_globals_dialogs_menus_toasts_settings_and_reader_tabs_work_end_to_end(
+    cx: &mut TestAppContext,
+) {
     let fixture = TempLibraryFixture::seeded("harness-lifecycle").expect("seed fixture");
     let demo_pdf = find_repo_demo_pdf().map(|p| p.to_string_lossy().into_owned());
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("fixture harness mounts");
 
         // 1. Theme global update (Light -> Dark + Midnight scheme)

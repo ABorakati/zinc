@@ -29,7 +29,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use gpui::{AppContext as _, Entity};
+use gpui::{AppContext as _, Entity, TestAppContext};
 use serde_json::{Map, Value, json};
 use zn_base::error::CoreResult;
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse, SqlBackend};
@@ -49,10 +49,7 @@ use zn_ui_reader::{
 use zn_ui_state::{
     ActiveTab, AppState, CardDensity, LibraryView, MenuAction, QuickSearchMode, ViewMode,
 };
-use zn_ui_tests::{
-    TempLibraryFixture, ZnTestHarness, find_repo_demo_pdf, run_headless_gpui,
-    run_headless_gpui_with_fixture,
-};
+use zn_ui_tests::{TempLibraryFixture, ZnTestHarness, find_repo_demo_pdf};
 use zn_wasm_runtime::PluginHostRuntime;
 
 /// Minimal valid WebAssembly core module exporting `(func (export "add") (param i32 i32) (result i32))`.
@@ -84,9 +81,8 @@ fn repo_root() -> PathBuf {
 // Test 1 — Plugin Install & Uninstall E2E through PluginHostRuntime + AppState
 // =================================================================================================
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
-#[test]
-fn e2e_workflow_1_plugin_install_permissions_toggle_and_uninstall() {
+#[gpui::test]
+fn e2e_workflow_1_plugin_install_permissions_toggle_and_uninstall(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::seeded("e2e-plugin-lifecycle").expect("seed fixture");
 
     // -------------------------------------------------------------------------
@@ -321,7 +317,7 @@ fn e2e_workflow_1_plugin_install_permissions_toggle_and_uninstall() {
     // Part B: Full AppState headless GPUI Plugin Install / Toggle / Uninstall E2E
     // -------------------------------------------------------------------------
     let znplugin_path_for_gpui = znplugin_path.clone();
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("mount AppState harness");
 
         // Install `.znplugin` through AppState::install_plugin_from_path (writes into isolated fixture.appdata_dir)
@@ -687,9 +683,10 @@ impl HttpBackend for MockZoteroV3Http {
     }
 }
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
-#[test]
-fn e2e_workflow_2_zotero_v3_two_way_sync_pull_edit_push_and_conflict_resolution() {
+#[gpui::test]
+fn e2e_workflow_2_zotero_v3_two_way_sync_pull_edit_push_and_conflict_resolution(
+    cx: &mut TestAppContext,
+) {
     let fixture = TempLibraryFixture::empty("e2e-zotero-v3-sync").expect("create temp fixture");
     let db = fixture.open_db().expect("open temp RusqliteBackend");
     let db_path = fixture.db_path_str().expect("db path").to_owned();
@@ -924,7 +921,7 @@ fn e2e_workflow_2_zotero_v3_two_way_sync_pull_edit_push_and_conflict_resolution(
     drop(db);
 
     // Verify synced & conflict-resolved library opens cleanly in headless GPUI AppState
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open synced library in AppState");
         let st = h.state.read(cx);
         assert!(
@@ -1185,11 +1182,12 @@ fn e2e_workflow_3_hayro_pdf_reader_citations_overlay_reading_view_and_annotation
 // Test 4 — Responsive Layout + Demo Library `open_with_backend` E2E
 // =================================================================================================
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads")]
-#[test]
-fn e2e_workflow_4_responsive_layout_and_open_with_backend_crud_search_persistence() {
+#[gpui::test]
+fn e2e_workflow_4_responsive_layout_and_open_with_backend_crud_search_persistence(
+    cx: &mut TestAppContext,
+) {
     // Part A: In-memory `RusqliteBackend` passed via `AppState::open_with_backend(..., seed_demo=true)`
-    run_headless_gpui(|cx| {
+    crate::run_test_app(cx, |cx| {
         let mem_db = RusqliteBackend::open_library(":memory:").expect("open in-memory sqlite");
         let app_state = AppState::open_with_backend(
             Box::new(mem_db),
@@ -1330,7 +1328,7 @@ fn e2e_workflow_4_responsive_layout_and_open_with_backend_crud_search_persistenc
     );
 
     let (created_key, trashed_key) =
-        run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+        crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
             let db_path = fixture.db_path_str().expect("db path").to_owned();
             let backend = RusqliteBackend::open_library(&db_path).expect("open temp backend");
             let app_state = AppState::open_with_backend(

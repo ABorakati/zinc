@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+use gpui::TestAppContext;
 use serde_json::{json, Value};
 use zn_cite_runtime::{
     parse_zotero_styles_index, search_repo_styles, search_styles, CiteOutputFormat, CiteRuntime,
@@ -38,8 +39,7 @@ use zn_ui_state::{
     SavedSearchCondition, SavedSearchDef, SortDir, SortLevel, COLLECTION_ICONS, COLLECTION_PALETTE,
 };
 use zn_ui_tests::{
-    find_repo_demo_pdf, run_headless_gpui_with_fixture, seed_keys, seed_large_library,
-    TempLibraryFixture, ZnTestHarness,
+    find_repo_demo_pdf, seed_keys, seed_large_library, TempLibraryFixture, ZnTestHarness,
 };
 use zn_ui_theme::bidi::{
     base_dir, bidi_isolate, block_align, block_dir, field_direction, is_rtl, safe_truncate_chars,
@@ -56,15 +56,11 @@ use zn_wasm_runtime::{
 // 1. Library, Filtering, Sorting & Grouping
 // =================================================================================================
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
-)]
-#[test]
-fn scenario_1_library_grouping_multilevel_sort_and_quick_search_modes() {
+#[gpui::test]
+fn scenario_1_library_grouping_multilevel_sort_and_quick_search_modes(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::seeded("s1-lib").expect("seed fixture");
 
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         // First verify demo library opens cleanly
         let demo = ZnTestHarness::demo(cx).expect("open demo library");
         assert_eq!(demo.state.read(cx).items.len(), 6);
@@ -186,16 +182,12 @@ fn scenario_1_library_grouping_multilevel_sort_and_quick_search_modes() {
     });
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
-)]
-#[test]
-fn scenario_1_star_read_state_atomic_persistence_and_trash_lifecycle() {
+#[gpui::test]
+fn scenario_1_star_read_state_atomic_persistence_and_trash_lifecycle(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::seeded("s1-star-trash").expect("seed fixture");
     let read_state_file = fixture.read_state_path.clone();
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
 
         // Star / Unstar toggles the "Starred" tag cleanly
@@ -289,12 +281,10 @@ fn scenario_1_star_read_state_atomic_persistence_and_trash_lifecycle() {
 // 2. Collections Customization, Saved Searches & Tags
 // =================================================================================================
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
-)]
-#[test]
-fn scenario_2_collections_customization_sections_sort_group_and_reparent_cycle_guard() {
+#[gpui::test]
+fn scenario_2_collections_customization_sections_sort_group_and_reparent_cycle_guard(
+    cx: &mut TestAppContext,
+) {
     let fixture = TempLibraryFixture::seeded("s2-cols").expect("seed fixture");
     let style_path = fixture.collection_style_path.clone();
 
@@ -302,7 +292,7 @@ fn scenario_2_collections_customization_sections_sort_group_and_reparent_cycle_g
     assert_eq!(COLLECTION_PALETTE.len(), 8);
     assert_eq!(COLLECTION_ICONS.len(), 24);
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
 
         // Pin two collections in specific order, set custom color & Lucide icon, create/rename/delete sections
@@ -432,15 +422,11 @@ fn scenario_2_collections_customization_sections_sort_group_and_reparent_cycle_g
     });
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
-)]
-#[test]
-fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
+#[gpui::test]
+fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::seeded("s2-search-tags").expect("seed fixture");
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
 
         // Exercise Saved Search operators directly (`contains`, `doesNotContain`, `is`, `isNot`,
@@ -644,15 +630,13 @@ fn scenario_2_saved_searches_all_operators_live_edit_and_tags_reveal() {
 // 3. ItemPane, Creators, Fuzzy Dates & Zotero v9 Rich Notes
 // =================================================================================================
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
-)]
-#[test]
-fn scenario_3_itempane_fields_fuzzy_dates_creators_related_and_v9_rich_notes() {
+#[gpui::test]
+fn scenario_3_itempane_fields_fuzzy_dates_creators_related_and_v9_rich_notes(
+    cx: &mut TestAppContext,
+) {
     let fixture = TempLibraryFixture::seeded("s3-itempane").expect("seed fixture");
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
 
         // 1. Inline field edits + fuzzy free-text dates ("Spring 2020", "c. 1890")

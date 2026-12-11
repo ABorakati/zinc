@@ -5,9 +5,9 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::App;
+use gpui::{App, TestAppContext};
 use zn_ui_state::GroupBy;
-use zn_ui_tests::{ZnTestHarness, run_headless_gpui_with_fixture, seed_large_library};
+use zn_ui_tests::{ZnTestHarness, seed_large_library};
 
 /// Items seeded: well over one page (the app loads 500 first, the database caps one request at 1,000).
 const ITEMS: usize = 1500;
@@ -40,11 +40,10 @@ fn wait_for_full_load(h: &ZnTestHarness, cx: &mut App) {
     }
 }
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-#[test]
-fn group_by_year_covers_every_year_with_full_counts() {
+#[gpui::test]
+fn group_by_year_covers_every_year_with_full_counts(cx: &mut TestAppContext) {
     let fixture = seed_large_library(ITEMS).expect("seed temp library");
-    run_headless_gpui_with_fixture(fixture, |fx, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fx, cx| {
         let h = ZnTestHarness::from_fixture(fx, cx).expect("mount harness");
         wait_for_full_load(&h, cx);
         assert_eq!(h.state.read(cx).total_items, ITEMS as i64);
@@ -71,11 +70,10 @@ fn group_by_year_covers_every_year_with_full_counts() {
     });
 }
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-#[test]
-fn grouped_list_rows_reach_the_last_item_of_the_last_group() {
+#[gpui::test]
+fn grouped_list_rows_reach_the_last_item_of_the_last_group(cx: &mut TestAppContext) {
     let fixture = seed_large_library(ITEMS).expect("seed temp library");
-    run_headless_gpui_with_fixture(fixture, |fx, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fx, cx| {
         let h = ZnTestHarness::from_fixture(fx, cx).expect("mount harness");
         h.state.update(cx, |st, cx| st.set_group_by(GroupBy::Year, cx));
         wait_for_full_load(&h, cx);
@@ -101,11 +99,10 @@ fn grouped_list_rows_reach_the_last_item_of_the_last_group() {
     });
 }
 
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-#[test]
-fn ungrouped_list_exposes_every_item() {
+#[gpui::test]
+fn ungrouped_list_exposes_every_item(cx: &mut TestAppContext) {
     let fixture = seed_large_library(ITEMS).expect("seed temp library");
-    run_headless_gpui_with_fixture(fixture, |fx, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fx, cx| {
         let h = ZnTestHarness::from_fixture(fx, cx).expect("mount harness");
         h.state.update(cx, |st, cx| st.set_group_by(GroupBy::None, cx));
         wait_for_full_load(&h, cx);

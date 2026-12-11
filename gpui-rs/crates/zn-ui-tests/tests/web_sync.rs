@@ -12,14 +12,15 @@
 //!   download, incremental pull, remote deletes, push (create/edit/delete), conflicts, the 412
 //!   re-pull + retry, file download (redirect + checksum) and file upload (new + replaced),
 //!   read-only keys and rejected keys.
-//! - `zn_sync::websync::service::WebSyncService`: group libraries. `ServicesManager` only syncs
-//!   My Library, so groups are driven through the engine below it: discovery, per-group pull,
-//!   permissions (editable / files editable), group push with the group's own library version,
-//!   group file download + upload, and read-only groups never receiving a write.
+//! - `zn_sync::websync::service::WebSyncService`: group libraries, `Retry-After` / `Backoff`
+//!   pacing, per-object `failed: 412` batch-write conflicts, annotation sync, and snapshot ZIP
+//!   downloads/restores. `ServicesManager` only syncs My Library, so these are driven through the
+//!   engine below it over real `ureq` sockets: discovery, per-group pull, permissions (editable /
+//!   files editable), group push with the group's own library version, group file download +
+//!   upload, read-only groups never receiving a write, rate-limit backoff/retry, partial batch
+//!   conflicts, annotation pull/push/delete, and snapshot ZIP extraction with traversal filtering.
 //!
-//! Not covered (no hook in the existing services, or out of scope for this file): `Retry-After` /
-//! `Backoff` pacing, WebDAV file storage, snapshot ZIP downloads, annotation sync, the per-object
-//! `failed: 412` entry of a batch write, and file conflict copies.
+//! Not covered (out of scope for this file): WebDAV file storage and file conflict copies.
 //!
 //! All libraries are throwaway temp libraries (`TempLibraryFixture::empty`); nothing leaves the
 //! machine: every API call is routed to the fake by path, whatever base URL the engine built.
@@ -27,7 +28,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -36,6 +37,7 @@ use serde_json::{json, Map, Value};
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse, SqlBackend, SqlValue};
+use zn_db::db::annotations::{delete_annotations, get_annotations, upsert_annotations_at};
 use zn_db::db::items::{
     create_item, get_item_detail, patch_item, patch_item_at, CreateItemOptions,
 };
@@ -49,6 +51,7 @@ use zn_sync::import::resolve_files::md5_bytes;
 use zn_sync::websync::keystore::MemoryKeyStore;
 use zn_sync::websync::service::{WebSyncOptions, WebSyncService};
 use zn_sync::websync::state::FilesMode;
+use zn_sync::websync::zip::{write_zip, ZipWriteEntry};
 use zn_ui_tests::TempLibraryFixture;
 
 const API_KEY: &str = "fake-zotero-api-key";
@@ -228,6 +231,10 @@ struct State {
     key_leaks: Vec<String>,
     /// Run (once each, in order) just before the next library write is evaluated.
     before_write: Vec<Box<dyn FnOnce(&mut State) + Send>>,
+    /// One-shot canned replies `(path_substring, reply)` injected on matching API requests.
+    inject_api_replies: Vec<(String, Reply)>,
+    /// One-shot response headers `(path_substring, name, value)` added to matching 200 API replies.
+    extra_api_headers: Vec<(String, String, String)>,
     log: Vec<Logged>,
 }
 
@@ -245,6 +252,8 @@ impl State {
             next_upload: 1,
             key_leaks: Vec::new(),
             before_write: Vec::new(),
+            inject_api_replies: Vec::new(),
+            extra_api_headers: Vec::new(),
             log: Vec::new(),
         }
     }
@@ -473,7 +482,15 @@ fn route(st: &mut State, base: &str, req: &Req) -> Reply {
 }
 
 fn api(st: &mut State, base: &str, req: &Req, segs: &[&str]) -> Reply {
-    match segs {
+    if let Some(pos) = st
+        .inject_api_replies
+        .iter()
+        .position(|(needle, _)| req.path.contains(needle.as_str()))
+    {
+        let (_, reply) = st.inject_api_replies.remove(pos);
+        return reply;
+    }
+    let mut reply = match segs {
         ["keys", "current"] => keys_current(st),
         ["users", user, "groups"] if user.parse::<i64>().ok() == Some(st.user_id) => {
             groups_list(st, req)
@@ -486,7 +503,18 @@ fn api(st: &mut State, base: &str, req: &Req, segs: &[&str]) -> Reply {
             _ => Reply::text(404, "no such group"),
         },
         _ => Reply::text(404, "not found"),
+    };
+    if reply.status == 200 {
+        if let Some(pos) = st
+            .extra_api_headers
+            .iter()
+            .position(|(needle, _, _)| req.path.contains(needle.as_str()))
+        {
+            let (_, name, value) = st.extra_api_headers.remove(pos);
+            reply = reply.with_header(&name, &value);
+        }
     }
+    reply
 }
 
 fn keys_current(st: &State) -> Reply {
@@ -905,6 +933,23 @@ impl FakeZotero {
 
     fn before_next_write(&self, hook: impl FnOnce(&mut State) + Send + 'static) {
         self.with(|st| st.before_write.push(Box::new(hook)));
+    }
+
+    fn inject_next_reply(&self, path_substring: &str, reply: Reply) {
+        self.with(|st| {
+            st.inject_api_replies
+                .push((path_substring.to_owned(), reply));
+        });
+    }
+
+    fn inject_next_header(&self, path_substring: &str, name: &str, value: &str) {
+        self.with(|st| {
+            st.extra_api_headers.push((
+                path_substring.to_owned(),
+                name.to_owned(),
+                value.to_owned(),
+            ));
+        });
     }
 
     fn log_len(&self) -> usize {
@@ -2061,4 +2106,462 @@ fn group_libraries_sync_files_and_read_only_groups_never_receive_writes() {
         ro_status.pending, 1,
         "the unsent local change is kept, not dropped"
     );
+}
+
+// =================================================================================================
+// Live HTTP protocol edge cases: per-object 412, Retry-After / Backoff, annotations, snapshot ZIPs
+// =================================================================================================
+
+#[test]
+fn batch_write_per_object_412_commits_clean_item_and_repulls_conflicted_item() {
+    let fixture = TempLibraryFixture::empty("web-sync-batch-412").expect("create temp library");
+    let db = fixture.open_db().expect("open temp library");
+    let fake = FakeZotero::start();
+    let http = LocalHttp::new(&fake.base);
+    fake.with(|st| {
+        st.user.put_item(
+            "BATCHOK1",
+            json!({"title": "Clean original", "dateModified": "2026-01-10T08:00:00Z"}),
+        );
+        st.user.put_item(
+            "BATCHCF1",
+            json!({"title": "Conflicted original", "dateModified": "2026-01-10T08:00:01Z"}),
+        );
+    });
+
+    let base = fake.base.clone();
+    let svc = WebSyncService::new(
+        &db,
+        WebSyncOptions {
+            key_store: Some(Arc::new(MemoryKeyStore::new(None))),
+            api_base: Some(Arc::new(move || base.clone())),
+            data_dir: Some(fixture.dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    );
+    svc.set_key(&db, &http, API_KEY)
+        .expect("the key is accepted");
+    svc.set_options(&db, Some(true), Some(FilesMode::Off))
+        .expect("enable pushing");
+
+    let first = svc.sync_now(&db, &NativeFs, &http).expect("initial sync");
+    assert_eq!(first.last_error, None, "{first:?}");
+    assert_eq!(title_of(&db, "BATCHOK1").as_deref(), Some("Clean original"));
+    assert_eq!(
+        title_of(&db, "BATCHCF1").as_deref(),
+        Some("Conflicted original")
+    );
+
+    // Edit both items locally so both go out in one batched POST.
+    patch_title_at(&db, "BATCHOK1", "Clean local edit", "2026-06-01T10:00:00Z");
+    patch_title_at(
+        &db,
+        "BATCHCF1",
+        "Conflicting local edit",
+        "2026-06-01T10:00:00Z",
+    );
+
+    // Advance only BATCHCF1's per-object version on the server while keeping the library header
+    // version unchanged so the batch POST returns HTTP 200 with a per-object `failed: 412`.
+    fake.before_next_write(|st| {
+        if let Some((ver, data)) = st.user.items.get_mut("BATCHCF1") {
+            *ver = 3;
+            data.insert("version".to_owned(), json!(3));
+            data.insert("title".to_owned(), json!("Concurrent remote edit"));
+            data.insert("dateModified".to_owned(), json!("2026-06-01T12:00:00Z"));
+        }
+    });
+
+    let mark = fake.log_len();
+    let second = svc.sync_now(&db, &NativeFs, &http).expect("second sync");
+    assert!(
+        second
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("BATCHCF1")),
+        "per-object 412 failure should be surfaced in last_error: {second:?}"
+    );
+
+    // The clean item was committed in the batch POST; the conflicted item triggered a re-pull
+    // and resolved to the newer remote version while recording a conflict entry.
+    fake.with(|st| {
+        assert_eq!(
+            st.user.title("BATCHOK1").as_deref(),
+            Some("Clean local edit")
+        );
+        assert_eq!(
+            st.user.title("BATCHCF1").as_deref(),
+            Some("Concurrent remote edit")
+        );
+    });
+    assert_eq!(
+        title_of(&db, "BATCHOK1").as_deref(),
+        Some("Clean local edit")
+    );
+    assert_eq!(
+        title_of(&db, "BATCHCF1").as_deref(),
+        Some("Concurrent remote edit")
+    );
+    assert_eq!(local_item_version(&db, "BATCHOK1"), Some(3));
+    assert_eq!(local_item_version(&db, "BATCHCF1"), Some(3));
+    assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_outbox"), 0);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) AS n FROM sync_conflicts WHERE key = 'BATCHCF1'"
+        ),
+        1,
+        "per-object 412 conflict must be recorded for BATCHCF1"
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) AS n FROM sync_conflicts WHERE key = 'BATCHOK1'"
+        ),
+        0,
+        "BATCHOK1 succeeded cleanly and must not have a conflict"
+    );
+
+    // Wire proof: batch POST returned 200 (not library-level 412) and was followed by a re-pull.
+    let log = fake.log_since(mark);
+    let post_idx = log
+        .iter()
+        .position(|l| l.req.method == "POST" && l.req.path == "/users/42/items")
+        .expect("batch POST recorded");
+    assert_eq!(log[post_idx].status, 200);
+    assert!(
+        log[post_idx + 1..]
+            .iter()
+            .any(|l| l.req.method == "GET" && l.req.path == "/users/42/items"),
+        "a per-object 412 must trigger a follow-up GET pull"
+    );
+}
+
+#[test]
+fn retry_after_and_backoff_headers_pace_and_retry_over_live_http() {
+    let fixture = TempLibraryFixture::empty("web-sync-backoff").expect("create temp library");
+    let db = fixture.open_db().expect("open temp library");
+    let fake = FakeZotero::start();
+    let http = LocalHttp::new(&fake.base);
+    fake.with(|st| {
+        st.user.put_item(
+            "PACED001",
+            json!({"title": "Paced paper", "dateModified": "2026-01-10T08:00:00Z"}),
+        );
+    });
+
+    // Inject a 429 + Retry-After on the first /items call, then a Backoff header on the retried
+    // 200 /items response so the following request pauses before hitting the wire.
+    fake.inject_next_reply(
+        "/users/42/items",
+        Reply::text(429, "Too Many Requests").with_header("Retry-After", "7"),
+    );
+    fake.inject_next_header("/users/42/items", "Backoff", "3");
+
+    let now_ms = Arc::new(AtomicI64::new(1_000_000));
+    let sleeps = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let now_for_client = Arc::clone(&now_ms);
+    let now_for_sleep = Arc::clone(&now_ms);
+    let sleeps_for_client = Arc::clone(&sleeps);
+
+    let base = fake.base.clone();
+    let svc = WebSyncService::new(
+        &db,
+        WebSyncOptions {
+            key_store: Some(Arc::new(MemoryKeyStore::new(None))),
+            api_base: Some(Arc::new(move || base.clone())),
+            sleep: Some(Arc::new(move |ms| {
+                sleeps_for_client
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(ms);
+                now_for_sleep.fetch_add(ms as i64, Ordering::SeqCst);
+            })),
+            now: Some(Arc::new(move || now_for_client.load(Ordering::SeqCst))),
+            data_dir: Some(fixture.dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    );
+    svc.set_key(&db, &http, API_KEY)
+        .expect("the key is accepted");
+    svc.set_options(&db, Some(false), Some(FilesMode::Off))
+        .expect("configure pull-only sync");
+
+    let status = svc.sync_now(&db, &NativeFs, &http).expect("paced sync");
+    assert_eq!(status.last_error, None, "{status:?}");
+    assert_eq!(title_of(&db, "PACED001").as_deref(), Some("Paced paper"));
+
+    let recorded = sleeps.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(
+        recorded.contains(&7_000),
+        "expected Retry-After: 7 pause (7000 ms), got {recorded:?}"
+    );
+    assert!(
+        recorded.contains(&3_000),
+        "expected Backoff: 3 pause (3000 ms), got {recorded:?}"
+    );
+
+    let log = fake.log_since(0);
+    let item_statuses: Vec<u16> = log
+        .iter()
+        .filter(|l| l.req.method == "GET" && l.req.path == "/users/42/items")
+        .map(|l| l.status)
+        .collect();
+    assert!(
+        item_statuses.first() == Some(&429) && item_statuses.contains(&200),
+        "expected 429 followed by retried 200 on /users/42/items; got {item_statuses:?}"
+    );
+}
+
+#[test]
+fn annotations_pull_push_and_delete_over_live_http() {
+    let fixture = TempLibraryFixture::empty("web-sync-annotations").expect("create temp library");
+    let db = fixture.open_db().expect("open temp library");
+    let fake = FakeZotero::start();
+    let http = LocalHttp::new(&fake.base);
+    fake.with(|st| {
+        st.user.put_item(
+            "ANNPAP01",
+            json!({"title": "Annotated paper", "dateModified": "2026-01-10T08:00:00Z"}),
+        );
+        st.user.put_item(
+            "ANNATT01",
+            json!({
+                "itemType": "attachment",
+                "parentItem": "ANNPAP01",
+                "linkMode": "imported_file",
+                "contentType": "application/pdf",
+                "filename": "paper.pdf",
+                "title": "paper.pdf",
+                "dateModified": "2026-01-10T08:00:01Z"
+            }),
+        );
+        st.user.put_item(
+            "ANNREM01",
+            json!({
+                "itemType": "annotation",
+                "parentItem": "ANNATT01",
+                "annotationType": "highlight",
+                "annotationColor": "#ffd400",
+                "annotationSortIndex": "00001|000000|00000",
+                "annotationPosition": "{\"pageIndex\":0,\"rects\":[[10,20,100,40]]}",
+                "annotationText": "Remote highlighted sentence",
+                "annotationComment": "Remote note",
+                "annotationPageLabel": "1",
+                "dateModified": "2026-01-10T08:00:02Z"
+            }),
+        );
+    });
+
+    let base = fake.base.clone();
+    let svc = WebSyncService::new(
+        &db,
+        WebSyncOptions {
+            key_store: Some(Arc::new(MemoryKeyStore::new(None))),
+            api_base: Some(Arc::new(move || base.clone())),
+            data_dir: Some(fixture.dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    );
+    svc.set_key(&db, &http, API_KEY)
+        .expect("the key is accepted");
+    svc.set_options(&db, Some(true), Some(FilesMode::Off))
+        .expect("enable pushing");
+
+    // 1. Pull remote annotation into local `annotations` table.
+    let first = svc.sync_now(&db, &NativeFs, &http).expect("initial sync");
+    assert_eq!(first.last_error, None, "{first:?}");
+    let local_anns = get_annotations(&db, "ANNATT01").expect("read local annotations");
+    assert_eq!(local_anns.len(), 1, "{local_anns:?}");
+    assert_eq!(local_anns[0]["id"], "ANNREM01");
+    assert_eq!(local_anns[0]["type"], "highlight");
+    assert_eq!(local_anns[0]["color"], "#ffd400");
+    assert_eq!(local_anns[0]["text"], "Remote highlighted sentence");
+    assert_eq!(local_anns[0]["comment"], "Remote note");
+    assert_eq!(local_anns[0]["position"]["pageIndex"], 0);
+
+    // 2. Create a local annotation and push it to FakeZotero as a Web API v3 annotation item.
+    upsert_annotations_at(
+        &db,
+        "ANNATT01",
+        &[json!({
+            "id": "ANNLOC01",
+            "type": "highlight",
+            "color": "#5fb236",
+            "sortIndex": "00002|000000|00000",
+            "position": { "pageIndex": 1, "rects": [[15, 25, 120, 45]] },
+            "text": "Local highlight",
+            "comment": "Added locally",
+            "pageLabel": "2"
+        })],
+        Some("2026-02-01T10:00:00Z"),
+    )
+    .expect("upsert local annotation");
+
+    let second = svc.sync_now(&db, &NativeFs, &http).expect("push sync");
+    assert_eq!(second.last_error, None, "{second:?}");
+    assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_outbox"), 0);
+    fake.with(|st| {
+        let (_, remote) = st
+            .user
+            .items
+            .get("ANNLOC01")
+            .expect("local annotation pushed to server");
+        assert_eq!(
+            remote.get("itemType").and_then(Value::as_str),
+            Some("annotation")
+        );
+        assert_eq!(
+            remote.get("parentItem").and_then(Value::as_str),
+            Some("ANNATT01")
+        );
+        assert_eq!(
+            remote.get("annotationText").and_then(Value::as_str),
+            Some("Local highlight")
+        );
+        assert_eq!(
+            remote.get("annotationComment").and_then(Value::as_str),
+            Some("Added locally")
+        );
+        assert_eq!(
+            remote.get("annotationColor").and_then(Value::as_str),
+            Some("#5fb236")
+        );
+        let pos_str = remote
+            .get("annotationPosition")
+            .and_then(Value::as_str)
+            .expect("annotationPosition serialized as JSON string");
+        let pos: Value = serde_json::from_str(pos_str).expect("valid position JSON");
+        assert_eq!(pos["pageIndex"], 1);
+    });
+
+    // 3. Delete the remote annotation locally and push the deletion over live HTTP.
+    delete_annotations(&db, "ANNATT01", &["ANNREM01".to_owned()])
+        .expect("delete local annotation");
+    let third = svc.sync_now(&db, &NativeFs, &http).expect("delete sync");
+    assert_eq!(third.last_error, None, "{third:?}");
+    fake.with(|st| {
+        assert!(
+            !st.user.items.contains_key("ANNREM01"),
+            "deleted annotation removed on server"
+        );
+        assert!(
+            st.user
+                .deleted_items
+                .iter()
+                .any(|(k, _)| k == "ANNREM01"),
+            "annotation deletion recorded on server"
+        );
+    });
+}
+
+#[test]
+fn snapshot_zip_downloads_extracts_assets_and_filters_unsafe_entries_over_live_http() {
+    let fixture = TempLibraryFixture::empty("web-sync-snapshot-zip").expect("create temp library");
+    let db = fixture.open_db().expect("open temp library");
+    let fake = FakeZotero::start();
+    let http = LocalHttp::new(&fake.base);
+
+    let html_body = b"<html><head><title>Saved</title></head><body>Hello snapshot</body></html>";
+    let css_body = b"body { color: #111; }";
+    let zip_bytes = write_zip(&[
+        ZipWriteEntry {
+            name: "index.html",
+            data: html_body,
+            deflate: true,
+        },
+        ZipWriteEntry {
+            name: "assets/style.css",
+            data: css_body,
+            deflate: true,
+        },
+        ZipWriteEntry {
+            name: "../escape.txt",
+            data: b"must not escape storage dir",
+            deflate: false,
+        },
+        ZipWriteEntry {
+            name: ".zotero-ft-info",
+            data: b"internal metadata",
+            deflate: false,
+        },
+    ])
+    .expect("build snapshot zip");
+
+    fake.with(|st| {
+        st.user.put_item(
+            "SNAPPAP1",
+            json!({
+                "itemType": "webpage",
+                "title": "Snapshot Article",
+                "url": "https://example.org/article",
+                "dateModified": "2026-01-10T08:00:00Z"
+            }),
+        );
+        st.user.put_item(
+            "SNAPATT1",
+            json!({
+                "itemType": "attachment",
+                "parentItem": "SNAPPAP1",
+                "linkMode": "imported_url",
+                "contentType": "text/html",
+                "filename": "index.html",
+                "title": "Snapshot",
+                "md5": md5_bytes(&zip_bytes),
+                "dateModified": "2026-01-10T08:00:01Z"
+            }),
+        );
+        st.user.put_file("SNAPATT1", &zip_bytes);
+    });
+
+    let base = fake.base.clone();
+    let svc = WebSyncService::new(
+        &db,
+        WebSyncOptions {
+            key_store: Some(Arc::new(MemoryKeyStore::new(None))),
+            api_base: Some(Arc::new(move || base.clone())),
+            data_dir: Some(fixture.dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    );
+    svc.set_key(&db, &http, API_KEY)
+        .expect("the key is accepted");
+    svc.set_options(&db, Some(false), Some(FilesMode::Sync))
+        .expect("enable file sync");
+
+    let status = svc.sync_now(&db, &NativeFs, &http).expect("snapshot sync");
+    assert_eq!(status.last_error, None, "{status:?}");
+    assert_eq!(
+        status.file_job.as_ref().map(|job| (job.done, job.failed)),
+        Some((1, 0)),
+        "{status:?}"
+    );
+
+    let main_path = attachment_path(&db, "SNAPATT1").expect("snapshot path recorded");
+    assert!(
+        main_path.ends_with("index.html"),
+        "main file should be index.html, got {main_path}"
+    );
+    assert_eq!(fs::read(&main_path).expect("read extracted html"), html_body);
+
+    let snap_dir = fixture.dir.join("storage").join("SNAPATT1");
+    assert_eq!(
+        fs::read(snap_dir.join("assets").join("style.css")).expect("read extracted asset"),
+        css_body
+    );
+    assert!(
+        !snap_dir.join(".zotero-ft-info").exists(),
+        ".zotero-* internal files must be filtered out"
+    );
+    assert!(
+        !fixture.dir.join("storage").join("escape.txt").exists(),
+        "path traversal entries must never escape storage/<key>/"
+    );
+    fake.with(|st| {
+        assert!(
+            st.key_leaks.is_empty(),
+            "redirected snapshot download must never send API key to blob host: {:?}",
+            st.key_leaks
+        );
+    });
 }

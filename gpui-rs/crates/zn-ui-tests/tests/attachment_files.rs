@@ -2,14 +2,14 @@
 //! rename from parent metadata, rename to a typed name, move, copy, convert linked
 //! files to stored files, attach the newest file, and the Files & Storage settings.
 
-use gpui::AppContext as _;
+use gpui::{AppContext as _, TestAppContext};
 use std::fs;
 use std::path::{Path, PathBuf};
 use zn_base::traits::SqlBackend as _;
 
 use zn_base::traits::SqlValue;
 use zn_ui_state::{AppState, AttachmentFilesJob, BaseDirMode, StoragePatch};
-use zn_ui_tests::{run_headless_gpui_with_fixture, TempLibraryFixture};
+use zn_ui_tests::TempLibraryFixture;
 
 const PARENT: &str = "AAAAAAA1";
 
@@ -123,10 +123,6 @@ fn temp_path(fixture: &TempLibraryFixture, name: &str) -> PathBuf {
     fixture.dir.join(name)
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread"
-)]
 #[test]
 fn rename_move_copy_and_convert_change_files_and_the_database() {
     let fixture = TempLibraryFixture::empty("attachment-files").expect("fixture");
@@ -240,10 +236,6 @@ fn rename_move_copy_and_convert_change_files_and_the_database() {
     );
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread"
-)]
 #[test]
 fn skipped_files_are_reported_and_group_library_files_are_left_alone() {
     let fixture = TempLibraryFixture::empty("attachment-files-skip").expect("fixture");
@@ -295,12 +287,10 @@ fn skipped_files_are_reported_and_group_library_files_are_left_alone() {
     assert!(Path::new(&group_file).exists());
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread"
-)]
-#[test]
-fn files_settings_persist_across_reopen_and_attach_newest_takes_the_newest_file() {
+#[gpui::test]
+fn files_settings_persist_across_reopen_and_attach_newest_takes_the_newest_file(
+    cx: &mut TestAppContext,
+) {
     let fixture = TempLibraryFixture::empty("attachment-files-settings").expect("fixture");
     seed_parent(&fixture);
     let downloads = temp_path(&fixture, "downloads");
@@ -323,7 +313,7 @@ fn files_settings_persist_across_reopen_and_attach_newest_takes_the_newest_file(
     let downloads_text = downloads.to_string_lossy().into_owned();
 
     // Save the linked folder, both patterns, and the two switches.
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let db_path = fixture.db_path_str().unwrap().to_owned();
         let saved_linked = linked_text.clone();
         let app = AppState::open(Some(db_path.clone()), false).expect("open library");

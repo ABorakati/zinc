@@ -2,7 +2,7 @@
 //! date, pin / unpin / refresh, automatic exports that rewrite their file after a change,
 //! export targets that are refused, "Copy Citation Key" text, and the `/api/bbt/*` routes.
 
-use gpui::AppContext as _;
+use gpui::{AppContext as _, TestAppContext};
 use std::fs;
 
 use serde_json::{json, Value};
@@ -10,7 +10,7 @@ use zn_base::traits::{SqlBackend as _, SqlValue};
 use zn_base::types::ApiRequest;
 use zn_services::bbt_service::{handle_bbt_api, AutoExportStatus};
 use zn_ui_state::AppState;
-use zn_ui_tests::{run_headless_gpui_with_fixture, TempLibraryFixture};
+use zn_ui_tests::TempLibraryFixture;
 
 const SMITH: &str = "AAAAAAA1";
 const JONES: &str = "AAAAAAA2";
@@ -95,15 +95,13 @@ fn json_of(res: &zn_base::types::ApiResponse) -> Value {
     serde_json::from_slice(&res.body).unwrap_or(Value::Null)
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread"
-)]
-#[test]
-fn opening_a_library_makes_a_key_for_every_regular_item_and_edits_move_the_key() {
+#[gpui::test]
+fn opening_a_library_makes_a_key_for_every_regular_item_and_edits_move_the_key(
+    cx: &mut TestAppContext,
+) {
     let fixture = seed_library("bbt-backfill");
     let db_path = fixture.db_path_str().unwrap().to_owned();
-    run_headless_gpui_with_fixture(fixture, move |_fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |_fixture, cx| {
         let state = cx.new(|_| AppState::open(Some(db_path.clone()), false).expect("open library"));
         // Keys are made in small steps; a second poll finds nothing left.
         state.update(cx, |app, cx| {
@@ -135,15 +133,11 @@ fn opening_a_library_makes_a_key_for_every_regular_item_and_edits_move_the_key()
     });
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread"
-)]
-#[test]
-fn a_pinned_key_survives_refresh_and_unpinning_makes_a_new_one() {
+#[gpui::test]
+fn a_pinned_key_survives_refresh_and_unpinning_makes_a_new_one(cx: &mut TestAppContext) {
     let fixture = seed_library("bbt-pin");
     let db_path = fixture.db_path_str().unwrap().to_owned();
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let state = cx.new(|_| AppState::open(Some(db_path.clone()), false).expect("open library"));
         state.update(cx, |app, cx| {
             app.bbt_tick_at(0, cx);
@@ -200,18 +194,14 @@ fn a_pinned_key_survives_refresh_and_unpinning_makes_a_new_one() {
     });
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread"
-)]
-#[test]
-fn an_automatic_export_writes_its_file_and_rewrites_it_after_a_change() {
+#[gpui::test]
+fn an_automatic_export_writes_its_file_and_rewrites_it_after_a_change(cx: &mut TestAppContext) {
     let fixture = seed_library("bbt-autoexport");
     let db_path = fixture.db_path_str().unwrap().to_owned();
     let out_dir = fixture.dir.join("exports");
     let out = out_dir.join("refs.bib");
     let out_text = out.to_string_lossy().into_owned();
-    run_headless_gpui_with_fixture(fixture, move |_fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |_fixture, cx| {
         let state = cx.new(|_| AppState::open(Some(db_path.clone()), false).expect("open library"));
         state.update(cx, |app, cx| {
             app.bbt_set_number("autoExportDelay", 0.0, cx)
@@ -246,18 +236,14 @@ fn an_automatic_export_writes_its_file_and_rewrites_it_after_a_change() {
     });
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread"
-)]
-#[test]
-fn protected_folders_odd_files_and_foreign_files_are_refused() {
+#[gpui::test]
+fn protected_folders_odd_files_and_foreign_files_are_refused(cx: &mut TestAppContext) {
     let fixture = seed_library("bbt-refused");
     let db_path = fixture.db_path_str().unwrap().to_owned();
     let notes = fixture.dir.join("thesis.txt");
     fs::write(&notes, "my thesis notes, not an export").expect("write a foreign file");
     let notes_text = notes.to_string_lossy().into_owned();
-    run_headless_gpui_with_fixture(fixture, move |_fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |_fixture, cx| {
         let state = cx.new(|_| AppState::open(Some(db_path.clone()), false).expect("open library"));
         state.update(cx, |app, cx| {
             for bad in [
@@ -297,15 +283,11 @@ fn protected_folders_odd_files_and_foreign_files_are_refused() {
     });
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread"
-)]
-#[test]
-fn copy_citation_key_text_follows_the_quick_copy_settings() {
+#[gpui::test]
+fn copy_citation_key_text_follows_the_quick_copy_settings(cx: &mut TestAppContext) {
     let fixture = seed_library("bbt-copy");
     let db_path = fixture.db_path_str().unwrap().to_owned();
-    run_headless_gpui_with_fixture(fixture, move |_fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |_fixture, cx| {
         let state = cx.new(|_| AppState::open(Some(db_path.clone()), false).expect("open library"));
         state.update(cx, |app, cx| {
             app.bbt_tick_at(0, cx);

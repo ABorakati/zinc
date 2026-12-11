@@ -77,3 +77,44 @@ mod web_sync;
 mod webview_open_reentrancy;
 mod word_integration_coverage;
 mod zotero_local_sync;
+
+/// Run a test body with a genuine `&mut gpui::App` backed by `#[gpui::test]`'s `TestAppContext`,
+/// serialized via [`zn_ui_tests::EnvIsolationGuard`].
+///
+/// Unlike `gpui_platform::headless().run(...)`, `TestAppContext` runs on GPUI's pure-Rust
+/// `TestPlatform` + `TestDispatcher` on any worker thread, so tests run identically on macOS,
+/// Linux, and Windows without AppKit main-thread restrictions. Borrowing `cx.app.borrow_mut()`
+/// directly keeps `pending_updates == 0` so each `entity.update(cx, ...)` flushes observers
+/// immediately, matching `Application::run` semantics.
+pub(crate) fn run_test_app<R>(
+    cx: &mut gpui::TestAppContext,
+    f: impl FnOnce(&mut gpui::App) -> R,
+) -> R {
+    let _guard = zn_ui_tests::EnvIsolationGuard::enter(None);
+    cx.set_global(zn_ui_theme::ThemeTokens::default());
+    let result = {
+        let mut app = cx.app.borrow_mut();
+        f(&mut *app)
+    };
+    cx.update(|_| {});
+    cx.run_until_parked();
+    result
+}
+
+/// Run a test body with an isolated [`zn_ui_tests::TempLibraryFixture`] and a genuine
+/// `&mut gpui::App` backed by `#[gpui::test]`'s `TestAppContext`.
+pub(crate) fn run_test_app_with_fixture<R>(
+    cx: &mut gpui::TestAppContext,
+    fixture: zn_ui_tests::TempLibraryFixture,
+    f: impl FnOnce(&zn_ui_tests::TempLibraryFixture, &mut gpui::App) -> R,
+) -> R {
+    let _guard = zn_ui_tests::EnvIsolationGuard::enter(Some(&fixture));
+    cx.set_global(zn_ui_theme::ThemeTokens::default());
+    let result = {
+        let mut app = cx.app.borrow_mut();
+        f(&fixture, &mut *app)
+    };
+    cx.update(|_| {});
+    cx.run_until_parked();
+    result
+}

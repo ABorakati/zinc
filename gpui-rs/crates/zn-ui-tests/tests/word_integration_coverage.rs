@@ -752,14 +752,22 @@ fn the_word_sidebar_requests_get_entries_with_ids_uncited_items_and_style_facts(
 
 /// Serves the document API on a throwaway library until killed, for running the Word sidebar's
 /// tests against the real app instead of their in-page stand-in:
-///   cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui -- --ignored word_integration_coverage::serve_for_word_sidebar_tests --nocapture
+///   ZN_SERVE_WORD_SIDEBAR=1 cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui -- --ignored word_integration_coverage::serve_for_word_sidebar_tests --nocapture
 ///   (then, in word/sidebar) ZN_CITE_API=<printed url> [ZN_CITE_ENGINE=citeproc-rs] bun test
+///
+/// Without `ZN_SERVE_WORD_SIDEBAR=1`, this runs a bounded smoke check and exits cleanly so
+/// `cargo test -- --include-ignored` never hangs indefinitely.
 #[test]
-#[ignore = "serves until killed; run by hand"]
+#[ignore = "manual Word-sidebar dev server; set ZN_SERVE_WORD_SIDEBAR=1 to keep serving"]
 fn serve_for_word_sidebar_tests() {
     let srv = Server::start("word-sidebar-serve");
     println!("ZN_CITE_API={}", srv.base);
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(3600));
+    if std::env::var_os("ZN_SERVE_WORD_SIDEBAR").is_some() {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
     }
+    let (st, body) = srv.get("/api/cite/styles/apa");
+    assert_eq!(st, 200, "document API server failed smoke check: {body}");
+    srv.stop();
 }

@@ -11,7 +11,7 @@
 //! pauses until "Sync now", groups staying out of Zotero, and the app side: the switch and the folder
 //! persist, reading on start, writing after edits, and the Sync now menu action.
 
-use gpui::AppContext as _;
+use gpui::{AppContext as _, TestAppContext};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -29,7 +29,7 @@ use zn_ui_state::{
     check_zotero_folder, locate_zotero_folders_under, AppState, MenuAction, SyncState,
     ZoteroFolderSource, ZoteroLocalJob, ZoteroLocalReport, ZoteroLocalState,
 };
-use zn_ui_tests::{run_headless_gpui_with_fixture, TempLibraryFixture};
+use zn_ui_tests::TempLibraryFixture;
 
 const SCHEMA_JSON: &str = include_str!("../../../../core/native/crates/zn-base/schema/schema.json");
 
@@ -1211,16 +1211,15 @@ fn zotero_folders_are_found_and_checked_in_plain_words() {
     assert!(busy.candidates.is_empty(), "nothing is found where there is nothing");
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn the_app_reads_on_start_writes_after_edits_and_remembers_its_settings() {
+#[gpui::test]
+fn the_app_reads_on_start_writes_after_edits_and_remembers_its_settings(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("zotero-local-app").expect("fixture");
     let z = ZoteroDir::new("app");
     seed_zotero(&z);
     let db_path = fixture.db_path_str().unwrap().to_owned();
     let zdir = z.path();
 
-    run_headless_gpui_with_fixture(fixture, move |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let app = AppState::open(Some(db_path.clone()), false).expect("open library");
         let state = cx.new(|_| app);
         let poll = |cx: &mut gpui::App| {
@@ -1369,11 +1368,10 @@ fn the_app_reads_on_start_writes_after_edits_and_remembers_its_settings() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn the_demo_library_has_nothing_to_sync_into() {
+#[gpui::test]
+fn the_demo_library_has_nothing_to_sync_into(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("zotero-local-demo").expect("fixture");
-    run_headless_gpui_with_fixture(fixture, move |_fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |_fixture, cx| {
         let app = AppState::open(None, true).expect("open the demo library");
         let state = cx.new(|_| app);
         state.update(cx, |app, cx| app.set_zotero_local_sync(true, cx));

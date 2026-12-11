@@ -5,7 +5,7 @@
 //! `ZN_DATA_DIR` point inside the fixture (`EnvIsolationGuard`), so `fresh_library_path`
 //! writes the test's own library and never the person's.
 
-use gpui::AppContext as _;
+use gpui::{AppContext as _, TestAppContext};
 use std::fs;
 use std::path::PathBuf;
 
@@ -13,16 +13,12 @@ use zn_base::traits::SqlBackend;
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_ui_state::backend::{first_run, library_backup};
 use zn_ui_state::{ActiveDialog, AppState};
-use zn_ui_tests::{run_headless_gpui_with_fixture, EnvIsolationGuard, TempLibraryFixture};
+use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 
 fn db_path(fixture: &TempLibraryFixture) -> String {
     fixture.db_path.to_string_lossy().into_owned()
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
-)]
 #[test]
 fn one_backup_is_made_on_the_first_open_and_reused_afterwards() {
     let fixture = TempLibraryFixture::empty("first-run-backup-once").expect("fixture");
@@ -57,10 +53,6 @@ fn one_backup_is_made_on_the_first_open_and_reused_afterwards() {
     );
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "GPUI's macOS platform must start on the main thread; the test runner uses worker threads"
-)]
 #[test]
 fn opening_is_refused_when_the_backup_cannot_be_made() {
     let fixture = TempLibraryFixture::empty("first-run-backup-refused").expect("fixture");
@@ -104,11 +96,10 @@ fn the_first_run_page_shows_only_when_no_library_is_configured() {
     );
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn choosing_create_makes_and_opens_a_library() {
+#[gpui::test]
+fn choosing_create_makes_and_opens_a_library(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("first-run-create").expect("fixture");
-    run_headless_gpui_with_fixture(fixture, |fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let appdata = fixture.appdata_dir.clone();
         let state = cx.new(|_| {
             AppState::open_fast(Some(":memory:".to_owned()), false).expect("empty session")
@@ -154,13 +145,14 @@ fn choosing_create_makes_and_opens_a_library() {
     });
 }
 
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "GPUI's macOS platform must start on the main thread")]
-fn choosing_open_opens_the_picked_library_and_refuses_zotero_s_own_database() {
+#[gpui::test]
+fn choosing_open_opens_the_picked_library_and_refuses_zotero_s_own_database(
+    cx: &mut TestAppContext,
+) {
     let fixture = TempLibraryFixture::empty("first-run-open").expect("fixture");
     let source = db_path(&fixture);
     let zdir = fixture.dir.join("zotero-data");
-    run_headless_gpui_with_fixture(fixture, move |_fixture, cx| {
+    crate::run_test_app_with_fixture(cx, fixture, move |_fixture, cx| {
         let state = cx.new(|_| {
             AppState::open_fast(Some(":memory:".to_owned()), false).expect("empty session")
         });
