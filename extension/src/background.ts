@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
+import { TranslatorManager } from "./translators.ts";
 import { ZincTransport } from "./transport.ts";
 import {
 	DEFAULT_SETTINGS,
@@ -12,6 +13,7 @@ import {
 	type ChromeMessageSender,
 	type ChromeTab,
 	type ExtensionSettings,
+	type MatchedTranslatorSummary,
 	type PopupState,
 	type RecentSave,
 	type SaveResult,
@@ -80,6 +82,8 @@ const transport = new ZincTransport({
 	ensureBrowserDb: () => ensureOffscreenDocument(),
 });
 
+const translatorManager = new TranslatorManager();
+
 // ---------------------------------------------------------------------------
 // Settings & Recent Saves Storage
 // ---------------------------------------------------------------------------
@@ -121,6 +125,11 @@ function sanitizeSettings(raw: unknown): ExtensionSettings {
 			? obj.showPageToast
 			: DEFAULT_SETTINGS.showPageToast;
 
+	const autoDownloadTranslators =
+		typeof obj.autoDownloadTranslators === "boolean"
+			? obj.autoDownloadTranslators
+			: DEFAULT_SETTINGS.autoDownloadTranslators;
+
 	return {
 		mode,
 		desktopPort,
@@ -128,6 +137,7 @@ function sanitizeSettings(raw: unknown): ExtensionSettings {
 		defaultCollectionKey,
 		autoAttachPdf,
 		showPageToast,
+		autoDownloadTranslators,
 	};
 }
 
@@ -357,22 +367,73 @@ async function handleSaveCurrentTab(opts: {
 	});
 
 	if (result.ok) {
+		let finalResult: SaveResult = result;
+		let toastDetail = result.title;
+
+		const isSparseWebpage =
+			!result.duplicate &&
+			!page.isPdf &&
+			(!result.itemType || result.itemType === "webpage");
+
+		if (isSparseWebpage && settings.autoDownloadTranslators) {
+			try {
+				const targetUrl = page.canonicalUrl || page.url;
+				const cached = await translatorManager.resolveForUrl(targetUrl, {
+					allowDownload: true,
+				});
+				if (cached) {
+					const execResult = await translatorManager.executeIfAvailable({
+						url: targetUrl,
+						title: page.title,
+						html: page.html,
+						translator: cached,
+					});
+					const executed = Boolean(execResult?.ok);
+					const targetRuntime: MatchedTranslatorSummary["targetRuntime"] = executed
+						? "wasm"
+						: result.mode === "desktop" || result.mode === "native"
+							? result.mode
+							: "desktop";
+					const matchedTranslator: MatchedTranslatorSummary = {
+						id: cached.header.translatorID,
+						label: cached.header.label,
+						cached: true,
+						executed,
+						targetRuntime,
+					};
+					finalResult = { ...result, matchedTranslator };
+					if (executed) {
+						toastDetail = `${result.title} · Translator: ${cached.header.label}`;
+					} else if (result.mode === "desktop") {
+						toastDetail = `${result.title} · Cached translator "${cached.header.label}" (ready for Zinc Desktop)`;
+					} else if (result.mode === "native") {
+						toastDetail = `${result.title} · Cached translator "${cached.header.label}" (ready for Native Host)`;
+					} else {
+						toastDetail = `${result.title} · Cached translator "${cached.header.label}" (ready for Zinc Desktop / Native Host)`;
+					}
+				}
+			} catch {
+				// On-demand translator fetch errors never fail an already-succeeded page save.
+			}
+		}
+
 		await recordRecentSave({
-			key: result.key,
-			title: result.title,
-			...(result.itemType ? { itemType: result.itemType } : {}),
+			key: finalResult.key,
+			title: finalResult.title,
+			...(finalResult.itemType ? { itemType: finalResult.itemType } : {}),
 			url: page.canonicalUrl || page.url,
 			collectionKey: collectionKey || undefined,
-			mode: result.mode,
-			duplicate: result.duplicate,
+			mode: finalResult.mode,
+			duplicate: finalResult.duplicate,
 			savedAt: Date.now(),
 		});
 		flashBadge(true, tab.id);
 		await sendTabToast(tab.id, settings, {
-			status: result.duplicate ? "duplicate" : "success",
-			title: result.duplicate ? "Already in Zinc" : "Saved to Zinc",
-			detail: result.title,
+			status: finalResult.duplicate ? "duplicate" : "success",
+			title: finalResult.duplicate ? "Already in Zinc" : "Saved to Zinc",
+			detail: toastDetail,
 		});
+		return finalResult;
 	} else {
 		flashBadge(false, tab.id);
 		await sendTabToast(tab.id, settings, {
@@ -776,6 +837,44 @@ export function installBackgroundListeners(): void {
 						: {};
 				saveSettings(patch).then(
 					(settings) => sendResponse({ ok: true, settings }),
+					(err) =>
+						sendResponse({
+							ok: false,
+							error: err instanceof Error ? err.message : String(err),
+						}),
+				);
+				return true;
+			}
+			case "zinc:getTranslatorStatus": {
+				translatorManager.getStatus().then(
+					(status) => sendResponse({ ok: true, status }),
+					(err) =>
+						sendResponse({
+							ok: false,
+							error: err instanceof Error ? err.message : String(err),
+						}),
+				);
+				return true;
+			}
+			case "zinc:syncTranslators": {
+				translatorManager
+					.syncCatalog({
+						force: typeof msg.force === "boolean" ? msg.force : true,
+						downloadAll: typeof msg.downloadAll === "boolean" ? msg.downloadAll : false,
+					})
+					.then(
+						(status) => sendResponse({ ok: true, status }),
+						(err) =>
+							sendResponse({
+								ok: false,
+								error: err instanceof Error ? err.message : String(err),
+							}),
+					);
+				return true;
+			}
+			case "zinc:clearTranslatorCache": {
+				translatorManager.clearCache().then(
+					(status) => sendResponse({ ok: true, status }),
 					(err) =>
 						sendResponse({
 							ok: false,

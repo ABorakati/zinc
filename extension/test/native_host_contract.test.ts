@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 //
 // Cross-layer Native-Messaging contract test: runs the real `ZincTransport` (extension/src/transport.ts)
 // and `FramedPortClient` (extension/src/protocol.ts) over Chrome's 4-byte LE length-prefixed stdio

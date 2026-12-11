@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 /** Active backend selected by the 3-tier transport waterfall. */
 export type TransportMode = "desktop" | "native" | "browser" | "offline";
@@ -13,6 +13,7 @@ export interface ExtensionSettings {
 	defaultCollectionKey: string;
 	autoAttachPdf: boolean;
 	showPageToast: boolean;
+	autoDownloadTranslators: boolean;
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
@@ -22,10 +23,12 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
 	defaultCollectionKey: "",
 	autoAttachPdf: true,
 	showPageToast: true,
+	autoDownloadTranslators: false,
 };
 
 export const STORAGE_KEY_SETTINGS = "zincSettings";
 export const STORAGE_KEY_RECENT_SAVES = "zincRecentSaves";
+export const STORAGE_KEY_TRANSLATOR_CACHE = "zincTranslatorCache";
 export const MAX_RECENT_SAVES = 15;
 
 export interface CollectionSummary {
@@ -58,6 +61,26 @@ export interface CapturedPage {
 	pdfUrl?: string;
 }
 
+export interface MatchedTranslatorSummary {
+	id: string;
+	label: string;
+	cached: boolean;
+	executed: boolean;
+	targetRuntime?: "desktop" | "native" | "wasm";
+}
+
+export interface TranslatorCatalogStatus {
+	installed: boolean;
+	availableCount: number;
+	indexedCount: number;
+	cachedCount: number;
+	commitSha?: string;
+	indexFetchedAt?: number;
+	updatedAt?: number;
+	cacheBytes: number;
+	stale: boolean;
+}
+
 export type SaveResult =
 	| {
 			ok: true;
@@ -67,6 +90,7 @@ export type SaveResult =
 			duplicate?: boolean;
 			mode: TransportMode;
 			pdfUrl?: string;
+			matchedTranslator?: MatchedTranslatorSummary;
 	  }
 	| {
 			ok: false;
@@ -130,13 +154,30 @@ export interface SaveSettingsMessage {
 	settings: Partial<ExtensionSettings>;
 }
 
+export interface GetTranslatorStatusMessage {
+	type: "zinc:getTranslatorStatus";
+}
+
+export interface SyncTranslatorsMessage {
+	type: "zinc:syncTranslators";
+	force?: boolean;
+	downloadAll?: boolean;
+}
+
+export interface ClearTranslatorCacheMessage {
+	type: "zinc:clearTranslatorCache";
+}
+
 export type ExtensionRpcRequest =
 	| GetStateMessage
 	| SaveCurrentTabMessage
 	| SaveIdentifierMessage
 	| OpenLibraryMessage
 	| GetSettingsMessage
-	| SaveSettingsMessage;
+	| SaveSettingsMessage
+	| GetTranslatorStatusMessage
+	| SyncTranslatorsMessage
+	| ClearTranslatorCacheMessage;
 
 export type GetStateResponse = PopupState | { ok: false; error: string };
 export type SaveCurrentTabResponse = SaveResult;
@@ -144,6 +185,9 @@ export type SaveIdentifierResponse = SaveResult;
 export type OpenLibraryResponse = { ok: true; tabId?: number } | { ok: false; error: string };
 export type SettingsResponse =
 	| { ok: true; settings: ExtensionSettings }
+	| { ok: false; error: string };
+export type TranslatorStatusResponse =
+	| { ok: true; status: TranslatorCatalogStatus }
 	| { ok: false; error: string };
 
 // ---------------------------------------------------------------------------
@@ -379,6 +423,10 @@ export interface ChromeApi {
 		setBadgeText(details: { text: string; tabId?: number }): Promise<void> | void;
 		setBadgeBackgroundColor(details: { color: string; tabId?: number }): Promise<void> | void;
 		setBadgeTextColor?(details: { color: string; tabId?: number }): Promise<void> | void;
+	};
+	permissions?: {
+		contains?(permissions: { origins?: string[]; permissions?: string[] }): Promise<boolean>;
+		request?(permissions: { origins?: string[]; permissions?: string[] }): Promise<boolean>;
 	};
 }
 

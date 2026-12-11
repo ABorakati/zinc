@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 //
 // Cross-layer Browser-WASM contract test: runs the real `ZincTransport` (extension/src/transport.ts)
 // over the framed `zinc-db` protocol directly against the real compiled `zn-core-wasm` WebAssembly

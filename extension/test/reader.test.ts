@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 // Unit tests for the clean-room Zinc extension reader (ZIP, EPUB 2/3, HTML Snapshot, UI helpers).
 
 import { describe, expect, test } from "bun:test";

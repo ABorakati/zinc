@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
@@ -10,11 +10,13 @@ import {
 	recordRecentSave,
 	saveSettings,
 } from "../src/background.ts";
+import { setTranslatorJsRunner } from "../src/translators.ts";
 import {
 	DEFAULT_SETTINGS,
 	MAX_RECENT_SAVES,
 	STORAGE_KEY_RECENT_SAVES,
 	STORAGE_KEY_SETTINGS,
+	STORAGE_KEY_TRANSLATOR_CACHE,
 	type ChromeApi,
 	type ChromeContextMenuInfo,
 	type ChromeMessageSender,
@@ -264,6 +266,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	setTranslatorJsRunner(null);
 	globalThis.chrome = originalChrome;
 	globalThis.fetch = originalFetch;
 });
@@ -320,6 +323,7 @@ describe("background.ts — offscreen lifecycle, settings sanitization, and rece
 			defaultCollectionKey: "  COL9  ",
 			autoAttachPdf: "yes",
 			showPageToast: false,
+			autoDownloadTranslators: "always",
 		};
 		expect(await loadSettings()).toEqual({
 			mode: DEFAULT_SETTINGS.mode,
@@ -328,13 +332,20 @@ describe("background.ts — offscreen lifecycle, settings sanitization, and rece
 			defaultCollectionKey: "COL9",
 			autoAttachPdf: DEFAULT_SETTINGS.autoAttachPdf,
 			showPageToast: false,
+			autoDownloadTranslators: false,
 		});
 
-		const updated = await saveSettings({ mode: "desktop", desktopPort: 24000 });
+		const updated = await saveSettings({
+			mode: "desktop",
+			desktopPort: 24000,
+			autoDownloadTranslators: true,
+		});
 		expect(updated.mode).toBe("desktop");
 		expect(updated.desktopPort).toBe(24000);
 		expect(updated.defaultCollectionKey).toBe("COL9");
+		expect(updated.autoDownloadTranslators).toBe(true);
 		expect((await loadSettings()).desktopPort).toBe(24000);
+		expect((await loadSettings()).autoDownloadTranslators).toBe(true);
 	});
 
 	test("recordRecentSave deduplicates by key and caps at MAX_RECENT_SAVES", async () => {
@@ -704,5 +715,138 @@ describe("background.ts — service worker message routing & storage proxy secur
 		});
 		expect(hasOffscreenApi()).toBe(false);
 		await expect(ensureOffscreenDocument()).rejects.toThrow(/Offscreen API is not available/i);
+	});
+
+	test("handles opt-in on-demand translators on sparse webpage save and translator RPC actions", async () => {
+		const bbcTranslatorJs = `{
+			"translatorID": "bbc-news-id",
+			"label": "BBC News",
+			"target": "^https?://(?:www\\\\.)?bbc\\\\.(?:co\\\\.uk|com)/news/",
+			"priority": 100,
+			"translatorType": 4,
+			"lastUpdated": "2026-01-01 00:00:00"
+		}
+		function detectWeb() { return "newspaperArticle"; }`;
+
+		const requestedUrls: string[] = [];
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const url = typeof input === "string" ? input : input.toString();
+			requestedUrls.push(url);
+			if (url.endsWith("/api/health")) return jsonResp({ error: "not found" }, 404);
+			if (url.endsWith("/connector/ping")) {
+				return jsonResp({ zinc: true, version: "0.9.0", gpui: true }, 200);
+			}
+			if (url.endsWith("/api/add/url")) {
+				return jsonResp(
+					{
+						item: {
+							data: {
+								key: "WEBPAGE1",
+								title: "BBC Sparse Story",
+								itemType: "webpage",
+							},
+						},
+					},
+					201,
+				);
+			}
+			if (url.startsWith("https://api.github.com/repos/zotero/translators/git/trees/")) {
+				return jsonResp({
+					sha: "abc1234567890",
+					tree: [
+						{ path: "BBC News.js", type: "blob", sha: "sha-bbc", size: bbcTranslatorJs.length },
+						{ path: "Wikipedia.js", type: "blob", sha: "sha-wiki", size: 512 },
+					],
+				});
+			}
+			if (url.includes("raw.githubusercontent.com/zotero/translators/") && url.endsWith("BBC%20News.js")) {
+				return new Response(bbcTranslatorJs, { status: 200 });
+			}
+			return jsonResp({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		mock.tabsById.set(99, {
+			id: 99,
+			url: "https://www.bbc.co.uk/news/articles/c12345",
+			title: "BBC Sparse Story",
+		});
+		mock.captureResponse = {
+			ok: true,
+			page: {
+				url: "https://www.bbc.co.uk/news/articles/c12345",
+				title: "BBC Sparse Story",
+				html: "<html><body><h1>BBC Sparse Story</h1></body></html>",
+				isPdf: false,
+			},
+		};
+
+		// 1. Default autoDownloadTranslators=false -> NEVER hits GitHub
+		await saveSettings({ mode: "desktop", desktopPort: 23120, autoDownloadTranslators: false });
+		const optOutSave = await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 99 });
+		expect(optOutSave.response).toMatchObject({ ok: true, key: "WEBPAGE1" });
+		expect((optOutSave.response as { matchedTranslator?: unknown }).matchedTranslator).toBeUndefined();
+		expect(requestedUrls.some((u) => u.includes("github"))).toBe(false);
+
+		// 2. Opt-in autoDownloadTranslators=true -> fetches tree & BBC News.js on demand
+		await saveSettings({ autoDownloadTranslators: true });
+		const optInSave = await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 99 });
+		expect(optInSave.response).toMatchObject({
+			ok: true,
+			key: "WEBPAGE1",
+			matchedTranslator: {
+				id: "bbc-news-id",
+				label: "BBC News",
+				cached: true,
+				executed: false,
+				targetRuntime: "desktop",
+			},
+		});
+		expect(mock.storageData[STORAGE_KEY_TRANSLATOR_CACHE]).toBeTruthy();
+		expect(
+			mock.tabMessages.some(
+				(m) =>
+					(m.message as { status?: string; detail?: string }).status === "success" &&
+					String((m.message as { detail?: string }).detail).includes('Cached translator "BBC News"'),
+			),
+		).toBe(true);
+
+		// 3. Pluggable QuickJS-WASM hook runs when registered
+		let runnerCalledWith = "";
+		setTranslatorJsRunner(async ({ translator }) => {
+			runnerCalledWith = translator.header.label;
+			return { ok: true, items: [{ itemType: "newspaperArticle" }] };
+		});
+		const hookSave = await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 99 });
+		expect(runnerCalledWith).toBe("BBC News");
+		expect(hookSave.response).toMatchObject({
+			ok: true,
+			matchedTranslator: {
+				id: "bbc-news-id",
+				label: "BBC News",
+				cached: true,
+				executed: true,
+				targetRuntime: "wasm",
+			},
+		});
+
+		// 4. Status, sync, and clearCache RPC routes
+		const statusRes = await mock.dispatchMessage({ type: "zinc:getTranslatorStatus" });
+		expect(statusRes.response).toMatchObject({
+			ok: true,
+			status: { installed: true, availableCount: 2, cachedCount: 1 },
+		});
+
+		const syncRes = await mock.dispatchMessage({ type: "zinc:syncTranslators", force: true });
+		expect(syncRes.response).toMatchObject({
+			ok: true,
+			status: { installed: true, availableCount: 2, commitSha: "abc1234567890" },
+		});
+
+		const clearRes = await mock.dispatchMessage({ type: "zinc:clearTranslatorCache" });
+		expect(clearRes.response).toMatchObject({
+			ok: true,
+			status: { installed: false, availableCount: 0, cachedCount: 0 },
+		});
+		expect(mock.storageData[STORAGE_KEY_TRANSLATOR_CACHE]).toBeUndefined();
 	});
 });

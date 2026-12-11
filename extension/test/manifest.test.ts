@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -23,6 +23,7 @@ interface ExtensionManifest {
 	description: string;
 	permissions: string[];
 	host_permissions: string[];
+	optional_host_permissions?: string[];
 	content_security_policy?: {
 		extension_pages?: string;
 	};
@@ -97,6 +98,19 @@ describe("manifest.json — MV3 validity, least-privilege permissions, and CSP",
 		expect(manifest.host_permissions.length).toBeGreaterThan(0);
 		for (const host of manifest.host_permissions) {
 			expect(host).toMatch(/^http:\/\/(127\.0\.0\.1|localhost)\/\*$/);
+		}
+
+		// Optional host permissions must be restricted strictly to GitHub translator origins
+		const optionalHosts = manifest.optional_host_permissions ?? [];
+		expect(optionalHosts).toEqual([
+			"https://api.github.com/*",
+			"https://raw.githubusercontent.com/*",
+			"https://codeload.github.com/*",
+		]);
+		for (const host of optionalHosts) {
+			expect(host).not.toBe("<all_urls>");
+			expect(host).not.toBe("*://*/*");
+			expect(host).toMatch(/^https:\/\/[a-z0-9.-]+\/\*$/);
 		}
 	});
 

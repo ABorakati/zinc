@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { MAX_HTML_BYTES, capturePageSnapshot, installContentScript } from "../src/content.ts";

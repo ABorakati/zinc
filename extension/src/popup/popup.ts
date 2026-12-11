@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * Zinc MV3 Action Popup controller and pure UI helper utilities.
  *
@@ -41,6 +42,7 @@ export interface ExtensionSettings {
   defaultCollectionKey: string;
   autoAttachPdf: boolean;
   showPageToast: boolean;
+  autoDownloadTranslators: boolean;
 }
 
 export type GetStateResponse =

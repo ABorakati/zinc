@@ -200,6 +200,68 @@
             </div>
           </section>
 
+          <section class="card" aria-labelledby="translators-heading">
+            <div class="card-head">
+              <h2 id="translators-heading" class="card-title">
+                Optional Zotero Site Translators (AGPL-3.0)
+              </h2>
+              <p class="card-desc">
+                Zinc ships without bundled AGPL-3.0 translators. Enable on-demand downloads to fetch
+                matching site translators directly from GitHub when a page has sparse metadata.
+              </p>
+            </div>
+
+            <div class="toggle-list toggle-list-flush">
+              <label class="toggle-row" for="auto-download-translators-toggle">
+                <span class="toggle-copy">
+                  <span class="toggle-title">
+                    Automatically download Zotero translators on demand (AGPL-3.0, opt-in)
+                  </span>
+                  <span class="toggle-desc">
+                    Fetches the lightweight catalog index (cached 7 days) and downloads only
+                    matching site translators into local extension storage.
+                  </span>
+                </span>
+                <span class="switch">
+                  <input
+                    id="auto-download-translators-toggle"
+                    type="checkbox"
+                    name="autoDownloadTranslators"
+                  />
+                  <span class="switch-track" aria-hidden="true"></span>
+                </span>
+              </label>
+            </div>
+
+            <div class="translator-status-box" role="status" aria-live="polite">
+              <div class="translator-status-main">
+                <span id="translator-status-summary" class="translator-status-summary">
+                  Not installed
+                </span>
+                <span id="translator-status-meta" class="translator-status-meta">
+                  0 cached · 0 B
+                </span>
+              </div>
+              <div class="translator-actions">
+                <button id="sync-translators-btn" type="button" class="btn btn-secondary btn-sm">
+                  Download / Update Translators
+                </button>
+                <button id="clear-translators-btn" type="button" class="btn btn-outline btn-sm">
+                  Clear Cache
+                </button>
+                <a
+                  id="browse-translators-link"
+                  class="btn btn-outline btn-sm btn-link"
+                  href="https://github.com/zotero/translators"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Browse List on GitHub
+                </a>
+              </div>
+            </div>
+          </section>
+
           <div class="actions-bar">
             <div id="options-feedback" class="feedback hidden" role="status" aria-live="polite"></div>
             <div class="actions-buttons">

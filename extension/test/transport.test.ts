@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, test } from "bun:test";
 import { decodeBase64, decodeUtf8, encodeBase64, encodeUtf8 } from "../src/protocol.ts";

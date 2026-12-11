@@ -16,6 +16,11 @@
 		"http://127.0.0.1/*",
 		"http://localhost/*"
 	],
+	"optional_host_permissions": [
+		"https://api.github.com/*",
+		"https://raw.githubusercontent.com/*",
+		"https://codeload.github.com/*"
+	],
 	"content_security_policy": {
 		"extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
 	},

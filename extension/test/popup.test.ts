@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -12,7 +14,11 @@ import {
   normalizeIdentifier,
   parseTags,
 } from "../src/popup/popup";
-import { DEFAULT_SETTINGS, validateSettings } from "../src/options/options";
+import {
+  DEFAULT_SETTINGS,
+  formatTranslatorStatus,
+  validateSettings,
+} from "../src/options/options";
 
 const EXT_ROOT = resolve(import.meta.dir, "..");
 
@@ -264,6 +270,7 @@ describe("validateSettings", () => {
       defaultCollectionKey: "COL123",
       autoAttachPdf: false,
       showPageToast: true,
+      autoDownloadTranslators: true,
     });
     expect(res).toEqual({
       ok: true,
@@ -274,6 +281,7 @@ describe("validateSettings", () => {
         defaultCollectionKey: "COL123",
         autoAttachPdf: false,
         showPageToast: true,
+        autoDownloadTranslators: true,
       },
     });
 
@@ -281,6 +289,7 @@ describe("validateSettings", () => {
       ok: true,
       settings: DEFAULT_SETTINGS,
     });
+    expect(DEFAULT_SETTINGS.autoDownloadTranslators).toBe(false);
   });
 
   test("rejects out-of-range ports and invalid host names", () => {
@@ -290,6 +299,28 @@ describe("validateSettings", () => {
     expect(validateSettings({ nativeHostName: "   " }).ok).toBe(false);
     expect(validateSettings({ nativeHostName: "bad host name!" }).ok).toBe(false);
     expect(validateSettings({ mode: "invalid" as never }).ok).toBe(false);
+  });
+
+  test("formatTranslatorStatus renders not-installed and synced summaries cleanly", () => {
+    expect(formatTranslatorStatus(null)).toEqual({
+      summary: "Not installed",
+      meta: "0 cached · 0 B",
+    });
+    expect(
+      formatTranslatorStatus({
+        installed: true,
+        availableCount: 742,
+        indexedCount: 3,
+        cachedCount: 2,
+        commitSha: "abcdef1234567890",
+        updatedAt: Date.parse("2026-12-10T10:00:00Z"),
+        cacheBytes: 15_360,
+        stale: false,
+      }),
+    ).toEqual({
+      summary: "Synced 742 translators (2 cached)",
+      meta: "commit abcdef1 · 2026-12-10 · 15.0 KB",
+    });
   });
 });
 

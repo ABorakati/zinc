@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * Zinc MV3 Options Page controller and settings validation helpers.
  */
@@ -12,8 +13,16 @@ import {
   type GetStateResponse,
   type SettingsMode,
 } from "../popup/popup";
+import {
+  formatByteSize,
+  requestTranslatorHostPermission,
+} from "../translators";
+import type {
+  TranslatorCatalogStatus,
+  TranslatorStatusResponse,
+} from "../types";
 
-export type { ExtensionSettings, SettingsMode };
+export type { ExtensionSettings, SettingsMode, TranslatorCatalogStatus };
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   mode: "auto",
@@ -22,6 +31,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   defaultCollectionKey: "",
   autoAttachPdf: true,
   showPageToast: true,
+  autoDownloadTranslators: false,
 };
 
 const VALID_MODES: ReadonlySet<SettingsMode> = new Set([
@@ -78,6 +88,10 @@ export function validateSettings(
     typeof input.showPageToast === "boolean"
       ? input.showPageToast
       : DEFAULT_SETTINGS.showPageToast;
+  const autoDownloadTranslators =
+    typeof input.autoDownloadTranslators === "boolean"
+      ? input.autoDownloadTranslators
+      : DEFAULT_SETTINGS.autoDownloadTranslators;
 
   return {
     ok: true,
@@ -88,7 +102,49 @@ export function validateSettings(
       defaultCollectionKey,
       autoAttachPdf,
       showPageToast,
+      autoDownloadTranslators,
     },
+  };
+}
+
+export interface FormattedTranslatorStatus {
+  summary: string;
+  meta: string;
+}
+
+/**
+ * Format translator catalog status into concise summary + metadata strings
+ * for the Options card.
+ */
+export function formatTranslatorStatus(
+  status?: TranslatorCatalogStatus | null,
+): FormattedTranslatorStatus {
+  if (!status || !status.installed) {
+    return {
+      summary: "Not installed",
+      meta: "0 cached · 0 B",
+    };
+  }
+
+  const total = status.availableCount || status.cachedCount || status.indexedCount;
+  const summary =
+    status.cachedCount > 0
+      ? `Synced ${total} translators (${status.cachedCount} cached)`
+      : `Synced ${total} translators`;
+
+  const metaParts: string[] = [];
+  if (status.commitSha) {
+    metaParts.push(`commit ${status.commitSha.slice(0, 7)}`);
+  }
+  if (status.updatedAt) {
+    const isoDate = new Date(status.updatedAt).toISOString().slice(0, 10);
+    metaParts.push(isoDate);
+  }
+  metaParts.push(formatByteSize(status.cacheBytes));
+
+  return {
+    summary,
+    meta: metaParts.join(" · "),
   };
 }
 
@@ -165,6 +221,17 @@ export async function initOptions(): Promise<void> {
   const showPageToastToggle = document.getElementById(
     "show-page-toast-toggle",
   ) as HTMLInputElement | null;
+  const autoDownloadTranslatorsToggle = document.getElementById(
+    "auto-download-translators-toggle",
+  ) as HTMLInputElement | null;
+  const translatorStatusSummary = document.getElementById("translator-status-summary");
+  const translatorStatusMeta = document.getElementById("translator-status-meta");
+  const syncTranslatorsBtn = document.getElementById(
+    "sync-translators-btn",
+  ) as HTMLButtonElement | null;
+  const clearTranslatorsBtn = document.getElementById(
+    "clear-translators-btn",
+  ) as HTMLButtonElement | null;
 
   const saveBtn = document.getElementById("save-settings-btn") as HTMLButtonElement | null;
   const resetBtn = document.getElementById("reset-defaults-btn") as HTMLButtonElement | null;
@@ -227,6 +294,29 @@ export async function initOptions(): Promise<void> {
     }
   };
 
+  const renderTranslatorStatus = (status?: TranslatorCatalogStatus | null): void => {
+    if (!translatorStatusSummary || !translatorStatusMeta) return;
+    const formatted = formatTranslatorStatus(status);
+    translatorStatusSummary.textContent = formatted.summary;
+    translatorStatusMeta.textContent = formatted.meta;
+    if (clearTranslatorsBtn) {
+      clearTranslatorsBtn.disabled = !status?.installed;
+    }
+  };
+
+  const refreshTranslatorStatus = async (): Promise<void> => {
+    try {
+      const res = await sendRuntimeMessage<TranslatorStatusResponse>({
+        type: "zinc:getTranslatorStatus",
+      });
+      if (res?.ok) {
+        renderTranslatorStatus(res.status);
+      }
+    } catch {
+      renderTranslatorStatus(null);
+    }
+  };
+
   const applySettingsToForm = (settings: ExtensionSettings): void => {
     const modeRadio = form.querySelector<HTMLInputElement>(
       `input[name="mode"][value="${settings.mode}"]`,
@@ -238,6 +328,9 @@ export async function initOptions(): Promise<void> {
     nativeHostInput.value = settings.nativeHostName;
     autoAttachPdfToggle.checked = settings.autoAttachPdf;
     showPageToastToggle.checked = settings.showPageToast;
+    if (autoDownloadTranslatorsToggle) {
+      autoDownloadTranslatorsToggle.checked = settings.autoDownloadTranslators;
+    }
     renderCollections(loadedCollections, settings.defaultCollectionKey);
   };
 
@@ -250,6 +343,7 @@ export async function initOptions(): Promise<void> {
       defaultCollectionKey: defaultCollectionSelect.value,
       autoAttachPdf: autoAttachPdfToggle.checked,
       showPageToast: showPageToastToggle.checked,
+      autoDownloadTranslators: autoDownloadTranslatorsToggle?.checked ?? false,
     };
   };
 
@@ -278,6 +372,20 @@ export async function initOptions(): Promise<void> {
     saveBtn.disabled = true;
     resetBtn.disabled = true;
     setOptionsFeedback(feedbackEl, null, "");
+
+    if (validated.settings.autoDownloadTranslators) {
+      const granted = await requestTranslatorHostPermission();
+      if (!granted) {
+        saveBtn.disabled = false;
+        resetBtn.disabled = false;
+        setOptionsFeedback(
+          feedbackEl,
+          "error",
+          "GitHub host permission was not granted for on-demand translators.",
+        );
+        return;
+      }
+    }
 
     try {
       const res = await sendRuntimeMessage<GetSettingsResponse>({
@@ -320,7 +428,75 @@ export async function initOptions(): Promise<void> {
     });
   });
 
-  // Load saved settings and live connection state.
+  syncTranslatorsBtn?.addEventListener("click", () => {
+    void (async () => {
+      syncTranslatorsBtn.disabled = true;
+      if (clearTranslatorsBtn) clearTranslatorsBtn.disabled = true;
+      setOptionsFeedback(feedbackEl, null, "");
+      try {
+        const granted = await requestTranslatorHostPermission();
+        if (!granted) {
+          setOptionsFeedback(
+            feedbackEl,
+            "error",
+            "GitHub host permission is required to download Zotero translators.",
+          );
+          return;
+        }
+        const res = await sendRuntimeMessage<TranslatorStatusResponse>({
+          type: "zinc:syncTranslators",
+          force: true,
+        });
+        if (res?.ok) {
+          renderTranslatorStatus(res.status);
+          setOptionsFeedback(
+            feedbackEl,
+            "success",
+            `Synced ${res.status.availableCount} translators from GitHub.`,
+          );
+        } else {
+          setOptionsFeedback(
+            feedbackEl,
+            "error",
+            res?.error || "Could not sync Zotero translators.",
+          );
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Could not sync Zotero translators.";
+        setOptionsFeedback(feedbackEl, "error", message);
+      } finally {
+        syncTranslatorsBtn.disabled = false;
+        await refreshTranslatorStatus();
+      }
+    })();
+  });
+
+  clearTranslatorsBtn?.addEventListener("click", () => {
+    void (async () => {
+      clearTranslatorsBtn.disabled = true;
+      setOptionsFeedback(feedbackEl, null, "");
+      try {
+        const res = await sendRuntimeMessage<TranslatorStatusResponse>({
+          type: "zinc:clearTranslatorCache",
+        });
+        if (res?.ok) {
+          renderTranslatorStatus(res.status);
+          setOptionsFeedback(feedbackEl, "success", "Translator cache cleared.");
+        } else {
+          setOptionsFeedback(
+            feedbackEl,
+            "error",
+            res?.error || "Could not clear translator cache.",
+          );
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Could not clear translator cache.";
+        setOptionsFeedback(feedbackEl, "error", message);
+      }
+    })();
+  });
+
+  // Load saved settings, translator cache status, and live connection state.
   let initialSettings = DEFAULT_SETTINGS;
   try {
     const res = await sendRuntimeMessage<GetSettingsResponse>({ type: "zinc:getSettings" });
@@ -332,7 +508,10 @@ export async function initOptions(): Promise<void> {
   }
 
   applySettingsToForm(initialSettings);
-  await refreshConnection(initialSettings.defaultCollectionKey);
+  await Promise.all([
+    refreshConnection(initialSettings.defaultCollectionKey),
+    refreshTranslatorStatus(),
+  ]);
 }
 
 if (typeof document !== "undefined" && document.getElementById("options-root")) {
