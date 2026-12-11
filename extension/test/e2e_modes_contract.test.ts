@@ -290,6 +290,12 @@ describeMultiMode("End-to-end extension modes: Desktop open vs Background Host o
 		expect(natureSave.title).toBe("Array programming with NumPy");
 
 		transport.dispose();
+		// Wait for all native-host child processes to flush WAL and exit before opening SQLite read-only.
+		for (const p of spawnedPorts) {
+			p.disconnect();
+			expect(await p.waitForExit()).toBe(0);
+		}
+		spawnedPorts.length = 0;
 
 		// Phase 3: Reopen the shared SQLite library (as Desktop would on next launch) and verify ALL 3 items
 		// saved across Desktop-open and Host-only modes are present with full parsed fields!
