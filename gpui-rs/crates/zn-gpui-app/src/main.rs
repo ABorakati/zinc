@@ -457,6 +457,233 @@ fn handoff_to_headless_daemon(state: &gpui::Entity<AppState>, db_path: &str, cx:
     }
 }
 
+/// After closing the window handed the library to the background service, nothing is left for
+/// this process to do. Windows and Linux quit once their last window closes; a Mac app keeps
+/// running, so quit here too. Clicking the Dock icon then starts Zinc afresh (taking the library
+/// back from the background service) instead of reopening a window whose services were stopped.
+#[cfg(not(target_arch = "wasm32"))]
+fn quit_after_background_handoff(cx: &mut App) {
+    if cfg!(target_os = "macos") {
+        cx.defer(|cx| {
+            telemetry::mark_clean_exit();
+            cx.quit();
+        });
+    }
+}
+
+/// What the main library window is opened with. Kept after launch because on macOS Zinc keeps
+/// running when that window is closed, as Mac apps do, and clicking the Dock icon opens it again
+/// ([`reopen_main_window`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct MainWindowSetup {
+    app_state: gpui::Entity<AppState>,
+    explicit_quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Open where the window was last time, and remember where it goes.
+    remember_frame: bool,
+    /// `--width` / `--height` win over the saved size, and such a one-off size is not remembered.
+    width: Option<f32>,
+    height: Option<f32>,
+    /// Closing the window may hand the library to the background service or the tray (never
+    /// for the demo library or an automated run).
+    allow_background_handoff: bool,
+}
+
+/// The main library window: one `ZincApp` view for the whole run, and the window showing it.
+#[cfg(not(target_arch = "wasm32"))]
+struct MainWindow {
+    setup: MainWindowSetup,
+    view: gpui::Entity<ZincApp>,
+    handle: std::rc::Rc<std::cell::Cell<gpui::WindowHandle<ZincApp>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl gpui::Global for MainWindow {}
+
+/// Answer a click on the Dock icon while Zinc has no open window ([`reopen_main_window`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn with_dock_reopen(app: gpui::Application) -> gpui::Application {
+    app.on_reopen(reopen_main_window);
+    app
+}
+
+/// macOS: the Dock icon was clicked (or Zinc opened again from Finder, Launchpad or Spotlight)
+/// while Zinc runs with no visible window. Closing the window with the red button leaves a Mac
+/// app running, so show the library again: bring a minimized window forward, or open a new
+/// window on the same view, with the tabs and selection as they were. GPUI calls this on macOS
+/// only; on Windows and Linux closing the window quits Zinc.
+#[cfg(not(target_arch = "wasm32"))]
+fn reopen_main_window(cx: &mut App) {
+    zn_ui_theme::hot_call(|| {
+        let Some((setup, view, handle)) = cx
+            .try_global::<MainWindow>()
+            .map(|main| (main.setup.clone(), main.view.clone(), main.handle.clone()))
+        else {
+            return;
+        };
+        let window = if handle.get().update(cx, |_, _, _| ()).is_ok() {
+            handle.get()
+        } else {
+            let (window, _) = open_main_window(&setup, true, move |_, _| view, cx);
+            handle.set(window);
+            window
+        };
+        let _ = window.update(cx, |view, window, cx| {
+            let fh = view.focus_handle(cx);
+            window.focus(&fh, cx);
+            window.activate_window();
+        });
+        cx.activate(true);
+        sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+    });
+}
+
+/// Open the main library window on `view` and wire it up: the saved frame, the system's light
+/// or dark appearance, and what closing the window does. Returns the window and its size.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_main_window(
+    setup: &MainWindowSetup,
+    focus: bool,
+    view: impl FnOnce(&mut Window, &mut App) -> gpui::Entity<ZincApp>,
+    cx: &mut App,
+) -> (gpui::WindowHandle<ZincApp>, (f32, f32)) {
+    let app_state = setup.app_state.clone();
+    let size_overridden = setup.width.is_some() || setup.height.is_some();
+    let saved_frame = if setup.remember_frame {
+        app_state.read(cx).window_frame.clone()
+    } else {
+        None
+    };
+    let (window_bounds, display_id, plan) = window_frame::initial_window_bounds(
+        saved_frame.as_ref(),
+        LaunchRequest {
+            width: setup.width,
+            height: setup.height,
+            min_size: WINDOW_MIN_SIZE,
+            can_position: window_frame::can_position_windows(cx),
+        },
+        cx,
+    );
+    let win_size = {
+        let b = window_bounds.get_bounds();
+        (f32::from(b.size.width), f32::from(b.size.height))
+    };
+    if plan.restored {
+        telemetry::trace_mark("window_frame_restored", &format!("{:?}", plan.state));
+    }
+
+    let window = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(window_bounds),
+                display_id,
+                titlebar: Some(build_titlebar_options()),
+                app_id: Some("org.zinc.app".to_owned()),
+                icon: zn_gpui_app::zinc_window_icon(),
+                window_min_size: Some(size(px(WINDOW_MIN_SIZE.0), px(WINDOW_MIN_SIZE.1))),
+                window_decorations: Some(WindowDecorations::Server),
+                tabbing_identifier: Some("org.zinc.app.main".to_owned()),
+                focus,
+                show: true,
+                ..Default::default()
+            },
+            view,
+        )
+        .expect("failed to open Zinc GPUI window");
+    // Re-apply native menus now that `ZincApp::new` has loaded user shortcuts into the keymap.
+    cx.set_menus(build_app_menus());
+    // The window's one "should close" handler also saves the window's frame, so the
+    // frame tracker hands its closing step to the note-saving handler below.
+    let save_frame_on_close: Box<dyn Fn(&mut Window, &mut App)> =
+        if setup.remember_frame && !size_overridden {
+            window_frame::track_window_frame(&window, app_state.clone(), cx)
+        } else {
+            Box::new(|_, _| {})
+        };
+
+    // The "System" theme follows the operating system's light or dark setting, now and
+    // whenever it changes while Zinc is open.
+    let _ = window.update(cx, |_view, window, cx| {
+        let appearance = window.appearance();
+        app_state.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
+        let state = app_state.clone();
+        window
+            .observe_window_appearance(move |window, cx| {
+                zn_ui_theme::hot_call(|| {
+                    let appearance = window.appearance();
+                    state.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
+                    sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+                });
+            })
+            .detach();
+    });
+
+    // Closing the window saves a note edit still waiting for its save delay, saves the
+    // window frame, and handles background-service handoff or minimize-to-tray (unless
+    // the user explicitly triggered Quit).
+    let state_close = app_state;
+    let quit_flag_close = setup.explicit_quit.clone();
+    let allow_background_handoff = setup.allow_background_handoff;
+    let _ = window.update(cx, |view, window, cx| {
+        let pane = view.item_pane().downgrade();
+        let app_view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            zn_ui_theme::hot_call(|| {
+                let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
+                save_frame_on_close(window, cx);
+
+                if !allow_background_handoff
+                    || quit_flag_close.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return true;
+                }
+
+                let (bg_mode, db_path) = {
+                    let st = state_close.read(cx);
+                    let mode = if st.has_pending_startup_work() {
+                        zn_services::load_zotero_compat_settings().background_mode
+                    } else {
+                        st.zotero_compat_settings().background_mode
+                    };
+                    (mode, st.db_path.clone())
+                };
+
+                let tray_active = app_view
+                    .upgrade()
+                    .is_some_and(|v| v.read(cx).has_active_tray());
+
+                match bg_mode {
+                    zn_services::BackgroundServiceMode::HeadlessDaemon => {
+                        handoff_to_headless_daemon(&state_close, &db_path, cx);
+                        quit_after_background_handoff(cx);
+                        true
+                    }
+                    zn_services::BackgroundServiceMode::SystemTray => {
+                        if tray_active {
+                            window.minimize_window();
+                            false
+                        } else {
+                            handoff_to_headless_daemon(&state_close, &db_path, cx);
+                            quit_after_background_handoff(cx);
+                            true
+                        }
+                    }
+                    zn_services::BackgroundServiceMode::Off => {
+                        if tray_active {
+                            window.minimize_window();
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                }
+            })
+        });
+        view.poll_desktop_integrations(window, cx);
+    });
+    (window, win_size)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_default_db_path_in(
     explicit: Option<String>,
@@ -936,8 +1163,7 @@ fn main() {
         zn_gpui_app::linux_desktop::ensure_desktop_integration();
     }
 
-    gpui_platform::application()
-        .with_assets(ZincAssets::discover())
+    with_dock_reopen(gpui_platform::application().with_assets(ZincAssets::discover()))
         .run(move |cx: &mut App| {
             telemetry::trace_mark("gpui_ready", "");
             // Text-box keys now; the app's own shortcuts (with the person's changes) are bound
@@ -1245,36 +1471,19 @@ fn main() {
                 _ => {}
             }
 
-            // Reopen where the window was last time, unless this is the demo library or an
-            // automated run (`ZN_AUTOMATION`). Explicit `--width` / `--height` win over the
-            // saved size, and such a one-off size is not remembered.
-            let remember_frame = !window_frame_disabled(
-                launch.demo,
-                std::env::var("ZN_AUTOMATION").ok().as_deref(),
-            );
-            let size_overridden = launch.width.is_some() || launch.height.is_some();
-            let saved_frame = if remember_frame {
-                app_state.read(cx).window_frame.clone()
-            } else {
-                None
+            let main_setup = MainWindowSetup {
+                app_state: app_state.clone(),
+                explicit_quit: explicit_quit.clone(),
+                // Reopen where the window was last time, unless this is the demo library or an
+                // automated run (`ZN_AUTOMATION`).
+                remember_frame: !window_frame_disabled(
+                    launch.demo,
+                    std::env::var("ZN_AUTOMATION").ok().as_deref(),
+                ),
+                width: launch.width,
+                height: launch.height,
+                allow_background_handoff: !launch.demo && !is_automation,
             };
-            let (window_bounds, display_id, plan) = window_frame::initial_window_bounds(
-                saved_frame.as_ref(),
-                LaunchRequest {
-                    width: launch.width,
-                    height: launch.height,
-                    min_size: WINDOW_MIN_SIZE,
-                    can_position: window_frame::can_position_windows(cx),
-                },
-                cx,
-            );
-            let (win_w, win_h) = {
-                let b = window_bounds.get_bounds();
-                (f32::from(b.size.width), f32::from(b.size.height))
-            };
-            if plan.restored {
-                telemetry::trace_mark("window_frame_restored", &format!("{:?}", plan.state));
-            }
 
             let initial_tray = if launch.tray && !launch.demo && !is_automation {
                 let initial_status = zn_gpui_app::tray::TrayStatus {
@@ -1302,125 +1511,31 @@ fn main() {
 
             let app_state_view = app_state.clone();
             let explicit_quit_view = explicit_quit.clone();
-            let window = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(window_bounds),
-                        display_id,
-                        titlebar: Some(build_titlebar_options()),
-                        app_id: Some("org.zinc.app".to_owned()),
-                        icon: zn_gpui_app::zinc_window_icon(),
-                        window_min_size: Some(size(
-                            px(WINDOW_MIN_SIZE.0),
-                            px(WINDOW_MIN_SIZE.1),
-                        )),
-                        window_decorations: Some(WindowDecorations::Server),
-                        tabbing_identifier: Some("org.zinc.app.main".to_owned()),
-                        focus: !started_in_tray,
-                        show: true,
-                        ..Default::default()
-                    },
-                    move |_window, cx| {
-                        cx.new(|cx| {
-                            let mut app = ZincApp::new(app_state_view, cx);
-                            app.set_explicit_quit_flag(explicit_quit_view);
-                            if let Some(tray) = initial_tray {
-                                app.install_initial_tray(tray, true);
-                            }
-                            app
-                        })
-                    },
-                )
-                .expect("failed to open Zinc GPUI window");
-            // Re-apply native menus now that `ZincApp::new` has loaded user shortcuts into the keymap.
-            cx.set_menus(build_app_menus());
-            // The window's one "should close" handler also saves the window's frame, so the
-            // frame tracker hands its closing step to the note-saving handler below.
-            let save_frame_on_close: Box<dyn Fn(&mut Window, &mut App)> =
-                if remember_frame && !size_overridden {
-                    window_frame::track_window_frame(&window, app_state.clone(), cx)
-                } else {
-                    Box::new(|_, _| {})
-                };
-
-            // The "System" theme follows the operating system's light or dark setting, now and
-            // whenever it changes while Zinc is open.
-            let _ = window.update(cx, |_view, window, cx| {
-                let appearance = window.appearance();
-                app_state.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
-                let state = app_state.clone();
-                window
-                    .observe_window_appearance(move |window, cx| {
-                        zn_ui_theme::hot_call(|| {
-                            let appearance = window.appearance();
-                            state.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
-                            sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
-                        });
-                    })
-                    .detach();
-            });
-
-            // Closing the window saves a note edit still waiting for its save delay, saves the
-            // window frame, and handles background-service handoff or minimize-to-tray (unless
-            // the user explicitly triggered Quit).
-            let state_close = app_state.clone();
-            let quit_flag_close = explicit_quit.clone();
-            let allow_background_handoff = !launch.demo && !is_automation;
-            let _ = window.update(cx, |view, window, cx| {
-                let pane = view.item_pane().downgrade();
-                let app_view = cx.entity().downgrade();
-                window.on_window_should_close(cx, move |window, cx| {
-                    zn_ui_theme::hot_call(|| {
-                        let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
-                        save_frame_on_close(window, cx);
-
-                        if !allow_background_handoff
-                            || quit_flag_close.load(std::sync::atomic::Ordering::SeqCst)
-                        {
-                            return true;
+            let (window, (win_w, win_h)) = open_main_window(
+                &main_setup,
+                !started_in_tray,
+                move |_window, cx| {
+                    cx.new(|cx| {
+                        let mut app = ZincApp::new(app_state_view, cx);
+                        app.set_explicit_quit_flag(explicit_quit_view);
+                        if let Some(tray) = initial_tray {
+                            app.install_initial_tray(tray, true);
                         }
-
-                        let (bg_mode, db_path) = {
-                            let st = state_close.read(cx);
-                            let mode = if st.has_pending_startup_work() {
-                                zn_services::load_zotero_compat_settings().background_mode
-                            } else {
-                                st.zotero_compat_settings().background_mode
-                            };
-                            (mode, st.db_path.clone())
-                        };
-
-                        let tray_active = app_view
-                            .upgrade()
-                            .is_some_and(|v| v.read(cx).has_active_tray());
-
-                        match bg_mode {
-                            zn_services::BackgroundServiceMode::HeadlessDaemon => {
-                                handoff_to_headless_daemon(&state_close, &db_path, cx);
-                                true
-                            }
-                            zn_services::BackgroundServiceMode::SystemTray => {
-                                if tray_active {
-                                    window.minimize_window();
-                                    false
-                                } else {
-                                    handoff_to_headless_daemon(&state_close, &db_path, cx);
-                                    true
-                                }
-                            }
-                            zn_services::BackgroundServiceMode::Off => {
-                                if tray_active {
-                                    window.minimize_window();
-                                    false
-                                } else {
-                                    true
-                                }
-                            }
-                        }
+                        app
                     })
+                },
+                cx,
+            );
+            // The window that shows the library now; on macOS clicking the Dock icon replaces it
+            // after it was closed (`reopen_main_window`), and the poll loop below follows it.
+            let main_window = std::rc::Rc::new(std::cell::Cell::new(window));
+            if let Ok(view) = window.update(cx, |_view, _window, cx| cx.entity()) {
+                cx.set_global(MainWindow {
+                    setup: main_setup,
+                    view,
+                    handle: main_window.clone(),
                 });
-                view.poll_desktop_integrations(window, cx);
-            });
+            }
 
             // Wire live `subsecond` hot-reload handler via an atomic generation counter
             // polled lightly on GPUI's foreground executor so patches trigger immediate repaints.
@@ -1493,7 +1608,7 @@ fn main() {
             // steady-state Connector / MCP / Word reveal events (400ms), plus system tray
             // lifecycle / commands and standalone floating word-processor dialog sync.
             let state_poll = app_state.clone();
-            let window_poll = window;
+            let window_poll = main_window;
             let app_entity_poll = window
                 .update(cx, |_view, _window, cx| cx.entity())
                 .expect("ZincApp entity available");
@@ -1514,7 +1629,7 @@ fn main() {
                     let _ = cx.update(|cx| {
                         zn_ui_theme::hot_call(|| {
                             state_poll.update(cx, |st, cx| st.poll_service_events(cx));
-                            let _ = window_poll.update(cx, |view, window, cx| {
+                            let _ = window_poll.get().update(cx, |view, window, cx| {
                                 view.poll_desktop_integrations(window, cx);
                             });
                             app_entity_poll.update(cx, |view, cx| {
