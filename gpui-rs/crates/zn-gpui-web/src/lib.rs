@@ -183,15 +183,15 @@ pub fn run_zinc_web() {
                 let db = open_web_backend();
                 // Standalone web demo seeds 6 sample items when empty; browser extension pages
                 // load the user's real Desktop or Browser OPFS library and must never invent demo papers.
-                let seed_demo = !is_extension;
+                let is_demo = !is_extension;
                 let mut st = AppState::open_with_backend(
                     db,
                     "web://library.sqlite".to_owned(),
-                    seed_demo,
-                    true,
+                    is_demo,
+                    is_demo,
                 )
                 .expect("failed to initialize Zinc library state");
-                if seed_demo {
+                if is_demo {
                     let _ = st.db().execute(
                         "UPDATE attachments SET path = ? WHERE path IS NULL AND content_type = 'application/pdf'",
                         &[SqlValue::Text(DEMO_PDF_URI.to_owned())],
