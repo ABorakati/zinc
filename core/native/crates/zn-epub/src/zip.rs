@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 // Clean-room pure-Rust ZIP archive reader (EOCD + ZIP64, Central Directory,
 // Local File Headers, Stored + Deflate, CRC-32 verification, strict path
 // traversal guard, and decompressed-size zip-bomb protection).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 #[test]
 fn isbn_forms_validate_and_converge_on_the_same_edition_key() {

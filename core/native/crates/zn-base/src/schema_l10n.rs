@@ -2,7 +2,7 @@
 //! creator types).
 //!
 //! The translations in `locales/*.json` are Zinc's own work, published under
-//! the crate's MIT OR Apache-2.0 licence. Each file is embedded in the binary
+//! the crate's Apache-2.0 licence. Each file is embedded in the binary
 //! as raw text but is only parsed the first time that locale is asked for, so
 //! the default `en-US` path (served straight from [`crate::schema::get_schema`])
 //! never parses a single extra byte.

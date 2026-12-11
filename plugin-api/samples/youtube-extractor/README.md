@@ -1,6 +1,6 @@
 # youtube-extractor (Rust)
 
-A clean-room, dual-licensed (`MIT OR Apache-2.0`) sample WASM `web-extractor` plugin demonstrating Zinc's `zinc:plugin/web-extractor@0.1.0` interface (`plugin-extractor` world).
+A clean-room, `Apache-2.0`-licensed sample WASM `web-extractor` plugin demonstrating Zinc's `zinc:plugin/web-extractor@0.1.0` interface (`plugin-extractor` world).
 
 It requires **zero host permissions** (`permissions.capabilities = []`): Zinc passes the page URL and HTML snapshot over a strict data-only ABI, and the plugin returns a Zotero-compatible `videoRecording` item.
 

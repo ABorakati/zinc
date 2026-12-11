@@ -47,7 +47,7 @@ Two settings under **Settings > General > Adding items** affect this and the oth
 Choose **Add > Add from URL…**, paste the address of an article, book, video, encyclopedia entry or other web page, and click **Add**. Zinc fetches the page once over an SSRF-guarded connection and resolves it through a unified priority pipeline:
 
 1. **Installed WASM web-extractor plugins** (`.znplugin` components targeting `zinc:plugin/web-extractor@0.1.0`): run first for sites where you installed a dedicated sandboxed extractor (for example, `youtube-extractor`). Errors or traps are isolated per plugin.
-2. **Built-in pure-Rust HTML metadata extractor + identifier enrichment** (default, MIT OR Apache-2.0): parses Highwire / Google Scholar (`citation_*`), PRISM, Schema.org JSON-LD and microdata (including `VideoObject`, `VisualArtwork`, `Book`, `Report`, `DefinedTerm`, `Preprint`), COinS, Dublin Core, OpenGraph, and `<link rel=alternate>` feeds in ~0.2–2 ms with zero JavaScript, then enriches any discovered DOI, PMID, PMCID, arXiv ID or ISBN via Crossref, PubMed, Europe PMC, arXiv and Open Library and promotes full-text PDF links to attachments.
+2. **Built-in pure-Rust HTML metadata extractor + identifier enrichment** (default, Apache-2.0): parses Highwire / Google Scholar (`citation_*`), PRISM, Schema.org JSON-LD and microdata (including `VideoObject`, `VisualArtwork`, `Book`, `Report`, `DefinedTerm`, `Preprint`), COinS, Dublin Core, OpenGraph, and `<link rel=alternate>` feeds in ~0.2–2 ms with zero JavaScript, then enriches any discovered DOI, PMID, PMCID, arXiv ID or ISBN via Crossref, PubMed, Europe PMC, arXiv and Open Library and promotes full-text PDF links to attachments.
 3. **Optional user-synced Zotero site translators** (AGPL-3.0, not bundled): if you download Zotero's community translators in **Settings > Plugins > Web Extractors & Site Translators**, matching site translators run in Zinc's embedded QuickJS-NG sandbox on bespoke pages without scholarly meta tags — or ahead of built-in extraction when **Prefer installed Zotero site translators** is turned on.
 4. **Generic webpage fallback**: if no richer source matches, Zinc saves the page with its title and link.
 
@@ -88,7 +88,7 @@ The Zinc Word add-in on Windows does not use port 23119 — it talks to Zinc on 
 
 ### Route 2: Zinc's MV3 browser extension (works with or without the app open)
 
-Zinc ships its own clean-room Manifest V3 browser extension (`extension/`, dual-licensed `MIT OR Apache-2.0`) for Chrome, Edge, and Firefox. It connects through a three-tier waterfall — **Desktop HTTP** (when Zinc is open) → **Native Messaging Host** (`zotero-next-host`, works with the app closed) → **Embedded Browser WASM Library** (your library compiled to WebAssembly inside the extension, with a clean-room EPUB and web-snapshot reader).
+Zinc ships its own clean-room Manifest V3 browser extension (`extension/`, `Apache-2.0`) for Chrome, Edge, and Firefox. It connects through a three-tier waterfall — **Desktop HTTP** (when Zinc is open) → **Native Messaging Host** (`zotero-next-host`, works with the app closed) → **Embedded Browser WASM Library** (your library compiled to WebAssembly inside the extension, with a clean-room EPUB and web-snapshot reader).
 
 To set up the unpacked extension on Windows, open **Settings > Integrations** and use **Browser connector (Edge / Chrome)**:
 

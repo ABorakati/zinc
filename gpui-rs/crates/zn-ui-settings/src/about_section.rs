@@ -251,7 +251,7 @@ impl AboutSection {
                 BadgeTone::Primary,
                 theme,
             ))
-            .child(status_badge("MIT OR Apache-2.0", BadgeTone::Muted, theme))
+            .child(status_badge("Apache-2.0", BadgeTone::Muted, theme))
             .child(
                 button(
                     "settings-about-github",

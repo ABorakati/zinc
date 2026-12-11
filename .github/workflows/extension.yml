@@ -1,6 +1,6 @@
 name: Browser extension
 
-# Builds Zinc's in-repo MV3 browser extension (`extension/`, dual-licensed MIT OR Apache-2.0) together with the pure-Rust
+# Builds Zinc's in-repo MV3 browser extension (`extension/`, Apache-2.0) together with the pure-Rust
 # WebAssembly library tab (`gpui-rs/scripts/build-wasm-app.sh --target extension --release`) and clean-room EPUB/snapshot reader
 # (`extension/reader/`). Not to be confused with web.yml, which builds the standalone read-only website demo.
 #   - every run: uploads the unpacked extension directory as the artifact "zinc-extension-unpacked" (unzip and "Load unpacked"

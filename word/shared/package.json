@@ -2,7 +2,7 @@
 	"name": "zotero-next-word-shared",
 	"version": "0.1.0",
 	"private": true,
-	"license": "MIT OR Apache-2.0",
+	"license": "Apache-2.0",
 	"type": "module",
 	"description": "Code shared by the Word sidebar (word/sidebar) and the Office.js add-in (word/officejs): citation fields, formatting, item types."
 }

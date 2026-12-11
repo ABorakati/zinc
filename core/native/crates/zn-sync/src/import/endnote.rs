@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 //! Native pure-Rust EndNote 20/21/25 (`.enl` + `.Data/` & `.enlx` ZIP) SQLite importer.
 //!
 //! Reads EndNote 20/21/25's SQLite database (`<Library>.Data/sdb/sdb.eni`) read-only via a

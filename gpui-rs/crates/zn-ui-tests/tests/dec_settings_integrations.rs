@@ -7,7 +7,7 @@
 //!    official Zotero Connector card, startup reminder (`ConnectorSetupNotice` + "Never ask again"
 //!    / `prompt_missing_connectors`), and MCP server (HTTP + stdio) setup cards.
 //! 3. Settings > Updates (channel, automatic checks/downloads, opt-in updater configuration, and
-//!    manifest/version helpers) & Settings > About (Zinc MIT OR Apache-2.0 metadata, bundled
+//!    manifest/version helpers) & Settings > About (Zinc Apache-2.0 metadata, bundled
 //!    components, and virtualised open-source Rust libraries list).
 //!
 //! Every test runs 100% offline against an isolated throwaway [`TempLibraryFixture`] and

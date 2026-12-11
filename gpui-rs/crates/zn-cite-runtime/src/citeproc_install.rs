@@ -2,7 +2,7 @@
 //! upstream `citeproc-js` (`citeproc_commonjs.js`, CPAL-1.0 / AGPL-3.0) into Zinc's per-user
 //! vendor directory (`<data_dir>/vendor/citeproc_commonjs.js`).
 //!
-//! Zinc itself is dual-licensed `MIT OR Apache-2.0` and does **not** bundle `citeproc_commonjs.js`.
+//! Zinc itself is licensed under `Apache-2.0` and does **not** bundle `citeproc_commonjs.js`.
 //! By default, Zinc uses its built-in pure-Rust `citeproc-rs` engine. Users who want Zotero's
 //! exact JavaScript formatter can install or remove `citeproc_commonjs.js` on demand from
 //! **Settings > Cite > Formatting mode** with zero restart required.

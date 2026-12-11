@@ -1,7 +1,7 @@
 //! Optional, user-triggered synchronization of upstream Zotero translators (`zotero/translators`)
 //! into Zinc's per-user data directory (`<data_dir>/translators`).
 //!
-//! Zinc itself is dual-licensed `MIT OR Apache-2.0` and does **not** bundle Zotero's AGPL-3.0
+//! Zinc itself is licensed under `Apache-2.0` and does **not** bundle Zotero's AGPL-3.0
 //! translators. Users who want Zotero's 700+ site-specific translators alongside Zinc's built-in
 //! pure-Rust HTML metadata extractor can download, update, or remove them on demand from
 //! Settings > Plugins.

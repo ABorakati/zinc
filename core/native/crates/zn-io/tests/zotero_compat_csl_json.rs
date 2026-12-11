@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 use serde_json::{Value, json};
 use zn_io::csljson::{export_csl_json, parse_csl_json};

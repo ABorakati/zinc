@@ -77,7 +77,7 @@ flowchart LR
 | `gpui-ui/` | Legacy Bun/SolidJS/GPUIX desktop frontend and historical packaging/benchmark scripts |
 | `word/` | `addin/` (C# COM add-in, .NET Framework 4.8), `sidebar/` (TypeScript sidebar and agent API), `harness/` (test harness), `build.ps1`, `install.ps1`, `uninstall.ps1` |
 | `connector-host/` | Registry install/uninstall scripts for Chrome and Edge native messaging (the pure-Rust host binary is built from `core/native/crates/zn-connector-host`) |
-| `extension/` | Clean-room MV3 browser extension (`MIT OR Apache-2.0`): background worker, content script, popup, options, EPUB/snapshot reader (`reader/`), and Bun bundler (`build.ts`) |
+| `extension/` | Clean-room MV3 browser extension (`Apache-2.0`): background worker, content script, popup, options, EPUB/snapshot reader (`reader/`), and Bun bundler (`build.ts`) |
 | `note-host/` | Host page for Zotero's note editor (`build.sh`, `src/`, `dist/`) |
 | `vendor/` | Upstream Zotero repositories cloned by build scripts (git-ignored) |
 | `website/` | Project website sources (Astro): product pages and the docs |

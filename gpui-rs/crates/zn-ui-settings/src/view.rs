@@ -10324,7 +10324,7 @@ fn citeproc_js_status_presentation(
         CiteprocJsSource::NotInstalled => (
             "Not installed".to_owned(),
             BadgeTone::Muted,
-            "Not bundled with Zinc's MIT OR Apache-2.0 release. Download automatically (~195 KB) to enable Zotero's exact JS formatter immediately — no restart needed.".to_owned(),
+            "Not bundled with Zinc's Apache-2.0 release. Download automatically (~195 KB) to enable Zotero's exact JS formatter immediately — no restart needed.".to_owned(),
         ),
     }
 }

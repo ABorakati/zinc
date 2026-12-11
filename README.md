@@ -12,7 +12,7 @@
 ![Runtime: Native Rust](https://img.shields.io/badge/runtime-Native%20Rust-B7410E?logo=rust&logoColor=white)
 ![Native PDF: Pure Rust hayro](https://img.shields.io/badge/native%20PDF-Pure%20Rust%20hayro-B7410E?logo=rust&logoColor=white)
 ![Plugins: Wasmtime WASM](https://img.shields.io/badge/plugins-Wasmtime%20WASM-654FF0?logo=webassembly&logoColor=white)
-[![Licence: MIT OR Apache-2.0](https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-084CCF)](LICENSE-MIT)
+[![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-084CCF)](LICENSE-APACHE)
 ![Built with Claude Code](https://img.shields.io/badge/built%20with-Claude%20Code-D97757?logo=claude&logoColor=white)
 
 ![The library window in cards view, with collections on the left and the item pane on the right](docs/screenshots/library-cards-light.png)
@@ -248,7 +248,7 @@ Zinc now needs **194 MB** of memory of its own, a quarter of the 791 MB its earl
 | Word plugin | ✅ | ✅ | Word only, with a sidebar. Same field format as Zotero's plugin, so a document goes back and forth between them. |
 | LibreOffice plugin | ✅ | ✅ | Works cross-platform with the official LibreOffice Zotero extension and WordCraft over Zotero's standard port 23116, using Zinc's native Add Citation and Document Preferences dialogs. |
 | Google Docs | ✅ | ⚠️ | Zotero Connector integration routes are served on port 23119 with Google Docs origins allowed; end-to-end Google Docs testing is still limited. |
-| Browser connector | ✅ | ✅ | Zinc's own clean-room MV3 extension (`extension/`, MIT OR Apache-2.0, with Desktop HTTP, Native Messaging, and embedded browser WASM library) plus cross-platform support for the official Zotero Connector on port 23119 (including with the window closed via background daemon / system tray). |
+| Browser connector | ✅ | ✅ | Zinc's own clean-room MV3 extension (`extension/`, Apache-2.0, with Desktop HTTP, Native Messaging, and embedded browser WASM library) plus cross-platform support for the official Zotero Connector on port 23119 (including with the window closed via background daemon / system tray). |
 | Translators, import and export | ✅ | ✅ | Built-in pure-Rust HTML metadata extractor + identifier enrichment, sandboxed WASM web-extractor plugins, built-in importers/exporters, and optional one-click sync for Zotero's community translators in Settings > Plugins. |
 | Citation styles | ✅ | ✅ | Any CSL style, in the desktop app, Word, and browser WASM. The default engine, citeproc-rs, matched Zotero on all 84 citations and reference lists checked in Word (six styles). Across all 2,867 official styles, 97.8% of test citations and reference lists match Zotero's formatter exactly, and the rest are known mistakes in Zotero's formatter that citeproc-rs does not copy. Optional user-supplied citeproc-js is supported in Settings > Cite. |
 | Drag citations into other apps | ✅ | ✅ | Drop items on Word, a browser or an email to insert the Quick Copy text; Shift gives a citation instead of a bibliography entry. Windows only in Zinc. |
@@ -397,7 +397,7 @@ If you also work on the legacy Bun/SolidJS frontend (`gpui-ui/`), the TypeScript
 | `gpui-ui/` | The earlier Bun/SolidJS/GPUIX interface and its historical benchmark and packaging scripts. The released app does not run it |
 | `word/` | The Word add-in (`addin/`, C#), its sidebar (`sidebar/`, TypeScript) and a test harness |
 | `connector-host/` | Installation scripts for the browser connector native-messaging host (the pure-Rust host lives in `core/native/crates/zn-connector-host`) |
-| `extension/` | Clean-room MV3 browser extension (`MIT OR Apache-2.0`), including its EPUB/snapshot reader (`reader/`) and Bun bundler (`build.ts`) |
+| `extension/` | Clean-room MV3 browser extension (`Apache-2.0`), including its EPUB/snapshot reader (`reader/`) and Bun bundler (`build.ts`) |
 | `note-host/` | The page for the note editor |
 | `vendor/` | Upstream Zotero repositories fetched by build scripts (git-ignored) |
 | `website/` | The project website (Astro): home, features, compare and download pages, plus these docs. Published at <https://aborakati.github.io/zinc/>; to run it locally, from the repo root: `bun run docs:dev` |
@@ -425,7 +425,7 @@ This is an independent project and is not affiliated with or endorsed by Zotero.
 
 ## Licence
 
-Zinc is dual-licensed under the **MIT License** ([`LICENSE-MIT`](LICENSE-MIT)) or the **Apache License, Version 2.0** ([`LICENSE-APACHE`](LICENSE-APACHE)), at your option. See [`NOTICE`](NOTICE) for contributor acknowledgements and bundled third-party component notices (`citeproc-rs` under MPL-2.0, 39 unmodified CSL 1.0.2 styles under CC-BY-SA 3.0, GPUI under Apache-2.0, Quiet.md and Better BibTeX design under MIT, bundled fonts and Academicons under SIL OFL 1.1, Lucide icons under ISC, and SQLite in the Public Domain).
+Zinc is licensed under the **Apache License, Version 2.0** ([`LICENSE-APACHE`](LICENSE-APACHE)). See [`NOTICE`](NOTICE) for contributor acknowledgements and bundled third-party component notices (`citeproc-rs` under MPL-2.0, 39 unmodified CSL 1.0.2 styles under CC-BY-SA 3.0, GPUI under Apache-2.0, Quiet.md and Better BibTeX design under MIT, bundled fonts and Academicons under SIL OFL 1.1, Lucide icons under ISC, and SQLite in the Public Domain).
 
 Optional user-supplied external components — such as Zotero's translators and translation framework (AGPL-3.0, fetched separately with `zinc-vendor fetch`; see [`docs/developer-guide/translators.md`](docs/developer-guide/translators.md)), `citeproc-js` (CPAL-1.0 / AGPL-3.0), and the separate browser connector repository [ABorakati/zinc-connector](https://github.com/ABorakati/zinc-connector) (AGPL-3.0) — are not bundled in Zinc's source or releases and remain under their own licences.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Clean-room MV3 browser extension bundler for Zinc (`MIT OR Apache-2.0`).
+// Clean-room MV3 browser extension bundler for Zinc (`Apache-2.0`).
 // Uses Bun only (`Bun.build` + `node:fs` + `node:path` + `node:zlib`).
 //
 // Usage:

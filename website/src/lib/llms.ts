@@ -33,7 +33,7 @@ export function rewriteLinks(md: string, fromDir: string): string {
 		if (!raw) return all;
 		const target = path.resolve(fromDir, decodeURI(raw));
 		const frag = hash ? `#${hash}` : "";
-		if (!target.startsWith(DOCS_ROOT)) return all; // a repository path (core/MCP.md, LICENSE-MIT): not on the site
+		if (!target.startsWith(DOCS_ROOT)) return all; // a repository path (core/MCP.md, LICENSE-APACHE): not on the site
 		let page: string | null = null;
 		if (/\.md$/i.test(target)) page = target;
 		else if (existsSync(target) && statSync(target).isDirectory() && existsSync(path.join(target, "README.md")))
@@ -103,6 +103,6 @@ export function summaryOf(md: string): string {
 }
 
 export const SUMMARY =
-	"Zinc is a free, open-source (MIT OR Apache-2.0) reference manager that opens your existing Zotero library, for Windows, Linux and macOS. It syncs with Zotero, captures papers natively in pure Rust (with optional one-click sync for Zotero's translators and sandboxed WASM extractors), formats citations the way Zotero does, and has a PDF/EPUB reader, a Word add-in, a clean-room MV3 browser extension, and a built-in MCP server for AI assistants.";
+	"Zinc is a free, open-source (Apache-2.0) reference manager that opens your existing Zotero library, for Windows, Linux and macOS. It syncs with Zotero, captures papers natively in pure Rust (with optional one-click sync for Zotero's translators and sandboxed WASM extractors), formats citations the way Zotero does, and has a PDF/EPUB reader, a Word add-in, a clean-room MV3 browser extension, and a built-in MCP server for AI assistants.";
 
 export const textResponse = (body: string, type: string) => new Response(body, { headers: { "content-type": `${type}; charset=utf-8` } });

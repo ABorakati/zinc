@@ -1338,7 +1338,7 @@ var ytInitialPlayerResponse = {
             id.contains('@'),
             "manifest.schema.json requires email-like or GUID plugin id, got {id}"
         );
-        assert_eq!(manifest["license"], "MIT OR Apache-2.0");
+        assert_eq!(manifest["license"], "Apache-2.0");
         assert_eq!(manifest["zinc"]["api_version"], "0.1");
         assert_eq!(manifest["main"]["wasm"], "plugin.wasm");
         assert_eq!(manifest["main"]["world"], "plugin-extractor");

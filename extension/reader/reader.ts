@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 // Zinc Browser Extension Clean-Room Reader Controller
 // Supports EPUB 2/3, sanitized HTML Web Snapshots, PDFs, and generic attachments.
 

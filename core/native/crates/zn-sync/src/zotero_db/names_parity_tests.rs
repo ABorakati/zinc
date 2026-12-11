@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 #[test]
 fn utc_sql_datetimes_survive_iso_round_trips_across_calendar_boundaries() {

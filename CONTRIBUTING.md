@@ -5,10 +5,10 @@
 Zinc is a fun side project that solved some of my own pain points. It is not run like a traditional open-source project:
 
 - **I probably won't have time to maintain it in the usual way.** I may not be able to review every issue or pull request, or reply to them quickly, or at all.
-- **There is no warranty.** I can't guarantee anyone's library, attachments or citations, and I can't offer support. Zinc writes to your Zotero data, so keep backups and test on a copy first. The licences ([MIT](LICENSE-MIT) and [Apache-2.0](LICENSE-APACHE)) say the same in legal terms: the software is provided "as is", without warranty of any kind.
+- **There is no warranty.** I can't guarantee anyone's library, attachments or citations, and I can't offer support. Zinc writes to your Zotero data, so keep backups and test on a copy first. The licence ([Apache-2.0](LICENSE-APACHE)) says the same in legal terms: the software is provided "as is", without warranty of any kind.
 - **Want to take it further?** If you are interested in taking Zinc forward and maintaining it properly as a true open-source project, please contact me through my GitHub profile, [@ABorakati](https://github.com/ABorakati).
 
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Zinc is dual-licensed under the MIT License ([`LICENSE-MIT`](LICENSE-MIT)) and the Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE)), as defined in the Apache-2.0 licence, without any additional terms or conditions.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Zinc is licensed under the Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE)), as defined in the Apache-2.0 licence, without any additional terms or conditions.
 
 ## Changelog entries
 

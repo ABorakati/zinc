@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 // Clean-room HTML web-snapshot decoder, tokenizer, sanitizer, and iframe mounter.
 // Zero external dependencies; works identically in browsers and Bun tests.
 

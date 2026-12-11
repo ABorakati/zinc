@@ -2,7 +2,7 @@
 	"name": "zinc-connector",
 	"version": "0.1.0",
 	"private": true,
-	"license": "MIT OR Apache-2.0",
+	"license": "Apache-2.0",
 	"description": "Clean-room MV3 browser extension for Zinc.",
 	"type": "module",
 	"scripts": {

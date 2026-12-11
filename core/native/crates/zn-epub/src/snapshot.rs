@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 // Clean-room HTML web-snapshot charset decoder, lexical HTML/XHTML tokenizer,
 // CSS sanitizer, and hardened HTML sanitizer (zero external regex/HTML crates).
 

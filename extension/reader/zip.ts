@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 // Clean-room ZIP archive reader with zero external dependencies.
 // Supports Stored (method 0) and Deflate (method 8) via native Web
 // DecompressionStream("deflate-raw"), with a safe path normalizer that

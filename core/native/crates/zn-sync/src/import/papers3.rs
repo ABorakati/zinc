@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 //! Native pure-Rust Papers 3 (`.papers3` bundle & `Database.papersdb`) CoreData SQLite importer.
 //!
 //! All CoreData schema introspection, date/type/bounds parsing, path-traversal validation, and

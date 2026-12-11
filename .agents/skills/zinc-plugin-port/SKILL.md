@@ -62,7 +62,7 @@ settings and strings) and finish with a table of what was verified and how. The 
 
 A port is a derivative work. Keep the original `LICENSE`/`COPYING` file and copyright notices in the port, name the original author and repository in the manifest (`author`, `homepage_url`, `license`
 as an SPDX id) and in a `NOTICE`, mark that the code was changed, and keep the same terms (GPL/AGPL stay GPL/AGPL; MPL files stay MPL; MIT/BSD keep the notice). If package metadata and the licence file
-disagree (it happens), report both and ask. No licence found = all rights reserved: do not copy code; ask the user to contact the author. Zinc itself is dual-licensed under MIT OR Apache-2.0, and plugins run as separate WebAssembly components loaded at runtime, so MIT / Apache-2.0 / BSD / MPL / GPL-3.0 / AGPL-3.0 ports can all be distributed as standalone plugins under their respective licences.
+disagree (it happens), report both and ask. No licence found = all rights reserved: do not copy code; ask the user to contact the author. Zinc itself is licensed under Apache-2.0, and plugins run as separate WebAssembly components loaded at runtime, so MIT / Apache-2.0 / BSD / MPL / GPL-3.0 / AGPL-3.0 ports can all be distributed as standalone plugins under their respective licences.
 
 ## Reference files
 

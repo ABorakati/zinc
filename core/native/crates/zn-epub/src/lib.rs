@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 //! Clean-room pure-Rust ZIP, EPUB 2/3, and HTML web-snapshot reader & sanitizer.
 //!
 //! Designed to compile cleanly on both native targets and `wasm32-unknown-unknown`

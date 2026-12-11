@@ -29,7 +29,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 
 # Note: `[workspace.lints.cargo]` requires nightly `-Zcargo-lints` and spams unused-key warnings on stable.
 

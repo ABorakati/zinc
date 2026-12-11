@@ -1358,8 +1358,8 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::About,
         group: Some("Zinc"),
         label: "Zinc",
-        description: Some("A Zotero-compatible reference manager. Dual-licensed under MIT OR Apache-2.0. Not affiliated with the Zotero project."),
-        keywords: &["about", "licence", "license", "libraries", "credits", "open source", "version", "mit", "apache", "github"],
+        description: Some("A Zotero-compatible reference manager. Licensed under Apache-2.0. Not affiliated with the Zotero project."),
+        keywords: &["about", "licence", "license", "libraries", "credits", "open source", "version", "apache", "github"],
     },
     SettingMeta {
         id: "about.bundled",

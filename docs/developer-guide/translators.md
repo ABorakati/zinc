@@ -1,6 +1,6 @@
 # Web Extractors & Optional Zotero Translators
 
-Zinc resolves web pages and bibliographic formats through a clean-room, pure-Rust extraction pipeline (`MIT OR Apache-2.0`), with first-class support for sandboxed WebAssembly site-extractor plugins (`zinc:plugin/web-extractor@0.1.0`) and **optional, unbundled** Zotero JavaScript translators executed in an embedded QuickJS-NG sandbox (`zn-wasm-runtime`).
+Zinc resolves web pages and bibliographic formats through a clean-room, pure-Rust extraction pipeline (`Apache-2.0`), with first-class support for sandboxed WebAssembly site-extractor plugins (`zinc:plugin/web-extractor@0.1.0`) and **optional, unbundled** Zotero JavaScript translators executed in an embedded QuickJS-NG sandbox (`zn-wasm-runtime`).
 
 ## Unified URL capture pipeline
 
@@ -18,7 +18,7 @@ When zero WASM web-extractors and zero optional Zotero site translators match a 
 | --- | --- |
 | `core/native/crates/zn-connector/src/additems/html_meta.rs` | Built-in pure-Rust HTML metadata extractor (Highwire, PRISM, Schema.org JSON-LD & microdata, COinS, Dublin Core, OpenGraph, `<link rel=alternate>`) |
 | `core/native/crates/zn-connector/src/additems/sources.rs` | `fetch_url_metadata`, `extract_and_enrich_html`, `POST /api/add/url`, and Crossref/PubMed/Europe PMC/arXiv/ISBN resolvers |
-| `plugin-api/wit/extract.wit` & `plugin-api/samples/youtube-extractor/` | Sandboxed `zinc:plugin/web-extractor@0.1.0` WIT interface (`plugin-extractor` world) and clean-room MIT/Apache YouTube extractor sample |
+| `plugin-api/wit/extract.wit` & `plugin-api/samples/youtube-extractor/` | Sandboxed `zinc:plugin/web-extractor@0.1.0` WIT interface (`plugin-extractor` world) and clean-room Apache-2.0 YouTube extractor sample |
 | `gpui-rs/crates/zn-wasm-runtime/src/web_extractor.rs` | `WebExtractorRegistry`, `WebExtractorHandler`, `register_plugin_host_extractors`, and `CatalogWebExtractorAdapter` |
 | `gpui-rs/crates/zn-wasm-runtime/src/translators.rs` | `TranslatorCatalog`: pure-Rust JSON header indexer, regex URL matcher, and directory discovery |
 | `gpui-rs/crates/zn-wasm-runtime/src/translator_js.rs` | Embedded QuickJS-NG sandbox with SSRF-guarded HTTP, DOM/CSS/XPath shims, clean-room `Zotero.RDF` triple store, and sub-translator chaining |
@@ -57,7 +57,7 @@ Zinc does **not** bundle Zotero's AGPL-3.0 translators in its source tree or def
 
 ## Licence notice
 
-Zinc itself is dual-licensed under **MIT OR Apache-2.0** (`LICENSE-MIT` / `LICENSE-APACHE`) and does not bundle Zotero's translators or translation framework in its source or releases.
+Zinc itself is licensed under **Apache-2.0** (`LICENSE-APACHE`) and does not bundle Zotero's translators or translation framework in its source or releases.
 
 Zotero's translators (synced optionally by the user into `<data_dir>/translators` via Settings > Plugins, fetched via `zinc-vendor`, or supplied via `ZN_TRANSLATORS_DIR`) are part of Zotero and are licensed under the GNU Affero General Public License v3 (`https://www.gnu.org/licenses/agpl-3.0.html`). Zotero is Copyright (c) Corporation for Digital Scholarship, Vienna, Virginia, USA, and the Center for History and New Media, George Mason University.
 

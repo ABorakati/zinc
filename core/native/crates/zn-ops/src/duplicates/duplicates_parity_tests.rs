@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 #[test]
 fn book_numbers_produce_ordered_distinct_keys_across_separator_styles() {

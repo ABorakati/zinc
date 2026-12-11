@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 //! Native pure-Rust Citavi 5/6/7 (`.ctv5`, `.ctv6`, project folder, and `.ctv6bak` ZIP backup)
 //! SQLite library importer.
 //!

@@ -1,7 +1,7 @@
 //! Cross-platform global hotkey controller for Zinc's Universal Floating Citation Picker
 //! ("SmartCite Anywhere").
 //!
-//! Zero copyleft dependencies (`MIT OR Apache-2.0` clean-room native OS backends):
+//! Zero copyleft dependencies (`Apache-2.0` clean-room native OS backends):
 //! - **Linux Wayland**: XDG Desktop Portal `org.freedesktop.portal.GlobalShortcuts` over session
 //!   D-Bus (`zbus`), with graceful fallback status if the compositor does not expose the portal.
 //! - **Linux X11 / XWayland**: Native `x11rb` root-window `GrabKey` across Lock/NumLock masks.
