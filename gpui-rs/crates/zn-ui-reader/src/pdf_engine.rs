@@ -955,13 +955,11 @@ pub fn crop_region_from_bgra(
         return None;
     }
 
-    let mut cropped = vec![0u8; (cw as usize) * (ch as usize) * 4];
     let row_bytes = (cw as usize) * 4;
+    let mut cropped = Vec::with_capacity((ch as usize) * row_bytes);
     for row in 0..ch {
         let src_off = (((py0 + row) as usize) * (w as usize) + (px0 as usize)) * 4;
-        let dst_off = (row as usize) * row_bytes;
-        cropped[dst_off..dst_off + row_bytes]
-            .copy_from_slice(&bgra[src_off..src_off + row_bytes]);
+        cropped.extend_from_slice(&bgra[src_off..src_off + row_bytes]);
     }
 
     let rgba_img = RgbaImage::from_raw(cw, ch, cropped)?;
@@ -1085,40 +1083,62 @@ pub fn crop_figure_from_bgra(
     let (bg_b, bg_g, bg_r) = estimate_page_bg_bgr(w, h, bgra);
     const DIFF_THR: u8 = 12;
 
-    let mut min_x = rx1;
-    let mut min_y = ry1;
-    let mut max_x = rx0;
-    let mut max_y = ry0;
-    let mut found_content = false;
+    let is_content = |px: &[u8]| -> bool {
+        px[3] > 10
+            && (px[0].abs_diff(bg_b) > DIFF_THR
+                || px[1].abs_diff(bg_g) > DIFF_THR
+                || px[2].abs_diff(bg_r) > DIFF_THR)
+    };
 
-    for y in ry0..ry1 {
-        let row_base = (y as usize) * (w as usize);
-        for x in rx0..rx1 {
-            let off = (row_base + (x as usize)) * 4;
-            if bgra[off + 3] <= 10 {
-                continue;
+    let stride = (w as usize) * 4;
+    let rx0_u = rx0 as usize;
+    let rx1_u = rx1 as usize;
+    let rw = rx1_u - rx0_u;
+    let row_slice = |y: u32| -> &[u8] {
+        let start = (y as usize) * stride + rx0_u * 4;
+        &bgra[start..start + rw * 4]
+    };
+
+    // Scan inward from top and bottom edges to skip blank margins without visiting interior pixels.
+    let (px0, py0, px1, py1) = if let Some(min_y) =
+        (ry0..ry1).find(|&y| row_slice(y).chunks_exact(4).any(is_content))
+    {
+        let max_y = (min_y..ry1)
+            .rev()
+            .find(|&y| row_slice(y).chunks_exact(4).any(is_content))
+            .unwrap_or(min_y);
+
+        let first_row = row_slice(min_y);
+        let mut min_lx = first_row
+            .chunks_exact(4)
+            .position(is_content)
+            .unwrap_or(0);
+        let mut max_lx = first_row[min_lx * 4..]
+            .chunks_exact(4)
+            .rposition(is_content)
+            .map_or(min_lx, |off| min_lx + off);
+
+        for y in (min_y + 1)..=max_y {
+            if min_lx == 0 && max_lx + 1 == rw {
+                break;
             }
-            if bgra[off].abs_diff(bg_b) > DIFF_THR
-                || bgra[off + 1].abs_diff(bg_g) > DIFF_THR
-                || bgra[off + 2].abs_diff(bg_r) > DIFF_THR
+            let row = row_slice(y);
+            if min_lx > 0
+                && let Some(lx) = row[..min_lx * 4].chunks_exact(4).position(is_content)
             {
-                if !found_content {
-                    min_x = x;
-                    max_x = x;
-                    min_y = y;
-                    max_y = y;
-                    found_content = true;
-                } else {
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
-                }
+                min_lx = lx;
+            }
+            if max_lx + 1 < rw
+                && let Some(off) = row[(max_lx + 1) * 4..]
+                    .chunks_exact(4)
+                    .rposition(is_content)
+            {
+                max_lx = max_lx + 1 + off;
             }
         }
-    }
 
-    let (px0, py0, px1, py1) = if found_content {
+        let min_x = rx0 + (min_lx as u32);
+        let max_x = rx0 + (max_lx as u32);
         let pad = ((w.min(h) as f32) * 0.014).round().clamp(6.0, 24.0) as u32;
         let x0 = min_x.saturating_sub(pad).max(rx0);
         let y0 = min_y.saturating_sub(pad).max(ry0);
@@ -1135,13 +1155,11 @@ pub fn crop_figure_from_bgra(
         return None;
     }
 
-    let mut cropped = vec![0u8; (cw as usize) * (ch as usize) * 4];
     let row_bytes = (cw as usize) * 4;
+    let mut cropped = Vec::with_capacity((ch as usize) * row_bytes);
     for row in 0..ch {
         let src_off = (((py0 + row) as usize) * (w as usize) + (px0 as usize)) * 4;
-        let dst_off = (row as usize) * row_bytes;
-        cropped[dst_off..dst_off + row_bytes]
-            .copy_from_slice(&bgra[src_off..src_off + row_bytes]);
+        cropped.extend_from_slice(&bgra[src_off..src_off + row_bytes]);
     }
 
     let rgba_img = RgbaImage::from_raw(cw, ch, cropped)?;
@@ -1277,43 +1295,268 @@ fn clamp_scale(pw: f32, ph: f32, scale: f32) -> f32 {
     }
 }
 
+const fn build_sepia_lut(num: u32) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut i = 0u32;
+    while i < 256 {
+        // Exact match for `(i as f32 * (num as f32 / 255.0) + 0.5) as u8` since 255 is odd.
+        lut[i as usize] = ((i * num + 127) / 255) as u8;
+        i += 1;
+    }
+    lut
+}
+
+static SEPIA_LUT_R: [u8; 256] = build_sepia_lut(244);
+static SEPIA_LUT_G: [u8; 256] = build_sepia_lut(236);
+static SEPIA_LUT_B: [u8; 256] = build_sepia_lut(216);
+
+// Collapsed affine matrix for CSS `invert(0.92) hue-rotate(180deg)` directly on [0..=255] channels:
+// `c_inv = 0.92 - 0.84 * (c / 255)`, then `out_255 = bias + M * [R, G, B]`.
+const DARK_BIAS: f32 = 0.92 * 255.0;
+const DARK_RR: f32 = 0.84 * 0.574;
+const DARK_RG: f32 = -0.84 * 1.430;
+const DARK_RB: f32 = -0.84 * 0.144;
+const DARK_GR: f32 = -0.84 * 0.426;
+const DARK_GG: f32 = -0.84 * 0.430;
+const DARK_GB: f32 = -0.84 * 0.144;
+const DARK_BR: f32 = -0.84 * 0.426;
+const DARK_BG: f32 = -0.84 * 1.430;
+const DARK_BB: f32 = 0.84 * 0.856;
+
+#[inline]
+fn recolor_dark_scalar(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        let or = (DARK_BIAS + DARK_RR * r + DARK_RG * g + DARK_RB * b).clamp(0.0, 255.0);
+        let og = (DARK_BIAS + DARK_GR * r + DARK_GG * g + DARK_GB * b).clamp(0.0, 255.0);
+        let ob = (DARK_BIAS + DARK_BR * r + DARK_BG * g + DARK_BB * b).clamp(0.0, 255.0);
+        px[0] = (ob + 0.5) as u8;
+        px[1] = (og + 0.5) as u8;
+        px[2] = (or + 0.5) as u8;
+        px[3] = 255;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn recolor_normal_avx2(buf: &mut [u8]) {
+    use std::arch::x86_64::*;
+
+    let mut chunks = buf.chunks_exact_mut(32);
+    // SAFETY: AVX2 is verified by the caller via `is_x86_feature_detected!("avx2")`.
+    // Each `chunk` is an exclusively borrowed 32-byte slice, and unaligned 256-bit loads/stores
+    // access exactly those 32 bytes in bounds.
+    unsafe {
+        let shuf = _mm256_setr_epi8(
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        );
+        let alpha_ff = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+
+        for chunk in &mut chunks {
+            let ptr = chunk.as_mut_ptr() as *mut __m256i;
+            let px = _mm256_loadu_si256(ptr);
+            let bgra = _mm256_or_si256(_mm256_shuffle_epi8(px, shuf), alpha_ff);
+            _mm256_storeu_si256(ptr, bgra);
+        }
+    }
+    for px in chunks.into_remainder().chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn recolor_dark_avx2_fma(buf: &mut [u8]) {
+    use std::arch::x86_64::*;
+
+    let mut chunks = buf.chunks_exact_mut(32);
+    // SAFETY: AVX2 and FMA are verified by the caller via `is_x86_feature_detected!`.
+    // Each `chunk` is an exclusively borrowed 32-byte slice; unaligned 256-bit loads and stores
+    // touch exactly those 32 bytes in bounds.
+    unsafe {
+        let mask_ff = _mm256_set1_epi32(0xFF);
+        let alpha_ff = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+        let v_zero = _mm256_setzero_ps();
+        let v_half = _mm256_set1_ps(0.5);
+        let v_255 = _mm256_set1_ps(255.0);
+        let v_bias = _mm256_set1_ps(DARK_BIAS);
+
+        let v_rr = _mm256_set1_ps(DARK_RR);
+        let v_rg = _mm256_set1_ps(DARK_RG);
+        let v_rb = _mm256_set1_ps(DARK_RB);
+        let v_gr = _mm256_set1_ps(DARK_GR);
+        let v_gg = _mm256_set1_ps(DARK_GG);
+        let v_gb = _mm256_set1_ps(DARK_GB);
+        let v_br = _mm256_set1_ps(DARK_BR);
+        let v_bg = _mm256_set1_ps(DARK_BG);
+        let v_bb = _mm256_set1_ps(DARK_BB);
+
+        for chunk in &mut chunks {
+            let ptr = chunk.as_mut_ptr() as *mut __m256i;
+            let px = _mm256_loadu_si256(ptr);
+
+            let r = _mm256_cvtepi32_ps(_mm256_and_si256(px, mask_ff));
+            let g = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32::<8>(px), mask_ff));
+            let b = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32::<16>(px), mask_ff));
+
+            let or = _mm256_fmadd_ps(v_rb, b, _mm256_fmadd_ps(v_rg, g, _mm256_fmadd_ps(v_rr, r, v_bias)));
+            let og = _mm256_fmadd_ps(v_gb, b, _mm256_fmadd_ps(v_gg, g, _mm256_fmadd_ps(v_gr, r, v_bias)));
+            let ob = _mm256_fmadd_ps(v_bb, b, _mm256_fmadd_ps(v_bg, g, _mm256_fmadd_ps(v_br, r, v_bias)));
+
+            let or_u = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_min_ps(_mm256_max_ps(or, v_zero), v_255), v_half));
+            let og_u = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_min_ps(_mm256_max_ps(og, v_zero), v_255), v_half));
+            let ob_u = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_min_ps(_mm256_max_ps(ob, v_zero), v_255), v_half));
+
+            let bg = _mm256_or_si256(ob_u, _mm256_slli_epi32::<8>(og_u));
+            let ra = _mm256_or_si256(_mm256_slli_epi32::<16>(or_u), alpha_ff);
+            _mm256_storeu_si256(ptr, _mm256_or_si256(bg, ra));
+        }
+    }
+    recolor_dark_scalar(chunks.into_remainder());
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn recolor_normal_neon(buf: &mut [u8]) {
+    use std::arch::aarch64::*;
+
+    let mut chunks = buf.chunks_exact_mut(64);
+    // SAFETY: NEON is mandatory on aarch64. Each `chunk` is an exclusively borrowed 64-byte slice,
+    // and `vld4q_u8`/`vst4q_u8` read/write exactly 64 bytes (16 RGBA pixels).
+    unsafe {
+        let alpha_ff = vdupq_n_u8(255);
+        for chunk in &mut chunks {
+            let ptr = chunk.as_mut_ptr();
+            let px = vld4q_u8(ptr);
+            let bgra = uint8x16x4_t(px.2, px.1, px.0, alpha_ff);
+            vst4q_u8(ptr, bgra);
+        }
+    }
+    for px in chunks.into_remainder().chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn recolor_dark_neon(buf: &mut [u8]) {
+    use std::arch::aarch64::*;
+
+    let mut chunks = buf.chunks_exact_mut(32);
+    // SAFETY: NEON is mandatory on aarch64. Each `chunk` is an exclusively borrowed 32-byte slice,
+    // and `vld4_u8`/`vst4_u8` read/write exactly 32 bytes (8 RGBA pixels).
+    unsafe {
+        let alpha_ff = vdup_n_u8(255);
+        let v_zero = vdupq_n_f32(0.0);
+        let v_half = vdupq_n_f32(0.5);
+        let v_255 = vdupq_n_f32(255.0);
+        let v_bias = vdupq_n_f32(DARK_BIAS);
+
+        let v_rr = vdupq_n_f32(DARK_RR);
+        let v_rg = vdupq_n_f32(DARK_RG);
+        let v_rb = vdupq_n_f32(DARK_RB);
+        let v_gr = vdupq_n_f32(DARK_GR);
+        let v_gg = vdupq_n_f32(DARK_GG);
+        let v_gb = vdupq_n_f32(DARK_GB);
+        let v_br = vdupq_n_f32(DARK_BR);
+        let v_bg = vdupq_n_f32(DARK_BG);
+        let v_bb = vdupq_n_f32(DARK_BB);
+
+        for chunk in &mut chunks {
+            let ptr = chunk.as_mut_ptr();
+            let px = vld4_u8(ptr);
+
+            let r16 = vmovl_u8(px.0);
+            let g16 = vmovl_u8(px.1);
+            let b16 = vmovl_u8(px.2);
+
+            let r_lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16)));
+            let g_lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16)));
+            let b_lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16)));
+
+            let r_hi = vcvtq_f32_u32(vmovl_high_u16(r16));
+            let g_hi = vcvtq_f32_u32(vmovl_high_u16(g16));
+            let b_hi = vcvtq_f32_u32(vmovl_high_u16(b16));
+
+            let or_lo = vfmaq_f32(vfmaq_f32(vfmaq_f32(v_bias, v_rr, r_lo), v_rg, g_lo), v_rb, b_lo);
+            let og_lo = vfmaq_f32(vfmaq_f32(vfmaq_f32(v_bias, v_gr, r_lo), v_gg, g_lo), v_gb, b_lo);
+            let ob_lo = vfmaq_f32(vfmaq_f32(vfmaq_f32(v_bias, v_br, r_lo), v_bg, g_lo), v_bb, b_lo);
+
+            let or_hi = vfmaq_f32(vfmaq_f32(vfmaq_f32(v_bias, v_rr, r_hi), v_rg, g_hi), v_rb, b_hi);
+            let og_hi = vfmaq_f32(vfmaq_f32(vfmaq_f32(v_bias, v_gr, r_hi), v_gg, g_hi), v_gb, b_hi);
+            let ob_hi = vfmaq_f32(vfmaq_f32(vfmaq_f32(v_bias, v_br, r_hi), v_bg, g_hi), v_bb, b_hi);
+
+            let or_lo_u = vcvtq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32(or_lo, v_zero), v_255), v_half));
+            let og_lo_u = vcvtq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32(og_lo, v_zero), v_255), v_half));
+            let ob_lo_u = vcvtq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32(ob_lo, v_zero), v_255), v_half));
+
+            let or_hi_u = vcvtq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32(or_hi, v_zero), v_255), v_half));
+            let og_hi_u = vcvtq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32(og_hi, v_zero), v_255), v_half));
+            let ob_hi_u = vcvtq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32(ob_hi, v_zero), v_255), v_half));
+
+            let out_r = vmovn_u16(vcombine_u16(vmovn_u32(or_lo_u), vmovn_u32(or_hi_u)));
+            let out_g = vmovn_u16(vcombine_u16(vmovn_u32(og_lo_u), vmovn_u32(og_hi_u)));
+            let out_b = vmovn_u16(vcombine_u16(vmovn_u32(ob_lo_u), vmovn_u32(ob_hi_u)));
+
+            vst4_u8(ptr, uint8x8x4_t(out_b, out_g, out_r, alpha_ff));
+        }
+    }
+    recolor_dark_scalar(chunks.into_remainder());
+}
+
 /// Convert opaque RGBA8 bytes into GPUI's native BGRA8 order in place, applying `PageAppearance` recoloring.
-fn recolor_rgba_to_bgra(buf: &mut [u8], appearance: PageAppearance) {
+///
+/// Uses runtime-dispatched AVX2+FMA (`x86_64`) or NEON (`aarch64`) kernels for Normal and Dark
+/// appearances, precomputed 256-entry LUTs for Sepia, and a portable scalar fallback (`wasm32`
+/// and older CPUs).
+pub fn recolor_rgba_to_bgra(buf: &mut [u8], appearance: PageAppearance) {
     match appearance {
         PageAppearance::Normal => {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: `is_x86_feature_detected!("avx2")` guarantees AVX2 is supported on this CPU.
+                unsafe { recolor_normal_avx2(buf) };
+                return;
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                // SAFETY: NEON is always available on `aarch64`.
+                unsafe { recolor_normal_neon(buf) };
+            }
+            #[cfg(not(target_arch = "aarch64"))]
             for px in buf.chunks_exact_mut(4) {
                 px.swap(0, 2);
                 px[3] = 255;
             }
         }
         PageAppearance::Dark => {
-            // CSS `invert(0.92) hue-rotate(180deg)`: flips luminance while preserving image hues.
-            const INV_AMOUNT: f32 = 0.92;
-            for px in buf.chunks_exact_mut(4) {
-                let r0 = px[0] as f32 / 255.0;
-                let g0 = px[1] as f32 / 255.0;
-                let b0 = px[2] as f32 / 255.0;
-                let r = INV_AMOUNT * (1.0 - r0) + (1.0 - INV_AMOUNT) * r0;
-                let g = INV_AMOUNT * (1.0 - g0) + (1.0 - INV_AMOUNT) * g0;
-                let b = INV_AMOUNT * (1.0 - b0) + (1.0 - INV_AMOUNT) * b0;
-                let or = (-0.574 * r + 1.430 * g + 0.144 * b).clamp(0.0, 1.0);
-                let og = (0.426 * r + 0.430 * g + 0.144 * b).clamp(0.0, 1.0);
-                let ob = (0.426 * r + 1.430 * g - 0.856 * b).clamp(0.0, 1.0);
-                px[0] = (ob * 255.0 + 0.5) as u8;
-                px[1] = (og * 255.0 + 0.5) as u8;
-                px[2] = (or * 255.0 + 0.5) as u8;
-                px[3] = 255;
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: `is_x86_feature_detected!` guarantees both AVX2 and FMA are supported.
+                unsafe { recolor_dark_avx2_fma(buf) };
+                return;
             }
+            #[cfg(target_arch = "aarch64")]
+            {
+                // SAFETY: NEON is always available on `aarch64`.
+                unsafe { recolor_dark_neon(buf) };
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            recolor_dark_scalar(buf);
         }
         PageAppearance::Sepia => {
-            // Multiply onto warm parchment `#F4ECD8`.
-            const SR: f32 = 244.0 / 255.0;
-            const SG: f32 = 236.0 / 255.0;
-            const SB: f32 = 216.0 / 255.0;
+            // Multiply onto warm parchment `#F4ECD8` via exact 256-entry LUTs.
             for px in buf.chunks_exact_mut(4) {
-                let r = (px[0] as f32 * SR + 0.5) as u8;
-                let g = (px[1] as f32 * SG + 0.5) as u8;
-                let b = (px[2] as f32 * SB + 0.5) as u8;
+                let r = SEPIA_LUT_R[px[0] as usize];
+                let g = SEPIA_LUT_G[px[1] as usize];
+                let b = SEPIA_LUT_B[px[2] as usize];
                 px[0] = b;
                 px[1] = g;
                 px[2] = r;
@@ -2851,7 +3094,7 @@ pub fn extract_page_to_file(
         }
     }
 
-    let (w, h, bgra) = rasterize_page_bgra_with_password(
+    let (w, h, mut bgra) = rasterize_page_bgra_with_password(
         &doc.bytes,
         page_index,
         2.0,
@@ -2860,14 +3103,10 @@ pub fn extract_page_to_file(
         password.as_deref(),
     )
     .ok_or_else(|| anyhow::anyhow!("failed to rasterize page {page_num}"))?;
-    let mut rgba = vec![0u8; bgra.len()];
-    for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-        dst[3] = src[3];
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
     }
-    let img = RgbaImage::from_raw(w, h, rgba)
+    let img = RgbaImage::from_raw(w, h, bgra)
         .ok_or_else(|| anyhow::anyhow!("failed to encode extracted page {page_num}"))?;
     let out_path = dir.join(format!("{stem}_page_{page_num}.png"));
     img.save_with_format(&out_path, image::ImageFormat::Png)?;
@@ -3701,5 +3940,141 @@ mod tests {
         assert_eq!(doc.password().as_deref(), Some("disk-pass"));
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn recolor_rgba_to_bgra_matches_scalar_reference_for_all_appearances() {
+        fn ref_recolor(buf: &mut [u8], appearance: PageAppearance) {
+            match appearance {
+                PageAppearance::Normal => {
+                    for px in buf.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                        px[3] = 255;
+                    }
+                }
+                PageAppearance::Dark => {
+                    const INV_AMOUNT: f32 = 0.92;
+                    for px in buf.chunks_exact_mut(4) {
+                        let r0 = px[0] as f32 / 255.0;
+                        let g0 = px[1] as f32 / 255.0;
+                        let b0 = px[2] as f32 / 255.0;
+                        let r = INV_AMOUNT * (1.0 - r0) + (1.0 - INV_AMOUNT) * r0;
+                        let g = INV_AMOUNT * (1.0 - g0) + (1.0 - INV_AMOUNT) * g0;
+                        let b = INV_AMOUNT * (1.0 - b0) + (1.0 - INV_AMOUNT) * b0;
+                        let or = (-0.574 * r + 1.430 * g + 0.144 * b).clamp(0.0, 1.0);
+                        let og = (0.426 * r + 0.430 * g + 0.144 * b).clamp(0.0, 1.0);
+                        let ob = (0.426 * r + 1.430 * g - 0.856 * b).clamp(0.0, 1.0);
+                        px[0] = (ob * 255.0 + 0.5) as u8;
+                        px[1] = (og * 255.0 + 0.5) as u8;
+                        px[2] = (or * 255.0 + 0.5) as u8;
+                        px[3] = 255;
+                    }
+                }
+                PageAppearance::Sepia => {
+                    const SR: f32 = 244.0 / 255.0;
+                    const SG: f32 = 236.0 / 255.0;
+                    const SB: f32 = 216.0 / 255.0;
+                    for px in buf.chunks_exact_mut(4) {
+                        let r = (px[0] as f32 * SR + 0.5) as u8;
+                        let g = (px[1] as f32 * SG + 0.5) as u8;
+                        let b = (px[2] as f32 * SB + 0.5) as u8;
+                        px[0] = b;
+                        px[1] = g;
+                        px[2] = r;
+                        px[3] = 255;
+                    }
+                }
+            }
+        }
+
+        // Build a test buffer containing all 256 gray levels plus a 17x17x17 RGB grid and non-multiple-of-8 tail.
+        let mut src = Vec::new();
+        for v in 0u8..=255 {
+            src.extend_from_slice(&[v, v, v, v.wrapping_mul(3)]);
+        }
+        for r in (0u16..=255).step_by(15) {
+            for g in (0u16..=255).step_by(15) {
+                for b in (0u16..=255).step_by(15) {
+                    src.extend_from_slice(&[r as u8, g as u8, b as u8, 128]);
+                }
+            }
+        }
+        // Extra 3 pixels to exercise the SIMD tail remainder (< 8 pixels).
+        src.extend_from_slice(&[12, 34, 56, 78, 255, 0, 128, 0, 1, 254, 127, 42]);
+
+        // Normal & Sepia must match bit-for-bit.
+        for appearance in [PageAppearance::Normal, PageAppearance::Sepia] {
+            let mut got = src.clone();
+            let mut expected = src.clone();
+            recolor_rgba_to_bgra(&mut got, appearance);
+            ref_recolor(&mut expected, appearance);
+            assert_eq!(got, expected, "exact mismatch for {appearance:?}");
+        }
+
+        // Dark mode (collapsed matrix + FMA) must stay within <= 1 LSB (exact on virtually all pixels).
+        let mut got_dark = src.clone();
+        let mut expected_dark = src.clone();
+        recolor_rgba_to_bgra(&mut got_dark, PageAppearance::Dark);
+        ref_recolor(&mut expected_dark, PageAppearance::Dark);
+        let mut max_diff = 0u8;
+        for (idx, (&a, &b)) in got_dark.iter().zip(expected_dark.iter()).enumerate() {
+            let d = a.abs_diff(b);
+            max_diff = max_diff.max(d);
+            assert!(
+                d <= 1,
+                "Dark mismatch > 1 LSB at byte {idx} (px {}): got {a}, expected {b}",
+                idx / 4
+            );
+        }
+        assert!(max_diff <= 1);
+    }
+
+    #[test]
+    fn crop_figure_from_bgra_trims_margins_and_preserves_blank() {
+        let (w, h) = (100u32, 80u32);
+        let mut bgra = vec![255u8; (w as usize) * (h as usize) * 4];
+        // Place dark ink inside [30..=50, 20..=40].
+        for y in 20..=40 {
+            for x in 30..=50 {
+                let off = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                bgra[off] = 20;
+                bgra[off + 1] = 30;
+                bgra[off + 2] = 40;
+                bgra[off + 3] = 255;
+            }
+        }
+        let img = crop_figure_from_bgra(
+            w,
+            h,
+            &bgra,
+            NormalizedRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            },
+        )
+        .expect("cropped figure");
+        let sz = img.size(0);
+        // pad = clamp(round(80 * 0.014), 6, 24) = 6 => width = (50+1+6) - (30-6) = 33, height = (40+1+6) - (20-6) = 33
+        assert_eq!(sz.width.0, 33);
+        assert_eq!(sz.height.0, 33);
+
+        // Blank region keeps its original crop dimensions.
+        let blank = vec![255u8; (w as usize) * (h as usize) * 4];
+        let img_blank = crop_figure_from_bgra(
+            w,
+            h,
+            &blank,
+            NormalizedRect {
+                x: 0.25,
+                y: 0.25,
+                w: 0.5,
+                h: 0.5,
+            },
+        )
+        .expect("blank crop");
+        assert_eq!(img_blank.size(0).width.0, 50);
+        assert_eq!(img_blank.size(0).height.0, 40);
     }
 }

@@ -35,5 +35,9 @@ path = "src/bin/cite_api.rs"
 name = "zinc-test-library"
 path = "src/bin/test_library.rs"
 
+[[bin]]
+name = "zinc-pixel-bench"
+path = "src/bin/pixel_kernels.rs"
+
 [lints]
 workspace = true

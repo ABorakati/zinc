@@ -82,37 +82,54 @@ pub fn crop_and_trim_bgra(
     };
 
     let (final_x, final_y, final_w, final_h) = if trim_white {
-        let mut found = false;
-        let mut min_x = rw;
-        let mut max_x = 0usize;
-        let mut min_y = rh;
-        let mut max_y = 0usize;
-
-        for ly in 0..rh {
-            let row_start = ((ry + ly) * src_w + rx) * 4;
-            let row = &bgra[row_start..row_start + rw * 4];
-            for (lx, px) in row.chunks_exact(4).enumerate() {
-                if px[0] < INK_THRESHOLD || px[1] < INK_THRESHOLD || px[2] < INK_THRESHOLD {
-                    found = true;
-                    if lx < min_x {
-                        min_x = lx;
-                    }
-                    if lx > max_x {
-                        max_x = lx;
-                    }
-                    if ly < min_y {
-                        min_y = ly;
-                    }
-                    if ly > max_y {
-                        max_y = ly;
-                    }
-                }
-            }
+        #[inline]
+        fn is_ink(px: &[u8]) -> bool {
+            px[0] < INK_THRESHOLD || px[1] < INK_THRESHOLD || px[2] < INK_THRESHOLD
         }
 
-        if !found {
-            (rx, ry, rw, rh)
-        } else {
+        let row_slice = |ly: usize| -> &[u8] {
+            let start = ((ry + ly) * src_w + rx) * 4;
+            &bgra[start..start + rw * 4]
+        };
+
+        // 1. Scan inward from top and bottom edges to skip blank margins without visiting interior pixels.
+        let min_y = (0..rh).find(|&ly| row_slice(ly).chunks_exact(4).any(is_ink));
+
+        if let Some(min_y) = min_y {
+            let max_y = (min_y..rh)
+                .rev()
+                .find(|&ly| row_slice(ly).chunks_exact(4).any(is_ink))
+                .unwrap_or(min_y);
+
+            // Seed left/right bounds from the first ink row (guaranteed to contain ink),
+            // then only inspect pixels outside [min_x..=max_x] on subsequent rows.
+            let first_row = row_slice(min_y);
+            let mut min_x = first_row
+                .chunks_exact(4)
+                .position(is_ink)
+                .unwrap_or(0);
+            let mut max_x = first_row[min_x * 4..]
+                .chunks_exact(4)
+                .rposition(is_ink)
+                .map_or(min_x, |off| min_x + off);
+
+            for ly in (min_y + 1)..=max_y {
+                if min_x == 0 && max_x + 1 == rw {
+                    break;
+                }
+                let row = row_slice(ly);
+                if min_x > 0
+                    && let Some(lx) = row[..min_x * 4].chunks_exact(4).position(is_ink)
+                {
+                    min_x = lx;
+                }
+                if max_x + 1 < rw
+                    && let Some(off) = row[(max_x + 1) * 4..].chunks_exact(4).rposition(is_ink)
+                {
+                    max_x = max_x + 1 + off;
+                }
+            }
+
             let m = margin as usize;
             let tx1 = min_x.saturating_sub(m);
             let ty1 = min_y.saturating_sub(m);
@@ -126,6 +143,8 @@ pub fn crop_and_trim_bgra(
             } else {
                 (rx + tx1, ry + ty1, tw, th)
             }
+        } else {
+            (rx, ry, rw, rh)
         }
     } else {
         (rx, ry, rw, rh)
@@ -137,12 +156,10 @@ pub fn crop_and_trim_bgra(
         let end = start + final_h * row_bytes;
         bgra[start..end].to_vec()
     } else {
-        let mut out = vec![0u8; final_h * row_bytes];
+        let mut out = Vec::with_capacity(final_h * row_bytes);
         for row in 0..final_h {
             let src_off = ((final_y + row) * src_w + final_x) * 4;
-            let dst_off = row * row_bytes;
-            out[dst_off..dst_off + row_bytes]
-                .copy_from_slice(&bgra[src_off..src_off + row_bytes]);
+            out.extend_from_slice(&bgra[src_off..src_off + row_bytes]);
         }
         out
     };

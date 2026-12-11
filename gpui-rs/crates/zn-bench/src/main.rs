@@ -25,7 +25,10 @@ use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::db::tags::list_tags;
 use zn_ops::duplicates::{DetectOptions, detect_duplicates};
 use zn_search::search::fts::{SearchOpts, rebuild_search_index, search_items};
-use zn_ui_reader::pdf_engine::{NormalizedRect, PageAppearance, PdfDocumentData, rasterize_page};
+use zn_ui_reader::pdf_engine::{
+    NormalizedRect, PageAppearance, PdfDocumentData, crop_figure_from_bgra, rasterize_page,
+    rasterize_page_bgra, recolor_rgba_to_bgra,
+};
 use zn_ui_reader::reading_view::build_structured_blocks;
 use zn_ui_reader::references_engine::{extract_figures_from_pdf, extract_references_from_pdf};
 use zn_ui_reader::DocumentIntelligence;
@@ -1049,6 +1052,46 @@ fn bench_pdf_reader(iters: usize, metrics: &mut Vec<BenchmarkMetric>) -> Result<
             crop_size.height.0
         ),
     });
+
+    // 5b. Pixel-kernel microbenchmarks: `recolor_rgba_to_bgra` (Normal/Dark/Sepia) and `crop_figure_from_bgra`
+    if let Some((pw, ph, page_bgra)) =
+        rasterize_page_bgra(&doc.bytes, fig_page, 2.0, 0, PageAppearance::Normal)
+    {
+        let mpx = (pw as f64) * (ph as f64) / 1_000_000.0;
+        for appearance in [
+            PageAppearance::Normal,
+            PageAppearance::Dark,
+            PageAppearance::Sepia,
+        ] {
+            let mut scratch = page_bgra.clone();
+            let (recolor_stats, _) = measure_iterations(iters.max(5), || {
+                recolor_rgba_to_bgra(&mut scratch, appearance);
+                std::hint::black_box(scratch[0]);
+                Ok(())
+            })?;
+            metrics.push(BenchmarkMetric {
+                category: "PDF Reader".into(),
+                name: format!("recolor_rgba_to_bgra ({})", appearance.label()),
+                timing: recolor_stats,
+                details: format!("{pw}x{ph} ({mpx:.2} Mpx)"),
+            });
+        }
+
+        let (fig_crop_stats, fig_crop_sz) = measure_iterations(iters.max(5), || {
+            let img = crop_figure_from_bgra(pw, ph, &page_bgra, fig_rect)
+                .ok_or_else(|| anyhow!("crop_figure_from_bgra returned None"))?;
+            Ok(img.size(0))
+        })?;
+        metrics.push(BenchmarkMetric {
+            category: "PDF Reader".into(),
+            name: "crop_figure_from_bgra (2x, in-memory)".into(),
+            timing: fig_crop_stats,
+            details: format!(
+                "{pw}x{ph} -> {}x{} px",
+                fig_crop_sz.width.0, fig_crop_sz.height.0
+            ),
+        });
+    }
 
     // 6. Continuous Reading View structured reflow
     let (reflow_stats, block_count) = measure_iterations(iters, || {

@@ -103,39 +103,44 @@ fn validate_bgra(bgra: &[u8], img_w: u32, img_h: u32) -> CoreResult<()> {
     Ok(())
 }
 
-/// Bilinear sample a BGRA8 image at `(fx, fy)` returning `[R, G, B]` in `0..=255`.
+/// Bilinear sample two pre-sliced BGRA8 scanlines (`row0`, `row1`, each `w * 4` bytes) at `fx`
+/// with vertical blend weight `dy` in `[0, 1]`, returning `[R, G, B]` in `0..=255`.
 #[inline]
-fn sample_bgra_rgb(bgra: &[u8], w: usize, h: usize, fx: f32, fy: f32) -> [f32; 3] {
+fn sample_bgra_rgb_rows(row0: &[u8], row1: &[u8], w: usize, fx: f32, dy: f32) -> [f32; 3] {
     let x0 = (fx.floor() as isize).clamp(0, (w - 1) as isize) as usize;
-    let y0 = (fy.floor() as isize).clamp(0, (h - 1) as isize) as usize;
     let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
     let dx = (fx - x0 as f32).clamp(0.0, 1.0);
-    let dy = (fy - y0 as f32).clamp(0.0, 1.0);
 
-    let p00 = (y0 * w + x0) * 4;
-    let p10 = (y0 * w + x1) * 4;
-    let p01 = (y1 * w + x0) * 4;
-    let p11 = (y1 * w + x1) * 4;
+    let o0 = x0 * 4;
+    let o1 = x1 * 4;
 
-    let w00 = (1.0 - dx) * (1.0 - dy);
-    let w10 = dx * (1.0 - dy);
-    let w01 = (1.0 - dx) * dy;
+    let inv_dx = 1.0 - dx;
+    let inv_dy = 1.0 - dy;
+    let w00 = inv_dx * inv_dy;
+    let w10 = dx * inv_dy;
+    let w01 = inv_dx * dy;
     let w11 = dx * dy;
 
-    let r = bgra[p00 + 2] as f32 * w00
-        + bgra[p10 + 2] as f32 * w10
-        + bgra[p01 + 2] as f32 * w01
-        + bgra[p11 + 2] as f32 * w11;
-    let g = bgra[p00 + 1] as f32 * w00
-        + bgra[p10 + 1] as f32 * w10
-        + bgra[p01 + 1] as f32 * w01
-        + bgra[p11 + 1] as f32 * w11;
-    let b = bgra[p00] as f32 * w00
-        + bgra[p10] as f32 * w10
-        + bgra[p01] as f32 * w01
-        + bgra[p11] as f32 * w11;
+    let p00 = &row0[o0..o0 + 3];
+    let p10 = &row0[o1..o1 + 3];
+    let p01 = &row1[o0..o0 + 3];
+    let p11 = &row1[o1..o1 + 3];
+
+    let r = p00[2] as f32 * w00 + p10[2] as f32 * w10 + p01[2] as f32 * w01 + p11[2] as f32 * w11;
+    let g = p00[1] as f32 * w00 + p10[1] as f32 * w10 + p01[1] as f32 * w01 + p11[1] as f32 * w11;
+    let b = p00[0] as f32 * w00 + p10[0] as f32 * w10 + p01[0] as f32 * w01 + p11[0] as f32 * w11;
     [r, g, b]
+}
+
+#[inline]
+fn bgra_row_pair(bgra: &[u8], w: usize, h: usize, fy: f32) -> (&[u8], &[u8], f32) {
+    let y0 = (fy.floor() as isize).clamp(0, (h - 1) as isize) as usize;
+    let y1 = (y0 + 1).min(h - 1);
+    let dy = (fy - y0 as f32).clamp(0.0, 1.0);
+    let stride = w * 4;
+    let row0 = &bgra[y0 * stride..(y0 + 1) * stride];
+    let row1 = &bgra[y1 * stride..(y1 + 1) * stride];
+    (row0, row1, dy)
 }
 
 /// Resize + bottom-right pad a BGRA table crop to `[1, 3, target_h, target_w]` FP32
@@ -156,18 +161,31 @@ fn preprocess_table_slanet(
     let plane = target_w * target_h;
     // PaddingTableImage pads with 0.0 after NormalizeImage.
     let mut out = vec![0.0f32; 3 * plane];
-    let inv255 = 1.0f32 / 255.0;
+    let (r_plane, gb_planes) = out.split_at_mut(plane);
+    let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
+    let inv_scale = 1.0 / scale;
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
+    let r_mul = 1.0f32 / (255.0 * IMAGENET_STD[0]);
+    let g_mul = 1.0f32 / (255.0 * IMAGENET_STD[1]);
+    let b_mul = 1.0f32 / (255.0 * IMAGENET_STD[2]);
+    let r_bias = IMAGENET_MEAN[0] / IMAGENET_STD[0];
+    let g_bias = IMAGENET_MEAN[1] / IMAGENET_STD[1];
+    let b_bias = IMAGENET_MEAN[2] / IMAGENET_STD[2];
 
     for dy in 0..new_h {
-        let sy = ((dy as f32 + 0.5) / scale - 0.5).clamp(0.0, (h - 1) as f32);
-        let row = dy * target_w;
+        let sy = ((dy as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, max_y);
+        let (row0, row1, fy_frac) = bgra_row_pair(bgra, w, h, sy);
+        let dst_start = dy * target_w;
+        let r_row = &mut r_plane[dst_start..dst_start + new_w];
+        let g_row = &mut g_plane[dst_start..dst_start + new_w];
+        let b_row = &mut b_plane[dst_start..dst_start + new_w];
         for dx in 0..new_w {
-            let sx = ((dx as f32 + 0.5) / scale - 0.5).clamp(0.0, (w - 1) as f32);
-            let [r, g, b] = sample_bgra_rgb(bgra, w, h, sx, sy);
-            let idx = row + dx;
-            out[idx] = (r * inv255 - IMAGENET_MEAN[0]) / IMAGENET_STD[0];
-            out[plane + idx] = (g * inv255 - IMAGENET_MEAN[1]) / IMAGENET_STD[1];
-            out[2 * plane + idx] = (b * inv255 - IMAGENET_MEAN[2]) / IMAGENET_STD[2];
+            let sx = ((dx as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, max_x);
+            let [r, g, b] = sample_bgra_rgb_rows(row0, row1, w, sx, fy_frac);
+            r_row[dx] = r * r_mul - r_bias;
+            g_row[dx] = g * g_mul - g_bias;
+            b_row[dx] = b * b_mul - b_bias;
         }
     }
 
@@ -987,22 +1005,39 @@ fn preprocess_formula_crop(
     let plane = dst_w * dst_h;
     // White background pixel (255) normalized by (1.0 - 0.5) / 0.5 = 1.0.
     let mut out = vec![1.0f32; channels * plane];
-    let inv255 = 1.0f32 / 255.0;
+    let inv_scale = 1.0 / scale;
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
+    let mul2 = 2.0f32 / 255.0;
 
-    for dy in 0..new_h {
-        let sy = ((dy as f32 + 0.5) / scale - 0.5).clamp(0.0, (h - 1) as f32);
-        let row = (pad_y + dy) * dst_w + pad_x;
-        for dx in 0..new_w {
-            let sx = ((dx as f32 + 0.5) / scale - 0.5).clamp(0.0, (w - 1) as f32);
-            let [r, g, b] = sample_bgra_rgb(bgra, w, h, sx, sy);
-            let idx = row + dx;
-            if channels == 1 {
-                let gray = (0.299 * r + 0.587 * g + 0.114 * b) * inv255;
-                out[idx] = (gray - 0.5) * 2.0;
-            } else {
-                out[idx] = (r * inv255 - 0.5) * 2.0;
-                out[plane + idx] = (g * inv255 - 0.5) * 2.0;
-                out[2 * plane + idx] = (b * inv255 - 0.5) * 2.0;
+    if channels == 1 {
+        for dy in 0..new_h {
+            let sy = ((dy as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, max_y);
+            let (row0, row1, fy_frac) = bgra_row_pair(bgra, w, h, sy);
+            let dst_start = (pad_y + dy) * dst_w + pad_x;
+            let dst_row = &mut out[dst_start..dst_start + new_w];
+            for dx in 0..new_w {
+                let sx = ((dx as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, max_x);
+                let [r, g, b] = sample_bgra_rgb_rows(row0, row1, w, sx, fy_frac);
+                dst_row[dx] = (0.299 * r + 0.587 * g + 0.114 * b) * mul2 - 1.0;
+            }
+        }
+    } else {
+        let (r_plane, gb_planes) = out.split_at_mut(plane);
+        let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
+        for dy in 0..new_h {
+            let sy = ((dy as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, max_y);
+            let (row0, row1, fy_frac) = bgra_row_pair(bgra, w, h, sy);
+            let dst_start = (pad_y + dy) * dst_w + pad_x;
+            let r_row = &mut r_plane[dst_start..dst_start + new_w];
+            let g_row = &mut g_plane[dst_start..dst_start + new_w];
+            let b_row = &mut b_plane[dst_start..dst_start + new_w];
+            for dx in 0..new_w {
+                let sx = ((dx as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, max_x);
+                let [r, g, b] = sample_bgra_rgb_rows(row0, row1, w, sx, fy_frac);
+                r_row[dx] = r * mul2 - 1.0;
+                g_row[dx] = g * mul2 - 1.0;
+                b_row[dx] = b * mul2 - 1.0;
             }
         }
     }

@@ -85,40 +85,45 @@ fn nms(mut boxes: Vec<RawBox>, iou_thresh: f32, class_agnostic: bool) -> Vec<Raw
     keep
 }
 
-/// Bilinear sample a BGRA image at `(fx, fy)` returning `[R, G, B]` in `0..=255`.
+/// Bilinear sample two pre-sliced BGRA scanlines (`row0`, `row1`, each `w * 4` bytes) at horizontal
+/// coordinate `fx` with vertical blend weight `dy` in `[0, 1]`, returning `[R, G, B]` in `0..=255`.
 #[inline]
-fn sample_bgra_rgb(bgra: &[u8], w: usize, h: usize, fx: f32, fy: f32) -> [f32; 3] {
+fn sample_bgra_rgb_rows(row0: &[u8], row1: &[u8], w: usize, fx: f32, dy: f32) -> [f32; 3] {
     let x0 = (fx.floor() as isize).clamp(0, (w - 1) as isize) as usize;
-    let y0 = (fy.floor() as isize).clamp(0, (h - 1) as isize) as usize;
     let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
     let dx = (fx - x0 as f32).clamp(0.0, 1.0);
-    let dy = (fy - y0 as f32).clamp(0.0, 1.0);
 
-    let p00 = (y0 * w + x0) * 4;
-    let p10 = (y0 * w + x1) * 4;
-    let p01 = (y1 * w + x0) * 4;
-    let p11 = (y1 * w + x1) * 4;
+    let o0 = x0 * 4;
+    let o1 = x1 * 4;
 
-    let w00 = (1.0 - dx) * (1.0 - dy);
-    let w10 = dx * (1.0 - dy);
-    let w01 = (1.0 - dx) * dy;
+    let inv_dx = 1.0 - dx;
+    let inv_dy = 1.0 - dy;
+    let w00 = inv_dx * inv_dy;
+    let w10 = dx * inv_dy;
+    let w01 = inv_dx * dy;
     let w11 = dx * dy;
 
+    let p00 = &row0[o0..o0 + 3];
+    let p10 = &row0[o1..o1 + 3];
+    let p01 = &row1[o0..o0 + 3];
+    let p11 = &row1[o1..o1 + 3];
+
     // BGRA layout: index 2 = R, 1 = G, 0 = B
-    let r = bgra[p00 + 2] as f32 * w00
-        + bgra[p10 + 2] as f32 * w10
-        + bgra[p01 + 2] as f32 * w01
-        + bgra[p11 + 2] as f32 * w11;
-    let g = bgra[p00 + 1] as f32 * w00
-        + bgra[p10 + 1] as f32 * w10
-        + bgra[p01 + 1] as f32 * w01
-        + bgra[p11 + 1] as f32 * w11;
-    let b = bgra[p00] as f32 * w00
-        + bgra[p10] as f32 * w10
-        + bgra[p01] as f32 * w01
-        + bgra[p11] as f32 * w11;
+    let r = p00[2] as f32 * w00 + p10[2] as f32 * w10 + p01[2] as f32 * w01 + p11[2] as f32 * w11;
+    let g = p00[1] as f32 * w00 + p10[1] as f32 * w10 + p01[1] as f32 * w01 + p11[1] as f32 * w11;
+    let b = p00[0] as f32 * w00 + p10[0] as f32 * w10 + p01[0] as f32 * w01 + p11[0] as f32 * w11;
     [r, g, b]
+}
+
+#[inline]
+fn bgra_row_pair(bgra: &[u8], w: usize, h: usize, fy: f32) -> (&[u8], &[u8], f32) {
+    let y0 = (fy.floor() as isize).clamp(0, (h - 1) as isize) as usize;
+    let y1 = (y0 + 1).min(h - 1);
+    let dy = (fy - y0 as f32).clamp(0.0, 1.0);
+    let stride = w * 4;
+    let row0 = &bgra[y0 * stride..(y0 + 1) * stride];
+    let row1 = &bgra[y1 * stride..(y1 + 1) * stride];
+    (row0, row1, dy)
 }
 
 /// Letterbox-resize BGRA -> NCHW `[1, 3, target, target]` float32 in `[0, 1]`, returning `(data, scale, pad_x, pad_y)`.
@@ -141,50 +146,90 @@ fn letterbox_bgra_to_nchw_f32(
     let plane = target * target;
     let pad_val = 114.0f32 / 255.0;
     let mut out = vec![pad_val; 3 * plane];
+    let (r_plane, gb_planes) = out.split_at_mut(plane);
+    let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
+    let inv_scale = 1.0 / scale;
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
+    let inv255 = 1.0f32 / 255.0;
 
     for dy in 0..new_h {
-        let sy = ((dy as f32 + 0.5) / scale - 0.5).clamp(0.0, (h - 1) as f32);
-        let row = (oy + dy) * target + ox;
+        let sy = ((dy as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, max_y);
+        let (row0, row1, fy_frac) = bgra_row_pair(bgra, w, h, sy);
+        let dst_start = (oy + dy) * target + ox;
+        let r_row = &mut r_plane[dst_start..dst_start + new_w];
+        let g_row = &mut g_plane[dst_start..dst_start + new_w];
+        let b_row = &mut b_plane[dst_start..dst_start + new_w];
         for dx in 0..new_w {
-            let sx = ((dx as f32 + 0.5) / scale - 0.5).clamp(0.0, (w - 1) as f32);
-            let [r, g, b] = sample_bgra_rgb(bgra, w, h, sx, sy);
-            let idx = row + dx;
-            out[idx] = r * (1.0 / 255.0);
-            out[plane + idx] = g * (1.0 / 255.0);
-            out[2 * plane + idx] = b * (1.0 / 255.0);
+            let sx = ((dx as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, max_x);
+            let [r, g, b] = sample_bgra_rgb_rows(row0, row1, w, sx, fy_frac);
+            r_row[dx] = r * inv255;
+            g_row[dx] = g * inv255;
+            b_row[dx] = b * inv255;
         }
     }
     (out, scale, pad_x, pad_y)
 }
 
-/// Stretch-resize BGRA -> NCHW `[1, 3, dst_h, dst_w]` in either `u8` (`0..=255`) or `f32` (`[0, 1]`).
+/// Stretch-resize BGRA -> NCHW `[1, 3, dst_h, dst_w]` in `u8` (`0..=255`).
 fn resize_bgra_to_nchw_u8(bgra: &[u8], img_w: u32, img_h: u32, dst_w: usize, dst_h: usize) -> Vec<u8> {
     let w = img_w as usize;
     let h = img_h as usize;
     let plane = dst_w * dst_h;
     let mut out = vec![0u8; 3 * plane];
+    let (r_plane, gb_planes) = out.split_at_mut(plane);
+    let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
     let sx_step = w as f32 / dst_w as f32;
     let sy_step = h as f32 / dst_h as f32;
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
     for dy in 0..dst_h {
-        let sy = ((dy as f32 + 0.5) * sy_step - 0.5).clamp(0.0, (h - 1) as f32);
-        let row = dy * dst_w;
+        let sy = ((dy as f32 + 0.5) * sy_step - 0.5).clamp(0.0, max_y);
+        let (row0, row1, fy_frac) = bgra_row_pair(bgra, w, h, sy);
+        let dst_start = dy * dst_w;
+        let r_row = &mut r_plane[dst_start..dst_start + dst_w];
+        let g_row = &mut g_plane[dst_start..dst_start + dst_w];
+        let b_row = &mut b_plane[dst_start..dst_start + dst_w];
         for dx in 0..dst_w {
-            let sx = ((dx as f32 + 0.5) * sx_step - 0.5).clamp(0.0, (w - 1) as f32);
-            let [r, g, b] = sample_bgra_rgb(bgra, w, h, sx, sy);
-            let idx = row + dx;
-            out[idx] = r.round().clamp(0.0, 255.0) as u8;
-            out[plane + idx] = g.round().clamp(0.0, 255.0) as u8;
-            out[2 * plane + idx] = b.round().clamp(0.0, 255.0) as u8;
+            let sx = ((dx as f32 + 0.5) * sx_step - 0.5).clamp(0.0, max_x);
+            let [r, g, b] = sample_bgra_rgb_rows(row0, row1, w, sx, fy_frac);
+            r_row[dx] = r.round().clamp(0.0, 255.0) as u8;
+            g_row[dx] = g.round().clamp(0.0, 255.0) as u8;
+            b_row[dx] = b.round().clamp(0.0, 255.0) as u8;
         }
     }
     out
 }
 
+/// Stretch-resize BGRA -> NCHW `[1, 3, dst_h, dst_w]` directly in `f32` (`[0, 1]`) in a single pass.
 fn resize_bgra_to_nchw_f32(bgra: &[u8], img_w: u32, img_h: u32, dst_w: usize, dst_h: usize) -> Vec<f32> {
-    resize_bgra_to_nchw_u8(bgra, img_w, img_h, dst_w, dst_h)
-        .into_iter()
-        .map(|v| v as f32 * (1.0 / 255.0))
-        .collect()
+    let w = img_w as usize;
+    let h = img_h as usize;
+    let plane = dst_w * dst_h;
+    let mut out = vec![0.0f32; 3 * plane];
+    let (r_plane, gb_planes) = out.split_at_mut(plane);
+    let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
+    let sx_step = w as f32 / dst_w as f32;
+    let sy_step = h as f32 / dst_h as f32;
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
+    let inv255 = 1.0f32 / 255.0;
+    for dy in 0..dst_h {
+        let sy = ((dy as f32 + 0.5) * sy_step - 0.5).clamp(0.0, max_y);
+        let (row0, row1, fy_frac) = bgra_row_pair(bgra, w, h, sy);
+        let dst_start = dy * dst_w;
+        let r_row = &mut r_plane[dst_start..dst_start + dst_w];
+        let g_row = &mut g_plane[dst_start..dst_start + dst_w];
+        let b_row = &mut b_plane[dst_start..dst_start + dst_w];
+        for dx in 0..dst_w {
+            let sx = ((dx as f32 + 0.5) * sx_step - 0.5).clamp(0.0, max_x);
+            let [r, g, b] = sample_bgra_rgb_rows(row0, row1, w, sx, fy_frac);
+            r_row[dx] = (r * inv255).clamp(0.0, 1.0);
+            g_row[dx] = (g * inv255).clamp(0.0, 1.0);
+            b_row[dx] = (b * inv255).clamp(0.0, 1.0);
+        }
+    }
+    out
 }
 
 fn doclayout_yolo_class(cls: usize) -> (&'static str, &'static str) {
@@ -766,6 +811,13 @@ mod tests {
         assert!(nchw[2 * plane + idx].abs() < 1e-5);
         // Top padding row (y=0) must be 114/255
         assert!((nchw[0] - 114.0 / 255.0).abs() < 1e-5);
+
+        // Single-pass f32 stretch-resize preserves RGB channels and [0, 1] normalization
+        let stretched = resize_bgra_to_nchw_f32(&bgra, 4, 2, 8, 4);
+        assert_eq!(stretched.len(), 3 * 32);
+        assert!((stretched[0] - 1.0).abs() < 1e-5);
+        assert!(stretched[32].abs() < 1e-5);
+        assert!(stretched[64].abs() < 1e-5);
     }
 
     #[test]
