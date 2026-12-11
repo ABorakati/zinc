@@ -33,6 +33,9 @@ license = "Apache-2.0"
 
 # Note: `[workspace.lints.cargo]` requires nightly `-Zcargo-lints` and spams unused-key warnings on stable.
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [workspace.lints.clippy]
 # Safety & hygiene guardrails (adapted from ohmyrust / BeautifulRust).
 undocumented_unsafe_blocks = "deny"

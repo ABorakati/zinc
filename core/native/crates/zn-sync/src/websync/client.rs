@@ -324,19 +324,27 @@ pub(crate) fn parse_iso_ms(raw: &str) -> Option<i64> {
     Some(total_secs * 1000 + ms_frac)
 }
 
-fn retry_after_ms(res: &HttpResponse, now_ms: i64) -> i64 {
-    if let Some(v) = header_ci(&res.headers, "retry-after") {
-        let t = v.trim();
-        if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(secs) = t.parse::<i64>() {
-                return secs.saturating_mul(1000);
-            }
-        }
-        if let Some(target_ms) = parse_http_or_iso_date_ms(t) {
-            return (target_ms - now_ms).max(0);
+pub(crate) fn retry_after_ms(res: &HttpResponse, now_ms: i64) -> i64 {
+    header_ci(&res.headers, "retry-after")
+        .and_then(|v| retry_after_from_value(v, now_ms))
+        .unwrap_or(10_000)
+}
+
+/// Delay in ms for one `Retry-After` value (delta-seconds or an HTTP/ISO date); `None` when unparseable.
+pub(crate) fn retry_after_from_value(v: &str, now_ms: i64) -> Option<i64> {
+    let t = v.trim();
+    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(secs) = t.parse::<i64>() {
+            return Some(secs.saturating_mul(1000));
         }
     }
-    10_000
+    parse_http_or_iso_date_ms(t).map(|target_ms| (target_ms - now_ms).max(0))
+}
+
+/// Next `paused_until` deadline (epoch ms) after a server-requested pause of `ms`.
+pub(crate) fn pause_deadline(current: i64, now_ms: i64, ms: i64) -> i64 {
+    let target = now_ms.saturating_add(ms);
+    if target > current { target } else { current }
 }
 
 #[derive(Clone, Default)]
@@ -402,11 +410,9 @@ impl ZoteroWebClient {
         if ms <= 0 {
             return;
         }
-        let target = self.now_ms().saturating_add(ms);
+        let now = self.now_ms();
         let mut guard = self.paused_until.lock().unwrap_or_else(|e| e.into_inner());
-        if target > *guard {
-            *guard = target;
-        }
+        *guard = pause_deadline(*guard, now, ms);
     }
 
     fn gate(&self) {

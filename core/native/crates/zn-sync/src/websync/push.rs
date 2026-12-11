@@ -21,7 +21,7 @@ use crate::websync::pull::{
     EntityType, KeyRecord, VersionRecord, forget_versions, known_versions, record_versions,
 };
 
-const BATCH: usize = 50;
+pub(crate) const BATCH: usize = 50;
 pub const BASELINE_CHANGED: &str = "changed in Zotero since the last sync";
 
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);

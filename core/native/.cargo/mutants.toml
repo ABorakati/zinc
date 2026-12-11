@@ -1,0 +1,30 @@
+# cargo-mutants configuration for the pure-Rust core workspace.
+# cargo-mutants reads this file from the workspace root, so run it with
+# `cargo mutants --dir core/native ...` (see docs/developer-guide/verification.md).
+
+# Use the same test runner as the repo's nextest-based local flow only when
+# asked on the command line; plain `cargo test` is the portable default.
+test_tool = "cargo"
+
+# Never mutate test code, Kani proof harnesses, or generated/vendored sources.
+exclude_globs = [
+    "**/kani_proofs.rs",
+    "**/kani_proofs/**",
+    "**/tests/**",
+    "**/benches/**",
+    "**/*_tests.rs",
+    "**/*_parity_tests.rs",
+    "**/generated/**",
+    "crates/zn-core-workspace-hack/**",
+]
+
+# Mutants that cannot be observed by any test:
+# - Debug output formatting (`fmt` replaced by `Ok(Default::default())`).
+exclude_re = [
+    "impl (std::)?fmt::Debug for",
+    "impl Debug for",
+]
+
+# A mutant that turns a loop condition into an infinite loop must fail fast.
+minimum_test_timeout = 60
+timeout_multiplier = 5

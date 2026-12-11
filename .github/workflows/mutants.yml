@@ -1,0 +1,93 @@
+name: Mutation testing (weekly)
+
+# cargo-mutants on the pure-Rust core crates (core/native/crates). Non-blocking: the job never fails the
+# workflow because of surviving mutants, and nothing else depends on it. The report is uploaded as an artifact.
+# Local usage: docs/developer-guide/verification.md
+on:
+  schedule:
+    - cron: "43 4 * * 0" # 04:43 UTC every Sunday
+  workflow_dispatch:
+    inputs:
+      crates:
+        description: Space-separated crates to mutate
+        default: "zn-bbt zn-sync"
+      extra_args:
+        description: Extra cargo-mutants arguments (for example "--file src/formula.rs")
+        default: ""
+
+concurrency:
+  group: mutants
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_MUTANTS_VERSION: "27.1.0"
+
+jobs:
+  mutants:
+    name: Mutants (core/native)
+    env:
+      CARGO_INCREMENTAL: "0"
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    # Surviving or timed-out mutants must not turn the repo red.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up kache Rust build cache (mutants)
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+        with:
+          cache-key-prefix: kache-core-mutants
+          max-size: 8GiB
+          pr-comment: false
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked --version "$CARGO_MUTANTS_VERSION"
+
+      - name: Run cargo-mutants
+        env:
+          CRATES: ${{ inputs.crates || 'zn-bbt zn-sync' }}
+          EXTRA_ARGS: ${{ inputs.extra_args || '' }}
+        run: |
+          set -o pipefail
+          mkdir -p mutants-out
+          status=0
+          for crate in $CRATES; do
+            # Exit codes: 0 all caught, 2 some missed, 3 timeouts, 4 baseline broken. Only 4 is a real problem.
+            # shellcheck disable=SC2086
+            cargo mutants --dir core/native -p "$crate" --test-tool=cargo --no-shuffle \
+              --timeout 120 -j 2 --output "mutants-out/$crate" $EXTRA_ARGS || rc=$?
+            rc=${rc:-0}
+            echo "$crate: cargo-mutants exit $rc"
+            if [ "$rc" -eq 1 ] || [ "$rc" -eq 4 ]; then status=$rc; fi
+            unset rc
+          done
+          exit "$status"
+
+      - name: Summarize
+        if: always()
+        run: |
+          for f in mutants-out/*/mutants.out/outcomes.json; do
+            [ -f "$f" ] || continue
+            crate=$(basename "$(dirname "$(dirname "$f")")")
+            jq -r --arg c "$crate" '"\($c): caught=\(.caught) missed=\(.missed) timeout=\(.timeout) unviable=\(.unviable) total=\(.total_mutants)"' "$f" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Upload mutation reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-${{ github.run_id }}
+          path: mutants-out/
+          retention-days: 30
+          if-no-files-found: warn

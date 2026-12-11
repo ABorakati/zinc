@@ -22,7 +22,7 @@ use crate::websync::convert::annotation_from_remote;
 use crate::websync::library::{LibraryRef, set_web_versions, user_ref, web_versions};
 use crate::websync::state::{get_state, set_state};
 
-const BATCH: usize = 50;
+pub(crate) const BATCH: usize = 50;
 const MAX_RESTARTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -517,6 +517,21 @@ enum Decision {
     Skip,
 }
 
+/// The remote object is not newer than the baseline stored at the last sync: keep the local edit.
+pub(crate) fn remote_unchanged_since_base(base_ms: i64, remote_ms: i64) -> bool {
+    base_ms > 0 && remote_ms <= base_ms
+}
+
+/// A pending local delete beats a remote edit only when the delete is strictly newer.
+pub(crate) fn pending_delete_wins(outbox_ms: i64, remote_ms: i64) -> bool {
+    outbox_ms > remote_ms
+}
+
+/// A remote edit overwrites a pending local edit only when it is strictly newer.
+pub(crate) fn remote_edit_wins(remote_ms: i64, local_ms: i64) -> bool {
+    remote_ms > local_ms
+}
+
 fn decide(
     c: &mut ApplyCtx<'_>,
     entity_type: EntityType,
@@ -528,7 +543,7 @@ fn decide(
         return Ok(Decision::Apply);
     }
     let base = base_ms(c.db, entity_type, key)?;
-    if base > 0 && remote_ms <= base {
+    if remote_unchanged_since_base(base, remote_ms) {
         return Ok(Decision::Skip);
     }
     let remote_val = Value::Object(data.clone());
@@ -541,7 +556,7 @@ fn decide(
             ],
         )?;
         let outbox_ms = ms(at_rows.first().and_then(|r| r.get_str("at")));
-        if outbox_ms > remote_ms {
+        if pending_delete_wins(outbox_ms, remote_ms) {
             record_conflict(c.db, entity_type, key, None, Some(&remote_val), "local")?;
             c.report.conflicts += 1;
             set_base(c.db, entity_type, key, &c.now)?;
@@ -557,7 +572,7 @@ fn decide(
         return Ok(Decision::Apply);
     }
     c.report.conflicts += 1;
-    if remote_ms > local.ms {
+    if remote_edit_wins(remote_ms, local.ms) {
         record_conflict(
             c.db,
             entity_type,

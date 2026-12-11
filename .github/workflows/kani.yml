@@ -1,0 +1,111 @@
+name: Kani (bounded model checking)
+
+# Kani harnesses (#[cfg(kani)] / `kani_proofs*.rs`) for the pure logic in core/native: the Better BibTeX key
+# formula (zn-bbt), ZotMoov path patterns (zn-db) and Zotero sync version logic (zn-sync).
+# Each harness runs on its own with a time limit so one heavy harness cannot hide the others, and the
+# per-harness verdicts go to the job summary. Local usage: docs/developer-guide/verification.md
+on:
+  workflow_dispatch:
+    inputs:
+      crates:
+        description: JSON array of crates to check
+        default: '["zn-bbt","zn-db","zn-sync"]'
+      harness_timeout:
+        description: Seconds allowed per harness
+        default: "180"
+  push:
+    branches:
+      - chore/verification-kani-mutants
+    paths:
+      - "core/native/crates/zn-bbt/**"
+      - "core/native/crates/zn-db/**"
+      - "core/native/crates/zn-sync/**"
+      - ".github/workflows/kani.yml"
+  schedule:
+    - cron: "23 5 * * 0" # 05:23 UTC every Sunday
+
+concurrency:
+  group: kani-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  KANI_VERSION: "0.68.0"
+
+jobs:
+  kani:
+    name: Kani (${{ matrix.crate }})
+    runs-on: ubuntu-latest # 16 GB on public repositories
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: ${{ fromJSON(inputs.crates || '["zn-bbt","zn-db","zn-sync"]') }}
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+
+      - name: Run harnesses one at a time
+        env:
+          CRATE: ${{ matrix.crate }}
+          HARNESS_TIMEOUT: ${{ inputs.harness_timeout || '180' }}
+        working-directory: core/native
+        run: |
+          # GitHub starts bash with -e: a FAILED harness must not end the loop.
+          set +e
+          set -uo pipefail
+          mkdir -p ../../kani-out
+          # Harness names: the fn after each #[kani::proof] in the crate's kani_proofs*.rs files.
+          mapfile -t harnesses < <(
+            find "crates/$CRATE" -name 'kani_proofs*.rs' -print0 |
+              xargs -0 awk '/#\[kani::proof\]/ {p=1; next} p && match($0, /fn [A-Za-z0-9_]+/) {print substr($0, RSTART+3, RLENGTH-3); p=0}' |
+              sort -u
+          )
+          echo "$CRATE: ${#harnesses[@]} harnesses"
+          [ "${#harnesses[@]}" -gt 0 ] || { echo "no harnesses found"; exit 1; }
+          summary="../../kani-out/$CRATE.md"
+          { echo "### $CRATE"; echo; echo "| harness | verdict | seconds |"; echo "| --- | --- | --- |"; } > "$summary"
+          failed=0
+          for h in "${harnesses[@]}"; do
+            start=$SECONDS
+            log="../../kani-out/$CRATE.$h.log"
+            # Cap virtual memory (13 GB of the 16 GB runner): a runaway CBMC run then dies on its own and is
+            # recorded as ERROR, instead of the runner being shut down and every other harness lost.
+            ( ulimit -v 13000000; timeout "$HARNESS_TIMEOUT" cargo kani -p "$CRATE" --harness "$h" ) > "$log" 2>&1
+            rc=$?
+            if [ "$rc" -eq 124 ]; then verdict=TIMEOUT
+            elif grep -q '^VERIFICATION:- SUCCESSFUL' "$log"; then verdict=SUCCESSFUL
+            elif grep -qi 'ran out of memory\|std::bad_alloc\|Out of memory' "$log"; then verdict=OOM
+            elif grep -q '^VERIFICATION:- FAILED' "$log" && grep -q 'Status: FAILURE' "$log"; then verdict=FAILED
+            elif grep -q '^VERIFICATION:- FAILED' "$log"; then verdict="ERROR(solver)"
+            else verdict="ERROR(exit $rc)"; fi
+            echo "$h: $verdict"
+            echo "| \`$h\` | $verdict | $((SECONDS - start)) |" >> "$summary"
+            case "$verdict" in SUCCESSFUL) ;; *) failed=1 ;; esac
+          done
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          # A FAILED/TIMEOUT harness is a finding, not an infrastructure error: keep the job result honest.
+          exit "$failed"
+
+      - name: Upload Kani logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kani-${{ matrix.crate }}-${{ github.run_id }}
+          path: kani-out/
+          retention-days: 30
+          if-no-files-found: warn

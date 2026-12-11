@@ -3,6 +3,9 @@ pub mod sync;
 pub mod websync;
 pub mod zotero_db;
 
+#[cfg(any(kani, test))]
+mod kani_proofs;
+
 pub use import::endnote;
 pub use import::citavi::{CitaviImportOptions, CitaviImportReport, import_citavi_backends};
 #[cfg(not(target_arch = "wasm32"))]

@@ -35,6 +35,19 @@ use crate::websync::zip::{entry_target, is_zip, read_zip};
 
 pub const BROWSER_DB_FILE: &str = "/opfs/zinc/library.sqlite";
 pub const BROWSER_DATA_DIR: &str = "/opfs/zinc";
+
+/// Page size for `GET /users/<id>/groups` (`limit`/`start` pagination).
+pub(crate) const GROUP_PAGE_SIZE: usize = 100;
+
+/// `start` of the next page, or `None` when a page shorter than `limit` ended the listing.
+pub(crate) fn next_page_start(start: usize, page_len: usize, limit: usize) -> Option<usize> {
+    if page_len < limit {
+        None
+    } else {
+        Some(start + limit)
+    }
+}
+
 pub const OPAQUE_REDIRECT_MESSAGE: &str = "the browser hid the file redirect (opaqueredirect): set the sync option fileRedirect to \"follow\" and install the declarativeNetRequest rule that removes Zotero-API-Key for hosts other than api.zotero.org";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1383,7 +1396,7 @@ impl WebSyncService {
             let mut start = 0usize;
             loop {
                 let mut q_page = BTreeMap::new();
-                q_page.insert("limit".to_owned(), "100".to_owned());
+                q_page.insert("limit".to_owned(), GROUP_PAGE_SIZE.to_string());
                 q_page.insert("start".to_owned(), start.to_string());
                 let res = self.client.request(
                     http,
@@ -1436,10 +1449,10 @@ impl WebSyncService {
                         },
                     )?;
                 }
-                if len < 100 {
-                    break;
+                match next_page_start(start, len, GROUP_PAGE_SIZE) {
+                    Some(next) => start = next,
+                    None => break,
                 }
-                start += 100;
             }
         }
         mark_groups_removed(db, &present)?;

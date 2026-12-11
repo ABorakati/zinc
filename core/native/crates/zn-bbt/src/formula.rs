@@ -12,6 +12,10 @@ use crate::types::BbtSettings;
 use zn_io::common::normalize_date;
 use zn_base::schema::get_schema;
 
+#[cfg(any(kani, test))]
+#[path = "kani_proofs.rs"]
+mod kani_proofs;
+
 pub const MARK: char = '\u{001a}';
 const MAX_LENGTH: usize = 2000;
 const MAX_DEPTH: usize = 64;

@@ -20,6 +20,9 @@ use zn_base::util::platform_dirs::{DirInput, join_path, zotero_profiles_dir};
 pub const RELATIVE_PREFIX: &str = "attachments:";
 pub const USER_LIBRARY: i64 = 1;
 pub const ZOTMOOV_EXTENSIONS: &[&str] = &["pdf", "epub", "docx", "djvu"];
+#[cfg(kani)]
+#[path = "kani_proofs_storage.rs"]
+mod kani_proofs_storage;
 const KEY_CHARS: &[u8] = b"23456789ABCDEFGHIJKLMNPQRSTUVWXYZ";
 const JUNK_FILES: &[&str] = &[".ds_store", "thumbs.db", "desktop.ini"];
 

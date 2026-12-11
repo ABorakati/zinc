@@ -22,6 +22,9 @@ pub const PATTERN_HELP: &str = "{%a} author, {%y} year, {%t} title, {%j} publica
 pub const TOKENS: &str = "abIFAdDLlytTjpwsvefcYmrMRU";
 const LEGACY_TOKENS: &str = "aytjTF";
 const SEP: char = '\u{0001}';
+#[cfg(kani)]
+#[path = "kani_proofs.rs"]
+mod kani_proofs;
 
 fn is_token(c: char) -> bool {
     c.is_ascii() && TOKENS.as_bytes().contains(&(c as u8))
