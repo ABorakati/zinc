@@ -39,9 +39,47 @@ use windows::{
 use crate::*;
 use gpui::*;
 
+pub(crate) struct VSyncWake {
+    mutex: std::sync::Mutex<bool>,
+    condvar: std::sync::Condvar,
+}
+
+impl VSyncWake {
+    pub(crate) fn new() -> Self {
+        Self {
+            mutex: std::sync::Mutex::new(false),
+            condvar: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        let mut woken = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
+        if !*woken {
+            *woken = true;
+            self.condvar.notify_one();
+        }
+    }
+
+    pub(crate) fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+        let mut woken = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
+        if *woken {
+            *woken = false;
+            return true;
+        }
+        let (mut guard, _) = self
+            .condvar
+            .wait_timeout(woken, timeout)
+            .unwrap_or_else(|p| p.into_inner());
+        let was_woken = *guard;
+        *guard = false;
+        was_woken
+    }
+}
+
 struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
+    needs_frame: Arc<AtomicBool>,
 }
 
 impl TrackedWindow {
@@ -68,6 +106,7 @@ pub struct WindowsPlatform {
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
     invalidate_devices: Arc<AtomicBool>,
+    vsync_wake: Arc<VSyncWake>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
@@ -284,6 +323,7 @@ impl WindowsPlatform {
             has_package_identity: has_package_identity(),
             drop_target_helper,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
+            vsync_wake: Arc::new(VSyncWake::new()),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(SystemNotificationState::new()),
         })
@@ -316,6 +356,7 @@ impl WindowsPlatform {
             disable_direct_composition: self.disable_direct_composition,
             directx_devices: self.inner.state.directx_devices.borrow().clone().unwrap(),
             invalidate_devices: self.invalidate_devices.clone(),
+            vsync_wake: self.vsync_wake.clone(),
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
         }
     }
@@ -422,6 +463,7 @@ impl WindowsPlatform {
             // Not joined: the thread can be sending this thread a message. It exits after its
             // next vsync, and drops its reference to the devices then.
             stop.store(true, Ordering::Release);
+            self.vsync_wake.wake();
         }
         self.inner.state.directx_devices.borrow_mut().take();
     }
@@ -437,17 +479,66 @@ impl WindowsPlatform {
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let invalidate_devices = self.invalidate_devices.clone();
+        let vsync_wake = self.vsync_wake.clone();
 
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
                 loop {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Some(all_windows_strong) = all_windows.upgrade() else {
+                        break;
+                    };
+                    let any_demand = invalidate_devices.load(Ordering::Acquire)
+                        || all_windows_strong
+                            .read()
+                            .iter()
+                            .any(|w| w.needs_frame.load(Ordering::Acquire));
+                    if !any_demand {
+                        drop(all_windows_strong);
+                        let woken = vsync_wake.wait_timeout(std::time::Duration::from_secs(1));
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Some(all_windows_strong) = all_windows.upgrade() else {
+                            break;
+                        };
+                        if !woken {
+                            if check_device_lost(&directx_device.device)
+                                || invalidate_devices.fetch_and(false, Ordering::Acquire)
+                            {
+                                if let Err(err) = handle_gpu_device_lost(
+                                    &mut directx_device,
+                                    platform_window.as_raw(),
+                                    validation_number,
+                                    &all_windows,
+                                ) {
+                                    panic!("Device lost: {err}");
+                                }
+                            }
+                            continue;
+                        }
+                        let still_needed = invalidate_devices.load(Ordering::Acquire)
+                            || all_windows_strong
+                                .read()
+                                .iter()
+                                .any(|w| w.needs_frame.load(Ordering::Acquire));
+                        if !still_needed {
+                            continue;
+                        }
+                    }
+
                     let signal_source = vsync_provider.wait_for_vsync();
                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
+                    let Some(all_windows_strong) = all_windows.upgrade() else {
+                        break;
+                    };
                     if check_device_lost(&directx_device.device)
                         || invalidate_devices.fetch_and(false, Ordering::Acquire)
                     {
@@ -460,10 +551,10 @@ impl WindowsPlatform {
                             panic!("Device lost: {err}");
                         }
                     }
-                    let Some(all_windows) = all_windows.upgrade() else {
-                        break;
-                    };
-                    for hwnd in all_windows.read().iter() {
+                    for hwnd in all_windows_strong.read().iter() {
+                        if !hwnd.needs_frame.swap(false, Ordering::AcqRel) {
+                            continue;
+                        }
                         unsafe {
                             if let Some(signal_at) = signal_at {
                                 if IsWindowVisible(hwnd.as_raw()).as_bool()
@@ -752,7 +843,9 @@ impl Platform for WindowsPlatform {
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
+            needs_frame: window.state.needs_frame.clone(),
         });
+        self.vsync_wake.wake();
 
         Ok(Box::new(window))
     }
@@ -1456,6 +1549,7 @@ impl Drop for WindowsPlatform {
     fn drop(&mut self) {
         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
             stop.store(true, Ordering::Release);
+            self.vsync_wake.wake();
         }
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
@@ -1487,6 +1581,7 @@ pub(crate) struct WindowCreationInfo {
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
     pub(crate) invalidate_devices: Arc<AtomicBool>,
+    pub(crate) vsync_wake: Arc<VSyncWake>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
 }

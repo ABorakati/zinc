@@ -1,6 +1,7 @@
 //! Discovery, catalogue, custom installer, and loading of `citeproc_commonjs.js`,
 //! CSL styles, and CSL locales.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::env;
@@ -942,7 +943,7 @@ pub fn resolve_style_xml(style_id: &str) -> Option<String> {
 /// The CSL locale XML the citation engines use for `lang` (official locales; the language's main
 /// dialect when `lang` has no file of its own; US English for an unknown language).
 pub fn csl_locale_xml(lang: &str) -> String {
-    StyleRegistry::load().locale_xml(lang).to_owned()
+    StyleRegistry::load().locale_xml(lang).into_owned()
 }
 
 /// Validate and install a local `.csl` file into the user styles directory
@@ -1070,7 +1071,7 @@ pub(crate) struct StyleRecord {
     pub title: String,
     pub category: String,
     pub keywords: String,
-    pub xml: String,
+    pub xml: Cow<'static, str>,
     pub default_locale: String,
     pub is_custom: bool,
     pub path: Option<PathBuf>,
@@ -1090,10 +1091,17 @@ impl StyleRecord {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct StyleRegistry {
+struct StyleRegistryInner {
     styles: BTreeMap<String, StyleRecord>,
     locales: BTreeMap<String, String>,
     ordered_ids: Vec<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct StyleRegistry {
+    inner: std::sync::RwLock<StyleRegistryInner>,
+    #[cfg(not(target_arch = "wasm32"))]
+    disk_styles_loaded: std::sync::atomic::AtomicBool,
 }
 
 // ---- Bundled official CSL styles ----------------------------------------------------------------
@@ -1469,16 +1477,52 @@ impl StyleRegistry {
     /// packaged vendor folders and user style folders (the Zotero data folder,
     /// `%APPDATA%/zotero-next-gpui/styles/`, ...) override or add styles, and load CSL locales.
     pub fn load() -> Self {
-        Self::load_with(true)
+        Self::load_with(true, true)
     }
 
-    /// Only the bundled styles, ignoring style folders on this machine (deterministic tests).
+    /// Only the bundled styles, never scanning disk style folders (deterministic tests).
     #[cfg(test)]
     pub(crate) fn bundled_only() -> Self {
-        Self::load_with(false)
+        Self::load_with(false, true)
     }
 
-    fn load_with(scan_style_folders: bool) -> Self {
+    /// Bundled styles immediately, deferring disk style-folder scanning until
+    /// [`Self::ensure_disk_styles_loaded`] is called (either on a background thread or on demand).
+    pub(crate) fn bundled_deferred() -> Self {
+        Self::load_with(false, false)
+    }
+
+    /// Scan candidate style folders on disk once and merge them into the registry.
+    /// Safe to call from a background thread; disk I/O runs outside the write lock.
+    pub(crate) fn ensure_disk_styles_loaded(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::sync::atomic::Ordering;
+            if self.disk_styles_loaded.load(Ordering::Acquire) {
+                return;
+            }
+            let base = self
+                .inner
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .styles
+                .clone();
+            let mut styles = base;
+            let mut locales = BTreeMap::new();
+            for (dir, is_user_dir) in candidate_style_dirs() {
+                load_styles_and_locales_from_dir(&dir, is_user_dir, &mut styles, &mut locales);
+            }
+            let ordered_ids = build_ordered_ids(&styles);
+            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            if !self.disk_styles_loaded.swap(true, Ordering::AcqRel) {
+                guard.styles = styles;
+                guard.locales = locales;
+                guard.ordered_ids = ordered_ids;
+            }
+        }
+    }
+
+    fn load_with(scan_style_folders: bool, disk_loaded_flag: bool) -> Self {
         let mut styles: BTreeMap<String, StyleRecord> = BTreeMap::new();
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut locales: BTreeMap<String, String> = BTreeMap::new();
@@ -1505,7 +1549,7 @@ impl StyleRegistry {
                     keywords: spec.keywords.to_owned(),
                     default_locale: extract_default_locale(xml)
                         .unwrap_or_else(|| "en-US".to_owned()),
-                    xml: xml.to_owned(),
+                    xml: Cow::Borrowed(xml),
                     is_custom: false,
                     path: None,
                 },
@@ -1525,42 +1569,63 @@ impl StyleRegistry {
         let _ = scan_style_folders;
 
         // 3. Build stable display ordering: built-in catalogue order first, then any extra styles.
-        let mut ordered_ids = Vec::with_capacity(styles.len());
-        for spec in BUILTIN_CATALOG {
-            if styles.contains_key(spec.id) {
-                ordered_ids.push(spec.id.to_owned());
-            }
-        }
-        for id in styles.keys() {
-            if !ordered_ids.iter().any(|existing| existing == id) {
-                ordered_ids.push(id.clone());
-            }
-        }
+        let ordered_ids = build_ordered_ids(&styles);
 
+        #[cfg(target_arch = "wasm32")]
+        let _ = disk_loaded_flag;
         Self {
-            styles,
-            locales,
-            ordered_ids,
+            inner: std::sync::RwLock::new(StyleRegistryInner {
+                styles,
+                locales,
+                ordered_ids,
+            }),
+            #[cfg(not(target_arch = "wasm32"))]
+            disk_styles_loaded: std::sync::atomic::AtomicBool::new(disk_loaded_flag),
         }
     }
+}
 
+fn build_ordered_ids(styles: &BTreeMap<String, StyleRecord>) -> Vec<String> {
+    let mut ordered_ids = Vec::with_capacity(styles.len());
+    for spec in BUILTIN_CATALOG {
+        if styles.contains_key(spec.id) {
+            ordered_ids.push(spec.id.to_owned());
+        }
+    }
+    for id in styles.keys() {
+        if !ordered_ids.iter().any(|existing| existing == id) {
+            ordered_ids.push(id.clone());
+        }
+    }
+    ordered_ids
+}
+
+impl StyleRegistry {
     pub fn available_styles(&self) -> Vec<(String, String)> {
-        self.ordered_ids
+        self.ensure_disk_styles_loaded();
+        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .ordered_ids
             .iter()
-            .filter_map(|id| self.styles.get(id))
+            .filter_map(|id| guard.styles.get(id))
             .map(|rec| (rec.id.clone(), rec.title.clone()))
             .collect()
     }
 
     pub fn catalog_entries(&self) -> Vec<StyleCatalogEntry> {
-        self.ordered_ids
+        self.ensure_disk_styles_loaded();
+        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .ordered_ids
             .iter()
-            .filter_map(|id| self.styles.get(id))
+            .filter_map(|id| guard.styles.get(id))
             .map(StyleRecord::to_catalog_entry)
             .collect()
     }
 
     pub fn search_styles(&self, query: &str, category: Option<&str>) -> Vec<StyleCatalogEntry> {
+        self.ensure_disk_styles_loaded();
+        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
         let tokens: Vec<String> = query
             .split_whitespace()
             .map(|t| t.to_ascii_lowercase())
@@ -1571,9 +1636,10 @@ impl StyleRegistry {
             .map(|c| c.trim().to_ascii_lowercase())
             .filter(|c| !c.is_empty() && c != "all");
 
-        self.ordered_ids
+        guard
+            .ordered_ids
             .iter()
-            .filter_map(|id| self.styles.get(id))
+            .filter_map(|id| guard.styles.get(id))
             .filter(|rec| {
                 if let Some(ref cat) = normalized_cat {
                     if rec.category != *cat {
@@ -1601,7 +1667,9 @@ impl StyleRegistry {
     /// Resolve a `style_id` (or raw XML string starting with `<`) into `(style_xml, default_locale)`.
     /// Styles that declare no `default-locale` get US English.
     pub fn resolve_style(&self, style_id: &str) -> Result<(String, String)> {
-        let (xml, declared) = self.resolve_style_depth(style_id, 0)?;
+        self.ensure_disk_styles_loaded();
+        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        let (xml, declared) = guard.resolve_style_depth(style_id, 0)?;
         Ok((xml, declared.unwrap_or_else(|| "en-US".to_owned())))
     }
 
@@ -1614,7 +1682,9 @@ impl StyleRegistry {
         style_id: &str,
         requested: Option<&str>,
     ) -> Result<(String, String)> {
-        let (xml, declared) = self.resolve_style_depth(style_id, 0)?;
+        self.ensure_disk_styles_loaded();
+        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        let (xml, declared) = guard.resolve_style_depth(style_id, 0)?;
         let lang = declared
             .or_else(|| {
                 requested
@@ -1625,6 +1695,46 @@ impl StyleRegistry {
             .unwrap_or_else(|| "en-US".to_owned());
         Ok((xml, lang))
     }
+
+    /// The CSL locale XML for `lang`: a locale file from a style folder if one matches exactly,
+    /// else the official locale bundled with citeproc-rs (falling back to the language's main
+    /// dialect, e.g. "de-AT" without its own file gives "de-DE"), else US English.
+    ///
+    /// Both engines must get the same locale for a style's `default-locale` (e.g. "en-GB" for
+    /// OSCOLA); returning US English here made citeproc-js ignore it.
+    pub fn locale_xml(&self, lang: &str) -> Cow<'static, str> {
+        self.ensure_disk_styles_loaded();
+        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(xml) = guard.locales.get(lang) {
+            return Cow::Owned(xml.clone());
+        }
+        if let Some(xml) = citeproc_locales::locale_xml(lang) {
+            return Cow::Borrowed(xml);
+        }
+        guard
+            .locales
+            .get("en-US")
+            .map(|s| Cow::Owned(s.clone()))
+            .unwrap_or(Cow::Borrowed(citeproc_locales::EN_US_XML))
+    }
+
+    /// Locale files found in style folders, plus US English (the fallback every engine needs).
+    /// citeproc-rs adds its own bundled official locales for any language not in this map.
+    pub fn all_locales_map(&self) -> std::collections::HashMap<String, String> {
+        self.ensure_disk_styles_loaded();
+        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        let mut map: std::collections::HashMap<String, String> = guard
+            .locales
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        map.entry("en-US".to_owned())
+            .or_insert_with(|| citeproc_locales::EN_US_XML.to_owned());
+        map
+    }
+}
+
+impl StyleRegistryInner {
 
     /// `(style_xml, declared default locale)`.
     fn resolve_style_depth(
@@ -1695,7 +1805,7 @@ impl StyleRegistry {
                     );
                 }
             }
-            return Ok((rec.xml.clone(), extract_default_locale(&rec.xml)));
+            return Ok((rec.xml.as_ref().to_owned(), extract_default_locale(&rec.xml)));
         }
 
         // Common aliases & short abbreviations
@@ -1751,38 +1861,6 @@ impl StyleRegistry {
         }
 
         bail!("unknown CSL style '{style_id}'")
-    }
-
-    /// The CSL locale XML for `lang`: a locale file from a style folder if one matches exactly,
-    /// else the official locale bundled with citeproc-rs (falling back to the language's main
-    /// dialect, e.g. "de-AT" without its own file gives "de-DE"), else US English.
-    ///
-    /// Both engines must get the same locale for a style's `default-locale` (e.g. "en-GB" for
-    /// OSCOLA); returning US English here made citeproc-js ignore it.
-    pub fn locale_xml(&self, lang: &str) -> &str {
-        if let Some(xml) = self.locales.get(lang) {
-            return xml;
-        }
-        if let Some(xml) = citeproc_locales::locale_xml(lang) {
-            return xml;
-        }
-        self.locales
-            .get("en-US")
-            .map(String::as_str)
-            .unwrap_or(citeproc_locales::EN_US_XML)
-    }
-
-    /// Locale files found in style folders, plus US English (the fallback every engine needs).
-    /// citeproc-rs adds its own bundled official locales for any language not in this map.
-    pub fn all_locales_map(&self) -> std::collections::HashMap<String, String> {
-        let mut map: std::collections::HashMap<String, String> = self
-            .locales
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        map.entry("en-US".to_owned())
-            .or_insert_with(|| citeproc_locales::EN_US_XML.to_owned());
-        map
     }
 }
 
@@ -1979,7 +2057,7 @@ fn load_styles_and_locales_from_dir(
                             title,
                             category,
                             keywords,
-                            xml,
+                            xml: Cow::Owned(xml),
                             default_locale,
                             is_custom: is_user_dir,
                             path: Some(path),
@@ -2214,7 +2292,8 @@ mod tests {
                 spec.id
             );
             assert!(!locale.is_empty());
-            let entry = reg.styles.get(spec.id).expect("catalogue entry");
+            let inner = reg.inner.read().unwrap();
+            let entry = inner.styles.get(spec.id).expect("catalogue entry");
             assert!(
                 !entry.title.is_empty() && entry.title != spec.id,
                 "'{}' has no title",

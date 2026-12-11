@@ -1,9 +1,14 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashSet;
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Mutex, OnceLock};
 use std::sync::RwLock;
 
 use gpui::{App, AssetSource, Hsla, Result, SharedString, Styled, Svg, px, svg};
+use crate::tokens::FontChoice;
 
 const FOLDER_PATH: &str = "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z";
 const FOLDER_OPEN_PATH: &str = "m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2";
@@ -186,7 +191,7 @@ pub fn icon(name: &str, size_px: f32, color: Hsla) -> Svg {
 /// instance of a variable font, ignoring weight and italic requests. These small static
 /// Latin-subset faces give Bold and Italic real glyphs there. The Arabic and Hebrew faces are the
 /// fallback for those scripts, which none of the Latin fonts cover.
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(any(all(not(target_arch = "wasm32"), not(target_os = "windows")), test))]
 const STATIC_FONT_FILES: &[&str] = &[
     "Inter-Bold.ttf",
     "Inter-Italic.ttf",
@@ -208,7 +213,250 @@ const STATIC_FONT_FILES: &[&str] = &[
     "NotoSansHebrew-Bold.ttf",
 ];
 
-/// Locate and register Zinc's bundled Google Fonts TTFs with GPUI's text system.
+/// Variable font files bundled on non-Windows desktop targets.
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
+const VARIABLE_FONT_FILES: &[&str] = &[
+    "Inter-Variable.ttf",
+    "SourceSerif4-Variable.ttf",
+    "SourceSerif4-Italic-Variable.ttf",
+    "Manrope-Variable.ttf",
+    "IBMPlexSans-Variable.ttf",
+    "SourceSans3-Variable.ttf",
+    "Literata-Variable.ttf",
+    "Literata-Italic-Variable.ttf",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+const RTL_FALLBACK_FONT_FILES: &[&str] = &[
+    "NotoSansArabic-Regular.ttf",
+    "NotoSansArabic-Bold.ttf",
+    "NotoSansHebrew-Regular.ttf",
+    "NotoSansHebrew-Bold.ttf",
+];
+
+/// Returns the bundled font filenames needed for a given UI [`FontChoice`] on desktop.
+///
+/// On Windows, DirectWrite natively interpolates variable weight axes, so redundant static
+/// regular/bold faces are omitted when a variable font covers them (cutting disk I/O and
+/// `IDWriteInMemoryFontFileLoader` private heap copies). On Linux/macOS, static bold/italic
+/// faces remain included for cosmic-text weight/slant fidelity.
+#[cfg(not(target_arch = "wasm32"))]
+fn font_files_for_choice(choice: FontChoice) -> &'static [&'static str] {
+    match choice {
+        FontChoice::Inter => {
+            #[cfg(target_os = "windows")]
+            {
+                &[
+                    "Inter-Variable.ttf",
+                    "Inter-Italic.ttf",
+                    "Inter-BoldItalic.ttf",
+                ]
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                &[
+                    "Inter-Variable.ttf",
+                    "Inter-Bold.ttf",
+                    "Inter-Italic.ttf",
+                    "Inter-BoldItalic.ttf",
+                ]
+            }
+        }
+        FontChoice::Manrope => {
+            #[cfg(target_os = "windows")]
+            {
+                &["Manrope-Variable.ttf"]
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                &[
+                    "Manrope-Variable.ttf",
+                    "Manrope-Regular.ttf",
+                    "Manrope-Bold.ttf",
+                ]
+            }
+        }
+        FontChoice::Plex => {
+            #[cfg(target_os = "windows")]
+            {
+                &["IBMPlexSans-Variable.ttf", "IBMPlexSans-Italic.ttf"]
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                &[
+                    "IBMPlexSans-Variable.ttf",
+                    "IBMPlexSans-Bold.ttf",
+                    "IBMPlexSans-Italic.ttf",
+                ]
+            }
+        }
+        FontChoice::Source => {
+            #[cfg(target_os = "windows")]
+            {
+                &["SourceSans3-Variable.ttf", "SourceSans3-Italic.ttf"]
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                &[
+                    "SourceSans3-Variable.ttf",
+                    "SourceSans3-Regular.ttf",
+                    "SourceSans3-Bold.ttf",
+                    "SourceSans3-Italic.ttf",
+                ]
+            }
+        }
+        FontChoice::System => &[],
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn font_files_for_family(family: &str) -> &'static [&'static str] {
+    match family.trim().to_ascii_lowercase().as_str() {
+        "inter" => font_files_for_choice(FontChoice::Inter),
+        "manrope" => font_files_for_choice(FontChoice::Manrope),
+        "ibm plex sans" => font_files_for_choice(FontChoice::Plex),
+        "source sans 3" => font_files_for_choice(FontChoice::Source),
+        "source serif 4" => {
+            #[cfg(target_os = "windows")]
+            {
+                &[
+                    "SourceSerif4-Variable.ttf",
+                    "SourceSerif4-Italic-Variable.ttf",
+                ]
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                &[
+                    "SourceSerif4-Variable.ttf",
+                    "SourceSerif4-Italic-Variable.ttf",
+                    "SourceSerif4-Bold.ttf",
+                    "SourceSerif4-Italic.ttf",
+                ]
+            }
+        }
+        "literata" => {
+            #[cfg(target_os = "windows")]
+            {
+                &["Literata-Variable.ttf", "Literata-Italic-Variable.ttf"]
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                &[
+                    "Literata-Variable.ttf",
+                    "Literata-Italic-Variable.ttf",
+                    "Literata-Bold.ttf",
+                    "Literata-Italic.ttf",
+                ]
+            }
+        }
+        _ => &[],
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static REGISTERED_FONT_FILES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn register_desktop_font_files(cx: &mut App, files: &[&'static str]) {
+    let loaded = REGISTERED_FONT_FILES.get_or_init(|| Mutex::new(HashSet::new()));
+    let pending: Vec<&'static str> = {
+        let guard = loaded.lock().unwrap_or_else(|p| p.into_inner());
+        files
+            .iter()
+            .copied()
+            .filter(|f| !guard.contains(f))
+            .collect()
+    };
+    if pending.is_empty() {
+        return;
+    }
+
+    let dirs = discover_font_dirs();
+    let mut fonts: Vec<Cow<'static, [u8]>> = Vec::with_capacity(pending.len());
+    let mut actually_loaded: Vec<&'static str> = Vec::with_capacity(pending.len());
+    for dir in &dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for &file in &pending {
+            let p = dir.join(file);
+            if let Ok(bytes) = std::fs::read(&p) {
+                fonts.push(Cow::Owned(bytes));
+                actually_loaded.push(file);
+            }
+        }
+        if !fonts.is_empty() {
+            break;
+        }
+    }
+
+    if !fonts.is_empty() {
+        let _ = cx.text_system().add_fonts(fonts);
+        let mut guard = loaded.lock().unwrap_or_else(|p| p.into_inner());
+        for f in actually_loaded {
+            guard.insert(f);
+        }
+    }
+}
+
+/// Register only the bundled fonts needed for the initial desktop window (active UI font,
+/// upright item-title serif `Source Serif 4`, card-title `Manrope`, and lightweight RTL
+/// Arabic/Hebrew fallbacks). Secondary UI families (`IBM Plex Sans`, `Source Sans 3`) and
+/// reading-only families (`Literata`, italic `Source Serif 4`) load lazily on demand.
+///
+/// On `wasm32`, registers the full embedded font set (identical to [`register_bundled_fonts`]).
+pub fn register_initial_bundled_fonts(cx: &mut App, choice: FontChoice) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = choice;
+        register_bundled_fonts(cx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut files: Vec<&'static str> = Vec::with_capacity(14);
+        files.extend_from_slice(font_files_for_choice(choice));
+        // Card titles use Manrope and item titles use upright Source Serif 4.
+        files.extend_from_slice(font_files_for_choice(FontChoice::Manrope));
+        #[cfg(target_os = "windows")]
+        files.push("SourceSerif4-Variable.ttf");
+        #[cfg(not(target_os = "windows"))]
+        files.extend_from_slice(&["SourceSerif4-Variable.ttf", "SourceSerif4-Bold.ttf"]);
+        files.extend_from_slice(RTL_FALLBACK_FONT_FILES);
+        register_desktop_font_files(cx, &files);
+    }
+}
+
+/// Ensure the bundled font files for `choice` are registered with GPUI's text system.
+pub fn ensure_font_choice_loaded(cx: &mut App, choice: FontChoice) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        register_desktop_font_files(cx, font_files_for_choice(choice));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (cx, choice);
+    }
+}
+
+/// Ensure a bundled font family by name (e.g. `"Literata"`, `"Source Serif 4"`, `"IBM Plex Sans"`)
+/// is registered with GPUI's text system.
+pub fn ensure_font_family_loaded(cx: &mut App, family: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let files = font_files_for_family(family);
+        if !files.is_empty() {
+            register_desktop_font_files(cx, files);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (cx, family);
+    }
+}
+
+/// Locate and register all of Zinc's bundled Google Fonts TTFs with GPUI's text system.
+/// Safe to call multiple times: already-registered files are skipped on desktop.
 pub fn register_bundled_fonts(cx: &mut App) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -249,38 +497,26 @@ pub fn register_bundled_fonts(cx: &mut App) {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-    let dirs = discover_font_dirs();
-
-    const VARIABLE_FONT_FILES: &[&str] = &[
-        "Inter-Variable.ttf",
-        "SourceSerif4-Variable.ttf",
-        "SourceSerif4-Italic-Variable.ttf",
-        "Manrope-Variable.ttf",
-        "IBMPlexSans-Variable.ttf",
-        "SourceSans3-Variable.ttf",
-        "Literata-Variable.ttf",
-        "Literata-Italic-Variable.ttf",
-    ];
-
-    let mut fonts: Vec<Cow<'static, [u8]>> = Vec::new();
-    for dir in &dirs {
-        if !dir.is_dir() {
-            continue;
-        }
-        for file in VARIABLE_FONT_FILES.iter().chain(STATIC_FONT_FILES) {
-            let p = dir.join(file);
-            if let Ok(bytes) = std::fs::read(&p) {
-                fonts.push(Cow::Owned(bytes));
+        #[cfg(target_os = "windows")]
+        {
+            let mut files: Vec<&'static str> = Vec::with_capacity(18);
+            for choice in FontChoice::ALL {
+                files.extend_from_slice(font_files_for_choice(*choice));
             }
+            files.extend_from_slice(font_files_for_family("Source Serif 4"));
+            files.extend_from_slice(font_files_for_family("Literata"));
+            files.extend_from_slice(RTL_FALLBACK_FONT_FILES);
+            register_desktop_font_files(cx, &files);
         }
-        if !fonts.is_empty() {
-            break;
+        #[cfg(not(target_os = "windows"))]
+        {
+            let all: Vec<&'static str> = VARIABLE_FONT_FILES
+                .iter()
+                .chain(STATIC_FONT_FILES)
+                .copied()
+                .collect();
+            register_desktop_font_files(cx, &all);
         }
-    }
-
-    if !fonts.is_empty() {
-        let _ = cx.text_system().add_fonts(fonts);
-    }
     }
 }
 
@@ -350,5 +586,25 @@ mod tests {
                 "{name} is not embedded for wasm32"
             );
         }
+    }
+
+    #[test]
+    fn lazy_font_file_lists_exist_and_defer_secondary_families() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        for choice in FontChoice::ALL {
+            for &name in font_files_for_choice(*choice) {
+                assert!(dir.join(name).is_file(), "missing font {name} for {choice:?}");
+            }
+        }
+        for family in ["Inter", "Manrope", "IBM Plex Sans", "Source Sans 3", "Source Serif 4", "Literata"] {
+            let files = font_files_for_family(family);
+            assert!(!files.is_empty(), "expected files for {family}");
+            for &name in files {
+                assert!(dir.join(name).is_file(), "missing font {name} for {family}");
+            }
+        }
+        // Inter startup set should not pull in Literata, IBM Plex Sans, or Source Sans 3.
+        let inter = font_files_for_choice(FontChoice::Inter);
+        assert!(inter.iter().all(|f| f.starts_with("Inter-")));
     }
 }

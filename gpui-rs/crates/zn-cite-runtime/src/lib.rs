@@ -568,10 +568,39 @@ impl CiteRuntime {
         }
     }
 
+    /// Fast startup variant: seeds the built-in bundled styles immediately (zero disk I/O) and
+    /// defers scanning user/Zotero style folders until [`Self::ensure_disk_styles_loaded`] runs
+    /// (typically on the background services thread, or automatically on first style lookup).
+    pub fn new_fast() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::with_js_backend_and_styles(
+                CiteJsBackend::from_env(),
+                StyleRegistry::bundled_deferred(),
+            )
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::with_js_backend_and_styles(
+                CiteJsBackend::QuickJs,
+                StyleRegistry::bundled_deferred(),
+            )
+        }
+    }
+
+    /// Scans disk style directories once and merges them into the style catalogue.
+    /// Idempotent and thread-safe; intended to run off the UI thread after fast startup.
+    pub fn ensure_disk_styles_loaded(&self) {
+        self.styles.ensure_disk_styles_loaded();
+    }
+
     /// Like [`Self::new`], running citeproc-js on `backend` on desktop (QuickJS when `backend`
     /// is not built in or fails to start). Ignored in the browser.
     pub fn with_js_backend(backend: CiteJsBackend) -> Self {
-        let styles = StyleRegistry::load();
+        Self::with_js_backend_and_styles(backend, StyleRegistry::load())
+    }
+
+    fn with_js_backend_and_styles(backend: CiteJsBackend, styles: StyleRegistry) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let citeproc_path = discover_citeproc_js();
@@ -819,7 +848,7 @@ impl CiteRuntime {
             .filter_map(|id| {
                 let id = if id == "1" { "apa" } else { id };
                 let (xml, locale) = self.styles.resolve_style(id).ok()?;
-                Some((xml, self.styles.locale_xml(&locale).to_owned()))
+                Some((xml, self.styles.locale_xml(&locale).into_owned()))
             })
             .collect()
     }
@@ -864,7 +893,7 @@ impl CiteRuntime {
         // Same style + locale choice as the document session, so the warm engine is the one used.
         let (style_xml, lang) = self.styles.resolve_style_and_locale(style_id, locale)?;
         let locale_xml = self.styles.locale_xml(&lang);
-        self.with_citeproc(|worker| worker.prewarm(&style_xml, locale_xml))
+        self.with_citeproc(|worker| worker.prewarm(&style_xml, &locale_xml))
             .ok_or_else(|| anyhow!("citeproc-js worker unavailable"))?
     }
 
@@ -1081,7 +1110,7 @@ impl CiteRuntime {
             let locale_xml = self.styles.locale_xml(&default_locale);
             let items_json = serde_json::to_string(&csl_items)?;
             let res = self.with_citeproc(|worker| {
-                worker.format_items(&style_xml, locale_xml, &items_json, "both", format.as_str())
+                worker.format_items(&style_xml, &locale_xml, &items_json, "both", format.as_str())
             });
             match res {
                 Some(Ok(out)) => {
@@ -1106,7 +1135,7 @@ impl CiteRuntime {
             let items_json = serde_json::to_string(&csl_items)?;
             match web_citeproc::format_items(
                 &style_xml,
-                locale_xml,
+                &locale_xml,
                 &items_json,
                 "both",
                 format.as_str(),
@@ -1186,7 +1215,7 @@ impl CiteRuntime {
             let res = self.with_citeproc(|worker| {
                 worker.format_document(
                     &style_xml,
-                    locale_xml,
+                    &locale_xml,
                     &items_json,
                     &clusters_json,
                     format.as_str(),
@@ -1214,7 +1243,7 @@ impl CiteRuntime {
             let clusters_json = serde_json::to_string(clusters)?;
             match web_citeproc::format_document(
                 &style_xml,
-                locale_xml,
+                &locale_xml,
                 &items_json,
                 &clusters_json,
                 format.as_str(),

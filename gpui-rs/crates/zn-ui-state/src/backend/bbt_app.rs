@@ -50,6 +50,10 @@ struct BbtRefreshJob {
 pub struct BbtAppState {
     backfill_done: bool,
     backfill_made: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    backfill_rx: Option<mpsc::Receiver<usize>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    backfill_started: bool,
     refreshing_keys: bool,
     refresh_progress: Option<(usize, usize)>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -84,11 +88,15 @@ impl AppState {
             .unwrap_or(0);
         #[cfg(target_arch = "wasm32")]
         let now_ms = 0u64;
-        self.bbt_tick_at(now_ms, cx);
+        self.bbt_tick_impl(now_ms, true, cx);
     }
 
     /// [`Self::bbt_tick`] with the time given in milliseconds (tests use it).
     pub fn bbt_tick_at(&mut self, now_ms: u64, cx: &mut Context<Self>) {
+        self.bbt_tick_impl(now_ms, false, cx);
+    }
+
+    fn bbt_tick_impl(&mut self, now_ms: u64, allow_bg_backfill: bool, cx: &mut Context<Self>) {
         #[cfg(not(target_arch = "wasm32"))]
         if self.bbt.refreshing_keys {
             self.poll_bbt_refresh_keys(cx);
@@ -112,18 +120,94 @@ impl AppState {
         {
             keys_changed = true;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let use_bg_backfill = allow_bg_backfill
+            && !self.is_demo
+            && !self.db_path.trim().is_empty()
+            && self.db_path != ":memory:";
+        #[cfg(target_arch = "wasm32")]
+        let use_bg_backfill = {
+            let _ = allow_bg_backfill;
+            false
+        };
+
         if !self.bbt.backfill_done {
-            match bbt_service::backfill_keys_step(&*self.db, BACKFILL_CHUNK) {
-                Ok(step) => {
-                    self.bbt.backfill_made += step.made;
-                    if step.done {
+            #[cfg(not(target_arch = "wasm32"))]
+            if use_bg_backfill {
+                if let Some(rx) = self.bbt.backfill_rx.as_ref() {
+                    match rx.try_recv() {
+                        Ok(made) => {
+                            self.bbt.backfill_rx = None;
+                            self.bbt.backfill_made += made;
+                            self.bbt.backfill_done = true;
+                            keys_changed |= self.bbt.backfill_made > 0;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.bbt.backfill_rx = None;
+                            self.bbt.backfill_done = true;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                } else if !self.bbt.backfill_started {
+                    self.bbt.backfill_started = true;
+                    let db_path = self.db_path.clone();
+                    let (tx, rx) = mpsc::channel();
+                    let spawned = std::thread::Builder::new()
+                        .name("zn-bbt-backfill".into())
+                        .spawn(move || {
+                            let Ok(db) = RusqliteBackend::open_library(&db_path) else {
+                                let _ = tx.send(0);
+                                return;
+                            };
+                            let mut total_made = 0usize;
+                            loop {
+                                match bbt_service::backfill_keys_step(&db, BACKFILL_CHUNK) {
+                                    Ok(step) => {
+                                        total_made += step.made;
+                                        if step.done {
+                                            break;
+                                        }
+                                        // Yield briefly between chunks so WAL writes do not starve UI queries.
+                                        std::thread::sleep(Duration::from_millis(15));
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let _ = tx.send(total_made);
+                        });
+                    if spawned.is_ok() {
+                        self.bbt.backfill_rx = Some(rx);
+                    } else {
                         self.bbt.backfill_done = true;
-                        // show the new keys in the list once, when all of them exist
-                        keys_changed |= self.bbt.backfill_made > 0;
                     }
                 }
-                // do not retry a failing step on every poll
-                Err(_) => self.bbt.backfill_done = true,
+            } else {
+                match bbt_service::backfill_keys_step(&*self.db, BACKFILL_CHUNK) {
+                    Ok(step) => {
+                        self.bbt.backfill_made += step.made;
+                        if step.done {
+                            self.bbt.backfill_done = true;
+                            // show the new keys in the list once, when all of them exist
+                            keys_changed |= self.bbt.backfill_made > 0;
+                        }
+                    }
+                    // do not retry a failing step on every poll
+                    Err(_) => self.bbt.backfill_done = true,
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = use_bg_backfill;
+                match bbt_service::backfill_keys_step(&*self.db, BACKFILL_CHUNK) {
+                    Ok(step) => {
+                        self.bbt.backfill_made += step.made;
+                        if step.done {
+                            self.bbt.backfill_done = true;
+                            keys_changed |= self.bbt.backfill_made > 0;
+                        }
+                    }
+                    Err(_) => self.bbt.backfill_done = true,
+                }
             }
         }
         match bbt_service::auto_pin_due(&*self.db) {

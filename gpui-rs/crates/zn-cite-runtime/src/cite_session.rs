@@ -567,7 +567,7 @@ impl CiteRuntime {
             let args = json!({
                 "key": skey,
                 "styleXml": style_xml,
-                "localeXml": self.styles.locale_xml(&locale),
+                "localeXml": self.styles.locale_xml(&locale).as_ref(),
                 "format": key.format.as_str(),
                 "items": csl,
                 "clusters": clusters,

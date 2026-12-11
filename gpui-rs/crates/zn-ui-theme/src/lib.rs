@@ -9,7 +9,10 @@ pub mod telemetry;
 pub mod text_input;
 pub mod tokens;
 
-pub use assets::{ZincAssets, icon, register_bundled_fonts};
+pub use assets::{
+    ZincAssets, ensure_font_choice_loaded, ensure_font_family_loaded, icon,
+    register_bundled_fonts, register_initial_bundled_fonts,
+};
 pub use bidi::{
     BlockAlign, Dir, FieldDir, auto_bidi, base_dir, bidi_isolate, block_align, block_dir,
     field_direction, is_rtl, is_rtl_language, language_to_iso6391, safe_truncate_chars,

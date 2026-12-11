@@ -700,12 +700,16 @@ impl AppState {
             prefs.visible_columns
         };
 
-        let cite_runtime = Arc::new(CiteRuntime::new());
+        let defer_services = fast_boot && !is_demo;
+        let cite_runtime = if defer_services {
+            Arc::new(CiteRuntime::new_fast())
+        } else {
+            Arc::new(CiteRuntime::new())
+        };
         // Word, LibreOffice, Google Docs and the browser connector format with the app's engine
         cite_runtime.set_document_engine(cite_jobs::runtime_engine(prefs.cite_engine));
         cite_runtime.set_include_paper_urls(prefs.cite_paper_article_urls);
         let translators = TranslatorCatalog::discover_background();
-        let defer_services = fast_boot && !is_demo;
         let (plugin_host, services) = if defer_services {
             let mut ph = PluginHostRuntime::empty();
             ph.set_host_context(build_plugin_host_context(
@@ -1072,6 +1076,7 @@ impl AppState {
     }
 
     pub fn apply_theme(&mut self, cx: &mut Context<Self>) {
+        zn_ui_theme::ensure_font_choice_loaded(cx, self.font_choice);
         let tokens = self.build_theme_tokens();
         cx.set_global(tokens);
         self.save_prefs_now();
@@ -2196,6 +2201,7 @@ impl AppState {
             .name("zn-bg-services".into())
             .spawn(move || {
                 let _span = TraceSpan::start("bg_services", "");
+                cite_runtime.ensure_disk_styles_loaded();
                 let mut ph = PluginHostRuntime::discover();
                 ph.set_host_context(build_plugin_host_context(
                     &db_path,
@@ -3884,6 +3890,9 @@ impl AppState {
         item_key: &str,
         cx: &mut Context<Self>,
     ) {
+        // Ensure reading-view serif families are loaded lazily on first reader tab open.
+        zn_ui_theme::ensure_font_family_loaded(cx, "Literata");
+        zn_ui_theme::ensure_font_family_loaded(cx, "Source Serif 4");
         if self.reader_tabs.iter().any(|t| t.id == att_key) {
             self.active_tab = ActiveTab::Reader(att_key.to_owned());
             cx.notify();
@@ -4029,6 +4038,8 @@ impl AppState {
     }
 
     pub fn open_settings(&mut self, section: Option<&str>, cx: &mut Context<Self>) {
+        // Ensure all bundled UI font choices are available when Appearance settings open.
+        zn_ui_theme::register_bundled_fonts(cx);
         self.settings_open = true;
         if let Some(s) = section {
             self.settings_section = s.to_owned();

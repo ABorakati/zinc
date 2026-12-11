@@ -32,12 +32,14 @@ use zn_ui_state::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::{
-    ThemeMode, ZincAssets, bind_text_input_keys, platform, register_bundled_fonts,
-    register_hot_reload_handler, telemetry,
+    ThemeMode, ZincAssets, bind_text_input_keys, platform, register_initial_bundled_fonts,
+    telemetry,
     text_input::{
         Copy as TextCopy, Cut as TextCut, Paste as TextPaste, SelectAll as TextSelectAll,
     },
 };
+#[cfg(all(debug_assertions, feature = "hot-reload", not(target_arch = "wasm32")))]
+use zn_ui_theme::register_hot_reload_handler;
 
 #[cfg(not(target_arch = "wasm32"))]
 actions!(
@@ -938,11 +940,6 @@ fn main() {
         .with_assets(ZincAssets::discover())
         .run(move |cx: &mut App| {
             telemetry::trace_mark("gpui_ready", "");
-            {
-                let _span = telemetry::TraceSpan::start("fonts_register", "");
-                register_bundled_fonts(cx);
-            }
-            telemetry::trace_mark("fonts_ready", "");
             // Text-box keys now; the app's own shortcuts (with the person's changes) are bound
             // by `ZincApp::new` once the saved preferences are loaded, and again on every change.
             bind_text_input_keys(cx);
@@ -1006,6 +1003,15 @@ fn main() {
                 }
                 st
             });
+
+            // Register only the bundled fonts needed for the active UI font choice + item/card
+            // titles + lightweight RTL fallbacks; secondary UI and reading fonts load on demand.
+            {
+                let initial_font_choice = app_state.read(cx).font_choice;
+                let _span = telemetry::TraceSpan::start("fonts_register", "");
+                register_initial_bundled_fonts(cx, initial_font_choice);
+            }
+            telemetry::trace_mark("fonts_ready", "");
 
             // Initialize global Quiet Paper theme tokens
             let initial_theme = app_state.read(cx).build_theme_tokens();
@@ -1418,25 +1424,30 @@ fn main() {
 
             // Wire live `subsecond` hot-reload handler via an atomic generation counter
             // polled lightly on GPUI's foreground executor so patches trigger immediate repaints.
-            let patch_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let patch_gen_bg = patch_gen.clone();
-            register_hot_reload_handler(move || {
-                patch_gen_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            });
-            cx.spawn(async move |cx| {
-                let mut seen = 0u64;
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(80))
-                        .await;
-                    let cur = patch_gen.load(std::sync::atomic::Ordering::SeqCst);
-                    if cur != seen {
-                        seen = cur;
-                        let _ = cx.update(|cx| cx.refresh_windows());
+            // Disabled in release builds where `subsecond` hot-patching is inactive, avoiding
+            // a 12.5 Hz idle wakeup loop.
+            #[cfg(all(debug_assertions, feature = "hot-reload"))]
+            {
+                let patch_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let patch_gen_bg = patch_gen.clone();
+                register_hot_reload_handler(move || {
+                    patch_gen_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                });
+                cx.spawn(async move |cx| {
+                    let mut seen = 0u64;
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(80))
+                            .await;
+                        let cur = patch_gen.load(std::sync::atomic::Ordering::SeqCst);
+                        if cur != seen {
+                            seen = cur;
+                            let _ = cx.update(|cx| cx.refresh_windows());
+                        }
                     }
-                }
-            })
-            .detach();
+                })
+                .detach();
+            }
 
             // On Windows, `cx.activate(true)` is a no-op; explicitly activate + lift the HWND,
             // apply native DWM titlebar/border colors and `.ico` app icon.
