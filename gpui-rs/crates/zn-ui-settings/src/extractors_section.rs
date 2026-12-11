@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 
 use gpui::{
-    Context, Div, Entity, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
+    App, Context, Div, Entity, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
     Styled, div, px,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,6 +24,15 @@ use crate::sections::SettingMeta;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::view::open_directory_in_file_manager;
 use crate::view::SettingsView;
+
+/// Upstream Zotero community translators repository (AGPL-3.0, unbundled).
+pub(crate) const ZOTERO_TRANSLATORS_REPO_URL: &str = "https://github.com/zotero/translators";
+
+fn open_url_safely(url: &str, cx: &mut App) {
+    if let Ok(valid) = zn_ui_theme::platform::validate_external_url(url) {
+        cx.open_url(valid);
+    }
+}
 
 /// Visual status summary for the optional Zotero translators card.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,34 +131,45 @@ pub(crate) fn render_wasm_extractors_row(
             .items_center()
             .justify_between()
             .gap(px(8.))
+            .w_full()
+            .min_w_0()
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
+                    .items_start()
                     .gap(px(8.))
-                    .min_w_0()
+                    .min_w(px(220.))
                     .flex_1()
-                    .child(icon("globe", 14., theme.muted_foreground))
                     .child(
                         div()
+                            .flex_none()
+                            .pt(px(2.))
+                            .child(icon("globe", 14., theme.muted_foreground)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
                             .child(pipeline_order_caption(status.prefer_site_translators)),
                     ),
             )
             .child(
-                button(
-                    "settings-install-wasm-extractor",
-                    "Install Extractor Plugin…",
-                    Some("plus"),
-                    ButtonVariant::Outline,
-                    26.,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.browse_install_plugin(cx);
-                })),
+                div().flex_none().child(
+                    button(
+                        "settings-install-wasm-extractor",
+                        "Install Extractor Plugin…",
+                        Some("plus"),
+                        ButtonVariant::Outline,
+                        26.,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.browse_install_plugin(cx);
+                    })),
+                ),
             ),
     );
 
@@ -158,17 +178,26 @@ pub(crate) fn render_wasm_extractors_row(
             div()
                 .flex()
                 .flex_row()
-                .items_center()
+                .items_start()
                 .gap(px(8.))
+                .w_full()
+                .min_w_0()
                 .rounded(px(6.))
                 .border_1()
                 .border_color(theme.border_soft)
                 .bg(theme.muted)
                 .px(px(10.))
                 .py(px(8.))
-                .child(icon("puzzle", 13., theme.muted_foreground))
                 .child(
                     div()
+                        .flex_none()
+                        .pt(px(2.))
+                        .child(icon("puzzle", 13., theme.muted_foreground)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
                         .child(
@@ -177,7 +206,7 @@ pub(crate) fn render_wasm_extractors_row(
                 ),
         );
     } else {
-        let mut list = div().flex().flex_col().gap(px(6.)).w_full();
+        let mut list = div().flex().flex_col().gap(px(6.)).w_full().min_w_0();
         for ext in &status.wasm_extractors {
             let pattern_label = match ext.url_patterns.len() {
                 0 => "All URLs".to_owned(),
@@ -192,6 +221,8 @@ pub(crate) fn render_wasm_extractors_row(
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
+                    .w_full()
+                    .min_w_0()
                     .rounded(px(6.))
                     .border_1()
                     .border_color(theme.border_soft)
@@ -203,10 +234,13 @@ pub(crate) fn render_wasm_extractors_row(
                             .flex()
                             .flex_col()
                             .gap(px(1.))
-                            .min_w_0()
+                            .min_w(px(180.))
                             .flex_1()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(12.5 * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
@@ -214,6 +248,9 @@ pub(crate) fn render_wasm_extractors_row(
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(theme.font_mono.clone())
                                     .text_size(px(11. * theme.scale))
                                     .text_color(theme.muted_foreground)
@@ -224,6 +261,7 @@ pub(crate) fn render_wasm_extractors_row(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_none()
                             .items_center()
                             .gap(px(6.))
                             .child(status_badge(
@@ -356,6 +394,21 @@ pub(crate) fn render_zotero_translators_row(
         ));
     }
 
+    // Always offer a direct link to browse the upstream Zotero translators list on GitHub.
+    action_buttons = action_buttons.child(
+        button(
+            "settings-browse-zotero-translators",
+            "Browse List",
+            Some("external-link"),
+            ButtonVariant::Outline,
+            26.,
+            theme,
+        )
+        .on_click(|_ev, _window, cx| {
+            open_url_safely(ZOTERO_TRANSLATORS_REPO_URL, cx);
+        }),
+    );
+
     card = card.child(
         div()
             .flex()
@@ -364,12 +417,14 @@ pub(crate) fn render_zotero_translators_row(
             .items_center()
             .justify_between()
             .gap(px(10.))
+            .w_full()
+            .min_w_0()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .min_w_0()
+                    .min_w(px(220.))
                     .flex_1()
                     .child(
                         div()
@@ -387,12 +442,14 @@ pub(crate) fn render_zotero_translators_row(
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
                             .child(pres.summary_line),
                     ),
             )
-            .child(action_buttons),
+            .child(div().flex_none().max_w_full().child(action_buttons)),
     );
 
     if let Some(dir) = status.translator_dir.as_deref() {
@@ -402,18 +459,25 @@ pub(crate) fn render_zotero_translators_row(
                 .flex_row()
                 .items_center()
                 .gap(px(6.))
+                .w_full()
+                .min_w_0()
                 .rounded(px(6.))
                 .bg(theme.muted)
                 .px(px(10.))
                 .py(px(6.))
-                .child(icon("folder", 12., theme.muted_foreground))
                 .child(
                     div()
+                        .flex_none()
+                        .child(icon("folder", 12., theme.muted_foreground)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
                         .font_family(theme.font_mono.clone())
                         .text_size(px(11. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
+                        .truncate()
                         .child(dir.to_owned()),
                 ),
         );
@@ -424,23 +488,77 @@ pub(crate) fn render_zotero_translators_row(
             div()
                 .flex()
                 .flex_row()
-                .items_center()
+                .items_start()
                 .gap(px(8.))
+                .w_full()
+                .min_w_0()
                 .rounded(px(6.))
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.muted)
                 .px(px(10.))
                 .py(px(7.))
-                .child(icon("alert-triangle", 13., theme.foreground))
                 .child(
                     div()
+                        .flex_none()
+                        .pt(px(2.))
+                        .child(icon("alert-triangle", 13., theme.foreground)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.foreground)
                         .child(format!("Last sync failed: {err}")),
                 ),
         );
     }
+
+    // Instructions & upstream translator catalog link
+    card = card.child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .w_full()
+            .min_w_0()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(theme.muted)
+            .px(px(10.))
+            .py(px(8.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(11.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child("Available Zotero translators & how to install"),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(11.5 * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        "1. One-click sync: click Download Zotero Translators above to fetch the full upstream catalog (700+ web, import, export, and search translators) into Zinc's local translators folder.",
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(11.5 * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        "2. Individual or custom translators: click Browse List (github.com/zotero/translators) to inspect and download specific .js files — or copy them from an existing Zotero profile's translators/ folder — then click Open Folder and drop the .js files in.",
+                    ),
+            ),
+    );
 
     // Divider + "Prefer installed site translators" toggle
     let st_prefer = state.clone();
@@ -463,6 +581,8 @@ pub(crate) fn render_zotero_translators_row(
             .items_center()
             .justify_between()
             .gap(px(12.))
+            .w_full()
+            .min_w_0()
             .child(
                 div()
                     .flex()
@@ -472,6 +592,8 @@ pub(crate) fn render_zotero_translators_row(
                     .flex_1()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(12.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
@@ -479,6 +601,8 @@ pub(crate) fn render_zotero_translators_row(
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .child(
@@ -486,7 +610,7 @@ pub(crate) fn render_zotero_translators_row(
                             ),
                     ),
             )
-            .child(prefer_toggle),
+            .child(div().flex_none().child(prefer_toggle)),
     );
 
     setting_row_block(meta.label, meta.description, last, card.into_any_element(), theme)
@@ -533,5 +657,13 @@ mod tests {
         assert!(default_cap.contains("Built-in Rust HTML extractor → Optional Zotero"));
         let prefer_cap = pipeline_order_caption(true);
         assert!(prefer_cap.contains("Installed Zotero site translators → Built-in Rust"));
+    }
+
+    #[test]
+    fn upstream_translators_url_passes_validation() {
+        assert_eq!(
+            zn_ui_theme::platform::validate_external_url(ZOTERO_TRANSLATORS_REPO_URL).ok(),
+            Some(ZOTERO_TRANSLATORS_REPO_URL)
+        );
     }
 }
