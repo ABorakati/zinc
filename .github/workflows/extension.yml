@@ -101,6 +101,12 @@ jobs:
       - name: Build the library page
         run: bash gpui-rs/scripts/build-wasm-app.sh --target extension --release
 
+      - name: Run Browser-WASM contract test (ZincTransport <-> zn-core-wasm)
+        env:
+          ZINC_CORE_WASM_DIR: gpui-rs/dist/extension/core-wasm
+          ZINC_REQUIRE_WASM_CONTRACT: "1"
+        run: bun test extension/test/browser_wasm_contract.test.ts
+
       - name: Bundle and package the extension
         id: pkg
         env:

@@ -343,5 +343,43 @@ mod tests {
         assert_eq!(st, 201);
         assert_eq!(pdf["item"]["data"]["title"], "Sample Paper PDF");
         assert_eq!(pdf["pdfUrl"], "https://example.org/paper.pdf");
+
+        // 5. Re-saving the same Lancet DOI deduplicates via existingKey (HTTP 200)
+        let lancet_key = lancet["item"]["data"]["key"].as_str().unwrap().to_owned();
+        let (st, dup) = post_add_url(
+            &db,
+            serde_json::json!({
+                "url": "https://www.thelancet.com/journals/lancet/article/PIIS0140-6736(26)00123-4/fulltext",
+                "html": lancet_html
+            }),
+        );
+        assert_eq!(st, 200);
+        assert!(dup["item"].is_null());
+        assert_eq!(dup["existingKey"], lancet_key);
+
+        // 6. Collection assignment + empty payload validation across route_core_api
+        let mut create_col = req("POST", "/api/collections");
+        create_col
+            .headers
+            .insert("Content-Type".into(), "application/json".into());
+        create_col.body = Some(br#"{"name":"Reading"}"#.to_vec());
+        let col_res = route_core_api(&db, &create_col).unwrap();
+        let col_json: Value = serde_json::from_slice(&col_res.body).unwrap();
+        let col_key = col_json["key"].as_str().unwrap().to_owned();
+
+        let (st, in_col) = post_add_url(
+            &db,
+            serde_json::json!({
+                "url": "https://en.wikipedia.org/wiki/Ribosome",
+                "html": "<!DOCTYPE html><html><head><title>Ribosome - Wikipedia</title></head><body></body></html>",
+                "collectionKey": col_key
+            }),
+        );
+        assert_eq!(st, 201);
+        assert_eq!(in_col["item"]["data"]["itemType"], "encyclopediaArticle");
+        assert_eq!(in_col["item"]["collections"], serde_json::json!([col_key]));
+
+        let (st_bad, _) = post_add_url(&db, serde_json::json!({}));
+        assert_eq!(st_bad, 400);
     }
 }

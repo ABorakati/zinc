@@ -335,7 +335,15 @@ describe("ZincTransport 3-tier waterfall", () => {
 				if (req.method === "api" && req.http === "POST" && req.path === "/api/add/url") {
 					return {
 						status: 201,
-						body: { item: { data: { key: "WASM42", title: "Saved In Browser" } } },
+						body: {
+							item: {
+								data: {
+									key: "WASM42",
+									itemType: "journalArticle",
+									title: "Saved In Browser",
+								},
+							},
+						},
 					};
 				}
 				return { status: 404, body: { error: "not found" } };
@@ -362,15 +370,24 @@ describe("ZincTransport 3-tier waterfall", () => {
 		const saved = await transport.savePage(DEFAULT_SETTINGS, {
 			url: "https://arxiv.org/abs/2501.00001",
 			title: "ArXiv Preprint",
-			html: "<html><head></head></html>",
+			html: "<html><head><meta name=\"citation_title\" content=\"Saved In Browser\"></head></html>",
 			isPdf: false,
 		});
 		expect(saved).toEqual({
 			ok: true,
 			key: "WASM42",
 			title: "Saved In Browser",
+			itemType: "journalArticle",
 			duplicate: undefined,
 			mode: "browser",
+		});
+		const addUrlCall = activePort.calls.find(
+			(c) => c.method === "api" && c.path === "/api/add/url",
+		);
+		expect(addUrlCall?.body).toMatchObject({
+			url: "https://arxiv.org/abs/2501.00001",
+			title: "ArXiv Preprint",
+			html: "<html><head><meta name=\"citation_title\" content=\"Saved In Browser\"></head></html>",
 		});
 
 		// Simulate offscreen eviction on the SAME transport -> next call must re-ensure offscreen & reconnect
@@ -382,18 +399,31 @@ describe("ZincTransport 3-tier waterfall", () => {
 		transport.dispose();
 	});
 
-	test("Browser WASM Library falls back to saveItems when /api/add/url returns 404", async () => {
+	test("Browser WASM Library falls back to saveItems with parsed HTML metadata when /api/add/url returns 404", async () => {
+		let savedPayload: Record<string, unknown> | undefined;
 		const browserPort = new SimulatedHostPort("zinc-db", "browser-0.2", (req) => {
 			if (req.method === "api" && req.path === "/api/add/url") {
 				return { status: 404, body: { error: "not found" } };
 			}
 			if (req.method === "saveItems") {
+				const body = req.body as { items?: Array<Record<string, unknown>> };
+				savedPayload = body.items?.[0];
 				return { status: 201, body: {} };
 			}
 			if (req.method === "sessionItems") {
 				return {
 					status: 200,
-					body: { items: [{ data: { key: "FALLBACK1", title: "Saved via saveItems" } }] },
+					body: {
+						items: [
+							{
+								data: {
+									key: "FALLBACK1",
+									itemType: savedPayload?.itemType ?? "webpage",
+									title: savedPayload?.title ?? "Saved via saveItems",
+								},
+							},
+						],
+					},
 				};
 			}
 			return { status: 200, body: {} };
@@ -405,18 +435,38 @@ describe("ZincTransport 3-tier waterfall", () => {
 		});
 
 		const settings: ExtensionSettings = { ...DEFAULT_SETTINGS, mode: "browser" };
-		const saved = await transport.savePage(settings, {
-			url: "https://example.org/article",
-			title: "Article",
-			isPdf: false,
-		});
+		const saved = await transport.savePage(
+			settings,
+			{
+				url: "https://www.thelancet.com/journals/lancet/article/PIIS0140-6736(26)00123-4/fulltext",
+				title: "The Lancet fallback",
+				html: `<!DOCTYPE html><html><head>
+					<meta name="citation_title" content="Global health outcomes in 2026">
+					<meta name="citation_author" content="Smith, Alice">
+					<meta name="citation_journal_title" content="The Lancet">
+					<meta name="citation_doi" content="10.1016/S0140-6736(26)00123-4">
+				</head></html>`,
+				isPdf: false,
+			},
+			{ tags: ["medicine"] },
+		);
 		expect(saved).toEqual({
 			ok: true,
 			key: "FALLBACK1",
-			title: "Saved via saveItems",
-			itemType: "webpage",
+			title: "Global health outcomes in 2026",
+			itemType: "journalArticle",
 			mode: "browser",
 		});
+		expect(savedPayload).toMatchObject({
+			itemType: "journalArticle",
+			title: "Global health outcomes in 2026",
+			publicationTitle: "The Lancet",
+			DOI: "10.1016/S0140-6736(26)00123-4",
+			tags: [{ tag: "medicine" }],
+		});
+		expect(savedPayload?.creators).toEqual([
+			{ creatorType: "author", firstName: "Alice", lastName: "Smith" },
+		]);
 		transport.dispose();
 	});
 
