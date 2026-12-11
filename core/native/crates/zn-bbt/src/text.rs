@@ -539,7 +539,8 @@ fn is_citation_key_line(line: &str) -> bool {
     if b.len() < 9 || !b[..8].eq_ignore_ascii_case(b"citation") {
         return false;
     }
-    let rest = s[8..].trim_start_matches(is_js_ws);
+    // `parse_extra` normalises the label (`norm_label` drops spaces and hyphens), so accept both here.
+    let rest = s[8..].trim_start_matches(|c: char| is_js_ws(c) || c == '-');
     let rb = rest.as_bytes();
     if rb.len() < 4 || !rb[..3].eq_ignore_ascii_case(b"key") {
         return false;
@@ -631,6 +632,18 @@ const LC_LOW_RANGES: &[(u32, u32)] = &[(0x30,0x39),(0x61,0x7a),(0xaa,0xaa),(0xb5
 mod tests {
     use super::*;
     use crate::types::DEFAULT_SKIP_WORDS;
+
+    #[test]
+    fn strip_citation_key_line_agrees_with_parse_extra() {
+        for label in ["Citation Key", "Citation-Key", "citation key", "CITATION-KEY", "Citation - Key", "CitationKey"] {
+            let line = format!("{label}: v");
+            assert_eq!(parse_extra(Some(&line)).citation_key, "v", "{label}");
+            assert_eq!(strip_citation_key_line(&line), "", "{label}");
+        }
+        // Other lines survive, and only the key line is removed.
+        assert_eq!(strip_citation_key_line("DOI: x\nCitation-Key: v\nPMID: 1"), "DOI: x\nPMID: 1");
+        assert_eq!(strip_citation_key_line("Citations: 3"), "Citations: 3");
+    }
 
     #[test]
     fn transliterate_modes() {

@@ -203,7 +203,7 @@ pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 /// Parse HTTP-date (`Sun, 06 Nov 1994 08:49:37 GMT`) or ISO-8601 into epoch milliseconds.
-pub(crate) fn parse_http_or_iso_date_ms(s: &str) -> Option<i64> {
+pub fn parse_http_or_iso_date_ms(s: &str) -> Option<i64> {
     let s = s.trim();
     if s.is_empty() {
         return None;
@@ -229,6 +229,11 @@ pub(crate) fn parse_http_or_iso_date_ms(s: &str) -> Option<i64> {
                 _ => return None,
             };
             let year: i64 = parts[2].parse().ok()?;
+            // HTTP-date years have four digits; the header is server-controlled, so an unbounded year
+            // would overflow `days_from_civil`.
+            if !(0..=9999).contains(&year) {
+                return None;
+            }
             let mut hms = parts[3].split(':');
             let hh: i64 = hms.next()?.parse().ok()?;
             let mm: i64 = hms.next()?.parse().ok()?;
@@ -493,6 +498,15 @@ impl ZoteroWebClient {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicI64, Ordering};
+
+    #[test]
+    fn http_date_with_out_of_range_year_is_rejected_not_overflowed() {
+        assert_eq!(parse_http_or_iso_date_ms("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777_000));
+        for y in ["99999999999999999", "9223372036854775807", "10000", "-1"] {
+            assert_eq!(parse_http_or_iso_date_ms(&format!("Sun, 06 Nov {y} 08:49:37 GMT")), None, "{y}");
+        }
+        assert!(parse_http_or_iso_date_ms("Fri, 31 Dec 9999 23:59:59 GMT").is_some());
+    }
 
     struct MockHttp {
         handler: Box<dyn Fn(HttpRequest) -> HttpResponse + Send + Sync>,
