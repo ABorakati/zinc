@@ -1,10 +1,11 @@
 name: CI
 
-# The shared Rust core, the connector host, the Word add-in and the commit-message rules, on every push and pull request.
+# The shared Rust core, the connector host, the Word add-in and the commit-message rules, on pushes to main and pull requests.
 # The Rust app itself is gpui-rs.yml; the browser build is web.yml; the long fuzz run is fuzz-nightly.yml.
 # How to run the same steps locally: CONTRIBUTING.md.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

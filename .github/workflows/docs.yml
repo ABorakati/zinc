@@ -5,6 +5,7 @@ name: Docs
 # workflow artifact for a few days so it can be downloaded and opened, nothing more.
 on:
   push:
+    branches: [main]
     paths:
       - "docs/**"
       - "website/**"

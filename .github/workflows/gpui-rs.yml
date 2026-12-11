@@ -99,7 +99,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         env:
-          FORGE_VERSION: v0.2.0
+          FORGE_INSTALL_SHA: 3d67651fed3d7c99d6664f549d66b2c7a3504063 # v0.2.0
           S3_BUCKET: ${{ secrets.KACHE_S3_BUCKET }}
           S3_ENDPOINT: ${{ secrets.KACHE_S3_ENDPOINT }}
           S3_ACCESS_KEY_ID: ${{ secrets.KACHE_S3_ACCESS_KEY_ID }}
@@ -107,8 +107,8 @@ jobs:
           S3_REGION: ${{ vars.KACHE_S3_REGION || 'auto' }}
           S3_WRITE: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
         run: |
-          # The install script is pinned to the release tag and checks the archive's SHA-256.
-          curl --proto '=https' --tlsv1.2 -fsSL "https://raw.githubusercontent.com/0xtlt/forge/$FORGE_VERSION/install.sh" | sh
+          # The install script is pinned to the v0.2.0 commit SHA and checks the archive's SHA-256.
+          curl --proto '=https' --tlsv1.2 -fsSL "https://raw.githubusercontent.com/0xtlt/forge/$FORGE_INSTALL_SHA/install.sh" | sh
           echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
           {
             echo "RUSTUP_TOOLCHAIN=1.100.1" # Forge's backend plugin must match rustc exactly
@@ -178,7 +178,7 @@ jobs:
         # app's 30 s per-request limit; give the tests room so they test output, not speed.
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
-        # On Linux, `forge test --fast` does what nextest's `ci` profile does (each test in its own process, in
+        # On Linux and macOS, `forge test --fast` does what nextest's `ci` profile does (each test in its own process, in
         # parallel, every test run, slow tests reported after 60 s); `forge nextest` would skip the Forge backend.
         run: |
           if [ "${ZN_CARGO:-}" = forge ]; then

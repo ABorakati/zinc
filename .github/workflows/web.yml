@@ -10,6 +10,7 @@ name: Browser build
 #     release that already exists, run the workflow by hand with release_tag (gh workflow run web.yml -f release_tag=v0.1.1).
 on:
   push:
+    branches: [main]
     paths:
       - "gpui-rs/**"
       - "core/native/**"

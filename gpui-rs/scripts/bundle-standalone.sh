@@ -67,7 +67,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     CARGO_ARGS+=(--offline)
   fi
 
-  # ZN_CARGO selects a Cargo-compatible driver (CI's Linux jobs set it to `forge`).
+  # ZN_CARGO selects a Cargo-compatible driver (CI's Linux and macOS jobs set it to `forge`).
   BUILD_CARGO="${ZN_CARGO:-cargo}"
   echo "[bundle-standalone] Running: $BUILD_CARGO ${CARGO_ARGS[*]}"
   "$BUILD_CARGO" "${CARGO_ARGS[@]}"
