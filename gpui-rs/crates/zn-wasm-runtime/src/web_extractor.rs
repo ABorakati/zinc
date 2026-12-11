@@ -1775,14 +1775,16 @@ mod tests {
             .outcome
             .expect("Zotero site translator fallback outcome");
         assert_eq!(fallback_outcome.plugin_id, ZOTERO_CATALOG_EXTRACTOR_ID);
+        let parsed = fallback_outcome.items[0].parsed_item().unwrap();
+        // When `core/vendor/zotero` is present, Zotero's schema maps `case.title` -> `caseName`.
         assert_eq!(
-            fallback_outcome.items[0].parsed_item().unwrap()["title"],
-            "Smith v Jones"
+            parsed
+                .get("caseName")
+                .or_else(|| parsed.get("title"))
+                .and_then(Value::as_str),
+            Some("Smith v Jones")
         );
-        assert_eq!(
-            fallback_outcome.items[0].parsed_item().unwrap()["court"],
-            "UKSC"
-        );
+        assert_eq!(parsed["court"], "UKSC");
         assert_eq!(fallback_report.errors.len(), 1);
         assert_eq!(fallback_report.errors[0].plugin_id, "broken-wasm@zinc.test");
 

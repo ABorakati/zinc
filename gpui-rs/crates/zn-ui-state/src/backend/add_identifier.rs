@@ -197,11 +197,22 @@ fn send_public_http_request(
     Err(CoreError::Io("Too many HTTP redirects".to_owned()))
 }
 
+/// Primary title string for an item, honoring Zotero's `baseField = "title"` mappings
+/// (`caseName` for `case`, `nameOfAct` for `statute`, `subject` for `email`).
+fn item_title_str(item: &ItemData) -> Option<&str> {
+    ["title", "caseName", "nameOfAct", "subject"]
+        .into_iter()
+        .find_map(|field| {
+            item.get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn has_non_empty_title(item: &ItemData) -> bool {
-    item.get("title")
-        .and_then(Value::as_str)
-        .is_some_and(|title| !title.trim().is_empty())
+    item_title_str(item).is_some()
 }
 
 /// True when pure HTML extraction already found structured/scholarly metadata (non-`webpage`
@@ -900,11 +911,7 @@ impl AppState {
         library_id: i64,
         collection: Option<&str>,
     ) -> Result<String, SaveError> {
-        if item
-            .get("title")
-            .and_then(Value::as_str)
-            .is_none_or(|title| title.trim().is_empty())
-        {
+        if item_title_str(&item).is_none() {
             return Err(SaveError::MissingTitle);
         }
         if !self.auto_tag {
@@ -1575,10 +1582,8 @@ mod tests {
             statute[0].get("itemType").and_then(Value::as_str),
             Some("statute")
         );
-        assert_eq!(
-            statute[0].get("title").and_then(Value::as_str),
-            Some("Finance Act 2025")
-        );
+        // When `core/vendor/zotero` is present, Zotero's schema maps `statute.title` -> `nameOfAct`.
+        assert_eq!(item_title_str(&statute[0]), Some("Finance Act 2025"));
 
         let _ = std::fs::remove_dir_all(&plugin_dir);
         let _ = std::fs::remove_dir_all(&trans_dir);
