@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest]
+        os: [ubuntu-24.04, windows-latest, macos-latest]
         backend: [llvm, forge, cranelift]
     env:
       BACKEND: ${{ matrix.backend }}
@@ -112,15 +112,16 @@ jobs:
             local phase=$1; shift
             echo "::group::$phase: ${B[*]} $*"
             local s e rc
-            s=$(date +%s.%N)
+            s=$(now)
             "${B[@]}" "$@" 2>&1 | tee "$OUT/logs/$phase.log"
             rc=${PIPESTATUS[0]}
-            e=$(date +%s.%N)
+            e=$(now)
             echo "::endgroup::"
             printf '%s\t%s\t%s\t%s\t%s\n' "$RUNNER_OS" "$BACKEND" "$phase" \
               "$(awk -v a="$s" -v b="$e" 'BEGIN{printf "%.1f", b-a}')" "$rc" >> "$RES"
           }
           probe() { printf '\n#[doc(hidden)]\npub fn __forge_bench_probe_%s() -> u32 { %s }\n' "$2" "$2" >> "$1"; }
+          now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
 
           run 1-clean-dev     build -p zn-gpui-app --locked
           run 2-noop-dev      build -p zn-gpui-app --locked
