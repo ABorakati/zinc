@@ -123,7 +123,11 @@ function extractErrorMessage(data: unknown, fallback: string): string {
 	return fallback;
 }
 
-function extractItemFields(rawItem: unknown): { key?: string; title?: string } {
+function extractItemFields(rawItem: unknown): {
+	key?: string;
+	title?: string;
+	itemType?: string;
+} {
 	if (!rawItem || typeof rawItem !== "object") return {};
 	const item = rawItem as Record<string, unknown>;
 	const data =
@@ -139,7 +143,11 @@ function extractItemFields(rawItem: unknown): { key?: string; title?: string } {
 		(typeof data?.title === "string" && data.title) ||
 		(typeof item.title === "string" && item.title) ||
 		undefined;
-	return { key, title };
+	const itemType =
+		(typeof data?.itemType === "string" && data.itemType) ||
+		(typeof item.itemType === "string" && item.itemType) ||
+		undefined;
+	return { key, title, itemType };
 }
 
 function parseAddUrlResponse(
@@ -162,6 +170,10 @@ function parseAddUrlResponse(
 		fromItem.title ||
 		(typeof obj.title === "string" && obj.title) ||
 		fallbackTitle;
+	const itemType =
+		fromItem.itemType ||
+		(typeof obj.itemType === "string" && obj.itemType) ||
+		undefined;
 	const pdfUrl = typeof obj.pdfUrl === "string" ? obj.pdfUrl : undefined;
 
 	if (!key) {
@@ -176,6 +188,7 @@ function parseAddUrlResponse(
 		ok: true,
 		key,
 		title,
+		...(itemType ? { itemType } : {}),
 		duplicate: duplicate || undefined,
 		mode,
 		...(pdfUrl ? { pdfUrl } : {}),
@@ -199,6 +212,7 @@ function parseAddIdentifierResponse(
 				ok: true,
 				key: first.key,
 				title: first.title || identifier,
+				...(first.itemType ? { itemType: first.itemType } : {}),
 				mode,
 			};
 		}
@@ -212,6 +226,9 @@ function parseAddIdentifierResponse(
 				ok: true,
 				key,
 				title: typeof first.title === "string" && first.title ? first.title : identifier,
+				...(typeof first.itemType === "string" && first.itemType
+					? { itemType: first.itemType }
+					: {}),
 				duplicate: true,
 				mode,
 			};
@@ -232,6 +249,7 @@ function parseAddIdentifierResponse(
 				fromItem.title ||
 				(typeof obj.title === "string" && obj.title) ||
 				identifier,
+			...(fromItem.itemType ? { itemType: fromItem.itemType } : {}),
 			duplicate: Boolean(obj.duplicate || (!obj.item && obj.existingKey)) || undefined,
 			mode,
 		};
@@ -255,6 +273,225 @@ function parseAddIdentifierResponse(
 		error: extractErrorMessage(data, `Could not resolve identifier "${identifier}"`),
 		mode,
 	};
+}
+
+function decodeHtmlEntities(input: string): string {
+	return input
+		.replace(/&amp;/gi, "&")
+		.replace(/&lt;/gi, "<")
+		.replace(/&gt;/gi, ">")
+		.replace(/&quot;/gi, '"')
+		.replace(/&#39;|&apos;/gi, "'")
+		.replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+		.replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)));
+}
+
+function parseMetaTags(html: string): Map<string, string[]> {
+	const map = new Map<string, string[]>();
+	const tagRe = /<meta\b[^>]*>/gi;
+	const attrRe = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+	for (const match of html.matchAll(tagRe)) {
+		const tag = match[0];
+		let key = "";
+		let content = "";
+		for (const attr of tag.matchAll(attrRe)) {
+			const name = attr[1]!.toLowerCase();
+			const val = decodeHtmlEntities((attr[2] ?? attr[3] ?? attr[4] ?? "").trim());
+			if ((name === "name" || name === "property") && !key) {
+				key = val.toLowerCase();
+			} else if (name === "content") {
+				content = val;
+			}
+		}
+		if (key && content) {
+			const list = map.get(key) ?? [];
+			list.push(content);
+			map.set(key, list);
+		}
+	}
+	return map;
+}
+
+function splitAuthorName(raw: string): { creatorType: string; firstName?: string; lastName?: string; name?: string } {
+	const trimmed = raw.trim();
+	if (trimmed.includes(",")) {
+		const [last, ...rest] = trimmed.split(",");
+		const first = rest.join(",").trim();
+		if (last?.trim() && first) {
+			return { creatorType: "author", firstName: first, lastName: last.trim() };
+		}
+	}
+	const parts = trimmed.split(/\s+/).filter(Boolean);
+	if (parts.length >= 2) {
+		const lastName = parts.pop()!;
+		return { creatorType: "author", firstName: parts.join(" "), lastName };
+	}
+	return { creatorType: "author", name: trimmed };
+}
+
+function flattenJsonLdObjects(node: unknown, out: Array<Record<string, unknown>>): void {
+	if (!node || typeof node !== "object") return;
+	if (Array.isArray(node)) {
+		for (const entry of node) flattenJsonLdObjects(entry, out);
+		return;
+	}
+	const obj = node as Record<string, unknown>;
+	if (Array.isArray(obj["@graph"])) {
+		flattenJsonLdObjects(obj["@graph"], out);
+	}
+	if (obj["@type"]) out.push(obj);
+}
+
+function extractJsonLdBlocks(html: string): Array<Record<string, unknown>> {
+	const out: Array<Record<string, unknown>> = [];
+	const re = /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+	for (const m of html.matchAll(re)) {
+		const raw = (m[1] ?? "").trim();
+		if (!raw) continue;
+		try {
+			flattenJsonLdObjects(JSON.parse(raw), out);
+		} catch {
+			// ignore malformed JSON-LD blocks
+		}
+	}
+	return out;
+}
+
+function jsonLdTypes(obj: Record<string, unknown>): string[] {
+	const raw = obj["@type"];
+	if (typeof raw === "string") return [raw.toLowerCase()];
+	if (Array.isArray(raw)) return raw.filter((t): t is string => typeof t === "string").map((t) => t.toLowerCase());
+	return [];
+}
+
+function jsonLdAuthorNames(raw: unknown): string[] {
+	if (!raw) return [];
+	if (typeof raw === "string") return raw.trim() ? [raw.trim()] : [];
+	if (Array.isArray(raw)) return raw.flatMap((entry) => jsonLdAuthorNames(entry));
+	if (typeof raw === "object") {
+		const obj = raw as Record<string, unknown>;
+		if (typeof obj.name === "string" && obj.name.trim()) return [obj.name.trim()];
+	}
+	return [];
+}
+
+/**
+ * Lightweight client-side HTML metadata fallback used only when a legacy backend
+ * returns 404 on `/api/add/url`. Preserves scholarly (`citation_*`), news/article
+ * JSON-LD, OpenGraph, and Wikipedia metadata instead of discarding `page.html`.
+ */
+export function extractFallbackItemFromHtml(
+	page: CapturedPage,
+	tags: string[],
+): Record<string, unknown> {
+	const url = page.canonicalUrl || page.url;
+	const item: Record<string, unknown> = {
+		itemType: "webpage",
+		title: page.title || url,
+		url,
+		tags: tags.map((tag) => ({ tag })),
+	};
+	const html = page.html;
+	if (!html) return item;
+
+	const meta = parseMetaTags(html);
+	const first = (...keys: string[]): string | undefined => {
+		for (const k of keys) {
+			const v = meta.get(k)?.[0];
+			if (v) return v;
+		}
+		return undefined;
+	};
+
+	const citationTitle = first("citation_title", "dc.title");
+	const citationJournal = first("citation_journal_title", "citation_conference_title");
+	const citationAuthors = meta.get("citation_author") ?? meta.get("dc.creator") ?? [];
+	const citationDate = first("citation_publication_date", "citation_date", "dc.date");
+	const citationDoi = first("citation_doi");
+	const citationVolume = first("citation_volume");
+	const citationIssue = first("citation_issue");
+	const firstPage = first("citation_firstpage");
+	const lastPage = first("citation_lastpage");
+	const citationIssn = first("citation_issn");
+	const description = first("citation_abstract", "og:description", "description");
+
+	if (citationTitle || citationJournal || citationDoi) {
+		item.itemType = "journalArticle";
+		if (citationTitle) item.title = citationTitle;
+		if (citationJournal) item.publicationTitle = citationJournal;
+		if (citationDate) item.date = citationDate;
+		if (citationDoi) item.DOI = citationDoi.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "");
+		if (citationVolume) item.volume = citationVolume;
+		if (citationIssue) item.issue = citationIssue;
+		if (firstPage) item.pages = lastPage ? `${firstPage}-${lastPage}` : firstPage;
+		if (citationIssn) item.ISSN = citationIssn;
+		if (citationAuthors.length > 0) {
+			item.creators = citationAuthors.map(splitAuthorName);
+		}
+		if (description) item.abstractNote = description;
+		return item;
+	}
+
+	const jsonLd = extractJsonLdBlocks(html);
+	for (const block of jsonLd) {
+		const types = jsonLdTypes(block);
+		const isScholarly = types.some((t) => t.includes("scholarlyarticle"));
+		const isNews = types.some((t) => t.includes("newsarticle"));
+		const isBlog = types.some((t) => t.includes("blogposting"));
+		const isBook = types.some((t) => t === "book");
+		if (!isScholarly && !isNews && !isBlog && !isBook) continue;
+
+		item.itemType = isScholarly
+			? "journalArticle"
+			: isNews
+				? "newspaperArticle"
+				: isBlog
+					? "blogPost"
+					: "book";
+		if (typeof block.headline === "string" && block.headline.trim()) {
+			item.title = decodeHtmlEntities(block.headline.trim());
+		} else if (typeof block.name === "string" && block.name.trim()) {
+			item.title = decodeHtmlEntities(block.name.trim());
+		}
+		const authors = jsonLdAuthorNames(block.author);
+		if (authors.length > 0) item.creators = authors.map(splitAuthorName);
+		if (typeof block.datePublished === "string" && block.datePublished.trim()) {
+			item.date = block.datePublished.trim();
+		}
+		const pub = block.publisher;
+		if (pub && typeof pub === "object" && typeof (pub as { name?: unknown }).name === "string") {
+			const pubName = ((pub as { name: string }).name).trim();
+			if (pubName) item.publicationTitle = pubName;
+		}
+		if (typeof block.description === "string" && block.description.trim()) {
+			item.abstractNote = decodeHtmlEntities(block.description.trim());
+		}
+		return item;
+	}
+
+	try {
+		const host = new URL(url).hostname.toLowerCase();
+		if (host.endsWith(".wikipedia.org") || host === "wikipedia.org") {
+			item.itemType = "encyclopediaArticle";
+			item.encyclopediaTitle = "Wikipedia";
+			const ogTitle = first("og:title");
+			const baseTitle = ogTitle || page.title || url;
+			item.title = baseTitle.replace(/\s*[-–—]\s*Wikipedia\s*$/i, "").trim() || baseTitle;
+			if (description) item.abstractNote = description;
+			return item;
+		}
+	} catch {
+		// ignore malformed URL
+	}
+
+	const ogTitle = first("og:title");
+	const siteName = first("og:site_name");
+	const pubTime = first("article:published_time");
+	if (ogTitle) item.title = ogTitle;
+	if (siteName) item.websiteTitle = siteName;
+	if (pubTime) item.date = pubTime;
+	if (description) item.abstractNote = description;
+	return item;
 }
 
 async function parseFetchBody(res: Response): Promise<unknown> {
@@ -403,6 +640,7 @@ export class ZincTransport {
 
 		const payload: Record<string, unknown> = {
 			url: page.canonicalUrl || page.url,
+			title: page.title || undefined,
 			html: page.html,
 			collectionKey: collectionKey || undefined,
 			tags: tags.length > 0 ? tags : undefined,
@@ -415,8 +653,8 @@ export class ZincTransport {
 		try {
 			const res = await backend.callApi("POST", "/api/add/url", payload);
 
-			// Browser WASM library fallback if `/api/add/url` is not mounted in wasm_route_api yet
-			if (res.status === 404 && backend.mode === "browser" && backend.callMethod) {
+			// Legacy backend fallback if `/api/add/url` is not mounted (parses HTML client-side)
+			if (res.status === 404 && backend.callMethod) {
 				return await this.savePageViaConnectorSaveItems(
 					backend,
 					page,
@@ -538,12 +776,9 @@ export class ZincTransport {
 			return { ok: false, mode: backend.mode, error: "Browser library save endpoint unavailable" };
 		}
 		const sessionID = `zn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-		const itemPayload: Record<string, unknown> = {
-			itemType: "webpage",
-			title: page.title || page.url,
-			url: page.canonicalUrl || page.url,
-			tags: tags.map((tag) => ({ tag })),
-		};
+		const itemPayload = extractFallbackItemFromHtml(page, tags);
+		const fallbackItemType =
+			typeof itemPayload.itemType === "string" ? itemPayload.itemType : undefined;
 		const res = await backend.callMethod("saveItems", "POST", {
 			sessionID,
 			uri: page.url,
@@ -569,7 +804,11 @@ export class ZincTransport {
 			.callMethod("sessionItems", "POST", { sessionID })
 			.catch(() => null);
 		let key = sessionID;
-		let title = page.title || page.url;
+		let title =
+			typeof itemPayload.title === "string" && itemPayload.title
+				? itemPayload.title
+				: page.title || page.url;
+		let itemType = fallbackItemType;
 		if (sessionRes && sessionRes.status >= 200 && sessionRes.status < 300 && sessionRes.data) {
 			const items = Array.isArray((sessionRes.data as { items?: unknown }).items)
 				? ((sessionRes.data as { items: unknown[] }).items)
@@ -580,9 +819,16 @@ export class ZincTransport {
 				const first = extractItemFields(items[0]);
 				if (first.key) key = first.key;
 				if (first.title) title = first.title;
+				if (first.itemType) itemType = first.itemType;
 			}
 		}
-		return { ok: true, key, title, mode: backend.mode };
+		return {
+			ok: true,
+			key,
+			title,
+			...(itemType ? { itemType } : {}),
+			mode: backend.mode,
+		};
 	}
 
 	private async applyTagsBestEffort(

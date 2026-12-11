@@ -360,6 +360,7 @@ async function handleSaveCurrentTab(opts: {
 		await recordRecentSave({
 			key: result.key,
 			title: result.title,
+			...(result.itemType ? { itemType: result.itemType } : {}),
 			url: page.canonicalUrl || page.url,
 			collectionKey: collectionKey || undefined,
 			mode: result.mode,
@@ -402,6 +403,7 @@ async function handleSaveIdentifier(opts: {
 		await recordRecentSave({
 			key: result.key,
 			title: result.title,
+			...(result.itemType ? { itemType: result.itemType } : {}),
 			identifier: opts.identifier.trim(),
 			collectionKey: collectionKey || undefined,
 			mode: result.mode,
@@ -563,6 +565,7 @@ async function handleContextMenuClick(
 			await recordRecentSave({
 				key: result.key,
 				title: result.title,
+				...(result.itemType ? { itemType: result.itemType } : {}),
 				url: linkUrl,
 				collectionKey: settings.defaultCollectionKey || undefined,
 				mode: result.mode,
@@ -607,6 +610,7 @@ async function handleContextMenuClick(
 				await recordRecentSave({
 					key: result.key,
 					title: result.title,
+					...(result.itemType ? { itemType: result.itemType } : {}),
 					url: text,
 					collectionKey: settings.defaultCollectionKey || undefined,
 					mode: result.mode,

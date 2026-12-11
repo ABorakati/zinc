@@ -39,6 +39,7 @@ export interface CollectionSummary {
 export interface RecentSave {
 	key: string;
 	title: string;
+	itemType?: string;
 	url?: string;
 	identifier?: string;
 	collectionKey?: string;
@@ -62,6 +63,7 @@ export type SaveResult =
 			ok: true;
 			key: string;
 			title: string;
+			itemType?: string;
 			duplicate?: boolean;
 			mode: TransportMode;
 			pdfUrl?: string;

@@ -5,7 +5,7 @@ use serde_json::Value;
 
 pub use zn_base::http::*;
 
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::traits::SqlBackend;
 use crate::types::{ApiRequest, ApiResponse};
 use crate::util::taskpane_cors::{apply_task_pane_cors, task_pane_origin, task_pane_preflight};
@@ -111,7 +111,72 @@ fn dispatch_inner(db: &dyn SqlBackend, req: &ApiRequest) -> CoreResult<Option<Ap
         )?;
         return Ok(Some(json_response(200, &res)));
     }
+    if method == "POST" && (path == "/api/add/url" || path == "/api/add/url/") {
+        let body = read_json_body(req)?;
+        let lib = match body.get("library") {
+            Some(v) if !v.is_null() => {
+                let resolved = if let Some(s) = v.as_str() {
+                    crate::db::libraries::resolve_library_str(db, Some(s))?
+                } else if let Some(n) = v.as_i64() {
+                    crate::db::libraries::resolve_library_str(db, Some(&n.to_string()))?
+                } else {
+                    return Err(CoreError::http(400, "invalid library"));
+                };
+                Some(resolved)
+            }
+            _ => None,
+        };
+        let mut parsed: crate::additems::sources::AddByUrlRequest =
+            serde_json::from_value(body).map_err(|e| CoreError::http(400, e.to_string()))?;
+        if lib.is_some() {
+            parsed.library_id = lib;
+        }
+        // Core/WASM router has no direct outbound HttpBackend: extract offline from the
+        // supplied HTML (or synthesize a minimal stub when saving a bare URL/PDF tab).
+        if parsed.html.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            let url = parsed
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CoreError::http(400, "url or html is required"))?;
+            let title = parsed
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(url);
+            parsed.html = Some(format!(
+                "<!DOCTYPE html><html><head><title>{}</title></head><body></body></html>",
+                escape_html_text(title)
+            ));
+        }
+        parsed.enrich = Some(false);
+        let res = crate::additems::sources::add_by_url(
+            db,
+            &crate::connector::handlers::DisabledHttpBackend,
+            &parsed,
+            None,
+            &crate::references::sources::NetOptions::default(),
+        )?;
+        let status = if res.item.is_some() { 201 } else { 200 };
+        return Ok(Some(json_response(status, &res)));
+    }
     Ok(None)
+}
+
+fn escape_html_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -170,5 +235,113 @@ mod tests {
         assert_eq!(list.status, 200);
         let parsed: Value = serde_json::from_slice(&list.body).unwrap();
         assert_eq!(parsed.as_array().unwrap().len(), 1);
+    }
+
+    fn post_add_url(db: &RusqliteBackend, payload: Value) -> (u16, Value) {
+        let mut r = req("POST", "/api/add/url");
+        r.headers
+            .insert("Content-Type".into(), "application/json".into());
+        r.body = Some(serde_json::to_vec(&payload).unwrap());
+        let res = route_core_api(db, &r).expect("/api/add/url must be routed");
+        let json: Value = serde_json::from_slice(&res.body).unwrap();
+        (res.status, json)
+    }
+
+    #[test]
+    fn add_url_parses_bbc_wikipedia_and_lancet_html_offline() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+
+        // 1. BBC News (JSON-LD NewsArticle + OpenGraph)
+        let bbc_html = r#"<!DOCTYPE html><html><head>
+            <title>Breakthrough in battery storage - BBC News</title>
+            <meta property="og:site_name" content="BBC News">
+            <script type="application/ld+json">{
+              "@context": "https://schema.org",
+              "@type": "NewsArticle",
+              "headline": "Breakthrough in battery storage",
+              "author": [{"@type": "Person", "name": "Jane Reporter"}],
+              "datePublished": "2026-11-15T09:30:00Z",
+              "publisher": {"@type": "Organization", "name": "BBC News"},
+              "description": "Engineers announce a new solid-state grid battery."
+            }</script>
+        </head><body><article><h1>Breakthrough in battery storage</h1></article></body></html>"#;
+        let (st, bbc) = post_add_url(
+            &db,
+            serde_json::json!({
+                "url": "https://www.bbc.co.uk/news/articles/c1234567890o",
+                "html": bbc_html,
+                "tags": ["energy", "news"]
+            }),
+        );
+        assert_eq!(st, 201);
+        assert_eq!(bbc["item"]["data"]["itemType"], "newspaperArticle");
+        assert_eq!(bbc["item"]["data"]["title"], "Breakthrough in battery storage");
+        assert_eq!(bbc["item"]["data"]["publicationTitle"], "BBC News");
+        assert_eq!(bbc["tagsApplied"], true);
+
+        // 2. Wikipedia (encyclopediaArticle)
+        let wiki_html = r#"<!DOCTYPE html><html><head>
+            <title>Mitochondrion - Wikipedia</title>
+            <link rel="canonical" href="https://en.wikipedia.org/wiki/Mitochondrion">
+            <meta property="og:title" content="Mitochondrion">
+        </head><body><h1 id="firstHeading">Mitochondrion</h1><p>A mitochondrion is an organelle.</p></body></html>"#;
+        let (st, wiki) = post_add_url(
+            &db,
+            serde_json::json!({
+                "url": "https://en.wikipedia.org/wiki/Mitochondrion",
+                "html": wiki_html
+            }),
+        );
+        assert_eq!(st, 201);
+        assert_eq!(wiki["item"]["data"]["itemType"], "encyclopediaArticle");
+        assert_eq!(wiki["item"]["data"]["title"], "Mitochondrion");
+
+        // 3. The Lancet (Highwire Press citation_* scholarly metadata)
+        let lancet_html = r#"<!DOCTYPE html><html><head>
+            <title>Global health outcomes - The Lancet</title>
+            <meta name="citation_title" content="Global health outcomes in 2026">
+            <meta name="citation_author" content="Smith, Alice">
+            <meta name="citation_author" content="Patel, Raj">
+            <meta name="citation_journal_title" content="The Lancet">
+            <meta name="citation_publication_date" content="2026/05/10">
+            <meta name="citation_volume" content="407">
+            <meta name="citation_issue" content="10540">
+            <meta name="citation_firstpage" content="1200">
+            <meta name="citation_lastpage" content="1212">
+            <meta name="citation_doi" content="10.1016/S0140-6736(26)00123-4">
+            <meta name="citation_pdf_url" content="https://www.thelancet.com/pdfs/journals/lancet/PIIS0140-6736(26)00123-4.pdf">
+        </head><body></body></html>"#;
+        let (st, lancet) = post_add_url(
+            &db,
+            serde_json::json!({
+                "url": "https://www.thelancet.com/journals/lancet/article/PIIS0140-6736(26)00123-4/fulltext",
+                "html": lancet_html
+            }),
+        );
+        assert_eq!(st, 201);
+        assert_eq!(lancet["item"]["data"]["itemType"], "journalArticle");
+        assert_eq!(lancet["item"]["data"]["title"], "Global health outcomes in 2026");
+        assert_eq!(lancet["item"]["data"]["publicationTitle"], "The Lancet");
+        assert_eq!(lancet["item"]["data"]["DOI"], "10.1016/s0140-6736(26)00123-4");
+        assert_eq!(lancet["item"]["data"]["volume"], "407");
+        assert_eq!(lancet["item"]["data"]["pages"], "1200-1212");
+        assert_eq!(
+            lancet["pdfUrl"],
+            "https://www.thelancet.com/pdfs/journals/lancet/PIIS0140-6736(26)00123-4.pdf"
+        );
+        assert_eq!(lancet["item"]["data"]["creators"].as_array().unwrap().len(), 2);
+
+        // 4. Bare URL/PDF save without HTML succeeds offline using title fallback
+        let (st, pdf) = post_add_url(
+            &db,
+            serde_json::json!({
+                "url": "https://example.org/paper.pdf",
+                "title": "Sample Paper PDF",
+                "pdfUrl": "https://example.org/paper.pdf"
+            }),
+        );
+        assert_eq!(st, 201);
+        assert_eq!(pdf["item"]["data"]["title"], "Sample Paper PDF");
+        assert_eq!(pdf["pdfUrl"], "https://example.org/paper.pdf");
     }
 }

@@ -1605,6 +1605,48 @@ fn route_request(
             http: http_ref,
         };
         if let Some(res) = crate::api_routes::handle(&ctx, req) {
+            if path.starts_with("/api/add/")
+                && (200..300).contains(&res.status)
+                && let Ok(val) = serde_json::from_slice::<Value>(&res.body)
+            {
+                let mut keys = Vec::new();
+                let mut titles = Vec::new();
+                if let Some(item) = val.get("item")
+                    && let Some(data) = item.get("data")
+                    && let Some(key) = data.get("key").and_then(Value::as_str)
+                {
+                    keys.push(key.to_owned());
+                    titles.push(
+                        data.get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Untitled")
+                            .to_owned(),
+                    );
+                }
+                if let Some(added) = val.get("added").and_then(Value::as_array) {
+                    for entry in added {
+                        let data = entry.get("data").unwrap_or(entry);
+                        if let Some(key) = data.get("key").and_then(Value::as_str) {
+                            keys.push(key.to_owned());
+                            titles.push(
+                                data.get("title")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Untitled")
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+                if !keys.is_empty()
+                    && let Ok(mut queue) = events.lock()
+                {
+                    queue.push(ConnectorEvent::ItemsSaved {
+                        keys,
+                        titles,
+                        raw_items: Vec::new(),
+                    });
+                }
+            }
             return if path.starts_with("/connector/") {
                 zn_zport::index::with_cors(
                     res,
@@ -5297,6 +5339,71 @@ mod reader_tests {
                 .as_str()
                 .is_some_and(|s| s.contains("Smith")),
             "expected bibliography in format_document result: {parsed_doc}"
+        );
+
+        server.stop();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{db_path_str}{suffix}"));
+        }
+    }
+
+    #[test]
+    fn desktop_http_add_url_parses_html_and_emits_items_saved() {
+        let db_file = std::env::temp_dir().join(format!(
+            "zn-desktop-http-add-url-{}.sqlite",
+            std::process::id()
+        ));
+        let db_path_str = db_file.to_string_lossy().into_owned();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{db_path_str}{suffix}"));
+        }
+        {
+            let _ = RusqliteBackend::open_library(&db_path_str).expect("init sqlite");
+        }
+
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: Some(db_path_str.clone()),
+        })
+        .expect("start connector server");
+        let base = server.base_url();
+
+        let payload = json!({
+            "url": "https://www.thelancet.com/journals/lancet/article/PIIS0140-6736(26)00123-4/fulltext",
+            "html": r#"<!DOCTYPE html><html><head>
+                <meta name="citation_title" content="Global health outcomes in 2026">
+                <meta name="citation_author" content="Smith, Alice">
+                <meta name="citation_journal_title" content="The Lancet">
+                <meta name="citation_publication_date" content="2026/05/10">
+                <meta name="citation_doi" content="10.1016/S0140-6736(26)00123-4">
+                <meta name="citation_volume" content="407">
+                <meta name="citation_firstpage" content="1200">
+                <meta name="citation_lastpage" content="1212">
+            </head><body></body></html>"#,
+            "tags": ["lancet-test"],
+            "enrich": false
+        });
+
+        let mut resp = ureq::post(&format!("{base}/api/add/url"))
+            .header("Content-Type", "application/json")
+            .send(payload.to_string())
+            .expect("POST /api/add/url");
+        assert_eq!(resp.status().as_u16(), 201);
+        let body: Value =
+            serde_json::from_str(&resp.body_mut().read_to_string().expect("body")).expect("json");
+        assert_eq!(body["item"]["data"]["itemType"], "journalArticle");
+        assert_eq!(body["item"]["data"]["title"], "Global health outcomes in 2026");
+        assert_eq!(body["item"]["data"]["publicationTitle"], "The Lancet");
+        assert_eq!(body["tagsApplied"], true);
+
+        let events = server.drain_events();
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, ConnectorEvent::ItemsSaved { keys, .. } if !keys.is_empty())),
+            "expected ItemsSaved event after POST /api/add/url, got: {events:?}"
         );
 
         server.stop();

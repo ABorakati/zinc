@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { decodeBase64, decodeUtf8, encodeBase64, encodeUtf8 } from "../src/protocol.ts";
-import { ZincTransport } from "../src/transport.ts";
+import { ZincTransport, extractFallbackItemFromHtml } from "../src/transport.ts";
 import { DEFAULT_SETTINGS, type ExtensionSettings, type PortLike } from "../src/types.ts";
 
 type ApiHandler = (req: {
@@ -234,6 +234,7 @@ describe("ZincTransport 3-tier waterfall", () => {
 		const addUrlCall = requests.find((r) => r.url.endsWith("/api/add/url"));
 		expect(addUrlCall?.body).toEqual({
 			url: "https://journal.example/paper",
+			title: "Fallback Title",
 			html: "<html><head><title>Paper</title></head></html>",
 			collectionKey: "COL1",
 			tags: ["surgery", "review"],
@@ -413,6 +414,7 @@ describe("ZincTransport 3-tier waterfall", () => {
 			ok: true,
 			key: "FALLBACK1",
 			title: "Saved via saveItems",
+			itemType: "webpage",
 			mode: "browser",
 		});
 		transport.dispose();
@@ -535,8 +537,7 @@ describe("ZincTransport 3-tier waterfall", () => {
 		expect(saved).toEqual({ ok: true, key: "K1", title: "Saved", duplicate: undefined, mode: "desktop" });
 		expect(seenBodies["/api/add/url"]).toEqual({
 			url: "https://example.org/canonical",
-			html: undefined,
-			collectionKey: undefined,
+			title: "Paper",
 			tags: ["a", "b"],
 			enrich: true,
 		});
@@ -618,5 +619,63 @@ describe("ZincTransport 3-tier waterfall", () => {
 			error: "DOI not found; Crossref timeout",
 			mode: "desktop",
 		});
+	});
+
+	test("extractFallbackItemFromHtml parses Lancet citation_*, BBC JSON-LD, and Wikipedia HTML", () => {
+		const lancet = extractFallbackItemFromHtml(
+			{
+				url: "https://www.thelancet.com/journals/lancet/article/PIIS0140-6736(26)00123-4/fulltext",
+				title: "Global health - The Lancet",
+				isPdf: false,
+				html: `<html><head>
+					<meta name="citation_title" content="Global health outcomes in 2026">
+					<meta name="citation_author" content="Smith, Alice">
+					<meta name="citation_journal_title" content="The Lancet">
+					<meta name="citation_publication_date" content="2026/05/10">
+					<meta name="citation_doi" content="10.1016/S0140-6736(26)00123-4">
+					<meta name="citation_volume" content="407">
+					<meta name="citation_firstpage" content="1200">
+					<meta name="citation_lastpage" content="1212">
+				</head></html>`,
+			},
+			["medicine"],
+		);
+		expect(lancet.itemType).toBe("journalArticle");
+		expect(lancet.title).toBe("Global health outcomes in 2026");
+		expect(lancet.publicationTitle).toBe("The Lancet");
+		expect(lancet.DOI).toBe("10.1016/S0140-6736(26)00123-4");
+		expect(lancet.pages).toBe("1200-1212");
+
+		const bbc = extractFallbackItemFromHtml(
+			{
+				url: "https://www.bbc.co.uk/news/articles/c1234567890o",
+				title: "Battery breakthrough - BBC News",
+				isPdf: false,
+				html: `<html><head><script type="application/ld+json">{
+					"@type": "NewsArticle",
+					"headline": "Breakthrough in battery storage",
+					"author": [{"@type": "Person", "name": "Jane Reporter"}],
+					"datePublished": "2026-11-15T09:30:00Z",
+					"publisher": {"@type": "Organization", "name": "BBC News"}
+				}</script></head></html>`,
+			},
+			[],
+		);
+		expect(bbc.itemType).toBe("newspaperArticle");
+		expect(bbc.title).toBe("Breakthrough in battery storage");
+		expect(bbc.publicationTitle).toBe("BBC News");
+
+		const wiki = extractFallbackItemFromHtml(
+			{
+				url: "https://en.wikipedia.org/wiki/Mitochondrion",
+				title: "Mitochondrion - Wikipedia",
+				isPdf: false,
+				html: `<html><head><meta property="og:title" content="Mitochondrion"></head></html>`,
+			},
+			[],
+		);
+		expect(wiki.itemType).toBe("encyclopediaArticle");
+		expect(wiki.title).toBe("Mitochondrion");
+		expect(wiki.encyclopediaTitle).toBe("Wikipedia");
 	});
 });

@@ -159,6 +159,9 @@ pub struct AddByUrlRequest {
     pub url: Option<String>,
     #[serde(default)]
     pub html: Option<String>,
+    /// Optional fallback title used when HTML has no `<title>` or metadata title.
+    #[serde(default)]
+    pub title: Option<String>,
     #[serde(default)]
     pub collection_key: Option<String>,
     #[serde(default)]
@@ -167,6 +170,12 @@ pub struct AddByUrlRequest {
     pub enrich: Option<bool>,
     #[serde(default)]
     pub library_id: Option<i64>,
+    /// Optional user tags to attach directly to the created item.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Optional PDF URL detected by the browser extension.
+    #[serde(default)]
+    pub pdf_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -184,6 +193,9 @@ pub struct AddByUrlResult {
     pub sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enriched_via: Option<IdKind>,
+    /// Set to `true` when explicit request `tags` were persisted on the created item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags_applied: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1594,7 +1606,14 @@ pub fn add_by_url(
         .get("pdf_url")
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .or_else(|| resolved.extracted.pdf_url.clone());
+        .or_else(|| resolved.extracted.pdf_url.clone())
+        .or_else(|| {
+            req.pdf_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
 
     let known = load_known(db, lib)?;
     if let Some(existing_key) = find_existing(&known, &resolved.item) {
@@ -1605,11 +1624,27 @@ pub fn add_by_url(
             alternate_links: resolved.extracted.alternate_links,
             sources: resolved.extracted.sources,
             enriched_via: resolved.enriched_via,
+            tags_applied: None,
         });
     }
 
     let mut data = resolved.item;
     data.remove("pdf_url");
+    let has_title = data
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_title {
+        if let Some(fallback_title) = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            data.insert("title".into(), Value::String(fallback_title.to_owned()));
+        }
+    }
     if let Some(ck) = collection_key {
         data.insert(
             "collections".into(),
@@ -1618,6 +1653,34 @@ pub fn add_by_url(
     }
     if req.auto_tag == Some(false) {
         data.remove("tags");
+    }
+    let mut tags_applied = None;
+    let user_tags: Vec<&str> = req
+        .tags
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !user_tags.is_empty() {
+        let mut merged = match data.remove("tags") {
+            Some(Value::Array(arr)) => arr,
+            _ => Vec::new(),
+        };
+        let mut seen: std::collections::HashSet<String> = merged
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .or_else(|| v.get("tag").and_then(Value::as_str))
+                    .map(|s| s.trim().to_ascii_lowercase())
+            })
+            .collect();
+        for tag in user_tags {
+            if seen.insert(tag.to_ascii_lowercase()) {
+                merged.push(serde_json::json!({ "tag": tag, "type": 0 }));
+            }
+        }
+        data.insert("tags".into(), Value::Array(merged));
+        tags_applied = Some(true);
     }
 
     let detail = create_item(db, &data, Some(lib), CreateItemOptions::default())?;
@@ -1636,6 +1699,7 @@ pub fn add_by_url(
         alternate_links: resolved.extracted.alternate_links,
         sources: resolved.extracted.sources,
         enriched_via: resolved.enriched_via,
+        tags_applied,
     })
 }
 
