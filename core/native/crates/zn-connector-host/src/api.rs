@@ -240,6 +240,7 @@ pub const ROUTES: &[Rule] = &[
     r(POST, "maintenance/tags/delete-automatic"),
     r(POST, "maintenance/rename-files"),
     // adding
+    r(POST, "add/url"),
     r(POST, "add/identifier"),
     r(POST, "add/link"),
     r(POST, "add/create-parent"),
