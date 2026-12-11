@@ -341,6 +341,7 @@ pub struct WebExtractorsStatus {
     pub sync_busy: bool,
     pub last_sync_error: Option<String>,
     pub prefer_site_translators: bool,
+    pub auto_download_zotero_translators: bool,
     pub wasm_extractors: Vec<zn_wasm_runtime::WebExtractorRegistration>,
 }
 
@@ -952,6 +953,11 @@ pub struct PersistedPrefs {
     /// dedicated WASM web-extractor plugins and falling back to built-in Rust extraction).
     #[serde(default)]
     pub prefer_site_translators: bool,
+    /// Opt-in automatic on-demand download of upstream Zotero translators (AGPL-3.0, unbundled)
+    /// when a saved webpage yields sparse metadata. Off by default; nothing is downloaded without
+    /// explicit opt-in.
+    #[serde(default)]
+    pub auto_download_zotero_translators: bool,
     #[serde(default)]
     pub openurl_resolver: String,
     #[serde(default)]
@@ -1036,6 +1042,7 @@ impl Default for PersistedPrefs {
             auto_attach_pdfs: true,
             auto_tag: true,
             prefer_site_translators: false,
+            auto_download_zotero_translators: false,
             openurl_resolver: String::new(),
             fulltext_settings: None,
             item_menu_order: Vec::new(),

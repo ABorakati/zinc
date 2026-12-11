@@ -657,12 +657,35 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
     }
 }
 
+/// Snapshot of Desktop's optional Zotero translators state, served by
+/// `GET /api/translators/status` without creating a dependency from `zn-services`
+/// on `zn-wasm-runtime`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslatorStatusSnapshot {
+    pub installed: bool,
+    pub translator_count: usize,
+    pub web_translator_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translator_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<String>,
+    pub sync_busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_error: Option<String>,
+    pub auto_download_enabled: bool,
+    pub prefer_site_translators: bool,
+}
+
 /// Thread-safe UI selection, reveal, plugin MCP bridge and citation engine state shared between
 /// GPUI, the `23119` connector server, and the `23120` API server.
 pub struct UiSelectionState {
     inner: Mutex<UiSelectionSnapshot>,
     connector_state: ConnectorState,
     plugin_mcp_bridge: Mutex<Option<Arc<dyn PluginMcpBridge>>>,
+    translator_status: Mutex<TranslatorStatusSnapshot>,
     /// Better BibTeX selection, style and clipboard hints from the window.
     pub(crate) bbt_hints: Mutex<crate::bbt_service::BbtUiHints>,
     /// Whether Zotero 10 Local API endpoints (`/api/users/...`, `/api/groups/...`) are enabled.
@@ -673,6 +696,11 @@ pub struct UiSelectionState {
     handoff_requested: AtomicBool,
     /// Set by `POST /api/internal/open-cite-picker` when `zinc-gpui --cite-picker` wakes a running GUI app.
     open_cite_picker_requested: AtomicBool,
+    /// Set by `POST /api/translators/sync` when the browser extension or local client requests
+    /// an optional Zotero translator sync on Desktop.
+    translator_sync_requested: AtomicBool,
+    /// Set by `POST /api/add/url` when a saved URL falls back to sparse generic `webpage` metadata.
+    sparse_webpage_saved: AtomicBool,
     /// One citation engine for both servers, normally the app's own (see
     /// [`Self::set_cite_runtime`]), so a single citeproc worker is started and kept warm.
     #[cfg(not(target_arch = "wasm32"))]
@@ -691,6 +719,7 @@ impl std::fmt::Debug for UiSelectionState {
                     .map(|g| g.is_some())
                     .unwrap_or(false),
             )
+            .field("translator_status", &self.translator_status())
             .field("zotero_local_api_enabled", &self.zotero_local_api_enabled())
             .field("is_daemon", &self.is_daemon())
             .field("handoff_requested", &self.handoff_requested())
@@ -704,11 +733,14 @@ impl Default for UiSelectionState {
             inner: Mutex::new(UiSelectionSnapshot::default()),
             connector_state: ConnectorState::default(),
             plugin_mcp_bridge: Mutex::new(None),
+            translator_status: Mutex::new(TranslatorStatusSnapshot::default()),
             bbt_hints: Mutex::new(crate::bbt_service::BbtUiHints::default()),
             zotero_local_api_enabled: AtomicBool::new(true),
             is_daemon: AtomicBool::new(false),
             handoff_requested: AtomicBool::new(false),
             open_cite_picker_requested: AtomicBool::new(false),
+            translator_sync_requested: AtomicBool::new(false),
+            sparse_webpage_saved: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             cite_runtime: std::sync::OnceLock::new(),
         }
@@ -923,6 +955,44 @@ impl UiSelectionState {
     /// Consume a pending request to open the Universal floating citation picker.
     pub fn take_open_cite_picker_requested(&self) -> bool {
         self.open_cite_picker_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// Update the live optional Zotero translators status snapshot served by
+    /// `GET /api/translators/status`.
+    pub fn set_translator_status(&self, status: TranslatorStatusSnapshot) {
+        let mut guard = self
+            .translator_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = status;
+    }
+
+    /// Current snapshot of Desktop's optional Zotero translators status.
+    pub fn translator_status(&self) -> TranslatorStatusSnapshot {
+        self.translator_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Record a `POST /api/translators/sync` request from a local client or browser extension.
+    pub fn request_translator_sync(&self) {
+        self.translator_sync_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Consume a pending `POST /api/translators/sync` request.
+    pub fn take_translator_sync_requested(&self) -> bool {
+        self.translator_sync_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// Record that `POST /api/add/url` saved a sparse generic `webpage` item.
+    pub fn notify_sparse_webpage_saved(&self) {
+        self.sparse_webpage_saved.store(true, Ordering::SeqCst);
+    }
+
+    /// Consume a pending sparse-webpage notification from `POST /api/add/url`.
+    pub fn take_sparse_webpage_saved(&self) -> bool {
+        self.sparse_webpage_saved.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -1180,6 +1250,26 @@ impl ConnectorServerHandle {
         self.ui_selection.set_plugin_mcp_bridge(bridge);
     }
 
+    /// Update the live optional Zotero translators status served by `GET /api/translators/status`.
+    pub fn set_translator_status(&self, status: TranslatorStatusSnapshot) {
+        self.ui_selection.set_translator_status(status);
+    }
+
+    /// Current optional Zotero translators status snapshot.
+    pub fn translator_status(&self) -> TranslatorStatusSnapshot {
+        self.ui_selection.translator_status()
+    }
+
+    /// Consume a pending `POST /api/translators/sync` request.
+    pub fn take_translator_sync_requested(&self) -> bool {
+        self.ui_selection.take_translator_sync_requested()
+    }
+
+    /// Consume a pending sparse-webpage save signal from `POST /api/add/url`.
+    pub fn take_sparse_webpage_saved(&self) -> bool {
+        self.ui_selection.take_sparse_webpage_saved()
+    }
+
     /// True while the background thread has not been stopped.
     pub fn is_running(&self) -> bool {
         !self.stop.load(Ordering::Relaxed) && self.thread.is_some()
@@ -1278,6 +1368,22 @@ impl ConnectorServerHandle {
         self.ui_selection.set_plugin_mcp_bridge(bridge);
     }
 
+    pub fn set_translator_status(&self, status: TranslatorStatusSnapshot) {
+        self.ui_selection.set_translator_status(status);
+    }
+
+    pub fn translator_status(&self) -> TranslatorStatusSnapshot {
+        self.ui_selection.translator_status()
+    }
+
+    pub fn take_translator_sync_requested(&self) -> bool {
+        self.ui_selection.take_translator_sync_requested()
+    }
+
+    pub fn take_sparse_webpage_saved(&self) -> bool {
+        self.ui_selection.take_sparse_webpage_saved()
+    }
+
     pub fn is_running(&self) -> bool {
         false
     }
@@ -1320,6 +1426,27 @@ impl crate::ServicesManager {
     /// Returns the currently registered [`PluginMcpBridge`], if any.
     pub fn plugin_mcp_bridge(&self) -> Option<Arc<dyn PluginMcpBridge>> {
         self.ui_selection.plugin_mcp_bridge()
+    }
+
+    /// Updates Desktop's live optional Zotero translators status snapshot exposed via
+    /// `GET /api/translators/status`.
+    pub fn set_translator_status(&self, status: TranslatorStatusSnapshot) {
+        self.ui_selection.set_translator_status(status);
+    }
+
+    /// Returns Desktop's current optional Zotero translators status snapshot.
+    pub fn translator_status(&self) -> TranslatorStatusSnapshot {
+        self.ui_selection.translator_status()
+    }
+
+    /// Consumes a pending `POST /api/translators/sync` request from a local client.
+    pub fn take_translator_sync_requested(&self) -> bool {
+        self.ui_selection.take_translator_sync_requested()
+    }
+
+    /// Consumes a pending sparse-webpage save signal from `POST /api/add/url`.
+    pub fn take_sparse_webpage_saved(&self) -> bool {
+        self.ui_selection.take_sparse_webpage_saved()
     }
 }
 
@@ -1592,6 +1719,43 @@ fn route_request(
         return json_resp(405, &json!({ "error": "method not allowed" }));
     }
 
+    // 2a2. Optional Zotero translators status & on-demand sync endpoints for the browser extension.
+    if path == "/api/translators/status" {
+        if method == "GET" {
+            let status = ui_selection.translator_status();
+            return json_resp(200, &status);
+        }
+        return json_resp(405, &json!({ "error": "method not allowed" }));
+    }
+    if path == "/api/translators/sync" {
+        if method == "POST" {
+            if ui_selection.is_daemon() {
+                return json_resp(
+                    409,
+                    &json!({
+                        "accepted": false,
+                        "error": "translator sync requires the desktop app",
+                        "role": "daemon",
+                    }),
+                );
+            }
+            let status = ui_selection.translator_status();
+            let already_syncing = status.sync_busy;
+            if !already_syncing {
+                ui_selection.request_translator_sync();
+            }
+            return json_resp(
+                202,
+                &json!({
+                    "accepted": true,
+                    "alreadySyncing": already_syncing,
+                    "status": status,
+                }),
+            );
+        }
+        return json_resp(405, &json!({ "error": "method not allowed" }));
+    }
+
     // 2b. Old local-API contract: Word / Office.js integration, cite, files, changes, sync and
     // the write routes (`api_routes.rs`). Answers `None` for paths it does not own.
     {
@@ -1615,6 +1779,9 @@ fn route_request(
                     && let Some(data) = item.get("data")
                     && let Some(key) = data.get("key").and_then(Value::as_str)
                 {
+                    if path == "/api/add/url" && is_sparse_webpage_json(data) {
+                        ui_selection.notify_sparse_webpage_saved();
+                    }
                     keys.push(key.to_owned());
                     titles.push(
                         data.get("title")
@@ -1853,6 +2020,44 @@ fn route_request(
     }
 
     json_resp(404, &json!({ "error": "not found", "path": path }))
+}
+
+fn is_sparse_webpage_json(data: &Value) -> bool {
+    let Some(obj) = data.as_object() else {
+        return false;
+    };
+    let item_type = obj
+        .get("itemType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("webpage");
+    if item_type != "webpage" {
+        return false;
+    }
+    let has_creators = obj
+        .get("creators")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|c| {
+                c.as_object().is_some_and(|m| {
+                    ["lastName", "firstName", "name"].iter().any(|k| {
+                        m.get(*k)
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    })
+                })
+            })
+        });
+    if has_creators {
+        return false;
+    }
+    let has_field = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    !(has_field("DOI") || has_field("ISBN") || has_field("ISSN") || has_field("date"))
 }
 
 fn handle_cite_styles(req: &ApiRequest) -> ApiResponse {
@@ -5405,6 +5610,168 @@ mod reader_tests {
                 .any(|ev| matches!(ev, ConnectorEvent::ItemsSaved { keys, .. } if !keys.is_empty())),
             "expected ItemsSaved event after POST /api/add/url, got: {events:?}"
         );
+
+        server.stop();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{db_path_str}{suffix}"));
+        }
+    }
+
+    #[test]
+    fn translators_status_and_sync_endpoints_roundtrip() {
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: None,
+        })
+        .expect("start connector server");
+        let base = server.base_url();
+
+        // 1. Default status reports not installed & autoDownloadEnabled=false.
+        let mut resp = ureq::get(&format!("{base}/api/translators/status"))
+            .call()
+            .expect("GET /api/translators/status");
+        assert_eq!(resp.status().as_u16(), 200);
+        let initial: Value =
+            serde_json::from_str(&resp.body_mut().read_to_string().expect("body")).expect("json");
+        assert_eq!(initial["installed"], false);
+        assert_eq!(initial["translatorCount"], 0);
+        assert_eq!(initial["autoDownloadEnabled"], false);
+        assert_eq!(initial["syncBusy"], false);
+
+        // 2. Updating TranslatorStatusSnapshot is immediately visible over HTTP.
+        server.set_translator_status(TranslatorStatusSnapshot {
+            installed: true,
+            translator_count: 753,
+            web_translator_count: 705,
+            translator_dir: Some("/tmp/translators".into()),
+            commit: Some("abcdef1234567".into()),
+            fetched_at: Some("2026-12-11T00:00:00Z".into()),
+            sync_busy: false,
+            last_sync_error: None,
+            auto_download_enabled: true,
+            prefer_site_translators: true,
+        });
+        let mut resp2 = ureq::get(&format!("{base}/api/translators/status"))
+            .call()
+            .expect("GET /api/translators/status updated");
+        assert_eq!(resp2.status().as_u16(), 200);
+        let updated: Value =
+            serde_json::from_str(&resp2.body_mut().read_to_string().expect("body")).expect("json");
+        assert_eq!(updated["installed"], true);
+        assert_eq!(updated["translatorCount"], 753);
+        assert_eq!(updated["webTranslatorCount"], 705);
+        assert_eq!(updated["autoDownloadEnabled"], true);
+        assert_eq!(updated["preferSiteTranslators"], true);
+
+        // 3. POST /api/translators/sync queues a sync request on the desktop app.
+        assert!(!server.take_translator_sync_requested());
+        let mut sync_resp = ureq::post(&format!("{base}/api/translators/sync"))
+            .header("Content-Type", "application/json")
+            .send("{}")
+            .expect("POST /api/translators/sync");
+        assert_eq!(sync_resp.status().as_u16(), 202);
+        let sync_body: Value = serde_json::from_str(
+            &sync_resp.body_mut().read_to_string().expect("body"),
+        )
+        .expect("json");
+        assert_eq!(sync_body["accepted"], true);
+        assert_eq!(sync_body["alreadySyncing"], false);
+        assert!(server.take_translator_sync_requested());
+        assert!(!server.take_translator_sync_requested());
+
+        // 4. When already syncing, POST /api/translators/sync reports alreadySyncing=true without re-queueing.
+        server.set_translator_status(TranslatorStatusSnapshot {
+            sync_busy: true,
+            ..Default::default()
+        });
+        let mut busy_resp = ureq::post(&format!("{base}/api/translators/sync"))
+            .header("Content-Type", "application/json")
+            .send("{}")
+            .expect("POST /api/translators/sync while busy");
+        assert_eq!(busy_resp.status().as_u16(), 202);
+        let busy_body: Value = serde_json::from_str(
+            &busy_resp.body_mut().read_to_string().expect("body"),
+        )
+        .expect("json");
+        assert_eq!(busy_body["alreadySyncing"], true);
+        assert!(!server.take_translator_sync_requested());
+
+        // 5. Daemon role refuses sync with 409.
+        server.ui_selection().set_is_daemon(true);
+        let daemon_resp = ureq::post(&format!("{base}/api/translators/sync"))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("Content-Type", "application/json")
+            .send("{}")
+            .expect("POST /api/translators/sync on daemon");
+        assert_eq!(daemon_resp.status().as_u16(), 409);
+
+        server.stop();
+    }
+
+    #[test]
+    fn desktop_http_add_url_flags_sparse_webpage_only_for_bare_pages() {
+        let db_file = std::env::temp_dir().join(format!(
+            "zn-desktop-http-sparse-url-{}.sqlite",
+            std::process::id()
+        ));
+        let db_path_str = db_file.to_string_lossy().into_owned();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{db_path_str}{suffix}"));
+        }
+        {
+            let _ = RusqliteBackend::open_library(&db_path_str).expect("init sqlite");
+        }
+
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: Some(db_path_str.clone()),
+        })
+        .expect("start connector server");
+        let base = server.base_url();
+
+        // 1. Rich scholarly article must NOT trigger sparse_webpage_saved.
+        let rich = json!({
+            "url": "https://www.thelancet.com/journals/lancet/article/PIIS0140-6736(26)00999-1/fulltext",
+            "html": r#"<!DOCTYPE html><html><head>
+                <meta name="citation_title" content="Rich Lancet Article">
+                <meta name="citation_author" content="Patel, Priya">
+                <meta name="citation_journal_title" content="The Lancet">
+                <meta name="citation_publication_date" content="2026/04/01">
+            </head><body></body></html>"#,
+            "enrich": false
+        });
+        let rich_resp = ureq::post(&format!("{base}/api/add/url"))
+            .header("Content-Type", "application/json")
+            .send(rich.to_string())
+            .expect("POST rich /api/add/url");
+        assert_eq!(rich_resp.status().as_u16(), 201);
+        assert!(
+            !server.take_sparse_webpage_saved(),
+            "rich journalArticle must not set sparse_webpage_saved"
+        );
+
+        // 2. Bare webpage with only <title> MUST trigger sparse_webpage_saved.
+        let bare = json!({
+            "url": "https://bespoke.example.org/entry/42",
+            "html": r#"<!DOCTYPE html><html><head><title>Bespoke Entry 42</title></head><body><p>Minimal</p></body></html>"#,
+            "enrich": false
+        });
+        let bare_resp = ureq::post(&format!("{base}/api/add/url"))
+            .header("Content-Type", "application/json")
+            .send(bare.to_string())
+            .expect("POST bare /api/add/url");
+        assert_eq!(bare_resp.status().as_u16(), 201);
+        assert!(
+            server.take_sparse_webpage_saved(),
+            "bare webpage without creators/date/identifiers must set sparse_webpage_saved"
+        );
+        assert!(!server.take_sparse_webpage_saved());
 
         server.stop();
         for suffix in ["", "-wal", "-shm"] {

@@ -197,6 +197,46 @@ fn send_public_http_request(
     Err(CoreError::Io("Too many HTTP redirects".to_owned()))
 }
 
+/// Returns `true` when a saved item fell back to sparse generic `webpage` metadata
+/// (`itemType == "webpage"` with no creators, no publication date, and no DOI/ISBN/ISSN).
+///
+/// Rich articles (e.g. Lancet `journalArticle`, BBC `newspaperArticle`, Wikipedia
+/// `encyclopediaArticle`, or authored/dated webpages) return `false`.
+pub(crate) fn is_sparse_webpage_item(item: &ItemData) -> bool {
+    let item_type = item
+        .get("itemType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("webpage");
+    if item_type != "webpage" {
+        return false;
+    }
+    let has_creators = item
+        .get("creators")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|c| {
+                c.as_object().is_some_and(|obj| {
+                    ["lastName", "firstName", "name"].iter().any(|k| {
+                        obj.get(*k)
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    })
+                })
+            })
+        });
+    if has_creators {
+        return false;
+    }
+    let has_field = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    !(has_field("DOI") || has_field("ISBN") || has_field("ISSN") || has_field("date"))
+}
+
 /// Primary title string for an item, honoring Zotero's `baseField = "title"` mappings
 /// (`caseName` for `case`, `nameOfAct` for `statute`, `subject` for `email`).
 fn item_title_str(item: &ItemData) -> Option<&str> {
@@ -802,7 +842,9 @@ impl AppState {
             let mut run = AddItemsRun::default();
             let mut not_saved = Vec::new();
             let mut added = Vec::new();
+            let mut saved_sparse_webpage = false;
             for (index, identifier) in identifiers.into_iter().enumerate() {
+                let is_web_page = matches!(identifier, Identifier::WebPage(_));
                 let (identifier, result, next_resolver) = cx
                     .background_executor()
                     .spawn(async move {
@@ -826,6 +868,8 @@ impl AppState {
                                     &mut run,
                                 );
                                 for mut item in items {
+                                    let sparse_webpage =
+                                        is_web_page && is_sparse_webpage_item(&item);
                                     let info = run.begin_item(&mut item);
                                     match st.save_identifier_item(
                                         item,
@@ -833,6 +877,9 @@ impl AppState {
                                         collection.as_deref(),
                                     ) {
                                         Ok(key) => {
+                                            if sparse_webpage {
+                                                saved_sparse_webpage = true;
+                                            }
                                             run.item_saved(&key, info);
                                             added.push(key);
                                         }
@@ -900,6 +947,9 @@ impl AppState {
                     st.toast(title, (!details.is_empty()).then_some(details), kind, cx);
                 }
                 st.finish_add_items(run, cx);
+                if saved_sparse_webpage {
+                    st.handle_sparse_webpage_saved(cx);
+                }
             });
         })
         .detach();
@@ -1688,5 +1738,111 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_webpage_detector_distinguishes_rich_articles_from_bare_webpages() {
+        let to_item = |v: Value| match v {
+            Value::Object(map) => map,
+            _ => panic!("expected JSON object"),
+        };
+
+        // 1. Lancet scholarly article extracted from Highwire meta tags -> NOT sparse.
+        let lancet = extract_html_metadata(
+            r#"<!doctype html><html><head>
+                <meta name="citation_title" content="Global burden of liver disease">
+                <meta name="citation_author" content="Smith, Jane">
+                <meta name="citation_journal_title" content="The Lancet">
+                <meta name="citation_publication_date" content="2026/01/15">
+                <meta name="citation_doi" content="10.1016/S0140-6736(26)00001-0">
+            </head><body></body></html>"#,
+            "https://www.thelancet.com/journals/lancet/article/PIIS0140-6736(26)00001-0/fulltext",
+        );
+        assert!(
+            !is_sparse_webpage_item(&lancet.item),
+            "Lancet journalArticle must not be flagged as sparse: {:?}",
+            lancet.item
+        );
+
+        // 2. BBC news article with NewsArticle JSON-LD -> NOT sparse.
+        let bbc = extract_html_metadata(
+            r#"<!doctype html><html><head>
+                <title>UK health policy update - BBC News</title>
+                <script type="application/ld+json">{
+                    "@context": "https://schema.org",
+                    "@type": "NewsArticle",
+                    "headline": "UK health policy update",
+                    "author": {"@type": "Person", "name": "Fergus Walsh"},
+                    "datePublished": "2026-03-10",
+                    "publisher": {"@type": "Organization", "name": "BBC News"}
+                }</script>
+            </head><body></body></html>"#,
+            "https://www.bbc.co.uk/news/articles/c1234567890o",
+        );
+        assert!(
+            !is_sparse_webpage_item(&bbc.item),
+            "BBC news article must not be flagged as sparse: {:?}",
+            bbc.item
+        );
+
+        // 3. Wikipedia encyclopedia article -> NOT sparse.
+        let wikipedia = to_item(json!({
+            "itemType": "encyclopediaArticle",
+            "title": "Hepatocellular carcinoma",
+            "encyclopediaTitle": "Wikipedia",
+            "url": "https://en.wikipedia.org/wiki/Hepatocellular_carcinoma"
+        }));
+        assert!(
+            !is_sparse_webpage_item(&wikipedia),
+            "Wikipedia encyclopediaArticle must not be flagged as sparse"
+        );
+
+        // 4. Authored or dated webpage -> NOT sparse.
+        let authored_webpage = to_item(json!({
+            "itemType": "webpage",
+            "title": "Engineering Deep Dive",
+            "creators": [{"creatorType": "author", "firstName": "Ada", "lastName": "Lovelace"}],
+            "url": "https://blog.example.org/post"
+        }));
+        assert!(!is_sparse_webpage_item(&authored_webpage));
+
+        let dated_webpage = to_item(json!({
+            "itemType": "webpage",
+            "title": "Release Notes",
+            "date": "2026-06-01",
+            "url": "https://blog.example.org/releases"
+        }));
+        assert!(!is_sparse_webpage_item(&dated_webpage));
+
+        let doi_webpage = to_item(json!({
+            "itemType": "webpage",
+            "title": "Dataset Landing Page",
+            "DOI": "10.5281/zenodo.1234567"
+        }));
+        assert!(!is_sparse_webpage_item(&doi_webpage));
+
+        // 5. Bare webpage with only <title> / og:title and no creators/date/identifiers -> SPARSE.
+        let bare = extract_html_metadata(
+            r#"<!doctype html><html><head>
+                <title>Bespoke Portal Entry 42</title>
+                <meta property="og:title" content="Bespoke Portal Entry 42">
+            </head><body><p>Minimal body</p></body></html>"#,
+            "https://portal.example.org/entry/42",
+        );
+        assert!(
+            is_sparse_webpage_item(&bare.item),
+            "bare webpage without creators/date/identifiers must be flagged as sparse: {:?}",
+            bare.item
+        );
+
+        // 6. Webpage with empty creators array and blank date -> SPARSE.
+        let empty_fields = to_item(json!({
+            "itemType": "webpage",
+            "title": "Untitled Portal Page",
+            "creators": [],
+            "date": "   ",
+            "DOI": ""
+        }));
+        assert!(is_sparse_webpage_item(&empty_fields));
     }
 }

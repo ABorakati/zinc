@@ -261,6 +261,8 @@ pub const ROUTES: &[Rule] = &[
     r(POST, "translate/export"),
     rq(GET, "translate/import-formats", &["all"]),
     rq(GET, "translate/export-formats", &["all"]),
+    r(GET, "translators/status"),
+    r(POST, "translators/sync"),
     // citations
     r(&["GET", "PUT"], "cite/settings"),
     rq(
@@ -1169,6 +1171,46 @@ pub fn dispatch_api_with_http(
 
     if path.starts_with("/api/bbt/") {
         return handle_bbt(db, req);
+    }
+
+    if path == "/api/translators/status" {
+        if method != "GET" {
+            return Err(CoreError::http(405, "method not allowed"));
+        }
+        let (translator_count, web_translator_count) = match crate::translators::dir_for(db_file) {
+            Some((dir, _)) => {
+                let entries = crate::translators::list_translators(&dir);
+                let web = entries
+                    .iter()
+                    .filter(|e| {
+                        e.meta
+                            .get("translatorType")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|t| (t & 4) != 0)
+                    })
+                    .count();
+                (entries.len(), web)
+            }
+            None => (0, 0),
+        };
+        return json_ok(
+            200,
+            &json!({
+                "installed": translator_count > 0,
+                "translatorCount": translator_count,
+                "webTranslatorCount": web_translator_count,
+                "syncBusy": false,
+                "autoDownloadEnabled": false,
+                "preferSiteTranslators": false,
+            }),
+        );
+    }
+
+    if path == "/api/translators/sync" {
+        if method != "POST" {
+            return Err(CoreError::http(405, "method not allowed"));
+        }
+        return json_ok(501, &json!({ "error": "this route requires the desktop app" }));
     }
 
     if path.starts_with("/api/translate/") || path.starts_with("/api/cite/") {
@@ -2814,5 +2856,28 @@ mod tests {
         );
         assert_eq!(bbt_st, 200);
         assert_eq!(bbt_j["ok"], true);
+
+        // Translators status (200) and sync (501 desktop-only) in native host
+        let (tr_st, tr_j, _, _) = call_api(&db, "GET", "/api/translators/status", None, None);
+        assert_eq!(tr_st, 200);
+        assert!(tr_j.get("installed").and_then(Value::as_bool).is_some());
+        assert_eq!(tr_j["autoDownloadEnabled"], false);
+        assert!(
+            tr_j.get("translatorDir").is_none(),
+            "native host must not leak local filesystem paths"
+        );
+
+        let (sync_st, sync_j, _, _) = call_api(
+            &db,
+            "POST",
+            "/api/translators/sync",
+            Some(b"{}"),
+            Some("application/json"),
+        );
+        assert_eq!(sync_st, 501);
+        assert!(sync_j["error"]
+            .as_str()
+            .unwrap()
+            .contains("desktop app"));
     }
 }

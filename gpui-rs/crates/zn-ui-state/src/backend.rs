@@ -347,6 +347,9 @@ pub struct AppState {
     pub auto_attach_pdfs: bool,
     pub auto_tag: bool,
     pub prefer_site_translators: bool,
+    pub auto_download_zotero_translators: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) translator_hint_shown: bool,
     pub translator_sync_busy: bool,
     pub translator_sync_error: Option<String>,
     pub openurl_resolver: String,
@@ -895,6 +898,8 @@ impl AppState {
             auto_attach_pdfs: prefs.auto_attach_pdfs,
             auto_tag: prefs.auto_tag,
             prefer_site_translators: prefs.prefer_site_translators,
+            auto_download_zotero_translators: prefs.auto_download_zotero_translators,
+            translator_hint_shown: false,
             translator_sync_busy: false,
             translator_sync_error: None,
             openurl_resolver: prefs.openurl_resolver,
@@ -1001,6 +1006,7 @@ impl AppState {
                 state.load_selected_detail_sync();
             }
             state.sync_services_selection();
+            state.sync_translator_status_bridge();
             state.spawn_background_services();
             state.spawn_background_hydration();
         } else {
@@ -1012,6 +1018,7 @@ impl AppState {
                 state.load_selected_detail_sync();
             }
             state.sync_services_selection();
+            state.sync_translator_status_bridge();
             state.sync_watched_folders_service();
         }
         #[cfg(target_arch = "wasm32")]
@@ -1138,6 +1145,7 @@ impl AppState {
                 auto_attach_pdfs: self.auto_attach_pdfs,
                 auto_tag: self.auto_tag,
                 prefer_site_translators: self.prefer_site_translators,
+                auto_download_zotero_translators: self.auto_download_zotero_translators,
                 openurl_resolver: self.openurl_resolver.clone(),
                 fulltext_settings: Some(self.fulltext_settings.clone()),
                 item_menu_order: self.item_menu.to_prefs().0,
@@ -1398,8 +1406,30 @@ impl AppState {
             sync_busy: self.translator_sync_busy,
             last_sync_error: self.translator_sync_error.clone(),
             prefer_site_translators: self.prefer_site_translators,
+            auto_download_zotero_translators: self.auto_download_zotero_translators,
             wasm_extractors,
         }
+    }
+
+    /// Push the current optional Zotero translators snapshot into the local HTTP server so
+    /// `GET /api/translators/status` reflects live Desktop state without coupling `zn-services`
+    /// to `zn-wasm-runtime`.
+    pub(crate) fn sync_translator_status_bridge(&self) {
+        let st = self.web_extractors_status();
+        self.services.set_translator_status(
+            zn_services::connector_server::TranslatorStatusSnapshot {
+                installed: st.translator_count > 0,
+                translator_count: st.translator_count,
+                web_translator_count: st.web_translator_count,
+                translator_dir: st.translator_dir,
+                commit: st.translator_commit,
+                fetched_at: st.translator_fetched_at,
+                sync_busy: st.sync_busy,
+                last_sync_error: st.last_sync_error,
+                auto_download_enabled: st.auto_download_zotero_translators,
+                prefer_site_translators: st.prefer_site_translators,
+            },
+        );
     }
 
     /// Toggle whether optional installed Zotero site translators run before Zinc's built-in Rust
@@ -1410,7 +1440,63 @@ impl AppState {
         }
         self.prefer_site_translators = prefer;
         self.save_prefs_now();
+        self.sync_translator_status_bridge();
         cx.notify();
+    }
+
+    /// Toggle opt-in automatic on-demand download of upstream Zotero translators (AGPL-3.0).
+    /// Persists immediately via `save_prefs_now()`. When toggled ON with zero installed
+    /// translators and no sync in progress, triggers an immediate background sync.
+    pub fn set_auto_download_zotero_translators(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.auto_download_zotero_translators == enabled {
+            return;
+        }
+        self.auto_download_zotero_translators = enabled;
+        self.save_prefs_now();
+        self.sync_translator_status_bridge();
+        if enabled && self.translators.count() == 0 && !self.translator_sync_busy {
+            self.sync_optional_zotero_translators(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Triggered after a saved web URL falls back to sparse generic `webpage` metadata.
+    ///
+    /// When no Zotero translators are installed yet:
+    /// - If `auto_download_zotero_translators` is opted in (`true`) and no sync is running,
+    ///   starts a background translator download and shows an info toast.
+    /// - Otherwise, shows a single non-intrusive session hint toast pointing to Settings > Plugins.
+    pub(crate) fn handle_sparse_webpage_saved(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.translators.count() > 0 {
+                return;
+            }
+            if self.auto_download_zotero_translators {
+                if !self.translator_sync_busy {
+                    self.toast(
+                        "Downloading optional Zotero translators…",
+                        None,
+                        ToastKind::Info,
+                        cx,
+                    );
+                    self.sync_optional_zotero_translators(cx);
+                }
+            } else if !self.translator_hint_shown {
+                self.translator_hint_shown = true;
+                self.toast(
+                    "Saved as basic webpage — enable optional Zotero translators in Settings > Plugins for richer metadata on sites like this",
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cx;
+        }
     }
 
     /// Download or refresh optional upstream Zotero translators (`zotero/translators`, AGPL-3.0)
@@ -1423,6 +1509,7 @@ impl AppState {
             }
             self.translator_sync_busy = true;
             self.translator_sync_error = None;
+            self.sync_translator_status_bridge();
             cx.notify();
 
             let base_dir = zn_wasm_runtime::default_user_translators_base_dir();
@@ -1476,6 +1563,7 @@ impl AppState {
                             );
                         }
                     }
+                    st.sync_translator_status_bridge();
                     cx.notify();
                 });
             })
@@ -1506,6 +1594,7 @@ impl AppState {
                     self.translators = TranslatorCatalog::discover_background();
                     self.service_status.translator_count = self.translators.count();
                     self.translator_sync_error = None;
+                    self.sync_translator_status_bridge();
                     if removed {
                         self.toast(
                             "Removed synced Zotero translators",
@@ -2335,6 +2424,7 @@ impl AppState {
                         ))));
                 }
                 self.sync_services_selection();
+                self.sync_translator_status_bridge();
                 self.sync_watched_folders_service();
                 let _ = self.refresh_service_status();
                 self.sync_conflicts = self.services.sync_conflicts();
@@ -4283,6 +4373,7 @@ impl AppState {
     /// Refresh `self.service_status` from live `ServicesManager` handles (returns `true` if changed).
     pub fn refresh_service_status(&mut self) -> bool {
         let svc_st = self.services.status();
+        let live_translator_count = self.translators.count();
         let next = ServiceStatus {
             connector_running: svc_st.running,
             connector_port: svc_st.port.unwrap_or(0),
@@ -4293,14 +4384,18 @@ impl AppState {
             word_processor_port_state: svc_st.word_processor_port_state,
             zotero_compat: svc_st.compat_settings,
             mcp_enabled: svc_st.running,
-            translator_count: self.service_status.translator_count,
+            translator_count: live_translator_count,
             citeproc_ready: self.service_status.citeproc_ready,
             wasmtime_ready: self.service_status.wasmtime_ready,
             zotero_username: self.service_status.zotero_username.clone(),
             webdav_url: self.service_status.webdav_url.clone(),
         };
         if next != self.service_status {
+            let translators_changed = next.translator_count != self.service_status.translator_count;
             self.service_status = next;
+            if translators_changed {
+                self.sync_translator_status_bridge();
+            }
             true
         } else {
             false
@@ -4758,6 +4853,16 @@ impl AppState {
         }
         if self.services.take_open_cite_picker_requested() {
             self.open_universal_cite_picker(cx);
+            should_notify = true;
+        }
+        if self.services.take_translator_sync_requested() {
+            if !self.translator_sync_busy {
+                self.sync_optional_zotero_translators(cx);
+            }
+            should_notify = true;
+        }
+        if self.services.take_sparse_webpage_saved() {
+            self.handle_sparse_webpage_saved(cx);
             should_notify = true;
         }
         let is_local_universal_picker = matches!(
@@ -7364,5 +7469,100 @@ mod tests {
         let db_ref: &dyn SqlBackend = st.db();
         let detail = get_item_detail(db_ref, &st.items[0].key).expect("query via &dyn SqlBackend");
         assert!(detail.is_some());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn auto_download_zotero_translators_defaults_false_and_persists_across_reload() {
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        assert!(
+            !PersistedPrefs::default().auto_download_zotero_translators,
+            "auto_download_zotero_translators must default to false (strict opt-in)"
+        );
+        assert!(!WebExtractorsStatus::default().auto_download_zotero_translators);
+
+        let tmp_cfg = std::env::temp_dir().join(format!(
+            "zinc-auto-dl-prefs-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_cfg).expect("create isolated config dir");
+
+        #[cfg(target_os = "windows")]
+        let env_key = "APPDATA";
+        #[cfg(target_os = "macos")]
+        let env_key = "HOME";
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let env_key = "XDG_CONFIG_HOME";
+
+        struct EnvRestore {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+            tmp_dir: PathBuf,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                // SAFETY: serialized by `ENV_LOCK` for the duration of this test.
+                unsafe {
+                    if let Some(ref v) = self.prev {
+                        std::env::set_var(self.key, v);
+                    } else {
+                        std::env::remove_var(self.key);
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.tmp_dir);
+            }
+        }
+
+        let prev = std::env::var_os(env_key);
+        let _restore = EnvRestore {
+            key: env_key,
+            prev,
+            tmp_dir: tmp_cfg.clone(),
+        };
+        // SAFETY: serialized by `ENV_LOCK` for the duration of this test.
+        unsafe {
+            std::env::set_var(env_key, &tmp_cfg);
+        }
+
+        // 1. Fresh AppState starts with auto_download_zotero_translators == false.
+        let db_path = tmp_cfg.join("library.sqlite").to_string_lossy().into_owned();
+        let mut st = AppState::open(Some(db_path.clone()), false).expect("open fresh state");
+        assert!(!st.auto_download_zotero_translators);
+        assert!(!st.web_extractors_status().auto_download_zotero_translators);
+        assert!(!st.services.translator_status().auto_download_enabled);
+
+        // 2. Enabling & persisting via save_prefs_now survives a fresh AppState reload.
+        st.auto_download_zotero_translators = true;
+        st.save_prefs_now();
+        st.sync_translator_status_bridge();
+        assert!(st.services.translator_status().auto_download_enabled);
+        drop(st);
+
+        let mut reloaded =
+            AppState::open(Some(db_path.clone()), false).expect("reload state with opt-in enabled");
+        assert!(
+            reloaded.auto_download_zotero_translators,
+            "auto_download_zotero_translators=true must persist across AppState reload"
+        );
+        assert!(reloaded.web_extractors_status().auto_download_zotero_translators);
+        assert!(reloaded.services.translator_status().auto_download_enabled);
+
+        // 3. Disabling & persisting survives reload back to false.
+        reloaded.auto_download_zotero_translators = false;
+        reloaded.save_prefs_now();
+        drop(reloaded);
+
+        let reloaded_off =
+            AppState::open(Some(db_path), false).expect("reload state with opt-in disabled");
+        assert!(
+            !reloaded_off.auto_download_zotero_translators,
+            "auto_download_zotero_translators=false must persist across AppState reload"
+        );
     }
 }

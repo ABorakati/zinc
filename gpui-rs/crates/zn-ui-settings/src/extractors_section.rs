@@ -60,7 +60,7 @@ pub(crate) fn translator_status_presentation(
         return TranslatorStatusPresentation {
             badge_label: "Not Installed".to_owned(),
             badge_tone: BadgeTone::Muted,
-            summary_line: "Using Zinc's built-in Rust HTML metadata extractor (MIT OR Apache-2.0) and any installed WASM extractor plugins.".to_owned(),
+            summary_line: "Using Zinc's built-in Rust HTML metadata extractor (Apache-2.0) and any installed WASM extractor plugins.".to_owned(),
             primary_button_label: "Download Zotero Translators",
         };
     }
@@ -560,6 +560,59 @@ pub(crate) fn render_zotero_translators_row(
             ),
     );
 
+    // Divider + "Automatically download Zotero translators on demand (AGPL-3.0, opt-in)" toggle
+    let st_auto = state.clone();
+    let auto_download_now = status.auto_download_zotero_translators;
+    let auto_download_toggle = toggle_switch(
+        "settings-auto-download-zotero-translators",
+        auto_download_now,
+        theme,
+    )
+    .on_click(move |_ev, _window, cx| {
+        st_auto.update(cx, |s, cx| {
+            s.set_auto_download_zotero_translators(!auto_download_now, cx);
+        });
+    });
+
+    card = card.child(divider(theme)).child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(12.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Automatically download Zotero translators on demand (AGPL-3.0, opt-in)"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "When enabled, Zinc downloads upstream zotero/translators automatically if a saved webpage has sparse metadata and keeps them ready for bespoke sites. Off by default; nothing is downloaded without opt-in.",
+                            ),
+                    ),
+            )
+            .child(div().flex_none().child(auto_download_toggle)),
+    );
+
     // Divider + "Prefer installed site translators" toggle
     let st_prefer = state.clone();
     let prefer_now = status.prefer_site_translators;
@@ -623,9 +676,12 @@ mod tests {
     #[test]
     fn presentation_handles_empty_syncing_and_synced_states() {
         let empty = WebExtractorsStatus::default();
+        assert!(!empty.auto_download_zotero_translators);
         let p_empty = translator_status_presentation(&empty);
         assert_eq!(p_empty.badge_label, "Not Installed");
         assert_eq!(p_empty.badge_tone, BadgeTone::Muted);
+        assert!(p_empty.summary_line.contains("(Apache-2.0)"));
+        assert!(!p_empty.summary_line.contains("MIT OR Apache-2.0"));
         assert_eq!(p_empty.primary_button_label, "Download Zotero Translators");
 
         let syncing = WebExtractorsStatus {
