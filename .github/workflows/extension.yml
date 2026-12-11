@@ -107,6 +107,15 @@ jobs:
           ZINC_REQUIRE_WASM_CONTRACT: "1"
         run: bun test extension/test/browser_wasm_contract.test.ts
 
+      - name: Build native messaging host (zotero-next-host)
+        run: cargo build --manifest-path core/native/Cargo.toml -p zn-connector-host --locked
+
+      - name: Run Native-Host & multi-mode contract tests (ZincTransport <-> zotero-next-host)
+        env:
+          ZINC_NATIVE_HOST_BIN: core/native/target/debug/zotero-next-host
+          ZINC_REQUIRE_NATIVE_HOST_CONTRACT: "1"
+        run: bun test extension/test/native_host_contract.test.ts extension/test/e2e_modes_contract.test.ts
+
       - name: Bundle and package the extension
         id: pkg
         env:
