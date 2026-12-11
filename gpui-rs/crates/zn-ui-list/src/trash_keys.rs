@@ -11,13 +11,11 @@ use crate::ItemsPaneView;
 impl ItemsPaneView {
     pub(crate) fn delete_selected(&mut self, shift: bool, cx: &mut Context<Self>) {
         self.state.update(cx, |st, cx| {
-            let keys: Vec<String> = if !st.selected_keys.is_empty() {
-                st.selected_keys.clone()
-            } else if let Some(pk) = st.primary_selected.clone() {
-                vec![pk]
-            } else {
+            // Only items the list shows: a selection that a search or filter hid is never trashed.
+            let keys = st.delete_target_keys();
+            if keys.is_empty() {
                 return;
-            };
+            }
             // The Trash only ever deletes for good, and always asks first.
             if st.view == LibraryView::Trash {
                 st.confirm_delete_permanently(&keys, cx);

@@ -144,6 +144,7 @@ impl AppState {
     /// Put a finished query on screen. Any search still waiting or running is now outdated, so
     /// it is cancelled (its result is dropped when it arrives) and the spinner goes away.
     pub(super) fn apply_items_result(&mut self, result: ItemsQueryResult) {
+        let fulltext = matches!(result, ItemsQueryResult::Fulltext(_));
         self.boot_generation = self.boot_generation.wrapping_add(1);
         #[cfg(not(target_arch = "wasm32"))]
         self.cancel_background_hydration();
@@ -181,6 +182,7 @@ impl AppState {
                 }
             }
         }
+        self.reconcile_selection(fulltext);
     }
 
     /// The search box changed to `q`. The text is kept at once; the list follows after a pause.
@@ -297,5 +299,161 @@ impl AppState {
             None => self.reload_items_sync(),
         }
         cx.notify();
+    }
+}
+
+/// The keys the list shows: the full-text hits while those are on screen, else the items.
+fn listed_keys<'a>(
+    items: &'a [ItemSummary],
+    hits: &'a [SearchHit],
+    fulltext: bool,
+) -> HashSet<&'a str> {
+    if fulltext {
+        hits.iter().map(|hit| hit.key.as_str()).collect()
+    } else {
+        items.iter().map(|item| item.key.as_str()).collect()
+    }
+}
+
+/// Drop the selected keys that are not `listed`. A primary selection that is gone moves to the
+/// last key left (or none). Returns whether anything changed.
+fn prune_selection(
+    selected: &mut Vec<String>,
+    primary: &mut Option<String>,
+    listed: &HashSet<&str>,
+) -> bool {
+    let before = selected.len();
+    selected.retain(|key| listed.contains(key.as_str()));
+    let mut changed = selected.len() != before;
+    if primary.as_deref().is_some_and(|key| !listed.contains(key)) {
+        *primary = selected.last().cloned();
+        changed = true;
+    }
+    changed
+}
+
+/// The keys a delete may act on: the selection (or, without one, the primary item), cut down
+/// to the keys that are `listed`.
+fn delete_targets(
+    selected: &[String],
+    primary: Option<&str>,
+    listed: &HashSet<&str>,
+) -> Vec<String> {
+    let wanted: Vec<&str> = if selected.is_empty() {
+        primary.into_iter().collect()
+    } else {
+        selected.iter().map(String::as_str).collect()
+    };
+    wanted
+        .into_iter()
+        .filter(|key| listed.contains(key))
+        .map(str::to_owned)
+        .collect()
+}
+
+impl AppState {
+    /// Is the list showing full-text hits instead of items?
+    pub fn fulltext_results_shown(&self) -> bool {
+        self.qmode == QuickSearchMode::Fulltext && !self.filter_query.trim().is_empty()
+    }
+
+    /// What Delete and Shift+Delete may act on: the selected items that the list shows right
+    /// now. A selection the search, tag filter or view has hidden never reaches the Trash.
+    pub fn delete_target_keys(&self) -> Vec<String> {
+        let listed = listed_keys(
+            &self.items,
+            &self.fulltext_hits,
+            self.fulltext_results_shown(),
+        );
+        delete_targets(
+            &self.selected_keys,
+            self.primary_selected.as_deref(),
+            &listed,
+        )
+    }
+
+    /// After the list changed, drop selected items it no longer shows. A list that is still
+    /// loading page by page is left alone until its last page arrives (`drain_bg_hydration`).
+    pub(super) fn reconcile_selection(&mut self, fulltext: bool) {
+        if !fulltext && (self.items.len() as i64) < self.total_items {
+            return;
+        }
+        if self.selected_keys.is_empty() && self.primary_selected.is_none() {
+            return;
+        }
+        let primary_before = self.primary_selected.clone();
+        let changed = {
+            let listed = listed_keys(&self.items, &self.fulltext_hits, fulltext);
+            prune_selection(&mut self.selected_keys, &mut self.primary_selected, &listed)
+        };
+        if !changed {
+            return;
+        }
+        if !fulltext {
+            self.focus_index = self.focus_index.min(self.items.len().saturating_sub(1));
+        }
+        if self.primary_selected != primary_before {
+            self.editing_field = None;
+            self.editing_note_key = None;
+            self.load_selected_detail_sync();
+            self.sync_services_selection();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set<'a>(keys: &[&'a str]) -> HashSet<&'a str> {
+        keys.iter().copied().collect()
+    }
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|k| (*k).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_search_that_hides_the_selected_item_clears_the_selection() {
+        let mut selected = keys(&["PAPER001"]);
+        let mut primary = Some("PAPER001".to_owned());
+        // The search matches nothing: the list is empty.
+        let changed = prune_selection(&mut selected, &mut primary, &set(&[]));
+        assert!(changed);
+        assert!(selected.is_empty());
+        assert_eq!(primary, None);
+    }
+
+    #[test]
+    fn pruning_keeps_listed_items_and_moves_the_primary_to_one_that_is_left() {
+        let mut selected = keys(&["A", "B", "C"]);
+        let mut primary = Some("C".to_owned());
+        let changed = prune_selection(&mut selected, &mut primary, &set(&["A", "B"]));
+        assert!(changed);
+        assert_eq!(selected, keys(&["A", "B"]));
+        assert_eq!(primary.as_deref(), Some("B"));
+
+        let changed = prune_selection(&mut selected, &mut primary, &set(&["A", "B"]));
+        assert!(!changed, "a selection the list still shows is left alone");
+    }
+
+    #[test]
+    fn trash_targets_never_include_an_item_the_list_does_not_show() {
+        // A stale selection (the filter was applied without pruning it) trashes nothing.
+        let hidden = delete_targets(&keys(&["PAPER001"]), Some("PAPER001"), &set(&[]));
+        assert!(hidden.is_empty());
+
+        // The primary item alone is used when nothing is selected, but only if it is listed.
+        assert!(delete_targets(&[], Some("PAPER001"), &set(&[])).is_empty());
+        assert_eq!(
+            delete_targets(&[], Some("PAPER001"), &set(&["PAPER001"])),
+            keys(&["PAPER001"])
+        );
+
+        // Of a mixed selection only the listed items remain.
+        assert_eq!(
+            delete_targets(&keys(&["SHOWN", "HIDDEN"]), None, &set(&["SHOWN"])),
+            keys(&["SHOWN"])
+        );
     }
 }

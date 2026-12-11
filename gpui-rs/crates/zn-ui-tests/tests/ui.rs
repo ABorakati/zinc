@@ -23,6 +23,7 @@ mod duplicate_parent_pane;
 mod duplicates_merge;
 mod end_to_end_workflows;
 mod export_full;
+mod filter_selection;
 mod first_run_backup;
 mod first_run_wizard_ui;
 mod fulltext_attach;

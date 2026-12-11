@@ -2502,6 +2502,10 @@ impl AppState {
                 }
             }
         }
+        if changed {
+            // The last page is in: a selected item that the list does not hold is hidden.
+            self.reconcile_selection(false);
+        }
         if disconnected {
             self.bg_hydrate_rx = None;
         }
