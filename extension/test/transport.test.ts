@@ -778,4 +778,80 @@ describe("ZincTransport 3-tier waterfall", () => {
 		expect(wiki.title).toBe("Mitochondrion");
 		expect(wiki.encyclopediaTitle).toBe("Wikipedia");
 	});
+
+	test("Desktop HTTP falls back to /connector/saveItems with parsed HTML when older Desktop returns 403 forbidden origin on /api/add/url", async () => {
+		let savedConnectorPayload: Record<string, unknown> | null = null;
+		const hitPaths: string[] = [];
+
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const path = new URL(url).pathname;
+			hitPaths.push(path);
+
+			if (path === "/api/health") {
+				return jsonResponse({ error: "not found" }, 404);
+			}
+			if (path === "/connector/ping") {
+				return jsonResponse({ zinc: true, version: "0.4.11" }, 200);
+			}
+			if (path === "/api/add/url") {
+				// Simulate older Zinc Desktop (<= 0.4.11) rejecting chrome-extension:// Origin.
+				return jsonResponse({ error: "forbidden origin" }, 403);
+			}
+			if (path === "/connector/saveItems") {
+				const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+					items?: Array<Record<string, unknown>>;
+				};
+				savedConnectorPayload = parsed.items?.[0] ?? null;
+				return jsonResponse({ ok: true }, 201);
+			}
+			if (path === "/connector/sessionItems") {
+				return jsonResponse({
+					items: [
+						{
+							key: "DESKFB1",
+							title: String(savedConnectorPayload?.title ?? ""),
+							itemType: String(savedConnectorPayload?.itemType ?? "webpage"),
+						},
+					],
+				});
+			}
+			return jsonResponse({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		const transport = new ZincTransport({ fetch: mockFetch });
+		const res = await transport.savePage(
+			{ ...DEFAULT_SETTINGS, mode: "desktop" },
+			{
+				url: "https://www.bbc.co.uk/news/articles/c1234567890o",
+				title: "Breakthrough in battery storage - BBC News",
+				isPdf: false,
+				html: `<!DOCTYPE html><html><head>
+					<title>Breakthrough in battery storage - BBC News</title>
+					<script type="application/ld+json">{
+						"@type": "NewsArticle",
+						"headline": "Breakthrough in battery storage",
+						"publisher": {"@type": "Organization", "name": "BBC News"}
+					}</script>
+				</head><body></body></html>`,
+			},
+			{ tags: ["energy"] },
+		);
+
+		expect(res).toEqual({
+			ok: true,
+			key: "DESKFB1",
+			title: "Breakthrough in battery storage",
+			itemType: "newspaperArticle",
+			mode: "desktop",
+		});
+		expect(hitPaths).toContain("/api/add/url");
+		expect(hitPaths).toContain("/connector/saveItems");
+		expect(savedConnectorPayload).toMatchObject({
+			itemType: "newspaperArticle",
+			title: "Breakthrough in battery storage",
+			publicationTitle: "BBC News",
+			tags: [{ tag: "energy" }],
+		});
+	});
 });

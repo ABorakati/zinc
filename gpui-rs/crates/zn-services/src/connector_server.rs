@@ -5778,5 +5778,87 @@ mod reader_tests {
             let _ = std::fs::remove_file(format!("{db_path_str}{suffix}"));
         }
     }
+
+    #[test]
+    fn desktop_http_add_url_allows_browser_extension_origin_and_blocks_web_origin() {
+        let db_file = std::env::temp_dir().join(format!(
+            "zn-desktop-http-ext-origin-{}.sqlite",
+            std::process::id()
+        ));
+        let db_path_str = db_file.to_string_lossy().into_owned();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{db_path_str}{suffix}"));
+        }
+        {
+            let _ = RusqliteBackend::open_library(&db_path_str).expect("init sqlite");
+        }
+
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: Some(db_path_str.clone()),
+        })
+        .expect("start connector server");
+        let base = server.base_url();
+
+        let bbc = json!({
+            "url": "https://www.bbc.co.uk/news/articles/c1234567890o",
+            "html": r#"<!DOCTYPE html><html><head>
+                <title>Breakthrough in battery storage - BBC News</title>
+                <script type="application/ld+json">{
+                    "@context": "https://schema.org",
+                    "@type": "NewsArticle",
+                    "headline": "Breakthrough in battery storage",
+                    "publisher": {"@type": "Organization", "name": "BBC News"}
+                }</script>
+            </head><body></body></html>"#,
+            "enrich": false
+        });
+
+        // 1. Browser extension POST /api/add/url succeeds and parses BBC HTML.
+        let mut ext_resp = ureq::post(&format!("{base}/api/add/url"))
+            .header("Content-Type", "application/json")
+            .header("Origin", "chrome-extension://eppaficedmefeepfigmgilmbfkdhcdol")
+            .send(bbc.to_string())
+            .expect("extension POST /api/add/url");
+        assert_eq!(ext_resp.status().as_u16(), 201);
+        let saved: Value = serde_json::from_str(
+            &ext_resp.body_mut().read_to_string().expect("ext body"),
+        )
+        .expect("ext json");
+        assert_eq!(saved["item"]["data"]["itemType"], "newspaperArticle");
+        assert_eq!(
+            saved["item"]["data"]["title"],
+            "Breakthrough in battery storage"
+        );
+
+        // 2. Arbitrary cross-origin web page is still rejected with 403 forbidden origin.
+        let web_err = ureq::post(&format!("{base}/api/add/url"))
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://evil.example")
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send(bbc.to_string())
+            .expect("web POST /api/add/url");
+        assert_eq!(web_err.status().as_u16(), 403);
+
+        // 3. Internal routes remain blocked even for extension origins.
+        let internal_err = ureq::post(&format!("{base}/api/internal/handoff"))
+            .header("Content-Type", "application/json")
+            .header("Origin", "chrome-extension://eppaficedmefeepfigmgilmbfkdhcdol")
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send("{}")
+            .expect("extension POST /api/internal/handoff");
+        assert_eq!(internal_err.status().as_u16(), 403);
+
+        server.stop();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{db_path_str}{suffix}"));
+        }
+    }
 }
 } // mod native_impl

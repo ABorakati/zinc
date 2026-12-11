@@ -130,6 +130,30 @@ fn is_guarded_route(path: &str) -> bool {
         || path.starts_with("/better-bibtex/")
 }
 
+fn is_internal_api_path(path: &str) -> bool {
+    path == "/api/internal" || path.starts_with("/api/internal/")
+}
+
+/// Returns `true` for a browser extension origin (`chrome-extension://<id>`,
+/// `moz-extension://<id>`, `safari-web-extension://<id>`, or `ms-browser-extension://<id>`)
+/// with a non-empty host and no path or whitespace.
+pub fn is_extension_origin(origin: Option<&str>) -> bool {
+    let Some(orig) = origin.map(str::trim) else {
+        return false;
+    };
+    let Some((scheme, rest)) = orig.split_once("://") else {
+        return false;
+    };
+    let scheme_ok = matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "chrome-extension"
+            | "moz-extension"
+            | "safari-web-extension"
+            | "ms-browser-extension"
+    );
+    scheme_ok && !rest.is_empty() && !rest.contains('/') && !rest.chars().any(char::is_whitespace)
+}
+
 /// CSRF / Host / Origin guard matching Zinc's local API server (`core/src/server.ts`).
 pub fn api_request_rejected(req: &ApiRequest) -> Option<ApiResponse> {
     if !is_guarded_route(&req.path) {
@@ -153,10 +177,15 @@ pub fn api_request_rejected(req: &ApiRequest) -> Option<ApiResponse> {
         let same_origin = header(req, "host")
             .map(|host| format!("http://{host}").eq_ignore_ascii_case(origin.trim()))
             .unwrap_or(false);
+        let api_non_internal =
+            (req.path == "/api" || req.path.starts_with("/api/")) && !is_internal_api_path(&req.path);
         let task_pane_post = method == "POST"
-            && (req.path == "/api" || req.path.starts_with("/api/"))
+            && api_non_internal
             && is_task_pane_origin(Some(origin));
-        if !safe_method && !same_origin && !task_pane_post {
+        let extension_post = method == "POST"
+            && api_non_internal
+            && is_extension_origin(Some(origin));
+        if !safe_method && !same_origin && !task_pane_post && !extension_post {
             return Some(json_response(403, &json!({ "error": "forbidden origin" })));
         }
     }
@@ -249,5 +278,73 @@ mod tests {
             Some("application/json; charset=utf-8"),
         );
         assert!(api_request_rejected(&json).is_none());
+    }
+
+    #[test]
+    fn allows_extension_origin_posts_on_public_api_but_blocks_internal_and_web_origins() {
+        for origin in [
+            "chrome-extension://eppaficedmefeepfigmgilmbfkdhcdol",
+            "moz-extension://1234-5678-abcd",
+            "safari-web-extension://zinc-safari",
+            "ms-browser-extension://zinc-edge",
+        ] {
+            let mut add_url = request(
+                "POST",
+                "127.0.0.1:23119",
+                Some(origin),
+                Some("application/json"),
+            );
+            add_url.path = "/api/add/url".to_owned();
+            assert!(
+                api_request_rejected(&add_url).is_none(),
+                "POST /api/add/url should allow extension origin {origin}"
+            );
+
+            let mut internal = request(
+                "POST",
+                "127.0.0.1:23119",
+                Some(origin),
+                Some("application/json"),
+            );
+            internal.path = "/api/internal/handoff".to_owned();
+            assert_eq!(
+                api_request_rejected(&internal).unwrap().status,
+                403,
+                "POST /api/internal/handoff must reject extension origin {origin}"
+            );
+
+            let mut delete_req = request(
+                "DELETE",
+                "127.0.0.1:23119",
+                Some(origin),
+                None,
+            );
+            delete_req.path = "/api/items/ABC12345".to_owned();
+            assert_eq!(
+                api_request_rejected(&delete_req).unwrap().status,
+                403,
+                "DELETE /api/items must reject cross-origin extension {origin}"
+            );
+        }
+
+        // Malformed extension origin with trailing path or normal web origin stays blocked.
+        for bad_origin in [
+            "chrome-extension://eppaficedmefeepfigmgilmbfkdhcdol/evil",
+            "chrome-extension://",
+            "https://evil.example",
+        ] {
+            let mut req = request(
+                "POST",
+                "127.0.0.1:23119",
+                Some(bad_origin),
+                Some("application/json"),
+            );
+            req.path = "/api/add/url".to_owned();
+            assert_eq!(
+                api_request_rejected(&req).unwrap().status,
+                403,
+                "POST /api/add/url must reject {bad_origin}"
+            );
+        }
     }
 }

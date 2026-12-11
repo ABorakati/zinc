@@ -653,8 +653,9 @@ export class ZincTransport {
 		try {
 			const res = await backend.callApi("POST", "/api/add/url", payload);
 
-			// Legacy backend fallback if `/api/add/url` is not mounted (parses HTML client-side)
-			if (res.status === 404 && backend.callMethod) {
+			// Legacy / older Desktop fallback if `/api/add/url` is not mounted (404) or
+			// rejected extension origins before the `zn-base` Origin fix (403 forbidden origin).
+			if ((res.status === 404 || res.status === 403) && backend.callMethod) {
 				return await this.savePageViaConnectorSaveItems(
 					backend,
 					page,
@@ -938,6 +939,22 @@ export class ZincTransport {
 						...(body !== undefined ? { body: JSON.stringify(body) } : {}),
 					};
 					const res = await this.fetchFn(`${baseUrl}${path}`, init);
+					return {
+						status: res.status,
+						data: await parseFetchBody(res),
+					};
+				},
+				callMethod: async (methodName, httpMethod, body) => {
+					const init: RequestInit = {
+						method: httpMethod,
+						headers: {
+							Accept: "application/json",
+							"X-Zotero-Connector-API-Version": "3",
+							...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+						},
+						...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+					};
+					const res = await this.fetchFn(`${baseUrl}/connector/${methodName}`, init);
 					return {
 						status: res.status,
 						data: await parseFetchBody(res),
