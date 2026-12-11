@@ -161,6 +161,19 @@ jobs:
           tool: nextest@0.9.152
           fallback: none
 
+      # core/vendor is git-ignored. zinc-vendor (Rust) downloads the commits pinned in its PINS table,
+      # so zn-wasm-runtime's translator_parity.rs runs with real Zotero translators in CI.
+      - name: Cache vendored Zotero translation code
+        id: vendor
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: core/vendor/zotero
+          key: zotero-vendor-${{ hashFiles('gpui-rs/crates/zn-vendor/src/main.rs') }}
+      - name: Fetch vendored Zotero translation code
+        if: steps.vendor.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash scripts/zinc-vendor.sh fetch
+
       # Optional citeproc-js runtime: fetch citeproc_commonjs.js for the test job so optional citeproc-js
       # parity, resilience, and session tests run alongside the default citeproc-rs engine.
       - name: Fetch optional citeproc_commonjs.js (for citeproc-js tests)
@@ -193,6 +206,17 @@ jobs:
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
         run: ${ZN_CARGO:-cargo} test --manifest-path gpui-rs/Cargo.toml --workspace --locked --doc --no-fail-fast --target-dir gpui-rs/target
+
+      # Workspace feature unification turns on zn-gpui-app's default `v8` and `velopack` features;
+      # explicitly verify the default-off QuickJS-only and signed-feed code paths compile and pass tests.
+      - name: Check --no-default-features builds (zn-cite-runtime, zn-services, zn-ui-settings)
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          cargo check --manifest-path gpui-rs/Cargo.toml --locked --no-default-features \
+            -p zn-cite-runtime -p zn-services -p zn-ui-settings --tests --target-dir gpui-rs/target
+          ${ZN_CARGO:-cargo} test --manifest-path gpui-rs/Cargo.toml --locked --no-default-features \
+            -p zn-cite-runtime --lib --target-dir gpui-rs/target
 
   wasm32:
     name: wasm32 check
