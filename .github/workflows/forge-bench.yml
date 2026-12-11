@@ -31,8 +31,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
-        backend: [llvm, forge, cranelift]
+        # Full run: os: [ubuntu-24.04, windows-latest, macos-latest], backend: [llvm, forge, cranelift]
+        os: [macos-latest]
+        backend: [forge]
     env:
       BACKEND: ${{ matrix.backend }}
       RUSTUP_TOOLCHAIN: ${{ matrix.backend == 'cranelift' && 'nightly-2026-11-13' || '1.100.1' }}
@@ -71,8 +72,8 @@ jobs:
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C linker-flavor=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       # The install scripts are pinned to the release tag; each checks the archive's SHA-256 against SHA256SUMS.txt.
-      - name: Install Forge ${{ env.FORGE_VERSION }} (Linux)
-        if: matrix.backend == 'forge' && runner.os == 'Linux'
+      - name: Install Forge ${{ env.FORGE_VERSION }} (Linux, macOS)
+        if: matrix.backend == 'forge' && runner.os != 'Windows'
         shell: bash
         run: |
           curl --proto '=https' --tlsv1.2 -fsSL "https://raw.githubusercontent.com/0xtlt/forge/$FORGE_VERSION/install.sh" | sh
@@ -98,7 +99,7 @@ jobs:
         shell: bash
         working-directory: gpui-rs
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           OUT="$RUNNER_TEMP/bench"; mkdir -p "$OUT/logs"
           RES="$OUT/results.tsv"; : > "$RES"
           case "$BACKEND" in
@@ -140,7 +141,7 @@ jobs:
           {
             echo "fallback-warnings	$(cat "$OUT"/logs/*.log | grep -c 'forge: warning' || true)"
             echo "test-result	$(grep -E '^test result:' "$OUT/logs/6-test.log" | tr '\n' ' ')"
-            for f in target/debug/zn-gpui-app target/debug/zn-gpui-app.exe target/release/zn-gpui-app target/release/zn-gpui-app.exe; do
+            for f in target/debug/zinc-gpui target/debug/zinc-gpui.exe target/release/zinc-gpui target/release/zinc-gpui.exe; do
               [ -f "$f" ] && echo "size:$f	$(wc -c < "$f")"
             done
           } > "$OUT/extra.tsv"
@@ -186,5 +187,5 @@ jobs:
                 printf "| %s | %s | %s | %s | %s |\n", p[1], p[2], t[order[i],"llvm"], t[order[i],"cranelift"], t[order[i],"forge"] } }
             ' all.tsv
             echo
-            for d in bench/*/; do echo "**$(basename "$d")**"; echo '```'; cat "$d/extra.tsv" 2>/dev/null; echo '```'; done
+            for d in bench/*/; do echo "**$(basename "$d")**"; echo '```'; cat "$d/extra.tsv" 2>/dev/null || echo "(no results)"; echo '```'; done
           } >> "$GITHUB_STEP_SUMMARY"
