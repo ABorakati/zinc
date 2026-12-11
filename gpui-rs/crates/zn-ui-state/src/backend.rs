@@ -1581,7 +1581,7 @@ impl AppState {
     }
 
     /// Remove user-synced optional Zotero translators from `<data_dir>/translators` and refresh
-    /// the live catalog so Zinc falls back to its built-in MIT/Apache Rust extractor.
+    /// the live catalog so Zinc falls back to its built-in Apache-2.0 Rust extractor.
     pub fn remove_optional_zotero_translators(&mut self, cx: &mut Context<Self>) {
         #[cfg(not(target_arch = "wasm32"))]
         {

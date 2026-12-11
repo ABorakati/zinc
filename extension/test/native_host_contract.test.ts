@@ -311,10 +311,7 @@ describeContract("Native-Host contract: ZincTransport <-> real zotero-next-host 
 			client.close();
 		}
 
-		// 4. Exercise ZincTransport.savePage() against real zotero-next-host.
-		// Note: `zn-connector-host/src/api.rs` currently omits `r(POST, "add/url")` from its
-		// allowlist and replies 403 ("not available in the browser library"); once allowlisted,
-		// savePage succeeds and persists the item directly.
+		// 4. Exercise ZincTransport.savePage() against real zotero-next-host (`POST /api/add/url`).
 		const pageRes = await transport.savePage(nativeSettings, {
 			url: "https://www.bbc.co.uk/news/articles/c1234567890o",
 			title: "Breakthrough in battery storage - BBC News",
@@ -331,11 +328,36 @@ describeContract("Native-Host contract: ZincTransport <-> real zotero-next-host 
 			</head><body></body></html>`,
 		});
 		expect(pageRes.mode).toBe("native");
-		if (pageRes.ok) {
-			expect(pageRes.itemType).toBe("newspaperArticle");
-			expect(pageRes.title).toBe("Breakthrough in battery storage");
-		} else {
-			expect(pageRes.error).toBe("not available in the browser library");
+		expect(pageRes.ok).toBe(true);
+		expect(pageRes.itemType).toBe("newspaperArticle");
+		expect(pageRes.title).toBe("Breakthrough in battery storage");
+
+		// 5. Verify GET /api/translators/status is allowlisted on the real native host.
+		const statusPort = new NativeStdioPort(HOST_BIN!, dbPath);
+		spawnedPorts.push(statusPort);
+		const statusClient = new FramedPortClient(statusPort);
+		try {
+			await statusClient.hello();
+			const statusRes = await statusClient.request({
+				method: "api",
+				http: "GET",
+				path: "/api/translators/status",
+			});
+			expect(statusRes.status).toBe(200);
+			const body = JSON.parse(decodeUtf8(statusRes.body)) as {
+				installed: boolean;
+				translatorCount: number;
+				webTranslatorCount: number;
+				autoDownloadEnabled: boolean;
+				translatorDir?: string;
+			};
+			expect(typeof body.installed).toBe("boolean");
+			expect(typeof body.translatorCount).toBe("number");
+			expect(typeof body.webTranslatorCount).toBe("number");
+			expect(body.autoDownloadEnabled).toBe(false);
+			expect(body.translatorDir).toBeUndefined();
+		} finally {
+			statusClient.close();
 		}
 	});
 });
