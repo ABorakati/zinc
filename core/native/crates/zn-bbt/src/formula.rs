@@ -2884,7 +2884,7 @@ fn postfix_start(start: &str) -> isize {
     let a = b'A' as isize + 1;
     for b in start.to_ascii_uppercase().bytes() {
         if b.is_ascii_uppercase() {
-            n = n * 26 + (b as isize - a);
+            n = n.saturating_mul(26).saturating_add(b as isize - a);
         }
     }
     n
@@ -3674,7 +3674,8 @@ pub fn valid_postfix(template: &str) -> bool {
                 while p < b.len() && b[p].is_ascii_digit() {
                     p += 1;
                 }
-                if p > dstart && p < b.len() && b[p] == b'd' {
+                // Only `%(n)` takes a width: `format_postfix` never expands `%(a)Wd` / `%(A)Wd`.
+                if kind == b'n' && p > dstart && p < b.len() && b[p] == b'd' {
                     count += 1;
                     i = p + 1;
                     continue;
@@ -3870,6 +3871,34 @@ mod tests {
 
     fn cfg_default() -> FormulaConfig {
         formula_config_from_settings(&BbtSettings::default())
+    }
+
+    #[test]
+    fn postfix_start_saturates_on_long_input_instead_of_overflowing() {
+        // 26^14 > isize::MAX: this panicked in debug builds and wrapped in release builds.
+        assert_eq!(postfix_start("zzzzzzzzzzzzzz"), isize::MAX);
+        // Existing behaviour, unchanged: the offset is `letter - 'a' - 1`, so "a" is -1 and "b" is 0.
+        assert_eq!(postfix_start("a"), -1);
+        assert_eq!(postfix_start("b"), 0);
+        assert_eq!(postfix_start("cb"), 26);
+        let c = compile("auth.lower + postfix('%(a)s', 'zzzzzzzzzzzzzz') + year").unwrap();
+        let item = json!({
+            "key": "X", "itemType": "book", "date": "2000",
+            "creators": [{ "creatorType": "author", "lastName": "Li" }]
+        });
+        assert!(generate(&c, &item, &cfg_default()).is_ok());
+    }
+
+    #[test]
+    fn valid_postfix_only_accepts_templates_that_format_postfix_expands() {
+        for t in ["%(a)3d", "%(A)03d", "x%(a)12d"] {
+            assert!(!valid_postfix(t), "{t} must be rejected: format_postfix leaves it literal");
+        }
+        for t in ["%(a)s", "%(A)s", "%(n)s", "%(n)3d", "%(n)03d", "-%(a)s-"] {
+            assert!(valid_postfix(t), "{t}");
+            // A valid template must give duplicates different text.
+            assert_ne!(format_postfix(t, 1.0), format_postfix(t, 2.0), "{t}");
+        }
     }
 
     fn key_with(cfg: &FormulaConfig, formula: &str, item: Value) -> String {

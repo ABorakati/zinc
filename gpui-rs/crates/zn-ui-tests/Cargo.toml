@@ -28,6 +28,7 @@ zn-gpui-app = { path = "../zn-gpui-app", default-features = false, features = ["
 hayro.workspace = true
 ureq.workspace = true
 tiny_http.workspace = true
+zn-bbt.workspace = true
 zn-cite.workspace = true
 zn-notes.workspace = true
 zn-pdf-annot.workspace = true

@@ -824,6 +824,123 @@ fn fuzz_bbt_formula_parser_and_citekey_gen() {
     );
 }
 
+// Relational properties: two functions that must agree, or an input that must never panic. The
+// target above only checks "non-empty key", so it cannot see a validator and a formatter disagreeing.
+#[test]
+fn fuzz_bbt_postfix_template_validator_matches_formatter() {
+    use zn_bbt::formula::{format_postfix, valid_postfix};
+    const PIECES: &[&str] = &[
+        "%(a)s", "%(A)s", "%(n)s", "%(n)3d", "%(n)03d", "%(a)3d", "%(A)03d", "%(x)s", "%(n)d", "%(n)",
+        "%", "(", ")", "a", "s", "d", "3", "0", "-", "_", " ", "é", "漢",
+    ];
+    const INDICES: &[f64] = &[
+        0.0, 1.0, 2.0, 25.0, 26.0, 27.0, 701.0, 702.0, 9_007_199_254_740_991.0, -1.0, f64::NAN,
+        f64::INFINITY, f64::NEG_INFINITY, 1e300,
+    ];
+
+    run_fuzz_target("fuzz_bbt_postfix_template_validator_matches_formatter", |rng, _| {
+        let mut t = String::new();
+        for _ in 0..rng.gen_range_usize(1, 6) {
+            if rng.gen_usize(5) == 0 {
+                t.push_str(&rng.gen_mixed_utf8(3));
+            } else {
+                t.push_str(rng.choose(PIECES));
+            }
+        }
+        // Never panics, whatever the template and index.
+        for &i in INDICES {
+            let _ = format_postfix(&t, i);
+        }
+        // A template the validator accepts must give different text to different duplicates,
+        // otherwise two items share one citation key.
+        if valid_postfix(&t) {
+            let mut seen = HashSet::new();
+            for i in 0..60 {
+                assert!(
+                    seen.insert(format_postfix(&t, f64::from(i))),
+                    "valid_postfix({t:?}) accepted but format_postfix repeats text at index {i}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn fuzz_bbt_postfix_start_argument_never_panics() {
+    run_fuzz_target("fuzz_bbt_postfix_start_argument_never_panics", |rng, case_idx| {
+        // The 2nd argument of postfix()/infix() is user-typed: long runs of letters overflowed an isize.
+        let len = if case_idx % 4 == 0 { rng.gen_range_usize(10, 40) } else { rng.gen_usize(12) };
+        let letters: String = (0..len)
+            .map(|_| char::from(if rng.gen_bool() { b'a' } else { b'A' } + (rng.gen_u8() % 26)))
+            .collect();
+        let formula = format!("auth.lower + postfix('%(a)s', '{letters}') + year");
+        let item = json!({
+            "key": "K", "itemType": "book", "date": "2000",
+            "creators": [{ "creatorType": "author", "lastName": "Li" }]
+        });
+        assert!(!generate_bbt_citekey(&item, Some(&formula)).is_empty());
+    });
+}
+
+#[test]
+fn fuzz_bbt_extra_citation_key_parse_and_strip_agree() {
+    use zn_bbt::text::{parse_extra, strip_citation_key_line};
+    const LABELS: &[&str] = &["Citation Key", "Citation-Key", "citation key", "CITATION-KEY", "Citation - Key", "CitationKey", "Citation  Key"];
+    run_fuzz_target("fuzz_bbt_extra_citation_key_parse_and_strip_agree", |rng, _| {
+        let mut lines: Vec<String> = Vec::new();
+        for _ in 0..rng.gen_range_usize(1, 5) {
+            match rng.gen_usize(3) {
+                0 => lines.push(format!("{}{}: {}", " ".repeat(rng.gen_usize(3)), rng.choose(LABELS), rng.gen_mixed_utf8(3))),
+                1 => lines.push(format!("DOI: 10.{}/x", rng.gen_usize(9999))),
+                _ => lines.push(rng.gen_mixed_utf8(6)),
+            }
+        }
+        let extra = lines.join(if rng.gen_bool() { "\n" } else { "\r\n" });
+        let stripped = strip_citation_key_line(&extra);
+        // Whatever parse_extra reads as the key, strip must remove: nothing may remain to be read again.
+        assert!(
+            parse_extra(Some(&stripped)).citation_key.is_empty(),
+            "strip_citation_key_line left a readable key.\n extra={extra:?}\n stripped={stripped:?}"
+        );
+        assert_eq!(strip_citation_key_line(&stripped), stripped, "strip must be idempotent: {extra:?}");
+    });
+}
+
+#[test]
+fn fuzz_sync_http_date_parser_stays_in_range() {
+    use zn_sync::websync::client::parse_http_or_iso_date_ms;
+    const MONTHS: &[&str] = &["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    // The HTTP-date branch is limited to years 0..=9999; the ISO branch reads 4 characters, so "-999".."9999".
+    const MIN_MS: i64 = -100_000_000_000_000;
+    const MAX_MS: i64 = 260_000_000_000_000;
+
+    run_fuzz_target("fuzz_sync_http_date_parser_stays_in_range", |rng, case_idx| {
+        let year = match rng.gen_usize(6) {
+            0 => format!("{}", rng.next_u64()),
+            1 => format!("{}", rng.next_u64() as i64),
+            2 => format!("-{}", rng.gen_usize(100_000)),
+            3 => "9223372036854775807".to_owned(),
+            _ => format!("{:04}", rng.gen_usize(10_000)),
+        };
+        let date = if case_idx % 3 == 0 {
+            format!("{year}-{:02}-{:02}T{:02}:{:02}:{:02}Z", rng.gen_usize(13), rng.gen_usize(32), rng.gen_usize(25), rng.gen_usize(61), rng.gen_usize(61))
+        } else {
+            format!(
+                "Sun, {:02} {} {year} {:02}:{:02}:{:02} GMT",
+                rng.gen_range_usize(1, 31),
+                rng.choose(MONTHS),
+                rng.gen_usize(24),
+                rng.gen_usize(60),
+                rng.gen_usize(61)
+            )
+        };
+        let date = if rng.gen_usize(4) == 0 { rng.mutate_utf8(&date, 60) } else { date };
+        if let Some(ms) = parse_http_or_iso_date_ms(&date) {
+            assert!((MIN_MS..=MAX_MS).contains(&ms), "{date:?} parsed to out-of-range {ms}");
+        }
+    });
+}
+
 // =================================================================================================
 // 4. Bidi & UTF-8 Safe Truncation (`zn-ui-theme::bidi`)
 // =================================================================================================
