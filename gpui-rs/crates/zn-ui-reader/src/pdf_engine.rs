@@ -252,10 +252,6 @@ fn map_load_pdf_error(err: LoadPdfError, password: Option<&str>) -> PdfLoadError
         LoadPdfError::Decryption(DecryptionError::InvalidEncryption) => PdfLoadError::Other(
             "This PDF has invalid encryption metadata and cannot be opened.".to_owned(),
         ),
-        LoadPdfError::Decryption(DecryptionError::MissingIDEntry) => PdfLoadError::Other(
-            "This encrypted PDF is missing its document identifier and cannot be opened."
-                .to_owned(),
-        ),
         LoadPdfError::Invalid => PdfLoadError::Other(
             "Unable to open this PDF file. It may be damaged or unsupported.".to_owned(),
         ),
@@ -1590,7 +1586,7 @@ struct TextCollector {
 impl<'a> Device<'a> for TextCollector {
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
     fn push_clip_path(&mut self, _: &ClipPath) {}
-    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
     fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
     fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
@@ -1618,7 +1614,7 @@ impl TextCollector {
         }
 
         let (font, raw_adv) = match glyph {
-            Glyph::Outline(o) => (o.font_cache_key(), o.advance_width()),
+            Glyph::Outline(o) => (o.identifier().font_key(), o.advance_width()),
             Glyph::Type3(_) => (0, None),
         };
         let adv = raw_adv.filter(|a| *a > 0.0).map(f64::from);
@@ -3737,13 +3733,6 @@ mod tests {
         assert!(matches!(
             map_load_pdf_error(
                 LoadPdfError::Decryption(DecryptionError::InvalidEncryption),
-                None
-            ),
-            PdfLoadError::Other(_)
-        ));
-        assert!(matches!(
-            map_load_pdf_error(
-                LoadPdfError::Decryption(DecryptionError::MissingIDEntry),
                 None
             ),
             PdfLoadError::Other(_)
