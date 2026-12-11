@@ -854,6 +854,47 @@ describe("ZincTransport 3-tier waterfall", () => {
 			tags: [{ tag: "energy" }],
 		});
 	});
+
+	test("saveIdentifier falls back to Native Host in auto mode when Desktop HTTP returns 403 forbidden origin", async () => {
+		const mockFetch = (async (input: string | URL | Request) => {
+			const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+			if (path === "/api/health") return jsonResponse({ ok: true, version: "0.4.11" });
+			if (path === "/api/add/identifier") {
+				return jsonResponse({ error: "forbidden origin" }, 403);
+			}
+			return jsonResponse({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		const nativePort = new SimulatedHostPort("com.zotero_next.connector_host", "0.4.12", (req) => {
+			if (req.method === "api" && req.path === "/api/add/identifier") {
+				return {
+					status: 201,
+					body: {
+						added: [{ data: { key: "NATDOI01", title: "Native DOI Paper", itemType: "journalArticle" } }],
+						existing: [],
+						failed: [],
+					},
+				};
+			}
+			return { status: 404, body: { error: "not found" } };
+		});
+
+		const transport = new ZincTransport({
+			fetch: mockFetch,
+			connectNative: () => nativePort,
+		});
+		const res = await transport.saveIdentifier(
+			{ ...DEFAULT_SETTINGS, mode: "auto" },
+			"10.1038/s41586-026-00001-x",
+		);
+		expect(res).toEqual({
+			ok: true,
+			key: "NATDOI01",
+			title: "Native DOI Paper",
+			itemType: "journalArticle",
+			mode: "native",
+		});
+	});
 });
 
 describe("ZincTransport collection override and PDF attachment outcome", () => {

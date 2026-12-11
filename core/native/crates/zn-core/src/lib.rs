@@ -10,7 +10,7 @@ pub use zn_ops::{changes, duplicates, maintenance};
 pub use zn_pdf_annot as pdf_annot;
 pub use zn_plugin_sup as plugin_sup;
 pub use zn_search::{extract, search, searches};
-pub use zn_sync::{import, sync, websync, zotero_db};
+pub use zn_sync::{gunzip, gzip_fast, import, sync, websync, zotero_db};
 pub use zn_zport as zport;
 
 pub mod http;

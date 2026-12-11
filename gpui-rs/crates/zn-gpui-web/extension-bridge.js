@@ -221,7 +221,7 @@ export async function initExtensionBridge(options = {}) {
   const runtime = getRuntime();
   const search = getLocationSearch();
   const params = new URLSearchParams(search);
-  const requestedMode = params.get("mode");
+  const requestedMode = options.mode || params.get("mode");
 
   if (!runtime?.id) {
     if (typeof globalThis.window !== "undefined") {

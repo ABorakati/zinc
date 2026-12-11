@@ -482,6 +482,20 @@ async function handleApi(msg, uploads) {
 		const res = json(200, libraryState());
 		return http === "HEAD" ? { ...res, body: new Uint8Array() } : res;
 	}
+	if (url.pathname === "/api/browser/db" && (http === "GET" || http === "HEAD")) {
+		const bytes = globalThis.js_sql_serialize(HANDLE);
+		const body = http === "HEAD" ? new Uint8Array() : bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes ?? []);
+		return {
+			status: 200,
+			headers: {
+				"Content-Type": "application/x-sqlite3",
+				"X-Zinc-Snapshot": "raw",
+				"Cache-Control": "no-store",
+				"X-Zotero-Version": ZOTERO_VERSION_HEADER,
+			},
+			body,
+		};
+	}
 	if (url.pathname === "/api/browser/export") {
 		// the whole library as one zip (library.sqlite plus storage/<KEY>/<file>)
 		if (http !== "GET") return json(405, { error: "method not allowed" });

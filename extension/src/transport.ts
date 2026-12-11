@@ -764,30 +764,44 @@ export class ZincTransport {
 
 		try {
 			// Primary Rust core route is `/api/add/identifier`; fall back to `/api/add/identifiers` and `/api/add` on 404.
-			let res = await backend.callApi("POST", "/api/add/identifier", payload);
-			if (res.status === 404) {
-				res = await backend.callApi("POST", "/api/add/identifiers", payload);
+			let activeBackend = backend;
+			let res = await activeBackend.callApi("POST", "/api/add/identifier", payload);
+			// Older Desktop daemons before the `zn-base` Origin fix reject extension origins with 403.
+			// In auto mode, fall back cleanly to the Native Messaging Host so identifier saves still work.
+			if (
+				res.status === 403 &&
+				activeBackend.mode === "desktop" &&
+				settings.mode === "auto"
+			) {
+				const nativeAttempt = await this.tryNative(settings.nativeHostName);
+				if (nativeAttempt.backend) {
+					activeBackend = nativeAttempt.backend;
+					res = await activeBackend.callApi("POST", "/api/add/identifier", payload);
+				}
 			}
 			if (res.status === 404) {
-				res = await backend.callApi("POST", "/api/add", payload);
+				res = await activeBackend.callApi("POST", "/api/add/identifiers", payload);
+			}
+			if (res.status === 404) {
+				res = await activeBackend.callApi("POST", "/api/add", payload);
 			}
 
 			if (res.status < 200 || res.status >= 300) {
 				return {
 					ok: false,
-					mode: backend.mode,
+					mode: activeBackend.mode,
 					error: extractErrorMessage(res.data, `Identifier save failed (HTTP ${res.status})`),
 				};
 			}
 
-			const parsed = parseAddIdentifierResponse(res.data, trimmed, backend.mode);
+			const parsed = parseAddIdentifierResponse(res.data, trimmed, activeBackend.mode);
 			if (parsed.ok && tags.length > 0 && !parsed.duplicate) {
 				const alreadyApplied =
 					res.data &&
 					typeof res.data === "object" &&
 					(res.data as { tagsApplied?: unknown }).tagsApplied === true;
 				if (!alreadyApplied) {
-					await this.applyTagsBestEffort(backend, parsed.key, tags);
+					await this.applyTagsBestEffort(activeBackend, parsed.key, tags);
 				}
 			}
 

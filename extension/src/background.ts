@@ -532,11 +532,16 @@ async function handleOpenLibrary(): Promise<{ ok: true; tabId?: number } | { ok:
 		return { ok: false, error: "Tabs API is unavailable" };
 	}
 
-	const libraryUrl = runtime.getURL(LIBRARY_PAGE_PATH);
-	const existing = await tabs.query({ url: `${libraryUrl}*` });
+	const settings = await loadSettings();
+	const baseLibraryUrl = runtime.getURL(LIBRARY_PAGE_PATH);
+	const libraryUrl =
+		settings.mode === "browser" ? `${baseLibraryUrl}?mode=browser` : baseLibraryUrl;
+	const existing = await tabs.query({ url: `${baseLibraryUrl}*` });
 	const first = existing[0];
 	if (first?.id !== undefined) {
-		await tabs.update(first.id, { active: true });
+		const updateProps =
+			first.url && first.url !== libraryUrl ? { active: true, url: libraryUrl } : { active: true };
+		await tabs.update(first.id, updateProps);
 		if (first.windowId !== undefined) {
 			await globalThis.chrome?.windows?.update(first.windowId, { focused: true });
 		}

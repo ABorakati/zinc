@@ -51,6 +51,7 @@ pub(super) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse
 fn served_here(method: &str, parts: &[&str]) -> bool {
     match parts {
         ["libraries"] => method == "GET",
+        ["browser", "db"] => method == "GET",
         ["tag-colors"] => true,
         ["attachments", _, "file" | "annotations" | "view-state"] => true,
         ["collections"] => method == "POST",
@@ -284,5 +285,9 @@ mod tests {
         assert_eq!(trash.status, 200, "{}", trash.text());
         let colours = srv.get("/api/tag-colors");
         assert_eq!(colours.status, 200);
+
+        let snap = srv.get("/api/browser/db");
+        assert_eq!(snap.status, 200);
+        assert!(snap.body.starts_with(&[0x1f, 0x8b]));
     }
 }

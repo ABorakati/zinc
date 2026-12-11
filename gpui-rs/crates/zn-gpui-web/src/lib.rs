@@ -7,6 +7,7 @@
 pub mod js_sql;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{App, AppContext as _, Bounds, Focusable, WindowBounds, WindowOptions, px, size};
 use zn_base::traits::{SqlBackend, SqlValue};
@@ -60,6 +61,37 @@ pub fn parse_launch_query(search: &str) -> LaunchQuery {
         }
     }
     out
+}
+
+static DB_RELOAD_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Returns true when the page protocol indicates a browser extension origin
+/// (`chrome-extension:`, `moz-extension:`, `safari-web-extension:`).
+pub fn is_extension_protocol(protocol: &str) -> bool {
+    matches!(
+        protocol.trim().to_ascii_lowercase().as_str(),
+        "chrome-extension:" | "moz-extension:" | "safari-web-extension:"
+    )
+}
+
+fn is_extension_context() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(win) = web_sys::window() {
+            if let Ok(protocol) = win.location().protocol() {
+                return is_extension_protocol(&protocol);
+            }
+        }
+    }
+    false
+}
+
+/// Signal the running GPUI app to reload items, collections, and tags from SQLite
+/// after `bootstrap.js` swaps in a fresher database snapshot from the extension bridge.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn zinc_notify_db_changed() {
+    DB_RELOAD_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
 fn read_launch_query() -> LaunchQuery {
@@ -135,7 +167,10 @@ fn open_web_backend() -> Box<dyn SqlBackend> {
 
 /// Launch the desktop [`zn_gpui_app::ZincApp`] inside the GPUI WebAssembly host.
 pub fn run_zinc_web() {
-    zn_ui_reader::register_memory_pdf(DEMO_PDF_URI, DEMO_PDF_BYTES.to_vec());
+    let is_extension = is_extension_context();
+    if !is_extension {
+        zn_ui_reader::register_memory_pdf(DEMO_PDF_URI, DEMO_PDF_BYTES.to_vec());
+    }
     let launch = read_launch_query();
 
     create_application()
@@ -146,17 +181,22 @@ pub fn run_zinc_web() {
 
             let app_state = cx.new(|_cx| {
                 let db = open_web_backend();
+                // Standalone web demo seeds 6 sample items when empty; browser extension pages
+                // load the user's real Desktop or Browser OPFS library and must never invent demo papers.
+                let seed_demo = !is_extension;
                 let mut st = AppState::open_with_backend(
                     db,
                     "web://library.sqlite".to_owned(),
-                    true,
+                    seed_demo,
                     true,
                 )
                 .expect("failed to initialize Zinc library state");
-                let _ = st.db().execute(
-                    "UPDATE attachments SET path = ? WHERE path IS NULL AND content_type = 'application/pdf'",
-                    &[SqlValue::Text(DEMO_PDF_URI.to_owned())],
-                );
+                if seed_demo {
+                    let _ = st.db().execute(
+                        "UPDATE attachments SET path = ? WHERE path IS NULL AND content_type = 'application/pdf'",
+                        &[SqlValue::Text(DEMO_PDF_URI.to_owned())],
+                    );
+                }
                 if let Some(mode) = launch.theme_mode {
                     st.theme_mode = mode;
                 }
@@ -165,6 +205,28 @@ pub fn run_zinc_web() {
                 }
                 st
             });
+
+            #[cfg(target_arch = "wasm32")]
+            if is_extension {
+                let state_reload = app_state.clone();
+                let mut seen_gen = DB_RELOAD_GENERATION.load(Ordering::SeqCst);
+                cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(250))
+                            .await;
+                        let current = DB_RELOAD_GENERATION.load(Ordering::SeqCst);
+                        if current != seen_gen {
+                            seen_gen = current;
+                            let _ = state_reload.update(cx, |s, cx| {
+                                s.reload_all_sync();
+                                cx.notify();
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
 
             let initial_theme = app_state.read(cx).build_theme_tokens();
             cx.set_global(initial_theme);
@@ -335,5 +397,16 @@ mod tests {
         );
         assert_eq!(parse_launch_query(""), LaunchQuery::default());
         assert_eq!(parse_launch_query("?theme=sepia&open=other&view=grid"), LaunchQuery::default());
+    }
+
+    #[test]
+    fn extension_protocol_detection_matches_browser_extensions_only() {
+        assert!(is_extension_protocol("chrome-extension:"));
+        assert!(is_extension_protocol("moz-extension:"));
+        assert!(is_extension_protocol("safari-web-extension:"));
+        assert!(is_extension_protocol("CHROME-EXTENSION:"));
+        assert!(!is_extension_protocol("https:"));
+        assert!(!is_extension_protocol("http:"));
+        assert!(!is_extension_protocol("file:"));
     }
 }

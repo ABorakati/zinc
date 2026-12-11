@@ -5,16 +5,49 @@
 // and launches zn_gpui_web.
 
 import sqlite3InitModule from "./sqlite/index.mjs";
-import init from "./pkg/zn_gpui_web.js";
+import init, * as znWasm from "./pkg/zn_gpui_web.js";
 
 const IDB_NAME = "zinc-web-storage";
 const IDB_VERSION = 1;
 const IDB_STORE = "databases";
 const IDB_KEY = "main";
 const PERSIST_DEBOUNCE_MS = 250;
+const BRIDGE_REFRESH_DEBOUNCE_MS = 250;
+const DEFAULT_DESKTOP_PORT = 23120;
 
 const MUTATING_SQL_RE =
   /^\s*(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|VACUUM|COMMIT|RELEASE|REINDEX|ANALYZE)\b/i;
+
+function isExtensionOrigin() {
+  const proto = String(window.location?.protocol || "").toLowerCase();
+  return (
+    proto === "chrome-extension:" ||
+    proto === "moz-extension:" ||
+    proto === "safari-web-extension:"
+  );
+}
+
+function setLoadingStatus(text) {
+  const status = document.getElementById("loading-status");
+  if (status) {
+    status.textContent = text;
+  }
+}
+
+async function gunzipIfNeeded(bytes, contentType = "") {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 2) {
+    return bytes;
+  }
+  const isGzipMagic = bytes[0] === 0x1f && bytes[1] === 0x8b;
+  if (!isGzipMagic && !String(contentType).toLowerCase().includes("gzip")) {
+    return bytes;
+  }
+  if (typeof DecompressionStream === "undefined") {
+    throw new Error("DecompressionStream('gzip') is unavailable in this browser");
+  }
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
 
 function setLoadingHidden() {
   const el = document.getElementById("loading");
@@ -277,7 +310,8 @@ function bindSqlParams(stmt, paramsJson) {
   }
 }
 
-async function setupSqliteBridge() {
+async function setupSqliteBridge(opts = {}) {
+  const skipIdbLoad = Boolean(opts.skipIdbLoad);
   const params = new URLSearchParams(window.location.search);
   const resetParam = params.get("reset");
   const shouldReset = resetParam === "1" || resetParam === "true";
@@ -302,7 +336,7 @@ async function setupSqliteBridge() {
   const handles = new Map([[1, db]]);
 
   let restoredFromIdb = false;
-  if (!shouldReset) {
+  if (!shouldReset && !skipIdbLoad) {
     try {
       const saved = await idbLoadBytes(IDB_KEY);
       if (saved && saved.byteLength > 0) {
@@ -313,10 +347,46 @@ async function setupSqliteBridge() {
     }
   }
 
-  let persistEnabled = true;
+  let persistEnabled = !skipIdbLoad;
   let persistTimer = null;
   let persistDirty = false;
   let persistInFlight = false;
+
+  const setPersistEnabled = (enabled) => {
+    persistEnabled = Boolean(enabled);
+    if (!persistEnabled) {
+      persistDirty = false;
+      if (persistTimer !== null) {
+        clearTimeout(persistTimer);
+        persistTimer = null;
+      }
+    }
+  };
+
+  const replaceMainDb = (bytes) => {
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength < 100) {
+      return false;
+    }
+    try {
+      if (
+        typeof sqlite3.capi.sqlite3_get_autocommit === "function" &&
+        sqlite3.capi.sqlite3_get_autocommit(db.pointer) === 0
+      ) {
+        return false;
+      }
+    } catch {
+      // Best-effort check.
+    }
+    const ok = deserializeMainDb(sqlite3, db, bytes);
+    if (ok) {
+      try {
+        db.exec("PRAGMA foreign_keys = ON;");
+      } catch {
+        // Non-fatal.
+      }
+    }
+    return ok;
+  };
 
   const exportMainBytes = () => {
     try {
@@ -408,9 +478,14 @@ async function setupSqliteBridge() {
   window.__zincResetDemoDb = resetDemoDb;
   window.__zincDb = {
     restoredFromIdb,
+    source: restoredFromIdb ? "indexeddb" : "memory",
+    hydratedBytes: 0,
+    hydratedAt: null,
     exportBytes: exportMainBytes,
     flushPersistence,
     resetDemoDb,
+    replaceMainDb,
+    setPersistEnabled,
   };
 
   const getDb = (handle) => {
@@ -473,7 +548,15 @@ async function setupSqliteBridge() {
     return BigInt(sqlite3.capi.sqlite3_last_insert_rowid(conn.pointer));
   };
 
-  return { sqlite3, db, restoredFromIdb, exportMainBytes, flushPersistence };
+  return {
+    sqlite3,
+    db,
+    restoredFromIdb,
+    exportMainBytes,
+    flushPersistence,
+    replaceMainDb,
+    setPersistEnabled,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -596,42 +679,234 @@ function installCanvasViewportSync() {
 // Optional Chrome/Edge Extension bridge (CONTRACT.md)
 // ---------------------------------------------------------------------------
 
+async function readConnectorSettings() {
+  try {
+    const storage = globalThis.chrome?.storage?.local;
+    if (storage && typeof storage.get === "function") {
+      const stored = await storage.get("zinc_connector_settings");
+      const s = stored?.zinc_connector_settings;
+      if (s && typeof s === "object") {
+        const port = Number(s.desktopPort);
+        return {
+          mode: typeof s.mode === "string" ? s.mode : "auto",
+          desktopPort:
+            Number.isInteger(port) && port >= 1 && port <= 65535 ? port : DEFAULT_DESKTOP_PORT,
+        };
+      }
+    }
+  } catch {
+    // Fall back to defaults.
+  }
+  return { mode: "auto", desktopPort: DEFAULT_DESKTOP_PORT };
+}
+
+async function fetchSnapshotFromDesktopHttp(desktopPort, signal) {
+  const res = await fetch(`http://127.0.0.1:${desktopPort}/api/browser/db`, {
+    method: "GET",
+    cache: "no-store",
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(`Desktop HTTP /api/browser/db returned HTTP ${res.status}`);
+  }
+  const raw = new Uint8Array(await res.arrayBuffer());
+  const bytes = await gunzipIfNeeded(raw, res.headers.get("content-type") || "");
+  return { bytes, source: "desktop-http" };
+}
+
+async function fetchBridgeDbSnapshot(bridge, { preferDesktopFirst = false, allowDesktopFallback = true, desktopPort = DEFAULT_DESKTOP_PORT } = {}) {
+  const tryDesktop = async (timeoutMs) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetchSnapshotFromDesktopHttp(desktopPort, controller.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // If the native messaging host wasn't registered (so bridge fell back to browser OPFS),
+  // still check Desktop HTTP first when not explicitly in browser-only mode so Open Library
+  // matches the popup's 3-tier waterfall (Desktop HTTP -> Native Host -> Browser OPFS).
+  if (preferDesktopFirst && allowDesktopFallback) {
+    try {
+      const desk = await tryDesktop(2000);
+      if (desk?.bytes?.byteLength >= 100) {
+        return desk;
+      }
+    } catch {
+      // Desktop HTTP not reachable; proceed to bridge (Browser OPFS).
+    }
+  }
+
+  let bridgeErr = null;
+  if (bridge) {
+    try {
+      const res = await bridge.apiFetch("/api/browser/db");
+      if (res.ok) {
+        const raw = new Uint8Array(await res.arrayBuffer());
+        const bytes = await gunzipIfNeeded(raw, res.headers.get("content-type") || "");
+        if (bytes.byteLength >= 100) {
+          return { bytes, source: `bridge-${bridge.mode || "unknown"}` };
+        }
+        bridgeErr = new Error("Empty SQLite snapshot from extension bridge");
+      } else {
+        bridgeErr = new Error(`Extension bridge /api/browser/db returned HTTP ${res.status}`);
+      }
+    } catch (err) {
+      bridgeErr = err;
+    }
+  }
+
+  if (allowDesktopFallback && !preferDesktopFirst) {
+    try {
+      return await tryDesktop(5000);
+    } catch (desktopErr) {
+      if (bridgeErr) {
+        console.warn("[zinc] bridge snapshot failed:", bridgeErr, "| desktop fallback:", desktopErr);
+      } else {
+        console.warn("[zinc] desktop snapshot fetch failed:", desktopErr);
+      }
+      return null;
+    }
+  }
+
+  if (bridgeErr) {
+    console.warn("[zinc] browser library snapshot failed:", bridgeErr);
+  }
+  return null;
+}
+
+async function hydrateSqliteFromBridge(bridge, sqliteCtx, opts = {}) {
+  const snap = await fetchBridgeDbSnapshot(bridge, opts);
+  if (!snap || !snap.bytes || snap.bytes.byteLength < 100) {
+    return false;
+  }
+  const replaced = sqliteCtx.replaceMainDb(snap.bytes);
+  if (replaced) {
+    sqliteCtx.setPersistEnabled(false);
+    if (window.__zincDb) {
+      window.__zincDb.source = snap.source;
+      window.__zincDb.hydratedBytes = snap.bytes.byteLength;
+      window.__zincDb.hydratedAt = Date.now();
+    }
+  }
+  return replaced;
+}
+
 async function maybeInitExtensionBridge(sqliteCtx) {
   const params = new URLSearchParams(window.location.search);
-  const isBrowserMode = params.get("mode") === "browser";
+  const queryBrowserMode = params.get("mode") === "browser";
   const hasChromeRuntime =
     typeof globalThis.chrome !== "undefined" && Boolean(globalThis.chrome?.runtime?.id);
 
-  if (!isBrowserMode && !hasChromeRuntime) {
+  if (!queryBrowserMode && !hasChromeRuntime) {
     window.__ZINC_EXTENSION_BRIDGE__ = null;
     return null;
   }
 
+  const extSettings = await readConnectorSettings();
+  const isBrowserMode = queryBrowserMode || extSettings.mode === "browser";
+
+  let bridge = null;
   try {
     const { initExtensionBridge } = await import("./extension-bridge.js");
-    const bridge = await initExtensionBridge({
+    bridge = await initExtensionBridge({
+      mode: isBrowserMode ? "browser" : undefined,
       serializeDb: sqliteCtx?.exportMainBytes,
       flushPersistence: sqliteCtx?.flushPersistence,
     });
-    if (bridge) {
-      bridge.onChanged(() => {
-        void bridge.syncFromBridge();
-      });
-      // Warm bridge state in the background without blocking first paint.
-      void bridge.syncFromBridge();
-    }
-    return bridge;
   } catch (err) {
     console.warn("[zinc] extension bridge initialization failed:", err);
     window.__ZINC_EXTENSION_BRIDGE__ = null;
-    return null;
+  }
+
+  const allowDesktopFallback = !isBrowserMode && extSettings.mode !== "native";
+  const preferDesktopFirst =
+    allowDesktopFallback && (!bridge || bridge.mode === "browser" || extSettings.mode === "desktop");
+  const snapOpts = {
+    preferDesktopFirst,
+    allowDesktopFallback,
+    desktopPort: extSettings.desktopPort,
+  };
+
+  setLoadingStatus("Loading your Zinc library…");
+  await hydrateSqliteFromBridge(bridge, sqliteCtx, snapOpts);
+
+  if (bridge) {
+    // Keep bridge state metadata fresh in the background without blocking first paint.
+    void bridge.syncFromBridge();
+  }
+
+  return { bridge, snapOpts };
+}
+
+function wireLiveBridgeRefresh(bridgeCtx, sqliteCtx) {
+  if (!bridgeCtx) return;
+  const { bridge, snapOpts } = bridgeCtx;
+  let refreshTimer = null;
+  let refreshInFlight = false;
+  let refreshQueued = false;
+
+  const runRefresh = async () => {
+    if (refreshInFlight) {
+      refreshQueued = true;
+      return;
+    }
+    refreshInFlight = true;
+    try {
+      const ok = await hydrateSqliteFromBridge(bridge, sqliteCtx, snapOpts);
+      if (ok && typeof znWasm.zinc_notify_db_changed === "function") {
+        znWasm.zinc_notify_db_changed();
+      }
+      if (bridge) {
+        void bridge.syncFromBridge();
+      }
+    } catch (err) {
+      console.warn("[zinc] live library refresh failed:", err);
+    } finally {
+      refreshInFlight = false;
+      if (refreshQueued) {
+        refreshQueued = false;
+        scheduleRefresh();
+      }
+    }
+  };
+
+  const scheduleRefresh = () => {
+    if (refreshTimer !== null) {
+      clearTimeout(refreshTimer);
+    }
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      void runRefresh();
+    }, BRIDGE_REFRESH_DEBOUNCE_MS);
+  };
+
+  if (bridge && typeof bridge.onChanged === "function") {
+    bridge.onChanged(() => {
+      scheduleRefresh();
+    });
+  }
+
+  // Also refresh when the user switches back to the Library tab after saving from another tab.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      scheduleRefresh();
+    }
+  });
+
+  if (window.__zincDb) {
+    window.__zincDb.refreshFromBridge = runRefresh;
   }
 }
 
 async function boot() {
-  const sqliteCtx = await setupSqliteBridge();
-  await maybeInitExtensionBridge(sqliteCtx);
+  const inExtension = isExtensionOrigin();
+  const sqliteCtx = await setupSqliteBridge({ skipIdbLoad: inExtension });
+  const bridgeCtx = await maybeInitExtensionBridge(sqliteCtx);
   await init();
+  wireLiveBridgeRefresh(bridgeCtx, sqliteCtx);
   installCanvasViewportSync();
   setLoadingHidden();
 }

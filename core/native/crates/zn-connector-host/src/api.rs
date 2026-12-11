@@ -263,6 +263,7 @@ pub const ROUTES: &[Rule] = &[
     rq(GET, "translate/export-formats", &["all"]),
     r(GET, "translators/status"),
     r(POST, "translators/sync"),
+    r(GET, "browser/db"),
     // citations
     r(&["GET", "PUT"], "cite/settings"),
     rq(
@@ -1171,6 +1172,26 @@ pub fn dispatch_api_with_http(
 
     if path.starts_with("/api/bbt/") {
         return handle_bbt(db, req);
+    }
+
+    if path == "/api/browser/db" {
+        if method != "GET" {
+            return Err(CoreError::http(405, "method not allowed"));
+        }
+        let raw = zn_core::db::rusqlite_backend::RusqliteBackend::export_metadata_snapshot(db)?;
+        let gz = zn_core::gzip_fast(&raw)?;
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "content-type".to_owned(),
+            "application/x-sqlite3+gzip".to_owned(),
+        );
+        headers.insert("x-zinc-snapshot".to_owned(), "metadata-gzip".to_owned());
+        headers.insert("cache-control".to_owned(), "no-store".to_owned());
+        return Ok(Some(ApiResponse {
+            status: 200,
+            headers,
+            body: gz,
+        }));
     }
 
     if path == "/api/translators/status" {
@@ -2879,5 +2900,25 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("desktop app"));
+
+        // Compact gzipped metadata SQLite snapshot for extension Open Library (full allowlist + handler)
+        let snap_res = forward_api(
+            &mut &db,
+            ApiCall {
+                http: "GET".to_owned(),
+                path: "/api/browser/db".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+            },
+            None,
+        );
+        assert_eq!(snap_res.status, 200);
+        assert_eq!(
+            snap_res.headers.get("content-type").map(String::as_str),
+            Some("application/x-sqlite3+gzip")
+        );
+        assert!(snap_res.body.starts_with(&[0x1f, 0x8b]));
+        let raw_sqlite = zn_core::gunzip(&snap_res.body).expect("gunzip snapshot");
+        assert!(raw_sqlite.starts_with(b"SQLite format 3\0"));
     }
 }

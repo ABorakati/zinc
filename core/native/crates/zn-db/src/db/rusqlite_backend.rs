@@ -79,6 +79,162 @@ impl RusqliteBackend {
         Ok(db)
     }
 
+    /// Exports a compact, self-contained SQLite 3 image containing all user metadata tables
+    /// (`libraries`, `collections`, `items`, `collection_items`, `item_tags`, `attachments`,
+    /// `annotations`, `saved_searches`, `bbt_keys`, `tag_colors`, `view_state`) without the large
+    /// `change_log`, `fulltext`, or `sync_base` history tables.
+    ///
+    /// Uses an in-memory migrated SQLite DB + `VACUUM INTO` to produce a single rollback-journal
+    /// database file suitable for `sqlite3_deserialize` in `zn-gpui-web`.
+    pub fn export_metadata_snapshot(source: &dyn SqlBackend) -> CoreResult<Vec<u8>> {
+        const METADATA_TABLES: &[&str] = &[
+            "libraries",
+            "collections",
+            "items",
+            "collection_items",
+            "item_tags",
+            "attachments",
+            "annotations",
+            "saved_searches",
+            "bbt_keys",
+            "tag_colors",
+            "view_state",
+        ];
+
+        let dest = Self::open_library(":memory:")?;
+        dest.execute_batch("PRAGMA foreign_keys = OFF;")?;
+
+        // Drop all triggers before bulk copy so inserting 100k+ tags/items does not fire
+        // per-row FTS5/change_log triggers; we rebuild the FTS indexes once and restore triggers.
+        let trigger_defs: Vec<(String, String)> = dest
+            .query_rows(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
+                &[],
+            )?
+            .into_iter()
+            .filter_map(|r| {
+                Some((
+                    r.get_str("name")?.to_owned(),
+                    r.get_str("sql")?.to_owned(),
+                ))
+            })
+            .collect();
+        for (name, _) in &trigger_defs {
+            dest.execute(&format!("DROP TRIGGER IF EXISTS \"{name}\""), &[])?;
+        }
+
+        // Read existing tables on both sides so schema drift never causes failures.
+        let table_columns = |backend: &dyn SqlBackend, table: &str| -> CoreResult<Vec<String>> {
+            let rows = backend.query_rows(&format!("PRAGMA table_info(\"{table}\")"), &[])?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|r| r.get_str("name").map(str::to_owned))
+                .collect())
+        };
+
+        dest.execute_batch("BEGIN IMMEDIATE;")?;
+        let copy_res = (|| -> CoreResult<()> {
+            for &table in METADATA_TABLES {
+                let src_cols = table_columns(source, table)?;
+                if src_cols.is_empty() {
+                    continue;
+                }
+                let dst_cols = table_columns(&dest, table)?;
+                if dst_cols.is_empty() {
+                    continue;
+                }
+                let shared: Vec<String> = src_cols
+                    .into_iter()
+                    .filter(|c| dst_cols.contains(c))
+                    .collect();
+                if shared.is_empty() {
+                    continue;
+                }
+
+                // Clear any default seed row (e.g. libraries id=1) before copying exact source rows.
+                dest.execute(&format!("DELETE FROM \"{table}\""), &[])?;
+
+                let col_list = shared
+                    .iter()
+                    .map(|c| format!("\"{c}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let placeholders = vec!["?"; shared.len()].join(", ");
+                let select_sql = format!("SELECT {col_list} FROM \"{table}\"");
+                let insert_sql =
+                    format!("INSERT OR REPLACE INTO \"{table}\" ({col_list}) VALUES ({placeholders})");
+
+                let rows = source.query_rows(&select_sql, &[])?;
+                if rows.is_empty() {
+                    continue;
+                }
+
+                let conn = dest.conn.borrow();
+                let mut stmt = conn
+                    .prepare(&insert_sql)
+                    .map_err(|e| CoreError::Sql(e.to_string()))?;
+                for row in rows {
+                    let vals: Vec<SqlValue> = shared
+                        .iter()
+                        .map(|c| row.get(c).cloned().unwrap_or(SqlValue::Null))
+                        .collect();
+                    stmt.execute(params_from_iter(vals.iter().map(SqlValueRef)))
+                        .map_err(|e| CoreError::Sql(e.to_string()))?;
+                }
+            }
+
+            // Drop the large all-fields trigram table (`quick_all`, ~54 MiB on 7k items) from the
+            // transient browser snapshot: `zn-db` checks `has_quick_all()` at query time and falls
+            // back cleanly to `LIKE`, while `quick_search` and `tag_trigram` stay fast and compact.
+            dest.execute("DROP TABLE IF EXISTS quick_all", &[])?;
+            crate::migrations::rebuild_quick_index(&dest)?;
+            crate::migrations::rebuild_tag_trigram(&dest)?;
+            Ok(())
+        })();
+
+        match copy_res {
+            Ok(()) => {
+                for (name, sql) in &trigger_defs {
+                    if name.starts_with("quick_all_") {
+                        continue;
+                    }
+                    dest.execute_batch(sql)?;
+                }
+                dest.execute_batch("COMMIT; PRAGMA foreign_keys = ON;")?;
+            }
+            Err(err) => {
+                let _ = dest.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        }
+
+        // Write a clean, single-file rollback-journal SQLite image via VACUUM INTO.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "zn-meta-snap-{}-{nanos}-{seq}.sqlite",
+            std::process::id()
+        ));
+        let tmp_str = tmp_path.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let vacuum_res = {
+            let conn = dest.conn.borrow();
+            conn.execute("VACUUM INTO ?1", [&tmp_str])
+                .map_err(|e| CoreError::Sql(e.to_string()))
+        };
+        let bytes = match vacuum_res {
+            Ok(_) => std::fs::read(&tmp_path).map_err(|e| CoreError::Io(e.to_string())),
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_file(&tmp_path);
+        bytes
+    }
+
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -215,5 +371,64 @@ mod tests {
         assert_eq!(rows[0].get("empty"), Some(&SqlValue::Null));
         assert_eq!(rows[1].get_i64("id"), Some(2));
         assert_eq!(rows[1].get_str("label"), Some("beta"));
+    }
+
+    #[test]
+    fn export_metadata_snapshot_copies_library_rows_and_strips_change_log() {
+        let src = RusqliteBackend::open_library(":memory:").unwrap();
+        src.execute(
+            "INSERT INTO collections (key, name, parent_key, library_id) VALUES ('COLSNAP1', 'Clinical Trials', NULL, 1)",
+            &[],
+        )
+        .unwrap();
+        src.execute(
+            "INSERT INTO items (key, item_type, data, library_id, date_added, date_modified) VALUES ('ITMSNAP1', 'journalArticle', '{\"key\":\"ITMSNAP1\",\"itemType\":\"journalArticle\",\"title\":\"Snapshot Verification Paper\",\"date\":\"2026\"}', 1, '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')",
+            &[],
+        )
+        .unwrap();
+        src.execute(
+            "INSERT INTO collection_items (collection_key, item_key) VALUES ('COLSNAP1', 'ITMSNAP1')",
+            &[],
+        )
+        .unwrap();
+        src.execute(
+            "INSERT INTO item_tags (item_key, tag) VALUES ('ITMSNAP1', 'hepatology')",
+            &[],
+        )
+        .unwrap();
+
+        let bytes = RusqliteBackend::export_metadata_snapshot(&src).unwrap();
+        assert!(bytes.starts_with(b"SQLite format 3\0"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "zinc-snap-verify-{}.sqlite",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &bytes).unwrap();
+        let reopened = RusqliteBackend::open_existing(tmp.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let items = reopened
+            .query_rows("SELECT key, item_type FROM items WHERE key = 'ITMSNAP1'", &[])
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].get_str("item_type"), Some("journalArticle"));
+
+        let cols = reopened
+            .query_rows("SELECT name FROM collections WHERE key = 'COLSNAP1'", &[])
+            .unwrap();
+        assert_eq!(cols.len(), 1);
+        assert_eq!(cols[0].get_str("name"), Some("Clinical Trials"));
+
+        let tags = reopened
+            .query_rows("SELECT tag FROM item_tags WHERE item_key = 'ITMSNAP1'", &[])
+            .unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].get_str("tag"), Some("hepatology"));
+
+        let changelog = reopened
+            .query_rows("SELECT count(*) AS n FROM change_log", &[])
+            .unwrap();
+        assert_eq!(changelog[0].get_i64("n"), Some(0));
     }
 }
