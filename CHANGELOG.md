@@ -6,6 +6,20 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.4.11] - 2026-12-11
+
+### Changed
+- **Faster Startup, Lower Memory, & Smoother Idle Power Usage:** cut idle VSync and timer wakeups, lazy-loaded bundled fonts and deferred CSL disk scans on startup, wired `rusty_alloc` 2.7.1, added SIMD recoloring/MLP kernels in the PDF reader and ONNX runtime, and enabled trigram prefiltering in advanced search evaluation.
+- **Faster Citations & Word Document Edits:** parallelized cold citation formatting in `citeproc-rs` while skipping Rayon fan-out on warm single-citation Word edits (cutting 300-citation APA warm edits from ~23–32 ms to ~4.8 ms and Vancouver from ~10–11 ms to ~1.8 ms).
+- **Leaner Top Chrome & Forge Linux/macOS Builds (#19):** removed redundant status badges from the top bar and switched Linux and macOS CI/release builds to Forge.
+
+### Fixed
+- **Settings > Plugins Layout & Zotero Translators Guide:** fixed text wrapping and overflow in the **WASM web extractors** and **Optional Zotero site translators** cards so long captions and empty-state banners no longer overlap buttons or clip past the card edge, and added a direct **Browse List** link (`github.com/zotero/translators`) with one-click and manual installation instructions.
+- **Startup Peak Memory Spike (`VmHWM`):** stopped the short-lived `zn-bbt-backfill` startup worker from opening a second 256 MiB SQLite `mmap` and re-running schema migration checks, cutting startup peak `VmHWM` by ~93.5 MiB on large libraries.
+- **Linux AppImage Login Autostart:** preferred `$APPIMAGE` over `std::env::current_exe()` when writing `~/.config/autostart/org.zinc.app.service.desktop` so autostart survives reboot instead of pointing at an ephemeral `/tmp/.mount_*` path.
+- **Malformed PDF Parser Panics:** upgraded `hayro` from 0.8 to 0.10 to prevent parser panics on malformed PDFs.
+- **Zotero Sync & Web Extractor Metadata:** recorded the exact `dateModified` Zotero holds as the push baseline in `zn-sync`, honored schema-mapped title fields (`caseName`, `nameOfAct`) in the web extractor, serialized deferred CSL disk scans, and scoped registered font tracking per GPUI `App` instance.
+
 ## [0.4.10] - 2026-12-10
 
 ### Added

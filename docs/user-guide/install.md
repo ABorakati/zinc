@@ -152,7 +152,7 @@ All desktop packages, `Zinc-Extension-<version>.zip`, and `Zinc-Web-v<version>.z
 
 ```bash
 gh attestation verify Zinc-linux-x64.AppImage -R ABorakati/zinc
-gh attestation verify Zinc-Extension-0.4.10.zip -R ABorakati/zinc
+gh attestation verify Zinc-Extension-0.4.11.zip -R ABorakati/zinc
 ```
 
 ## Notes
