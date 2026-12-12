@@ -9,10 +9,10 @@
 //! - while dragging, and for a moment after the wheel stops, a pill beside the thumb names the group
 //!   at the top of the view (with its item count), or the sort value / item position when ungrouped.
 //!
-//! Everything is computed from a [`ScrollModel`]: the running height of every row, built from row
-//! counts and fixed row heights (plus an allowance for rows that are still loading in the
-//! background). Finding the row or group at a scroll position is a binary search, so dragging
-//! stays instant with tens of thousands of items.
+//! Everything is computed from a [`ScrollModel`]: the running height of every row, built from each
+//! card's own height and fixed header, child and table row heights (plus an allowance for rows that
+//! are still loading in the background). Finding the row or group at a scroll position is a binary
+//! search, so dragging stays instant with tens of thousands of items.
 
 use std::time::Duration;
 
@@ -181,10 +181,13 @@ impl ScrollModel {
     }
 }
 
-/// Row model for the card list: group headers, cards and expanded child rows have different heights.
+/// Row model for the card list: group headers and expanded child rows have fixed heights, and
+/// every card its own (`item_h` of the card's item index), so the model's running heights match
+/// the list exactly. Rows still loading count `est_unloaded_h` each.
 pub(crate) fn card_model(
     rows: &[CardListRow],
-    item_h: f32,
+    item_h: impl Fn(usize) -> f32,
+    est_unloaded_h: f32,
     header_h: f32,
     child_h: f32,
     last_child_tail: f32,
@@ -196,11 +199,11 @@ pub(crate) fn card_model(
             headers.push(i);
             header_h
         }
-        CardListRow::Item { .. } => item_h,
+        CardListRow::Item { item_index, .. } => item_h(*item_index),
         CardListRow::Child { is_last, .. } => child_h + if *is_last { last_child_tail } else { 0.0 },
     });
     let loaded: Vec<f32> = heights.collect();
-    ScrollModel::new(loaded, headers, unloaded_rows as f32 * item_h)
+    ScrollModel::new(loaded, headers, unloaded_rows as f32 * est_unloaded_h)
 }
 
 /// Row model for the table: every row is the same height.
@@ -766,10 +769,10 @@ pub(crate) fn render_scrollbar(
     Some(overlay.into_any_element())
 }
 
-/// Heights the card list model uses for the current density and UI scale.
-pub(crate) fn card_heights(item_h: f32, compact: bool, scale: f32) -> (f32, f32, f32, f32) {
+/// Fixed heights `(group header, child row, last child's extra tail)` the card list model uses
+/// for the current density and UI scale.
+pub(crate) fn card_heights(compact: bool, scale: f32) -> (f32, f32, f32) {
     (
-        item_h,
         CARD_HEADER_H * scale,
         card_child_height(compact, scale),
         card_child_tail(scale),
@@ -923,7 +926,7 @@ mod tests {
                 rows.push(CardListRow::Item { item_index: g * 50 + i, expanded: false });
             }
         }
-        let model = card_model(&rows, 132.0, 49.0, 36.0, 0.0, 0);
+        let model = card_model(&rows, |_| 132.0, 132.0, 49.0, 36.0, 0.0, 0);
         assert_eq!(model.rows(), 240 * 51);
         let start = std::time::Instant::now();
         let mut hits = 0usize;
@@ -962,9 +965,50 @@ mod tests {
             },
             CardListRow::Item { item_index: 1, expanded: false },
         ];
-        let m = card_model(&rows, 132.0, 49.0, 36.0, 10.0, 3);
+        let m = card_model(&rows, |_| 132.0, 132.0, 49.0, 36.0, 10.0, 3);
         assert_eq!(m.loaded_height(), 49.0 + 132.0 + 36.0 + 10.0 + 132.0);
         assert_eq!(m.total_height(), m.loaded_height() + 3.0 * 132.0);
+        assert_eq!(m.group_header_at(3), Some(0));
+    }
+
+    #[test]
+    fn card_model_uses_each_cards_own_height() {
+        // Cards of 90, 150 and 120 px (by item index, not row index) under one header of 40.
+        let heights = [90.0_f32, 150.0, 120.0];
+        let rows = vec![
+            header("2024", 3),
+            CardListRow::Item { item_index: 2, expanded: false },
+            CardListRow::Item { item_index: 0, expanded: false },
+            CardListRow::Item { item_index: 1, expanded: false },
+        ];
+        let m = card_model(
+            &rows,
+            |ix| heights.get(ix).copied().unwrap_or(100.0),
+            100.0,
+            40.0,
+            36.0,
+            0.0,
+            4,
+        );
+        assert_eq!(m.rows(), 4);
+        assert_eq!(m.offset_of(0, 0.0), 0.0);
+        assert_eq!(m.offset_of(1, 0.0), 40.0);
+        assert_eq!(m.offset_of(2, 0.0), 160.0, "after the 120 px card at index 2");
+        assert_eq!(m.offset_of(3, 0.0), 250.0, "after the 90 px card at index 0");
+        assert_eq!(m.offset_of(3, 999.0), 400.0, "clamped inside the 150 px card");
+        assert_eq!(m.loaded_height(), 400.0);
+        assert_eq!(m.total_height(), 400.0 + 4.0 * 100.0, "unloaded rows use the estimate");
+
+        assert_eq!(m.row_at(39.9).0, 0);
+        assert_eq!(m.row_at(40.0), (1, 0.0));
+        assert_eq!(m.row_at(159.0), (1, 119.0));
+        assert_eq!(m.row_at(160.0), (2, 0.0));
+        assert_eq!(m.row_at(300.0), (3, 50.0));
+        assert_eq!(m.row_at(10_000.0).0, 3);
+        for y in [0.0, 20.0, 40.0, 100.0, 160.0, 249.0, 250.0, 399.0] {
+            let (row, within) = m.row_at(y);
+            assert!((m.offset_of(row, within) - y).abs() < 0.001, "y={y}");
+        }
         assert_eq!(m.group_header_at(3), Some(0));
     }
 
@@ -976,7 +1020,7 @@ mod tests {
             header("February 2024", 1),
             CardListRow::Item { item_index: 1, expanded: false },
         ];
-        let model = card_model(&rows, 100.0, 40.0, 30.0, 0.0, 0);
+        let model = card_model(&rows, |_| 100.0, 100.0, 40.0, 30.0, 0.0, 0);
         let items = vec![item("A", "First", Some(2024)), item("B", "Second", Some(2024))];
         let at = |row| {
             scroll_label(&model, row, |i| rows.get(i).map(card_row_ref), &items, Some("title"), 2)
@@ -996,7 +1040,7 @@ mod tests {
             CardListRow::Item { item_index: 0, expanded: false },
             CardListRow::Item { item_index: 1, expanded: false },
         ];
-        let model = card_model(&rows, 100.0, 40.0, 30.0, 0.0, 0);
+        let model = card_model(&rows, |_| 100.0, 100.0, 40.0, 30.0, 0.0, 0);
         let items = vec![item("A", "alpha paper", Some(2019)), item("B", "", None)];
         let label = |row, key| {
             scroll_label(&model, row, |i| rows.get(i).map(card_row_ref), &items, key, 12_000)

@@ -1,14 +1,15 @@
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use gpui::{
-    div, list, px, AnyView, App, AppContext, ClickEvent, Context, Entity, FocusHandle, FontWeight,
-    Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
-    Point, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, list, px, AnyElement, AnyView, App, AppContext, ClickEvent, Context, Div, Entity,
+    FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled, Window,
 };
+use serde_json::Value;
 use zn_ui_state::{
-    AppState, CardDensity, ChildSummary, CitationCopy, DragItemsPayload, GroupBy, ItemSummary,
-    LibraryView, MenuAction, ViewMode,
+    AppState, CardDensity, CardTileMode, CardViewConfig, ChildSummary, CitationCopy,
+    DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction, ViewMode,
 };
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, safe_truncate_chars, Dir};
 use zn_ui_theme::{
@@ -17,11 +18,11 @@ use zn_ui_theme::{
     ThemeTokens, WhenExt,
 };
 
+use crate::card_thumbs::{render_card_tile, resolve_card_tile, CardTile};
 use crate::drag::{build_drag_payload, DragGhostView};
 use crate::groups::{
     authors_text, child_label, child_look, compute_groups, extra_attachments, field_str,
-    is_regular, is_starred, needs_full_text, open_label, plural, webpage_of, DisplayGroup,
-    STAR_TAG,
+    is_regular, is_starred, needs_full_text, open_label, webpage_of, DisplayGroup, STAR_TAG,
 };
 use crate::menus::item_context_menu;
 use crate::ItemsPaneView;
@@ -53,78 +54,452 @@ pub(crate) fn group_header_padding(_scale: f32) -> (f32, f32) {
     (10.0, 10.0)
 }
 
-/// Height of the card's title row (title line vs. hover action buttons).
-fn card_title_row_height(compact: bool, scale: f32) -> f32 {
-    let title_lh = (if compact { 19.5 } else { 21.5 }) * scale;
-    let right_btns_h = if compact { 22.0 } else { 24.0 };
-    title_lh.max(right_btns_h).ceil()
+/// Responsive layout of a card, picked from the list pane's width before the UI scale.
+/// - `Narrow`: the title block sits beside the tile; actions and the mark row (chips, star,
+///   year) move to a footer row under the body.
+/// - `Medium`: the mark row and icon-only actions sit in a right rail.
+/// - `Wide`: as `Medium`, with the primary action labelled.
+/// - `Spacious`: as `Wide`, with every action labelled.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CardTier {
+    Narrow,
+    Medium,
+    Wide,
+    Spacious,
 }
 
-/// Height of a tag pill inside a card, growing with large UI scales so text never clips.
-fn card_tag_pill_height(compact: bool, scale: f32) -> f32 {
-    let tag_font = (if compact { 10.2 } else { 11.0 }) * scale;
-    let base: f32 = if compact { 17.0 } else { 20.0 };
-    base.max((tag_font * 1.45).ceil() + 2.0)
+impl CardTier {
+    pub(crate) fn of(pane_w: f32, scale: f32) -> Self {
+        // Not measured yet: lay out as Wide, so the first frame does not flash the narrow layout.
+        if pane_w.is_nan() || pane_w <= 0.0 {
+            return Self::Wide;
+        }
+        let logical = pane_w / scale.max(0.5);
+        if logical < 540.0 {
+            Self::Narrow
+        } else if logical < 720.0 {
+            Self::Medium
+        } else if logical < 880.0 {
+            Self::Wide
+        } else {
+            Self::Spacious
+        }
+    }
+
+    fn actions_in_rail(self) -> bool {
+        self != Self::Narrow
+    }
+
+    fn primary_labeled(self) -> bool {
+        self != Self::Medium
+    }
+
+    fn secondary_labeled(self) -> bool {
+        self == Self::Spacious
+    }
+
+    /// Wide layouts name the website in the source line of an item without a PDF.
+    fn host_cue(self) -> bool {
+        matches!(self, Self::Wide | Self::Spacious)
+    }
 }
 
-/// Height of an action button or count chip in a card's bottom row.
+/// Vertical padding the list row puts around a card (`pt(2)` + `pb(2)`).
+const CARD_OUTER_PAD_Y: f32 = 4.0;
+/// The card's 1 px border, top and bottom.
+const CARD_BORDER_Y: f32 = 2.0;
+/// Rounding allowance, so text laid out a fraction taller than estimated never clips.
+const CARD_SLACK_Y: f32 = 2.0;
+/// Room under the action buttons for their press shadow.
+const ACTION_STRIP_PB: f32 = 4.0;
+/// Side of the selection checkbox in the lead strip.
+const CARD_CHECKBOX_W: f32 = 16.0;
+/// Top inset of the checkbox and the icon column, so they line up with the title's first line.
+const CARD_LEAD_PT: f32 = 3.0;
+/// Gap between the action strip and the mark row in a narrow card's footer.
+const CARD_FOOTER_GAP: f32 = 8.0;
+/// Gap between the count chips, the star and the year in the mark row.
+const MARK_GAP: f32 = 6.0;
+
+/// Sizes (px) of every part of a card at one density and UI scale. Rendering and the height
+/// estimate both read them, so a card's fixed row height always matches its content.
+#[derive(Debug, Clone, Copy)]
+struct CardMetrics {
+    compact: bool,
+    scale: f32,
+    pad_t: f32,
+    pad_b: f32,
+    title_font: f32,
+    title_lh: f32,
+    meta_font: f32,
+    meta_mt: f32,
+    meta_lh: f32,
+    pill_font: f32,
+    pill_h: f32,
+    source_h: f32,
+    abs_font: f32,
+    abs_mt: f32,
+    abs_lh: f32,
+    abs_h: f32,
+    tags_mt: f32,
+    tag_font: f32,
+    tag_pill_h: f32,
+    btn_h: f32,
+    mark_font: f32,
+    mark_h: f32,
+    rail_gap: f32,
+    foot_mt: f32,
+    band_gap: f32,
+    tile_w: f32,
+    tile_h: f32,
+    icon_sz: f32,
+    twisty_mt: f32,
+    twisty_sz: f32,
+}
+
+impl CardMetrics {
+    fn new(compact: bool, scale: f32) -> Self {
+        let pick = |c: f32, r: f32| if compact { c } else { r };
+        let meta_font = pick(11.8, 12.8) * scale;
+        let meta_lh = (meta_font * 1.45).ceil();
+        let pill_font = pick(10.0, 10.6) * scale;
+        let pill_h = pick(16.0, 18.0).max((pill_font * 1.45).ceil() + 2.0);
+        let abs_lh = pick(14.5, 16.5) * scale;
+        let tag_font = pick(10.2, 11.0) * scale;
+        let mark_font = 12.0 * scale;
+        Self {
+            compact,
+            scale,
+            pad_t: pick(6.0, 10.0),
+            pad_b: pick(6.0, 10.0),
+            title_font: pick(14.0, 15.0) * scale,
+            title_lh: (pick(19.5, 21.5) * scale).ceil(),
+            meta_font,
+            meta_mt: pick(2.0, 3.0),
+            meta_lh,
+            pill_font,
+            pill_h,
+            source_h: meta_lh.max(pill_h),
+            abs_font: pick(11.0, 11.8) * scale,
+            abs_mt: pick(2.0, 4.0),
+            abs_lh,
+            abs_h: (abs_lh * 2.0).ceil(),
+            tags_mt: pick(3.0, 5.0),
+            tag_font,
+            tag_pill_h: pick(17.0, 20.0).max((tag_font * 1.45).ceil() + 2.0),
+            btn_h: card_action_btn_height(compact, scale),
+            mark_font,
+            mark_h: pick(20.0, 22.0).max((mark_font * 1.45).ceil() + 4.0),
+            rail_gap: pick(4.0, 6.0),
+            foot_mt: pick(4.0, 7.0),
+            band_gap: pick(10.0, 12.0),
+            tile_w: pick(40.0, 44.0),
+            tile_h: pick(52.0, 58.0),
+            icon_sz: pick(16.0, 18.0),
+            twisty_mt: pick(2.0, 6.0),
+            twisty_sz: pick(16.0, 20.0),
+        }
+    }
+
+    /// Height of the action strip: the buttons plus room for their press shadow.
+    fn strip_h(&self) -> f32 {
+        self.btn_h + ACTION_STRIP_PB
+    }
+
+    /// Height of the right rail: the mark row above the action strip.
+    fn rail_h(&self, has_mark: bool, has_actions: bool) -> f32 {
+        let mark = if has_mark { self.mark_h } else { 0.0 };
+        let actions = if has_actions { self.strip_h() } else { 0.0 };
+        let gap = if has_mark && has_actions {
+            self.rail_gap
+        } else {
+            0.0
+        };
+        mark + gap + actions
+    }
+
+    /// Height of a narrow card's footer row (the mark row is centred on the buttons).
+    fn footer_h(&self, has_mark: bool, has_actions: bool) -> f32 {
+        if has_actions {
+            self.strip_h()
+        } else if has_mark {
+            self.mark_h
+        } else {
+            0.0
+        }
+    }
+
+    /// Height of the lead strip: the checkbox, and the icon column with the expand twisty.
+    fn lead_h(&self, cfg: &CardViewConfig, has_children: bool) -> f32 {
+        let checkbox = if cfg.show_checkbox {
+            CARD_LEAD_PT + CARD_CHECKBOX_W
+        } else {
+            0.0
+        };
+        let icon_h = if cfg.show_icons { self.icon_sz } else { 0.0 };
+        let twisty_h = match (has_children, cfg.show_icons) {
+            (false, _) => 0.0,
+            (true, true) => self.twisty_mt + self.twisty_sz,
+            (true, false) => self.twisty_sz,
+        };
+        let column = if lead_column_shown(cfg, has_children) {
+            CARD_LEAD_PT + icon_h + twisty_h
+        } else {
+            0.0
+        };
+        checkbox.max(column)
+    }
+}
+
+/// Height of an action button in a card.
 fn card_action_btn_height(compact: bool, scale: f32) -> f32 {
     let btn_font = 12.0 * scale;
     let base: f32 = if compact { 22.0 } else { 26.0 };
     base.max((btn_font * 1.45).ceil() + 6.0)
 }
 
-/// Fixed row height of a collapsed card, derived from the actual vertical chrome, margins,
-/// fixed-height buttons/pills, and scaled text lines so nothing clips at any density or UI scale.
-pub(crate) fn card_row_height(
-    compact: bool,
-    show_abstract: bool,
-    show_tags: bool,
-    scale: f32,
-) -> f32 {
-    let outer_pad_y = 4.0; // pt(2) + pb(2)
-    let card_border_y = 2.0; // border_1 top + bottom
-    let card_pad_y = if compact { 12.0 } else { 20.0 }; // pt + pb
-    let title_h = card_title_row_height(compact, scale);
-    let meta_mt = if compact { 2.0 } else { 3.0 };
-    let meta_font = (if compact { 11.8 } else { 12.8 }) * scale;
-    let meta_pill_h = if compact { 16.0 } else { 18.0 };
-    let meta_h = meta_mt + (meta_font * 1.45).ceil().max(meta_pill_h);
-    let abstract_h = if show_abstract {
-        let abs_mt = if compact { 2.0 } else { 4.0 };
-        let abs_lh = (if compact { 14.5 } else { 16.5 }) * scale;
-        abs_mt + (abs_lh * 2.0).ceil()
-    } else {
-        0.0
-    };
-    let tags_h = if show_tags {
-        let tags_mt = if compact { 3.0 } else { 5.0 };
-        tags_mt + card_tag_pill_height(compact, scale)
-    } else {
-        0.0
-    };
-    let actions_mt = if compact { 4.0 } else { 7.0 };
-    let actions_shadow_pb = 4.0;
-    let actions_h = actions_mt + card_action_btn_height(compact, scale) + actions_shadow_pb;
-    outer_pad_y
-        + card_border_y
-        + card_pad_y
-        + title_h
-        + meta_h
-        + abstract_h
-        + tags_h
-        + actions_h
-        + 2.0
+fn card_has_children(item: &ItemSummary) -> bool {
+    (item.attachment_count + item.note_count) > 0
 }
 
-/// Horizontal pixels a card adds around its tags row: the outer row's padding (10 px each side),
-/// the card's own padding (10 px each side), the left icon column (22 px) and the gap before the
-/// right column (12 px).
+/// The icon column shows the item type icon, and the expand twisty of an item with children.
+fn lead_column_shown(cfg: &CardViewConfig, has_children: bool) -> bool {
+    cfg.show_icons || has_children
+}
+
+/// Whether [`authors_text`] is non-blank, without building the string.
+fn has_authors(item: &ItemSummary) -> bool {
+    match item.creators.as_deref() {
+        // Two or more creators always join into visible text (the ", " separator at least).
+        Some([only]) => !only.trim().is_empty(),
+        Some(creators) if !creators.is_empty() => true,
+        _ => !item.creators_summary.trim().is_empty(),
+    }
+}
+
+/// Whether [`abstract_snippet`] returns a snippet, without collapsing the whole abstract.
+fn has_abstract(item: &ItemSummary) -> bool {
+    match item.fields.as_ref().and_then(|f| f.get("abstractNote")) {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Number(_)) => true,
+        _ => false,
+    }
+}
+
+/// Whether the item has a tag pill to draw (the star is drawn as the star button).
+fn has_visible_tags(item: &ItemSummary) -> bool {
+    item.tags
+        .as_ref()
+        .is_some_and(|tags| tags.iter().any(|t| t.tag != STAR_TAG))
+}
+
+fn venue_of(item: &ItemSummary) -> Option<&str> {
+    item.publication
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// The item's DOI without its `https://doi.org/` or `doi:` prefix.
+fn clean_doi(item: &ItemSummary) -> Option<String> {
+    let doi = field_str(item, "DOI")?;
+    let clean = doi
+        .trim()
+        .trim_start_matches("https://doi.org/")
+        .trim_start_matches("http://doi.org/")
+        .trim_start_matches("doi:")
+        .trim_start_matches("DOI:")
+        .trim();
+    (!clean.is_empty()).then(|| clean.to_owned())
+}
+
+/// The website's host name (without `www.`) for the source line's host cue.
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default();
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether the card draws its source line (venue, item type, DOI, citekey).
+fn has_source_line(item: &ItemSummary, cfg: &CardViewConfig) -> bool {
+    !item_type_label(&item.item_type).trim().is_empty()
+        || (cfg.show_venue && venue_of(item).is_some())
+        || (cfg.show_doi && clean_doi(item).is_some())
+        || (cfg.show_citekey && item_citekey(item).is_some())
+}
+
+/// Attachments the mark row's paperclip chip counts: the ones besides the primary attachment, or
+/// all of them when none can be opened directly.
+fn mark_attachment_count(item: &ItemSummary) -> i64 {
+    let extra = extra_attachments(item);
+    if extra > 0 {
+        extra
+    } else if item.attachment_count > 0 && item.primary_attachment.is_none() {
+        item.attachment_count
+    } else {
+        0
+    }
+}
+
+/// Whether the card draws its mark row: count chips, the star and the year.
+fn has_mark(item: &ItemSummary, cfg: &CardViewConfig) -> bool {
+    item.year.is_some()
+        || cfg.show_star
+        || (cfg.show_icons && (item.note_count > 0 || mark_attachment_count(item) > 0))
+}
+
+/// One button of a card's action strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardAction {
+    OpenAttachment,
+    FindPdf,
+    Webpage,
+    Cite,
+    QuickCopy,
+}
+
+impl CardAction {
+    fn is_primary(self) -> bool {
+        matches!(self, Self::OpenAttachment | Self::FindPdf)
+    }
+}
+
+/// The enabled actions for `item`, in strip order: the primary action, then the webpage, Cite
+/// and Quick Copy.
+fn card_actions(
+    item: &ItemSummary,
+    cfg: &CardViewConfig,
+    has_webpage: bool,
+) -> impl Iterator<Item = CardAction> + use<> {
+    let on = cfg.show_actions;
+    let regular = is_regular(item);
+    let primary = if !on || !cfg.actions.primary {
+        None
+    } else if item.primary_attachment.is_some() {
+        Some(CardAction::OpenAttachment)
+    } else if needs_full_text(item) {
+        Some(CardAction::FindPdf)
+    } else {
+        None
+    };
+    let webpage = (on && cfg.actions.webpage && has_webpage).then_some(CardAction::Webpage);
+    let cite = (on && cfg.actions.cite && regular).then_some(CardAction::Cite);
+    let quick_copy = (on && cfg.actions.quick_copy && regular).then_some(CardAction::QuickCopy);
+    [primary, webpage, cite, quick_copy].into_iter().flatten()
+}
+
+/// Height of one collapsed card row. Only the parts the card draws take space: the authors and
+/// source lines, the abstract, the tags row and the narrow footer each add height only when the
+/// item has something to show there, so no card carries an empty row.
+pub(crate) fn card_item_height(
+    item: &ItemSummary,
+    cfg: &CardViewConfig,
+    tier: CardTier,
+    tile_present: bool,
+    has_any_action: bool,
+    scale: f32,
+) -> f32 {
+    let m = CardMetrics::new(cfg.density == CardDensity::Compact, scale);
+    let mark = has_mark(item, cfg);
+
+    let mut head_h = m.title_lh;
+    if has_authors(item) {
+        head_h += m.meta_mt + m.meta_lh;
+    }
+    if has_source_line(item, cfg) {
+        head_h += m.meta_mt + m.source_h;
+    }
+    let rail_h = if tier.actions_in_rail() {
+        m.rail_h(mark, has_any_action)
+    } else {
+        0.0
+    };
+    let tile_h = if tile_present { m.tile_h } else { 0.0 };
+    let band_h = head_h.max(rail_h).max(tile_h);
+
+    let abstract_h = if cfg.show_abstract && has_abstract(item) {
+        m.abs_mt + m.abs_h
+    } else {
+        0.0
+    };
+    let tags_h = if cfg.show_tags && has_visible_tags(item) {
+        m.tags_mt + m.tag_pill_h
+    } else {
+        0.0
+    };
+    let footer_h = if tier == CardTier::Narrow && (has_any_action || mark) {
+        m.foot_mt + m.footer_h(mark, has_any_action)
+    } else {
+        0.0
+    };
+
+    let main_h = band_h + abstract_h + tags_h + footer_h;
+    let body_h = main_h.max(m.lead_h(cfg, card_has_children(item)));
+    (CARD_OUTER_PAD_Y + CARD_BORDER_Y + m.pad_t + m.pad_b + body_h + CARD_SLACK_Y).ceil()
+}
+
+/// [`card_item_height`] for an item as the list renders it: resolves its tile and actions the way
+/// the card does.
+pub(crate) fn card_item_height_of(
+    item: &ItemSummary,
+    cfg: &CardViewConfig,
+    tier: CardTier,
+    scale: f32,
+) -> f32 {
+    let tiles_on = !matches!(cfg.tile, CardTileMode::Off);
+    let webpage = if tiles_on || (cfg.show_actions && cfg.actions.webpage) {
+        webpage_of(item)
+    } else {
+        None
+    };
+    let tile_present = tiles_on && resolve_card_tile(item, cfg.tile, webpage.as_deref()).is_some();
+    let has_any_action = card_actions(item, cfg, webpage.is_some()).next().is_some();
+    card_item_height(item, cfg, tier, tile_present, has_any_action, scale)
+}
+
+/// Hash of everything a card's height depends on besides the item: the card options, the
+/// layout tier and the UI scale.
+fn card_layout_key(cfg: &CardViewConfig, tier: CardTier, scale: f32) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    cfg.hash(&mut hasher);
+    tier.hash(&mut hasher);
+    scale.to_bits().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Horizontal pixels a card adds around its tags row in the default layout: the outer row's
+/// padding (10 px each side), the card's own padding (10 px each side), the icon column (22 px)
+/// and the gap before the main column (12 px).
 pub const CARD_TAGS_CHROME_W: f32 = 74.0;
 
-/// Width a card's tags row may use at the given card width.
+/// Width a card's tags row may use at the given card width, in the default layout (icon column
+/// shown, no checkbox).
 pub fn tags_row_width(card_width: f32) -> f32 {
     (card_width - CARD_TAGS_CHROME_W).max(0.0)
+}
+
+/// Horizontal pixels a card spends outside its main column: the row and card padding, the
+/// checkbox and the icon column (each with its gap) when shown.
+fn card_chrome_w(cfg: &CardViewConfig, lead_column: bool) -> f32 {
+    let checkbox = if cfg.show_checkbox {
+        CARD_CHECKBOX_W + CARD_COL_GAP
+    } else {
+        0.0
+    };
+    let column = if lead_column {
+        CARD_ICON_COL_W + CARD_COL_GAP
+    } else {
+        0.0
+    };
+    2.0 * CARD_OUTER_PX + 2.0 * CARD_PX + checkbox + column
 }
 
 // Card list geometry (px, before the UI scale) that a card and its child rows share, so the
@@ -181,17 +556,17 @@ pub fn tag_overflow_chip_width(hidden: usize, font_size: f32) -> f32 {
 /// Horizontal gap between action buttons in a card's action row.
 pub const CARD_ACTION_GAP: f32 = 6.0;
 
-/// Estimated width of a card action button (with or without its text label).
+/// Estimated width of a card action button (with or without its text label). An icon-only
+/// button is square.
 pub fn card_action_button_width(label: &str, labeled: bool, compact: bool, scale: f32) -> f32 {
-    let icon_w: f32 = if compact { 13.0 } else { 14.0 };
-    if compact || !labeled {
-        let pad: f32 = if compact { 6.0 } else { 8.0 };
-        (pad * 2.0 + icon_w + 2.0).ceil()
-    } else {
-        let font_size = 12.0 * scale;
-        let text_w = (label.chars().count() as f32 * font_size * 0.62).ceil();
-        (20.0 + icon_w + 5.0 + text_w + 4.0).ceil()
+    if !labeled {
+        return card_action_btn_height(compact, scale);
     }
+    let icon_w: f32 = if compact { 13.0 } else { 14.0 };
+    let pad: f32 = if compact { 8.0 } else { 10.0 };
+    let font_size = 12.0 * scale;
+    let text_w = (label.chars().count() as f32 * font_size * 0.62).ceil();
+    (pad * 2.0 + icon_w + 5.0 + text_w + 4.0).ceil()
 }
 
 /// Estimated width of a card count chip (notes or extra attachments).
@@ -209,12 +584,12 @@ pub fn card_count_chip_width(label: &str, is_notes: bool, compact: bool, scale: 
     (pad * 2.0 + icon_w + 5.0 + text_w + 4.0).ceil()
 }
 
-/// Responsive fit plan for a card's bottom action row so buttons never slice off at the right edge.
+/// Responsive fit plan for a card's action strip so buttons never slice off at the right edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CardActionFit {
-    /// Keep text label on the primary button (`Open PDF` / `Find full text`).
+    /// Keep text label on the primary button (`Open PDF` / `Find PDF`).
     pub primary_labeled: bool,
-    /// Keep text labels on secondary buttons (`Open webpage`, `Cite`, `Quick Copy`).
+    /// Keep text labels on secondary buttons (`Web`, `Cite`, `Quick Copy`).
     pub secondary_labeled: bool,
     /// How many items in the action row fit whole inside `available_width`.
     pub visible_count: usize,
@@ -420,17 +795,6 @@ fn abstract_snippet(item: &ItemSummary) -> Option<String> {
     Some(safe_truncate_chars(&collapsed, 220))
 }
 
-/// Join non-empty trimmed metadata segments with a single clean `" · "` separator
-/// (never double `"· ·"` or trailing `"·"` when a field is empty).
-pub(crate) fn join_meta_parts<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
-    parts
-        .into_iter()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
 pub(crate) fn build_card_rows(st: &AppState) -> Vec<CardListRow> {
     let groups = if st.group_by != GroupBy::None {
         compute_groups(st)
@@ -585,20 +949,41 @@ pub(crate) fn render_cards_view(
         this.card_list_count = row_count;
     }
 
-    // Heights of every row (from row counts and fixed row heights) let the scrollbar size and place
-    // its thumb for the whole list, including rows still loading in the background. Cached across
-    // scroll frames so scrolling stays O(1) instead of rebuilding prefix sums for all rows.
+    // A card's height follows its content, the card options, the layout tier and the UI scale.
+    // When any of the last three change, every row is measured again (the list keeps its scroll
+    // position) and the scrollbar's model of the row heights is rebuilt.
+    let tier = CardTier::of(this.card_pane_width.get(), theme.scale);
+    let cfg = this.state.read(cx).card_view_config();
+    let layout_key = card_layout_key(&cfg, tier, theme.scale);
+    let layout_changed = this.card_layout_key != Some(layout_key);
+    if layout_changed {
+        this.card_list_state.remeasure();
+        if matches!(cfg.tile, CardTileMode::Off) {
+            this.card_thumbs.clear();
+        }
+        this.card_layout_key = Some(layout_key);
+    }
+
+    // Heights of every row (each card's own height, fixed header and child heights) let the
+    // scrollbar size and place its thumb for the whole list, including rows still loading in the
+    // background. Cached across scroll frames so scrolling stays O(1) instead of rebuilding prefix
+    // sums for all rows.
     let sb_key = (row_key, ViewMode::Cards, theme.scale.to_bits());
-    if this.scrollbar_model_key != Some(sb_key) {
+    if layout_changed || this.scrollbar_model_key != Some(sb_key) {
         let st = this.state.read(cx);
-        let compact = st.card_density == CardDensity::Compact;
-        let item_h = card_row_height(compact, st.show_card_abstract, st.show_card_tags, theme.scale);
-        let (item_h, header_h, child_h, child_tail) =
-            crate::scrollbar::card_heights(item_h, compact, theme.scale);
+        let heights: Vec<f32> = st
+            .items
+            .iter()
+            .map(|item| card_item_height_of(item, &cfg, tier, theme.scale))
+            .collect();
+        let est_unloaded_h = heights.iter().sum::<f32>() / heights.len().max(1) as f32;
+        let (header_h, child_h, child_tail) =
+            crate::scrollbar::card_heights(cfg.density == CardDensity::Compact, theme.scale);
         let unloaded = (st.total_items.max(0) as usize).saturating_sub(st.items.len());
         this.scrollbar.model = crate::scrollbar::card_model(
             &this.card_rows,
-            item_h,
+            |ix| heights.get(ix).copied().unwrap_or(est_unloaded_h),
+            est_unloaded_h,
             header_h,
             child_h,
             child_tail,
@@ -612,12 +997,13 @@ pub(crate) fn render_cards_view(
     let wheel = elastic_listener(&this.elastic, move || card_list_edges(&edge_state));
     let entity = cx.entity().clone();
     let vlist = list(list_state, move |row_idx, _window, cx| {
-        entity.update(cx, |this, cx| render_single_card_row(this, row_idx, cx))
+        entity.update(cx, |this, cx| render_card_list_row(this, row_idx, cx))
     })
     .size_full();
     let scrollbar = crate::scrollbar::render_scrollbar(this, ViewMode::Cards, theme, cx);
-    // The tag pills only draw what fits the row's measured width, so a resize re-renders the
-    // visible cards once with the new width and never cuts a pill mid-word.
+    // The tag pills, the footer's actions and the layout tier follow the row's measured width, so
+    // a resize re-renders the visible cards once with the new width and never cuts a pill or a
+    // button mid-word.
     let measured_width = this.card_pane_width.clone();
     let entity_for_width = cx.entity().clone();
 
@@ -645,120 +1031,140 @@ pub(crate) fn render_cards_view(
         .into_any_element()
 }
 
-fn render_single_card_row(
+fn render_card_list_row(
     this: &mut ItemsPaneView,
     row_idx: usize,
     cx: &mut Context<ItemsPaneView>,
-) -> gpui::AnyElement {
-    render_cards_range(this, row_idx..row_idx + 1, false, cx)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| div().into_any_element())
-}
-
-fn render_cards_range(
-    this: &mut ItemsPaneView,
-    range: Range<usize>,
-    uniform_height: bool,
-    cx: &mut Context<ItemsPaneView>,
-) -> Vec<gpui::AnyElement> {
+) -> AnyElement {
     let theme = cx.global::<ThemeTokens>().clone();
-    let st = this.state.read(cx);
-    let compact = st.card_density == CardDensity::Compact;
-    let card_width = this.card_pane_width.get();
-    let row_h = card_row_height(compact, st.show_card_abstract, st.show_card_tags, theme.scale);
-    let header_h = if uniform_height {
-        row_h
-    } else {
-        38.0 * theme.scale
+    let item_row = match this.card_rows.get(row_idx) {
+        Some(CardListRow::Item {
+            item_index,
+            expanded,
+        }) => Some((*item_index, *expanded)),
+        Some(_) => None,
+        None => return div().into_any_element(),
     };
-    // tall enough for the child row's icon box and two lines of text plus its padding (they
-    // were 36 px and the content spilled into the next row)
-    let child_h = if uniform_height {
-        row_h
-    } else {
-        crate::scrollbar::card_child_height(compact, theme.scale)
-    };
-    let mut out = Vec::with_capacity(range.len());
-
-    for row_idx in range {
-        let Some(row) = this.card_rows.get(row_idx) else {
-            continue;
-        };
-        let el = match row {
-            CardListRow::GroupHeader {
-                label,
-                count,
-                group_key,
-                collapsed,
-            } => render_group_header(
-                &this.state,
-                row_idx,
-                label,
-                *count,
-                group_key,
-                *collapsed,
-                uniform_height.then_some(header_h),
-                &theme,
-            )
-            .into_any_element(),
-            CardListRow::Item {
-                item_index,
-                expanded,
-            } => {
-                if let Some(item) = st.items.get(*item_index) {
-                    let selected = st.is_selected(&item.key);
-                    let unread = st.is_unread(item);
-                    let has_children = (item.attachment_count + item.note_count) > 0;
-                    render_card_row(
-                        &this.state,
-                        st,
-                        item,
-                        *item_index,
-                        row_idx,
-                        compact,
-                        row_h,
-                        selected,
-                        unread,
-                        has_children,
-                        *expanded,
-                        card_width,
-                        &this.focus_handle,
-                        &theme,
-                    )
-                    .into_any_element()
-                } else {
-                    div().h(px(row_h)).w_full().into_any_element()
-                }
-            }
-            CardListRow::Child {
-                parent_index,
-                parent_key,
-                child,
-                child_index,
-                is_last,
-            } => render_card_child_row(
-                &this.state,
-                parent_key,
-                child,
-                *parent_index,
-                *child_index,
-                row_idx,
-                *is_last,
-                compact,
-                child_h,
-                &this.focus_handle,
-                &theme,
-            )
-            .into_any_element(),
-        };
-        out.push(el);
+    if let Some((item_index, expanded)) = item_row {
+        return render_card_item_row(this, row_idx, item_index, expanded, &theme, cx);
     }
 
-    out
+    let compact = this.state.read(cx).card_view_config().density == CardDensity::Compact;
+    match this.card_rows.get(row_idx) {
+        Some(CardListRow::GroupHeader {
+            label,
+            count,
+            group_key,
+            collapsed,
+        }) => render_group_header(
+            &this.state,
+            row_idx,
+            label,
+            *count,
+            group_key,
+            *collapsed,
+            &theme,
+        )
+        .into_any_element(),
+        Some(CardListRow::Child {
+            parent_index,
+            parent_key,
+            child,
+            child_index,
+            is_last,
+        }) => render_card_child_row(
+            &this.state,
+            parent_key,
+            child,
+            *parent_index,
+            *child_index,
+            row_idx,
+            *is_last,
+            compact,
+            crate::scrollbar::card_child_height(compact, theme.scale),
+            &this.focus_handle,
+            &theme,
+        )
+        .into_any_element(),
+        Some(CardListRow::Item { .. }) | None => div().into_any_element(),
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One card row. The tile's thumbnail or favicon is requested first (that needs the view
+/// mutably), then the card is drawn from the state.
+fn render_card_item_row(
+    this: &mut ItemsPaneView,
+    row_idx: usize,
+    item_index: usize,
+    expanded: bool,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemsPaneView>,
+) -> AnyElement {
+    let tier = CardTier::of(this.card_pane_width.get(), theme.scale);
+    let prepared = {
+        let st = this.state.read(cx);
+        st.items.get(item_index).map(|item| {
+            let cfg = st.card_view_config();
+            let webpage = webpage_of(item);
+            let tile = if matches!(cfg.tile, CardTileMode::Off) {
+                None
+            } else {
+                resolve_card_tile(item, cfg.tile, webpage.as_deref())
+            };
+            (cfg, webpage, tile)
+        })
+    };
+    let Some((cfg, webpage, tile)) = prepared else {
+        return div().w_full().into_any_element();
+    };
+    let m = CardMetrics::new(cfg.density == CardDensity::Compact, theme.scale);
+
+    let mut pdf_image = None;
+    let mut site_favicon = None;
+    match &tile {
+        Some(CardTile::Pdf { att_key, .. }) => {
+            this.card_thumbs
+                .request_pdf_thumb(att_key, m.tile_w, m.tile_h, &this.state, cx);
+            pdf_image = this.card_thumbs.cached_pdf_thumb(att_key, m.tile_w);
+        }
+        Some(CardTile::Site { host, .. }) => {
+            this.card_thumbs
+                .request_site_favicon(host, cfg.fetch_site_icons, cx);
+            site_favicon = this.card_thumbs.cached_site_favicon(host);
+        }
+        None => {}
+    }
+
+    let st = this.state.read(cx);
+    let Some(item) = st.items.get(item_index) else {
+        return div().w_full().into_any_element();
+    };
+    let tile_el = tile.map(|tile| {
+        render_card_tile(
+            &tile,
+            row_idx,
+            &item.key,
+            m.tile_w,
+            m.tile_h,
+            pdf_image,
+            site_favicon,
+            &this.state,
+            theme,
+        )
+    });
+    let ctx = CardRowCtx {
+        state: &this.state,
+        st,
+        cfg: &cfg,
+        tier,
+        m,
+        focus_handle: &this.focus_handle,
+        theme,
+        card_width: this.card_pane_width.get(),
+    };
+    render_card_row(&ctx, item, item_index, row_idx, expanded, webpage, tile_el)
+}
+
 fn render_group_header(
     state: &Entity<AppState>,
     row_idx: usize,
@@ -766,7 +1172,6 @@ fn render_group_header(
     count: i64,
     group_key: &str,
     collapsed: bool,
-    fixed_h: Option<f32>,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
     let state_c = state.clone();
@@ -774,17 +1179,14 @@ fn render_group_header(
     let hover_bg = theme.glass.row_hover;
     let (pad_top, pad_bottom) = group_header_padding(theme.scale);
 
-    // Natural height (padding + content) unless a uniform row height is required. A fixed,
-    // bottom-anchored box used to clip the top padding and push the label above centre.
+    // Natural height (padding + content): a fixed, bottom-anchored box used to clip the top
+    // padding and push the label above centre.
     div()
         .flex()
         .flex_col()
         .flex_none()
         .w_full()
         .justify_center()
-        .when(fixed_h.is_some(), |d| {
-            d.h(px(fixed_h.unwrap_or(0.))).overflow_hidden()
-        })
         .child(
             div()
                 .id(("card-group-hdr", row_idx))
@@ -852,862 +1254,327 @@ fn render_group_header(
         )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What every card of one frame shares.
+struct CardRowCtx<'a> {
+    state: &'a Entity<AppState>,
+    st: &'a AppState,
+    cfg: &'a CardViewConfig,
+    tier: CardTier,
+    m: CardMetrics,
+    focus_handle: &'a FocusHandle,
+    theme: &'a ThemeTokens,
+    /// Measured width of the list rows (0 until the first layout).
+    card_width: f32,
+}
+
+/// One card in the Folio Split layout:
+///
+/// ```text
+/// [checkbox] [type icon] | Title                         [mark row ] [tile]
+///            [twisty   ] | Authors                       [actions  ]
+///                        | Venue · Type  doi  @key
+///                        | Abstract (2 lines), spanning under the rail and the tile
+///                        | Tags
+///                        | Narrow only: [actions]                [mark row]
+/// ```
+///
+/// Every enabled control is visible at rest; hover only brightens the surface and the buttons.
 fn render_card_row(
-    state: &Entity<AppState>,
-    st: &AppState,
+    ctx: &CardRowCtx<'_>,
     item: &ItemSummary,
     index: usize,
     row_idx: usize,
-    compact: bool,
-    row_h: f32,
-    selected: bool,
-    unread: bool,
-    has_children: bool,
     expanded: bool,
-    card_width: f32,
-    focus_handle: &FocusHandle,
-    theme: &ThemeTokens,
-) -> impl IntoElement + use<> {
+    webpage: Option<String>,
+    tile_el: Option<AnyElement>,
+) -> AnyElement {
+    let CardRowCtx {
+        state,
+        st,
+        cfg,
+        tier,
+        m,
+        focus_handle,
+        theme,
+        card_width,
+    } = *ctx;
     let key = item.key.clone();
     let title_str = if item.title.trim().is_empty() {
         "(untitled)".to_owned()
     } else {
         item.title.clone()
     };
-    let starred = is_starred(item);
+    let selected = st.is_selected(&item.key);
+    let unread = cfg.show_unread && st.is_unread(item);
+    let has_children = card_has_children(item);
+    let lead_column = lead_column_shown(cfg, has_children);
+    let mark = has_mark(item, cfg);
+    let actions: Vec<CardAction> = card_actions(item, cfg, webpage.is_some()).collect();
+    let tile_present = tile_el.is_some();
+    let row_h = card_item_height(item, cfg, tier, tile_present, !actions.is_empty(), m.scale);
     let hover_card_bg = theme.glass.row_hover;
     let hover_btn_bg = with_alpha(theme.foreground, 0.08);
-    let orange_hover_bg = mix_hsla(theme.orange, 0.14, theme.card);
-    let card_group: SharedString = format!("card-row-{row_idx}").into();
+    let item_lang = field_str(item, "language");
+    let item_lang_opt = item_lang.as_deref();
+    // Width of the main column; 0 until the list has been laid out once.
+    let main_w = if card_width > 0.0 {
+        (card_width - card_chrome_w(cfg, lead_column)).max(0.0)
+    } else {
+        0.0
+    };
 
-    // Left column: unread dot + item type icon + optional twisty
-    let mut left_col = div()
-        .relative()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .w(px(CARD_ICON_COL_W))
-        .items_center()
-        .pt(px(3.));
-
-    if unread {
-        left_col = left_col.child(
-            div()
-                .absolute()
-                .top(px(1.))
-                .right(px(0.))
-                .size(px(7.))
-                .rounded_full()
-                .bg(theme.primary),
-        );
-    }
-
-    left_col = left_col.child(icon(
-        item_type_icon(&item.item_type),
-        if compact { 16. } else { 18. },
-        with_alpha(theme.muted_foreground, 0.80),
-    ));
-
-    if has_children {
-        let state_tw = state.clone();
-        let key_tw = key.clone();
-        let tw_sz = if compact { 16. } else { 20. };
-        left_col = left_col.child(
-            div()
-                .id(("card-twisty", row_idx))
-                .mt(px(if compact { 2. } else { 6. }))
-                .flex()
-                .flex_none()
-                .size(px(tw_sz))
-                .items_center()
-                .justify_center()
-                .rounded(px(4.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_btn_bg))
-                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    cx.stop_propagation();
-                    state_tw.update(cx, |st, cx| st.toggle_item_children(&key_tw, cx));
-                })
-                .child(icon(
-                    if expanded {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    tw_sz - 4.,
-                    theme.muted_foreground,
-                )),
-        );
-    }
-
-    // Quick-action hover buttons (right side of title row): appear cleanly on card hover
-    // without causing layout shifts or cluttering the resting view.
-    let state_more = state.clone();
-    let item_more = item.clone();
-    let more_btn = div()
-        .id(("card-more", row_idx))
-        .flex()
-        .flex_none()
-        .size(px(22.))
-        .items_center()
-        .justify_center()
-        .rounded(px(5.))
-        .opacity(0.35)
-        .cursor_pointer()
-        .group_hover(card_group.clone(), |s| s.opacity(1.0))
-        .hover(move |s| s.bg(hover_btn_bg).opacity(1.0))
-        .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
-            cx.stop_propagation();
-            state_more.update(cx, |st, cx| {
-                let menu = item_context_menu(st, &item_more);
-                st.open_popup_menu(ev.position(), 236., menu, cx);
-            });
-        })
-        .child(icon("ellipsis", 15., theme.muted_foreground));
-
-    let mut right_btns = div()
-        .flex()
-        .flex_none()
-        .flex_row_reverse()
-        .items_center()
-        .gap(px(2.))
-        .h(px(if compact { 22. } else { 24. }))
-        .child(more_btn);
-
-    if st.show_card_actions {
-        if st.show_card_star {
-            let state_star = state.clone();
-            let key_star = key.clone();
-            right_btns = right_btns.child(
+    // Lead column: item type icon, with the expand twisty beneath it.
+    let lead_col = if lead_column {
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(CARD_ICON_COL_W))
+            .items_center()
+            .pt(px(CARD_LEAD_PT));
+        if cfg.show_icons {
+            col = col.child(icon(
+                item_type_icon(&item.item_type),
+                m.icon_sz,
+                with_alpha(theme.muted_foreground, 0.80),
+            ));
+        }
+        if has_children {
+            let state_tw = state.clone();
+            let key_tw = key.clone();
+            col = col.child(
                 div()
-                    .id(("card-star", row_idx))
+                    .id(("card-twisty", row_idx))
+                    .when(cfg.show_icons, |d| d.mt(px(m.twisty_mt)))
                     .flex()
                     .flex_none()
-                    .size(px(22.))
+                    .size(px(m.twisty_sz))
                     .items_center()
                     .justify_center()
-                    .rounded(px(5.))
-                    .opacity(if starred { 1.0 } else { 0.0 })
+                    .rounded(px(4.))
                     .cursor_pointer()
-                    .group_hover(card_group.clone(), |s| s.opacity(1.0))
-                    .hover(move |s| s.bg(hover_btn_bg).opacity(1.0))
+                    .hover(move |s| s.bg(hover_btn_bg))
                     .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                         cx.stop_propagation();
-                        state_star.update(cx, |st, cx| st.toggle_star(&key_star, cx));
+                        state_tw.update(cx, |st, cx| st.toggle_item_children(&key_tw, cx));
                     })
                     .child(icon(
-                        "star",
-                        15.,
-                        if starred {
-                            theme.amber
+                        if expanded {
+                            "chevron-down"
                         } else {
-                            with_alpha(theme.muted_foreground, 0.70)
+                            "chevron-right"
                         },
+                        m.twisty_sz - 4.,
+                        theme.muted_foreground,
                     )),
             );
         }
+        Some(col)
+    } else {
+        None
+    };
 
-        if is_regular(item) {
-            let state_qcite = state.clone();
-            let key_qcite = key.clone();
-            right_btns = right_btns.child(
-                div()
-                    .id(("card-hover-cite", row_idx))
-                    .flex()
-                    .flex_none()
-                    .size(px(22.))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .opacity(0.0)
-                    .cursor_pointer()
-                    .group_hover(card_group.clone(), |s| s.opacity(1.0))
-                    .hover(move |s| s.bg(hover_btn_bg).opacity(1.0))
-                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                        state_qcite.update(cx, |st, cx| st.copy_citation(&key_qcite, false, cx));
-                    })
-                    .child(icon("copy", 14., theme.muted_foreground)),
-            );
-        }
-
-        if let Some(ref pa) = item.primary_attachment {
-            let state_qpdf = state.clone();
-            let att_key = pa.key.clone();
-            let it_key = key.clone();
-            let it_title = title_str.clone();
-            right_btns = right_btns.child(
-                div()
-                    .id(("card-hover-pdf", row_idx))
-                    .flex()
-                    .flex_none()
-                    .size(px(22.))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .opacity(0.0)
-                    .cursor_pointer()
-                    .group_hover(card_group.clone(), |s| s.opacity(1.0))
-                    .hover(move |s| s.bg(orange_hover_bg).opacity(1.0))
-                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                        state_qpdf.update(cx, |st, cx| {
-                            st.open_attachment_tab(&att_key, &it_title, &it_key, cx);
-                        });
-                    })
-                    .child(icon("file-text", 14., theme.orange)),
-            );
-        }
-    }
-
-    let item_lang = field_str(item, "language");
-    let item_lang_opt = item_lang.as_deref();
+    // Head: title, authors and source line.
     let title_dir = field_direction("title", None, item_lang_opt).resolve(&title_str);
     let title_display = if title_dir == Dir::Rtl {
         bidi_isolate(&title_str, Dir::Rtl)
     } else {
         title_str.clone()
     };
-
-    let title_row = div()
-        .flex()
-        .w_full()
-        .items_start()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .font_family(theme.font_card_title.clone())
-                .text_size(px((if compact { 14. } else { 15. }) * theme.scale))
-                .font_weight(FontWeight::SEMIBOLD)
-                .line_height(px((if compact { 19.5 } else { 21.5 }) * theme.scale))
-                .text_color(theme.foreground)
-                .truncate()
-                .when(title_dir == Dir::Rtl, |d| d.text_right())
-                .child(title_display),
-        )
-        .child(right_btns);
-
-    let mut right_col = div()
+    let mut head = div()
         .flex()
         .flex_col()
         .flex_1()
         .min_w_0()
         .overflow_hidden()
-        .child(title_row);
-
-    // Metadata line: creators · publication (primary/90) · year · item type · DOI pill · @citekey pill
-    let meta_size = px((if compact { 11.8 } else { 12.8 }) * theme.scale);
-    let authors = authors_text(item).trim().to_owned();
-    let pub_opt = item
-        .publication
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let year_opt = item.year.map(|y| y.to_string());
-    let type_lbl = item_type_label(&item.item_type).trim();
-    let doi_opt = field_str(item, "DOI");
-    let citekey_opt = item_citekey(item);
-
-    let mut meta_row = div()
-        .mt(px(if compact { 2. } else { 3. }))
-        .flex()
-        .min_w_0()
-        .items_center()
-        .gap_x(px(4.))
-        .overflow_hidden();
-
-    let mut had_prev = false;
-    if !authors.is_empty() {
+        .child(
+            div()
+                .min_w_0()
+                .font_family(theme.font_card_title.clone())
+                .text_size(px(m.title_font))
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(px(m.title_lh))
+                .text_color(theme.foreground)
+                .truncate()
+                .when(title_dir == Dir::Rtl, |d| d.text_right())
+                .child(title_display),
+        );
+    if has_authors(item) {
+        let authors = authors_text(item).trim().to_owned();
         let authors_dir = field_direction("creator", None, item_lang_opt).resolve(&authors);
         let authors_display = if authors_dir == Dir::Rtl {
             bidi_isolate(&authors, Dir::Rtl)
         } else {
             authors
         };
-        meta_row = meta_row.child(
+        head = head.child(
             div()
+                .mt(px(m.meta_mt))
                 .min_w_0()
-                .max_w(px(240.))
-                .text_size(meta_size)
+                .text_size(px(m.meta_font))
+                .line_height(px(m.meta_lh))
                 .text_color(theme.muted_foreground)
                 .truncate()
                 .when(authors_dir == Dir::Rtl, |d| d.text_right())
                 .child(authors_display),
         );
-        had_prev = true;
+    }
+    if has_source_line(item, cfg) {
+        head = head.child(render_source_line(
+            item,
+            cfg,
+            tier,
+            &m,
+            webpage.as_deref(),
+            item_lang_opt,
+            theme,
+        ));
     }
 
-    if st.show_card_venue {
-        if let Some(pub_title) = pub_opt {
-            if had_prev {
-                meta_row = meta_row.child(meta_sep(meta_size, theme));
-            }
-            let clipped_pub = safe_truncate_chars(pub_title, 36);
-            let pub_dir =
-                field_direction("publicationTitle", None, item_lang_opt).resolve(&clipped_pub);
-            let pub_display = if pub_dir == Dir::Rtl {
-                bidi_isolate(&clipped_pub, Dir::Rtl)
-            } else {
-                clipped_pub
-            };
-            meta_row = meta_row.child(
+    // Labels follow the tier. The narrow footer also fits whole buttons beside the mark row.
+    let (primary_labeled, secondary_labeled, visible_actions) = if tier.actions_in_rail() {
+        (
+            tier.primary_labeled(),
+            tier.secondary_labeled(),
+            actions.len(),
+        )
+    } else {
+        let width = |action: CardAction, labeled: bool| {
+            card_action_button_width(action_label(action, item), labeled, m.compact, m.scale)
+        };
+        let planned: Vec<f32> = actions.iter().map(|&a| width(a, a.is_primary())).collect();
+        let icons: Vec<f32> = actions.iter().map(|&a| width(a, false)).collect();
+        let mark_w = if mark {
+            mark_row_width(item, cfg, &m) + CARD_FOOTER_GAP
+        } else {
+            0.0
+        };
+        let available = if main_w > 0.0 {
+            (main_w - mark_w).max(1.0)
+        } else {
+            0.0
+        };
+        let fit = fit_card_actions(&planned, &planned, &icons, available, CARD_ACTION_GAP);
+        (fit.primary_labeled, false, fit.visible_count)
+    };
+    let visible = &actions[..visible_actions.min(actions.len())];
+    let strip = (!visible.is_empty()).then(|| {
+        render_action_strip(
+            visible,
+            primary_labeled,
+            secondary_labeled,
+            state,
+            item,
+            &title_str,
+            webpage.as_deref(),
+            row_idx,
+            &m,
+            theme,
+        )
+    });
+    let mark_row = mark.then(|| render_mark_row(state, item, cfg, index, row_idx, &m, theme));
+
+    // Top band: head, then the rail (mark row above the actions), then the tile. The rail and the
+    // tile size to what they hold, so turning a part off gives its width back to the head.
+    let mut band = div().flex().w_full().items_start().child(head);
+    let mut footer_strip = None;
+    let mut footer_mark = None;
+    if tier.actions_in_rail() {
+        if strip.is_some() || mark_row.is_some() {
+            band = band.child(
                 div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .text_size(meta_size)
-                    .text_color(with_alpha(theme.primary, 0.90))
-                    .whitespace_nowrap()
-                    .when(pub_dir == Dir::Rtl, |d| d.text_right())
-                    .child(pub_display),
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .items_end()
+                    .gap(px(m.rail_gap))
+                    .ml(px(m.band_gap))
+                    .children(mark_row)
+                    .children(strip),
             );
-            had_prev = true;
         }
+    } else {
+        footer_strip = strip;
+        footer_mark = mark_row;
+    }
+    if let Some(tile_el) = tile_el {
+        band = band.child(div().flex_none().ml(px(m.band_gap)).child(tile_el));
     }
 
-    let trailing_str = join_meta_parts([year_opt.as_deref().unwrap_or(""), type_lbl]);
-    if !trailing_str.is_empty() {
-        if had_prev {
-            meta_row = meta_row.child(meta_sep(meta_size, theme));
-        }
-        meta_row = meta_row.child(
+    let mut main = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .child(band);
+
+    // Optional muted 2-line abstract snippet, under the whole band.
+    if cfg.show_abstract
+        && let Some(snippet) = abstract_snippet(item)
+    {
+        let abs_dir = field_direction("abstractNote", None, item_lang_opt).resolve(&snippet);
+        let abs_display = if abs_dir == Dir::Rtl {
+            bidi_isolate(&snippet, Dir::Rtl)
+        } else {
+            snippet
+        };
+        main = main.child(
             div()
-                .flex_none()
-                .text_size(meta_size)
-                .text_color(theme.muted_foreground)
-                .whitespace_nowrap()
-                .child(bidi_isolate(&trailing_str, Dir::Ltr)),
+                .mt(px(m.abs_mt))
+                .h(px(m.abs_h))
+                .w_full()
+                .overflow_hidden()
+                .text_size(px(m.abs_font))
+                .line_height(px(m.abs_lh))
+                .text_color(with_alpha(theme.muted_foreground, 0.90))
+                .when(abs_dir == Dir::Rtl, |d| d.text_right())
+                .child(abs_display),
         );
     }
 
-    if st.show_card_doi {
-        if let Some(doi) = doi_opt {
-            let clean_doi = doi
-                .trim()
-                .trim_start_matches("https://doi.org/")
-                .trim_start_matches("http://doi.org/")
-                .trim_start_matches("doi:")
-                .trim_start_matches("DOI:")
-                .trim();
-            if !clean_doi.is_empty() {
-                meta_row = meta_row.child(
-                    div()
-                        .ml(px(2.))
-                        .flex()
-                        .flex_none()
-                        .h(px(if compact { 16. } else { 18. }))
-                        .max_w(px(180.))
-                        .items_center()
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(theme.border_soft)
-                        .bg(with_alpha(theme.muted, 0.75))
-                        .px(px(5.))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .font_family(theme.font_mono.clone())
-                                .text_size(px((if compact { 10.0 } else { 10.6 }) * theme.scale))
-                                .text_color(with_alpha(theme.muted_foreground, 0.92))
-                                .truncate()
-                                .child(bidi_isolate(&format!("doi:{clean_doi}"), Dir::Ltr)),
-                        ),
-                );
-            }
-        }
+    // Colored tag pills row: whole pills only, the rest counted by a "+N" chip.
+    if cfg.show_tags && has_visible_tags(item) {
+        main = main.child(render_tags_row(
+            state,
+            st,
+            item,
+            row_idx,
+            main_w,
+            item_lang_opt,
+            &m,
+            theme,
+        ));
     }
 
-    if st.show_card_citekey {
-        if let Some(ck) = citekey_opt {
-            meta_row = meta_row.child(
-                div()
-                    .ml(px(2.))
-                    .flex()
-                    .flex_none()
-                    .h(px(if compact { 16. } else { 18. }))
-                    .max_w(px(150.))
-                    .items_center()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(with_alpha(theme.primary, 0.24))
-                    .bg(with_alpha(theme.primary, 0.08))
-                    .px(px(5.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .font_family(theme.font_mono.clone())
-                            .text_size(px((if compact { 10.0 } else { 10.6 }) * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.primary_deep)
-                            .truncate()
-                            .child(bidi_isolate(&format!("@{ck}"), Dir::Ltr)),
-                    ),
-            );
-        }
-    }
-    right_col = right_col.child(meta_row);
-
-    // Optional muted 2-line abstract snippet
-    if st.show_card_abstract {
-        if let Some(snippet) = abstract_snippet(item) {
-            let abs_lh = (if compact { 14.5 } else { 16.5 }) * theme.scale;
-            let abs_dir = field_direction("abstractNote", None, item_lang_opt).resolve(&snippet);
-            let abs_display = if abs_dir == Dir::Rtl {
-                bidi_isolate(&snippet, Dir::Rtl)
-            } else {
-                snippet
-            };
-            right_col = right_col.child(
-                div()
-                    .mt(px(if compact { 2. } else { 4. }))
-                    .h(px(abs_lh * 2.0))
-                    .w_full()
-                    .overflow_hidden()
-                    .text_size(px((if compact { 11.0 } else { 11.8 }) * theme.scale))
-                    .line_height(px(abs_lh))
-                    .text_color(with_alpha(theme.muted_foreground, 0.90))
-                    .when(abs_dir == Dir::Rtl, |d| d.text_right())
-                    .child(abs_display),
-            );
-        }
-    }
-
-    // Colored tag pills row: whole pills only, the rest counted by a "+N" chip
-    if st.show_card_tags {
-        let mut badge_list: Vec<(String, Option<Hsla>, usize)> = Vec::new();
-        if let Some(tags) = &item.tags {
-            for t in tags {
-                if t.tag == STAR_TAG {
-                    continue;
-                }
-                if let Some(tc) = st.tag_colors.get(&t.tag) {
-                    badge_list.push((t.tag.clone(), parse_hex_color(&tc.color), tc.position));
-                } else {
-                    badge_list.push((t.tag.clone(), None, usize::MAX));
-                }
-            }
-        }
-        badge_list.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
-
-        if !badge_list.is_empty() {
-            let tag_font = (if compact { 10.2 } else { 11. }) * theme.scale;
-            let pill_pad = if compact { 6. } else { 8. };
-            let pill_widths: Vec<f32> = badge_list
-                .iter()
-                .map(|(name, _, _)| tag_pill_width(name, tag_font, pill_pad))
-                .collect();
-            let chip_width = tag_overflow_chip_width(badge_list.len(), 10.5 * theme.scale);
-            let fit = fit_tag_pills(
-                &pill_widths,
-                tags_row_width(card_width),
-                TAG_PILL_GAP,
-                chip_width,
-            );
-            let mut tags_row = div()
+    // Narrow footer: actions on the left, the mark row flush with the card's right edge.
+    if footer_strip.is_some() || footer_mark.is_some() {
+        let has_strip = footer_strip.is_some();
+        main = main.child(
+            div()
                 .flex()
-                .items_center()
-                .gap(px(TAG_PILL_GAP))
-                .mt(px(if compact { 3. } else { 5. }))
                 .w_full()
-                .min_w_0()
-                .overflow_hidden();
-
-            for (t_idx, (tag_name, color_opt, _)) in
-                badge_list.into_iter().take(fit.shown).enumerate()
-            {
-                let (bg, border, text_c) = if let Some(c) = color_opt {
-                    (
-                        with_alpha(c, 0.16),
-                        with_alpha(c, 0.38),
-                        mix_hsla(c, 0.62, theme.foreground),
-                    )
-                } else {
-                    (theme.muted, theme.border, theme.muted_foreground)
-                };
-                let state_tag = state.clone();
-                let tag_c = tag_name.clone();
-                let tag_tip = tag_name.clone();
-                let tag_dir = field_direction("tags", None, item_lang_opt).resolve(&tag_name);
-                let tag_display = if tag_dir == Dir::Rtl {
-                    bidi_isolate(&tag_name, Dir::Rtl)
-                } else {
-                    tag_name
-                };
-                // One pill wider than the whole row shrinks with an ellipsis instead of being cut.
-                let shrink = fit.truncate_first && t_idx == 0;
-                let tag_id: SharedString = format!("card-tag-{row_idx}-{t_idx}").into();
-                let pill_h = card_tag_pill_height(compact, theme.scale);
-                tags_row = tags_row.child(
+                .items_start()
+                .mt(px(m.foot_mt))
+                .children(footer_strip)
+                .child(div().flex_1().min_w_0())
+                .children(footer_mark.map(|mark_row| {
                     div()
-                        .id(tag_id)
                         .flex()
-                        .h(px(pill_h))
-                        .items_center()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .px(px(pill_pad))
-                        .cursor_pointer()
-                        .tooltip(tag_tooltip(tag_tip))
-                        .when(shrink, |d| d.flex_1().min_w_0().overflow_hidden())
-                        .when(!shrink, |d| d.flex_none().max_w(px(164.)))
-                        .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                            cx.stop_propagation();
-                            state_tag.update(cx, |st, cx| st.toggle_tag_filter(&tag_c, cx));
-                        })
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_size(px(tag_font))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(text_c)
-                                .truncate()
-                                .when(tag_dir == Dir::Rtl, |d| d.text_right())
-                                .child(tag_display),
-                        ),
-                );
-            }
-
-            if fit.hidden > 0 && !fit.truncate_first {
-                tags_row = tags_row.child(
-                    div()
                         .flex_none()
-                        .whitespace_nowrap()
-                        .text_size(px(10.5 * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .child(format!("+{}", fit.hidden)),
-                );
-            }
-            right_col = right_col.child(tags_row);
-        }
-    }
-
-    // Actions & attachment/note count badges row
-    // Fit whole buttons into the card width (collapsing secondary labels to icon-only with
-    // tooltips before dropping trailing buttons) so no button is ever sliced off at the edge.
-    let mut actions_row = div()
-        .debug_selector(move || format!("card-actions-row-{row_idx}"))
-        .flex()
-        .items_center()
-        .gap(px(CARD_ACTION_GAP))
-        .mt(px(if compact { 4. } else { 7. }))
-        .mx(px(-4.))
-        .px(px(4.))
-        .pb(px(4.))
-        .overflow_hidden();
-
-    enum CardActionSpec {
-        PrimaryPdf {
-            att_key: String,
-            label: &'static str,
-        },
-        FindFullText,
-        OpenWebpage(String),
-        Cite,
-        QuickCopy,
-        Notes(i64),
-        ExtraAtts(i64),
-    }
-
-    let mut specs: Vec<CardActionSpec> = Vec::with_capacity(6);
-    if let Some(ref pa) = item.primary_attachment {
-        specs.push(CardActionSpec::PrimaryPdf {
-            att_key: pa.key.clone(),
-            label: open_label(&pa.content_type),
-        });
-    }
-    if needs_full_text(item) {
-        specs.push(CardActionSpec::FindFullText);
-    }
-    let webpage_opt = webpage_of(item);
-    if let Some(url) = webpage_opt.clone() {
-        specs.push(CardActionSpec::OpenWebpage(url));
-    }
-    if is_regular(item) {
-        specs.push(CardActionSpec::Cite);
-        if !compact {
-            specs.push(CardActionSpec::QuickCopy);
-        }
-    }
-    if st.show_card_icons && item.note_count > 0 {
-        specs.push(CardActionSpec::Notes(item.note_count));
-    }
-    let extra_atts = extra_attachments(item);
-    let badge_atts = if extra_atts > 0 {
-        extra_atts
-    } else if item.attachment_count > 0 && item.primary_attachment.is_none() {
-        item.attachment_count
-    } else {
-        0
-    };
-    if st.show_card_icons && badge_atts > 0 {
-        specs.push(CardActionSpec::ExtraAtts(badge_atts));
-    }
-
-    let action_avail = tags_row_width(card_width);
-    let full_widths: Vec<f32> = specs
-        .iter()
-        .map(|s| match s {
-            CardActionSpec::PrimaryPdf { label, .. } => {
-                card_action_button_width(label, !compact, compact, theme.scale)
-            }
-            CardActionSpec::FindFullText => {
-                card_action_button_width("Find full text", !compact, compact, theme.scale)
-            }
-            CardActionSpec::OpenWebpage(_) => {
-                card_action_button_width("Open webpage", !compact, compact, theme.scale)
-            }
-            CardActionSpec::Cite => {
-                card_action_button_width("Cite", !compact, compact, theme.scale)
-            }
-            CardActionSpec::QuickCopy => {
-                card_action_button_width("Quick Copy", !compact, compact, theme.scale)
-            }
-            CardActionSpec::Notes(n) => {
-                let lbl = if compact {
-                    n.to_string()
-                } else {
-                    plural(*n, "note")
-                };
-                card_count_chip_width(&lbl, true, compact, theme.scale)
-            }
-            CardActionSpec::ExtraAtts(n) => {
-                card_count_chip_width(&n.to_string(), false, compact, theme.scale)
-            }
-        })
-        .collect();
-    let sec_compact_widths: Vec<f32> = specs
-        .iter()
-        .map(|s| match s {
-            CardActionSpec::PrimaryPdf { label, .. } => {
-                card_action_button_width(label, !compact, compact, theme.scale)
-            }
-            CardActionSpec::FindFullText => {
-                card_action_button_width("Find full text", !compact, compact, theme.scale)
-            }
-            CardActionSpec::OpenWebpage(_) => {
-                card_action_button_width("Open webpage", false, compact, theme.scale)
-            }
-            CardActionSpec::Cite => card_action_button_width("Cite", false, compact, theme.scale),
-            CardActionSpec::QuickCopy => {
-                card_action_button_width("Quick Copy", false, compact, theme.scale)
-            }
-            CardActionSpec::Notes(n) => {
-                card_count_chip_width(&n.to_string(), true, compact, theme.scale)
-            }
-            CardActionSpec::ExtraAtts(n) => {
-                card_count_chip_width(&n.to_string(), false, compact, theme.scale)
-            }
-        })
-        .collect();
-    let all_compact_widths: Vec<f32> = specs
-        .iter()
-        .map(|s| match s {
-            CardActionSpec::PrimaryPdf { label, .. } => {
-                card_action_button_width(label, false, compact, theme.scale)
-            }
-            CardActionSpec::FindFullText => {
-                card_action_button_width("Find full text", false, compact, theme.scale)
-            }
-            CardActionSpec::OpenWebpage(_) => {
-                card_action_button_width("Open webpage", false, compact, theme.scale)
-            }
-            CardActionSpec::Cite => card_action_button_width("Cite", false, compact, theme.scale),
-            CardActionSpec::QuickCopy => {
-                card_action_button_width("Quick Copy", false, compact, theme.scale)
-            }
-            CardActionSpec::Notes(n) => {
-                card_count_chip_width(&n.to_string(), true, compact, theme.scale)
-            }
-            CardActionSpec::ExtraAtts(n) => {
-                card_count_chip_width(&n.to_string(), false, compact, theme.scale)
-            }
-        })
-        .collect();
-
-    let action_fit = fit_card_actions(
-        &full_widths,
-        &sec_compact_widths,
-        &all_compact_widths,
-        action_avail,
-        CARD_ACTION_GAP,
-    );
-    let primary_labeled = !compact && action_fit.primary_labeled;
-    let secondary_labeled = !compact && action_fit.secondary_labeled;
-    let has_any_action = !specs.is_empty();
-
-    for spec in specs.into_iter().take(action_fit.visible_count) {
-        match spec {
-            CardActionSpec::PrimaryPdf { att_key, label } => {
-                let state_open = state.clone();
-                let it_key = key.clone();
-                let it_title = title_str.clone();
-                actions_row = actions_row.child(card_action_btn(
-                    ("card-open-pdf", row_idx),
-                    "file-text",
-                    label,
-                    ActionTint::Orange,
-                    true,
-                    compact,
-                    primary_labeled,
-                    theme,
-                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                        state_open.update(cx, |st, cx| {
-                            st.open_attachment_tab(&att_key, &it_title, &it_key, cx);
-                        });
-                    },
-                ));
-            }
-            CardActionSpec::FindFullText => {
-                let state_ft = state.clone();
-                let key_ft = key.clone();
-                actions_row = actions_row.child(card_action_btn(
-                    ("card-find-ft", row_idx),
-                    "download",
-                    "Find full text",
-                    ActionTint::Blue,
-                    true,
-                    compact,
-                    primary_labeled,
-                    theme,
-                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                        state_ft.update(cx, |st, cx| {
-                            st.run_menu_action(MenuAction::FindFullText(key_ft.clone()), cx);
-                        });
-                    },
-                ));
-            }
-            CardActionSpec::OpenWebpage(url) => {
-                actions_row = actions_row.child(card_action_btn(
-                    ("card-open-web", row_idx),
-                    "external-link",
-                    "Open webpage",
-                    ActionTint::Neutral,
-                    false,
-                    compact,
-                    secondary_labeled,
-                    theme,
-                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                        cx.open_url(&url);
-                    },
-                ));
-            }
-            CardActionSpec::Cite => {
-                let state_cite = state.clone();
-                let key_cite = key.clone();
-                actions_row = actions_row.child(card_action_btn(
-                    ("card-cite", row_idx),
-                    "copy",
-                    "Cite",
-                    ActionTint::Neutral,
-                    false,
-                    compact,
-                    secondary_labeled,
-                    theme,
-                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                        state_cite.update(cx, |st, cx| st.copy_citation(&key_cite, false, cx));
-                    },
-                ));
-            }
-            CardActionSpec::QuickCopy => {
-                let state_qc = state.clone();
-                let key_qc = key.clone();
-                actions_row = actions_row.child(card_action_btn(
-                    ("card-quick-copy", row_idx),
-                    "clipboard-copy",
-                    "Quick Copy",
-                    ActionTint::Neutral,
-                    false,
-                    compact,
-                    secondary_labeled,
-                    theme,
-                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                        state_qc.update(cx, |st, cx| {
-                            let keys = if st.is_selected(&key_qc) && st.selected_keys.len() > 1 {
-                                st.selected_keys.clone()
-                            } else {
-                                vec![key_qc.clone()]
-                            };
-                            let toast_title = if keys.len() > 1 {
-                                format!("Quick Copied {} citations", keys.len())
-                            } else {
-                                "Quick Copied citation".into()
-                            };
-                            st.copy_citations(
-                                CitationCopy {
-                                    keys,
-                                    bibliography: true,
-                                    toast_title,
-                                    show_text: true,
-                                    start_drag: true,
-                                },
-                                cx,
-                            );
-                        });
-                    },
-                ));
-            }
-            CardActionSpec::Notes(n) => {
-                let state_notes = state.clone();
-                let key_notes = key.clone();
-                let label = if compact || !secondary_labeled {
-                    n.to_string()
-                } else {
-                    plural(n, "note")
-                };
-                actions_row = actions_row.child(count_chip(
-                    ("card-notes", row_idx),
-                    "sticky-note",
-                    label,
-                    true,
-                    compact,
-                    theme,
-                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                        state_notes.update(cx, |st, cx| {
-                            st.open_item_notes_in_pane(key_notes.clone(), index, cx);
-                        });
-                    },
-                ));
-            }
-            CardActionSpec::ExtraAtts(n) => {
-                let state_atts = state.clone();
-                let key_atts = key.clone();
-                actions_row = actions_row.child(count_chip(
-                    ("card-atts", row_idx),
-                    "paperclip",
-                    n.to_string(),
-                    false,
-                    compact,
-                    theme,
-                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                        state_atts.update(cx, |st, cx| st.toggle_item_children(&key_atts, cx));
-                    },
-                ));
-            }
-        }
-    }
-
-    if has_any_action {
-        right_col = right_col.child(actions_row);
+                        .items_center()
+                        .ml(px(CARD_FOOTER_GAP))
+                        .when(has_strip, |d| d.h(px(m.btn_h)))
+                        .child(mark_row)
+                })),
+        );
     }
 
     // Card surface + click / double-click / right-click / drag handlers
     let state_click = state.clone();
     let key_click = key.clone();
     let primary_att = item.primary_attachment.clone();
-    let title_dbl = title_str.clone();
+    let title_dbl = title_str;
     let focus_click = focus_handle.clone();
 
     let state_ctx = state.clone();
@@ -1720,7 +1587,6 @@ fn render_card_row(
     let card = div()
         .id(("card-item", row_idx))
         .debug_selector(move || format!("card-surface-{row_idx}"))
-        .group(card_group)
         .relative()
         .flex()
         .when(!expanded, |d| d.flex_1())
@@ -1729,14 +1595,8 @@ fn render_card_row(
         .items_start()
         .gap(px(CARD_COL_GAP))
         .px(px(CARD_PX))
-        .pt(px(if compact { 6. } else { 10. }))
-        .pb(px(if expanded {
-            CARD_EXPANDED_PB
-        } else if compact {
-            6.
-        } else {
-            10.
-        }))
+        .pt(px(m.pad_t))
+        .pb(px(if expanded { CARD_EXPANDED_PB } else { m.pad_b }))
         .overflow_hidden()
         .cursor_pointer()
         // Every card is rounded, whatever its state; the gap between rows separates them, so
@@ -1779,9 +1639,9 @@ fn render_card_row(
             state_click.update(cx, |st, cx| {
                 st.select_item(key_click.clone(), index, shift, ctrl, cx);
                 if ev.click_count() >= 2 && !shift && !ctrl {
-                    if let Some(ref pa) = primary_att {
+                    if let Some(pa) = &primary_att {
                         st.open_attachment_tab(&pa.key, &title_dbl, &key_click, cx);
-                    } else if let Some(ref url) = webpage_opt {
+                    } else if let Some(url) = &webpage {
                         open_url = Some(url.clone());
                     }
                 }
@@ -1806,7 +1666,18 @@ fn render_card_row(
         )
         // The glow follows the pointer on every card, selected or not; selection adds the outline.
         .child(glow_layer_rounded(theme, 10.))
-        .when(st.show_list_checkboxes, |d| {
+        .when(unread, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .left(px(3.))
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(theme.primary),
+            )
+        })
+        .when(cfg.show_checkbox, |d| {
             let state_cb = state.clone();
             let key_cb = key.clone();
             let focus_cb = focus_handle.clone();
@@ -1817,7 +1688,7 @@ fn render_card_row(
                     .flex_none()
                     .items_start()
                     .justify_center()
-                    .pt(px(3.))
+                    .pt(px(CARD_LEAD_PT))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -1829,15 +1700,20 @@ fn render_card_row(
                             st.toggle_select_item(key_cb.clone(), index, shift, cx);
                         });
                     })
-                    .child(list_checkbox(("card-checkbox", row_idx), selected, false, theme)),
+                    .child(list_checkbox(
+                        ("card-checkbox", row_idx),
+                        selected,
+                        false,
+                        theme,
+                    )),
             )
         })
-        .child(left_col)
-        .child(right_col);
+        .children(lead_col)
+        .child(main);
 
-    // A collapsed card has a fixed height, so every row of the virtualised list is the same size.
-    // An expanded card takes its content's height, so the gap above its first child does not
-    // depend on which rows (tags, abstract) the card shows.
+    // A collapsed card has the fixed height of its own content, which the list and the scrollbar
+    // model both use. An expanded card takes its content's height, so the gap above its first
+    // child does not depend on which rows (tags, abstract) the card shows.
     div()
         .flex()
         .flex_col()
@@ -1849,9 +1725,580 @@ fn render_card_row(
         .pb(px(if expanded { 0. } else { 2. }))
         .overflow_hidden()
         .child(card)
+        .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The source line: venue · item type, the DOI and citekey pills, and (wide layouts, no PDF) the
+/// website's host.
+fn render_source_line(
+    item: &ItemSummary,
+    cfg: &CardViewConfig,
+    tier: CardTier,
+    m: &CardMetrics,
+    webpage: Option<&str>,
+    lang: Option<&str>,
+    theme: &ThemeTokens,
+) -> Div {
+    let meta_size = px(m.meta_font);
+    let mut row = div()
+        .mt(px(m.meta_mt))
+        .h(px(m.source_h))
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_x(px(4.))
+        .overflow_hidden();
+
+    let mut had_prev = false;
+    if cfg.show_venue
+        && let Some(venue) = venue_of(item)
+    {
+        let clipped = safe_truncate_chars(venue, 48);
+        let venue_dir = field_direction("publicationTitle", None, lang).resolve(&clipped);
+        let venue_display = if venue_dir == Dir::Rtl {
+            bidi_isolate(&clipped, Dir::Rtl)
+        } else {
+            clipped
+        };
+        row = row.child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_size(meta_size)
+                .line_height(px(m.meta_lh))
+                .text_color(with_alpha(theme.primary, 0.90))
+                .whitespace_nowrap()
+                .when(venue_dir == Dir::Rtl, |d| d.text_right())
+                .child(venue_display),
+        );
+        had_prev = true;
+    }
+
+    let type_lbl = item_type_label(&item.item_type).trim();
+    if !type_lbl.is_empty() {
+        if had_prev {
+            row = row.child(meta_sep(meta_size, theme));
+        }
+        row = row.child(
+            div()
+                .flex_none()
+                .text_size(meta_size)
+                .line_height(px(m.meta_lh))
+                .text_color(theme.muted_foreground)
+                .whitespace_nowrap()
+                .child(bidi_isolate(type_lbl, Dir::Ltr)),
+        );
+        had_prev = true;
+    }
+
+    if cfg.show_doi
+        && let Some(doi) = clean_doi(item)
+    {
+        row = row.child(meta_pill(&format!("doi:{doi}"), 180., false, m, theme));
+    }
+    if cfg.show_citekey
+        && let Some(ck) = item_citekey(item)
+    {
+        row = row.child(meta_pill(&format!("@{ck}"), 150., true, m, theme));
+    }
+
+    if had_prev
+        && tier.host_cue()
+        && item.primary_attachment.is_none()
+        && let Some(host) = webpage.and_then(url_host)
+    {
+        row = row.child(meta_sep(meta_size, theme)).child(
+            div()
+                .min_w_0()
+                .text_size(meta_size)
+                .line_height(px(m.meta_lh))
+                .text_color(with_alpha(theme.muted_foreground, 0.75))
+                .truncate()
+                .child(bidi_isolate(host, Dir::Ltr)),
+        );
+    }
+    row
+}
+
+/// A small monospace pill in the source line (DOI, citekey).
+fn meta_pill(text: &str, max_w: f32, accent: bool, m: &CardMetrics, theme: &ThemeTokens) -> Div {
+    let (border, bg, fg) = if accent {
+        (
+            with_alpha(theme.primary, 0.24),
+            with_alpha(theme.primary, 0.08),
+            theme.primary_deep,
+        )
+    } else {
+        (
+            theme.border_soft,
+            with_alpha(theme.muted, 0.75),
+            with_alpha(theme.muted_foreground, 0.92),
+        )
+    };
+    div()
+        .ml(px(2.))
+        .flex()
+        .flex_none()
+        .h(px(m.pill_h))
+        .max_w(px(max_w))
+        .items_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .px(px(5.))
+        .child(
+            div()
+                .min_w_0()
+                .font_family(theme.font_mono.clone())
+                .text_size(px(m.pill_font))
+                .when(accent, |d| d.font_weight(FontWeight::MEDIUM))
+                .text_color(fg)
+                .truncate()
+                .child(bidi_isolate(text, Dir::Ltr)),
+        )
+}
+
+/// Button label of an action (the tooltip names it too when the button is icon-only).
+fn action_label(action: CardAction, item: &ItemSummary) -> &'static str {
+    match action {
+        CardAction::OpenAttachment => item
+            .primary_attachment
+            .as_ref()
+            .map_or("Open PDF", |pa| open_label(&pa.content_type)),
+        CardAction::FindPdf => "Find PDF",
+        CardAction::Webpage => "Web",
+        CardAction::Cite => "Cite",
+        CardAction::QuickCopy => "Quick Copy",
+    }
+}
+
+/// The card's action buttons. Measured by tests through its `card-actions-row-{row}` selector,
+/// in the rail and in the narrow footer alike.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each button needs the item, its state handle and the frame's layout"
+)]
+fn render_action_strip(
+    actions: &[CardAction],
+    primary_labeled: bool,
+    secondary_labeled: bool,
+    state: &Entity<AppState>,
+    item: &ItemSummary,
+    title: &str,
+    webpage: Option<&str>,
+    row_idx: usize,
+    m: &CardMetrics,
+    theme: &ThemeTokens,
+) -> Div {
+    let mut strip = div()
+        .debug_selector(move || format!("card-actions-row-{row_idx}"))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(CARD_ACTION_GAP))
+        .mx(px(-4.))
+        .px(px(4.))
+        .pb(px(ACTION_STRIP_PB))
+        .overflow_hidden();
+
+    for &action in actions {
+        let labeled = if action.is_primary() {
+            primary_labeled
+        } else {
+            secondary_labeled
+        };
+        let label = action_label(action, item);
+        match action {
+            CardAction::OpenAttachment => {
+                let Some(pa) = item.primary_attachment.as_ref() else {
+                    continue;
+                };
+                let state_open = state.clone();
+                let att_key = pa.key.clone();
+                let it_key = item.key.clone();
+                let it_title = title.to_owned();
+                strip = strip.child(card_action_btn(
+                    ("card-open-pdf", row_idx),
+                    "file-text",
+                    label,
+                    label,
+                    ActionTint::Orange,
+                    true,
+                    labeled,
+                    m,
+                    theme,
+                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_open.update(cx, |st, cx| {
+                            st.open_attachment_tab(&att_key, &it_title, &it_key, cx);
+                        });
+                    },
+                ));
+            }
+            CardAction::FindPdf => {
+                let state_ft = state.clone();
+                let key_ft = item.key.clone();
+                strip = strip.child(card_action_btn(
+                    ("card-find-ft", row_idx),
+                    "download",
+                    label,
+                    label,
+                    ActionTint::Blue,
+                    true,
+                    labeled,
+                    m,
+                    theme,
+                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_ft.update(cx, |st, cx| {
+                            st.run_menu_action(MenuAction::FindFullText(key_ft.clone()), cx);
+                        });
+                    },
+                ));
+            }
+            CardAction::Webpage => {
+                let Some(url) = webpage.map(str::to_owned) else {
+                    continue;
+                };
+                strip = strip.child(card_action_btn(
+                    ("card-open-web", row_idx),
+                    "external-link",
+                    label,
+                    "Open webpage",
+                    ActionTint::Neutral,
+                    false,
+                    labeled,
+                    m,
+                    theme,
+                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        cx.open_url(&url);
+                    },
+                ));
+            }
+            CardAction::Cite => {
+                let state_cite = state.clone();
+                let key_cite = item.key.clone();
+                strip = strip.child(card_action_btn(
+                    ("card-cite", row_idx),
+                    "copy",
+                    label,
+                    label,
+                    ActionTint::Neutral,
+                    false,
+                    labeled,
+                    m,
+                    theme,
+                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_cite.update(cx, |st, cx| st.copy_citation(&key_cite, false, cx));
+                    },
+                ));
+            }
+            CardAction::QuickCopy => {
+                let state_qc = state.clone();
+                let key_qc = item.key.clone();
+                strip = strip.child(card_action_btn(
+                    ("card-quick-copy", row_idx),
+                    "clipboard-copy",
+                    label,
+                    label,
+                    ActionTint::Neutral,
+                    false,
+                    labeled,
+                    m,
+                    theme,
+                    move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_qc.update(cx, |st, cx| {
+                            let keys = if st.is_selected(&key_qc) && st.selected_keys.len() > 1 {
+                                st.selected_keys.clone()
+                            } else {
+                                vec![key_qc.clone()]
+                            };
+                            let toast_title = if keys.len() > 1 {
+                                format!("Quick Copied {} citations", keys.len())
+                            } else {
+                                "Quick Copied citation".into()
+                            };
+                            st.copy_citations(
+                                CitationCopy {
+                                    keys,
+                                    bibliography: true,
+                                    toast_title,
+                                    show_text: true,
+                                    start_drag: true,
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                ));
+            }
+        }
+    }
+    strip
+}
+
+/// Estimated width of the year in the mark row.
+fn mark_year_width(year: i64, m: &CardMetrics) -> f32 {
+    (year.to_string().chars().count() as f32 * m.mark_font * 0.62).ceil()
+}
+
+/// Estimated width of the mark row: count chips, the star and the year.
+fn mark_row_width(item: &ItemSummary, cfg: &CardViewConfig, m: &CardMetrics) -> f32 {
+    let mut width = 0.0;
+    let mut parts = 0usize;
+    let mut add = |w: f32| {
+        width += w;
+        parts += 1;
+    };
+    if cfg.show_icons && item.note_count > 0 {
+        add(card_count_chip_width(
+            &item.note_count.to_string(),
+            true,
+            m.compact,
+            m.scale,
+        ));
+    }
+    let atts = mark_attachment_count(item);
+    if cfg.show_icons && atts > 0 {
+        add(card_count_chip_width(
+            &atts.to_string(),
+            false,
+            m.compact,
+            m.scale,
+        ));
+    }
+    if cfg.show_star {
+        add(m.mark_h);
+    }
+    if let Some(year) = item.year {
+        add(mark_year_width(year, m));
+    }
+    width + MARK_GAP * parts.saturating_sub(1) as f32
+}
+
+/// The mark row: note and attachment count chips, the star and the year, always visible.
+fn render_mark_row(
+    state: &Entity<AppState>,
+    item: &ItemSummary,
+    cfg: &CardViewConfig,
+    index: usize,
+    row_idx: usize,
+    m: &CardMetrics,
+    theme: &ThemeTokens,
+) -> Div {
+    let mut row = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(MARK_GAP))
+        .h(px(m.mark_h));
+
+    if cfg.show_icons && item.note_count > 0 {
+        let state_notes = state.clone();
+        let key_notes = item.key.clone();
+        row = row.child(count_chip(
+            ("card-notes", row_idx),
+            "sticky-note",
+            item.note_count.to_string(),
+            true,
+            m,
+            theme,
+            move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                state_notes.update(cx, |st, cx| {
+                    st.open_item_notes_in_pane(key_notes.clone(), index, cx);
+                });
+            },
+        ));
+    }
+    let atts = mark_attachment_count(item);
+    if cfg.show_icons && atts > 0 {
+        let state_atts = state.clone();
+        let key_atts = item.key.clone();
+        row = row.child(count_chip(
+            ("card-atts", row_idx),
+            "paperclip",
+            atts.to_string(),
+            false,
+            m,
+            theme,
+            move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                state_atts.update(cx, |st, cx| st.toggle_item_children(&key_atts, cx));
+            },
+        ));
+    }
+    if cfg.show_star {
+        let starred = is_starred(item);
+        let state_star = state.clone();
+        let key_star = item.key.clone();
+        let hover_bg = with_alpha(theme.foreground, 0.08);
+        row = row.child(
+            div()
+                .id(("card-star", row_idx))
+                .flex()
+                .flex_none()
+                .size(px(m.mark_h))
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .tooltip(tag_tooltip(if starred { "Unstar" } else { "Star" }))
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    state_star.update(cx, |st, cx| st.toggle_star(&key_star, cx));
+                })
+                .child(icon(
+                    "star",
+                    15.,
+                    if starred {
+                        theme.amber
+                    } else {
+                        with_alpha(theme.muted_foreground, 0.55)
+                    },
+                )),
+        );
+    }
+    if let Some(year) = item.year {
+        row = row.child(
+            div()
+                .flex_none()
+                .min_w(px(mark_year_width(year, m)))
+                .text_size(px(m.mark_font))
+                .line_height(px(m.mark_h))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .text_right()
+                .whitespace_nowrap()
+                .child(year.to_string()),
+        );
+    }
+    row
+}
+
+/// Colored tag pills, whole pills only, the rest counted by a "+N" chip.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pills need the item, tag colors and the frame's layout"
+)]
+fn render_tags_row(
+    state: &Entity<AppState>,
+    st: &AppState,
+    item: &ItemSummary,
+    row_idx: usize,
+    main_w: f32,
+    lang: Option<&str>,
+    m: &CardMetrics,
+    theme: &ThemeTokens,
+) -> Div {
+    let mut badge_list: Vec<(String, Option<Hsla>, usize)> = Vec::new();
+    for t in item.tags.iter().flatten() {
+        if t.tag == STAR_TAG {
+            continue;
+        }
+        if let Some(tc) = st.tag_colors.get(&t.tag) {
+            badge_list.push((t.tag.clone(), parse_hex_color(&tc.color), tc.position));
+        } else {
+            badge_list.push((t.tag.clone(), None, usize::MAX));
+        }
+    }
+    badge_list.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+    let pill_pad = if m.compact { 6. } else { 8. };
+    let pill_widths: Vec<f32> = badge_list
+        .iter()
+        .map(|(name, _, _)| tag_pill_width(name, m.tag_font, pill_pad))
+        .collect();
+    let chip_width = tag_overflow_chip_width(badge_list.len(), 10.5 * m.scale);
+    let fit = fit_tag_pills(&pill_widths, main_w, TAG_PILL_GAP, chip_width);
+    let mut tags_row = div()
+        .flex()
+        .items_center()
+        .gap(px(TAG_PILL_GAP))
+        .mt(px(m.tags_mt))
+        .h(px(m.tag_pill_h))
+        .w_full()
+        .min_w_0()
+        .overflow_hidden();
+
+    for (t_idx, (tag_name, color_opt, _)) in badge_list.into_iter().take(fit.shown).enumerate() {
+        let (bg, border, text_c) = if let Some(c) = color_opt {
+            (
+                with_alpha(c, 0.16),
+                with_alpha(c, 0.38),
+                mix_hsla(c, 0.62, theme.foreground),
+            )
+        } else {
+            (theme.muted, theme.border, theme.muted_foreground)
+        };
+        let state_tag = state.clone();
+        let tag_c = tag_name.clone();
+        let tag_tip = tag_name.clone();
+        let tag_dir = field_direction("tags", None, lang).resolve(&tag_name);
+        let tag_display = if tag_dir == Dir::Rtl {
+            bidi_isolate(&tag_name, Dir::Rtl)
+        } else {
+            tag_name
+        };
+        // One pill wider than the whole row shrinks with an ellipsis instead of being cut.
+        let shrink = fit.truncate_first && t_idx == 0;
+        let tag_id: SharedString = format!("card-tag-{row_idx}-{t_idx}").into();
+        tags_row = tags_row.child(
+            div()
+                .id(tag_id)
+                .flex()
+                .h(px(m.tag_pill_h))
+                .items_center()
+                .rounded_full()
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .px(px(pill_pad))
+                .cursor_pointer()
+                .tooltip(tag_tooltip(tag_tip))
+                .when(shrink, |d| d.flex_1().min_w_0().overflow_hidden())
+                .when(!shrink, |d| d.flex_none().max_w(px(164.)))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    state_tag.update(cx, |st, cx| st.toggle_tag_filter(&tag_c, cx));
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_size(px(m.tag_font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text_c)
+                        .truncate()
+                        .when(tag_dir == Dir::Rtl, |d| d.text_right())
+                        .child(tag_display),
+                ),
+        );
+    }
+
+    if fit.hidden > 0 && !fit.truncate_first {
+        tags_row = tags_row.child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .text_size(px(10.5 * m.scale))
+                .text_color(theme.muted_foreground)
+                .child(format!("+{}", fit.hidden)),
+        );
+    }
+    tags_row
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a child row lines up with its parent card and selects it on click"
+)]
 fn render_card_child_row(
     state: &Entity<AppState>,
     parent_key: &str,
@@ -2084,15 +2531,20 @@ enum ActionTint {
     Neutral,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// An action button: icon and label, or a square icon-only button with `tip` as its tooltip.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one builder for every action button's look and handler"
+)]
 fn card_action_btn(
     id: impl Into<gpui::ElementId>,
     icon_name: &'static str,
     label: &'static str,
+    tip: &'static str,
     tint: ActionTint,
     strong: bool,
-    compact: bool,
     show_label: bool,
+    m: &CardMetrics,
     theme: &ThemeTokens,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -2117,12 +2569,12 @@ fn card_action_btn(
         ),
     };
 
-    let btn_h = card_action_btn_height(compact, theme.scale);
+    let compact = m.compact;
     let mut el = div()
         .id(id)
         .flex()
         .flex_none()
-        .h(px(btn_h))
+        .h(px(m.btn_h))
         .items_center()
         .justify_center()
         .gap(px(5.))
@@ -2130,15 +2582,9 @@ fn card_action_btn(
         .border_1()
         .border_color(border)
         .bg(bg)
-        .px(px(if compact {
-            6.
-        } else if show_label {
-            10.
-        } else {
-            8.
-        }))
+        .when(show_label, |d| d.px(px(if compact { 8. } else { 10. })))
+        .when(!show_label, |d| d.w(px(m.btn_h)).tooltip(tag_tooltip(tip)))
         .cursor_pointer()
-        .when(!show_label, |d| d.tooltip(tag_tooltip(label)))
         .on_click(on_click)
         .child(icon(icon_name, if compact { 13. } else { 14. }, fg));
     el = pressable(el, theme, hover_bg, true);
@@ -2161,15 +2607,17 @@ fn card_action_btn(
     el
 }
 
+/// A note or attachment count chip in the mark row (sized as [`card_count_chip_width`]).
 fn count_chip(
     id: impl Into<gpui::ElementId>,
     icon_name: &'static str,
     label: String,
     is_notes: bool,
-    compact: bool,
+    m: &CardMetrics,
     theme: &ThemeTokens,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let compact = m.compact;
     let fg = if is_notes {
         with_alpha(theme.foreground, 0.85)
     } else {
@@ -2184,12 +2632,11 @@ fn count_chip(
         9.
     };
 
-    let chip_h = card_action_btn_height(compact, theme.scale);
     let chip = div()
         .id(id)
         .flex()
         .flex_none()
-        .h(px(chip_h))
+        .h(px(m.mark_h))
         .items_center()
         .gap(px(5.))
         .rounded(px(7.))
@@ -2202,7 +2649,7 @@ fn count_chip(
         .child(icon(icon_name, if compact { 13. } else { 14. }, fg))
         .child(
             div()
-                .text_size(px(12. * theme.scale))
+                .text_size(px(m.mark_font))
                 .text_color(fg)
                 .whitespace_nowrap()
                 .child(label),
@@ -2392,20 +2839,6 @@ mod tests {
     }
 
     #[test]
-    fn join_meta_parts_omits_empty_and_never_doubles_dots() {
-        assert_eq!(
-            join_meta_parts(["Nature", "2026", "Journal Article"]),
-            "Nature · 2026 · Journal Article"
-        );
-        assert_eq!(
-            join_meta_parts(["", "2026", "", "Book", "  "]),
-            "2026 · Book"
-        );
-        assert_eq!(join_meta_parts(["", "   "]), "");
-        assert!(!join_meta_parts(["", "2026", ""]).contains("·"));
-    }
-
-    #[test]
     fn child_rows_line_up_with_the_card_above() {
         let (guide_left, content_left) = child_row_offsets();
         // The guide is centred under the chevron, which is centred in the icon column.
@@ -2429,5 +2862,249 @@ mod tests {
         let snippet = abstract_snippet(&item).expect("snippet");
         assert!(snippet.ends_with('…'));
         assert!(snippet.chars().count() <= 221);
+    }
+
+    fn config(density: CardDensity) -> CardViewConfig {
+        CardViewConfig {
+            density,
+            show_abstract: true,
+            show_tags: true,
+            tile: CardTileMode::Off,
+            fetch_site_icons: false,
+            show_checkbox: false,
+            show_star: true,
+            show_venue: true,
+            show_doi: false,
+            show_citekey: false,
+            show_icons: true,
+            show_actions: true,
+            show_unread: true,
+            actions: zn_ui_state::CardActions {
+                primary: true,
+                webpage: true,
+                cite: true,
+                quick_copy: true,
+            },
+        }
+    }
+
+    fn with_abstract(mut item: ItemSummary, text: &str) -> ItemSummary {
+        let mut fields = item.fields.take().unwrap_or_default();
+        fields.insert(
+            "abstractNote".into(),
+            serde_json::Value::String(text.into()),
+        );
+        item.fields = Some(fields);
+        item
+    }
+
+    fn with_tags(mut item: ItemSummary, tags: &[&str]) -> ItemSummary {
+        item.tags = Some(
+            tags.iter()
+                .map(|t| {
+                    serde_json::from_value(serde_json::json!({ "tag": t, "type": 0 })).expect("tag")
+                })
+                .collect(),
+        );
+        item
+    }
+
+    #[test]
+    fn tier_follows_the_pane_width_before_the_ui_scale() {
+        assert_eq!(CardTier::of(400.0, 1.0), CardTier::Narrow);
+        assert_eq!(CardTier::of(539.0, 1.0), CardTier::Narrow);
+        assert_eq!(CardTier::of(540.0, 1.0), CardTier::Medium);
+        assert_eq!(CardTier::of(719.0, 1.0), CardTier::Medium);
+        assert_eq!(CardTier::of(720.0, 1.0), CardTier::Wide);
+        assert_eq!(CardTier::of(879.0, 1.0), CardTier::Wide);
+        assert_eq!(CardTier::of(880.0, 1.0), CardTier::Spacious);
+
+        // A larger UI scale needs a wider pane for the same tier, a smaller one less.
+        assert_eq!(CardTier::of(650.0, 1.25), CardTier::Narrow);
+        assert_eq!(CardTier::of(700.0, 1.25), CardTier::Medium);
+        assert_eq!(CardTier::of(1100.0, 1.25), CardTier::Spacious);
+        assert_eq!(CardTier::of(1099.0, 1.25), CardTier::Wide);
+        assert_eq!(CardTier::of(470.0, 0.85), CardTier::Medium);
+        assert_eq!(CardTier::of(750.0, 0.85), CardTier::Spacious);
+
+        // A zero or broken scale is treated as 0.5 rather than dividing by zero.
+        assert_eq!(CardTier::of(300.0, 0.0), CardTier::Medium);
+        assert_eq!(CardTier::of(300.0, f32::NAN), CardTier::Medium);
+
+        // Not measured yet: the wide layout, never a narrow flash.
+        assert_eq!(CardTier::of(0.0, 1.0), CardTier::Wide);
+        assert_eq!(CardTier::of(-5.0, 1.0), CardTier::Wide);
+        assert_eq!(CardTier::of(f32::NAN, 1.0), CardTier::Wide);
+    }
+
+    #[test]
+    fn a_card_only_takes_height_for_the_rows_it_draws() {
+        let cfg = config(CardDensity::Comfortable);
+        let plain = sample_item("P", "Plain", Some(2024), 0, 0);
+        let abs = with_abstract(plain.clone(), "A short abstract.");
+        let tagged = with_tags(plain.clone(), &["ml"]);
+        let both = with_tags(abs.clone(), &["ml"]);
+        let starred_only = with_tags(plain.clone(), &[STAR_TAG]);
+        let blank_abstract = with_abstract(plain.clone(), "   \n ");
+
+        for tier in [
+            CardTier::Narrow,
+            CardTier::Medium,
+            CardTier::Wide,
+            CardTier::Spacious,
+        ] {
+            let h = |item: &ItemSummary| card_item_height(item, &cfg, tier, false, true, 1.0);
+            assert!(h(&plain) < h(&abs), "{tier:?}: abstract adds height");
+            assert!(h(&plain) < h(&tagged), "{tier:?}: tags add height");
+            assert!(h(&abs) < h(&both) && h(&tagged) < h(&both), "{tier:?}");
+            // No empty rows: the star tag and a blank abstract draw nothing, so add nothing.
+            assert_eq!(
+                h(&plain),
+                h(&starred_only),
+                "{tier:?}: star is not a tag pill"
+            );
+            assert_eq!(h(&plain), h(&blank_abstract), "{tier:?}: blank abstract");
+        }
+
+        // Turning the rows off gives the height back even when the item has the content.
+        let mut off = config(CardDensity::Comfortable);
+        off.show_abstract = false;
+        off.show_tags = false;
+        let h_off = card_item_height(&both, &off, CardTier::Wide, false, true, 1.0);
+        let h_plain = card_item_height(&plain, &cfg, CardTier::Wide, false, true, 1.0);
+        assert_eq!(h_off, h_plain);
+    }
+
+    #[test]
+    fn only_the_narrow_tier_adds_a_footer() {
+        let cfg = config(CardDensity::Comfortable);
+        let item = with_tags(
+            with_abstract(sample_item("N", "Narrow", Some(2024), 1, 2), "Abstract."),
+            &["ml"],
+        );
+        let h = |tier| card_item_height(&item, &cfg, tier, false, true, 1.0);
+        let m = CardMetrics::new(false, 1.0);
+        assert!(h(CardTier::Narrow) > h(CardTier::Wide));
+        assert_eq!(
+            h(CardTier::Narrow) - h(CardTier::Wide),
+            m.foot_mt + m.strip_h()
+        );
+        assert_eq!(h(CardTier::Medium), h(CardTier::Wide));
+        assert_eq!(h(CardTier::Wide), h(CardTier::Spacious));
+
+        // Nothing to put in the footer: no footer row at all.
+        let mut bare = config(CardDensity::Comfortable);
+        bare.show_star = false;
+        bare.show_icons = false;
+        bare.show_actions = false;
+        let mut undated = item.clone();
+        undated.year = None;
+        assert_eq!(
+            card_item_height(&undated, &bare, CardTier::Narrow, false, false, 1.0),
+            card_item_height(&undated, &bare, CardTier::Wide, false, false, 1.0),
+        );
+    }
+
+    #[test]
+    fn compact_cards_are_shorter_and_the_tile_and_rail_set_a_floor() {
+        let item = with_abstract(sample_item("C", "Compact", Some(2024), 0, 0), "Abstract.");
+        for tier in [CardTier::Narrow, CardTier::Wide] {
+            for scale in [0.85_f32, 1.0, 1.25] {
+                let compact = card_item_height(
+                    &item,
+                    &config(CardDensity::Compact),
+                    tier,
+                    true,
+                    true,
+                    scale,
+                );
+                let comfortable = card_item_height(
+                    &item,
+                    &config(CardDensity::Comfortable),
+                    tier,
+                    true,
+                    true,
+                    scale,
+                );
+                assert!(compact < comfortable, "{tier:?} @ {scale}");
+            }
+        }
+
+        // An item with only a title still fits the tile beside it.
+        let mut bare = sample_item("T", "Title only", None, 0, 0);
+        bare.creators_summary = String::new();
+        bare.publication = None;
+        let cfg = config(CardDensity::Comfortable);
+        let m = CardMetrics::new(false, 1.0);
+        let with_tile = card_item_height(&bare, &cfg, CardTier::Wide, true, false, 1.0);
+        let chrome = CARD_OUTER_PAD_Y + CARD_BORDER_Y + m.pad_t + m.pad_b + CARD_SLACK_Y;
+        assert!(with_tile >= chrome + m.tile_h);
+        // The rail with a labelled action needs the mark row above the action strip.
+        let with_rail = card_item_height(&bare, &cfg, CardTier::Wide, false, true, 1.0);
+        assert!(with_rail >= chrome + m.rail_h(true, true));
+    }
+
+    #[test]
+    fn disabled_actions_leave_the_strip_empty() {
+        let item = sample_item("A", "Actions", Some(2024), 0, 0);
+        let mut cfg = config(CardDensity::Comfortable);
+        let all: Vec<_> = card_actions(&item, &cfg, true).collect();
+        assert_eq!(
+            all,
+            vec![
+                CardAction::FindPdf,
+                CardAction::Webpage,
+                CardAction::Cite,
+                CardAction::QuickCopy
+            ]
+        );
+        cfg.actions.webpage = false;
+        cfg.actions.quick_copy = false;
+        let some: Vec<_> = card_actions(&item, &cfg, true).collect();
+        assert_eq!(some, vec![CardAction::FindPdf, CardAction::Cite]);
+        cfg.show_actions = false;
+        assert_eq!(card_actions(&item, &cfg, true).count(), 0);
+        assert_eq!(action_label(CardAction::FindPdf, &item), "Find PDF");
+    }
+
+    #[test]
+    fn helper_predicates_match_what_the_card_draws() {
+        let mut item = sample_item("H", "Helpers", Some(2024), 0, 0);
+        assert!(has_authors(&item));
+        item.creators_summary = "  ".into();
+        assert!(!has_authors(&item));
+        item.creators = Some(vec!["".into(), "".into()]);
+        assert_eq!(has_authors(&item), !authors_text(&item).trim().is_empty());
+        item.creators = Some(vec![" ".into()]);
+        assert_eq!(has_authors(&item), !authors_text(&item).trim().is_empty());
+
+        let blank = with_abstract(item.clone(), " \t ");
+        assert_eq!(has_abstract(&blank), abstract_snippet(&blank).is_some());
+        let real = with_abstract(item.clone(), " text ");
+        assert_eq!(has_abstract(&real), abstract_snippet(&real).is_some());
+
+        assert_eq!(
+            url_host("https://www.example.org/paper?x=1"),
+            Some("example.org")
+        );
+        assert_eq!(
+            url_host("http://user@arxiv.org:8080/abs"),
+            Some("arxiv.org")
+        );
+        assert_eq!(url_host("https://"), None);
+    }
+
+    #[test]
+    fn the_default_chrome_matches_the_public_tags_row_width() {
+        let mut cfg = config(CardDensity::Comfortable);
+        assert_eq!(card_chrome_w(&cfg, true), CARD_TAGS_CHROME_W);
+        assert_eq!(tags_row_width(360.0), 360.0 - card_chrome_w(&cfg, true));
+        // Hidden icons and checkbox give their width back to the tags row.
+        assert!(card_chrome_w(&cfg, false) < CARD_TAGS_CHROME_W);
+        cfg.show_checkbox = true;
+        assert_eq!(
+            card_chrome_w(&cfg, true),
+            CARD_TAGS_CHROME_W + CARD_CHECKBOX_W + CARD_COL_GAP
+        );
     }
 }

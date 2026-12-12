@@ -1,3 +1,4 @@
+mod card_thumbs;
 mod cards;
 mod drag;
 mod fulltext;
@@ -130,6 +131,12 @@ pub struct ItemsPaneView {
     pub(crate) resizing_col: Option<(String, f32, f32)>,
     pub(crate) scrollbar: crate::scrollbar::ScrollbarState,
     pub(crate) scrollbar_model_key: Option<(RowCacheKey, ViewMode, u32)>,
+    /// Hash of the card options, layout tier and UI scale the card rows were last measured with
+    /// (see `cards::card_layout_key`). A change re-measures every card row (keeping the scroll
+    /// position) and rebuilds the card scrollbar model alongside `scrollbar_model_key`.
+    pub(crate) card_layout_key: Option<u64>,
+    /// PDF first-page thumbnails and site favicons for the cards' tiles.
+    pub(crate) card_thumbs: crate::card_thumbs::CardThumbs,
     /// Rubber-band stretch when the list is scrolled past its first or last row.
     pub(crate) elastic: ElasticScroll,
     _subscriptions: Vec<Subscription>,
@@ -251,6 +258,8 @@ impl ItemsPaneView {
             resizing_col: None,
             scrollbar: Default::default(),
             scrollbar_model_key: None,
+            card_layout_key: None,
+            card_thumbs: crate::card_thumbs::CardThumbs::new(),
             elastic: ElasticScroll::new(),
             _subscriptions: vec![sub_input, sub_state],
         }
