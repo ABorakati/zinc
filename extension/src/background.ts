@@ -196,6 +196,7 @@ interface LibraryTransportMethods {
 	revealItem(
 		settings: ExtensionSettings,
 		itemKey: string,
+		attachmentKey?: string,
 	): Promise<TransportOpenResult<{ openedInApp?: boolean; openLibrary?: boolean }>>;
 }
 
@@ -500,20 +501,27 @@ async function fetchPdfInBackground(pdfUrl: string): Promise<PdfBytesResult> {
  * Zotero-style PDF capture: download with the browser session first, then from the service
  * worker, and upload the verified bytes to the library as a child attachment of `parentKey`.
  */
-async function fetchAndAttachPdfForTab(
-	settings: ExtensionSettings,
+async function fetchPdfBytesForTab(
 	tabId: number | undefined,
-	parentKey: string,
 	pdfUrl: string,
-): Promise<{ ok: true; attachmentKey: string } | { ok: false; error: string }> {
-	if (typeof transport.attachPdfBytes !== "function") {
-		return { ok: false, error: "This Zinc connection cannot upload PDFs yet" };
-	}
+): Promise<PdfBytesResult> {
 	let fetched: PdfBytesResult =
 		tabId !== undefined
 			? await fetchPdfViaContentScript(tabId, pdfUrl)
 			: { ok: false, error: "No tab to download the PDF from" };
 	if (!fetched.ok) fetched = await fetchPdfInBackground(pdfUrl);
+	return fetched;
+}
+
+async function attachPrefetchedPdf(
+	settings: ExtensionSettings,
+	parentKey: string,
+	fetchedPromise: Promise<PdfBytesResult>,
+): Promise<{ ok: true; attachmentKey: string } | { ok: false; error: string }> {
+	if (typeof transport.attachPdfBytes !== "function") {
+		return { ok: false, error: "This Zinc connection cannot upload PDFs yet" };
+	}
+	const fetched = await fetchedPromise;
 	if (!fetched.ok) return { ok: false, error: fetched.error };
 
 	const uploaded = await transport.attachPdfBytes(settings, parentKey, {
@@ -523,6 +531,15 @@ async function fetchAndAttachPdfForTab(
 	return uploaded.ok
 		? { ok: true, attachmentKey: uploaded.attachmentKey }
 		: { ok: false, error: uploaded.error };
+}
+
+async function fetchAndAttachPdfForTab(
+	settings: ExtensionSettings,
+	tabId: number | undefined,
+	parentKey: string,
+	pdfUrl: string,
+): Promise<{ ok: true; attachmentKey: string } | { ok: false; error: string }> {
+	return attachPrefetchedPdf(settings, parentKey, fetchPdfBytesForTab(tabId, pdfUrl));
 }
 
 type SaveOk = Extract<SaveResult, { ok: true }>;
@@ -721,10 +738,21 @@ async function handleSaveCurrentTab(opts: {
 	// shortcut) inherits the configured default collection.
 	const collectionKey =
 		opts.collectionKey !== undefined ? opts.collectionKey : settings.defaultCollectionKey;
+	const wantsPdf = opts.includePdf ?? settings.autoAttachPdf;
+	const directPagePdfUrl = wantsPdf ? page.pdfUrl || (page.isPdf ? page.url : undefined) : undefined;
+	// Speculatively prefetch browser-session PDF bytes in parallel with the metadata save so a
+	// Cloudflare/paywall fallback uploads immediately without waiting for a second network RTT.
+	const prefetchedPdfPromise =
+		directPagePdfUrl && typeof transport.attachPdfBytes === "function"
+			? fetchPdfBytesForTab(tab.id, directPagePdfUrl).catch((err) => ({
+				ok: false as const,
+				error: describeError(err),
+			}))
+			: null;
 	const result = await transport.savePage(settings, page, {
 		collectionKey,
 		tags: opts.tags,
-		includePdf: opts.includePdf ?? settings.autoAttachPdf,
+		includePdf: wantsPdf,
 	});
 
 	if (result.ok) {
@@ -830,12 +858,10 @@ async function handleSaveCurrentTab(opts: {
 						!existingMatch.pdfAttachment;
 				}
 				if (needsPdf) {
-					const attached = await fetchAndAttachPdfForTab(
-						settings,
-						tab.id,
-						finalResult.key,
-						pdfUrl,
-					);
+					const attached =
+						prefetchedPdfPromise && pdfUrl === directPagePdfUrl
+							? await attachPrefetchedPdf(settings, finalResult.key, prefetchedPdfPromise)
+							: await fetchAndAttachPdfForTab(settings, tab.id, finalResult.key, pdfUrl);
 					if (attached.ok) {
 						attachedPdfKey = attached.attachmentKey;
 						const { pdfError: _dropped, ...rest } = finalResult;
@@ -1212,43 +1238,45 @@ async function handleOpenLibrary(): Promise<{ ok: true; tabId?: number } | { ok:
 	return { ok: true, tabId: created.id };
 }
 
+/** Open an attachment in Zinc's built-in Web Reader tab (`library/reader/index.html`). */
 async function handleOpenPdf(
-	itemKey: string,
+	_itemKey: string,
 	attachmentKey: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-	if (typeof transport.openAttachment !== "function") {
-		return { ok: false, error: "This Zinc connection cannot open attachments yet" };
+	const key = attachmentKey.trim();
+	if (!key) {
+		return { ok: false, error: "No attachment key was provided" };
+	}
+	const runtime = globalThis.chrome?.runtime;
+	const tabs = globalThis.chrome?.tabs;
+	if (!runtime?.getURL || !tabs) {
+		return { ok: false, error: "Tabs API is unavailable" };
 	}
 	const settings = await loadSettings();
-	const opened = await transport.openAttachment(settings, itemKey, attachmentKey);
-	if (!opened.ok) return opened;
-
-	const tabs = globalThis.chrome?.tabs;
-	try {
-		if (opened.openUrl && tabs) {
-			await tabs.create({ url: opened.openUrl, active: true });
-			return { ok: true };
-		}
-		if (opened.pdfBase64 && tabs) {
-			await tabs.create({ url: `data:application/pdf;base64,${opened.pdfBase64}`, active: true });
-			return { ok: true };
-		}
-	} catch {
-		// Fall through to the library page.
+	const params = new URLSearchParams({ attachment: key });
+	if (settings.mode === "browser") {
+		params.set("mode", "browser");
+	} else if (settings.nativeHostName && settings.nativeHostName !== DEFAULT_SETTINGS.nativeHostName) {
+		params.set("host", settings.nativeHostName);
 	}
-	if (opened.openedInApp) return { ok: true };
-	const library = await handleOpenLibrary();
-	return library.ok ? { ok: true } : library;
+	const readerUrl = `${runtime.getURL("library/reader/index.html")}?${params.toString()}`;
+	try {
+		await tabs.create({ url: readerUrl, active: true });
+		return { ok: true };
+	} catch (err) {
+		return { ok: false, error: describeError(err) };
+	}
 }
 
 async function handleRevealItem(
 	itemKey: string,
+	attachmentKey?: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
 	if (typeof transport.revealItem !== "function") {
 		return { ok: false, error: "This Zinc connection cannot open items yet" };
 	}
 	const settings = await loadSettings();
-	const revealed = await transport.revealItem(settings, itemKey);
+	const revealed = await transport.revealItem(settings, itemKey, attachmentKey);
 	if (!revealed.ok) return revealed;
 	if (revealed.openLibrary) {
 		const library = await handleOpenLibrary();
@@ -1683,7 +1711,12 @@ export function installBackgroundListeners(): void {
 				return true;
 			}
 			case "zinc:revealItem": {
-				handleRevealItem(typeof msg.itemKey === "string" ? msg.itemKey : "").then(
+				handleRevealItem(
+					typeof msg.itemKey === "string" ? msg.itemKey : "",
+					typeof msg.attachmentKey === "string" && msg.attachmentKey.trim()
+						? msg.attachmentKey.trim()
+						: undefined,
+				).then(
 					(res) => sendResponse(res),
 					(err) => sendResponse({ ok: false, error: describeError(err) }),
 				);

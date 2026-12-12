@@ -1354,34 +1354,38 @@ describe("background.ts — in-library state, popup toast suppression, and brows
 		});
 	});
 
-	test("zinc:openPdf opens the URL or data URL Desktop returns, and zinc:revealItem falls back to the library", async () => {
-		const opened: unknown[] = [];
-		stubs.openAttachment = async (_s, itemKey, attachmentKey) => {
-			opened.push({ itemKey, attachmentKey });
-			return opened.length === 1
-				? { ok: true, openUrl: "http://127.0.0.1:23120/file/A1.pdf" }
-				: opened.length === 2
-					? { ok: true, pdfBase64: "JVBERi0=" }
-					: { ok: false, error: "Attachment file is missing" };
-		};
-
-		const viaUrl = await mock.dispatchMessage({ type: "zinc:openPdf", itemKey: "K1", attachmentKey: "A1" });
-		expect(viaUrl.response).toEqual({ ok: true });
-		expect(mock.createdTabs.at(-1)).toEqual({ url: "http://127.0.0.1:23120/file/A1.pdf", active: true });
-
-		await mock.dispatchMessage({ type: "zinc:openPdf", itemKey: "K1", attachmentKey: "A1" });
+	test("zinc:openPdf opens Zinc's built-in web reader, and zinc:revealItem forwards attachmentKey to Desktop", async () => {
+		await saveSettings({ mode: "auto" });
+		const opened = await mock.dispatchMessage({ type: "zinc:openPdf", itemKey: "K1", attachmentKey: "A1" });
+		expect(opened.response).toEqual({ ok: true });
 		expect(mock.createdTabs.at(-1)).toEqual({
-			url: "data:application/pdf;base64,JVBERi0=",
+			url: `chrome-extension://${EXT_ID}/library/reader/index.html?attachment=A1`,
 			active: true,
 		});
 
-		const failed = await mock.dispatchMessage({ type: "zinc:openPdf", itemKey: "K1", attachmentKey: "A1" });
-		expect(failed.response).toEqual({ ok: false, error: "Attachment file is missing" });
-		expect(opened[0]).toEqual({ itemKey: "K1", attachmentKey: "A1" });
+		await saveSettings({ mode: "browser" });
+		const inBrowser = await mock.dispatchMessage({ type: "zinc:openPdf", itemKey: "K1", attachmentKey: "A1" });
+		expect(inBrowser.response).toEqual({ ok: true });
+		expect(mock.createdTabs.at(-1)).toEqual({
+			url: `chrome-extension://${EXT_ID}/library/reader/index.html?attachment=A1&mode=browser`,
+			active: true,
+		});
 
-		stubs.revealItem = async () => ({ ok: true, openLibrary: true });
-		const revealed = await mock.dispatchMessage({ type: "zinc:revealItem", itemKey: "K1" });
+		const missingKey = await mock.dispatchMessage({ type: "zinc:openPdf", itemKey: "K1", attachmentKey: "" });
+		expect(missingKey.response).toMatchObject({ ok: false });
+
+		const revealCalls: unknown[] = [];
+		stubs.revealItem = async (_s, itemKey, attachmentKey) => {
+			revealCalls.push({ itemKey, attachmentKey });
+			return { ok: true, openLibrary: true };
+		};
+		const revealed = await mock.dispatchMessage({
+			type: "zinc:revealItem",
+			itemKey: "K1",
+			attachmentKey: "A1",
+		});
 		expect(revealed.response).toEqual({ ok: true });
+		expect(revealCalls).toEqual([{ itemKey: "K1", attachmentKey: "A1" }]);
 		expect(mock.createdTabs.at(-1)?.url).toContain("library/library.html");
 	});
 });

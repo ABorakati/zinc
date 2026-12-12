@@ -629,7 +629,9 @@ describe("popup in-library banner", () => {
 
     nodes["reveal-item-btn"]!.click();
     await settle("zinc:revealItem");
-    expect(sentOf("zinc:revealItem")).toEqual([{ type: "zinc:revealItem", itemKey: "K1" }]);
+    expect(sentOf("zinc:revealItem")).toEqual([
+      { type: "zinc:revealItem", itemKey: "K1", attachmentKey: "ATT1" },
+    ]);
   });
 
   test("a page not in the library hides the banner and keeps the plain save label", async () => {

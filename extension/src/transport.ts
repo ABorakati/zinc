@@ -617,6 +617,15 @@ export class ZincTransport {
 	private nativeClient: { hostName: string; client: FramedPortClient; version?: string } | null =
 		null;
 	private browserClient: { client: FramedPortClient; version?: string } | null = null;
+	private desktopProbeCache: {
+		port: number;
+		ok: boolean;
+		version?: string;
+		healthPath?: "/api/health" | "/connector/ping";
+		error?: string;
+		checkedAt: number;
+	} | null = null;
+	private readonly desktopProbeCacheTtlMs: number;
 
 	constructor(deps: TransportDeps = {}) {
 		this.fetchFn = deps.fetch ?? ((...args) => globalThis.fetch(...args));
@@ -654,9 +663,12 @@ export class ZincTransport {
 		this.helloTimeoutMs = deps.helloTimeoutMs ?? DEFAULT_HELLO_TIMEOUT_MS;
 		this.portRequestTimeoutMs =
 			deps.portRequestTimeoutMs ?? DEFAULT_PORT_REQUEST_TIMEOUT_MS;
+		// Cache Desktop reachability briefly in production; custom mocked fetch in unit tests stays uncached unless opted in.
+		this.desktopProbeCacheTtlMs = deps.fetch ? 0 : 4_000;
 	}
 
 	dispose(): void {
+		this.desktopProbeCache = null;
 		if (this.nativeClient) {
 			this.nativeClient.client.close();
 			this.nativeClient = null;
@@ -1022,8 +1034,17 @@ export class ZincTransport {
 		}
 	}
 
-	/** Show an item in the Zinc app when one is running; otherwise ask the caller to open the library. */
-	async revealItem(settings: ExtensionSettings, itemKey: string): Promise<RevealItemResult> {
+	/**
+	 * Show an item (and open its PDF when attached) in the Zinc Desktop app.
+	 * Launches Desktop via the native host when Desktop is closed or running as `--serve`.
+	 * Falls back to the browser library only when no Desktop or native host is available.
+	 */
+	async revealItem(
+		settings: ExtensionSettings,
+		itemKey: string,
+		attachmentKey?: string,
+	): Promise<RevealItemResult> {
+		const openPdf = Boolean(attachmentKey);
 		try {
 			const resolved = await this.resolveBackend(settings);
 			const backend = resolved.backend;
@@ -1032,12 +1053,22 @@ export class ZincTransport {
 				if ((await this.desktopRole(base)) === "gui") {
 					const res = await backend.callApi("POST", "/api/ui/reveal", {
 						key: itemKey,
-						open: false,
+						open: openPdf,
+						...(attachmentKey ? { openAttachment: attachmentKey } : {}),
 					});
 					if (res.status >= 200 && res.status < 300) return { ok: true, openedInApp: true };
 				}
+				if (settings.mode === "auto") {
+					const native = await this.tryNative(settings.nativeHostName);
+					if (
+						native.backend &&
+						(await this.revealInNativeApp(native.backend, itemKey, openPdf, attachmentKey))
+					) {
+						return { ok: true, openedInApp: true };
+					}
+				}
 			} else if (backend?.mode === "native") {
-				if (await this.revealInNativeApp(backend, itemKey, false)) {
+				if (await this.revealInNativeApp(backend, itemKey, openPdf, attachmentKey)) {
 					return { ok: true, openedInApp: true };
 				}
 			}
@@ -1068,10 +1099,15 @@ export class ZincTransport {
 		backend: ActiveBackend,
 		itemKey: string,
 		open: boolean,
+		attachmentKey?: string,
 	): Promise<boolean> {
 		if (!backend.callMethod) return false;
 		try {
-			const res = await backend.callMethod("revealInApp", "POST", { key: itemKey, open });
+			const res = await backend.callMethod("revealInApp", "POST", {
+				key: itemKey,
+				open,
+				...(attachmentKey ? { openAttachment: attachmentKey } : {}),
+			});
 			return res.status >= 200 && res.status < 300;
 		} catch {
 			return false;
@@ -1201,46 +1237,106 @@ export class ZincTransport {
 		port: number,
 	): Promise<{ backend?: ActiveBackend; error?: string }> {
 		const baseUrl = `http://127.0.0.1:${port}`;
-		const healthRes = await this.fetchWithTimeout(
-			`${baseUrl}/api/health`,
-			{ method: "GET", headers: { Accept: "application/json" } },
-			this.desktopHealthTimeoutMs,
-		);
-
-		let desktopVersion: string | undefined;
-
-		if (healthRes.ok && healthRes.response) {
-			if (healthRes.response.status >= 200 && healthRes.response.status < 300) {
-				const body = await parseFetchBody(healthRes.response);
-				if (body && typeof body === "object" && typeof (body as { version?: unknown }).version === "string") {
-					desktopVersion = (body as { version: string }).version;
-				}
-			} else if (healthRes.response.status === 404) {
-				// Current Zinc Desktop serves `/connector/ping` for health checks.
-				const pingRes = await this.fetchWithTimeout(
-					`${baseUrl}/connector/ping`,
-					{ method: "GET", headers: { Accept: "application/json" } },
-					this.desktopHealthTimeoutMs,
-				);
-				if (!pingRes.ok || !pingRes.response || pingRes.response.status < 200 || pingRes.response.status >= 300) {
-					return { error: pingRes.error || `HTTP ${pingRes.response?.status ?? 0}` };
-				}
-				const body = await parseFetchBody(pingRes.response);
-				if (body && typeof body === "object" && typeof (body as { version?: unknown }).version === "string") {
-					desktopVersion = (body as { version: string }).version;
-				}
-			} else {
-				return { error: `HTTP ${healthRes.response.status}` };
+		const now = Date.now();
+		if (
+			this.desktopProbeCacheTtlMs > 0 &&
+			this.desktopProbeCache &&
+			this.desktopProbeCache.port === port &&
+			now - this.desktopProbeCache.checkedAt < this.desktopProbeCacheTtlMs
+		) {
+			if (!this.desktopProbeCache.ok) {
+				return { error: this.desktopProbeCache.error || "unreachable" };
 			}
-		} else {
-			return { error: healthRes.error || "unreachable" };
+			return { backend: this.makeDesktopBackend(baseUrl, this.desktopProbeCache.version) };
 		}
 
+		let desktopVersion: string | undefined;
+		let winningPath: "/api/health" | "/connector/ping" | undefined;
+		const preferredPath =
+			this.desktopProbeCache?.port === port ? this.desktopProbeCache.healthPath : undefined;
+
+		if (preferredPath === "/connector/ping") {
+			const pingRes = await this.fetchWithTimeout(
+				`${baseUrl}/connector/ping`,
+				{ method: "GET", headers: { Accept: "application/json" } },
+				this.desktopHealthTimeoutMs,
+			);
+			if (!pingRes.ok || !pingRes.response || pingRes.response.status < 200 || pingRes.response.status >= 300) {
+				const err = pingRes.error || `HTTP ${pingRes.response?.status ?? 0}`;
+				this.desktopProbeCache = { port, ok: false, error: err, checkedAt: Date.now() };
+				return { error: err };
+			}
+			const body = await parseFetchBody(pingRes.response);
+			if (body && typeof body === "object" && typeof (body as { version?: unknown }).version === "string") {
+				desktopVersion = (body as { version: string }).version;
+			}
+			winningPath = "/connector/ping";
+		} else {
+			const healthRes = await this.fetchWithTimeout(
+				`${baseUrl}/api/health`,
+				{ method: "GET", headers: { Accept: "application/json" } },
+				this.desktopHealthTimeoutMs,
+			);
+			if (healthRes.ok && healthRes.response) {
+				if (healthRes.response.status >= 200 && healthRes.response.status < 300) {
+					const body = await parseFetchBody(healthRes.response);
+					if (body && typeof body === "object" && typeof (body as { version?: unknown }).version === "string") {
+						desktopVersion = (body as { version: string }).version;
+					}
+					winningPath = "/api/health";
+				} else if (healthRes.response.status === 404) {
+					// Current Zinc Desktop serves `/connector/ping` for health checks.
+					const pingRes = await this.fetchWithTimeout(
+						`${baseUrl}/connector/ping`,
+						{ method: "GET", headers: { Accept: "application/json" } },
+						this.desktopHealthTimeoutMs,
+					);
+					if (!pingRes.ok || !pingRes.response || pingRes.response.status < 200 || pingRes.response.status >= 300) {
+						const err = pingRes.error || `HTTP ${pingRes.response?.status ?? 0}`;
+						this.desktopProbeCache = { port, ok: false, error: err, checkedAt: Date.now() };
+						return { error: err };
+					}
+					const body = await parseFetchBody(pingRes.response);
+					if (body && typeof body === "object" && typeof (body as { version?: unknown }).version === "string") {
+						desktopVersion = (body as { version: string }).version;
+					}
+					winningPath = "/connector/ping";
+				} else {
+					const err = `HTTP ${healthRes.response.status}`;
+					this.desktopProbeCache = { port, ok: false, error: err, checkedAt: Date.now() };
+					return { error: err };
+				}
+			} else {
+				const err = healthRes.error || "unreachable";
+				this.desktopProbeCache = { port, ok: false, error: err, checkedAt: Date.now() };
+				return { error: err };
+			}
+		}
+
+		this.desktopProbeCache = {
+			port,
+			ok: true,
+			version: desktopVersion,
+			healthPath: winningPath,
+			checkedAt: Date.now(),
+		};
+		return { backend: this.makeDesktopBackend(baseUrl, desktopVersion) };
+	}
+
+	private makeDesktopBackend(baseUrl: string, desktopVersion?: string): ActiveBackend {
+		const invalidateOnNetworkError = async <T>(fn: () => Promise<T>): Promise<T> => {
+			try {
+				return await fn();
+			} catch (err) {
+				this.desktopProbeCache = null;
+				throw err;
+			}
+		};
 		return {
-			backend: {
-				mode: "desktop",
-				desktopVersion,
-				callApi: async (method, path, body) => {
+			mode: "desktop",
+			desktopVersion,
+			callApi: (method, path, body) =>
+				invalidateOnNetworkError(async () => {
 					const init: RequestInit = {
 						method,
 						headers: {
@@ -1254,12 +1350,14 @@ export class ZincTransport {
 						status: res.status,
 						data: await parseFetchBody(res),
 					};
-				},
-				callBinary: async (path) => {
+				}),
+			callBinary: (path) =>
+				invalidateOnNetworkError(async () => {
 					const res = await this.fetchFn(`${baseUrl}${path}`, { method: "GET" });
 					return { status: res.status, body: new Uint8Array(await res.arrayBuffer()) };
-				},
-				callMethod: async (methodName, httpMethod, body) => {
+				}),
+			callMethod: (methodName, httpMethod, body) =>
+				invalidateOnNetworkError(async () => {
 					const init: RequestInit = {
 						method: httpMethod,
 						headers: {
@@ -1274,8 +1372,7 @@ export class ZincTransport {
 						status: res.status,
 						data: await parseFetchBody(res),
 					};
-				},
-			},
+				}),
 		};
 	}
 

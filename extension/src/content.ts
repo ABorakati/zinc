@@ -387,11 +387,23 @@ function collectBodyMetadataSnippets(doc: Document): string {
 	return snippets.join("\n");
 }
 
+/** Strip bulky non-metadata tags (executable scripts, styles, inline SVGs) to shrink payloads 20-50x. */
+function stripNonMetadataBloat(html: string): string {
+	return html
+		.replace(/<script\b([^>]*)>[\s\S]*?<\/script>/gi, (match, attrs: string) =>
+			/type\s*=\s*["']application\/(?:ld\+)?json["']/i.test(attrs) ? match : "",
+		)
+		.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+		.replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, "")
+		.replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "");
+}
+
 function captureHtmlWithLimit(doc: Document): string | undefined {
 	const root = doc.documentElement;
 	if (!root) return undefined;
 
-	const fullHtml = `<!DOCTYPE html>\n${root.outerHTML}`;
+	const rawHtml = `<!DOCTYPE html>\n${root.outerHTML}`;
+	const fullHtml = rawHtml.length > 65_536 ? stripNonMetadataBloat(rawHtml) : rawHtml;
 	if (byteLength(fullHtml) <= MAX_HTML_BYTES) {
 		return fullHtml;
 	}

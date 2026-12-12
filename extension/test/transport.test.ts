@@ -1499,5 +1499,46 @@ describe("ZincTransport existing-item lookup, PDF bytes, open and reveal", () =>
 			expect(await without.revealItem(native, "ITEM1")).toEqual({ ok: true, openLibrary: true });
 			without.dispose();
 		});
+
+		test("opens the PDF in Desktop GUI when attachmentKey is passed, and launches Desktop via native host when --serve is running", async () => {
+			const seen: Seen[] = [];
+			const guiTransport = new ZincTransport({
+				fetch: desktopRouter(
+					{
+						"GET /api/internal/role": () => jsonResponse({ role: "gui" }),
+						"POST /api/ui/reveal": () => jsonResponse({ ok: true }),
+					},
+					seen,
+				),
+			});
+			expect(await guiTransport.revealItem(desktop, "ITEM1", "ATT1")).toEqual({
+				ok: true,
+				openedInApp: true,
+			});
+			expect(seen.find((s) => s.path === "/api/ui/reveal")?.body).toEqual({
+				key: "ITEM1",
+				open: true,
+				openAttachment: "ATT1",
+			});
+
+			const autoSettings: ExtensionSettings = { ...DEFAULT_SETTINGS, mode: "auto", desktopPort: 23999 };
+			const port = new SimulatedHostPort("native", "host-1", (req) =>
+				req.method === "revealInApp" ? { status: 200, body: { ok: true } } : { status: 404, body: {} },
+			);
+			const serveTransport = new ZincTransport({
+				fetch: desktopRouter({ "GET /api/internal/role": () => jsonResponse({ role: "serve" }) }),
+				connectNative: () => port,
+			});
+			expect(await serveTransport.revealItem(autoSettings, "ITEM1", "ATT1")).toEqual({
+				ok: true,
+				openedInApp: true,
+			});
+			expect(port.calls.find((c) => c.method === "revealInApp")?.body).toEqual({
+				key: "ITEM1",
+				open: true,
+				openAttachment: "ATT1",
+			});
+			serveTransport.dispose();
+		});
 	});
 });

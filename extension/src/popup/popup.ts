@@ -1347,6 +1347,7 @@ export async function initPopup(): Promise<void> {
     void sendRuntimeMessage<{ ok: boolean; error?: string }>({
       type: "zinc:revealItem",
       itemKey: existing.key,
+      ...(existing.pdfAttachment?.key ? { attachmentKey: existing.pdfAttachment.key } : {}),
     }).then(
       (res) => {
         if (res && res.ok === false) {
