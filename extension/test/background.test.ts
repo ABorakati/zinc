@@ -9,6 +9,7 @@ import {
 	loadRecentSaves,
 	loadSettings,
 	recordRecentSave,
+	sanitizeFavIconUrl,
 	saveSettings,
 	transport,
 } from "../src/background.ts";
@@ -1634,5 +1635,132 @@ describe("background.ts — multi-item search-result picker", () => {
 		expect(toasts.map((t) => t.status)).toEqual(["saving", "success"]);
 		expect(toasts[0]!.title).toBe("Saving 2 items to Zinc…");
 		expect(toasts[1]!.title).toBe("Saved 2 items to Zinc");
+	});
+});
+
+describe("background.ts — favIconUrl sanitization and forwarding", () => {
+	test("sanitizeFavIconUrl preserves valid remote http(s) and PNG data URIs and rejects unsafe or oversized inputs", () => {
+		// Valid remote URLs
+		expect(sanitizeFavIconUrl("https://onlinelibrary.wiley.com/favicon.ico")).toBe(
+			"https://onlinelibrary.wiley.com/favicon.ico",
+		);
+		expect(sanitizeFavIconUrl("  http://example.org/assets/icon.png  ")).toBe(
+			"http://example.org/assets/icon.png",
+		);
+
+		// Valid PNG data URI
+		const validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+		expect(sanitizeFavIconUrl(validPng)).toBe(validPng);
+
+		// Boundary lengths: exact max allowed
+		const exactMaxUrl = `https://example.org/${"a".repeat(2048 - "https://example.org/".length)}`;
+		expect(exactMaxUrl.length).toBe(2048);
+		expect(sanitizeFavIconUrl(exactMaxUrl)).toBe(exactMaxUrl);
+		expect(sanitizeFavIconUrl(`${exactMaxUrl}a`)).toBeUndefined();
+
+		const exactMaxDataUri = `data:image/png;base64,${"A".repeat(96 * 1024 - "data:image/png;base64,".length)}`;
+		expect(exactMaxDataUri.length).toBe(96 * 1024);
+		expect(sanitizeFavIconUrl(exactMaxDataUri)).toBe(exactMaxDataUri);
+		expect(sanitizeFavIconUrl(`${exactMaxDataUri}A`)).toBeUndefined();
+
+		// Empty / missing
+		expect(sanitizeFavIconUrl(undefined)).toBeUndefined();
+		expect(sanitizeFavIconUrl("")).toBeUndefined();
+		expect(sanitizeFavIconUrl("   ")).toBeUndefined();
+
+		// Unsafe / internal / local schemes and hosts
+		expect(sanitizeFavIconUrl("chrome://favicon/https://example.org")).toBeUndefined();
+		expect(sanitizeFavIconUrl("edge://favicon/https://example.org")).toBeUndefined();
+		expect(sanitizeFavIconUrl("moz-extension://abc123/icon.png")).toBeUndefined();
+		expect(sanitizeFavIconUrl("about:blank")).toBeUndefined();
+		expect(sanitizeFavIconUrl("javascript:alert(1)")).toBeUndefined();
+		expect(sanitizeFavIconUrl("file:///etc/passwd")).toBeUndefined();
+		expect(sanitizeFavIconUrl("http://localhost:3000/favicon.ico")).toBeUndefined();
+		expect(sanitizeFavIconUrl("https://sub.localhost/favicon.ico")).toBeUndefined();
+		expect(sanitizeFavIconUrl("http://127.0.0.1:8080/favicon.ico")).toBeUndefined();
+		expect(sanitizeFavIconUrl("http://[::1]:3000/favicon.ico")).toBeUndefined();
+
+		// Non-PNG or empty data URIs
+		expect(sanitizeFavIconUrl("data:image/png;base64,")).toBeUndefined();
+		expect(sanitizeFavIconUrl("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=")).toBeUndefined();
+		expect(sanitizeFavIconUrl("data:image/jpeg;base64,/9j/4AAQSkZJRg==")).toBeUndefined();
+		expect(sanitizeFavIconUrl("data:text/html;base64,PGh0bWw+")).toBeUndefined();
+	});
+
+	test("handleSaveCurrentTab forwards sanitized tab.favIconUrl across content-script and PDF fallback captures and strips unsafe schemes", async () => {
+		await saveSettings({ mode: "desktop", desktopPort: 23120 });
+
+		const savedBodies: Array<Record<string, unknown>> = [];
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (url.endsWith("/api/health")) return jsonResp({ error: "not found" }, 404);
+			if (url.endsWith("/connector/ping")) return jsonResp({ zinc: true, version: "0.9.0" }, 200);
+			if (url.endsWith("/api/add/url")) {
+				savedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+				return jsonResp({ item: { data: { key: `FAV${savedBodies.length}`, title: "Saved" } } }, 201);
+			}
+			return jsonResp({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		// 1. Content-script capture path forwards valid https favIconUrl
+		mock.tabsById.set(61, {
+			id: 61,
+			url: "https://onlinelibrary.wiley.com/doi/10.1000/xyz",
+			title: "Wiley Article",
+			favIconUrl: "https://onlinelibrary.wiley.com/favicon.ico",
+		});
+		mock.scriptInjectSucceeds = true;
+		mock.captureResponse = {
+			ok: true,
+			page: {
+				url: "https://onlinelibrary.wiley.com/doi/10.1000/xyz",
+				title: "Wiley Article",
+				html: "<html><head><title>Wiley Article</title></head></html>",
+				isPdf: false,
+			},
+		};
+		const res1 = await mock.dispatchMessage({
+			type: "zinc:saveCurrentTab",
+			tabId: 61,
+			includePdf: false,
+			fromPopup: true,
+		});
+		expect(res1.response).toMatchObject({ ok: true, key: "FAV1" });
+		expect(savedBodies[0]?.favIconUrl).toBe("https://onlinelibrary.wiley.com/favicon.ico");
+
+		// 2. Fallback / PDF tab capture path forwards valid PNG data URI favIconUrl
+		const pngIcon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+		mock.tabsById.set(62, {
+			id: 62,
+			url: "https://journal.example/paper.pdf",
+			title: "Paper PDF",
+			favIconUrl: pngIcon,
+		});
+		mock.scriptInjectSucceeds = false;
+		mock.captureResponse = undefined;
+		const res2 = await mock.dispatchMessage({
+			type: "zinc:saveCurrentTab",
+			tabId: 62,
+			includePdf: false,
+			fromPopup: true,
+		});
+		expect(res2.response).toMatchObject({ ok: true, key: "FAV2" });
+		expect(savedBodies[1]?.favIconUrl).toBe(pngIcon);
+
+		// 3. Unsafe scheme (chrome://favicon/...) is stripped and omitted
+		mock.tabsById.set(63, {
+			id: 63,
+			url: "https://journal.example/other",
+			title: "Other Article",
+			favIconUrl: "chrome://favicon/https://journal.example/other",
+		});
+		const res3 = await mock.dispatchMessage({
+			type: "zinc:saveCurrentTab",
+			tabId: 63,
+			includePdf: false,
+			fromPopup: true,
+		});
+		expect(res3.response).toMatchObject({ ok: true, key: "FAV3" });
+		expect(savedBodies[2]).not.toHaveProperty("favIconUrl");
 	});
 });

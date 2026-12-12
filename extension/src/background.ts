@@ -64,6 +64,57 @@ interface TabPageDetection {
 }
 
 const MAX_PDF_BYTES = 50 * 1024 * 1024;
+const MAX_FAVICON_URL_CHARS = 2048;
+const MAX_FAVICON_DATA_URI_CHARS = 96 * 1024;
+const PNG_DATA_URI_PREFIX = "data:image/png;base64,";
+
+/**
+ * Sanitize a browser tab's `favIconUrl` before forwarding it to Zinc.
+ * Allows remote `http(s)://` icon URLs (excluding loopback hosts) up to 2048 chars
+ * and `data:image/png;base64,...` URIs up to 96 KiB.
+ */
+export function sanitizeFavIconUrl(raw?: string): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const trimmed = raw.trim();
+	if (!trimmed) return undefined;
+
+	if (trimmed.slice(0, PNG_DATA_URI_PREFIX.length).toLowerCase() === PNG_DATA_URI_PREFIX) {
+		if (
+			trimmed.length <= MAX_FAVICON_DATA_URI_CHARS &&
+			trimmed.length > PNG_DATA_URI_PREFIX.length
+		) {
+			return trimmed;
+		}
+		return undefined;
+	}
+
+	if (trimmed.length > MAX_FAVICON_URL_CHARS) return undefined;
+
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		return undefined;
+	}
+
+	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+		return undefined;
+	}
+
+	const host = parsed.hostname.toLowerCase();
+	if (
+		!host ||
+		host === "localhost" ||
+		host.endsWith(".localhost") ||
+		host === "127.0.0.1" ||
+		host === "[::1]" ||
+		host === "::1"
+	) {
+		return undefined;
+	}
+
+	return trimmed;
+}
 
 let creatingOffscreen: Promise<void> | null = null;
 const badgeTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -773,7 +824,14 @@ async function handleSaveCurrentTab(opts: {
 		return { ok: false, error };
 	}
 
-	const page = await captureTabSnapshot(tab);
+	const captured = await captureTabSnapshot(tab);
+	const favIconUrl = sanitizeFavIconUrl(tab.favIconUrl);
+	const page: CapturedPage = { ...captured };
+	if (favIconUrl) {
+		page.favIconUrl = favIconUrl;
+	} else {
+		delete page.favIconUrl;
+	}
 	await toast(tab.id, settings, {
 		status: "saving",
 		title: "Saving to Zinc…",

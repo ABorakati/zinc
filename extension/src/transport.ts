@@ -771,6 +771,10 @@ export class ZincTransport {
 			tags: tags.length > 0 ? tags : undefined,
 			enrich: true,
 		};
+		const favIconUrl = page.favIconUrl?.trim();
+		if (favIconUrl) {
+			payload.favIconUrl = favIconUrl;
+		}
 		if (includePdf) {
 			// Always request an attachment: with no page-advertised URL, Desktop resolves an
 			// open-access PDF itself from the saved item's identifiers.
@@ -1178,10 +1182,12 @@ export class ZincTransport {
 		const itemPayload = extractFallbackItemFromHtml(page, tags);
 		const fallbackItemType =
 			typeof itemPayload.itemType === "string" ? itemPayload.itemType : undefined;
+		const favIconUrl = page.favIconUrl?.trim();
 		const res = await backend.callMethod("saveItems", "POST", {
 			sessionID,
 			uri: page.url,
 			items: [itemPayload],
+			...(favIconUrl ? { favIconUrl } : {}),
 		});
 		if (res.status < 200 || res.status >= 300) {
 			return {

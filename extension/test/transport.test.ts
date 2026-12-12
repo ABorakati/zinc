@@ -1542,3 +1542,106 @@ describe("ZincTransport existing-item lookup, PDF bytes, open and reveal", () =>
 		});
 	});
 });
+
+describe("ZincTransport favIconUrl forwarding", () => {
+	const desktop: ExtensionSettings = { ...DEFAULT_SETTINGS, mode: "desktop", desktopPort: 23120 };
+
+	test("savePage includes favIconUrl in POST /api/add/url body when present and omits it when absent", async () => {
+		const recorded: Array<Record<string, unknown>> = [];
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+			if (path === "/api/health") return jsonResponse({ ok: true, version: "1.0.0" });
+			if (path === "/api/add/url") {
+				recorded.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+				return jsonResponse({ item: { data: { key: "K1", title: "Article" } } }, 201);
+			}
+			return jsonResponse({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		const transport = new ZincTransport({ fetch: mockFetch });
+
+		await transport.savePage(
+			desktop,
+			{
+				url: "https://onlinelibrary.wiley.com/doi/10.1000/abc",
+				title: "Wiley Article",
+				isPdf: false,
+				favIconUrl: "https://onlinelibrary.wiley.com/favicon.ico",
+			},
+			{ includePdf: false },
+		);
+		expect(recorded[0]).toHaveProperty("favIconUrl", "https://onlinelibrary.wiley.com/favicon.ico");
+
+		await transport.savePage(
+			desktop,
+			{
+				url: "https://onlinelibrary.wiley.com/doi/10.1000/def",
+				title: "No Icon Article",
+				isPdf: false,
+			},
+			{ includePdf: false },
+		);
+		expect(recorded[1]).not.toHaveProperty("favIconUrl");
+
+		await transport.savePage(
+			desktop,
+			{
+				url: "https://onlinelibrary.wiley.com/doi/10.1000/ghi",
+				title: "Blank Icon Article",
+				isPdf: false,
+				favIconUrl: "   ",
+			},
+			{ includePdf: false },
+		);
+		expect(recorded[2]).not.toHaveProperty("favIconUrl");
+	});
+
+	test("savePageViaConnectorSaveItems includes favIconUrl in POST /connector/saveItems body when present and omits it when absent", async () => {
+		const saveItemsBodies: Array<Record<string, unknown>> = [];
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+			if (path === "/api/health") return jsonResponse({ error: "not found" }, 404);
+			if (path === "/connector/ping") return jsonResponse({ zinc: true, version: "0.4.11" }, 200);
+			if (path === "/api/add/url") return jsonResponse({ error: "forbidden origin" }, 403);
+			if (path === "/connector/saveItems") {
+				saveItemsBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+				return jsonResponse({ ok: true }, 201);
+			}
+			if (path === "/connector/sessionItems") {
+				return jsonResponse({ items: [{ key: "LEG1", title: "Article", itemType: "webpage" }] });
+			}
+			return jsonResponse({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		const transport = new ZincTransport({ fetch: mockFetch });
+
+		await transport.savePage(
+			desktop,
+			{
+				url: "https://onlinelibrary.wiley.com/doi/10.1000/abc",
+				title: "Wiley Article",
+				isPdf: false,
+				favIconUrl: "https://onlinelibrary.wiley.com/favicon.ico",
+			},
+			{ includePdf: false },
+		);
+		expect(saveItemsBodies[0]).toMatchObject({
+			uri: "https://onlinelibrary.wiley.com/doi/10.1000/abc",
+			favIconUrl: "https://onlinelibrary.wiley.com/favicon.ico",
+		});
+
+		await transport.savePage(
+			desktop,
+			{
+				url: "https://onlinelibrary.wiley.com/doi/10.1000/def",
+				title: "No Icon Article",
+				isPdf: false,
+			},
+			{ includePdf: false },
+		);
+		expect(saveItemsBodies[1]).toMatchObject({
+			uri: "https://onlinelibrary.wiley.com/doi/10.1000/def",
+		});
+		expect(saveItemsBodies[1]).not.toHaveProperty("favIconUrl");
+	});
+});

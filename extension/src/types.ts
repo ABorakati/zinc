@@ -63,6 +63,7 @@ export interface CapturedPage {
 	selection?: string;
 	isPdf: boolean;
 	pdfUrl?: string;
+	favIconUrl?: string;
 }
 
 export interface MatchedTranslatorSummary {
