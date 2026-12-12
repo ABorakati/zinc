@@ -118,24 +118,51 @@ fn dispatch_inner(db: &dyn SqlBackend, req: &ApiRequest) -> CoreResult<Option<Ap
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
         };
-        let (url, doi, pmid, arxiv) = (param("url"), param("doi"), param("pmid"), param("arxiv"));
-        if url.is_none() && doi.is_none() && pmid.is_none() && arxiv.is_none() {
+        let (url, canonical_url, doi, pmid, arxiv) = (
+            param("url"),
+            param("canonicalUrl"),
+            param("doi"),
+            param("pmid"),
+            param("arxiv"),
+        );
+        if url.is_none()
+            && canonical_url.is_none()
+            && doi.is_none()
+            && pmid.is_none()
+            && arxiv.is_none()
+        {
             return Err(CoreError::http(400, "url, doi, pmid, or arxiv is required"));
         }
         let library_id = match req.query.get("library") {
             Some(v) => Some(crate::db::libraries::resolve_library_str(db, Some(v.as_str()))?),
             None => None,
         };
-        let item = crate::db::items::lookup_existing_item(
+        let mut item = crate::db::items::lookup_existing_item(
             db,
             &crate::db::items::LookupItemQuery {
-                url,
+                url: url.or(canonical_url),
                 doi,
                 pmid,
                 arxiv,
                 library_id,
             },
         )?;
+        if item.is_none()
+            && url.is_some()
+            && let Some(canon) = canonical_url
+            && url != Some(canon)
+        {
+            item = crate::db::items::lookup_existing_item(
+                db,
+                &crate::db::items::LookupItemQuery {
+                    url: Some(canon),
+                    doi: None,
+                    pmid: None,
+                    arxiv: None,
+                    library_id,
+                },
+            )?;
+        }
         return Ok(Some(json_response(
             200,
             &serde_json::json!({ "found": item.is_some(), "item": item }),

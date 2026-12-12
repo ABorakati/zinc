@@ -199,7 +199,7 @@ pub const ROUTES: &[Rule] = &[
     r(POST, "items"),
     rq(GET, "items/groups", ITEM_GROUPS_QUERY),
     rq(GET, "items/index", ITEM_INDEX_QUERY),
-    rq(GET, "items/lookup", &["url", "doi", "pmid", "arxiv", "library"]),
+    rq(GET, "items/lookup", &["url", "canonicalUrl", "doi", "pmid", "arxiv", "library"]),
     r(&["GET", "PATCH"], "items/:key"),
     r_none(POST, "items/:key/duplicate"),
     r(&["POST", "DELETE"], "items/:key/tags"),
@@ -1386,20 +1386,45 @@ pub fn dispatch_api_with_http(
                 return Err(CoreError::http(405, "method not allowed"));
             }
             let url = opt_str_param(req, "url");
+            let canonical_url = opt_str_param(req, "canonicalUrl");
             let doi = opt_str_param(req, "doi");
             let pmid = opt_str_param(req, "pmid");
             let arxiv = opt_str_param(req, "arxiv");
-            if url.is_none() && doi.is_none() && pmid.is_none() && arxiv.is_none() {
+            if url.is_none()
+                && canonical_url.is_none()
+                && doi.is_none()
+                && pmid.is_none()
+                && arxiv.is_none()
+            {
                 return Err(CoreError::http(400, "url, doi, pmid, or arxiv is required"));
             }
-            let query = LookupItemQuery {
-                url: url.as_deref(),
-                doi: doi.as_deref(),
-                pmid: pmid.as_deref(),
-                arxiv: arxiv.as_deref(),
-                library_id: lib_param(db, req)?,
-            };
-            let item = lookup_existing_item(db, &query)?;
+            let library_id = lib_param(db, req)?;
+            let mut item = lookup_existing_item(
+                db,
+                &LookupItemQuery {
+                    url: url.as_deref().or(canonical_url.as_deref()),
+                    doi: doi.as_deref(),
+                    pmid: pmid.as_deref(),
+                    arxiv: arxiv.as_deref(),
+                    library_id,
+                },
+            )?;
+            if item.is_none()
+                && url.is_some()
+                && let Some(canon) = canonical_url.as_deref()
+                && url.as_deref() != Some(canon)
+            {
+                item = lookup_existing_item(
+                    db,
+                    &LookupItemQuery {
+                        url: Some(canon),
+                        doi: None,
+                        pmid: None,
+                        arxiv: None,
+                        library_id,
+                    },
+                )?;
+            }
             json_ok(200, &json!({ "found": item.is_some(), "item": item }))
         }
         ["items", key] => match method {

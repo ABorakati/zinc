@@ -453,6 +453,70 @@ pub fn wasm_route_api(db_handle: u32, req_json: &str) -> Result<Option<String>, 
     let req: zn_core::types::ApiRequest =
         serde_json::from_str(req_json).map_err(to_js_error)?;
     let db = JsSqlBackend::new(db_handle);
+
+    // Browser OPFS attachment upload (`POST /api/add/file`) and read (`GET /api/attachments/:key/file`)
+    // need `JsFsBackend`, which is only available in `zn-core-wasm`.
+    let method = req.method.to_ascii_uppercase();
+    if method == "POST" && (req.path == "/api/add/file" || req.path == "/api/add/file/") {
+        let env = zn_core::additems::api::AddFileEnv {
+            db_file: Some(browser_library::LIBRARY_PATH.to_owned()),
+            own_storage_dir: Some(browser_library::STORAGE_ROOT.to_owned()),
+            ..Default::default()
+        };
+        if let Some(res) = zn_core::additems::api::handle_add_items_api(
+            &db,
+            &zn_core::connector::handlers::DisabledHttpBackend,
+            &JsFsBackend,
+            &req,
+            &env,
+            &zn_core::references::sources::NetOptions::default(),
+            None,
+        ) {
+            return serde_json::to_string(&res).map(Some).map_err(to_js_error);
+        }
+    }
+    if (method == "GET" || method == "HEAD")
+        && let Some(rest) = req.path.strip_prefix("/api/attachments/")
+        && let Some(key) = rest.strip_suffix("/file")
+        && !key.is_empty()
+        && !key.contains('/')
+    {
+        let res = match zn_core::db::attachments::get_attachment(&db, key) {
+            Ok(Some(att)) => match att.path.as_deref().filter(|p| !p.trim().is_empty()) {
+                Some(path) => match zn_core::traits::FsBackend::read_bytes(&JsFsBackend, path) {
+                    Ok(bytes) => {
+                        let mut headers = std::collections::BTreeMap::new();
+                        headers.insert(
+                            "content-type".to_owned(),
+                            att.content_type
+                                .unwrap_or_else(|| "application/octet-stream".to_owned()),
+                        );
+                        headers.insert("cache-control".to_owned(), "no-store".to_owned());
+                        zn_core::types::ApiResponse {
+                            status: 200,
+                            headers,
+                            body: if method == "HEAD" { Vec::new() } else { bytes },
+                        }
+                    }
+                    Err(_) => zn_core::http::json_response(
+                        404,
+                        &serde_json::json!({ "error": "attachment file not found" }),
+                    ),
+                },
+                None => zn_core::http::json_response(
+                    404,
+                    &serde_json::json!({ "error": "attachment has no stored file" }),
+                ),
+            },
+            Ok(None) => zn_core::http::json_response(
+                404,
+                &serde_json::json!({ "error": "attachment not found" }),
+            ),
+            Err(e) => zn_core::http::error_response(&e),
+        };
+        return serde_json::to_string(&res).map(Some).map_err(to_js_error);
+    }
+
     let Some(res) = zn_core::http::route_core_api(&db, &req) else {
         return Ok(None);
     };

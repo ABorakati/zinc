@@ -2603,8 +2603,19 @@ fn handle_items_lookup(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
     };
-    let (url, doi, pmid, arxiv) = (param("url"), param("doi"), param("pmid"), param("arxiv"));
-    if url.is_none() && doi.is_none() && pmid.is_none() && arxiv.is_none() {
+    let (url, canonical_url, doi, pmid, arxiv) = (
+        param("url"),
+        param("canonicalUrl"),
+        param("doi"),
+        param("pmid"),
+        param("arxiv"),
+    );
+    if url.is_none()
+        && canonical_url.is_none()
+        && doi.is_none()
+        && pmid.is_none()
+        && arxiv.is_none()
+    {
         return json_resp(
             400,
             &json!({ "error": "url, doi, pmid, or arxiv is required" }),
@@ -2617,17 +2628,39 @@ fn handle_items_lookup(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
         },
         None => None,
     };
-    let query = LookupItemQuery {
-        url,
-        doi,
-        pmid,
-        arxiv,
-        library_id,
+    let mut item = match lookup_existing_item(
+        db,
+        &LookupItemQuery {
+            url: url.or(canonical_url),
+            doi,
+            pmid,
+            arxiv,
+            library_id,
+        },
+    ) {
+        Ok(found) => found,
+        Err(e) => return zn_base::http::error_response(&e),
     };
-    match lookup_existing_item(db, &query) {
-        Ok(item) => json_resp(200, &json!({ "found": item.is_some(), "item": item })),
-        Err(e) => zn_base::http::error_response(&e),
+    if item.is_none()
+        && url.is_some()
+        && let Some(canon) = canonical_url
+        && url != Some(canon)
+    {
+        match lookup_existing_item(
+            db,
+            &LookupItemQuery {
+                url: Some(canon),
+                doi: None,
+                pmid: None,
+                arxiv: None,
+                library_id,
+            },
+        ) {
+            Ok(found) => item = found,
+            Err(e) => return zn_base::http::error_response(&e),
+        }
     }
+    json_resp(200, &json!({ "found": item.is_some(), "item": item }))
 }
 
 fn query_single_text(db: &dyn SqlBackend, sql: &str) -> Option<String> {
