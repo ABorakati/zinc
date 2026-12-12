@@ -10,6 +10,7 @@ import {
 	installContentScript,
 } from "../src/content.ts";
 import type { ChromeApi } from "../src/types.ts";
+import { parseHtml } from "./mini_dom.ts";
 
 interface FakeElement {
 	tagName: string;
@@ -772,5 +773,44 @@ describe("installContentScript — message handler wiring", () => {
 		expect(listener(null, {}, (r) => { ignoredReply = r; })).toBe(false);
 		expect(listener({ type: "unknown:msg" }, {}, (r) => { ignoredReply = r; })).toBe(false);
 		expect(ignoredReply).toBe("untouched");
+	});
+});
+
+describe("installContentScript — zinc:extractSearchResults", () => {
+	test("extracts the result rows of the current search page synchronously", () => {
+		const listeners: Array<
+			(msg: unknown, sender: unknown, sendResponse: (res?: unknown) => void) => boolean | void
+		> = [];
+		globalThis.chrome = {
+			runtime: {
+				id: "ext-id",
+				onMessage: { addListener: (cb) => listeners.push(cb), removeListener: () => { } },
+			},
+		} as unknown as ChromeApi;
+		(globalThis as Record<string, unknown>).document = parseHtml(
+			`<article class="full-docsum"><a class="docsum-title" href="/32940301/">Array programming with NumPy.</a></article>`,
+		);
+		(globalThis as Record<string, unknown>).window = {
+			location: { href: "https://pubmed.ncbi.nlm.nih.gov/?term=numpy" },
+		};
+
+		installContentScript();
+		let reply: unknown;
+		const keepOpen = listeners[0]!({ type: "zinc:extractSearchResults" }, {}, (r) => {
+			reply = r;
+		});
+		expect(keepOpen).toBe(false);
+		expect(reply).toEqual({
+			ok: true,
+			items: [
+				{
+					id: "r1",
+					title: "Array programming with NumPy.",
+					url: "https://pubmed.ncbi.nlm.nih.gov/32940301/",
+					identifier: "PMID:32940301",
+					itemType: "journalArticle",
+				},
+			],
+		});
 	});
 });

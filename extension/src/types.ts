@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import type { SearchResultCandidate } from "./multi_extract.ts";
+
+export type { SearchResultCandidate } from "./multi_extract.ts";
+
 /** Active backend selected by the 3-tier transport waterfall. */
 export type TransportMode = "desktop" | "native" | "browser" | "offline";
 
@@ -204,6 +208,46 @@ export interface OpenLibraryMessage {
 	type: "zinc:openLibrary";
 }
 
+/** Popup → background: list the result rows of the search page in a tab. */
+export interface GetSearchResultsMessage {
+	type: "zinc:getSearchResults";
+	tabId?: number;
+}
+
+/** Popup → background: save the ticked search results one after another. */
+export interface SaveBatchItemsMessage {
+	type: "zinc:saveBatchItems";
+	tabId?: number;
+	items: SearchResultCandidate[];
+	collectionKey?: string;
+	tags?: string[];
+	includePdf?: boolean;
+	fromPopup?: boolean;
+}
+
+export type GetSearchResultsResponse =
+	| { ok: true; items: SearchResultCandidate[] }
+	| { ok: false; error: string };
+
+export type BatchSaveResponse =
+	| {
+		ok: true;
+		saved: number;
+		duplicates: number;
+		failed: number;
+		pdfsAttached: number;
+		results: Array<{
+			id: string;
+			title: string;
+			ok: boolean;
+			duplicate?: boolean;
+			pdfAttached?: boolean;
+			key?: string;
+			error?: string;
+		}>;
+	}
+	| { ok: false; error: string };
+
 export interface GetSettingsMessage {
 	type: "zinc:getSettings";
 }
@@ -232,6 +276,8 @@ export type ExtensionRpcRequest =
 	| SaveCurrentTabMessage
 	| SaveIdentifierMessage
 	| OpenLibraryMessage
+	| GetSearchResultsMessage
+	| SaveBatchItemsMessage
 	| OpenPdfMessage
 	| RevealItemMessage
 	| AttachPdfToExistingMessage
@@ -270,7 +316,15 @@ export interface CapturePageMessage {
 	type: "zinc:capturePage";
 }
 
-export type ContentScriptMessage = ToastMessage | CapturePageMessage | FetchPdfBytesMessage;
+export interface ExtractSearchResultsMessage {
+	type: "zinc:extractSearchResults";
+}
+
+export type ContentScriptMessage =
+	| ToastMessage
+	| CapturePageMessage
+	| FetchPdfBytesMessage
+	| ExtractSearchResultsMessage;
 
 // ---------------------------------------------------------------------------
 // Browser-Library Offscreen Contract Messages (CONTRACT.md)

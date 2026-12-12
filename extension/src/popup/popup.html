@@ -132,6 +132,18 @@
           </div>
 
           <form id="save-page-form" class="save-form" novalidate>
+            <div id="multi-picker" class="multi-picker hidden">
+              <div id="multi-head" class="multi-head">
+                <span class="multi-title">Select items to save</span>
+                <span id="multi-selected-count" class="multi-count" aria-live="polite">0 selected</span>
+                <button id="multi-toggle-all-btn" type="button" class="link-btn">Select all</button>
+              </div>
+              <ul id="multi-list" class="multi-list" aria-label="Search results"></ul>
+              <button id="multi-fallback-single-btn" type="button" class="link-btn link-muted">
+                Save this search page as a single webpage instead
+              </button>
+            </div>
+
             <div class="field">
               <label class="field-label" for="collection-select">Collection</label>
               <select id="collection-select" class="control select" name="collectionKey">

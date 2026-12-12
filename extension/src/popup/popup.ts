@@ -109,6 +109,41 @@ export type SaveIdentifierResponse =
       error: string;
     };
 
+export interface SearchResultItem {
+  id: string;
+  title: string;
+  authors?: string;
+  venue?: string;
+  year?: string;
+  url?: string;
+  identifier?: string;
+  pdfUrl?: string;
+  itemType?: string;
+}
+
+export type GetSearchResultsResponse =
+  | { ok: true; items: SearchResultItem[] }
+  | { ok: false; error: string };
+
+export type BatchSaveResponse =
+  | {
+    ok: true;
+    saved: number;
+    duplicates: number;
+    failed: number;
+    pdfsAttached: number;
+    results: Array<{
+      id: string;
+      title: string;
+      ok: boolean;
+      duplicate?: boolean;
+      pdfAttached?: boolean;
+      key?: string;
+      error?: string;
+    }>;
+  }
+  | { ok: false; error: string };
+
 export interface GetSettingsResponse {
   ok: true;
   settings: ExtensionSettings;
@@ -509,6 +544,55 @@ export function isSavableUrl(url?: string): boolean {
   }
 }
 
+/** Secondary line of a picker row: `authors · venue · year`, skipping missing parts. */
+export function formatCandidateSubtitle(item: SearchResultItem): string {
+  return [item.authors, item.venue, item.year]
+    .map((part) => part?.trim() ?? "")
+    .filter((part) => part.length > 0)
+    .join(" · ");
+}
+
+/** Label of the main save button while the multi-item picker is active. */
+export function formatMultiSaveLabel(selected: number): string {
+  return selected > 0 ? `Save ${selected} selected to Zinc` : "Save selected to Zinc";
+}
+
+function pluralize(count: number, singular: string, plural = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+/** Feedback line for a finished batch save: what was saved, what already existed, what failed. */
+export function formatBatchSummary(res: Extract<BatchSaveResponse, { ok: true }>): {
+  tone: "success" | "duplicate" | "warning" | "error";
+  message: string;
+} {
+  const parts: string[] = [];
+  if (res.saved > 0) {
+    const pdfs = res.pdfsAttached > 0 ? ` (${pluralize(res.pdfsAttached, "PDF")} attached)` : "";
+    parts.push(`Saved ${pluralize(res.saved, "item")}${pdfs}`);
+  }
+  if (res.duplicates > 0) {
+    parts.push(`${res.duplicates} already in library`);
+  }
+  if (res.failed > 0) {
+    const firstError = res.results.find((r) => !r.ok && r.error)?.error;
+    const detail = res.saved + res.duplicates === 0 && firstError ? `: ${firstError}` : "";
+    parts.push(`${res.failed} failed${detail}`);
+  }
+  if (parts.length === 0) {
+    return { tone: "error", message: "Nothing was saved." };
+  }
+  const tone =
+    res.failed === 0
+      ? res.saved > 0
+        ? "success"
+        : "duplicate"
+      : res.saved + res.duplicates > 0
+        ? "warning"
+        : "error";
+  return { tone, message: parts.join(" · ") };
+}
+
 /* -------------------------------------------------------------------------- */
 /* Browser Runtime Bridge & DOM Controller                                    */
 /* -------------------------------------------------------------------------- */
@@ -662,6 +746,13 @@ export async function initPopup(): Promise<void> {
   const identifierBtnLabel = document.getElementById("identifier-btn-label");
   const identifierFeedback = document.getElementById("identifier-feedback");
 
+  const multiPicker = document.getElementById("multi-picker");
+  const multiHead = document.getElementById("multi-head");
+  const multiList = document.getElementById("multi-list");
+  const multiCount = document.getElementById("multi-selected-count");
+  const multiToggleAllBtn = document.getElementById("multi-toggle-all-btn");
+  const multiFallbackBtn = document.getElementById("multi-fallback-single-btn");
+
   const recentCountEl = document.getElementById("recent-count");
   const recentListEl = document.getElementById("recent-list");
   const recentEmptyEl = document.getElementById("recent-empty");
@@ -702,6 +793,27 @@ export async function initPopup(): Promise<void> {
   let currentExisting: ExistingItemInfo | undefined;
   let currentTabInfo: ActiveTabInfo | undefined;
 
+  // Multi-item picker state (search result pages).
+  let multiItems: SearchResultItem[] = [];
+  const multiSelected = new Set<string>();
+  const multiRows: Array<{ id: string; input: HTMLInputElement; row: HTMLElement }> = [];
+  /** True while the picker drives saving; false on other pages and after the single-page fallback. */
+  let multiMode = false;
+  let multiRequested = false;
+  let busyLabel = "Saving…";
+
+  const refreshSaveControls = (): void => {
+    saveBtnLabel.textContent = isSavingTab
+      ? busyLabel
+      : multiMode
+        ? formatMultiSaveLabel(multiSelected.size)
+        : currentExisting
+          ? "Save another copy"
+          : "Save to Zinc";
+    saveBtn.disabled =
+      isSavingTab || !canSaveCurrentTab || (multiMode && multiSelected.size === 0);
+  };
+
   const renderExistingBanner = (existing?: ExistingItemInfo): void => {
     currentExisting = existing;
     const pdf = existing?.pdfAttachment;
@@ -717,7 +829,101 @@ export async function initPopup(): Promise<void> {
       existingStatusText.title = existing?.title ?? "";
     }
     if (!isSavingTab) {
-      saveBtnLabel.textContent = existing ? "Save another copy" : "Save to Zinc";
+      refreshSaveControls();
+    }
+  };
+
+  const syncMultiSelection = (): void => {
+    const total = multiItems.length;
+    if (multiCount) multiCount.textContent = `${multiSelected.size} selected`;
+    if (multiToggleAllBtn) {
+      multiToggleAllBtn.textContent =
+        total > 0 && multiSelected.size === total ? "Deselect all" : "Select all";
+    }
+    for (const ref of multiRows) {
+      const on = multiSelected.has(ref.id);
+      ref.input.checked = on;
+      ref.row.classList.toggle("is-selected", on);
+    }
+    refreshSaveControls();
+  };
+
+  const renderMultiPicker = (): void => {
+    if (!multiPicker || !multiList) return;
+    multiPicker.classList.toggle("hidden", multiItems.length === 0);
+    multiHead?.classList.toggle("hidden", !multiMode);
+    multiList.classList.toggle("hidden", !multiMode);
+    if (multiFallbackBtn) {
+      multiFallbackBtn.textContent = multiMode
+        ? "Save this search page as a single webpage instead"
+        : "Pick individual items instead";
+    }
+    syncMultiSelection();
+  };
+
+  const buildMultiRows = (): void => {
+    if (!multiList) return;
+    multiList.replaceChildren();
+    multiRows.length = 0;
+    for (const item of multiItems) {
+      const li = document.createElement("li");
+      const row = document.createElement("label");
+      row.className = "multi-row";
+
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = false;
+      input.addEventListener("change", () => {
+        if (input.checked) multiSelected.add(item.id);
+        else multiSelected.delete(item.id);
+        syncMultiSelection();
+      });
+      row.appendChild(input);
+
+      const body = document.createElement("div");
+      body.className = "multi-body";
+      const title = document.createElement("span");
+      title.className = "multi-item-title";
+      title.textContent = item.title;
+      title.title = item.title;
+      body.appendChild(title);
+      const subtitle = formatCandidateSubtitle(item);
+      if (subtitle) {
+        const sub = document.createElement("span");
+        sub.className = "multi-item-sub";
+        sub.textContent = subtitle;
+        sub.title = subtitle;
+        body.appendChild(sub);
+      }
+      row.appendChild(body);
+
+      if (item.pdfUrl) {
+        const pill = document.createElement("span");
+        pill.className = "pill pill-pdf";
+        pill.textContent = "PDF";
+        row.appendChild(pill);
+      }
+
+      li.appendChild(row);
+      multiList.appendChild(li);
+      multiRows.push({ id: item.id, input, row });
+    }
+  };
+
+  const loadMultiItems = async (tabId: number | undefined): Promise<void> => {
+    try {
+      const res = await sendRuntimeMessage<GetSearchResultsResponse>({
+        type: "zinc:getSearchResults",
+        ...(tabId !== undefined ? { tabId } : {}),
+      });
+      if (!res || !res.ok || !Array.isArray(res.items) || res.items.length === 0) return;
+      multiItems = res.items;
+      multiSelected.clear();
+      multiMode = true;
+      buildMultiRows();
+      renderMultiPicker();
+    } catch {
+      // No readable result list: the page stays saveable as a single webpage.
     }
   };
 
@@ -838,22 +1044,20 @@ export async function initPopup(): Promise<void> {
       pdfPillEl.classList.add("hidden");
     }
 
-    saveBtn.disabled = !savable || isSavingTab;
+    refreshSaveControls();
     if (!savable) {
       setFeedback(saveFeedback, "error", "Browser internal pages cannot be saved to Zinc.");
+    } else if (tab.detectedItemType === "multiple" && !multiRequested) {
+      multiRequested = true;
+      void loadMultiItems(tab.id ?? activeTabId);
     }
   };
 
   const setSaveBusy = (busy: boolean): void => {
     isSavingTab = busy;
-    saveBtn.disabled = busy || !canSaveCurrentTab;
     saveBtnSpinner.classList.toggle("hidden", !busy);
     saveBtnIcon.classList.toggle("hidden", busy);
-    saveBtnLabel.textContent = busy
-      ? "Saving…"
-      : currentExisting
-        ? "Save another copy"
-        : "Save to Zinc";
+    refreshSaveControls();
   };
 
   const setIdentifierBusy = (busy: boolean): void => {
@@ -898,7 +1102,55 @@ export async function initPopup(): Promise<void> {
     }
   };
 
+  const handleSaveBatch = async (): Promise<void> => {
+    const items = multiItems.filter((item) => multiSelected.has(item.id));
+    if (isSavingTab || !canSaveCurrentTab || items.length === 0) {
+      return;
+    }
+    setFeedback(saveFeedback, null, "");
+    busyLabel = `Saving ${pluralize(items.length, "item")}…`;
+    setSaveBusy(true);
+
+    const collectionKey = collectionSelect.value;
+    const tags = parseTags(tagsInput.value);
+    const includePdf = includePdfCheckbox.checked;
+
+    try {
+      const res = await sendRuntimeMessage<BatchSaveResponse>({
+        type: "zinc:saveBatchItems",
+        ...(activeTabId !== undefined ? { tabId: activeTabId } : {}),
+        items,
+        collectionKey,
+        ...(tags.length > 0 ? { tags } : {}),
+        includePdf,
+        fromPopup: true,
+      });
+      if (res && res.ok) {
+        const summary = formatBatchSummary(res);
+        setFeedback(saveFeedback, summary.tone, summary.message);
+        // Failed rows stay ticked so one click retries them.
+        for (const result of res.results) {
+          if (result.ok) multiSelected.delete(result.id);
+        }
+        syncMultiSelection();
+        await refreshState(collectionSelect.value);
+      } else {
+        setFeedback(saveFeedback, "error", res?.error || "Failed to save the selected items.");
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to save the selected items.";
+      setFeedback(saveFeedback, "error", message);
+    } finally {
+      busyLabel = "Saving…";
+      setSaveBusy(false);
+    }
+  };
+
   const handleSaveCurrentTab = async (): Promise<void> => {
+    if (multiMode) {
+      await handleSaveBatch();
+      return;
+    }
     if (isSavingTab || !canSaveCurrentTab) {
       return;
     }
@@ -1012,6 +1264,21 @@ export async function initPopup(): Promise<void> {
   savePageForm.addEventListener("submit", (event) => {
     event.preventDefault();
     void handleSaveCurrentTab();
+  });
+
+  multiToggleAllBtn?.addEventListener("click", () => {
+    if (multiSelected.size === multiItems.length) {
+      multiSelected.clear();
+    } else {
+      for (const item of multiItems) multiSelected.add(item.id);
+    }
+    syncMultiSelection();
+  });
+
+  multiFallbackBtn?.addEventListener("click", () => {
+    multiMode = !multiMode;
+    setFeedback(saveFeedback, null, "");
+    renderMultiPicker();
   });
 
   identifierForm.addEventListener("submit", (event) => {

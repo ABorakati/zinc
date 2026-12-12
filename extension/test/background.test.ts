@@ -689,10 +689,11 @@ describe("background.ts — service worker message routing & storage proxy secur
 			pdfError: "PDF download failed: not found (HTTP 404)",
 		};
 		const failed = await mock.dispatchMessage({ type: "zinc:saveCurrentTab", tabId: 2, includePdf: true });
+		// The browser-session retry runs after Desktop's attempt, so its error is the one reported.
 		expect(failed.response).toMatchObject({
 			ok: true,
 			pdfAttached: false,
-			pdfError: "PDF download failed: not found (HTTP 404)",
+			pdfError: "PDF download failed (HTTP 404)",
 		});
 		expect(lastToast()?.detail).toContain("PDF not attached: PDF download failed");
 
@@ -1185,7 +1186,10 @@ describe("background.ts — in-library state, popup toast suppression, and brows
 				(c) => c.fn === "setBadgeText" && c.details.tabId === 32 && c.details.text === "✓",
 			),
 		).toBe(true);
-		expect(mock.badgeCalls.filter((c) => c.fn === "setTitle").at(-1)?.details).toEqual({
+		// A page lookup that an earlier test left in flight may still touch other tabs.
+		const tab32 = (fn: string) =>
+			mock.badgeCalls.filter((c) => c.fn === fn && c.details.tabId === 32);
+		expect(tab32("setTitle").at(-1)?.details).toEqual({
 			tabId: 32,
 			title: "In Zinc: Known Paper (PDF attached)",
 		});
@@ -1204,7 +1208,7 @@ describe("background.ts — in-library state, popup toast suppression, and brows
 		expect((gone.response as { activeTab: Record<string, unknown> }).activeTab).not.toHaveProperty(
 			"existingItem",
 		);
-		expect(mock.badgeCalls.filter((c) => c.fn === "setBadgeText").at(-1)?.details).toEqual({
+		expect(tab32("setBadgeText").at(-1)?.details).toEqual({
 			tabId: 32,
 			text: "",
 		});
@@ -1379,5 +1383,243 @@ describe("background.ts — in-library state, popup toast suppression, and brows
 		const revealed = await mock.dispatchMessage({ type: "zinc:revealItem", itemKey: "K1" });
 		expect(revealed.response).toEqual({ ok: true });
 		expect(mock.createdTabs.at(-1)?.url).toContain("library/library.html");
+	});
+});
+
+describe("background.ts — multi-item search-result picker", () => {
+	const SEARCH_URL = "https://scholar.google.com/scholar?q=numpy";
+	const bag = transport as unknown as Record<string, unknown>;
+	const stubbed = ["saveIdentifier", "savePage", "attachPdfBytes", "lookupExistingItem"] as const;
+
+	afterEach(() => {
+		for (const name of stubbed) delete bag[name];
+	});
+
+	const toastsOf = () =>
+		mock.tabMessages.filter((m) => (m.message as { type?: string }).type === "zinc:toast");
+
+	const CANDIDATES = [
+		{
+			id: "r1",
+			title: "One",
+			identifier: "PMID:111",
+			url: "https://pubmed.ncbi.nlm.nih.gov/111/",
+			pdfUrl: "https://pmc.example/one.pdf",
+		},
+		{
+			id: "r2",
+			title: "Two",
+			url: "https://site.example/two",
+			pdfUrl: "https://site.example/two.pdf",
+		},
+		{
+			id: "r3",
+			title: "Three",
+			identifier: "arXiv:2601.00003",
+			pdfUrl: "https://arxiv.org/pdf/2601.00003.pdf",
+		},
+		{ id: "r4", title: "Four", url: "https://site.example/four" },
+		{ id: "r5", title: "Five" },
+	];
+
+	test("zinc:getSearchResults injects the content script and relays the extracted rows", async () => {
+		mock.tabsById.set(41, { id: 41, url: SEARCH_URL, title: "numpy - Google Scholar" });
+		mock.chrome.tabs.sendMessage = async (tabId, message) => {
+			mock.tabMessages.push({ tabId, message });
+			return {
+				ok: true,
+				items: [
+					{ id: "r1", title: "  One  ", year: "2020", pdfUrl: "https://x.example/1.pdf", junk: 1 },
+					{ id: "r2", title: "" },
+					"not an object",
+				],
+			} as never;
+		};
+
+		const res = await mock.dispatchMessage({ type: "zinc:getSearchResults", tabId: 41 });
+		expect(res.response).toEqual({
+			ok: true,
+			items: [{ id: "r1", title: "One", year: "2020", pdfUrl: "https://x.example/1.pdf" }],
+		});
+		expect(mock.tabMessages).toEqual([
+			{ tabId: 41, message: { type: "zinc:extractSearchResults" } },
+		]);
+
+		mock.tabsById.set(42, { id: 42, url: "chrome://extensions", title: "Extensions" });
+		const internal = await mock.dispatchMessage({ type: "zinc:getSearchResults", tabId: 42 });
+		expect(internal.response).toMatchObject({ ok: false });
+
+		mock.chrome.tabs.sendMessage = async () => {
+			throw new Error("Receiving end does not exist");
+		};
+		const dead = await mock.dispatchMessage({ type: "zinc:getSearchResults", tabId: 41 });
+		expect(dead.response).toEqual({ ok: false, error: "Receiving end does not exist" });
+	});
+
+	test("zinc:saveBatchItems saves identifier and URL items in order, attaches PDFs, and stays quiet from the popup", async () => {
+		await saveSettings({ showPageToast: true });
+		mock.tabsById.set(43, { id: 43, url: SEARCH_URL, title: "numpy - Google Scholar" });
+
+		const calls: string[] = [];
+		let inFlight = 0;
+		let maxInFlight = 0;
+		const tracked = async <T>(label: string, result: T): Promise<T> => {
+			inFlight++;
+			maxInFlight = Math.max(maxInFlight, inFlight);
+			calls.push(label);
+			await Promise.resolve();
+			inFlight--;
+			return result;
+		};
+		const identifierArgs: Array<{ id: string; options: unknown }> = [];
+		const pageArgs: Array<{ page: unknown; options: unknown }> = [];
+		bag.saveIdentifier = async (_s: unknown, identifier: string, options: unknown) => {
+			identifierArgs.push({ id: identifier, options });
+			return tracked(
+				identifier,
+				identifier === "arXiv:2601.00003"
+					? { ok: true, key: "K3", title: "Three", mode: "desktop", duplicate: true }
+					: {
+						ok: true,
+						key: "K1",
+						title: "One (PubMed)",
+						mode: "desktop",
+						itemType: "journalArticle",
+					},
+			);
+		};
+		bag.savePage = async (_s: unknown, page: { url: string }, options: unknown) => {
+			pageArgs.push({ page, options });
+			return tracked(
+				page.url,
+				page.url.endsWith("/four")
+					? { ok: false, mode: "desktop", error: "Desktop refused the page" }
+					: { ok: true, key: "K2", title: "Two", mode: "desktop", pdfAttached: true },
+			);
+		};
+		const uploads: Array<{ parentKey: string; filename: string }> = [];
+		bag.attachPdfBytes = async (_s: unknown, parentKey: string, pdf: { filename: string }) => {
+			uploads.push({ parentKey, filename: pdf.filename });
+			return { ok: true, attachmentKey: `ATT-${parentKey}` };
+		};
+		// The duplicate already owns a PDF, so it must not receive a second attachment.
+		bag.lookupExistingItem = async () => ({
+			key: "K3",
+			title: "Three",
+			itemType: "preprint",
+			collections: [],
+			pdfAttachment: { key: "OLD", title: "PDF", contentType: "application/pdf", hasFile: true },
+		});
+		mock.chrome.tabs.sendMessage = async (tabId, message) => {
+			mock.tabMessages.push({ tabId, message });
+			const m = message as { type?: string };
+			if (m.type === "zinc:fetchPdfBytes") {
+				return { ok: true, dataBase64: "JVBERi0xLjQ=", filename: "one.pdf" } as never;
+			}
+			return { ok: true } as never;
+		};
+
+		const res = await mock.dispatchMessage({
+			type: "zinc:saveBatchItems",
+			tabId: 43,
+			items: CANDIDATES,
+			collectionKey: "COL1",
+			tags: ["numpy", "python"],
+			includePdf: true,
+			fromPopup: true,
+		});
+
+		expect(res.response).toEqual({
+			ok: true,
+			saved: 2,
+			duplicates: 1,
+			failed: 2,
+			pdfsAttached: 2,
+			results: [
+				{ id: "r1", title: "One (PubMed)", ok: true, key: "K1", pdfAttached: true },
+				{ id: "r2", title: "Two", ok: true, key: "K2", pdfAttached: true },
+				{ id: "r3", title: "Three", ok: true, key: "K3", duplicate: true },
+				{ id: "r4", title: "Four", ok: false, error: "Desktop refused the page" },
+				{
+					id: "r5",
+					title: "Five",
+					ok: false,
+					error: "This result has no identifier or link to save.",
+				},
+			],
+		});
+
+		// Identifier items go through metadata enrichment; URL items through the page path.
+		expect(identifierArgs).toEqual([
+			{ id: "PMID:111", options: { collectionKey: "COL1", tags: ["numpy", "python"] } },
+			{ id: "arXiv:2601.00003", options: { collectionKey: "COL1", tags: ["numpy", "python"] } },
+		]);
+		expect(pageArgs[0]).toEqual({
+			page: {
+				url: "https://site.example/two",
+				title: "Two",
+				isPdf: false,
+				pdfUrl: "https://site.example/two.pdf",
+			},
+			options: { collectionKey: "COL1", tags: ["numpy", "python"], includePdf: true },
+		});
+		// Sequential, never parallel, and in selection order.
+		expect(maxInFlight).toBe(1);
+		expect(calls).toEqual([
+			"PMID:111",
+			"https://site.example/two",
+			"arXiv:2601.00003",
+			"https://site.example/four",
+		]);
+		// Only the identifier item without a Desktop-attached PDF is uploaded from the browser.
+		expect(uploads).toEqual([{ parentKey: "K1", filename: "one.pdf" }]);
+
+		// Successful and duplicate saves land in recent saves (newest first); failures do not.
+		const recent = await loadRecentSaves();
+		expect(recent.map((r) => r.key)).toEqual(["K3", "K2", "K1"]);
+		expect(recent[2]).toMatchObject({
+			title: "One (PubMed)",
+			identifier: "PMID:111",
+			itemType: "journalArticle",
+			collectionKey: "COL1",
+		});
+		expect(recent[0]!.duplicate).toBe(true);
+
+		// Green check on the search tab, and no in-page toast when the popup shows the result.
+		expect(mock.badgeCalls).toContainEqual({
+			fn: "setBadgeText",
+			details: { tabId: 43, text: "✓" },
+		});
+		expect(toastsOf()).toHaveLength(0);
+	});
+
+	test("zinc:saveBatchItems toasts progress and summary outside the popup, and rejects an empty selection", async () => {
+		await saveSettings({ showPageToast: true });
+		mock.tabsById.set(44, { id: 44, url: SEARCH_URL, title: "numpy - Google Scholar" });
+		bag.saveIdentifier = async (_s: unknown, identifier: string) => ({
+			ok: true,
+			key: identifier,
+			title: identifier,
+			mode: "desktop",
+		});
+
+		const empty = await mock.dispatchMessage({ type: "zinc:saveBatchItems", tabId: 44, items: [] });
+		expect(empty.response).toEqual({ ok: false, error: "Select at least one item to save." });
+		expect(toastsOf()).toHaveLength(0);
+
+		const res = await mock.dispatchMessage({
+			type: "zinc:saveBatchItems",
+			tabId: 44,
+			items: [
+				{ id: "r1", title: "One", identifier: "PMID:1" },
+				{ id: "r2", title: "Two", identifier: "PMID:2" },
+			],
+			includePdf: false,
+		});
+		expect(res.response).toMatchObject({ ok: true, saved: 2, duplicates: 0, failed: 0 });
+		const toasts = toastsOf().map((m) => m.message as { status: string; title: string });
+		expect(toasts.map((t) => t.status)).toEqual(["saving", "success"]);
+		expect(toasts[0]!.title).toBe("Saving 2 items to Zinc…");
+		expect(toasts[1]!.title).toBe("Saved 2 items to Zinc");
 	});
 });

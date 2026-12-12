@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { extractSearchResults } from "./multi_extract.ts";
 import type {
 	CapturedPage,
 	FetchPdfBytesResponse,
@@ -717,6 +718,21 @@ export function installContentScript(): void {
 			void fetchPdfBytesInPage(pdfUrl).then(sendResponse);
 			// Keep the message channel open for the async reply.
 			return true;
+		}
+
+		if (msg.type === "zinc:extractSearchResults") {
+			try {
+				sendResponse({
+					ok: true,
+					items: extractSearchResults(document, window.location.href),
+				});
+			} catch (err) {
+				sendResponse({
+					ok: false,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+			return false;
 		}
 
 		if (msg.type === "zinc:capturePage") {

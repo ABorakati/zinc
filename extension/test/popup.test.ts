@@ -7,7 +7,10 @@ import { resolve } from "node:path";
 import {
   buildCollectionOptions,
   extractHost,
+  formatBatchSummary,
+  formatCandidateSubtitle,
   formatItemType,
+  formatMultiSaveLabel,
   formatRelativeTime,
   getStatusBadgeInfo,
   initPopup,
@@ -710,5 +713,298 @@ describe("popup.html in-library banner markup and styles", () => {
     expect(banner.slice(0, banner.indexOf("}"))).toContain("var(--success-bg)");
     const dark = css.slice(css.indexOf("@media (prefers-color-scheme: dark)"));
     expect(dark.slice(0, dark.indexOf("}\n}"))).toContain("--success-bg");
+  });
+});
+
+describe("popup multi-item picker", () => {
+  type FakeNode = Record<string, any>;
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  const originalChrome = (globalThis as { chrome?: unknown }).chrome;
+
+  afterEach(() => {
+    (globalThis as { document?: unknown }).document = originalDocument;
+    (globalThis as { chrome?: unknown }).chrome = originalChrome;
+  });
+
+  const RESULTS = [
+    { id: "r1", title: "Array programming with NumPy", authors: "Harris CR", year: "2020", identifier: "PMID:1" },
+    { id: "r2", title: "SciPy 1.0", url: "https://example.org/scipy", pdfUrl: "https://example.org/scipy.pdf" },
+    { id: "r3", title: "Matplotlib", url: "https://example.org/mpl" },
+  ];
+  const SEARCH_TAB = {
+    id: 7,
+    url: "https://scholar.google.com/scholar?q=numpy",
+    title: "numpy - Google Scholar",
+    detectedItemType: "multiple",
+  };
+
+  async function mountPicker(
+    activeTab: Record<string, unknown>,
+    replies: Record<string, unknown> = {},
+  ) {
+    const sent: Array<Record<string, any>> = [];
+    const settings = { ...DEFAULT_SETTINGS };
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: {
+        lastError: undefined,
+        sendMessage: (msg: Record<string, unknown>, cb: (res: unknown) => void) => {
+          sent.push(msg);
+          switch (msg.type) {
+            case "zinc:getSettings":
+              return cb({ ok: true, settings });
+            case "zinc:getState":
+              return cb({ ok: true, mode: "desktop", collections: [], recentSaves: [], activeTab, settings });
+            default:
+              return cb(replies[String(msg.type)] ?? { ok: true });
+          }
+        },
+      },
+      tabs: { query: (_info: unknown, cb: (tabs: Array<{ id: number }>) => void) => cb([{ id: 7 }]) },
+    };
+
+    const nodes: Record<string, FakeNode> = {};
+    const makeNode = (): FakeNode => {
+      const classes = new Set<string>();
+      return {
+        value: "",
+        className: "",
+        textContent: "",
+        disabled: false,
+        classList: {
+          toggle(name: string, force?: boolean) {
+            const on = force ?? !classes.has(name);
+            if (on) classes.add(name);
+            else classes.delete(name);
+          },
+          add: (name: string) => classes.add(name),
+          remove: (name: string) => classes.delete(name),
+          contains: (name: string) => classes.has(name),
+        },
+        addEventListener(name: string, fn: unknown) {
+          this[name] = fn;
+        },
+        replaceChildren() {},
+        appendChild() {},
+        focus() {},
+      };
+    };
+    (globalThis as { document?: unknown }).document = {
+      getElementById: (id: string) => (nodes[id] ??= makeNode()),
+      createElement: makeNode,
+      addEventListener() {},
+    };
+
+    await initPopup();
+    const sentOf = (type: string) => sent.filter((m) => m.type === type);
+    // The fake runtime answers synchronously, so microtask turns are enough to drain the popup.
+    const flush = async () => {
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+    };
+    const settle = async (check: () => boolean) => {
+      for (let i = 0; i < 200 && !check(); i++) await flush();
+      expect(check()).toBe(true);
+    };
+    const hidden = (id: string): boolean => nodes[id]!.classList.contains("hidden");
+    return { nodes, sentOf, settle, hidden, flush };
+  }
+
+  test("a multiple-items page loads the results, starts with nothing ticked, and gates the save button on the selection", async () => {
+    const { nodes, sentOf, settle, hidden, flush } = await mountPicker(SEARCH_TAB, {
+      "zinc:getSearchResults": { ok: true, items: RESULTS },
+    });
+    await settle(() => !hidden("multi-picker"));
+
+    expect(sentOf("zinc:getSearchResults")).toEqual([{ type: "zinc:getSearchResults", tabId: 7 }]);
+    expect(nodes["multi-selected-count"]!.textContent).toBe("0 selected");
+    expect(nodes["multi-toggle-all-btn"]!.textContent).toBe("Select all");
+    expect(nodes["save-btn-label"]!.textContent).toBe("Save selected to Zinc");
+    expect(nodes["save-btn"]!.disabled).toBe(true);
+
+    nodes["multi-toggle-all-btn"]!.click();
+    expect(nodes["multi-selected-count"]!.textContent).toBe("3 selected");
+    expect(nodes["multi-toggle-all-btn"]!.textContent).toBe("Deselect all");
+    expect(nodes["save-btn-label"]!.textContent).toBe("Save 3 selected to Zinc");
+    expect(nodes["save-btn"]!.disabled).toBe(false);
+
+    nodes["multi-toggle-all-btn"]!.click();
+    expect(nodes["multi-selected-count"]!.textContent).toBe("0 selected");
+    expect(nodes["save-btn"]!.disabled).toBe(true);
+
+    // Submitting with nothing ticked sends nothing.
+    nodes["save-page-form"]!.submit({ preventDefault() {} });
+    await flush();
+    expect(sentOf("zinc:saveBatchItems")).toHaveLength(0);
+    expect(sentOf("zinc:saveCurrentTab")).toHaveLength(0);
+  });
+
+  test("submitting sends the ticked items with collection, tags, PDF choice, and fromPopup, then reports the summary", async () => {
+    const { nodes, sentOf, settle, hidden } = await mountPicker(SEARCH_TAB, {
+      "zinc:getSearchResults": { ok: true, items: RESULTS },
+      "zinc:saveBatchItems": {
+        ok: true,
+        saved: 2,
+        duplicates: 1,
+        failed: 0,
+        pdfsAttached: 1,
+        results: RESULTS.map((r, i) => ({ id: r.id, title: r.title, ok: true, duplicate: i === 2 })),
+      },
+    });
+    await settle(() => !hidden("multi-picker"));
+
+    nodes["collection-select"]!.value = "C2";
+    nodes["tags-input"]!.value = "numpy, python";
+    nodes["multi-toggle-all-btn"]!.click();
+    nodes["save-page-form"]!.submit({ preventDefault() {} });
+    await settle(() => sentOf("zinc:saveBatchItems").length === 1);
+
+    expect(sentOf("zinc:saveBatchItems")[0]).toEqual({
+      type: "zinc:saveBatchItems",
+      tabId: 7,
+      items: RESULTS,
+      collectionKey: "C2",
+      tags: ["numpy", "python"],
+      includePdf: true,
+      fromPopup: true,
+    });
+    await settle(() => nodes["save-feedback"]!.className === "feedback feedback-success");
+    expect(nodes["save-feedback"]!.textContent).toBe("Saved 2 items (1 PDF attached) · 1 already in library");
+    // Everything succeeded, so nothing stays ticked and the label resets.
+    await settle(() => nodes["save-btn-label"]!.textContent === "Save selected to Zinc");
+    expect(nodes["multi-selected-count"]!.textContent).toBe("0 selected");
+    // Recent saves are refreshed from the background after the batch.
+    expect(sentOf("zinc:getState").length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("failed rows stay ticked for a retry and the feedback names the failure count", async () => {
+    const { nodes, sentOf, settle, hidden } = await mountPicker(SEARCH_TAB, {
+      "zinc:getSearchResults": { ok: true, items: RESULTS },
+      "zinc:saveBatchItems": {
+        ok: true,
+        saved: 1,
+        duplicates: 0,
+        failed: 2,
+        pdfsAttached: 0,
+        results: [
+          { id: "r1", title: "A", ok: true },
+          { id: "r2", title: "B", ok: false, error: "boom" },
+          { id: "r3", title: "C", ok: false, error: "boom" },
+        ],
+      },
+    });
+    await settle(() => !hidden("multi-picker"));
+    nodes["multi-toggle-all-btn"]!.click();
+    nodes["save-page-form"]!.submit({ preventDefault() {} });
+    await settle(() => nodes["save-feedback"]!.className === "feedback feedback-warning");
+    expect(nodes["save-feedback"]!.textContent).toBe("Saved 1 item · 2 failed");
+    expect(nodes["multi-selected-count"]!.textContent).toBe("2 selected");
+    expect(nodes["save-btn-label"]!.textContent).toBe("Save 2 selected to Zinc");
+    expect(sentOf("zinc:saveBatchItems")).toHaveLength(1);
+  });
+
+  test("the single-webpage fallback restores the plain label and saves the page itself", async () => {
+    const { nodes, sentOf, settle, hidden } = await mountPicker(SEARCH_TAB, {
+      "zinc:getSearchResults": { ok: true, items: RESULTS },
+      "zinc:saveCurrentTab": { ok: true, key: "K1", title: "Search page", mode: "desktop" },
+    });
+    await settle(() => !hidden("multi-picker"));
+    expect(nodes["save-btn"]!.disabled).toBe(true);
+
+    nodes["multi-fallback-single-btn"]!.click();
+    expect(hidden("multi-list")).toBe(true);
+    expect(hidden("multi-picker")).toBe(false);
+    expect(nodes["save-btn-label"]!.textContent).toBe("Save to Zinc");
+    expect(nodes["save-btn"]!.disabled).toBe(false);
+
+    nodes["save-page-form"]!.submit({ preventDefault() {} });
+    await settle(() => sentOf("zinc:saveCurrentTab").length === 1);
+    // The saved page now counts as in the library, like any single-page save.
+    await settle(() => nodes["save-btn-label"]!.textContent === "Save another copy");
+    expect(sentOf("zinc:saveBatchItems")).toHaveLength(0);
+
+    // The same button switches back to picking items.
+    nodes["multi-fallback-single-btn"]!.click();
+    expect(hidden("multi-list")).toBe(false);
+    expect(nodes["save-btn-label"]!.textContent).toBe("Save selected to Zinc");
+  });
+
+  test("ordinary pages never request results, and a page with no readable rows keeps the single save", async () => {
+    const plain = await mountPicker({ id: 7, url: "https://journal.example/a", title: "A" });
+    await plain.flush();
+    expect(plain.sentOf("zinc:getSearchResults")).toHaveLength(0);
+    expect(plain.nodes["save-btn-label"]!.textContent).toBe("Save to Zinc");
+
+    const empty = await mountPicker(SEARCH_TAB, { "zinc:getSearchResults": { ok: true, items: [] } });
+    await empty.settle(() => empty.sentOf("zinc:getSearchResults").length === 1);
+    await empty.flush();
+    expect(empty.nodes["save-btn-label"]!.textContent).toBe("Save to Zinc");
+    expect(empty.nodes["save-btn"]!.disabled).toBe(false);
+  });
+
+  test("pure helpers format subtitles, labels, and batch summaries", () => {
+    expect(formatCandidateSubtitle({ id: "r1", title: "T", authors: "Doe J", venue: "Nature", year: "2020" })).toBe(
+      "Doe J · Nature · 2020",
+    );
+    expect(formatCandidateSubtitle({ id: "r1", title: "T", year: "2020", authors: "  " })).toBe("2020");
+    expect(formatMultiSaveLabel(0)).toBe("Save selected to Zinc");
+    expect(formatMultiSaveLabel(4)).toBe("Save 4 selected to Zinc");
+
+    const base = { ok: true as const, saved: 0, duplicates: 0, failed: 0, pdfsAttached: 0, results: [] };
+    expect(formatBatchSummary({ ...base, saved: 3, pdfsAttached: 2 })).toEqual({
+      tone: "success",
+      message: "Saved 3 items (2 PDFs attached)",
+    });
+    expect(formatBatchSummary({ ...base, duplicates: 2 })).toEqual({
+      tone: "duplicate",
+      message: "2 already in library",
+    });
+    expect(
+      formatBatchSummary({
+        ...base,
+        failed: 2,
+        results: [{ id: "r1", title: "A", ok: false, error: "Zinc is unavailable" }],
+      }),
+    ).toEqual({ tone: "error", message: "2 failed: Zinc is unavailable" });
+    expect(formatBatchSummary({ ...base, saved: 1, failed: 1 }).tone).toBe("warning");
+  });
+});
+
+describe("popup.html multi-item picker markup and styles", () => {
+  const html = readFileSync(resolve(EXT_ROOT, "src/popup/popup.html"), "utf8");
+  const css = readFileSync(resolve(EXT_ROOT, "src/popup/popup.css"), "utf8");
+
+  test("the picker sits at the top of the save form, hidden until results arrive", () => {
+    const form = html.indexOf('id="save-page-form"');
+    const picker = html.indexOf('id="multi-picker"');
+    const collection = html.indexOf('id="collection-select"');
+    expect(form).toBeGreaterThan(-1);
+    expect(picker).toBeGreaterThan(form);
+    expect(collection).toBeGreaterThan(picker);
+    expect(html).toMatch(/id="multi-picker"\s+class="multi-picker hidden"/);
+    expect(html).toContain("Select items to save");
+    expect(html).toMatch(/<ul id="multi-list" class="multi-list"/);
+    expect(html).toMatch(/id="multi-selected-count"/);
+    expect(html).toMatch(/id="multi-toggle-all-btn" type="button" class="link-btn">Select all</);
+    expect(html).toMatch(/id="multi-fallback-single-btn" type="button" class="link-btn link-muted"/);
+    expect(html).toContain("Save this search page as a single webpage instead");
+  });
+
+  test("the MV3 CSP allows no inline script, style, handler, or eval", () => {
+    expect(html).not.toMatch(/<style[\s>]/i);
+    expect(html).not.toMatch(/\sstyle\s*=/i);
+    expect(html).not.toMatch(/\son[a-z]+\s*=/i);
+    expect(html).not.toMatch(/<script(?![^>]*\ssrc=)[^>]*>/i);
+    const source = readFileSync(resolve(EXT_ROOT, "src/popup/popup.ts"), "utf8");
+    expect(source).not.toMatch(/\beval\s*\(|new Function\s*\(|\.innerHTML\s*=/);
+  });
+
+  test("the list scrolls at about 200px and draws only from theme variables that dark mode redefines", () => {
+    const list = css.slice(css.indexOf(".multi-list {"));
+    expect(list.slice(0, list.indexOf("}"))).toContain("max-height: 200px");
+    const picker = css.slice(css.indexOf("/* Multi-item picker"), css.indexOf("/* Spinner */"));
+    expect(picker).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(/i);
+    for (const selector of [".multi-row", ".link-btn", ".link-muted", ".multi-item-sub", ".is-selected"]) {
+      expect(picker).toContain(selector);
+    }
+    expect(css).toContain("@media (prefers-color-scheme: dark)");
   });
 });

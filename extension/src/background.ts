@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { iconKeyForItemType, labelForItemType, type ItemIconKey } from "./detect.ts";
+import { MAX_SEARCH_RESULTS, type SearchResultCandidate } from "./multi_extract.ts";
 import { TranslatorManager } from "./translators.ts";
 import { ZincTransport } from "./transport.ts";
 import {
@@ -13,7 +14,9 @@ import {
 	type ChromeContextMenuInfo,
 	type ChromeMessageSender,
 	type ChromeTab,
+	type BatchSaveResponse,
 	type ExtensionSettings,
+	type GetSearchResultsResponse,
 	type MatchedTranslatorSummary,
 	type PopupState,
 	type RecentSave,
@@ -972,6 +975,214 @@ async function handleSaveIdentifier(opts: {
 	return result;
 }
 
+// ---------------------------------------------------------------------------
+// Multi-item search-result picker
+// ---------------------------------------------------------------------------
+
+const CANDIDATE_FIELDS = [
+	"authors",
+	"venue",
+	"year",
+	"url",
+	"identifier",
+	"pdfUrl",
+	"itemType",
+] as const;
+
+/** Keep only well-formed candidates from an untrusted message payload. */
+function sanitizeCandidates(raw: unknown): SearchResultCandidate[] {
+	if (!Array.isArray(raw)) return [];
+	const out: SearchResultCandidate[] = [];
+	for (const entry of raw.slice(0, MAX_SEARCH_RESULTS)) {
+		if (!entry || typeof entry !== "object") continue;
+		const e = entry as Record<string, unknown>;
+		if (typeof e.title !== "string" || e.title.trim().length === 0) continue;
+		const item: SearchResultCandidate = {
+			id: typeof e.id === "string" && e.id ? e.id : `r${out.length + 1}`,
+			title: e.title.trim(),
+		};
+		for (const field of CANDIDATE_FIELDS) {
+			const value = e[field];
+			if (typeof value === "string" && value.trim().length > 0) item[field] = value.trim();
+		}
+		out.push(item);
+	}
+	return out;
+}
+
+async function handleGetSearchResults(tabId?: number): Promise<GetSearchResultsResponse> {
+	const tab = await resolveTab(tabId);
+	if (!tab || tab.id === undefined || !isCapturableUrl(tab.url)) {
+		return { ok: false, error: "Open a search results page to pick items." };
+	}
+	// A page whose content script is already running still answers when injection is refused.
+	await ensureContentScript(tab.id);
+	try {
+		const res = (await globalThis.chrome?.tabs?.sendMessage(tab.id, {
+			type: "zinc:extractSearchResults",
+		})) as { ok?: boolean; items?: unknown; error?: string } | undefined;
+		if (res?.ok && Array.isArray(res.items)) {
+			return { ok: true, items: sanitizeCandidates(res.items) };
+		}
+		return { ok: false, error: res?.error || "Could not read the results on this page." };
+	} catch (err) {
+		return { ok: false, error: describeError(err) };
+	}
+}
+
+function existingQueryForCandidate(item: SearchResultCandidate): ExistingItemQuery {
+	const id = item.identifier ?? "";
+	const pmid = id.match(/^PMID:(\d+)$/i)?.[1];
+	const arxiv = id.match(/^arXiv:(.+)$/i)?.[1];
+	const doi = /^10\.\d{4,9}\//.test(id) ? id : undefined;
+	return {
+		...(item.url ? { url: item.url } : {}),
+		...(pmid ? { pmid } : {}),
+		...(arxiv ? { arxiv } : {}),
+		...(doi ? { doi } : {}),
+	};
+}
+
+type BatchItemResult = Extract<BatchSaveResponse, { ok: true }>["results"][number];
+
+async function saveBatchItem(
+	settings: ExtensionSettings,
+	tabId: number | undefined,
+	item: SearchResultCandidate,
+	opts: { collectionKey: string; tags?: string[]; includePdf: boolean },
+): Promise<BatchItemResult> {
+	const { collectionKey, tags, includePdf } = opts;
+	try {
+		let res: SaveResult;
+		let pdfUrl = item.pdfUrl;
+		if (item.identifier) {
+			res = await transport.saveIdentifier(settings, item.identifier, { collectionKey, tags });
+		} else if (item.url) {
+			const isPdf = looksLikePdfUrl(item.url);
+			res = await transport.savePage(
+				settings,
+				{
+					url: item.url,
+					title: item.title,
+					isPdf,
+					...(item.pdfUrl ? { pdfUrl: item.pdfUrl } : {}),
+				},
+				{ collectionKey, tags, includePdf },
+			);
+			if (res.ok) pdfUrl = item.pdfUrl || res.pdfUrl || (isPdf ? item.url : undefined);
+		} else {
+			return {
+				id: item.id,
+				title: item.title,
+				ok: false,
+				error: "This result has no identifier or link to save.",
+			};
+		}
+		if (!res.ok) return { id: item.id, title: item.title, ok: false, error: res.error };
+
+		let pdfAttached = res.pdfAttached === true;
+		if (includePdf && pdfUrl && !pdfAttached) {
+			// An item already in the library only gets a PDF when it has none yet.
+			let needsPdf = true;
+			if (res.duplicate) {
+				const match = await lookupExistingItem(settings, existingQueryForCandidate(item));
+				needsPdf = match !== null && match.key === res.key && !match.pdfAttachment;
+			}
+			if (needsPdf) {
+				pdfAttached = (await fetchAndAttachPdfForTab(settings, tabId, res.key, pdfUrl)).ok;
+			}
+		}
+
+		await recordRecentSave({
+			key: res.key,
+			title: res.title || item.title,
+			...((res.itemType ?? item.itemType) ? { itemType: res.itemType ?? item.itemType } : {}),
+			...(item.url ? { url: item.url } : {}),
+			...(item.identifier ? { identifier: item.identifier } : {}),
+			collectionKey: collectionKey || undefined,
+			mode: res.mode,
+			duplicate: res.duplicate,
+			savedAt: Date.now(),
+		});
+		return {
+			id: item.id,
+			title: res.title || item.title,
+			ok: true,
+			key: res.key,
+			...(res.duplicate ? { duplicate: true } : {}),
+			...(pdfAttached ? { pdfAttached: true } : {}),
+		};
+	} catch (err) {
+		return { id: item.id, title: item.title, ok: false, error: describeError(err) };
+	}
+}
+
+function pluralItems(count: number): string {
+	return `${count} ${count === 1 ? "item" : "items"}`;
+}
+
+async function handleSaveBatchItems(opts: {
+	tabId?: number;
+	items: SearchResultCandidate[];
+	collectionKey?: string;
+	tags?: string[];
+	includePdf?: boolean;
+	/** The open popup shows its own result, so no in-page toast is sent. */
+	fromPopup?: boolean;
+}): Promise<BatchSaveResponse> {
+	if (opts.items.length === 0) return { ok: false, error: "Select at least one item to save." };
+
+	const settings = await loadSettings();
+	const tab = await resolveTab(opts.tabId);
+	const toast: typeof sendTabToast = opts.fromPopup === true ? async () => { } : sendTabToast;
+	const collectionKey =
+		opts.collectionKey !== undefined ? opts.collectionKey : settings.defaultCollectionKey;
+	const includePdf = opts.includePdf ?? settings.autoAttachPdf;
+
+	await toast(tab?.id, settings, {
+		status: "saving",
+		title: `Saving ${pluralItems(opts.items.length)} to Zinc…`,
+	});
+
+	// One at a time: parallel saves contend for the library's SQLite writer.
+	const results: BatchItemResult[] = [];
+	for (const item of opts.items) {
+		results.push(
+			await saveBatchItem(settings, tab?.id, item, {
+				collectionKey,
+				tags: opts.tags,
+				includePdf,
+			}),
+		);
+	}
+
+	const duplicates = results.filter((r) => r.ok && r.duplicate).length;
+	const saved = results.filter((r) => r.ok && !r.duplicate).length;
+	const failed = results.filter((r) => !r.ok).length;
+	const pdfsAttached = results.filter((r) => r.pdfAttached).length;
+
+	flashBadge(saved + duplicates > 0, tab?.id);
+	const detail = [
+		duplicates > 0 ? `${duplicates} already in library` : "",
+		pdfsAttached > 0 ? `${pdfsAttached} ${pdfsAttached === 1 ? "PDF" : "PDFs"} attached` : "",
+		failed > 0 ? `${failed} failed` : "",
+	]
+		.filter(Boolean)
+		.join(" · ");
+	await toast(tab?.id, settings, {
+		status: saved + duplicates === 0 ? "error" : saved === 0 ? "duplicate" : "success",
+		title:
+			saved + duplicates === 0
+				? "Could not save to Zinc"
+				: saved === 0
+					? "Already in Zinc"
+					: `Saved ${pluralItems(saved)} to Zinc`,
+		...(detail ? { detail } : {}),
+	});
+
+	return { ok: true, saved, duplicates, failed, pdfsAttached, results };
+}
+
 async function handleOpenLibrary(): Promise<{ ok: true; tabId?: number } | { ok: false; error: string }> {
 	const runtime = globalThis.chrome?.runtime;
 	const tabs = globalThis.chrome?.tabs;
@@ -1434,6 +1645,28 @@ export function installBackgroundListeners(): void {
 							ok: false,
 							error: err instanceof Error ? err.message : String(err),
 						}),
+				);
+				return true;
+			}
+			case "zinc:getSearchResults": {
+				handleGetSearchResults(typeof msg.tabId === "number" ? msg.tabId : undefined).then(
+					(res) => sendResponse(res),
+					(err) => sendResponse({ ok: false, error: describeError(err) }),
+				);
+				return true;
+			}
+			case "zinc:saveBatchItems": {
+				handleSaveBatchItems({
+					tabId: typeof msg.tabId === "number" ? msg.tabId : undefined,
+					items: sanitizeCandidates(msg.items),
+					collectionKey:
+						typeof msg.collectionKey === "string" ? msg.collectionKey : undefined,
+					tags: Array.isArray(msg.tags) ? msg.tags.map((t) => String(t)) : undefined,
+					includePdf: typeof msg.includePdf === "boolean" ? msg.includePdf : undefined,
+					fromPopup: msg.fromPopup === true,
+				}).then(
+					(res) => sendResponse(res),
+					(err) => sendResponse({ ok: false, error: describeError(err) }),
 				);
 				return true;
 			}
