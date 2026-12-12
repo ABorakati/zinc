@@ -225,6 +225,22 @@ pub fn download_update(on_progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf,
     })
 }
 
+/// The `Zinc.app` this process runs from. Only macOS needs it, and Velopack's
+/// `get_root_dir()` does not exist on Linux.
+#[cfg(target_os = "macos")]
+fn install_root() -> Option<PathBuf> {
+    velopack::locator::auto_locate_app_manifest(
+        velopack::locator::LocationContext::FromCurrentExe,
+    )
+    .ok()
+    .map(|locator| locator.get_root_dir())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_root() -> Option<PathBuf> {
+    None
+}
+
 /// Whether Velopack's updater may run silently, with no window of its own.
 ///
 /// Silent mode also forbids the updater from asking for an administrator password. On macOS
@@ -293,11 +309,7 @@ pub fn wait_exit_then_apply_updates() -> Result<(), UpdateError> {
             )
         })?;
 
-    let install_root = velopack::locator::auto_locate_app_manifest(
-        velopack::locator::LocationContext::FromCurrentExe,
-    )
-    .ok()
-    .map(|locator| locator.get_root_dir());
+    let install_root = install_root();
     let silent = apply_silently(install_root.as_deref());
     if !silent {
         log::info!(
@@ -390,6 +402,12 @@ mod tests {
 
         // As the `.pkg` installer leaves it: the user cannot write to `Zinc.app`.
         fs::set_permissions(&bundle, Permissions::from_mode(0o555)).expect("lock bundle");
+        // Root ignores permission bits, so the locked cases mean nothing there.
+        if fs::File::create(bundle.join(".probe")).is_ok() {
+            fs::set_permissions(&bundle, Permissions::from_mode(0o755)).expect("unlock bundle");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
         let locked_bundle = apply_silently(Some(&bundle));
         fs::set_permissions(&bundle, Permissions::from_mode(0o755)).expect("unlock bundle");
 

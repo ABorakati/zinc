@@ -39,7 +39,7 @@ velopack = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Asks whether this user may replace Zinc.app before a silent Velopack update.
-libc = { version = "0.2", optional = true }
+libc = { workspace = true, optional = true }
 
 # Starts the app's local server and a separate browser-connector host process on one library.
 # Own `main` (no libtest harness): the test binary re-runs itself as the host process.

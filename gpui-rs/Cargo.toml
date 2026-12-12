@@ -64,6 +64,8 @@ wry = "0.53"
 raw-window-handle = "0.6"
 # Velopack desktop installer & auto-updater (trial, behind the `velopack` feature).
 velopack = "1.2"
+# `access(2)` for the macOS updater's "can this user replace Zinc.app" check.
+libc = "0.2"
 # Pure-Rust mimalloc-style global allocator for desktop binaries.
 rusty_alloc-api = "2.7.1"
 

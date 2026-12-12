@@ -509,9 +509,10 @@ fn with_dock_reopen(app: gpui::Application) -> gpui::Application {
 
 /// macOS: the Dock icon was clicked (or Zinc opened again from Finder, Launchpad or Spotlight)
 /// while Zinc runs with no visible window. Closing the window with the red button leaves a Mac
-/// app running, so show the library again: bring a minimized window forward, or open a new
-/// window on the same view, with the tabs and selection as they were. GPUI calls this on macOS
-/// only; on Windows and Linux closing the window quits Zinc.
+/// app running, so show the library again: focus the window that still exists (a minimized one
+/// is restored by AppKit's own reopen handling, which GPUI leaves on), or open a new window on
+/// the same view, with the tabs and selection as they were. GPUI calls this on macOS only; on
+/// Windows and Linux closing the window quits Zinc.
 #[cfg(not(target_arch = "wasm32"))]
 fn reopen_main_window(cx: &mut App) {
     zn_ui_theme::hot_call(|| {
@@ -524,7 +525,10 @@ fn reopen_main_window(cx: &mut App) {
         let window = if handle.get().update(cx, |_, _, _| ()).is_ok() {
             handle.get()
         } else {
-            let (window, _) = open_main_window(&setup, true, move |_, _| view, cx);
+            // A failed open is logged; the next Dock click tries again.
+            let Some((window, _)) = open_main_window(&setup, true, move |_, _| view, cx) else {
+                return;
+            };
             handle.set(window);
             window
         };
@@ -539,14 +543,15 @@ fn reopen_main_window(cx: &mut App) {
 }
 
 /// Open the main library window on `view` and wire it up: the saved frame, the system's light
-/// or dark appearance, and what closing the window does. Returns the window and its size.
+/// or dark appearance, and what closing the window does. Returns the window and its size,
+/// or `None` (after logging why) when the window cannot be opened.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_main_window(
     setup: &MainWindowSetup,
     focus: bool,
     view: impl FnOnce(&mut Window, &mut App) -> gpui::Entity<ZincApp>,
     cx: &mut App,
-) -> (gpui::WindowHandle<ZincApp>, (f32, f32)) {
+) -> Option<(gpui::WindowHandle<ZincApp>, (f32, f32))> {
     let app_state = setup.app_state.clone();
     let size_overridden = setup.width.is_some() || setup.height.is_some();
     let saved_frame = if setup.remember_frame {
@@ -589,7 +594,8 @@ fn open_main_window(
             },
             view,
         )
-        .expect("failed to open Zinc GPUI window");
+        .map_err(|err| log::warn!("zinc-gpui: failed to open the main window: {err:#}"))
+        .ok()?;
     // Re-apply native menus now that `ZincApp::new` has loaded user shortcuts into the keymap.
     cx.set_menus(build_app_menus());
     // The window's one "should close" handler also saves the window's frame, so the
@@ -681,7 +687,7 @@ fn open_main_window(
         });
         view.poll_desktop_integrations(window, cx);
     });
-    (window, win_size)
+    Some((window, win_size))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1525,7 +1531,8 @@ fn main() {
                     })
                 },
                 cx,
-            );
+            )
+            .expect("failed to open Zinc GPUI window");
             // The window that shows the library now; on macOS clicking the Dock icon replaces it
             // after it was closed (`reopen_main_window`), and the poll loop below follows it.
             let main_window = std::rc::Rc::new(std::cell::Cell::new(window));
