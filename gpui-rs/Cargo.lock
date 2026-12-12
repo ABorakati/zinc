@@ -11103,6 +11103,7 @@ dependencies = [
 name = "zn-connector"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "serde",
  "serde_json",
  "unicode-normalization",
@@ -11738,6 +11739,7 @@ dependencies = [
  "flate2",
  "getrandom 0.3.4",
  "hkdf",
+ "html5ever 0.29.1",
  "keyring",
  "log",
  "regex",

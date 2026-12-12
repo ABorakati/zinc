@@ -2025,6 +2025,7 @@ dependencies = [
 name = "zn-connector"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "serde",
  "serde_json",
  "unicode-normalization",

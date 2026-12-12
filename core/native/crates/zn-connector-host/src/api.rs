@@ -1203,25 +1203,26 @@ fn snapshot_bytes(
     db: &RusqliteBackend,
     state: Option<&str>,
     raw_mode: bool,
-) -> CoreResult<Arc<Vec<u8>>> {
+) -> CoreResult<(Arc<Vec<u8>>, Option<String>)> {
     // In-memory libraries share one path string, so they are never cached.
     let cache_state = state.filter(|_| db.path() != ":memory:");
     let Some(state) = cache_state else {
         let raw = RusqliteBackend::export_metadata_snapshot(db)?;
-        return Ok(Arc::new(if raw_mode {
+        let body = Arc::new(if raw_mode {
             raw
         } else {
             zn_core::gzip_fast(&raw)?
-        }));
+        });
+        return Ok((body, snapshot_state(db)));
     };
     let path = db.path();
     if let Some(hit) = snapshot_cache_get(path, state, raw_mode) {
-        return Ok(hit);
+        return Ok((hit, Some(state.to_owned())));
     }
 
     let _build = lock_ignoring_poison(&SNAPSHOT_BUILD);
     if let Some(hit) = snapshot_cache_get(path, state, raw_mode) {
-        return Ok(hit);
+        return Ok((hit, Some(state.to_owned())));
     }
     let cached_raw = {
         let cache = lock_ignoring_poison(&SNAPSHOT_CACHE);
@@ -1230,17 +1231,23 @@ fn snapshot_bytes(
             .find(|e| e.db_path == path && e.state == state)
             .map(|e| Arc::clone(&e.raw))
     };
-    let raw = match cached_raw {
-        Some(raw) => raw,
-        None => Arc::new(RusqliteBackend::export_metadata_snapshot(db)?),
+    let (raw, final_state) = match cached_raw {
+        Some(raw) => (raw, state.to_owned()),
+        None => {
+            let exported = Arc::new(RusqliteBackend::export_metadata_snapshot(db)?);
+            // Exporting may lazily backfill `item_ident` into `-wal`; recompute the state stamp
+            // afterwards so the cached entry and returned ETag match the very next 304 check.
+            let post_state = snapshot_state(db).unwrap_or_else(|| state.to_owned());
+            (exported, post_state)
+        }
     };
     if raw_mode {
-        snapshot_cache_put(path, state, Arc::clone(&raw), None);
-        return Ok(raw);
+        snapshot_cache_put(path, &final_state, Arc::clone(&raw), None);
+        return Ok((raw, Some(final_state)));
     }
     let gz = Arc::new(zn_core::gzip_fast(&raw)?);
-    snapshot_cache_put(path, state, raw, Some(Arc::clone(&gz)));
-    Ok(gz)
+    snapshot_cache_put(path, &final_state, raw, Some(Arc::clone(&gz)));
+    Ok((gz, Some(final_state)))
 }
 
 /// `GET /api/browser/db`: the metadata-only SQLite image for the browser's Open Library.
@@ -1257,9 +1264,8 @@ fn handle_browser_db(db: &RusqliteBackend, req: &ApiRequest) -> CoreResult<ApiRe
         || header_ci(&req.headers, "accept-encoding").is_some_and(|v| !accepts_gzip(v));
 
     let state = snapshot_state(db);
-    let etag = state
-        .as_deref()
-        .map(|s| format!("W/\"{s}-{}\"", if raw_mode { "raw" } else { "gz" }));
+    let etag_for = |s: &str| format!("W/\"{s}-{}\"", if raw_mode { "raw" } else { "gz" });
+    let etag = state.as_deref().map(etag_for);
 
     let mut headers = BTreeMap::new();
     headers.insert("cache-control".to_owned(), "no-cache".to_owned());
@@ -1275,7 +1281,10 @@ fn handle_browser_db(db: &RusqliteBackend, req: &ApiRequest) -> CoreResult<ApiRe
         }
     }
 
-    let body = snapshot_bytes(db, state.as_deref(), raw_mode)?;
+    let (body, post_state) = snapshot_bytes(db, state.as_deref(), raw_mode)?;
+    if let Some(s) = post_state.as_deref() {
+        headers.insert("etag".to_owned(), etag_for(s));
+    }
     let (content_type, marker) = if raw_mode {
         ("application/vnd.sqlite3", "metadata-raw")
     } else {

@@ -139,8 +139,9 @@ const CORS_STATIC: &[(&str, &str)] = &[
     ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
     (
         "Access-Control-Allow-Headers",
-        "Content-Type, X-Zotero-Version, X-Zotero-Connector-API-Version, X-Metadata, Zotero-Allowed-Request",
+        "Content-Type, If-None-Match, X-Zotero-Version, X-Zotero-Connector-API-Version, X-Metadata, Zotero-Allowed-Request",
     ),
+    ("Access-Control-Expose-Headers", "ETag"),
     ("Access-Control-Max-Age", "600"),
     ("Vary", "Origin"),
     ("X-Zotero-Version", ZOTERO_COMPAT_VERSION),

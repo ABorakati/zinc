@@ -7610,7 +7610,7 @@ mod native_dom_tests {
         NATIVE_PARSE_RUNS.with(|n| n.get())
     }
 
-    const PARITY: &str = r#"
+    const PARITY: &str = r##"
     function detectWeb(doc, url) { return "journalArticle"; }
     function doWeb(doc, url) {
         var text = function (sel) {
@@ -7653,7 +7653,7 @@ mod native_dom_tests {
         item.abstractNote = JSON.stringify(report);
         item.complete();
     }
-    "#;
+    "##;
 
     fn parity_report(html: &str) -> Value {
         let res = run(PARITY, html);
