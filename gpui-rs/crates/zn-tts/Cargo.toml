@@ -1,0 +1,35 @@
+[package]
+name = "zn-tts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Voices for Zinc's Read Aloud: system voices and speech servers, with audio played in-process."
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq.workspace = true
+base64 = "0.22"
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "wav"] }
+
+# API keys for online voices live in the system keychain (Linux: a file only the user can read).
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSObject", "NSRange", "NSString"] }
+objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVSpeechSynthesis"] }
+
+# The `say` example reads its text the way Read Aloud does (maths and chemistry spoken as words).
+[dev-dependencies]
+zn-speech.workspace = true
+
+[lints]
+workspace = true

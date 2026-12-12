@@ -21,6 +21,8 @@ zn-notes.workspace = true
 zn-bbt.workspace = true
 zn-connector.workspace = true
 zn-sync.workspace = true
+zn-speech.workspace = true
+zn-tts = { path = "../zn-tts" }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 # The zotero.org API key lives in the system keychain, never in the library or a plain file.

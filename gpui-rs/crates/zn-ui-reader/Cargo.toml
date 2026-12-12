@@ -22,6 +22,7 @@ zn-notes.workspace = true
 zn-connector.workspace = true
 zn-pdf-annot.workspace = true
 zn-pdf.workspace = true
+zn-speech.workspace = true
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

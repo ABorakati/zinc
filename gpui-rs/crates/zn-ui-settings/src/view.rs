@@ -872,6 +872,8 @@ pub struct SettingsView {
     _subscriptions: Vec<Subscription>,
     /// Settings > Better BibTeX (see `bbt_section.rs`).
     pub(crate) bbt: crate::bbt_section::BbtSettingsUi,
+    /// Settings > Read Aloud (see `read_aloud_section.rs`).
+    pub(crate) read_aloud: crate::read_aloud_section::ReadAloudUi,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fulltext: crate::fulltext_sources_section::FullTextSection,
     /// Settings > Sync > Zotero on this computer (see `zotero_local_section.rs`).
@@ -1162,6 +1164,7 @@ impl SettingsView {
         state.update(cx, |s, cx| s.set_zotero_sync_conflicts(saved_conflict_choice, cx));
 
         let bbt = crate::bbt_section::BbtSettingsUi::new(state.clone(), cx);
+        let read_aloud = crate::read_aloud_section::ReadAloudUi::new(state.clone(), cx);
         #[cfg(not(target_arch = "wasm32"))]
         let fulltext_settings = crate::fulltext_section::FulltextSettings::new(state.clone(), cx);
         let locate_view = cx.new(|cx| crate::locate_section::LocateSettingsView::new(state.clone(), cx));
@@ -1173,6 +1176,7 @@ impl SettingsView {
         Self {
             state,
             bbt,
+            read_aloud,
             about,
             mcp_client: crate::mcp_section::McpClient::default(),
             locate_view,
@@ -2859,6 +2863,9 @@ impl SettingsView {
             id if id.starts_with("fulltext.") => self.fulltext.render_row(meta, last, theme, cx),
             id if id.starts_with("bbt.") => {
                 crate::bbt_section::render_row(&self.bbt, meta, last, theme, cx)
+            }
+            id if id.starts_with("read_aloud.") => {
+                crate::read_aloud_section::render_row(&self.read_aloud, meta, last, theme, cx)
             }
             id if id.starts_with("about.") => self.about.render_row(meta, last, theme, cx),
             // ======================== APPEARANCE ========================
