@@ -15,11 +15,11 @@ use zn_core::files::replace::decode_base64;
 
 use crate::api::DbSource;
 use crate::dispatch::{
-    handle_request, upload_ids_of, ExtractionTracker, HostEnv, WireRequest, HOST_VERSION,
-    ZOTERO_VERSION_HEADER,
+    handle_request, reveal_options_from_body, upload_ids_of, ExtractionTracker, HostEnv,
+    WireRequest, HOST_VERSION, ZOTERO_VERSION_HEADER,
 };
 use crate::frames::{read_frame, response_frames, FrameError, FrameWriter};
-use crate::reveal::{reveal_in_app, RevealOptions};
+use crate::reveal::reveal_in_app;
 use crate::store::resolve_db_path;
 
 pub const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
@@ -301,15 +301,10 @@ pub fn run_host<R: Read, W: Write + Send>(
                                 .get("key")
                                 .and_then(Value::as_str)
                                 .map(str::to_owned);
-                            let open =
-                                parsed.get("open").and_then(Value::as_bool) == Some(true);
                             let r = reveal_in_app(
                                 app_port,
                                 key.as_deref(),
-                                RevealOptions {
-                                    open,
-                                    ..Default::default()
-                                },
+                                reveal_options_from_body(&parsed),
                             );
                             let mut hdrs = BTreeMap::new();
                             hdrs.insert("Content-Type".to_owned(), "application/json".to_owned());
