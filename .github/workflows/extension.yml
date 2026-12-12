@@ -1,13 +1,16 @@
-name: Browser extension
+name: Zinc Web (Chrome & Firefox)
 
-# Builds Zinc's in-repo MV3 browser extension (`extension/`, Apache-2.0) together with the pure-Rust
-# WebAssembly library tab (`gpui-rs/scripts/build-wasm-app.sh --target extension --release`) and clean-room EPUB/snapshot reader
-# (`extension/reader/`). Not to be confused with web.yml, which builds the standalone read-only website demo.
-#   - every run: uploads the unpacked extension directory as the artifact "zinc-extension-unpacked" (unzip and "Load unpacked"
-#     in chrome://extensions).
-#   - a published release (or workflow_dispatch with release_tag): also packages Zinc-Extension-<version>.zip, signs a build
-#     provenance attestation, and attaches it to the GitHub release. The version comes from the tag: v0.4.4 -> 0.4.4,
-#     v0.4.4-beta.1 -> manifest version 0.4.4.1 with version_name 0.4.4-beta.1.
+# Builds Zinc Web (`extension/`, Apache-2.0) for Chrome/Edge and Firefox, reusing a single pure-Rust
+# WebAssembly library build (`gpui-rs/scripts/build-wasm-app.sh --target extension --release`) and the
+# clean-room EPUB/snapshot reader (`extension/reader/`). Not to be confused with web.yml, which builds and
+# deploys the documentation website and hosted `/app-demo/`.
+#   - every run: uploads unpacked packages as "zinc-web-chrome-unpacked" (Chrome/Edge) and
+#     "zinc-web-firefox-unpacked" (Firefox).
+#   - a published release (or workflow_dispatch with release_tag): packages Zinc-Web-Chrome-<version>.zip,
+#     Zinc-Web-Firefox-<version>.xpi (optionally signed via AMO unlisted channel when AMO_JWT_ISSUER and
+#     AMO_JWT_SECRET are configured), and firefox-updates.json, signs build provenance attestations for the
+#     .zip and .xpi archives, and attaches all release assets to the GitHub release. The version comes from
+#     the tag: v0.4.4 -> 0.4.4, v0.4.4-beta.1 -> manifest version 0.4.4.1 (with version_name 0.4.4-beta.1 on Chrome/Edge).
 on:
   push:
     branches: [main]
@@ -29,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Attach the extension zip to this existing release (e.g. v0.4.4); empty: build only"
+        description: "Attach Zinc Web packages (Chrome .zip, Firefox .xpi, firefox-updates.json) to this existing release (e.g. v0.4.13); empty: build only"
         required: false
         default: ""
 
@@ -116,7 +119,7 @@ jobs:
           ZINC_REQUIRE_NATIVE_HOST_CONTRACT: "1"
         run: bun test extension/test/native_host_contract.test.ts extension/test/e2e_modes_contract.test.ts
 
-      - name: Bundle and package the extension
+      - name: Bundle and package Zinc Web (Chrome & Firefox)
         id: pkg
         env:
           TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
@@ -125,32 +128,109 @@ jobs:
           [ -n "$TAG" ] || TAG="v0.0.0-ci.$GITHUB_RUN_NUMBER"
           VERSION="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           mkdir -p ext-out
           bun extension/build.ts \
             --library gpui-rs/dist/extension \
             --version "$VERSION" \
-            --zip "ext-out/Zinc-Extension-$VERSION.zip"
+            --out extension/dist \
+            --zip "ext-out/Zinc-Web-Chrome-$VERSION.zip"
+          UPDATE_URL="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/firefox-updates.json"
+          DOWNLOAD_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/Zinc-Web-Firefox-$VERSION.xpi"
+          bun extension/build.ts \
+            --firefox \
+            --library gpui-rs/dist/extension \
+            --version "$VERSION" \
+            --update-url "$UPDATE_URL" \
+            --out extension/dist-firefox \
+            --zip "ext-out/Zinc-Web-Firefox-$VERSION.xpi" \
+            --updates-json "ext-out/firefox-updates.json" \
+            --download-url "$DOWNLOAD_URL"
           ls -lh ext-out
 
-      - name: Upload the unpacked extension
+      - name: Sign Firefox XPI with AMO (optional unlisted channel)
+        if: github.event_name == 'release' || inputs.release_tag != ''
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          VERSION: ${{ steps.pkg.outputs.version }}
+        run: |
+          if [ -z "$AMO_JWT_ISSUER" ] || [ -z "$AMO_JWT_SECRET" ]; then
+            echo "::notice::AMO_JWT_ISSUER / AMO_JWT_SECRET not configured; keeping unsigned Firefox .xpi and matching firefox-updates.json."
+            exit 0
+          fi
+          rm -rf ext-amo
+          mkdir -p ext-amo
+          bunx web-ext sign \
+            --channel=unlisted \
+            --source-dir extension/dist-firefox \
+            --artifacts-dir ext-amo \
+            --api-key "$AMO_JWT_ISSUER" \
+            --api-secret "$AMO_JWT_SECRET"
+          SIGNED_XPI="$(find ext-amo -maxdepth 1 -type f -name '*.xpi' | head -n 1)"
+          if [ -z "$SIGNED_XPI" ] || [ ! -f "$SIGNED_XPI" ]; then
+            echo "::error::web-ext sign did not produce a signed .xpi in ext-amo/"
+            exit 1
+          fi
+          TARGET_XPI="ext-out/Zinc-Web-Firefox-$VERSION.xpi"
+          cp -f "$SIGNED_XPI" "$TARGET_XPI"
+          DOWNLOAD_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/Zinc-Web-Firefox-$VERSION.xpi"
+          TARGET_XPI="$TARGET_XPI" \
+          MANIFEST_PATH="extension/dist-firefox/manifest.json" \
+          UPDATES_PATH="ext-out/firefox-updates.json" \
+          DOWNLOAD_URL="$DOWNLOAD_URL" \
+          bun -e '
+            import { createHash } from "node:crypto";
+            import { readFileSync, writeFileSync } from "node:fs";
+            import { buildFirefoxUpdatesManifest } from "./extension/build.ts";
+            const xpiPath = process.env.TARGET_XPI ?? "";
+            const manifestPath = process.env.MANIFEST_PATH ?? "";
+            const updatesPath = process.env.UPDATES_PATH ?? "";
+            const downloadUrl = process.env.DOWNLOAD_URL ?? "";
+            const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+            const sha256 = createHash("sha256").update(readFileSync(xpiPath)).digest("hex");
+            const updates = buildFirefoxUpdatesManifest({
+              addonId: manifest.browser_specific_settings.gecko.id,
+              version: manifest.version,
+              updateLink: downloadUrl,
+              sha256,
+            });
+            writeFileSync(updatesPath, JSON.stringify(updates, null, 2) + "\n", "utf8");
+            console.log(`[amo-sign] Recomputed ${updatesPath} for signed XPI (sha256:${sha256.slice(0, 12)}...)`);
+          '
+          ls -lh ext-out
+
+      - name: Upload unpacked Zinc Web (Chrome/Edge)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: zinc-extension-unpacked
+          name: zinc-web-chrome-unpacked
           path: extension/dist
           retention-days: 7
           if-no-files-found: error
 
-      - name: Keep the zip for the release job
+      - name: Upload unpacked Zinc Web (Firefox)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zinc-web-firefox-unpacked
+          path: extension/dist-firefox
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Keep Zinc Web packages for the release job
         if: github.event_name == 'release' || inputs.release_tag != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: zinc-extension-zips
-          path: ext-out/*.zip
+          name: zinc-web-packages
+          path: |
+            ext-out/Zinc-Web-Chrome-*.zip
+            ext-out/Zinc-Web-Firefox-*.xpi
+            ext-out/firefox-updates.json
           retention-days: 1
           if-no-files-found: error
 
-  # Attaches the extension zip to the release. It does not check anything out and runs nothing from the repository: it takes
-  # the artifact, signs a statement of where it came from, and uploads it.
+  # Attaches the Zinc Web packages to the release. It does not check anything out and runs nothing from the repository:
+  # it takes the built artifacts, signs build provenance attestations, and uploads them.
   release:
     needs: extension
     if: github.event_name == 'release' || inputs.release_tag != ''
@@ -158,20 +238,28 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write # gh release upload
-      id-token: write # build provenance attestation of the zip
+      id-token: write # build provenance attestation of the Zinc Web archives
       attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: zinc-extension-zips
+          name: zinc-web-packages
           path: ext-out
-      # a signed statement that this zip was built by this workflow from this commit: `gh attestation verify <zip> -R ABorakati/zinc`
+      # a signed statement that these archives were built by this workflow from this commit: `gh attestation verify <file> -R ABorakati/zinc`
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ext-out/*.zip
-      - name: Attach the extension zip to the release
+          subject-path: |
+            ext-out/*.zip
+            ext-out/*.xpi
+      - name: Attach Zinc Web packages to the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.extension.outputs.tag }}
-        run: gh release upload "$TAG" ext-out/*.zip --clobber --repo "$GITHUB_REPOSITORY"
+        run: |
+          gh release upload "$TAG" \
+            ext-out/*.zip \
+            ext-out/*.xpi \
+            ext-out/firefox-updates.json \
+            --clobber \
+            --repo "$GITHUB_REPOSITORY"

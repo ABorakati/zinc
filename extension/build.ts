@@ -1,20 +1,24 @@
 #!/usr/bin/env bun
 // Clean-room MV3 browser extension bundler for Zinc (`Apache-2.0`).
-// Uses Bun only (`Bun.build` + `node:fs` + `node:path` + `node:zlib`).
+// Uses Bun only (`Bun.build` + `node:crypto` + `node:fs` + `node:path` + `node:zlib`).
 //
 // Usage:
 //   bun extension/build.ts [options]
 //
 // Options:
-//   --out <dir>         Output directory (default: extension/dist)
-//   --firefox           Transform staged manifest.json for Firefox MV3 (no offscreen, background.scripts)
-//   --reader-only       Build only the EPUB/snapshot reader into <out>/reader
-//   --library <dir>     Copy compiled WASM browser library into <out>/library
-//   --version <semver>  Stamp manifest.json version / version_name (e.g. 0.4.4-beta.1)
-//   --zip <outfile>     Package the output directory into a zip archive
-//   --minify            Minify bundled JavaScript output
-//   -h, --help          Show this help message
+//   --out <dir>           Output directory (default: extension/dist)
+//   --firefox             Transform staged manifest.json for Firefox MV3 (no offscreen, background.scripts)
+//   --update-url <url>    Set Firefox browser_specific_settings.gecko.update_url (requires --firefox, HTTPS)
+//   --updates-json <file> Write Mozilla WebExtensions updates.json for the packaged --zip/.xpi archive
+//   --download-url <url>  HTTPS update_link written into --updates-json
+//   --reader-only         Build only the EPUB/snapshot reader into <out>/reader
+//   --library <dir>       Copy compiled WASM browser library into <out>/library
+//   --version <semver>    Stamp manifest.json version / version_name (e.g. 0.4.4-beta.1)
+//   --zip <outfile>       Package the output directory into a zip or .xpi archive
+//   --minify              Minify bundled JavaScript output
+//   -h, --help            Show this help message
 
+import { createHash } from "node:crypto";
 import {
 	cpSync,
 	existsSync,
@@ -40,7 +44,83 @@ export interface BuildOptions {
 	libraryDir?: string;
 	version?: string;
 	zipPath?: string;
+	updateUrl?: string;
+	updatesJsonPath?: string;
+	downloadUrl?: string;
 	minify: boolean;
+}
+
+export interface FirefoxUpdatesManifestInput {
+	addonId: string;
+	version: string;
+	updateLink: string;
+	sha256: string;
+}
+
+export interface FirefoxUpdatesManifest {
+	addons: Record<
+		string,
+		{
+			updates: Array<{
+				version: string;
+				update_link: string;
+				update_hash: string;
+			}>;
+		}
+	>;
+}
+
+function assertHttpsUrl(raw: string, label: string): string {
+	const trimmed = raw.trim();
+	if (!trimmed) {
+		throw new Error(`Invalid ${label}: URL cannot be empty.`);
+	}
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		throw new Error(`Invalid ${label} "${raw}": must be a valid https:// URL.`);
+	}
+	if (parsed.protocol !== "https:") {
+		throw new Error(`Invalid ${label} "${raw}": must use https://.`);
+	}
+	return trimmed;
+}
+
+/**
+ * Build a Mozilla WebExtensions `updates.json` manifest for self-hosted Firefox `.xpi` auto-updates.
+ */
+export function buildFirefoxUpdatesManifest(
+	input: FirefoxUpdatesManifestInput,
+): FirefoxUpdatesManifest {
+	const addonId = input.addonId.trim();
+	if (!addonId) {
+		throw new Error("Invalid Firefox updates manifest: addonId cannot be empty.");
+	}
+	const version = input.version.trim();
+	if (!version) {
+		throw new Error("Invalid Firefox updates manifest: version cannot be empty.");
+	}
+	const updateLink = assertHttpsUrl(input.updateLink, "Firefox update_link");
+	const rawHash = input.sha256.trim().replace(/^sha256:/i, "").toLowerCase();
+	if (!/^[0-9a-f]{64}$/.test(rawHash)) {
+		throw new Error(
+			`Invalid Firefox updates manifest sha256 "${input.sha256}": expected 64 hex characters.`,
+		);
+	}
+	return {
+		addons: {
+			[addonId]: {
+				updates: [
+					{
+						version,
+						update_link: updateLink,
+						update_hash: `sha256:${rawHash}`,
+					},
+				],
+			},
+		},
+	};
 }
 
 /**
@@ -49,12 +129,14 @@ export interface BuildOptions {
  * - `"chrome"`: keeps Chrome/Edge MV3 `service_worker` and `"offscreen"` permission.
  * - `"firefox"`: removes Chrome-only `"offscreen"` from `permissions`, converts
  *   `background: { service_worker, type }` to Firefox MV3
- *   `background: { scripts: ["background.js"], type: "module" }`, and preserves
- *   `browser_specific_settings.gecko`.
+ *   `background: { scripts: ["background.js"], type: "module" }`, omits Chrome-only
+ *   `version_name` to avoid AMO validator warnings, preserves `browser_specific_settings.gecko`,
+ *   and optionally sets `browser_specific_settings.gecko.update_url` (HTTPS only).
  */
 export function transformManifestForTarget(
 	manifest: Record<string, unknown>,
 	target: ExtensionTarget,
+	updateUrl?: string,
 ): Record<string, unknown> {
 	const out = structuredClone(manifest) as Record<string, unknown>;
 	if (target === "firefox") {
@@ -77,6 +159,22 @@ export function transformManifestForTarget(
 			scripts: [script],
 			type: bgType,
 		};
+		delete out.version_name;
+
+		if (updateUrl !== undefined && updateUrl.trim().length > 0) {
+			const validatedUrl = assertHttpsUrl(updateUrl, "Firefox update_url");
+			const bss =
+				out.browser_specific_settings && typeof out.browser_specific_settings === "object"
+					? (out.browser_specific_settings as Record<string, unknown>)
+					: {};
+			const gecko =
+				bss.gecko && typeof bss.gecko === "object"
+					? (bss.gecko as Record<string, unknown>)
+					: {};
+			gecko.update_url = validatedUrl;
+			bss.gecko = gecko;
+			out.browser_specific_settings = bss;
+		}
 	}
 	return out;
 }
@@ -171,14 +269,17 @@ function usage(): string {
 	return `Usage: bun extension/build.ts [options]
 
 Options:
-  --out <dir>         Output directory (default: extension/dist)
-  --firefox           Stage Firefox MV3 manifest (background.scripts, no offscreen permission)
-  --reader-only       Build only the reader bundle into <out>/reader
-  --library <dir>     Copy compiled WASM browser library into <out>/library
-  --version <semver>  Stamp manifest.json version / version_name
-  --zip <outfile>     Package built output into a zip archive
-  --minify            Minify bundled JavaScript files
-  -h, --help          Show this help message`;
+  --out <dir>           Output directory (default: extension/dist)
+  --firefox             Stage Firefox MV3 manifest (background.scripts, no offscreen permission)
+  --update-url <url>    Set Firefox gecko.update_url (requires --firefox, HTTPS)
+  --updates-json <file> Write Mozilla updates.json for the packaged --zip/.xpi archive
+  --download-url <url>  HTTPS update_link written into --updates-json
+  --reader-only         Build only the reader bundle into <out>/reader
+  --library <dir>       Copy compiled WASM browser library into <out>/library
+  --version <semver>    Stamp manifest.json version / version_name
+  --zip <outfile>       Package built output into a zip or .xpi archive
+  --minify              Minify bundled JavaScript files
+  -h, --help            Show this help message`;
 }
 
 export function parseArgs(argv: string[]): BuildOptions {
@@ -188,6 +289,9 @@ export function parseArgs(argv: string[]): BuildOptions {
 	let libraryDir: string | undefined;
 	let version: string | undefined;
 	let zipPath: string | undefined;
+	let updateUrl: string | undefined;
+	let updatesJsonPath: string | undefined;
+	let downloadUrl: string | undefined;
 	let minify = false;
 
 	for (let i = 0; i < argv.length; i++) {
@@ -237,12 +341,47 @@ export function parseArgs(argv: string[]): BuildOptions {
 			const val = arg.slice("--zip=".length);
 			if (!val) throw new Error("--zip requires an output file path.");
 			zipPath = resolve(val);
+		} else if (arg === "--update-url") {
+			const val = argv[++i];
+			if (!val) throw new Error("--update-url requires an https:// URL.");
+			updateUrl = val;
+		} else if (arg.startsWith("--update-url=")) {
+			const val = arg.slice("--update-url=".length);
+			if (!val) throw new Error("--update-url requires an https:// URL.");
+			updateUrl = val;
+		} else if (arg === "--updates-json") {
+			const val = argv[++i];
+			if (!val) throw new Error("--updates-json requires an output file path.");
+			updatesJsonPath = resolve(val);
+		} else if (arg.startsWith("--updates-json=")) {
+			const val = arg.slice("--updates-json=".length);
+			if (!val) throw new Error("--updates-json requires an output file path.");
+			updatesJsonPath = resolve(val);
+		} else if (arg === "--download-url") {
+			const val = argv[++i];
+			if (!val) throw new Error("--download-url requires an https:// URL.");
+			downloadUrl = val;
+		} else if (arg.startsWith("--download-url=")) {
+			const val = arg.slice("--download-url=".length);
+			if (!val) throw new Error("--download-url requires an https:// URL.");
+			downloadUrl = val;
 		} else {
 			throw new Error(`Unknown option: ${arg}\n\n${usage()}`);
 		}
 	}
 
-	return { outDir, readerOnly, firefox, libraryDir, version, zipPath, minify };
+	return {
+		outDir,
+		readerOnly,
+		firefox,
+		libraryDir,
+		version,
+		zipPath,
+		updateUrl,
+		updatesJsonPath,
+		downloadUrl,
+		minify,
+	};
 }
 
 function assertExists(filePath: string, kind: "file" | "dir", label: string): void {
@@ -450,7 +589,10 @@ function collectFiles(rootDir: string, excludeAbsPath?: string): ZipEntry[] {
 	return results;
 }
 
-function createZipArchive(sourceDir: string, zipOutPath: string): { fileCount: number; bytes: number } {
+function createZipArchive(
+	sourceDir: string,
+	zipOutPath: string,
+): { fileCount: number; bytes: number; sha256: string } {
 	const absZip = resolve(zipOutPath);
 	const entries = collectFiles(sourceDir, absZip);
 	if (entries.length === 0) {
@@ -459,7 +601,8 @@ function createZipArchive(sourceDir: string, zipOutPath: string): { fileCount: n
 	const archive = writeZip(entries);
 	mkdirSync(dirname(absZip), { recursive: true });
 	writeFileSync(absZip, archive);
-	return { fileCount: entries.length, bytes: archive.length };
+	const sha256 = createHash("sha256").update(archive).digest("hex");
+	return { fileCount: entries.length, bytes: archive.length, sha256 };
 }
 
 export async function buildExtension(opts: BuildOptions): Promise<void> {
@@ -519,6 +662,16 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 		throw new Error(`Failed to parse ${manifestPath} as JSON: ${(err as Error).message}`);
 	}
 
+	if (opts.updatesJsonPath) {
+		if (!opts.zipPath) {
+			throw new Error("--updates-json requires --zip <outfile>.");
+		}
+		if (!opts.downloadUrl) {
+			throw new Error("--updates-json requires --download-url <https-url>.");
+		}
+		assertHttpsUrl(opts.downloadUrl, "--download-url");
+	}
+
 	if (opts.version) {
 		const stamped = parseExtensionVersion(opts.version);
 		manifest.version = stamped.version;
@@ -530,7 +683,7 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 	}
 
 	const target: ExtensionTarget = opts.firefox ? "firefox" : "chrome";
-	manifest = transformManifestForTarget(manifest, target);
+	manifest = transformManifestForTarget(manifest, target, opts.updateUrl);
 
 	rmSync(opts.outDir, { recursive: true, force: true });
 	mkdirSync(opts.outDir, { recursive: true });
@@ -600,10 +753,33 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 	console.log(`[extension/build] Built Zinc ${targetLabel} extension v${verNote} -> ${opts.outDir}`);
 
 	if (opts.zipPath) {
-		const { fileCount, bytes } = createZipArchive(opts.outDir, opts.zipPath);
+		const { fileCount, bytes, sha256 } = createZipArchive(opts.outDir, opts.zipPath);
 		console.log(
 			`[extension/build] Packaged ${fileCount} files -> ${opts.zipPath} (${(bytes / (1024 * 1024)).toFixed(2)} MiB)`,
 		);
+		if (opts.updatesJsonPath) {
+			const gecko = (
+				manifest.browser_specific_settings as { gecko?: { id?: unknown } } | undefined
+			)?.gecko;
+			const addonId = typeof gecko?.id === "string" ? gecko.id.trim() : "";
+			if (!addonId) {
+				throw new Error(
+					"Cannot generate Firefox updates manifest: manifest.json is missing browser_specific_settings.gecko.id.",
+				);
+			}
+			const updatesManifest = buildFirefoxUpdatesManifest({
+				addonId,
+				version: String(manifest.version ?? ""),
+				updateLink: opts.downloadUrl!,
+				sha256,
+			});
+			const absUpdates = resolve(opts.updatesJsonPath);
+			mkdirSync(dirname(absUpdates), { recursive: true });
+			writeFileSync(absUpdates, JSON.stringify(updatesManifest, null, 2) + "\n", "utf8");
+			console.log(
+				`[extension/build] Wrote Firefox updates manifest -> ${opts.updatesJsonPath} (sha256:${sha256.slice(0, 12)}...)`,
+			);
+		}
 	}
 }
 

@@ -13,16 +13,15 @@ const macPkg = `${dlBase}/Zinc-osx-arm64-Setup.pkg`;
 const macPortable = `${dlBase}/Zinc-osx-arm64-Portable.zip`;
 const linuxAppImage = `${dlBase}/Zinc-linux-x64.AppImage`;
 const linuxTarGz = `${dlBase}/Zinc-${version}-linux-x64.tar.gz`;
-// the browser edition (gpui-rs/crates/zn-gpui-web, attached to releases by .github/workflows/web.yml)
-const webZip = `${dlBase}/Zinc-Web-v${version}.zip`;
-// the clean-room MV3 browser extension (extension/, attached by .github/workflows/extension.yml)
-const extZip = `${dlBase}/Zinc-Extension-${version}.zip`;
+// Zinc Web — Chrome/Edge and Firefox packages (attached by .github/workflows/extension.yml)
+const webChromeZip = `${dlBase}/Zinc-Web-Chrome-${version}.zip`;
+const webFirefoxXpi = `${dlBase}/Zinc-Web-Firefox-${version}.xpi`;
 const releases = `https://github.com/ABorakati/zinc/releases/tag/v${version}`;
 // what to paste into an agent; the page's address is filled in by the script below (the site has no fixed origin)
 const agentGuide = `${base}user-guide/install.md`;
-const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser extension) on this computer for me. Follow the steps under "Install with an AI agent" in ${url} . Ask me before anything that needs my choice, and do not change any security settings.`;
+const agentPrompt = (url: string) => `Install Zinc (desktop app and/or Zinc Web) on this computer for me. Follow the steps under "Install with an AI agent" in ${url} . Ask me before anything that needs my choice, and do not change any security settings.`;
 ---
-<Site page="download" title="Download" description="Download Zinc, free and open source, for Windows, macOS, Linux, or the standalone Web Edition. Set up the Word add-in and browser connector, or let an AI agent install it.">
+<Site page="download" title="Download" description="Download Zinc, free and open source, for Windows, macOS, Linux, or Zinc Web for Chrome, Edge, and Firefox. Set up the Word add-in and browser connector, or let an AI agent install it.">
 	<section class="hero">
 		<div class="wrap slip-wrap">
 			<div>
@@ -32,21 +31,24 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 				</p>
 				<h1 class="display" style="margin-bottom: 1.25rem">Download Zinc</h1>
 				<p class="lede" style="margin-bottom: 1.75rem" data-hero-lede>
-					Zinc is free and open source (Apache-2.0). Download the native desktop app for your system, or install the Browser Extension to run the full Zinc app right inside Chrome, Edge, or Firefox with zero local server — nothing needs administrator rights, and nothing changes your Zotero library.
+					Zinc is free and open source (Apache-2.0). Download the native desktop app for your system, or install Zinc Web to run the full Zinc app right inside Chrome, Edge, or Firefox with zero local server — nothing needs administrator rights, and nothing changes your Zotero library.
 				</p>
 				<div class="actions">
 					<a class="btn btn-primary btn-lg" href={winSetup} data-primary-dl>
 						<Icon name="download" /><span data-primary-label>Download {version} for Windows</span>
 					</a>
-					<a class="btn btn-outline btn-lg" href={extZip}>
-						<Icon name="globe" />Browser Extension (ZIP)
+					<a class="btn btn-outline btn-lg" href={webChromeZip}>
+						<Icon name="globe" />Zinc Web (Chrome / Edge)
+					</a>
+					<a class="btn btn-outline btn-lg" href={webFirefoxXpi}>
+						<Icon name="globe" />Zinc Web (Firefox)
 					</a>
 					<a class="btn btn-ghost btn-lg" href={`${base}demo/`}>
-						<Icon name="mouse-pointer-click" />Try in browser
+						<Icon name="mouse-pointer-click" />Try hosted demo
 					</a>
 				</div>
 				<p class="fine" style="margin-top: 1rem" data-hero-note>
-					Also available: <a href={winPortable} data-secondary-dl>Portable ZIP</a> · <a href={webZip}>Self-Hosted Web Bundle (ZIP)</a> · <a href={releases}>All v{version} files on GitHub</a> · <a href="#agent">Install with an AI agent</a>
+					Also available: <a href={winPortable} data-secondary-dl>Portable ZIP</a> · <a href={releases}>All v{version} files on GitHub</a> · <a href="#agent">Install with an AI agent</a>
 				</p>
 			</div>
 			<div class="slip" data-reveal>
@@ -56,9 +58,9 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 						<tr style="--r:0"><td>Windows</td><td><a href="#install" data-pick-os="windows">Setup .exe / Portable .zip</a></td></tr>
 						<tr style="--r:0"><td>macOS</td><td><a href="#install" data-pick-os="macos">Apple Silicon .pkg / .zip</a></td></tr>
 						<tr style="--r:1"><td>Linux</td><td><a href="#install" data-pick-os="linux">x86-64 AppImage / .tar.gz</a></td></tr>
-						<tr style="--r:1"><td>Browser / Web</td><td><a href="#install" data-pick-os="web">Extension .zip (default) / Web .zip</a></td></tr>
+						<tr style="--r:1"><td>Zinc Web</td><td><a href="#install" data-pick-os="web">Chrome/Edge .zip · Firefox .xpi</a></td></tr>
 						<tr style="--r:2"><td>License</td><td>Apache-2.0</td></tr>
-						<tr style="--r:3"><td>Updates</td><td>Velopack auto-update</td></tr>
+						<tr style="--r:3"><td>Updates</td><td>Velopack &amp; Firefox auto-update</td></tr>
 						<tr style="--r:4"><td>Released</td><td class="typed-date">{released}</td></tr>
 					</tbody>
 				</table>
@@ -79,7 +81,7 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 					<Icon name="terminal" size={15} />Linux
 				</button>
 				<button type="button" class="os-tab" role="tab" aria-selected="false" data-os-tab="web">
-					<Icon name="globe" size={15} />Browser / Web (All OS)
+					<Icon name="globe" size={15} />Zinc Web (All OS)
 				</button>
 			</div>
 
@@ -93,7 +95,7 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 						<div class="actions" style="margin-top: 1.25rem">
 							<a class="btn btn-primary" href={winSetup}><Icon name="download" />Zinc-win-Setup.exe</a>
 							<a class="btn btn-outline" href={winPortable}><Icon name="download" />Portable ZIP</a>
-							<a class="btn btn-ghost" href={extZip}><Icon name="globe" />Browser Extension (ZIP)</a>
+							<a class="btn btn-ghost" href={webChromeZip}><Icon name="globe" />Zinc Web (Chrome / Edge)</a>
 						</div>
 					</div>
 					<div class="card">
@@ -106,7 +108,7 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 					</div>
 				</div>
 				<div style="margin-top: 1.75rem">
-					<p class="fine">Prefer the portable archive or running in your browser? Unzip <code>Zinc-win-Portable.zip</code> anywhere, install <a href={extZip}><code>Zinc-Extension-{version}.zip</code></a> in Chrome/Edge with no local server, or grab <a href={webZip}><code>Zinc-Web-v{version}.zip</code></a> to self-host.</p>
+					<p class="fine">Prefer the portable archive or running in your browser? Unzip <code>Zinc-win-Portable.zip</code> anywhere, or install Zinc Web for <a href={webChromeZip}>Chrome/Edge (<code>Zinc-Web-Chrome-{version}.zip</code>)</a> or <a href={webFirefoxXpi}>Firefox (<code>Zinc-Web-Firefox-{version}.xpi</code>)</a> with no local server.</p>
 				</div>
 			</div>
 
@@ -120,7 +122,7 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 						<div class="actions" style="margin-top: 1.25rem">
 							<a class="btn btn-primary" href={macPkg}><Icon name="download" />Zinc-osx-arm64-Setup.pkg</a>
 							<a class="btn btn-outline" href={macPortable}><Icon name="download" />Portable .app ZIP</a>
-							<a class="btn btn-ghost" href={extZip}><Icon name="globe" />Browser Extension (ZIP)</a>
+							<a class="btn btn-ghost" href={webChromeZip}><Icon name="globe" />Zinc Web (Chrome / Edge)</a>
 						</div>
 					</div>
 					<div class="card">
@@ -128,7 +130,7 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 						<ol class="card-steps">
 							<li><div><strong>Install the package or portable app.</strong><p>Run <code>Zinc-osx-arm64-Setup.pkg</code>, or unzip <code>Zinc-osx-arm64-Portable.zip</code> and drag <strong>Zinc.app</strong> into <code>/Applications</code>.</p></div></li>
 							<li><div><strong>Approve first launch in Gatekeeper.</strong><p>Right-click <strong>Zinc.app</strong> → <strong>Open</strong> → <strong>Open</strong>. On macOS 15+, try opening it once, then open <strong>System Settings → Privacy &amp; Security</strong> and click <strong>Open Anyway</strong> (or run <code>xattr -dr com.apple.quarantine /Applications/Zinc.app</code>).</p></div></li>
-							<li><div><strong>Connect browsers and editors.</strong><p>Use the Zinc Browser Extension (Chrome, Edge, Firefox) or Zotero Connector on port <code>23119</code>, LibreOffice/WordCraft on <code>23116</code>, and <code>Cmd+Shift+Y</code> for Quick Cite Anywhere.</p></div></li>
+							<li><div><strong>Connect browsers and editors.</strong><p>Use Zinc Web (Chrome, Edge, Firefox) or Zotero Connector on port <code>23119</code>, LibreOffice/WordCraft on <code>23116</code>, and <code>Cmd+Shift+Y</code> for Quick Cite Anywhere.</p></div></li>
 						</ol>
 					</div>
 				</div>
@@ -144,7 +146,7 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 						<div class="actions" style="margin-top: 1.25rem">
 							<a class="btn btn-primary" href={linuxAppImage}><Icon name="download" />Zinc-linux-x64.AppImage</a>
 							<a class="btn btn-outline" href={linuxTarGz}><Icon name="download" />Portable .tar.gz</a>
-							<a class="btn btn-ghost" href={extZip}><Icon name="globe" />Browser Extension (ZIP)</a>
+							<a class="btn btn-ghost" href={webChromeZip}><Icon name="globe" />Zinc Web (Chrome / Edge)</a>
 						</div>
 					</div>
 					<div class="card">
@@ -158,43 +160,40 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 				</div>
 			</div>
 
-			<!-- Browser / Web Edition -->
+			<!-- Zinc Web -->
 			<div class="os-panel" data-os-panel="web">
 				<div class="volume" style="align-items: start">
 					<div class="prose">
-						<h2 class="h2" style="margin-bottom: 1.1rem">Browser &amp; Web Edition (All Platforms)</h2>
-						<p>The easiest way to run Zinc in your browser is the <strong>Browser Extension</strong>: it bundles the entire WebAssembly app (library, PDF reader, reading view, and <code>citeproc-rs</code> citations) right inside Chrome, Edge, or Firefox with <strong>zero local server</strong>, works offline, saves any webpage in one click, and connects to Desktop Zinc when open.</p>
-						<p>Want to self-host Zinc on your own web server, intranet, or localhost instead? Grab the standalone static <code>Zinc-Web-v{version}.zip</code> bundle or open the hosted live app below.</p>
+						<h2 class="h2" style="margin-bottom: 1.1rem">Zinc Web (Chrome, Edge &amp; Firefox)</h2>
+						<p><strong>Zinc Web</strong> runs the complete Zinc app (library, PDF/EPUB reader, reading view, and citations) right inside Chrome, Edge, or Firefox with <strong>zero local server</strong>. It works completely offline, saves any webpage in one click, and connects automatically to Desktop Zinc whenever it is open.</p>
+						<p>Pick your browser below to install Zinc Web, or try the hosted online demo without installing anything.</p>
 						<div class="actions" style="margin-top: 1.25rem">
-							<a class="btn btn-primary" href={extZip}><Icon name="download" />Zinc-Extension-{version}.zip</a>
-							<a class="btn btn-outline" href={`${base}demo/`}><Icon name="mouse-pointer-click" />Open Live Browser App</a>
-							<a class="btn btn-ghost" href={webZip}><Icon name="globe" />Self-Hosted Web ZIP</a>
+							<a class="btn btn-primary" href={webChromeZip}><Icon name="download" />Zinc-Web-Chrome-{version}.zip</a>
+							<a class="btn btn-outline" href={webFirefoxXpi}><Icon name="download" />Zinc-Web-Firefox-{version}.xpi</a>
+							<a class="btn btn-ghost" href={`${base}demo/`}><Icon name="mouse-pointer-click" />Try Hosted Demo</a>
 						</div>
 					</div>
 					<div class="card">
-						<div class="card-head"><span>ZN {version}</span><span>Browser Extension (Recommended)</span></div>
+						<div class="card-head"><span>ZN {version}</span><span>Chrome, Edge &amp; Firefox</span></div>
 						<ol class="card-steps">
-							<li><div><strong>Download and unzip <code>Zinc-Extension-{version}.zip</code>.</strong><p>Keep the extracted folder somewhere permanent. Works on Windows, macOS, Linux, and ChromeOS.</p></div></li>
-							<li><div><strong>Load it in Chrome, Edge, or Firefox.</strong><p>Open <code>chrome://extensions</code> or <code>edge://extensions</code>, turn on <strong>Developer mode</strong>, and click <strong>Load unpacked</strong> (or in Firefox open <code>about:debugging#/runtime/this-firefox</code> → <strong>Load Temporary Add-on</strong>).</p></div></li>
+							<li><div><strong>Chrome &amp; Edge:</strong><p>Download and unzip <code>Zinc-Web-Chrome-{version}.zip</code> to a permanent folder. Open <code>chrome://extensions</code> or <code>edge://extensions</code>, turn on <strong>Developer mode</strong>, and click <strong>Load unpacked</strong>.</p></div></li>
+							<li><div><strong>Firefox:</strong><p>Download <code>Zinc-Web-Firefox-{version}.xpi</code> and install it via <code>about:addons</code> (gear menu → <strong>Install Add-on From File…</strong>), or test it in <code>about:debugging#/runtime/this-firefox</code> → <strong>Load Temporary Add-on</strong>.</p></div></li>
 							<li><div><strong>Open Zinc in a browser tab anytime.</strong><p>Click the Zinc toolbar icon to save any paper, or right-click → <strong>Open Zinc library</strong> to use the full offline app with no local server needed.</p></div></li>
 						</ol>
 					</div>
 				</div>
-				<div style="margin-top: 1.75rem">
-					<p class="fine"><strong>Self-hosting <code>Zinc-Web-v{version}.zip</code>:</strong> unzip and upload the folder to any static web host (GitHub Pages, Cloudflare Pages, Nginx, Caddy) or run <code>python3 -m http.server 8080</code> inside it and open <code>http://localhost:8080</code> (browsers require <code>http://</code> rather than <code>file://</code> for WebAssembly; no COOP/COEP headers required).</p>
-				</div>
 			</div>
 
-			<!-- Always-visible side-by-side Browser Extension & Web Edition strip for every platform -->
+			<!-- Always-visible side-by-side Zinc Web strip for every platform -->
 			<div class="web-alongside" id="browser">
 				<div>
-					<h3 style="margin: 0 0 0.35rem; font-size: 1.05rem">Want Zinc in your browser alongside Desktop?</h3>
-					<p class="fine" style="margin: 0">Install the zero-server Browser Extension for Chrome, Edge, and Firefox (includes the full offline library + 1-click webpage saver), or download the static Web bundle to self-host.</p>
+					<h3 style="margin: 0 0 0.35rem; font-size: 1.05rem">Want Zinc Web alongside Desktop?</h3>
+					<p class="fine" style="margin: 0">Install Zinc Web for Chrome, Edge, or Firefox — full offline library + 1-click webpage saver, with zero local server required.</p>
 				</div>
 				<div class="actions" style="margin: 0; flex-shrink: 0">
-					<a class="btn btn-outline btn-sm" href={extZip}><Icon name="download" size={14} />Browser Extension (ZIP)</a>
-					<a class="btn btn-ghost btn-sm" href={webZip}><Icon name="globe" size={14} />Self-Hosted Web (ZIP)</a>
-					<a class="btn btn-ghost btn-sm" href={`${base}demo/`}><Icon name="mouse-pointer-click" size={14} />Try live demo</a>
+					<a class="btn btn-outline btn-sm" href={webChromeZip}><Icon name="download" size={14} />Zinc Web — Chrome/Edge (.zip)</a>
+					<a class="btn btn-outline btn-sm" href={webFirefoxXpi}><Icon name="download" size={14} />Zinc Web — Firefox (.xpi)</a>
+					<a class="btn btn-ghost btn-sm" href={`${base}demo/`}><Icon name="mouse-pointer-click" size={14} />Try hosted demo</a>
 				</div>
 			</div>
 		</div>
@@ -203,8 +202,8 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 	<section class="room" id="connector">
 		<div class="wrap volume" style="align-items: start">
 			<div class="prose">
-				<h2 class="h2" style="margin-bottom: 1.1rem">The browser connector</h2>
-				<p>Zinc's clean-room MV3 browser extension works across Chrome, Edge, and Firefox with no helper program required: it saves directly to Desktop Zinc when open and falls back to its built-in browser WASM library when closed. You can also register the optional native-messaging helper in <strong>Settings → Integrations</strong> (or during First-Run Setup) on Windows, macOS, or Linux to write straight to your desktop library while Zinc is closed.</p>
+				<h2 class="h2" style="margin-bottom: 1.1rem">Zinc Web &amp; page capture</h2>
+				<p>Zinc Web works across Chrome, Edge, and Firefox with no helper program required: it saves directly to Desktop Zinc when open and falls back to its built-in offline browser library when closed. You can also register the optional native-messaging helper in <strong>Settings → Integrations</strong> (or during First-Run Setup) on Windows, macOS, or Linux to write straight to your desktop library while Zinc is closed.</p>
 				<p>Click the toolbar button to save any page, DOI, or PDF. Right-click the button and choose <strong>Open Zinc library</strong> to browse and edit your library in a browser tab.</p>
 				<figure class="slide-popup-shot" style="max-width: 300px; margin: 1.25rem 0">
 					<img src={`${base}screenshots/connector-popup-picker-light.png`} width="720" height="916" loading="lazy" alt="The save popup with the collection search open: My Library and its collections, with a search field" />
@@ -212,12 +211,12 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 				<p>The official Zotero Connector also works unchanged on port 23119 while Zinc is running. Keep one connector enabled per browser so pages don't show two Save buttons.</p>
 			</div>
 			<div class="card">
-				<div class="card-head"><span>ZN {version}</span><span>Browser Extension</span></div>
+				<div class="card-head"><span>ZN {version}</span><span>Zinc Web</span></div>
 				<ol class="card-steps">
-					<li><div><strong>Download and unzip the extension.</strong><p>Download <a href={extZip}><code>Zinc-Extension-{version}.zip</code></a> and extract it (or on Windows use <code>%LOCALAPPDATA%\Zinc\connector\extension</code>).</p></div></li>
-					<li><div><strong>Open your browser's extensions page.</strong><p><code>chrome://extensions</code>, <code>edge://extensions</code>, or <code>about:debugging#/runtime/this-firefox</code>.</p></div></li>
-					<li><div><strong>Load the unpacked folder.</strong><p>Enable <strong>Developer mode</strong> in Chrome/Edge and click <strong>Load unpacked</strong> (in Firefox, click <strong>Load Temporary Add-on</strong> and choose <code>manifest.json</code>).</p></div></li>
+					<li><div><strong>Download Zinc Web for your browser.</strong><p>Chrome/Edge: <a href={webChromeZip}><code>Zinc-Web-Chrome-{version}.zip</code></a> (unzip, or on Windows use <code>%LOCALAPPDATA%\Zinc\connector\extension</code>). Firefox: <a href={webFirefoxXpi}><code>Zinc-Web-Firefox-{version}.xpi</code></a>.</p></div></li>
+					<li><div><strong>Load it in your browser.</strong><p>Chrome/Edge: open <code>chrome://extensions</code> or <code>edge://extensions</code>, enable <strong>Developer mode</strong>, and click <strong>Load unpacked</strong>. Firefox: open <code>about:addons</code> → <strong>Install Add-on From File…</strong> (or <code>about:debugging#/runtime/this-firefox</code>).</p></div></li>
 					<li><div><strong>Pin the Zinc button.</strong><p>Click it on any journal article, preprint, or PDF to save directly into your library.</p></div></li>
+					<li><div><strong>Open your full library in a tab.</strong><p>Right-click the toolbar button → <strong>Open Zinc library</strong> to read PDFs, annotate, and manage items offline.</p></div></li>
 				</ol>
 			</div>
 		</div>
@@ -227,7 +226,7 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 		<div class="wrap volume" style="align-items: start">
 			<div class="prose">
 				<h2 class="h2" style="margin-bottom: 1.1rem">Install with an agent</h2>
-				<p>An AI agent with a shell, such as Claude Code, can install Desktop Zinc and extract the Browser Extension for you on Windows, Linux, or macOS (or set up the Browser Extension alone on any platform). It downloads and verifies the latest release with the GitHub CLI, installs it, and hands back the steps that need you: loading the unpacked extension folder in your browser and choosing a library.</p>
+				<p>An AI agent with a shell, such as Claude Code, can install Desktop Zinc and set up Zinc Web for you on Windows, Linux, or macOS (or set up Zinc Web alone on any platform). It downloads and verifies the latest release with the GitHub CLI, installs it, and hands back the steps that need you: loading Zinc Web in your browser and choosing a library.</p>
 				<p>Copy the prompt and paste it into the agent. The steps it follows are written out at the end of the <a href={`${base}user-guide/install/#install-with-an-ai-agent`}>install guide</a>, so you can read exactly what it will do first.</p>
 			</div>
 			<div class="card">
@@ -263,7 +262,7 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 		</div>
 	</section>
 
-	<script is:inline define:vars={{ version, winSetup, winPortable, macPkg, macPortable, linuxAppImage, linuxTarGz, webZip, extZip }}>
+	<script is:inline define:vars={{ version, winSetup, winPortable, macPkg, macPortable, linuxAppImage, linuxTarGz, webChromeZip, webFirefoxXpi }}>
 		(() => {
 			// Platform detection + switcher
 			const meta = {
@@ -289,11 +288,11 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or browser e
 					secondaryLabel: "Portable .tar.gz",
 				},
 				web: {
-					name: "Browser / Web Edition",
-					primaryHref: extZip,
-					primaryLabel: `Download Browser Extension ${version}`,
-					secondaryHref: webZip,
-					secondaryLabel: "Self-Hosted Web ZIP",
+					name: "Zinc Web",
+					primaryHref: webChromeZip,
+					primaryLabel: `Download Zinc Web ${version} (Chrome / Edge)`,
+					secondaryHref: webFirefoxXpi,
+					secondaryLabel: "Zinc Web for Firefox (.xpi)",
 				},
 			};
 

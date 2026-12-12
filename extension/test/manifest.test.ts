@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import {
 	buildExtension,
+	buildFirefoxUpdatesManifest,
 	parseArgs,
 	parseExtensionVersion,
 	transformManifestForTarget,
@@ -20,6 +22,7 @@ interface ExtensionManifest {
 	manifest_version: number;
 	name: string;
 	version: string;
+	version_name?: string;
 	description: string;
 	permissions: string[];
 	host_permissions: string[];
@@ -44,7 +47,7 @@ interface ExtensionManifest {
 	icons?: Record<string, string>;
 	commands?: Record<string, { suggested_key?: Record<string, string>; description?: string }>;
 	browser_specific_settings?: {
-		gecko?: { id?: string; strict_min_version?: string };
+		gecko?: { id?: string; strict_min_version?: string; update_url?: string };
 	};
 }
 
@@ -214,10 +217,211 @@ describe("build.ts — version stamping and ZIP packaging helpers", () => {
 		expect(await archive.readText("assets/long.txt")).toBe(bigText);
 	});
 
-	test("parseArgs parses --firefox flag cleanly", () => {
+	test("parseArgs parses --firefox, --update-url, --updates-json, and --download-url cleanly", () => {
 		expect(parseArgs([]).firefox).toBe(false);
 		expect(parseArgs(["--firefox"]).firefox).toBe(true);
 		expect(parseArgs(["--firefox", "--minify"]).minify).toBe(true);
+
+		const updateUrl = "https://github.com/ABorakati/zinc/releases/latest/download/firefox-updates.json";
+		const downloadUrl =
+			"https://github.com/ABorakati/zinc/releases/download/v0.4.13/Zinc-Web-Firefox-0.4.13.xpi";
+
+		const spaceArgs = parseArgs([
+			"--firefox",
+			"--update-url",
+			updateUrl,
+			"--updates-json",
+			"ext-out/firefox-updates.json",
+			"--download-url",
+			downloadUrl,
+		]);
+		expect(spaceArgs.firefox).toBe(true);
+		expect(spaceArgs.updateUrl).toBe(updateUrl);
+		expect(spaceArgs.updatesJsonPath).toBe(resolve("ext-out/firefox-updates.json"));
+		expect(spaceArgs.downloadUrl).toBe(downloadUrl);
+
+		const eqArgs = parseArgs([
+			"--firefox",
+			`--update-url=${updateUrl}`,
+			"--updates-json=ext-out/firefox-updates.json",
+			`--download-url=${downloadUrl}`,
+		]);
+		expect(eqArgs.updateUrl).toBe(updateUrl);
+		expect(eqArgs.updatesJsonPath).toBe(resolve("ext-out/firefox-updates.json"));
+		expect(eqArgs.downloadUrl).toBe(downloadUrl);
+
+		expect(() => parseArgs(["--update-url"])).toThrow();
+		expect(() => parseArgs(["--update-url="])).toThrow();
+		expect(() => parseArgs(["--updates-json"])).toThrow();
+		expect(() => parseArgs(["--updates-json="])).toThrow();
+		expect(() => parseArgs(["--download-url"])).toThrow();
+		expect(() => parseArgs(["--download-url="])).toThrow();
+	});
+
+	test("transformManifestForTarget sets gecko.update_url for Firefox only and strips version_name", () => {
+		const base = {
+			...(loadManifest() as unknown as Record<string, unknown>),
+			version: "0.4.13.1",
+			version_name: "0.4.13-beta.1",
+		};
+		const updateUrl =
+			"https://github.com/ABorakati/zinc/releases/latest/download/firefox-updates.json";
+
+		const firefoxOut = transformManifestForTarget(
+			base,
+			"firefox",
+			updateUrl,
+		) as unknown as ExtensionManifest;
+		expect(firefoxOut.permissions).not.toContain("offscreen");
+		expect(firefoxOut.background).toEqual({
+			scripts: ["background.js"],
+			type: "module",
+		});
+		expect(firefoxOut.version).toBe("0.4.13.1");
+		expect(firefoxOut.version_name).toBeUndefined();
+		expect(firefoxOut.browser_specific_settings?.gecko).toEqual({
+			id: "zinc-connector@zinc.app",
+			strict_min_version: "121.0",
+			update_url: updateUrl,
+		});
+
+		const chromeOut = transformManifestForTarget(
+			base,
+			"chrome",
+			updateUrl,
+		) as unknown as ExtensionManifest;
+		expect(chromeOut.permissions).toContain("offscreen");
+		expect(chromeOut.background).toEqual({
+			service_worker: "background.js",
+			type: "module",
+		});
+		expect(chromeOut.version_name).toBe("0.4.13-beta.1");
+		expect(chromeOut.browser_specific_settings?.gecko?.update_url).toBeUndefined();
+
+		expect(() =>
+			transformManifestForTarget(base, "firefox", "http://insecure.example/updates.json"),
+		).toThrow(/https:\/\//);
+		expect(() => transformManifestForTarget(base, "firefox", "not a url")).toThrow(/https:\/\//);
+	});
+
+	test("buildFirefoxUpdatesManifest builds exact Mozilla WebExtensions updates.json schema", () => {
+		const hash = "A".repeat(64);
+		const updateLink =
+			"https://github.com/ABorakati/zinc/releases/download/v0.4.13/Zinc-Web-Firefox-0.4.13.xpi";
+
+		expect(
+			buildFirefoxUpdatesManifest({
+				addonId: "zinc-connector@zinc.app",
+				version: "0.4.13",
+				updateLink,
+				sha256: hash,
+			}),
+		).toEqual({
+			addons: {
+				"zinc-connector@zinc.app": {
+					updates: [
+						{
+							version: "0.4.13",
+							update_link: updateLink,
+							update_hash: `sha256:${"a".repeat(64)}`,
+						},
+					],
+				},
+			},
+		});
+
+		expect(
+			buildFirefoxUpdatesManifest({
+				addonId: "zinc-connector@zinc.app",
+				version: "0.4.13.1",
+				updateLink,
+				sha256: `sha256:${"0123456789abcdef".repeat(4)}`,
+			}).addons["zinc-connector@zinc.app"]?.updates[0]?.update_hash,
+		).toBe(`sha256:${"0123456789abcdef".repeat(4)}`);
+
+		expect(() =>
+			buildFirefoxUpdatesManifest({
+				addonId: "zinc-connector@zinc.app",
+				version: "0.4.13",
+				updateLink: "http://example.com/addon.xpi",
+				sha256: hash,
+			}),
+		).toThrow(/https:\/\//);
+
+		expect(() =>
+			buildFirefoxUpdatesManifest({
+				addonId: "zinc-connector@zinc.app",
+				version: "0.4.13",
+				updateLink,
+				sha256: "not-a-valid-sha256",
+			}),
+		).toThrow(/64 hex/);
+	});
+
+	test("buildExtension packages Firefox .xpi and matching firefox-updates.json end-to-end", async () => {
+		const tmpRoot = mkdtempSync(join(tmpdir(), "zinc-ext-firefox-xpi-"));
+		try {
+			const firefoxDir = join(tmpRoot, "dist-firefox");
+			const xpiPath = join(tmpRoot, "out", "Zinc-Web-Firefox-0.4.13-beta.1.xpi");
+			const updatesJsonPath = join(tmpRoot, "out", "firefox-updates.json");
+			const updateUrl =
+				"https://github.com/ABorakati/zinc/releases/latest/download/firefox-updates.json";
+			const downloadUrl =
+				"https://github.com/ABorakati/zinc/releases/download/v0.4.13-beta.1/Zinc-Web-Firefox-0.4.13-beta.1.xpi";
+
+			await buildExtension({
+				outDir: firefoxDir,
+				readerOnly: false,
+				firefox: true,
+				version: "0.4.13-beta.1",
+				zipPath: xpiPath,
+				updateUrl,
+				updatesJsonPath,
+				downloadUrl,
+				minify: false,
+			});
+
+			expect(existsSync(xpiPath)).toBe(true);
+			expect(existsSync(updatesJsonPath)).toBe(true);
+
+			const xpiBytes = readFileSync(xpiPath);
+			const archive = readZip(new Uint8Array(xpiBytes));
+			expect(archive.list()).toContain("manifest.json");
+			expect(archive.list()).toContain("background.js");
+
+			const xpiManifest = JSON.parse(await archive.readText("manifest.json")) as ExtensionManifest;
+			expect(xpiManifest.manifest_version).toBe(3);
+			expect(xpiManifest.version).toBe("0.4.13.1");
+			expect(xpiManifest.version_name).toBeUndefined();
+			expect(xpiManifest.permissions).not.toContain("offscreen");
+			expect(xpiManifest.background).toEqual({
+				scripts: ["background.js"],
+				type: "module",
+			});
+			expect(xpiManifest.browser_specific_settings?.gecko).toEqual({
+				id: "zinc-connector@zinc.app",
+				strict_min_version: "121.0",
+				update_url: updateUrl,
+			});
+
+			const actualSha256 = createHash("sha256").update(xpiBytes).digest("hex");
+			const updatesJson = JSON.parse(readFileSync(updatesJsonPath, "utf8"));
+			expect(updatesJson).toEqual({
+				addons: {
+					"zinc-connector@zinc.app": {
+						updates: [
+							{
+								version: "0.4.13.1",
+								update_link: downloadUrl,
+								update_hash: `sha256:${actualSha256}`,
+							},
+						],
+					},
+				},
+			});
+		} finally {
+			rmSync(tmpRoot, { recursive: true, force: true });
+		}
 	});
 
 	test("transformManifestForTarget produces valid Chrome MV3 and Firefox MV3 manifests", () => {

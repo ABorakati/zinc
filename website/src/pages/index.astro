@@ -49,8 +49,8 @@ const why = bullets(section("## Why Zinc"));
 				<p class="lede"><strong>Same library. Same citations.* New engine.</strong> Zinc is a free, open-source, Zotero-compatible reference manager. It opens the library you already have in under a second, stays in sync with Zotero, and keeps your Word citations as Zotero's own fields. Save from your browser and cite in Word with the app closed.</p>
 				<div class="actions">
 					<a class="btn btn-primary btn-lg" href={`${base}download/`} data-home-dl><Icon name="download" /><span data-home-dl-label>Download Zinc</span></a>
-					<a class="btn btn-outline btn-lg" href={`${base}demo/`}><Icon name="mouse-pointer-click" />Try it in your browser</a>
-					<a class="btn btn-ghost btn-lg" href="https://github.com/ABorakati/zinc/releases/download/v0.4.11/Zinc-Extension-0.4.11.zip"><Icon name="globe" />Browser Extension (ZIP)</a>
+					<a class="btn btn-outline btn-lg" href={`${base}demo/`}><Icon name="mouse-pointer-click" />Try hosted demo</a>
+					<a class="btn btn-ghost btn-lg" href="https://github.com/ABorakati/zinc/releases/download/v0.4.11/Zinc-Web-Chrome-0.4.11.zip" data-home-web><Icon name="globe" /><span data-home-web-label>Zinc Web (Chrome / Edge)</span></a>
 				</div>
 				<p class="fine"><span class="mono">0.4.11</span> · Free and open source (Apache-2.0) · Windows, Linux and macOS · installs without administrator rights</p>
 				<p class="fine footnote">*97.8% of 5,728 test citations and reference lists, across all 2,867 official citation styles, come out exactly as Zotero's formatter makes them. The other 2.2% are known mistakes in Zotero's formatter that Zinc does not copy. <a href={`${base}user-guide/citations/#formatting-mode`}>How the formatters differ</a>.</p>
@@ -219,7 +219,7 @@ const why = bullets(section("## Why Zinc"));
 		<div class="wrap">
 			<h2 class="h2" style="margin-bottom: 1.1rem">Use Zinc next to Zotero, or instead of it</h2>
 			<div class="prose" style="margin-bottom: 2rem">
-				<p>Zinc copies your Zotero data folder without changing it, then stays in step with a local Zotero or with your zotero.org account. You can switch between the two apps or use both. It captures papers natively in pure Rust (with optional one-click sync for Zotero's community translators in Settings), includes its own Apache-2.0 MV3 browser extension, and works with the official Zotero Connector, LibreOffice and WordCraft.</p>
+				<p>Zinc copies your Zotero data folder without changing it, then stays in step with a local Zotero or with your zotero.org account. You can switch between the two apps or use both. It captures papers natively in pure Rust (with optional one-click sync for Zotero's community translators in Settings), includes Zinc Web for Chrome, Edge and Firefox (Apache-2.0), and works with the official Zotero Connector, LibreOffice and WordCraft.</p>
 				<p>Zinc cannot replace Zotero for everyone yet. In-app Zotero XPI plugins have to be ported to Zinc's sandboxed WebAssembly plugin API, Google Docs integration is not built yet, and on Linux and macOS the Microsoft Word COM add-in is Windows only. The <a href={`${base}compare/#features`}>feature comparison</a> lists every difference.</p>
 			</div>
 			<div class="actions">
@@ -232,14 +232,21 @@ const why = bullets(section("## Why Zinc"));
 	<script is:inline>
 		(() => {
 			const label = document.querySelector("[data-home-dl-label]");
-			if (!label) return;
-			const hint = String((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "").toLowerCase();
-			if (hint.includes("mac") || hint.includes("darwin")) {
-				label.textContent = "Download Zinc for macOS";
-			} else if (hint.includes("linux") || hint.includes("x11")) {
-				label.textContent = "Download Zinc for Linux";
-			} else if (hint.includes("win")) {
-				label.textContent = "Download Zinc for Windows";
+			if (label) {
+				const hint = String((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "").toLowerCase();
+				if (hint.includes("mac") || hint.includes("darwin")) {
+					label.textContent = "Download Zinc for macOS";
+				} else if (hint.includes("linux") || hint.includes("x11")) {
+					label.textContent = "Download Zinc for Linux";
+				} else if (hint.includes("win")) {
+					label.textContent = "Download Zinc for Windows";
+				}
+			}
+			const webLink = document.querySelector("[data-home-web]");
+			const webLabel = document.querySelector("[data-home-web-label]");
+			if (webLink && webLabel && /firefox/i.test(navigator.userAgent || "")) {
+				webLink.href = "https://github.com/ABorakati/zinc/releases/download/v0.4.11/Zinc-Web-Firefox-0.4.11.xpi";
+				webLabel.textContent = "Zinc Web (Firefox)";
 			}
 		})();
 	</script>

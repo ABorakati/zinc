@@ -1,13 +1,13 @@
-name: Browser build
+name: Website & Hosted Demo
 
 # Builds the pure-Rust Zinc WebAssembly app (`gpui-rs/crates/zn-gpui-web` on `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`)
-# and packages it into the documentation/product website (`website/`).
-#   - every run: the browser build (artifact "zotero-next-web") and the website with it in /app-demo/ (artifact "website"),
-#     kept for a few days to download.
+# and packages it into the documentation/product website (`website/`) with the hosted `/app-demo/`.
+# The installable browser app is shipped as Zinc Web (Chrome/Edge & Firefox) in `extension.yml`,
+# so this workflow deploys GitHub Pages and retains build artifacts without publishing a duplicate `Zinc-Web-*.zip` release asset.
+#   - every run: uploads the browser build (artifact "zotero-next-web") and the website with `/app-demo/` (artifact "website"),
+#     kept for 7 days to download.
 #   - a push to main: also deploys that website to GitHub Pages, https://aborakati.github.io/zinc/ (job "pages"; the repository's
 #     Pages source is "GitHub Actions"). The site is built under DOCS_BASE /zinc/ for that.
-#   - a published release: also attaches Zinc-Web-<tag>.zip to it, the browser build to run on Linux, macOS, and Windows. For a
-#     release that already exists, run the workflow by hand with release_tag (gh workflow run web.yml -f release_tag=v0.1.1).
 on:
   push:
     branches: [main]
@@ -36,17 +36,9 @@ on:
       - ".claude/skills/**" # zipped into the website (/skills/<name>.zip)
       - "tools/plugin-kit/src/zip.ts"
       - ".github/workflows/web.yml"
-  release:
-    types: [published]
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: "Attach the browser zip to this existing release (e.g. v0.1.1); empty: build only"
-        required: false
-        default: ""
 
 concurrency:
-  # per event: a tag's push run must not cancel the release run of the same tag (which attaches the zip)
   group: web-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
@@ -70,8 +62,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Read-only token (the workflow's default): this job runs code from the repository and from downloaded packages. Attaching the
-    # zip to a release, which needs write access, is the job "release" below, and it only receives the finished zip.
+    # Read-only token (the workflow's default): this job runs code from the repository and from downloaded packages. Deploying
+    # to GitHub Pages, which needs pages: write, is isolated in the "pages" job below.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -152,53 +144,6 @@ jobs:
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: website/dist
-
-      - name: Zip the browser build
-        if: github.event_name == 'release' || inputs.release_tag != ''
-        env:
-          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
-        run: |
-          mkdir -p gpui-rs/dist/release
-          rm -rf "gpui-rs/dist/release/Zinc-Web-$TAG" "gpui-rs/dist/release/Zinc-Web-$TAG.zip"
-          cp -r gpui-rs/dist/web "gpui-rs/dist/release/Zinc-Web-$TAG"
-          (cd gpui-rs/dist/release && zip -qr "Zinc-Web-$TAG.zip" "Zinc-Web-$TAG")
-      - name: Keep the zip for the release job
-        if: github.event_name == 'release' || inputs.release_tag != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: zinc-web-zip
-          path: gpui-rs/dist/release/Zinc-Web-*.zip
-          retention-days: 1
-          if-no-files-found: error
-
-  # Attaches the zip built above to the release. It does not check anything out and runs nothing from the repository: it takes the
-  # artifact, signs a statement of where it came from, and uploads it.
-  release:
-    needs: build
-    if: github.event_name == 'release' || inputs.release_tag != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write # gh release upload
-      id-token: write # build provenance attestation of the zip
-      attestations: write
-    env:
-      TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: zinc-web-zip
-          path: zip
-      # a signed statement that this zip was built by this workflow from this commit: `gh attestation verify <zip> -R ABorakati/zinc`
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: zip/Zinc-Web-${{ github.event.release.tag_name || inputs.release_tag }}.zip
-      - name: Attach the browser build to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: gh release upload "$TAG" "zip/Zinc-Web-$TAG.zip" --clobber
 
   # The website (built above under /zinc/) on GitHub Pages: https://aborakati.github.io/zinc/
   pages:

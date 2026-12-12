@@ -114,7 +114,7 @@ describe("workflows", () => {
 				const paths: string[] = [];
 				for (const s of job.steps ?? []) {
 					if (s.uses?.startsWith("actions/attest-build-provenance@")) paths.push(...String(s.with?.["subject-path"]).split("\n"));
-					if (s.run) paths.push(...(s.run.match(/\S+\*?\.\S+/g) ?? []).filter((w) => /\.(zip|AppImage|dmg|sha256|version)\b/.test(w)));
+					if (s.run) paths.push(...(s.run.match(/\S+\*?\.\S+/g) ?? []).filter((w) => /\.(zip|xpi|AppImage|dmg|sha256|version)\b/.test(w)));
 				}
 				expect(paths.length, `${f} ${id}`).toBeGreaterThan(0);
 				for (const p of paths.map((x) => x.replace(/^"|"$/g, "").trim()).filter(Boolean))
@@ -124,14 +124,27 @@ describe("workflows", () => {
 	});
 
 	test("the upload steps of the build jobs send exactly what the release jobs read", () => {
-		// web.yml: the zip, flat; extension.yml: the zips
+		// web.yml: website & hosted demo only (no duplicate release job; Zinc Web releases ship from extension.yml)
 		const web = parse("web.yml");
-		const up = web.jobs.build!.steps!.find((s) => s.with?.name === "zinc-web-zip")!;
-		expect(up.with!.path).toBe("gpui-rs/dist/release/Zinc-Web-*.zip");
-		expect(up.if).toBe("github.event_name == 'release' || inputs.release_tag != ''");
+		expect(web.jobs.release).toBeUndefined();
+		expect(web.jobs.pages).toBeDefined();
+		expect(web.jobs.build!.steps!.find((s) => s.with?.name === "zotero-next-web")!.with!.path).toBe("gpui-rs/dist/web");
+		expect(web.jobs.build!.steps!.find((s) => s.with?.name === "website")!.with!.path).toBe("website/dist");
+		// extension.yml: unified Zinc Web packages (Chrome/Edge .zip, Firefox .xpi, firefox-updates.json)
 		const ext = parse("extension.yml");
-		expect(ext.jobs.extension!.steps!.find((s) => s.with?.name === "zinc-extension-unpacked")!.with!.path).toBe("extension/dist");
-		expect(ext.jobs.extension!.steps!.find((s) => s.with?.name === "zinc-extension-zips")!.with!.path).toBe("ext-out/*.zip");
+		expect(ext.jobs.extension!.steps!.find((s) => s.with?.name === "zinc-web-chrome-unpacked")!.with!.path).toBe("extension/dist");
+		expect(ext.jobs.extension!.steps!.find((s) => s.with?.name === "zinc-web-firefox-unpacked")!.with!.path).toBe("extension/dist-firefox");
+		const pkgUp = ext.jobs.extension!.steps!.find((s) => s.with?.name === "zinc-web-packages")!;
+		expect(pkgUp.if).toBe("github.event_name == 'release' || inputs.release_tag != ''");
+		const pkgPaths = String(pkgUp.with!.path)
+			.split("\n")
+			.map((line) => line.trim())
+			.filter(Boolean);
+		expect(pkgPaths).toEqual([
+			"ext-out/Zinc-Web-Chrome-*.zip",
+			"ext-out/Zinc-Web-Firefox-*.xpi",
+			"ext-out/firefox-updates.json",
+		]);
 	});
 
 	test("extension.yml builds cleanly in-repo with zero Zotero or AGPL clones", () => {
