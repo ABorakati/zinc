@@ -272,6 +272,11 @@ pub struct AppState {
 
     // Items & selection
     pub items: Vec<ItemSummary>,
+    /// Raised whenever the rows of the item list change: `items`, `groups`, `total_items`,
+    /// `group_by`, `collapsed_groups`, `expanded_items` or `item_children`. The list caches its
+    /// rows and row heights under [`AppState::list_rows_revision`], so selection, detail, toast
+    /// and sync updates never rebuild them.
+    pub items_revision: u64,
     pub total_items: i64,
     pub groups: Vec<ItemGroup>,
     pub fulltext_hits: Vec<SearchHit>,
@@ -890,6 +895,7 @@ impl AppState {
             pending_table_column_action: None,
             pending_reader_jump: None,
             items: Vec::new(),
+            items_revision: 1,
             total_items: 0,
             groups: Vec::new(),
             fulltext_hits: Vec::new(),
@@ -1977,6 +1983,7 @@ impl AppState {
             self.total_items = list.total;
             self.items = list.items;
             self.groups = compute_groups_from_items(&self.items, self.group_by);
+            self.bump_items_revision();
         }
         self.duplicates_loaded = false;
     }
@@ -2198,6 +2205,7 @@ impl AppState {
                             st.duplicates_loaded = false;
                         }
                         st.apply_items_result(items_result);
+                        st.bump_items_revision();
                         if st.primary_selected == primary_selected {
                             st.selected_detail = selected_detail;
                         } else {
@@ -2534,6 +2542,7 @@ impl AppState {
                     }) => {
                         if library_id == self.library_id && boot_gen == self.boot_generation {
                             self.groups = groups;
+                            self.bump_items_revision();
                             changed = true;
                         }
                     }
@@ -2554,6 +2563,7 @@ impl AppState {
                                 continue;
                             }
                             self.total_items = total;
+                            self.bump_items_revision();
                             self.bg_hydrate_batches += 1;
                             trace_mark(
                                 "bg_items_page",
@@ -2588,6 +2598,19 @@ impl AppState {
         let query = self.items_query();
         let result = filter_query::run_items_query(&*self.db, query);
         self.apply_items_result(result);
+        self.bump_items_revision();
+    }
+
+    /// Mark the item list's rows as changed (see [`AppState::items_revision`]).
+    pub fn bump_items_revision(&mut self) {
+        self.items_revision = self.items_revision.wrapping_add(1);
+    }
+
+    /// Changes whenever the item list's rows may have changed. Adds the load generation, which
+    /// every query result put on screen raises (including background search results), to
+    /// [`AppState::items_revision`]; both only grow, so any change to either changes the sum.
+    pub fn list_rows_revision(&self) -> u64 {
+        self.items_revision.wrapping_add(self.boot_generation)
     }
 
     fn build_list_options(&self, limit: i64, offset: i64) -> ListOptions {
@@ -2908,7 +2931,10 @@ impl AppState {
             self.save_read_state_now();
         }
         // A collapsed group would hide the revealed row.
-        self.collapsed_groups.clear();
+        if !self.collapsed_groups.is_empty() {
+            self.collapsed_groups.clear();
+            self.bump_items_revision();
+        }
         self.selected_keys = vec![key.to_owned()];
         self.primary_selected = Some(key.to_owned());
         self.pending_scroll_to_item = Some(key.to_owned());
@@ -3079,6 +3105,7 @@ impl AppState {
                 }
             }
         }
+        self.bump_items_revision();
         cx.notify();
     }
 
@@ -3103,6 +3130,7 @@ impl AppState {
 
     pub fn set_group_by(&mut self, g: GroupBy, cx: &mut Context<Self>) {
         self.group_by = g;
+        self.bump_items_revision();
         if let Some(key) = g.api_key() {
             let dir = g.default_dir();
             self.sort_levels.retain(|l| l.key != key);
@@ -4211,6 +4239,17 @@ impl AppState {
                 false
             }
         }
+    }
+
+    /// The local file of attachment `att_key`, without its web address. Reads the item's fields
+    /// only when the attachment row records no path.
+    pub fn resolve_attachment_path(&self, att_key: &str) -> Option<String> {
+        resolve_attachment_path_in(
+            self.db(),
+            &self.db_path,
+            self.attachments_base_dir.as_deref(),
+            att_key,
+        )
     }
 
     /// Resolve the local file and web address independently, preserving any recorded values.
@@ -6814,6 +6853,54 @@ pub fn locate_stored_attachment_file(
     Some(pick.to_string_lossy().into_owned())
 }
 
+/// The local file of attachment `att_key` in `db`: the recorded path, else the file in this
+/// library's own `storage/<key>/` folder, else the item's `path` field. The item's fields are
+/// read only when the attachment row records no path.
+fn resolve_attachment_path_in(
+    db: &dyn SqlBackend,
+    db_path: &str,
+    attachments_base_dir: Option<&str>,
+    att_key: &str,
+) -> Option<String> {
+    let row = get_attachment_with_base(db, att_key, attachments_base_dir)
+        .ok()
+        .flatten();
+    let stored_candidate = row.as_ref().is_some_and(|r| r.link_mode != "linked_url");
+    if let Some(path) = row.and_then(|r| r.path) {
+        return Some(path);
+    }
+    let detail = get_item_detail(db, att_key).ok().flatten()?;
+    let stored = if stored_candidate {
+        locate_stored_attachment_file(
+            db_path,
+            att_key,
+            detail.data.get("filename").and_then(Value::as_str),
+        )
+    } else {
+        None
+    };
+    stored.or_else(|| {
+        detail
+            .data
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// [`AppState::resolve_attachment_path`] on a read-only connection to the library file at
+/// `db_path`, for background threads that cannot read the app state.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_attachment_path_from_db_file(
+    db_path: &str,
+    attachments_base_dir: Option<&str>,
+    att_key: &str,
+) -> Option<String> {
+    let db = RusqliteBackend::open_readonly(db_path).ok()?;
+    resolve_attachment_path_in(&db, db_path, attachments_base_dir, att_key)
+}
+
 #[cfg(target_arch = "wasm32")]
 fn find_sample_pdf() -> Option<String> {
     None
@@ -7657,6 +7744,155 @@ mod tests {
 
         assert!(!st.reveal_item_sync("NOPE0000"));
         assert_eq!(st.take_pending_scroll_to_item(), None);
+    }
+
+    #[test]
+    fn items_revision_tracks_list_rows_only() {
+        let mut st = AppState::open(None, true).expect("demo state");
+        let start = st.items_revision;
+        let rows = st.list_rows_revision();
+
+        // Selection, detail loads and toasts leave the list rows alone.
+        let key = st.items[0].key.clone();
+        st.selected_keys = vec![key.clone()];
+        st.primary_selected = Some(key);
+        st.load_selected_detail_sync();
+        st.push_toast(9_999, "Saved".to_owned(), None, ToastKind::Info);
+        assert_eq!(st.items_revision, start);
+        assert_eq!(st.list_rows_revision(), rows);
+
+        st.reload_items_sync();
+        let reloaded = st.items_revision;
+        assert!(reloaded > start, "a reload changes the rows");
+        assert!(st.list_rows_revision() > rows);
+
+        st.sort_levels = vec![SortLevel {
+            key: "title".to_owned(),
+            dir: SortDir::Desc,
+        }];
+        st.reload_items_sync();
+        let sorted = st.items_revision;
+        assert!(sorted > reloaded, "a new sort order changes the rows");
+
+        st.group_by = GroupBy::ItemType;
+        st.reload_items_sync();
+        assert!(
+            st.items_revision > sorted,
+            "a new grouping changes the rows"
+        );
+
+        let grouped = st.items_revision;
+        let target = st.items.last().expect("demo has items").key.clone();
+        st.collapsed_groups.insert("book".to_owned());
+        assert!(st.reveal_item_sync(&target));
+        assert!(
+            st.items_revision > grouped,
+            "expanding collapsed groups changes the rows"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn insert_test_attachment(
+        db: &dyn SqlBackend,
+        key: &str,
+        link_mode: &str,
+        path: &str,
+        url: &str,
+    ) {
+        let null_or = |v: &str| {
+            if v.is_empty() {
+                "NULL".to_owned()
+            } else {
+                format!("'{v}'")
+            }
+        };
+        db.execute(
+            &format!(
+                "INSERT INTO items (key, item_type, title, data, date_added, date_modified)
+                 VALUES ('{key}', 'attachment', 'Paper', json_object('itemType', 'attachment'),
+                         '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')"
+            ),
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            &format!(
+                "INSERT INTO attachments (item_key, link_mode, content_type, path, url)
+                 VALUES ('{key}', '{link_mode}', 'application/pdf', {}, {})",
+                null_or(path),
+                null_or(url)
+            ),
+            &[],
+        )
+        .unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn resolve_attachment_path_finds_local_file_without_url() {
+        let st = AppState::open(None, true).expect("demo state");
+        insert_test_attachment(st.db(), "LOCALPDF", "linked_file", "/papers/local.pdf", "");
+        insert_test_attachment(
+            st.db(),
+            "WEBLINK1",
+            "linked_url",
+            "",
+            "https://example.org/a",
+        );
+
+        assert_eq!(
+            st.resolve_attachment_path("LOCALPDF").as_deref(),
+            Some("/papers/local.pdf")
+        );
+        assert_eq!(
+            st.resolve_attachment_path_and_url("LOCALPDF").0.as_deref(),
+            Some("/papers/local.pdf"),
+            "agrees with the path-and-address lookup"
+        );
+        assert_eq!(st.resolve_attachment_path("WEBLINK1"), None);
+        assert_eq!(st.resolve_attachment_path("MISSING1"), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn resolve_attachment_path_from_db_file_reads_library_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "zinc-att-path-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("library.sqlite");
+        let db_path = db_file.to_string_lossy().into_owned();
+        {
+            let db = RusqliteBackend::open_library(&db_path).unwrap();
+            insert_test_attachment(&db, "LOCALPDF", "linked_file", "/papers/local.pdf", "");
+            insert_test_attachment(
+                &db,
+                "RELPDF01",
+                "linked_file",
+                "attachments:sub/rel.pdf",
+                "",
+            );
+        }
+
+        assert_eq!(
+            resolve_attachment_path_from_db_file(&db_path, None, "LOCALPDF").as_deref(),
+            Some("/papers/local.pdf")
+        );
+        assert_eq!(
+            resolve_attachment_path_from_db_file(&db_path, Some("/base"), "RELPDF01").as_deref(),
+            Some("/base/sub/rel.pdf")
+        );
+        assert_eq!(
+            resolve_attachment_path_from_db_file(&db_path, None, "MISSING1"),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

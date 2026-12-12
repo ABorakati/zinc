@@ -38,10 +38,11 @@ use zn_ui_theme::{ThemeTokens, with_alpha};
 use crate::ItemsPaneView;
 use crate::groups::field_str;
 
-/// Maximum number of rasterized PDF page-1 thumbnails kept in memory.
-const MAX_PDF_THUMBS: usize = 96;
+/// Maximum number of rasterized PDF page-1 thumbnails kept in memory (about 15 MB at 2×), so
+/// scrolling up and down a large library does not render the same pages again.
+const MAX_PDF_THUMBS: usize = 384;
 /// Maximum number of decoded site favicons kept in memory.
-const MAX_FAVICONS: usize = 128;
+const MAX_FAVICONS: usize = 256;
 
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_IN_FLIGHT: usize = 2;
@@ -57,6 +58,9 @@ const MAX_FAVICON_BYTES: u64 = 128 * 1024;
 const FAVICON_TIMEOUT_SECS: u64 = 3;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CACHED_IMAGE_DIM: u32 = 1024;
+/// While more thumbnails or favicons wait, the list re-renders at most once per this interval.
+#[cfg(not(target_arch = "wasm32"))]
+const NOTIFY_COALESCE: Duration = Duration::from_millis(40);
 
 /// Standard 8-byte PNG file signature.
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -86,7 +90,6 @@ pub(crate) enum CardTile {
     Site {
         url: String,
         host: String,
-        short_label: String,
         monogram: String,
         accent_rgb: u32,
     },
@@ -112,11 +115,10 @@ pub(crate) fn resolve_card_tile(
     }
 
     let (url, host) = resolve_site_url_and_host(item, webpage)?;
-    let (short_label, monogram, accent_rgb) = publisher_plate_for_host(&host);
+    let (monogram, accent_rgb) = publisher_plate_for_host(&host);
     Some(CardTile::Site {
         url,
         host,
-        short_label,
         monogram,
         accent_rgb,
     })
@@ -356,54 +358,54 @@ fn host_matches_domain(host: &str, domain: &str) -> bool {
             .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
-fn publisher_plate_for_host(host: &str) -> (String, String, u32) {
-    const CURATED: &[(&str, &str, &str, u32)] = &[
-        ("pubmed.ncbi.nlm.nih.gov", "pubmed", "PM", 0x20558A),
-        ("pmc.ncbi.nlm.nih.gov", "pmc", "PM", 0x20558A),
-        ("ncbi.nlm.nih.gov", "ncbi", "PM", 0x20558A),
-        ("wiley.com", "wiley", "W", 0x004B87),
-        ("thelancet.com", "lancet", "L", 0x005689),
-        ("sciencedirect.com", "elsevier", "E", 0xE9711C),
-        ("elsevier.com", "elsevier", "E", 0xE9711C),
-        ("nature.com", "nature", "N", 0xC8102E),
-        ("springer.com", "springer", "S", 0x0176C3),
-        ("springeropen.com", "springer", "S", 0x0176C3),
-        ("nejm.org", "nejm", "NE", 0x8C1D40),
-        ("science.org", "science", "S", 0xB31B1B),
-        ("sciencemag.org", "science", "S", 0xB31B1B),
-        ("bmj.com", "bmj", "BM", 0x2A6EBB),
-        ("jamanetwork.com", "jama", "JA", 0x004A7F),
-        ("arxiv.org", "arxiv", "aX", 0xB31B1B),
-        ("biorxiv.org", "biorxiv", "bR", 0xB52B27),
-        ("medrxiv.org", "medrxiv", "mR", 0x1A6FA8),
-        ("oup.com", "oxford", "OX", 0x002147),
-        ("cambridge.org", "cambridge", "C", 0x00539B),
-        ("plos.org", "plos", "PL", 0x6F2C91),
-        ("frontiersin.org", "frontiers", "F", 0x007A87),
-        ("acm.org", "acm", "AC", 0x0085CA),
-        ("ieee.org", "ieee", "IE", 0x00629B),
-        ("pnas.org", "pnas", "PN", 0x1E4E79),
-        ("lww.com", "lww", "LW", 0x0072CE),
-        ("cell.com", "cell", "Ce", 0x006699),
-        ("tandfonline.com", "t&f", "TF", 0x1A5276),
-        ("sagepub.com", "sage", "SG", 0x2E7D32),
-        ("mdpi.com", "mdpi", "MD", 0x2C3E50),
-        ("cochranelibrary.com", "cochrane", "CL", 0x5B2C82),
-        ("github.com", "github", "GH", 0x24292F),
-        ("wikipedia.org", "wiki", "W", 0x4A5568),
-        ("doi.org", "doi", "DI", 0x4A5D73),
+/// The monogram and accent colour of a site tile: a curated publisher plate, else initials
+/// taken from the host's name.
+fn publisher_plate_for_host(host: &str) -> (String, u32) {
+    const CURATED: &[(&str, &str, u32)] = &[
+        ("pubmed.ncbi.nlm.nih.gov", "PM", 0x20558A),
+        ("pmc.ncbi.nlm.nih.gov", "PM", 0x20558A),
+        ("ncbi.nlm.nih.gov", "PM", 0x20558A),
+        ("wiley.com", "W", 0x004B87),
+        ("thelancet.com", "L", 0x005689),
+        ("sciencedirect.com", "E", 0xE9711C),
+        ("elsevier.com", "E", 0xE9711C),
+        ("nature.com", "N", 0xC8102E),
+        ("springer.com", "S", 0x0176C3),
+        ("springeropen.com", "S", 0x0176C3),
+        ("nejm.org", "NE", 0x8C1D40),
+        ("science.org", "S", 0xB31B1B),
+        ("sciencemag.org", "S", 0xB31B1B),
+        ("bmj.com", "BM", 0x2A6EBB),
+        ("jamanetwork.com", "JA", 0x004A7F),
+        ("arxiv.org", "aX", 0xB31B1B),
+        ("biorxiv.org", "bR", 0xB52B27),
+        ("medrxiv.org", "mR", 0x1A6FA8),
+        ("oup.com", "OX", 0x002147),
+        ("cambridge.org", "C", 0x00539B),
+        ("plos.org", "PL", 0x6F2C91),
+        ("frontiersin.org", "F", 0x007A87),
+        ("acm.org", "AC", 0x0085CA),
+        ("ieee.org", "IE", 0x00629B),
+        ("pnas.org", "PN", 0x1E4E79),
+        ("lww.com", "LW", 0x0072CE),
+        ("cell.com", "Ce", 0x006699),
+        ("tandfonline.com", "TF", 0x1A5276),
+        ("sagepub.com", "SG", 0x2E7D32),
+        ("mdpi.com", "MD", 0x2C3E50),
+        ("cochranelibrary.com", "CL", 0x5B2C82),
+        ("github.com", "GH", 0x24292F),
+        ("wikipedia.org", "W", 0x4A5568),
+        ("doi.org", "DI", 0x4A5D73),
     ];
 
-    for &(domain, label, monogram, color) in CURATED {
+    for &(domain, monogram, color) in CURATED {
         if host_matches_domain(host, domain) {
-            return (label.to_owned(), monogram.to_owned(), color);
+            return (monogram.to_owned(), color);
         }
     }
 
-    let short_label = generic_short_label(host);
-    let monogram = generic_monogram(&short_label);
-    let accent = deterministic_accent_rgb(host);
-    (short_label, monogram, accent)
+    let monogram = generic_monogram(&generic_short_label(host));
+    (monogram, deterministic_accent_rgb(host))
 }
 
 fn generic_short_label(host: &str) -> String {
@@ -552,9 +554,18 @@ type PdfThumbKey = (String, u32);
 #[derive(Debug, Clone)]
 struct PdfThumbJob {
     key: PdfThumbKey,
-    path: String,
+    /// The PDF's file, already known for in-memory libraries. `None` means the worker looks it
+    /// up in the library file at `db_path`, off the UI thread.
+    path: Option<String>,
     db_path: String,
+    attachments_base_dir: Option<String>,
     tile_h: f32,
+}
+
+/// In-memory and demo libraries cannot be opened from a background thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_in_memory_db(db_path: &str) -> bool {
+    db_path.is_empty() || db_path == ":memory:"
 }
 
 struct CardThumbsInner {
@@ -568,6 +579,12 @@ struct CardThumbsInner {
     pdf_active: HashSet<PdfThumbKey>,
     #[cfg(not(target_arch = "wasm32"))]
     pending_pdf: VecDeque<PdfThumbJob>,
+    /// The keys of `pending_pdf`, so a repeated request is found without scanning the queue.
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_pdf_keys: HashSet<PdfThumbKey>,
+    /// Attachment files of in-memory libraries, looked up once per attachment.
+    #[cfg(not(target_arch = "wasm32"))]
+    att_path_cache: HashMap<String, Option<String>>,
     #[cfg(not(target_arch = "wasm32"))]
     pdf_in_flight: usize,
     #[cfg(not(target_arch = "wasm32"))]
@@ -576,8 +593,14 @@ struct CardThumbsInner {
     favicon_active: HashSet<String>,
     #[cfg(not(target_arch = "wasm32"))]
     pending_favicons: VecDeque<String>,
+    /// The hosts of `pending_favicons`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_favicon_keys: HashSet<String>,
     #[cfg(not(target_arch = "wasm32"))]
     favicon_in_flight: usize,
+    /// A coalesced re-render of the list is already waiting on its timer.
+    #[cfg(not(target_arch = "wasm32"))]
+    notify_scheduled: bool,
 }
 
 impl CardThumbsInner {
@@ -594,6 +617,10 @@ impl CardThumbsInner {
             #[cfg(not(target_arch = "wasm32"))]
             pending_pdf: VecDeque::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            pending_pdf_keys: HashSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            att_path_cache: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             pdf_in_flight: 0,
             #[cfg(not(target_arch = "wasm32"))]
             favicon_failed: HashSet::new(),
@@ -602,8 +629,98 @@ impl CardThumbsInner {
             #[cfg(not(target_arch = "wasm32"))]
             pending_favicons: VecDeque::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            pending_favicon_keys: HashSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             favicon_in_flight: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            notify_scheduled: false,
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CardThumbsInner {
+    /// Move a queued PDF request to the back of the queue, where workers take from first (the
+    /// cards on screen ask again every frame). Returns `false` when `key` is not queued.
+    fn bump_pending_pdf(&mut self, key: &PdfThumbKey) -> bool {
+        if !self.pending_pdf_keys.contains(key) {
+            return false;
+        }
+        if self.pending_pdf.back().is_some_and(|job| &job.key == key) {
+            return true;
+        }
+        if let Some(pos) = self.pending_pdf.iter().position(|job| &job.key == key)
+            && let Some(job) = self.pending_pdf.remove(pos)
+        {
+            self.pending_pdf.push_back(job);
+        }
+        true
+    }
+
+    /// Queue a PDF request at the back, dropping the oldest requests past `MAX_PENDING_QUEUE`.
+    /// A request already queued only moves to the back.
+    fn push_pending_pdf(&mut self, job: PdfThumbJob) {
+        if self.bump_pending_pdf(&job.key) {
+            return;
+        }
+        while self.pending_pdf.len() >= MAX_PENDING_QUEUE
+            && let Some(old) = self.pending_pdf.pop_front()
+        {
+            self.pending_pdf_keys.remove(&old.key);
+        }
+        self.pending_pdf_keys.insert(job.key.clone());
+        self.pending_pdf.push_back(job);
+    }
+
+    /// Take the newest queued PDF request.
+    fn pop_pending_pdf(&mut self) -> Option<PdfThumbJob> {
+        let job = self.pending_pdf.pop_back()?;
+        self.pending_pdf_keys.remove(&job.key);
+        Some(job)
+    }
+
+    /// Move a queued favicon request to the back. Returns `false` when `host` is not queued.
+    fn bump_pending_favicon(&mut self, host: &str) -> bool {
+        if !self.pending_favicon_keys.contains(host) {
+            return false;
+        }
+        if self.pending_favicons.back().is_some_and(|h| h == host) {
+            return true;
+        }
+        if let Some(pos) = self.pending_favicons.iter().position(|h| h == host)
+            && let Some(queued) = self.pending_favicons.remove(pos)
+        {
+            self.pending_favicons.push_back(queued);
+        }
+        true
+    }
+
+    /// Queue a favicon request at the back, dropping the oldest past `MAX_PENDING_QUEUE`.
+    fn push_pending_favicon(&mut self, host: String) {
+        if self.bump_pending_favicon(&host) {
+            return;
+        }
+        while self.pending_favicons.len() >= MAX_PENDING_QUEUE
+            && let Some(old) = self.pending_favicons.pop_front()
+        {
+            self.pending_favicon_keys.remove(&old);
+        }
+        self.pending_favicon_keys.insert(host.clone());
+        self.pending_favicons.push_back(host);
+    }
+
+    /// Take the newest queued favicon request.
+    fn pop_pending_favicon(&mut self) -> Option<String> {
+        let host = self.pending_favicons.pop_back()?;
+        self.pending_favicon_keys.remove(&host);
+        Some(host)
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending_pdf.clear();
+        self.pending_pdf_keys.clear();
+        self.pending_favicons.clear();
+        self.pending_favicon_keys.clear();
     }
 }
 
@@ -634,10 +751,10 @@ impl CardThumbs {
                 guard.generation = guard.generation.wrapping_add(1);
                 guard.pdf_failed.clear();
                 guard.pdf_active.clear();
-                guard.pending_pdf.clear();
+                guard.att_path_cache.clear();
                 guard.favicon_failed.clear();
                 guard.favicon_active.clear();
-                guard.pending_favicons.clear();
+                guard.clear_pending();
             }
         }
     }
@@ -659,51 +776,68 @@ impl CardThumbs {
             let w_px = quantize_thumb_w(tile_w);
             let cache_key = (att_key.to_owned(), w_px);
 
-            if let Ok(guard) = self.inner.lock()
-                && (guard.pdf_cache.contains_key(&cache_key)
-                    || guard.pdf_failed.contains(&cache_key)
-                    || guard.pdf_active.contains(&cache_key))
+            // Cards on screen ask every frame: a known, running or queued request returns here
+            // without reading the app state. A queued one moves to the back so it renders next.
             {
-                return;
-            }
-
-            let (path, db_path, is_demo) = {
-                let st = state.read(cx);
-                let (path, _url) = st.resolve_attachment_path_and_url(att_key);
-                (path, st.db_path.clone(), st.is_demo)
-            };
-
-            let Some(path) = path else {
-                if is_demo {
-                    log::debug!("card_thumbs: demo item attachment {att_key} has no local file");
-                }
-                if let Ok(mut guard) = self.inner.lock() {
-                    record_failed(&mut guard.pdf_failed, cache_key);
-                }
-                return;
-            };
-
-            let should_spawn = {
                 let Ok(mut guard) = self.inner.lock() else {
                     return;
                 };
                 if guard.pdf_cache.contains_key(&cache_key)
                     || guard.pdf_failed.contains(&cache_key)
                     || guard.pdf_active.contains(&cache_key)
+                    || guard.bump_pending_pdf(&cache_key)
                 {
                     return;
                 }
-                // Move duplicate queued requests to the back so LIFO pops visible cards first.
-                if let Some(pos) = guard.pending_pdf.iter().position(|j| j.key == cache_key) {
-                    guard.pending_pdf.remove(pos);
-                }
-                while guard.pending_pdf.len() >= MAX_PENDING_QUEUE {
-                    guard.pending_pdf.pop_front();
-                }
-                guard.pending_pdf.push_back(PdfThumbJob {
+            }
+
+            let (db_path, attachments_base_dir) = {
+                let st = state.read(cx);
+                (st.db_path.clone(), st.attachments_base_dir.clone())
+            };
+            // A library file is read by the worker. An in-memory library is only reachable here,
+            // so its attachment file is looked up once per attachment and remembered.
+            let path = if is_in_memory_db(&db_path) {
+                let cached = self
+                    .inner
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.att_path_cache.get(att_key).cloned());
+                let resolved = match cached {
+                    Some(resolved) => resolved,
+                    None => {
+                        let resolved = state.read(cx).resolve_attachment_path(att_key);
+                        if let Ok(mut guard) = self.inner.lock() {
+                            if guard.att_path_cache.len() >= MAX_FAILED_KEYS {
+                                guard.att_path_cache.clear();
+                            }
+                            guard
+                                .att_path_cache
+                                .insert(att_key.to_owned(), resolved.clone());
+                        }
+                        resolved
+                    }
+                };
+                let Some(path) = resolved else {
+                    if let Ok(mut guard) = self.inner.lock() {
+                        record_failed(&mut guard.pdf_failed, cache_key);
+                    }
+                    return;
+                };
+                Some(path)
+            } else {
+                None
+            };
+
+            let should_spawn = {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return;
+                };
+                guard.push_pending_pdf(PdfThumbJob {
                     key: cache_key,
                     path,
                     db_path,
+                    attachments_base_dir,
                     tile_h,
                 });
                 if guard.pdf_in_flight < MAX_IN_FLIGHT {
@@ -727,8 +861,8 @@ impl CardThumbs {
                                 .background_executor()
                                 .spawn(async move { load_or_rasterize_pdf_thumb(&job) })
                                 .await;
-                            finish_pdf_job(&inner, epoch, key, rendered);
-                            if this.update(cx, |_view, cx| cx.notify()).is_err() {
+                            let drained = finish_pdf_job(&inner, epoch, key, rendered);
+                            if !notify_view(&inner, &this, drained, cx) {
                                 release_pdf_worker(&inner);
                                 break;
                             }
@@ -770,13 +904,7 @@ impl CardThumbs {
                 {
                     return;
                 }
-                if let Some(pos) = guard.pending_favicons.iter().position(|h| h == &host_norm) {
-                    guard.pending_favicons.remove(pos);
-                }
-                while guard.pending_favicons.len() >= MAX_PENDING_QUEUE {
-                    guard.pending_favicons.pop_front();
-                }
-                guard.pending_favicons.push_back(host_norm);
+                guard.push_pending_favicon(host_norm);
                 if guard.favicon_in_flight < MAX_IN_FLIGHT {
                     guard.favicon_in_flight += 1;
                     true
@@ -798,8 +926,8 @@ impl CardThumbs {
                                 .background_executor()
                                 .spawn(async move { load_or_fetch_favicon(&host_job) })
                                 .await;
-                            finish_favicon_job(&inner, epoch, key, fetched);
-                            if this.update(cx, |_view, cx| cx.notify()).is_err() {
+                            let drained = finish_favicon_job(&inner, epoch, key, fetched);
+                            if !notify_view(&inner, &this, drained, cx) {
                                 release_favicon_worker(&inner);
                                 break;
                             }
@@ -832,10 +960,42 @@ fn record_failed<K: Eq + std::hash::Hash>(set: &mut HashSet<K>, key: K) {
     set.insert(key);
 }
 
+/// Re-render the list after a thumbnail or favicon finished. The last request of a queue
+/// (`drained`) renders at once. While requests still wait, one render is scheduled
+/// `NOTIFY_COALESCE` later, so a burst of fast disk-cache hits does not re-render the whole list
+/// for each one. Returns `false` once the list view is gone.
+#[cfg(not(target_arch = "wasm32"))]
+fn notify_view(
+    inner: &Arc<Mutex<CardThumbsInner>>,
+    this: &WeakEntity<ItemsPaneView>,
+    drained: bool,
+    cx: &mut AsyncApp,
+) -> bool {
+    if drained {
+        return this.update(cx, |_view, cx| cx.notify()).is_ok();
+    }
+    let schedule = inner
+        .lock()
+        .is_ok_and(|mut guard| !std::mem::replace(&mut guard.notify_scheduled, true));
+    if schedule {
+        let inner = Arc::clone(inner);
+        let this = this.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            cx.background_executor().timer(NOTIFY_COALESCE).await;
+            if let Ok(mut guard) = inner.lock() {
+                guard.notify_scheduled = false;
+            }
+            let _ = this.update(cx, |_view, cx| cx.notify());
+        })
+        .detach();
+    }
+    this.upgrade().is_some()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn pop_next_pdf_job(inner: &Arc<Mutex<CardThumbsInner>>) -> Option<(u64, PdfThumbJob)> {
     let mut guard = inner.lock().ok()?;
-    while let Some(job) = guard.pending_pdf.pop_back() {
+    while let Some(job) = guard.pop_pending_pdf() {
         if guard.pdf_cache.contains_key(&job.key)
             || guard.pdf_failed.contains(&job.key)
             || guard.pdf_active.contains(&job.key)
@@ -849,22 +1009,25 @@ fn pop_next_pdf_job(inner: &Arc<Mutex<CardThumbsInner>>) -> Option<(u64, PdfThum
     None
 }
 
+/// Store a finished PDF thumbnail. Returns `true` when no PDF request waits any more.
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_pdf_job(
     inner: &Arc<Mutex<CardThumbsInner>>,
     epoch: u64,
     key: PdfThumbKey,
     result: Option<Arc<RenderImage>>,
-) {
-    if let Ok(mut guard) = inner.lock()
-        && guard.generation == epoch
-    {
+) -> bool {
+    let Ok(mut guard) = inner.lock() else {
+        return true;
+    };
+    if guard.generation == epoch {
         guard.pdf_active.remove(&key);
         match result {
             Some(img) => guard.pdf_cache.insert(key, img),
             None => record_failed(&mut guard.pdf_failed, key),
         }
     }
+    guard.pending_pdf.is_empty()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -877,7 +1040,7 @@ fn release_pdf_worker(inner: &Arc<Mutex<CardThumbsInner>>) {
 #[cfg(not(target_arch = "wasm32"))]
 fn pop_next_favicon_job(inner: &Arc<Mutex<CardThumbsInner>>) -> Option<(u64, String)> {
     let mut guard = inner.lock().ok()?;
-    while let Some(host) = guard.pending_favicons.pop_back() {
+    while let Some(host) = guard.pop_pending_favicon() {
         if guard.favicon_cache.contains_key(&host)
             || guard.favicon_failed.contains(&host)
             || guard.favicon_active.contains(&host)
@@ -891,22 +1054,25 @@ fn pop_next_favicon_job(inner: &Arc<Mutex<CardThumbsInner>>) -> Option<(u64, Str
     None
 }
 
+/// Store a finished favicon. Returns `true` when no favicon request waits any more.
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_favicon_job(
     inner: &Arc<Mutex<CardThumbsInner>>,
     epoch: u64,
     host: String,
     result: Option<Arc<RenderImage>>,
-) {
-    if let Ok(mut guard) = inner.lock()
-        && guard.generation == epoch
-    {
+) -> bool {
+    let Ok(mut guard) = inner.lock() else {
+        return true;
+    };
+    if guard.generation == epoch {
         guard.favicon_active.remove(&host);
         match result {
             Some(img) => guard.favicon_cache.insert(host, img),
             None => record_failed(&mut guard.favicon_failed, host),
         }
     }
+    guard.pending_favicons.is_empty()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1200,7 +1366,19 @@ fn rasterize_pdf_page_zero(
 #[cfg(not(target_arch = "wasm32"))]
 fn load_or_rasterize_pdf_thumb(job: &PdfThumbJob) -> Option<Arc<RenderImage>> {
     let (att_key, w_px) = &job.key;
-    if let Ok(meta) = std::fs::metadata(&job.path)
+    let resolved;
+    let path = match job.path.as_deref() {
+        Some(path) => path,
+        None => {
+            resolved = zn_ui_state::backend::resolve_attachment_path_from_db_file(
+                &job.db_path,
+                job.attachments_base_dir.as_deref(),
+                att_key,
+            )?;
+            resolved.as_str()
+        }
+    };
+    if let Ok(meta) = std::fs::metadata(path)
         && meta.is_file()
     {
         let file_len = meta.len();
@@ -1219,14 +1397,14 @@ fn load_or_rasterize_pdf_thumb(job: &PdfThumbJob) -> Option<Arc<RenderImage>> {
             return Some(img);
         }
 
-        let raw = std::fs::read(&job.path).ok()?;
+        let raw = std::fs::read(path).ok()?;
         let bytes = Arc::new(raw);
         let rendered = rasterize_pdf_page_zero(&bytes, *w_px, job.tile_h)?;
         save_render_image_png(&rendered, &cache_path);
         return Some(rendered);
     }
 
-    if let Some(raw) = zn_ui_reader::pdf_engine::lookup_memory_pdf(&job.path) {
+    if let Some(raw) = zn_ui_reader::pdf_engine::lookup_memory_pdf(path) {
         let bytes = Arc::new(raw);
         return rasterize_pdf_page_zero(&bytes, *w_px, job.tile_h);
     }
@@ -1348,20 +1526,21 @@ pub(crate) fn render_card_tile(
         CardTile::Site {
             url,
             host: _,
-            short_label,
             monogram,
             accent_rgb,
         } => {
             let url_click = url.clone();
+            // One centered icon fills the tile: 36 px on regular 44 px tiles, 32 px on compact.
+            let icon_size = (tile_w - 8.0).clamp(28.0, 36.0);
             let badge = match site_favicon {
                 Some(fav_arc) => div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(24.))
-                    .p(px(2.))
-                    .rounded(px(6.))
+                    .size(px(icon_size))
+                    .p(px(3.))
+                    .rounded(px(7.))
                     .overflow_hidden()
                     .bg(rgb(0xFFFFFF))
                     .border_1()
@@ -1373,20 +1552,20 @@ pub(crate) fn render_card_tile(
                     ),
                 None => {
                     let mono_size = if monogram.chars().count() <= 1 {
-                        12.0
+                        15.0
                     } else {
-                        10.0
+                        12.5
                     };
                     div()
                         .flex()
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .size(px(24.))
-                        .rounded(px(6.))
+                        .size(px(icon_size))
+                        .rounded(px(7.))
                         .bg(rgb(*accent_rgb))
                         .text_size(px(mono_size))
-                        .line_height(px(12.))
+                        .line_height(px(mono_size))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(0xFFFFFF))
                         .child(monogram.clone())
@@ -1400,10 +1579,8 @@ pub(crate) fn render_card_tile(
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(4.))
                 .w(px(tile_w))
                 .h(px(tile_h))
-                .px(px(3.))
                 .rounded(px(4.))
                 .overflow_hidden()
                 .cursor_pointer()
@@ -1416,19 +1593,6 @@ pub(crate) fn render_card_tile(
                     cx.open_url(&url_click);
                 })
                 .child(badge)
-                .child(
-                    div()
-                        .w_full()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_center()
-                        .text_size(px(8.5))
-                        .line_height(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.muted_foreground)
-                        .child(short_label.clone()),
-                )
                 .into_any_element()
         }
     }
@@ -1654,7 +1818,6 @@ mod tests {
             CardTile::Site {
                 url: "https://onlinelibrary.wiley.com/doi/10.1002/hep.32100".to_owned(),
                 host: "onlinelibrary.wiley.com".to_owned(),
-                short_label: "wiley".to_owned(),
                 monogram: "W".to_owned(),
                 accent_rgb: 0x004B87,
             }
@@ -1669,10 +1832,9 @@ mod tests {
         assert!(matches!(
             pubmed,
             CardTile::Site {
-                ref short_label,
                 ref monogram,
                 ..
-            } if short_label == "pubmed" && monogram == "PM"
+            } if monogram == "PM"
         ));
 
         let lancet = resolve_card_tile(
@@ -1684,10 +1846,9 @@ mod tests {
         assert!(matches!(
             lancet,
             CardTile::Site {
-                ref short_label,
                 ref monogram,
                 ..
-            } if short_label == "lancet" && monogram == "L"
+            } if monogram == "L"
         ));
 
         let generic = resolve_card_tile(
@@ -1700,13 +1861,14 @@ mod tests {
             generic,
             CardTile::Site {
                 ref host,
-                ref short_label,
                 ref monogram,
                 ..
-            } if host == "www.example-journal.co.uk"
-                && short_label == "example-journal"
-                && monogram == "EJ"
+            } if host == "www.example-journal.co.uk" && monogram == "EJ"
         ));
+        assert_eq!(
+            generic_short_label("www.example-journal.co.uk"),
+            "example-journal"
+        );
     }
 
     #[test]
@@ -1724,7 +1886,6 @@ mod tests {
             CardTile::Site {
                 url: "https://doi.org/10.1002/hep.32100".to_owned(),
                 host: "onlinelibrary.wiley.com".to_owned(),
-                short_label: "wiley".to_owned(),
                 monogram: "W".to_owned(),
                 accent_rgb: 0x004B87,
             }
@@ -1743,12 +1904,10 @@ mod tests {
             CardTile::Site {
                 ref url,
                 ref host,
-                ref short_label,
                 ref monogram,
                 ..
             } if url == "https://doi.org/10.48550/arXiv.2401.12345"
                 && host == "arxiv.org"
-                && short_label == "arxiv"
                 && monogram == "aX"
         ));
 
@@ -1763,10 +1922,9 @@ mod tests {
             nature_from_doi_url,
             CardTile::Site {
                 ref host,
-                ref short_label,
                 ref monogram,
                 ..
-            } if host == "nature.com" && short_label == "nature" && monogram == "N"
+            } if host == "nature.com" && monogram == "N"
         ));
     }
 
@@ -1893,6 +2051,105 @@ mod tests {
         thumbs.clear();
         assert!(thumbs.cached_pdf_thumb("BURST_24", 48.0).is_none());
         assert!(thumbs.cached_site_favicon(&last_host).is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pdf_job(att_key: &str) -> PdfThumbJob {
+        PdfThumbJob {
+            key: (att_key.to_owned(), 96),
+            path: None,
+            db_path: "library.sqlite".to_owned(),
+            attachments_base_dir: None,
+            tile_h: 58.0,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_queues_in_sync(inner: &CardThumbsInner) {
+        let pdf: HashSet<PdfThumbKey> = inner.pending_pdf.iter().map(|j| j.key.clone()).collect();
+        assert_eq!(
+            pdf.len(),
+            inner.pending_pdf.len(),
+            "no PDF request is queued twice"
+        );
+        assert_eq!(pdf, inner.pending_pdf_keys);
+        let hosts: HashSet<String> = inner.pending_favicons.iter().cloned().collect();
+        assert_eq!(
+            hosts.len(),
+            inner.pending_favicons.len(),
+            "no host is queued twice"
+        );
+        assert_eq!(hosts, inner.pending_favicon_keys);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_pdf_keys_follow_the_queue() {
+        let mut inner = CardThumbsInner::new();
+        for key in ["A", "B", "C"] {
+            inner.push_pending_pdf(pdf_job(key));
+        }
+        assert_queues_in_sync(&inner);
+
+        // A repeated request moves to the back (taken next) and is never queued twice.
+        assert!(inner.bump_pending_pdf(&("A".to_owned(), 96)));
+        inner.push_pending_pdf(pdf_job("B"));
+        assert_queues_in_sync(&inner);
+        let order: Vec<&str> = inner.pending_pdf.iter().map(|j| j.key.0.as_str()).collect();
+        assert_eq!(order, ["C", "A", "B"]);
+        assert!(!inner.bump_pending_pdf(&("Z".to_owned(), 96)));
+
+        // Past the bound, the oldest requests leave the queue and the key set together.
+        for i in 0..MAX_PENDING_QUEUE {
+            inner.push_pending_pdf(pdf_job(&format!("N{i}")));
+        }
+        assert_eq!(inner.pending_pdf.len(), MAX_PENDING_QUEUE);
+        assert!(!inner.pending_pdf_keys.contains(&("C".to_owned(), 96)));
+        assert_queues_in_sync(&inner);
+
+        let newest = inner.pop_pending_pdf().expect("a queued request");
+        assert_eq!(newest.key.0, format!("N{}", MAX_PENDING_QUEUE - 1));
+        assert!(
+            !inner.bump_pending_pdf(&newest.key),
+            "a taken request is no longer queued"
+        );
+        assert_queues_in_sync(&inner);
+        inner.push_pending_pdf(newest);
+        assert_queues_in_sync(&inner);
+
+        inner.clear_pending();
+        assert!(inner.pending_pdf.is_empty());
+        assert_queues_in_sync(&inner);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_favicon_keys_follow_the_queue_and_clear() {
+        let mut thumbs = CardThumbs::new();
+        {
+            let mut inner = thumbs.inner.lock().expect("lock thumbs");
+            for i in 0..(MAX_PENDING_QUEUE + 3) {
+                inner.push_pending_favicon(format!("host-{i}.example.org"));
+            }
+            assert_eq!(inner.pending_favicons.len(), MAX_PENDING_QUEUE);
+            assert!(!inner.pending_favicon_keys.contains("host-0.example.org"));
+            assert!(inner.bump_pending_favicon("host-3.example.org"));
+            assert_eq!(
+                inner.pending_favicons.back().map(String::as_str),
+                Some("host-3.example.org")
+            );
+            assert_eq!(
+                inner.pop_pending_favicon().as_deref(),
+                Some("host-3.example.org")
+            );
+            inner.push_pending_pdf(pdf_job("A"));
+            assert_queues_in_sync(&inner);
+        }
+
+        thumbs.clear();
+        let inner = thumbs.inner.lock().expect("lock thumbs");
+        assert!(inner.pending_favicons.is_empty() && inner.pending_pdf.is_empty());
+        assert_queues_in_sync(&inner);
     }
 
     #[test]

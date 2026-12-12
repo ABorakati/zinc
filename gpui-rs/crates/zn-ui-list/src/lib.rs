@@ -81,25 +81,36 @@ pub fn group_header_padding(scale: f32) -> (f32, f32) {
 
 const PAGE_STEP: usize = 15;
 
-/// Lightweight O(1) cache key guarding `card_rows` and `table_rows` so scrolling (`cx.notify` on
-/// `ItemsPaneView` without any `AppState` change) does not re-group all items every frame.
+/// Cache key guarding `card_rows`, `table_rows` and the scrollbar model. It changes only when
+/// the rows can change (see `AppState::list_rows_revision`), so scrolling, selection, detail
+/// loads, toasts and sync polls never re-group all items or re-measure every card height.
+/// The counts back up the revision: they catch child rows loaded by code that does not raise it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RowCacheKey {
-    pub(crate) state_gen: u64,
+    pub(crate) rows_revision: u64,
     pub(crate) items_len: usize,
+    pub(crate) total_items: i64,
     pub(crate) group_by: GroupBy,
     pub(crate) collapsed_len: usize,
     pub(crate) expanded_len: usize,
+    pub(crate) expanded_children: usize,
 }
 
 impl RowCacheKey {
-    pub(crate) fn from_state(state_gen: u64, st: &AppState) -> Self {
+    /// O(expanded items): only the open items' child lists are counted.
+    pub(crate) fn from_state(st: &AppState) -> Self {
         Self {
-            state_gen,
+            rows_revision: st.list_rows_revision(),
             items_len: st.items.len(),
+            total_items: st.total_items,
             group_by: st.group_by,
             collapsed_len: st.collapsed_groups.len(),
             expanded_len: st.expanded_items.len(),
+            expanded_children: st
+                .expanded_items
+                .iter()
+                .map(|key| st.item_children.get(key).map_or(0, Vec::len))
+                .sum(),
         }
     }
 }
@@ -110,7 +121,6 @@ impl RowCacheKey {
 /// search results with full keyboard navigation.
 pub struct ItemsPaneView {
     pub(crate) state: Entity<AppState>,
-    pub(crate) state_gen: u64,
     pub(crate) search_input: Entity<ZnTextInput>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) card_list_state: ListState,
@@ -205,7 +215,6 @@ impl ItemsPaneView {
         let mut last_is_ft = initial_is_ft;
 
         let sub_state = cx.observe(&state, move |this, st_entity, cx| {
-            this.state_gen = this.state_gen.wrapping_add(1);
             hot_call(|| {
                 let (query, is_ft) = {
                     let st = st_entity.read(cx);
@@ -259,7 +268,6 @@ impl ItemsPaneView {
 
         Self {
             state,
-            state_gen: 1,
             search_input,
             focus_handle,
             card_list_state,

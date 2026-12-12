@@ -1235,7 +1235,7 @@ pub(crate) fn render_table_view(
     ) = {
         let st = this.state.read(cx);
         let cols = resolve_columns(st);
-        let key = crate::RowCacheKey::from_state(this.state_gen, st);
+        let key = crate::RowCacheKey::from_state(st);
         if this.table_rows_key != Some(key) {
             this.table_rows = build_table_rows(st);
             this.table_rows_key = Some(key);
@@ -1874,6 +1874,7 @@ fn render_table_group_row(
                 } else {
                     st.collapsed_groups.insert(gkey.clone());
                 }
+                st.bump_items_revision();
                 cx.notify();
             });
         })

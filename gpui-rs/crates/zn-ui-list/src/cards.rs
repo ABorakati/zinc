@@ -910,7 +910,7 @@ pub(crate) fn render_cards_view(
 ) -> gpui::AnyElement {
     let (row_key, is_empty, empty_msg) = {
         let st = this.state.read(cx);
-        let key = crate::RowCacheKey::from_state(this.state_gen, st);
+        let key = crate::RowCacheKey::from_state(st);
         if this.card_rows_key != Some(key) {
             this.card_rows = build_card_rows(st);
             this.card_rows_key = Some(key);
@@ -1211,6 +1211,7 @@ fn render_group_header(
                         } else {
                             st.collapsed_groups.insert(gkey.clone());
                         }
+                        st.bump_items_revision();
                         cx.notify();
                     });
                 })
