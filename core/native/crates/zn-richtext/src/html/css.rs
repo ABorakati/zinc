@@ -330,8 +330,7 @@ fn out(r: f64, g: f64, b: f64, a: f64) -> String {
 /// Alpha as browsers print it: the fewest decimals (2, else 3) that still round to the same 8-bit value.
 fn alpha(a: f64) -> String {
     let byte = (a * 255.0).round();
-    for places in [2, 3] {
-        let p = 10f64.powi(places);
+    for p in [100.0_f64, 1000.0_f64] {
         let s = (a * p).round() / p;
         if (s * 255.0).round() == byte {
             return trim_num(s);

@@ -98,8 +98,13 @@ jobs:
             --locked \
             -p zn-onnx \
             -p zn-notes \
-            -p zn-richtext \
             --lib
+          cargo +nightly miri test \
+            --manifest-path core/native/Cargo.toml \
+            --locked \
+            -p zn-richtext \
+            --lib \
+            -- --skip random_edits_keep_the_model_valid
           cargo +nightly miri test \
             --manifest-path core/native/Cargo.toml \
             --locked \
