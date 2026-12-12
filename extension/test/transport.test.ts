@@ -311,7 +311,7 @@ describe("ZincTransport 3-tier waterfall", () => {
 		});
 
 		const cols = await transport.listCollections(DEFAULT_SETTINGS);
-		expect(connectedHost).toBe("com.zotero_next.connector_host");
+		expect(connectedHost).toBe("org.zinc.connector_host");
 		expect(cols.mode).toBe("native");
 		expect(cols.collections).toEqual([
 			{ key: "NAT1", name: "Offline Reads", parentKey: null, itemCount: undefined, libraryId: undefined },
@@ -867,7 +867,7 @@ describe("ZincTransport 3-tier waterfall", () => {
 			return jsonResponse({ error: "not found" }, 404);
 		}) as typeof fetch;
 
-		const nativePort = new SimulatedHostPort("com.zotero_next.connector_host", "0.4.12", (req) => {
+		const nativePort = new SimulatedHostPort("org.zinc.connector_host", "0.4.12", (req) => {
 			if (req.method === "api" && req.path === "/api/add/identifier") {
 				return {
 					status: 201,

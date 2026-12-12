@@ -20,10 +20,22 @@ export interface ExtensionSettings {
 	autoDownloadTranslators: boolean;
 }
 
+export const DEFAULT_NATIVE_HOST_NAME = "org.zinc.connector_host";
+export const LEGACY_NATIVE_HOST_NAME = "com.zotero_next.connector_host";
+
+/**
+ * Migrate the previous default native messaging host identifier to the current Zinc
+ * identifier while leaving custom user-configured host names untouched.
+ */
+export function normalizeNativeHostName(raw: string): string {
+	const trimmed = raw.trim();
+	return trimmed === LEGACY_NATIVE_HOST_NAME ? DEFAULT_NATIVE_HOST_NAME : trimmed;
+}
+
 export const DEFAULT_SETTINGS: ExtensionSettings = {
 	mode: "auto",
 	desktopPort: 23120,
-	nativeHostName: "com.zotero_next.connector_host",
+	nativeHostName: DEFAULT_NATIVE_HOST_NAME,
 	defaultCollectionKey: "",
 	autoAttachPdf: true,
 	showPageToast: true,

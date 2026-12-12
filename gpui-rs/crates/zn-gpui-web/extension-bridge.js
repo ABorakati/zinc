@@ -1,12 +1,12 @@
 // Chrome/Edge MV3 Extension bridge implementing the `CONTRACT.md` transport protocol.
 //
 // Connects either to:
-//   - Native host: `chrome.runtime.connectNative("com.zotero_next.connector_host")` (desktop installed)
+//   - Native host: `chrome.runtime.connectNative("org.zinc.connector_host")` (desktop installed)
 //   - Browser OPFS DB owner: `chrome.runtime.sendMessage({ zincEnsureDb: true })` +
 //     `chrome.runtime.connect({ name: "zinc-db" })` (browser-only mode or `?mode=browser`)
 
-export const HOST_NAME = "com.zotero_next.connector_host";
-export const TEST_HOST_NAME = "com.zotero_next.connector_host_unregistered_test";
+export const HOST_NAME = "org.zinc.connector_host";
+export const TEST_HOST_NAME = "org.zinc.connector_host_unregistered_test";
 export const BROWSER_PORT_NAME = "zinc-db";
 
 const INLINE_BYTES = 256 * 1024;
@@ -25,7 +25,7 @@ const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0))
 
 export function resolveHostName(search, isTestExtension) {
   const param = new URLSearchParams(search || "").get("host");
-  if (param && /^com\.zotero_next\.[a-z0-9_.]+$/.test(param)) {
+  if (param && /^org\.zinc\.[a-z0-9_.]+$/.test(param)) {
     return param;
   }
   return isTestExtension ? TEST_HOST_NAME : HOST_NAME;

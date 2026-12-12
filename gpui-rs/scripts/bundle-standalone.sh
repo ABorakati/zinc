@@ -39,6 +39,8 @@ GPUI_RS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$GPUI_RS_ROOT/.." && pwd)"
 MANIFEST_PATH="$GPUI_RS_ROOT/Cargo.toml"
 TARGET_DIR="$GPUI_RS_ROOT/target"
+HOST_MANIFEST_PATH="$REPO_ROOT/core/native/Cargo.toml"
+HOST_TARGET_DIR="$REPO_ROOT/core/native/target"
 
 if [ "$RELEASE" -eq 1 ]; then
   PROFILE_DIR="release"
@@ -51,7 +53,7 @@ VENDOR_DIR="$BUNDLE_DIR/vendor"
 
 echo "[bundle-standalone] Profile: $PROFILE_DIR"
 
-# 1. Build zinc-gpui binary
+# 1. Build zinc-gpui and zinc-host binaries
 if [ "$SKIP_BUILD" -eq 0 ]; then
   CARGO_ARGS=(
     build
@@ -60,17 +62,29 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     --manifest-path "$MANIFEST_PATH"
     --target-dir "$TARGET_DIR"
   )
+  HOST_CARGO_ARGS=(
+    build
+    -p zn-connector-host
+    --bin zinc-host
+    --manifest-path "$HOST_MANIFEST_PATH"
+    --target-dir "$HOST_TARGET_DIR"
+  )
   if [ "$RELEASE" -eq 1 ]; then
     CARGO_ARGS+=(--release)
+    HOST_CARGO_ARGS+=(--release)
   fi
   if [ "$OFFLINE" -eq 1 ]; then
     CARGO_ARGS+=(--offline)
+    HOST_CARGO_ARGS+=(--offline)
   fi
 
   # ZN_CARGO selects a Cargo-compatible driver (CI's Linux and macOS jobs set it to `forge`).
   BUILD_CARGO="${ZN_CARGO:-cargo}"
   echo "[bundle-standalone] Running: $BUILD_CARGO ${CARGO_ARGS[*]}"
   "$BUILD_CARGO" "${CARGO_ARGS[@]}"
+
+  echo "[bundle-standalone] Running: $BUILD_CARGO ${HOST_CARGO_ARGS[*]}"
+  "$BUILD_CARGO" "${HOST_CARGO_ARGS[@]}"
 fi
 
 BINARY_SRC="$TARGET_DIR/$PROFILE_DIR/zinc-gpui"
@@ -79,13 +93,25 @@ if [ ! -f "$BINARY_SRC" ]; then
   exit 1
 fi
 
+HOST_BINARY_SRC="$HOST_TARGET_DIR/$PROFILE_DIR/zinc-host"
+if [ ! -f "$HOST_BINARY_SRC" ]; then
+  echo "Error: expected built connector host binary not found at: $HOST_BINARY_SRC" >&2
+  exit 1
+fi
+
 # 2. Prepare clean bundle directory
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$VENDOR_DIR/icons" "$VENDOR_DIR/fonts"
 
-# 3. Copy standalone executable
+# 3. Copy standalone executables
 cp "$BINARY_SRC" "$BUNDLE_DIR/zinc-gpui"
 chmod +x "$BUNDLE_DIR/zinc-gpui"
+cp "$HOST_BINARY_SRC" "$BUNDLE_DIR/zinc-host"
+chmod +x "$BUNDLE_DIR/zinc-host"
+if [ ! -f "$BUNDLE_DIR/zinc-host" ]; then
+  echo "Error: staged connector host binary not found at: $BUNDLE_DIR/zinc-host" >&2
+  exit 1
+fi
 
 # 4. Copy Lucide SVG icons once at package time (no node_modules in dist)
 ICONS_SRC=""

@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { FramedPortClient, ProtocolError, decodeUtf8, encodeBase64 } from "./protocol.ts";
-import type {
-	CapturedPage,
-	CollectionSummary,
-	ExistingItemMatch,
-	ExistingPdfAttachment,
-	ExtensionSettings,
-	PortLike,
-	SaveResult,
-	TransportMode,
+import {
+	DEFAULT_NATIVE_HOST_NAME,
+	normalizeNativeHostName,
+	type CapturedPage,
+	type CollectionSummary,
+	type ExistingItemMatch,
+	type ExistingPdfAttachment,
+	type ExtensionSettings,
+	type PortLike,
+	type SaveResult,
+	type TransportMode,
 } from "./types.ts";
 
 export const DEFAULT_DESKTOP_HEALTH_TIMEOUT_MS = 800;
@@ -1434,8 +1436,9 @@ export class ZincTransport {
 	}
 
 	private async tryNative(
-		hostName: string,
+		rawHostName: string,
 	): Promise<{ backend?: ActiveBackend; error?: string }> {
+		const hostName = normalizeNativeHostName(rawHostName || "") || DEFAULT_NATIVE_HOST_NAME;
 		try {
 			if (
 				this.nativeClient &&

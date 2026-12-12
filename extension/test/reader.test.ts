@@ -609,9 +609,9 @@ describe("reader.ts & index.html — dispatch helpers and MV3 CSP compliance", (
   });
 
   test("parseAttachmentParams validates attachment keys and rejects traversal", () => {
-    expect(parseAttachmentParams("?attachment=ABCD1234&host=com.zotero_next.connector_host")).toEqual({
+    expect(parseAttachmentParams("?attachment=ABCD1234&host=org.zinc.connector_host")).toEqual({
       key: "ABCD1234",
-      host: "com.zotero_next.connector_host",
+      host: "org.zinc.connector_host",
     });
     expect(parseAttachmentParams("?attachment=../evil")).toEqual({ key: null, host: null });
     expect(parseAttachmentParams("?attachment=a/b")).toEqual({ key: null, host: null });

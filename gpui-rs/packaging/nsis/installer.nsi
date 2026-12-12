@@ -383,6 +383,8 @@ SectionEnd
 Section "Browser connector" SecConn
   DetailPrint "Installing the browser connector..."
   RMDir /r "$INSTDIR\connector\extension"
+  Delete "$INSTDIR\connector\zotero-next-host.exe"
+  Delete "$INSTDIR\connector\com.zotero_next.connector_host.json"
   SetOutPath "$INSTDIR\connector"
   File /r "${ZNCOMP}\connector\*"
   SetOutPath "$INSTDIR"

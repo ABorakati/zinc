@@ -19,7 +19,7 @@ On Windows the installer is built from Zinc's own NSIS script, [`packaging/nsis/
 ### Windows (NSIS installer)
 - **NSIS**: cargo-packager downloads NSIS and its plug-ins itself (needs internet access the first time).
 - **.NET SDK** + **Bun** (and `bun install` in `core/`) to build the Word COM add-in (`word/build.ps1`). Pass `-SkipWord` to leave the add-in out.
-- Optional: a sibling `zotero-next-connector` checkout (or `ZN_CONNECTOR_DIR`) with `build/manifestv3/manifest.json` to bundle the unpacked Chrome/Edge extension alongside the native host.
+- Optional: an unpacked Chrome/Edge extension build in `extension/dist/` (or `ZN_CONNECTOR_DIR`) with `manifest.json` to bundle alongside the native host.
 - Optional code signing: set `ZN_SIGN_CERT` (PFX path or certificate SHA-1 thumbprint), plus optional `ZN_SIGN_PASSWORD` and `ZN_SIGN_TIMESTAMP`. `zinc-gpui.exe`, the Word add-in DLL, the connector host and the setup `.exe` are signed (the uninstaller inside the installer is not).
 
 ### macOS (`.app` and `.dmg`)
@@ -90,7 +90,7 @@ macOS and Linux packages and their sidecar files are written to `gpui-rs/dist/pa
 | Old Inno switches | `/VERYSILENT`, `/SILENT` and `/SUPPRESSMSGBOXES` also mean silent; `/NORESTART` and `/LOG=` are ignored. An already installed Zinc downloads the new installer and runs it with these switches, so existing installs can update. New builds send `/S`. |
 | Uninstall | `uninstall.exe` in the install folder (also **Apps & features**). Removes the program files, registrations, shortcuts and registry entries. Never deletes a library or attachments. Interactive: asks whether to also remove settings and logs (default No). Silent: `uninstall.exe /S [/REMOVEDATA]`. |
 | Microsoft Word open | The add-in cannot change while Word runs: a window asks to close Word (Yes retry, No leave the add-in as it is, Cancel stop); a silent run leaves the add-in as it is. |
-| Connector host in use | A browser restarts `zotero-next-host.exe` within a second of ending it: it is moved aside as `.old-<timestamp>` and deleted on a later install. |
+| Connector host in use | A browser restarts `zinc-host.exe` within a second of ending it: it is moved aside as `.old-<timestamp>` and deleted on a later install. |
 | Test hooks | `/ZNTESTHIVE="file"` registers the Word add-in into a private registry hive; `/ZNAPPDATA="dir"` redirects the settings folder of the cleanup. |
 
 Windows PowerShell 5.1 runs [`zinc-installer-helper.ps1`](../packaging/nsis/zinc-installer-helper.ps1) for closing programs, the connector and Word registrations, and the settings cleanup. The cleanup deletes only the known files (`ui-state.json`, `startup.json`, `pane-layout.json` and the `logs\` files `zinc.log`, `zinc.log.1` to `.3`, `last-crash.log`, `.running`), then removes `logs\` and the settings folder if they are empty, and only inside real folders (never through a junction). It never reads `library.json` and never deletes `*.sqlite*`, `*.db`, `storage\`, attachments, `library.json` or any unknown file or folder. The Word add-in is only unregistered on uninstall (its `-RemoveData` is never used). A component the installer does not offer (built with `-SkipWord` or `-SkipConnector`) is left alone on an update: an installed Word add-in or connector is neither removed nor stopped.

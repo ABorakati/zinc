@@ -361,6 +361,17 @@ describe("background.ts — offscreen lifecycle, settings sanitization, and rece
 		expect(updated.autoDownloadTranslators).toBe(true);
 		expect((await loadSettings()).desktopPort).toBe(24000);
 		expect((await loadSettings()).autoDownloadTranslators).toBe(true);
+
+		// Legacy default native host name migrates seamlessly while custom names stay intact
+		mock.storageData[STORAGE_KEY_SETTINGS] = {
+			nativeHostName: "com.zotero_next.connector_host",
+		};
+		expect((await loadSettings()).nativeHostName).toBe("org.zinc.connector_host");
+
+		mock.storageData[STORAGE_KEY_SETTINGS] = {
+			nativeHostName: "org.example.custom_host",
+		};
+		expect((await loadSettings()).nativeHostName).toBe("org.example.custom_host");
 	});
 
 	test("recordRecentSave deduplicates by key and caps at MAX_RECENT_SAVES", async () => {
