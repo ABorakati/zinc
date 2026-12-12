@@ -42,7 +42,7 @@ interface MockChromeHarness {
 	badgeCalls: Array<{ fn: string; details: Record<string, unknown> }>;
 	tabMessages: Array<{ tabId: number; message: unknown }>;
 	createdTabs: Array<{ url: string; active?: boolean }>;
-	updatedTabs: Array<{ tabId: number; props: { active?: boolean } }>;
+	updatedTabs: Array<{ tabId: number; props: { active?: boolean; url?: string } }>;
 	updatedWindows: Array<{ windowId: number; info: { focused?: boolean } }>;
 	offscreenState: {
 		available: boolean;
@@ -73,7 +73,7 @@ function createMockChrome(): MockChromeHarness {
 	const badgeCalls: Array<{ fn: string; details: Record<string, unknown> }> = [];
 	const tabMessages: Array<{ tabId: number; message: unknown }> = [];
 	const createdTabs: Array<{ url: string; active?: boolean }> = [];
-	const updatedTabs: Array<{ tabId: number; props: { active?: boolean } }> = [];
+	const updatedTabs: Array<{ tabId: number; props: { active?: boolean; url?: string } }> = [];
 	const updatedWindows: Array<{ windowId: number; info: { focused?: boolean } }> = [];
 	const tabsById = new Map<number, ChromeTab>();
 
@@ -508,6 +508,81 @@ describe("background.ts — service worker message routing & storage proxy secur
 		expect(focusExisting.response).toEqual({ ok: true, tabId: 42 });
 		expect(mock.updatedTabs).toEqual([{ tabId: 42, props: { active: true } }]);
 		expect(mock.updatedWindows).toEqual([{ windowId: 9, info: { focused: true } }]);
+	});
+
+	test("zinc:openLibrary with itemKey deep-links new tabs, live-reveals open tabs, and falls back to hash update", async () => {
+		const baseUrl = `chrome-extension://${EXT_ID}/library/library.html`;
+
+		// 1. Desktop/auto mode with no open tab -> creates ?item=ABCD1234
+		await saveSettings({ mode: "desktop", desktopPort: 23120 });
+		const newDesktop = await mock.dispatchMessage({
+			type: "zinc:openLibrary",
+			itemKey: "ABCD1234",
+		});
+		expect(newDesktop.response).toEqual({ ok: true, tabId: 777 });
+		expect(mock.createdTabs.at(-1)).toEqual({
+			url: `${baseUrl}?item=ABCD1234`,
+			active: true,
+		});
+
+		// 2. Browser mode with no open tab -> creates ?mode=browser&item=ABCD1234
+		await saveSettings({ mode: "browser" });
+		const newBrowser = await mock.dispatchMessage({
+			type: "zinc:openLibrary",
+			itemKey: "  ABCD1234  ",
+		});
+		expect(newBrowser.response).toEqual({ ok: true, tabId: 777 });
+		expect(mock.createdTabs.at(-1)).toEqual({
+			url: `${baseUrl}?mode=browser&item=ABCD1234`,
+			active: true,
+		});
+
+		// 3. Existing matching library tab -> focuses tab/window and sends zinc:revealInWeb without reload
+		mock.libraryTabs = [{ id: 51, windowId: 12, url: `${baseUrl}?mode=browser` }];
+		mock.updatedTabs.length = 0;
+		mock.updatedWindows.length = 0;
+		mock.tabMessages.length = 0;
+		const liveReveal = await mock.dispatchMessage({
+			type: "zinc:openLibrary",
+			itemKey: "ABCD1234",
+		});
+		expect(liveReveal.response).toEqual({ ok: true, tabId: 51 });
+		expect(mock.updatedTabs).toEqual([{ tabId: 51, props: { active: true } }]);
+		expect(mock.updatedWindows).toEqual([{ windowId: 12, info: { focused: true } }]);
+		expect(mock.tabMessages).toEqual([
+			{ tabId: 51, message: { type: "zinc:revealInWeb", itemKey: "ABCD1234" } },
+		]);
+
+		// 4. Existing tab when tabs.sendMessage fails -> falls back to #item=ABCD1234 hash update
+		mock.updatedTabs.length = 0;
+		mock.updatedWindows.length = 0;
+		mock.chrome.tabs.sendMessage = async () => {
+			throw new Error("Receiving end does not exist");
+		};
+		const hashFallback = await mock.dispatchMessage({
+			type: "zinc:openLibrary",
+			itemKey: "ABCD1234",
+		});
+		expect(hashFallback.response).toEqual({ ok: true, tabId: 51 });
+		expect(mock.updatedTabs).toEqual([
+			{ tabId: 51, props: { active: true } },
+			{ tabId: 51, props: { url: `${baseUrl}?mode=browser#item=ABCD1234`, active: true } },
+		]);
+		expect(mock.updatedWindows).toEqual([{ windowId: 12, info: { focused: true } }]);
+
+		// 5. Mode mismatch on existing tab -> updates URL with expected mode and item query param
+		await saveSettings({ mode: "desktop" });
+		mock.updatedTabs.length = 0;
+		mock.updatedWindows.length = 0;
+		const modeSwitch = await mock.dispatchMessage({
+			type: "zinc:openLibrary",
+			itemKey: "ABCD1234",
+		});
+		expect(modeSwitch.response).toEqual({ ok: true, tabId: 51 });
+		expect(mock.updatedTabs).toEqual([
+			{ tabId: 51, props: { active: true, url: `${baseUrl}?item=ABCD1234` } },
+		]);
+		expect(mock.updatedWindows).toEqual([{ windowId: 12, info: { focused: true } }]);
 	});
 
 	test("routes zinc:getState, zinc:saveCurrentTab (rejects internal URLs & saves valid pages), and zinc:saveIdentifier", async () => {
@@ -1396,7 +1471,9 @@ describe("background.ts — in-library state, popup toast suppression, and brows
 		});
 		expect(revealed.response).toEqual({ ok: true });
 		expect(revealCalls).toEqual([{ itemKey: "K1", attachmentKey: "A1" }]);
-		expect(mock.createdTabs.at(-1)?.url).toContain("library/library.html");
+		expect(mock.createdTabs.at(-1)?.url).toBe(
+			`chrome-extension://${EXT_ID}/library/library.html?mode=browser&item=K1`,
+		);
 	});
 });
 

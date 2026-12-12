@@ -632,6 +632,40 @@ describe("popup in-library banner", () => {
     expect(sentOf("zinc:revealItem")).toEqual([
       { type: "zinc:revealItem", itemKey: "K1", attachmentKey: "ATT1" },
     ]);
+
+    expect(hidden("open-in-web-btn")).toBe(false);
+    nodes["open-in-web-btn"]!.click();
+    await settle("zinc:openLibrary");
+    expect(sentOf("zinc:openLibrary")).toEqual([
+      { type: "zinc:openLibrary", itemKey: "K1" },
+    ]);
+  });
+
+  test("clicking Open in Web sends zinc:openLibrary with existing itemKey and surfaces errors", async () => {
+    const { nodes, hidden, sentOf, settle } = await mountPopup(
+      {
+        id: 7,
+        url: "https://journal.example/paper",
+        title: "Paper",
+        existingItem: {
+          key: "ABCD1234",
+          title: "Paper",
+          itemType: "journalArticle",
+          collections: [],
+        },
+      },
+      { "zinc:openLibrary": { ok: false, error: "Tabs API is unavailable" } },
+    );
+    expect(hidden("existing-banner")).toBe(false);
+    expect(hidden("open-in-web-btn")).toBe(false);
+
+    nodes["open-in-web-btn"]!.click();
+    await settle("zinc:openLibrary");
+    expect(sentOf("zinc:openLibrary")).toEqual([
+      { type: "zinc:openLibrary", itemKey: "ABCD1234" },
+    ]);
+    expect(nodes["save-feedback"]!.className).toBe("feedback feedback-error");
+    expect(nodes["save-feedback"]!.textContent).toBe("Tabs API is unavailable");
   });
 
   test("a page not in the library hides the banner and keeps the plain save label", async () => {
@@ -698,10 +732,12 @@ describe("popup.html in-library banner markup and styles", () => {
       "open-pdf-btn",
       "attach-pdf-btn",
       "reveal-item-btn",
+      "open-in-web-btn",
     ]) {
       expect(html).toContain(`id="${id}"`);
     }
     expect(html).toMatch(/id="reveal-item-btn"[^>]*>Open in Zinc</);
+    expect(html).toMatch(/id="open-in-web-btn"[^>]*>Open in Web</);
   });
 
   test("the MV3 CSP allows no inline styles or handlers, and the banner has light and dark styling", () => {

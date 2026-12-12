@@ -1315,30 +1315,104 @@ async function handleSaveBatchItems(opts: {
 	return { ok: true, saved, duplicates, failed, pdfsAttached, results };
 }
 
-async function handleOpenLibrary(): Promise<{ ok: true; tabId?: number } | { ok: false; error: string }> {
+function libraryUrlWithItemHash(
+	currentUrl: string | undefined,
+	baseLibraryUrl: string,
+	expectedBrowserMode: boolean,
+	itemKey: string,
+): string {
+	const hash = `#item=${encodeURIComponent(itemKey)}`;
+	if (currentUrl) {
+		try {
+			const parsed = new URL(currentUrl);
+			parsed.hash = hash;
+			return parsed.toString();
+		} catch {
+			const withoutHash = currentUrl.split("#")[0] ?? currentUrl;
+			return `${withoutHash}${hash}`;
+		}
+	}
+	const fallbackBase = expectedBrowserMode ? `${baseLibraryUrl}?mode=browser` : baseLibraryUrl;
+	return `${fallbackBase}${hash}`;
+}
+
+async function handleOpenLibrary(
+	itemKey?: string,
+): Promise<{ ok: true; tabId?: number } | { ok: false; error: string }> {
 	const runtime = globalThis.chrome?.runtime;
 	const tabs = globalThis.chrome?.tabs;
 	if (!runtime || !tabs) {
 		return { ok: false, error: "Tabs API is unavailable" };
 	}
 
+	const trimmedKey =
+		typeof itemKey === "string" && itemKey.trim().length > 0 ? itemKey.trim() : undefined;
 	const settings = await loadSettings();
 	const baseLibraryUrl = runtime.getURL(LIBRARY_PAGE_PATH);
-	const libraryUrl =
-		settings.mode === "browser" ? `${baseLibraryUrl}?mode=browser` : baseLibraryUrl;
+	const expectedBrowserMode = settings.mode === "browser";
+	const params = new URLSearchParams();
+	if (expectedBrowserMode) {
+		params.set("mode", "browser");
+	}
+	if (trimmedKey) {
+		params.set("item", trimmedKey);
+	}
+	const targetUrl = params.toString() ? `${baseLibraryUrl}?${params.toString()}` : baseLibraryUrl;
+
 	const existing = await tabs.query({ url: `${baseLibraryUrl}*` });
 	const first = existing[0];
 	if (first?.id !== undefined) {
-		const updateProps =
-			first.url && first.url !== libraryUrl ? { active: true, url: libraryUrl } : { active: true };
-		await tabs.update(first.id, updateProps);
+		let modeMismatch = false;
+		if (first.url) {
+			try {
+				const parsed = new URL(first.url);
+				modeMismatch = (parsed.searchParams.get("mode") === "browser") !== expectedBrowserMode;
+			} catch {
+				modeMismatch = first.url !== targetUrl;
+			}
+		}
+
+		if (modeMismatch) {
+			await tabs.update(first.id, { active: true, url: targetUrl });
+			if (first.windowId !== undefined) {
+				await globalThis.chrome?.windows?.update(first.windowId, { focused: true });
+			}
+			return { ok: true, tabId: first.id };
+		}
+
+		await tabs.update(first.id, { active: true });
 		if (first.windowId !== undefined) {
 			await globalThis.chrome?.windows?.update(first.windowId, { focused: true });
 		}
+
+		if (trimmedKey) {
+			let delivered = false;
+			if (typeof tabs.sendMessage === "function") {
+				try {
+					const reply = (await tabs.sendMessage(first.id, {
+						type: "zinc:revealInWeb",
+						itemKey: trimmedKey,
+					})) as { ok?: boolean } | undefined;
+					delivered = reply?.ok !== false;
+				} catch {
+					delivered = false;
+				}
+			}
+			if (!delivered) {
+				const hashUrl = libraryUrlWithItemHash(
+					first.url,
+					baseLibraryUrl,
+					expectedBrowserMode,
+					trimmedKey,
+				);
+				await tabs.update(first.id, { url: hashUrl, active: true });
+			}
+		}
+
 		return { ok: true, tabId: first.id };
 	}
 
-	const created = await tabs.create({ url: libraryUrl, active: true });
+	const created = await tabs.create({ url: targetUrl, active: true });
 	return { ok: true, tabId: created.id };
 }
 
@@ -1383,7 +1457,7 @@ async function handleRevealItem(
 	const revealed = await transport.revealItem(settings, itemKey, attachmentKey);
 	if (!revealed.ok) return revealed;
 	if (revealed.openLibrary) {
-		const library = await handleOpenLibrary();
+		const library = await handleOpenLibrary(itemKey);
 		if (!library.ok) return library;
 	}
 	return { ok: true };
@@ -1837,7 +1911,8 @@ export function installBackgroundListeners(): void {
 				return true;
 			}
 			case "zinc:openLibrary": {
-				handleOpenLibrary().then(
+				const itemKey = typeof msg.itemKey === "string" ? msg.itemKey : undefined;
+				handleOpenLibrary(itemKey).then(
 					(res) => sendResponse(res),
 					(err) =>
 						sendResponse({
