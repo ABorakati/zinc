@@ -1,0 +1,1890 @@
+//! Lazy PDF page-1 thumbnail rasterizer and website favicon / publisher plate engine
+//! for the Folio Split card view.
+//!
+//! * PDF items resolve to [`CardTile::Pdf`] and lazily rasterize page 1 at 2× HiDPI
+//!   resolution on a bounded background pool (`MAX_IN_FLIGHT = 2`, LIFO queue prioritizing
+//!   currently visible cards) with a best-effort PNG disk cache and bounded in-memory LRU.
+//! * Non-PDF items with a webpage URL or DOI resolve to [`CardTile::Site`] in
+//!   [`CardTileMode::PdfOrSite`] mode, showing a crisp curated publisher monogram plate
+//!   immediately and optionally upgrading to a fetched site favicon when enabled.
+//! * On `wasm32`, background rasterization and network favicon fetches are clean no-ops so
+//!   the card view renders crisp document placeholders and publisher plates everywhere.
+
+use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::{HashSet, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, UNIX_EPOCH};
+
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Entity, FontWeight, ImageSource, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, RenderImage, StatefulInteractiveElement, Styled, Window,
+    div, img, px, rgb,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{AsyncApp, WeakEntity};
+#[cfg(not(target_arch = "wasm32"))]
+use image::{Frame, ImageFormat, RgbaImage};
+#[cfg(not(target_arch = "wasm32"))]
+use smallvec::smallvec;
+use zn_ui_state::{AppState, CardTileMode, ItemSummary};
+use zn_ui_theme::{ThemeTokens, with_alpha};
+
+use crate::ItemsPaneView;
+use crate::groups::field_str;
+
+/// Maximum number of rasterized PDF page-1 thumbnails kept in memory.
+const MAX_PDF_THUMBS: usize = 96;
+/// Maximum number of decoded site favicons kept in memory.
+const MAX_FAVICONS: usize = 128;
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_IN_FLIGHT: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PENDING_QUEUE: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_FAILED_KEYS: usize = 512;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_FAVICON_BYTES: u64 = 128 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const FAVICON_TIMEOUT_SECS: u64 = 3;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CACHED_IMAGE_DIM: u32 = 1024;
+
+/// Standard 8-byte PNG file signature.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Curated fallback palette for unknown hosts (high contrast with white monogram text).
+const FALLBACK_ACCENTS: [u32; 10] = [
+    0x2B5FA8, // quiet paper blue
+    0x167A72, // deep teal
+    0x6B46C1, // scholar violet
+    0xB83254, // muted rose
+    0xB76A12, // warm ochre
+    0x2E6F40, // forest pine
+    0x4A5568, // slate ink
+    0x8C2D46, // burgundy
+    0x1D6F96, // cerulean
+    0x5B4B8A, // dusty indigo
+];
+
+/// Resolved visual tile for the left/right Folio Split card thumbnail slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CardTile {
+    Pdf {
+        att_key: String,
+        title: String,
+    },
+    Site {
+        url: String,
+        host: String,
+        short_label: String,
+        monogram: String,
+        accent_rgb: u32,
+    },
+}
+
+/// Resolve which visual tile (PDF page thumbnail, website/publisher plate, or none)
+/// should be shown for `item` under `mode`.
+pub(crate) fn resolve_card_tile(
+    item: &ItemSummary,
+    mode: CardTileMode,
+    webpage: Option<&str>,
+) -> Option<CardTile> {
+    if matches!(mode, CardTileMode::Off) {
+        return None;
+    }
+
+    if let Some(pdf_tile) = resolve_pdf_tile(item) {
+        return Some(pdf_tile);
+    }
+
+    if matches!(mode, CardTileMode::PdfOnly) {
+        return None;
+    }
+
+    let (url, host) = resolve_site_url_and_host(item, webpage)?;
+    let (short_label, monogram, accent_rgb) = publisher_plate_for_host(&host);
+    Some(CardTile::Site {
+        url,
+        host,
+        short_label,
+        monogram,
+        accent_rgb,
+    })
+}
+
+fn card_tile_title(item: &ItemSummary) -> String {
+    let trimmed = item.title.trim();
+    if trimmed.is_empty() {
+        "(untitled)".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_pdf_content_type(ct: &str) -> bool {
+    ct.to_ascii_lowercase().contains("pdf")
+}
+
+fn ends_with_pdf(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().ends_with(".pdf")
+}
+
+fn resolve_pdf_tile(item: &ItemSummary) -> Option<CardTile> {
+    if let Some(ref pa) = item.primary_attachment
+        && is_pdf_content_type(&pa.content_type)
+    {
+        return Some(CardTile::Pdf {
+            att_key: pa.key.clone(),
+            title: card_tile_title(item),
+        });
+    }
+
+    // Standalone top-level PDF attachment items carry attachment metadata in `fields`.
+    if item.item_type == "attachment" {
+        let is_linked_url =
+            field_str(item, "linkMode").is_some_and(|m| m.eq_ignore_ascii_case("linked_url"));
+        if !is_linked_url {
+            let ct_pdf = field_str(item, "contentType").is_some_and(|ct| is_pdf_content_type(&ct));
+            let fn_pdf = field_str(item, "filename").is_some_and(|f| ends_with_pdf(&f));
+            let title_pdf = ends_with_pdf(&item.title);
+            if ct_pdf || fn_pdf || title_pdf {
+                return Some(CardTile::Pdf {
+                    att_key: item.key.clone(),
+                    title: card_tile_title(item),
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_site_url_and_host(
+    item: &ItemSummary,
+    webpage: Option<&str>,
+) -> Option<(String, String)> {
+    if let Some(raw) = webpage.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(host) = extract_host(raw)
+    {
+        let resolved_host = if is_doi_resolver_host(&host) {
+            extract_doi_from_url(raw)
+                .or_else(|| normalized_doi(item))
+                .as_deref()
+                .and_then(infer_publisher_host_from_doi)
+                .map(str::to_owned)
+                .unwrap_or(host)
+        } else {
+            host
+        };
+        let url = normalize_openable_url(raw);
+        return Some((url, resolved_host));
+    }
+
+    if let Some(raw_url) = field_str(item, "url")
+        && let Some(host) = extract_host(&raw_url)
+    {
+        let resolved_host = if is_doi_resolver_host(&host) {
+            extract_doi_from_url(&raw_url)
+                .or_else(|| normalized_doi(item))
+                .as_deref()
+                .and_then(infer_publisher_host_from_doi)
+                .map(str::to_owned)
+                .unwrap_or(host)
+        } else {
+            host
+        };
+        let url = normalize_openable_url(&raw_url);
+        return Some((url, resolved_host));
+    }
+
+    if let Some(doi) = normalized_doi(item) {
+        let host = infer_publisher_host_from_doi(&doi)
+            .unwrap_or("doi.org")
+            .to_owned();
+        return Some((format!("https://doi.org/{doi}"), host));
+    }
+
+    None
+}
+
+fn normalize_openable_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        trimmed.to_owned()
+    } else if let Some(rest) = trimmed.strip_prefix("//") {
+        format!("https://{rest}")
+    } else {
+        format!("https://{trimmed}")
+    }
+}
+
+fn is_doi_resolver_host(host: &str) -> bool {
+    matches!(host, "doi.org" | "dx.doi.org" | "www.doi.org")
+}
+
+/// Extract a lowercase ASCII hostname without scheme, userinfo, port, path, or trailing dot.
+fn extract_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let after_scheme = if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        &trimmed[idx + 3..]
+    } else if let Some(rest) = trimmed.strip_prefix("//") {
+        rest
+    } else if let Some((before_colon, _)) = trimmed.split_once(':')
+        && !before_colon.is_empty()
+        && before_colon.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        // Reject non-HTTP schemes like `mailto:...`, `javascript:...`, `file:...`.
+        return None;
+    } else {
+        trimmed
+    };
+
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty() {
+        return None;
+    }
+
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host_raw = if host_port.starts_with('[') {
+        // Bracketed IPv6 literal — not a domain plate we can label or fetch.
+        return None;
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || !host.contains('.')
+        || host.starts_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some(host)
+}
+
+fn clean_doi_str(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    for prefix in [
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+        "doi:",
+        "DOI:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    if s.starts_with("10.") && !s.contains(char::is_whitespace) && s.contains('/') {
+        Some(s.to_owned())
+    } else {
+        None
+    }
+}
+
+fn normalized_doi(item: &ItemSummary) -> Option<String> {
+    let raw = field_str(item, "DOI")?;
+    clean_doi_str(&raw)
+}
+
+fn extract_doi_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let (_, path) = after_scheme.split_once('/')?;
+    let path_clean = path.split(['?', '#']).next().unwrap_or(path);
+    clean_doi_str(path_clean)
+}
+
+fn infer_publisher_host_from_doi(doi: &str) -> Option<&'static str> {
+    let prefix = doi.split('/').next().unwrap_or("").trim();
+    match prefix {
+        "10.1002" | "10.1111" => Some("onlinelibrary.wiley.com"),
+        "10.1016" => Some("sciencedirect.com"),
+        "10.1038" => Some("nature.com"),
+        "10.1007" => Some("link.springer.com"),
+        "10.1056" => Some("nejm.org"),
+        "10.1126" => Some("science.org"),
+        "10.1136" => Some("bmj.com"),
+        "10.1001" => Some("jamanetwork.com"),
+        "10.48550" => Some("arxiv.org"),
+        "10.1101" => Some("biorxiv.org"),
+        "10.1093" => Some("academic.oup.com"),
+        "10.1017" => Some("cambridge.org"),
+        "10.1371" => Some("journals.plos.org"),
+        "10.3389" => Some("frontiersin.org"),
+        "10.1145" => Some("dl.acm.org"),
+        "10.1109" => Some("ieeexplore.ieee.org"),
+        "10.1073" => Some("pnas.org"),
+        "10.1097" => Some("journals.lww.com"),
+        _ => None,
+    }
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn publisher_plate_for_host(host: &str) -> (String, String, u32) {
+    const CURATED: &[(&str, &str, &str, u32)] = &[
+        ("pubmed.ncbi.nlm.nih.gov", "pubmed", "PM", 0x20558A),
+        ("pmc.ncbi.nlm.nih.gov", "pmc", "PM", 0x20558A),
+        ("ncbi.nlm.nih.gov", "ncbi", "PM", 0x20558A),
+        ("wiley.com", "wiley", "W", 0x004B87),
+        ("thelancet.com", "lancet", "L", 0x005689),
+        ("sciencedirect.com", "elsevier", "E", 0xE9711C),
+        ("elsevier.com", "elsevier", "E", 0xE9711C),
+        ("nature.com", "nature", "N", 0xC8102E),
+        ("springer.com", "springer", "S", 0x0176C3),
+        ("springeropen.com", "springer", "S", 0x0176C3),
+        ("nejm.org", "nejm", "NE", 0x8C1D40),
+        ("science.org", "science", "S", 0xB31B1B),
+        ("sciencemag.org", "science", "S", 0xB31B1B),
+        ("bmj.com", "bmj", "BM", 0x2A6EBB),
+        ("jamanetwork.com", "jama", "JA", 0x004A7F),
+        ("arxiv.org", "arxiv", "aX", 0xB31B1B),
+        ("biorxiv.org", "biorxiv", "bR", 0xB52B27),
+        ("medrxiv.org", "medrxiv", "mR", 0x1A6FA8),
+        ("oup.com", "oxford", "OX", 0x002147),
+        ("cambridge.org", "cambridge", "C", 0x00539B),
+        ("plos.org", "plos", "PL", 0x6F2C91),
+        ("frontiersin.org", "frontiers", "F", 0x007A87),
+        ("acm.org", "acm", "AC", 0x0085CA),
+        ("ieee.org", "ieee", "IE", 0x00629B),
+        ("pnas.org", "pnas", "PN", 0x1E4E79),
+        ("lww.com", "lww", "LW", 0x0072CE),
+        ("cell.com", "cell", "Ce", 0x006699),
+        ("tandfonline.com", "t&f", "TF", 0x1A5276),
+        ("sagepub.com", "sage", "SG", 0x2E7D32),
+        ("mdpi.com", "mdpi", "MD", 0x2C3E50),
+        ("cochranelibrary.com", "cochrane", "CL", 0x5B2C82),
+        ("github.com", "github", "GH", 0x24292F),
+        ("wikipedia.org", "wiki", "W", 0x4A5568),
+        ("doi.org", "doi", "DI", 0x4A5D73),
+    ];
+
+    for &(domain, label, monogram, color) in CURATED {
+        if host_matches_domain(host, domain) {
+            return (label.to_owned(), monogram.to_owned(), color);
+        }
+    }
+
+    let short_label = generic_short_label(host);
+    let monogram = generic_monogram(&short_label);
+    let accent = deterministic_accent_rgb(host);
+    (short_label, monogram, accent)
+}
+
+fn generic_short_label(host: &str) -> String {
+    let trimmed = host.strip_prefix("www.").unwrap_or(host);
+    let parts: Vec<&str> = trimmed.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 3 {
+        let last = parts[parts.len() - 1];
+        let second_last = parts[parts.len() - 2];
+        let is_compound_tld = last.len() == 2
+            && matches!(
+                second_last,
+                "co" | "ac" | "org" | "gov" | "edu" | "com" | "net" | "nhs"
+            );
+        if is_compound_tld {
+            return parts[parts.len() - 3].to_owned();
+        }
+    }
+    if parts.len() >= 2 {
+        parts[parts.len() - 2].to_owned()
+    } else {
+        parts.first().copied().unwrap_or("web").to_owned()
+    }
+}
+
+fn generic_monogram(short_label: &str) -> String {
+    let segments: Vec<&str> = short_label
+        .split(['-', '_'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.len() >= 2 {
+        let mut out = String::with_capacity(2);
+        for seg in segments.iter().take(2) {
+            if let Some(ch) = seg.chars().find(|c| c.is_ascii_alphanumeric()) {
+                out.push(ch.to_ascii_uppercase());
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let out: String = short_label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(2)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if out.is_empty() { "W".to_owned() } else { out }
+}
+
+fn deterministic_accent_rgb(host: &str) -> u32 {
+    let mut hash: u32 = 0x811C_9DC5;
+    for b in host.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    FALLBACK_ACCENTS[(hash as usize) % FALLBACK_ACCENTS.len()]
+}
+
+/// Quantize a CSS tile width into a 2× HiDPI pixel bucket (`[64, 160]`).
+fn quantize_thumb_w(tile_w: f32) -> u32 {
+    if !tile_w.is_finite() {
+        return 96;
+    }
+    (tile_w * 2.0).round().clamp(64.0, 160.0) as u32
+}
+
+/// Bounded in-memory LRU map using a monotonic access tick.
+struct LruMap<K, V> {
+    capacity: usize,
+    tick: u64,
+    entries: HashMap<K, (u64, V)>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.saturating_add(1);
+        self.tick
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn contains_key(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let t = self.next_tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.0 = t;
+        Some(&entry.1)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        let t = self.next_tick();
+        self.entries.insert(key, (t, value));
+        while self.entries.len() > self.capacity {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (entry_tick, _))| *entry_tick)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(evict_key) => {
+                    self.entries.remove(&evict_key);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.tick = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+type PdfThumbKey = (String, u32);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+struct PdfThumbJob {
+    key: PdfThumbKey,
+    path: String,
+    db_path: String,
+    tile_h: f32,
+}
+
+struct CardThumbsInner {
+    pdf_cache: LruMap<PdfThumbKey, Arc<RenderImage>>,
+    favicon_cache: LruMap<String, Arc<RenderImage>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    generation: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pdf_failed: HashSet<PdfThumbKey>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pdf_active: HashSet<PdfThumbKey>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_pdf: VecDeque<PdfThumbJob>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pdf_in_flight: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    favicon_failed: HashSet<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    favicon_active: HashSet<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_favicons: VecDeque<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    favicon_in_flight: usize,
+}
+
+impl CardThumbsInner {
+    fn new() -> Self {
+        Self {
+            pdf_cache: LruMap::new(MAX_PDF_THUMBS),
+            favicon_cache: LruMap::new(MAX_FAVICONS),
+            #[cfg(not(target_arch = "wasm32"))]
+            generation: 1,
+            #[cfg(not(target_arch = "wasm32"))]
+            pdf_failed: HashSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pdf_active: HashSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_pdf: VecDeque::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pdf_in_flight: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            favicon_failed: HashSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            favicon_active: HashSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_favicons: VecDeque::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            favicon_in_flight: 0,
+        }
+    }
+}
+
+/// Lazy cache and bounded background scheduler for card PDF thumbnails and site favicons.
+pub(crate) struct CardThumbs {
+    inner: Arc<Mutex<CardThumbsInner>>,
+}
+
+impl Default for CardThumbs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CardThumbs {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(CardThumbsInner::new())),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.pdf_cache.clear();
+            guard.favicon_cache.clear();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.pdf_failed.clear();
+                guard.pdf_active.clear();
+                guard.pending_pdf.clear();
+                guard.favicon_failed.clear();
+                guard.favicon_active.clear();
+                guard.pending_favicons.clear();
+            }
+        }
+    }
+
+    pub(crate) fn request_pdf_thumb(
+        &mut self,
+        att_key: &str,
+        tile_w: f32,
+        tile_h: f32,
+        state: &Entity<AppState>,
+        cx: &mut Context<ItemsPaneView>,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (att_key, tile_w, tile_h, state, cx);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let w_px = quantize_thumb_w(tile_w);
+            let cache_key = (att_key.to_owned(), w_px);
+
+            if let Ok(guard) = self.inner.lock()
+                && (guard.pdf_cache.contains_key(&cache_key)
+                    || guard.pdf_failed.contains(&cache_key)
+                    || guard.pdf_active.contains(&cache_key))
+            {
+                return;
+            }
+
+            let (path, db_path, is_demo) = {
+                let st = state.read(cx);
+                let (path, _url) = st.resolve_attachment_path_and_url(att_key);
+                (path, st.db_path.clone(), st.is_demo)
+            };
+
+            let Some(path) = path else {
+                if is_demo {
+                    log::debug!("card_thumbs: demo item attachment {att_key} has no local file");
+                }
+                if let Ok(mut guard) = self.inner.lock() {
+                    record_failed(&mut guard.pdf_failed, cache_key);
+                }
+                return;
+            };
+
+            let should_spawn = {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return;
+                };
+                if guard.pdf_cache.contains_key(&cache_key)
+                    || guard.pdf_failed.contains(&cache_key)
+                    || guard.pdf_active.contains(&cache_key)
+                {
+                    return;
+                }
+                // Move duplicate queued requests to the back so LIFO pops visible cards first.
+                if let Some(pos) = guard.pending_pdf.iter().position(|j| j.key == cache_key) {
+                    guard.pending_pdf.remove(pos);
+                }
+                while guard.pending_pdf.len() >= MAX_PENDING_QUEUE {
+                    guard.pending_pdf.pop_front();
+                }
+                guard.pending_pdf.push_back(PdfThumbJob {
+                    key: cache_key,
+                    path,
+                    db_path,
+                    tile_h,
+                });
+                if guard.pdf_in_flight < MAX_IN_FLIGHT {
+                    guard.pdf_in_flight += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if should_spawn {
+                let inner = Arc::clone(&self.inner);
+                cx.spawn(
+                    async move |this: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
+                        loop {
+                            let Some((epoch, job)) = pop_next_pdf_job(&inner) else {
+                                break;
+                            };
+                            let key = job.key.clone();
+                            let rendered = cx
+                                .background_executor()
+                                .spawn(async move { load_or_rasterize_pdf_thumb(&job) })
+                                .await;
+                            finish_pdf_job(&inner, epoch, key, rendered);
+                            if this.update(cx, |_view, cx| cx.notify()).is_err() {
+                                release_pdf_worker(&inner);
+                                break;
+                            }
+                        }
+                    },
+                )
+                .detach();
+            }
+        }
+    }
+
+    pub(crate) fn request_site_favicon(
+        &mut self,
+        host: &str,
+        fetch_enabled: bool,
+        cx: &mut Context<ItemsPaneView>,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (host, fetch_enabled, cx);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !fetch_enabled {
+                return;
+            }
+            let host_norm = host.trim().to_ascii_lowercase();
+            if !is_fetchable_host(&host_norm) {
+                return;
+            }
+
+            let should_spawn = {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return;
+                };
+                if guard.favicon_cache.contains_key(&host_norm)
+                    || guard.favicon_failed.contains(&host_norm)
+                    || guard.favicon_active.contains(&host_norm)
+                {
+                    return;
+                }
+                if let Some(pos) = guard.pending_favicons.iter().position(|h| h == &host_norm) {
+                    guard.pending_favicons.remove(pos);
+                }
+                while guard.pending_favicons.len() >= MAX_PENDING_QUEUE {
+                    guard.pending_favicons.pop_front();
+                }
+                guard.pending_favicons.push_back(host_norm);
+                if guard.favicon_in_flight < MAX_IN_FLIGHT {
+                    guard.favicon_in_flight += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if should_spawn {
+                let inner = Arc::clone(&self.inner);
+                cx.spawn(
+                    async move |this: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
+                        loop {
+                            let Some((epoch, host_job)) = pop_next_favicon_job(&inner) else {
+                                break;
+                            };
+                            let key = host_job.clone();
+                            let fetched = cx
+                                .background_executor()
+                                .spawn(async move { load_or_fetch_favicon(&host_job) })
+                                .await;
+                            finish_favicon_job(&inner, epoch, key, fetched);
+                            if this.update(cx, |_view, cx| cx.notify()).is_err() {
+                                release_favicon_worker(&inner);
+                                break;
+                            }
+                        }
+                    },
+                )
+                .detach();
+            }
+        }
+    }
+
+    pub(crate) fn cached_pdf_thumb(&self, att_key: &str, tile_w: f32) -> Option<Arc<RenderImage>> {
+        let key = (att_key.to_owned(), quantize_thumb_w(tile_w));
+        let mut guard = self.inner.lock().ok()?;
+        guard.pdf_cache.get(&key).cloned()
+    }
+
+    pub(crate) fn cached_site_favicon(&self, host: &str) -> Option<Arc<RenderImage>> {
+        let key = host.trim().to_ascii_lowercase();
+        let mut guard = self.inner.lock().ok()?;
+        guard.favicon_cache.get(&key).cloned()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn record_failed<K: Eq + std::hash::Hash>(set: &mut HashSet<K>, key: K) {
+    if set.len() >= MAX_FAILED_KEYS {
+        set.clear();
+    }
+    set.insert(key);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pop_next_pdf_job(inner: &Arc<Mutex<CardThumbsInner>>) -> Option<(u64, PdfThumbJob)> {
+    let mut guard = inner.lock().ok()?;
+    while let Some(job) = guard.pending_pdf.pop_back() {
+        if guard.pdf_cache.contains_key(&job.key)
+            || guard.pdf_failed.contains(&job.key)
+            || guard.pdf_active.contains(&job.key)
+        {
+            continue;
+        }
+        guard.pdf_active.insert(job.key.clone());
+        return Some((guard.generation, job));
+    }
+    guard.pdf_in_flight = guard.pdf_in_flight.saturating_sub(1);
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_pdf_job(
+    inner: &Arc<Mutex<CardThumbsInner>>,
+    epoch: u64,
+    key: PdfThumbKey,
+    result: Option<Arc<RenderImage>>,
+) {
+    if let Ok(mut guard) = inner.lock()
+        && guard.generation == epoch
+    {
+        guard.pdf_active.remove(&key);
+        match result {
+            Some(img) => guard.pdf_cache.insert(key, img),
+            None => record_failed(&mut guard.pdf_failed, key),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn release_pdf_worker(inner: &Arc<Mutex<CardThumbsInner>>) {
+    if let Ok(mut guard) = inner.lock() {
+        guard.pdf_in_flight = guard.pdf_in_flight.saturating_sub(1);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pop_next_favicon_job(inner: &Arc<Mutex<CardThumbsInner>>) -> Option<(u64, String)> {
+    let mut guard = inner.lock().ok()?;
+    while let Some(host) = guard.pending_favicons.pop_back() {
+        if guard.favicon_cache.contains_key(&host)
+            || guard.favicon_failed.contains(&host)
+            || guard.favicon_active.contains(&host)
+        {
+            continue;
+        }
+        guard.favicon_active.insert(host.clone());
+        return Some((guard.generation, host));
+    }
+    guard.favicon_in_flight = guard.favicon_in_flight.saturating_sub(1);
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_favicon_job(
+    inner: &Arc<Mutex<CardThumbsInner>>,
+    epoch: u64,
+    host: String,
+    result: Option<Arc<RenderImage>>,
+) {
+    if let Ok(mut guard) = inner.lock()
+        && guard.generation == epoch
+    {
+        guard.favicon_active.remove(&host);
+        match result {
+            Some(img) => guard.favicon_cache.insert(host, img),
+            None => record_failed(&mut guard.favicon_failed, host),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn release_favicon_worker(inner: &Arc<Mutex<CardThumbsInner>>) {
+    if let Ok(mut guard) = inner.lock() {
+        guard.favicon_in_flight = guard.favicon_in_flight.saturating_sub(1);
+    }
+}
+
+/// Extract an embedded PNG payload from a Windows `.ico` container without needing
+/// the `ico` feature on the `image` crate. Prefers entries closest to 64×64 px.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn extract_ico_png(ico: &[u8]) -> Option<&[u8]> {
+    // ICONDIR header is 6 bytes: reserved (u16=0), type (u16=1), count (u16>=1).
+    if ico.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let ico_type = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+    if reserved != 0 || ico_type != 1 || count == 0 {
+        return None;
+    }
+
+    let dir_end = 6usize.checked_add(count.checked_mul(16)?)?;
+    if dir_end > ico.len() {
+        return None;
+    }
+
+    let mut best: Option<(u32, &[u8])> = None;
+    for idx in 0..count {
+        let off = 6 + idx * 16;
+        let width_px = if ico[off] == 0 {
+            256u32
+        } else {
+            u32::from(ico[off])
+        };
+        let size =
+            u32::from_le_bytes([ico[off + 8], ico[off + 9], ico[off + 10], ico[off + 11]]) as usize;
+        let img_offset =
+            u32::from_le_bytes([ico[off + 12], ico[off + 13], ico[off + 14], ico[off + 15]])
+                as usize;
+
+        if size < PNG_MAGIC.len() {
+            continue;
+        }
+        let Some(img_end) = img_offset.checked_add(size) else {
+            continue;
+        };
+        if img_end > ico.len() {
+            continue;
+        }
+        let payload = &ico[img_offset..img_end];
+        if !payload.starts_with(PNG_MAGIC) {
+            continue;
+        }
+
+        let score = width_px.abs_diff(64);
+        let replace = match best {
+            None => true,
+            Some((best_score, _)) => score < best_score,
+        };
+        if replace {
+            best = Some((score, payload));
+        }
+    }
+
+    best.map(|(_, payload)| payload)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_fetchable_host(host: &str) -> bool {
+    if host.is_empty()
+        || !host.contains('.')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || host == "localhost"
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".localhost")
+    {
+        return false;
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sanitize_cache_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(80));
+    for ch in raw.chars().take(80) {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        "item".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cache_root_dir(db_path: Option<&str>) -> PathBuf {
+    if let Some(raw) = db_path {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && trimmed != ":memory:"
+            && let Some(parent) = Path::new(trimmed).parent()
+            && !parent.as_os_str().is_empty()
+            && parent.exists()
+        {
+            return parent.join("cache");
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("zinc");
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.trim().is_empty()
+    {
+        return PathBuf::from(local).join("zinc");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".cache").join("zinc");
+    }
+    std::env::temp_dir().join("zinc-cache")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pdf_thumb_cache_path(db_path: &str, att_key: &str, mtime_secs: u64, w_px: u32) -> PathBuf {
+    let safe_key = sanitize_cache_token(att_key);
+    cache_root_dir(Some(db_path))
+        .join("zinc-card-thumbs-v1")
+        .join(format!("{safe_key}-{mtime_secs}-{w_px}.png"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn favicon_cache_path(host: &str) -> PathBuf {
+    let safe_host = sanitize_cache_token(host);
+    cache_root_dir(None)
+        .join("site-favicons-v1")
+        .join(format!("{safe_host}.png"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_png_to_render_image(png_bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let decoded = image::load_from_memory_with_format(png_bytes, ImageFormat::Png).ok()?;
+    let mut data = decoded.into_rgba8();
+    if data.width() == 0
+        || data.height() == 0
+        || data.width() > MAX_CACHED_IMAGE_DIM
+        || data.height() > MAX_CACHED_IMAGE_DIM
+    {
+        return None;
+    }
+    for pixel in data.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(data)])))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_bytes_atomic(path: &Path, bytes: &[u8]) {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        log::debug!(
+            "card_thumbs: failed to create cache dir {}: {err}",
+            parent.display()
+        );
+        return;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("tmp.{seq}.png"));
+    if let Err(err) = std::fs::write(&tmp_path, bytes) {
+        log::debug!(
+            "card_thumbs: failed to write cache file {}: {err}",
+            tmp_path.display()
+        );
+        return;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        log::debug!(
+            "card_thumbs: cache rename skipped ({}): {err}",
+            path.display()
+        );
+        if let Err(rm_err) = std::fs::remove_file(&tmp_path) {
+            log::debug!(
+                "card_thumbs: failed to clean temp file {}: {rm_err}",
+                tmp_path.display()
+            );
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_render_image_png(image: &RenderImage, path: &Path) {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let Some(bgra) = image.as_bytes(0) else {
+        return;
+    };
+    let size = image.size(0);
+    let (Ok(w), Ok(h)) = (u32::try_from(size.width.0), u32::try_from(size.height.0)) else {
+        return;
+    };
+    if w == 0 || h == 0 {
+        return;
+    }
+    let mut rgba = bgra.to_vec();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let Some(rgba_img) = RgbaImage::from_raw(w, h, rgba) else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        log::debug!(
+            "card_thumbs: failed to create cache dir {}: {err}",
+            parent.display()
+        );
+        return;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("tmp.{seq}.png"));
+    if let Err(err) = rgba_img.save_with_format(&tmp_path, ImageFormat::Png) {
+        log::debug!(
+            "card_thumbs: failed to save PNG {}: {err}",
+            tmp_path.display()
+        );
+        return;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        log::debug!(
+            "card_thumbs: cache rename skipped ({}): {err}",
+            path.display()
+        );
+        if let Err(rm_err) = std::fs::remove_file(&tmp_path) {
+            log::debug!(
+                "card_thumbs: failed to clean temp file {}: {rm_err}",
+                tmp_path.display()
+            );
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn rasterize_pdf_page_zero(
+    bytes: &Arc<Vec<u8>>,
+    w_px: u32,
+    tile_h: f32,
+) -> Option<Arc<RenderImage>> {
+    let sizes = zn_ui_reader::pdf_engine::pdf_page_sizes(bytes)?;
+    let (pt_w, pt_h) = sizes.first().copied()?;
+    let target_h = if tile_h.is_finite() && tile_h > 1.0 {
+        (tile_h * 2.0).clamp(64.0, 240.0)
+    } else {
+        (w_px as f32) * 1.35
+    };
+    let min_scale = (w_px as f32 / pt_w.max(1.0)).max(target_h / pt_h.max(1.0));
+    let max_side_scale = 512.0 / pt_w.max(pt_h).max(1.0);
+    let scale = min_scale.min(max_side_scale).clamp(0.05, 4.0);
+
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        zn_ui_reader::pdf_engine::rasterize_page(
+            bytes,
+            0,
+            scale,
+            0,
+            zn_ui_reader::PageAppearance::Normal,
+        )
+    }))
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_or_rasterize_pdf_thumb(job: &PdfThumbJob) -> Option<Arc<RenderImage>> {
+    let (att_key, w_px) = &job.key;
+    if let Ok(meta) = std::fs::metadata(&job.path)
+        && meta.is_file()
+    {
+        let file_len = meta.len();
+        if file_len == 0 || file_len > MAX_PDF_BYTES {
+            return None;
+        }
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let cache_path = pdf_thumb_cache_path(&job.db_path, att_key, mtime_secs, *w_px);
+        if let Ok(cached_png) = std::fs::read(&cache_path)
+            && let Some(img) = decode_png_to_render_image(&cached_png)
+        {
+            return Some(img);
+        }
+
+        let raw = std::fs::read(&job.path).ok()?;
+        let bytes = Arc::new(raw);
+        let rendered = rasterize_pdf_page_zero(&bytes, *w_px, job.tile_h)?;
+        save_render_image_png(&rendered, &cache_path);
+        return Some(rendered);
+    }
+
+    if let Some(raw) = zn_ui_reader::pdf_engine::lookup_memory_pdf(&job.path) {
+        let bytes = Arc::new(raw);
+        return rasterize_pdf_page_zero(&bytes, *w_px, job.tile_h);
+    }
+
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_or_fetch_favicon(host: &str) -> Option<Arc<RenderImage>> {
+    let cache_path = favicon_cache_path(host);
+    if let Ok(cached_png) = std::fs::read(&cache_path)
+        && let Some(img) = decode_png_to_render_image(&cached_png)
+    {
+        return Some(img);
+    }
+
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(FAVICON_TIMEOUT_SECS)))
+        .user_agent("Zinc/0.1")
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+
+    let candidates = [
+        format!("https://{host}/apple-touch-icon.png"),
+        format!("https://{host}/favicon.png"),
+        format!("https://{host}/favicon.ico"),
+    ];
+
+    for url in candidates {
+        let Ok(resp) = agent.get(&url).call() else {
+            continue;
+        };
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            continue;
+        }
+        let Ok(body) = resp
+            .into_body()
+            .with_config()
+            .limit(MAX_FAVICON_BYTES)
+            .read_to_vec()
+        else {
+            continue;
+        };
+        let png_slice = if body.starts_with(PNG_MAGIC) {
+            body.as_slice()
+        } else if let Some(embedded) = extract_ico_png(&body) {
+            embedded
+        } else {
+            continue;
+        };
+        if let Some(img) = decode_png_to_render_image(png_slice) {
+            save_bytes_atomic(&cache_path, png_slice);
+            return Some(img);
+        }
+    }
+
+    None
+}
+
+/// Render a Folio Split card thumbnail tile (PDF page preview or publisher/site plate).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "tile renderer takes tile metadata, geometry, cached images, state, and theme"
+)]
+pub(crate) fn render_card_tile(
+    tile: &CardTile,
+    row_idx: usize,
+    item_key: &str,
+    tile_w: f32,
+    tile_h: f32,
+    pdf_image: Option<Arc<RenderImage>>,
+    site_favicon: Option<Arc<RenderImage>>,
+    state: &Entity<AppState>,
+    theme: &ThemeTokens,
+) -> AnyElement {
+    let hover_border = theme.primary;
+
+    match tile {
+        CardTile::Pdf { att_key, title } => {
+            let state_click = state.clone();
+            let att_key_click = att_key.clone();
+            let title_click = title.clone();
+            let item_key_click = item_key.to_owned();
+
+            let inner = match pdf_image {
+                Some(img_arc) => img(ImageSource::Render(img_arc))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                None => render_pdf_skeleton(tile_w),
+            };
+
+            div()
+                .id(("card-tile-pdf", row_idx))
+                .flex()
+                .flex_none()
+                .flex_col()
+                .w(px(tile_w))
+                .h(px(tile_h))
+                .rounded(px(3.))
+                .overflow_hidden()
+                .cursor_pointer()
+                .bg(rgb(0xFFFFFF))
+                .border_1()
+                .border_color(with_alpha(theme.foreground, 0.16))
+                .shadow(theme.sm_shadow())
+                .hover(move |s| s.border_color(hover_border))
+                .on_click(move |_: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    state_click.update(cx, |st, cx| {
+                        st.open_attachment_tab(&att_key_click, &title_click, &item_key_click, cx);
+                    });
+                })
+                .child(inner)
+                .into_any_element()
+        }
+        CardTile::Site {
+            url,
+            host: _,
+            short_label,
+            monogram,
+            accent_rgb,
+        } => {
+            let url_click = url.clone();
+            let badge = match site_favicon {
+                Some(fav_arc) => div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .p(px(2.))
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(with_alpha(theme.foreground, 0.10))
+                    .child(
+                        img(ImageSource::Render(fav_arc))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                None => {
+                    let mono_size = if monogram.chars().count() <= 1 {
+                        12.0
+                    } else {
+                        10.0
+                    };
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .bg(rgb(*accent_rgb))
+                        .text_size(px(mono_size))
+                        .line_height(px(12.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .child(monogram.clone())
+                }
+            };
+
+            div()
+                .id(("card-tile-site", row_idx))
+                .flex()
+                .flex_none()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .w(px(tile_w))
+                .h(px(tile_h))
+                .px(px(3.))
+                .rounded(px(4.))
+                .overflow_hidden()
+                .cursor_pointer()
+                .bg(theme.muted)
+                .border_1()
+                .border_color(with_alpha(theme.foreground, 0.14))
+                .hover(move |s| s.border_color(hover_border))
+                .on_click(move |_: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    cx.open_url(&url_click);
+                })
+                .child(badge)
+                .child(
+                    div()
+                        .w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_center()
+                        .text_size(px(8.5))
+                        .line_height(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child(short_label.clone()),
+                )
+                .into_any_element()
+        }
+    }
+}
+
+/// Crisp miniature paper document skeleton shown while a PDF thumbnail loads or on wasm32.
+fn render_pdf_skeleton(tile_w: f32) -> AnyElement {
+    let inner_w = (tile_w - 10.0).max(16.0);
+    div()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .size_full()
+        .p(px(5.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(div().w_full().h(px(3.)).rounded(px(1.)).bg(rgb(0xCBD5E1)))
+                .child(
+                    div()
+                        .w(px((inner_w * 0.68).max(10.0)))
+                        .h(px(3.))
+                        .rounded(px(1.))
+                        .bg(rgb(0xCBD5E1)),
+                )
+                .child(div().w_full().h(px(1.)).my(px(1.)).bg(rgb(0xE2E8F0)))
+                .child(div().w_full().h(px(2.)).rounded(px(1.)).bg(rgb(0xE2E8F0)))
+                .child(
+                    div()
+                        .w(px((inner_w * 0.90).max(10.0)))
+                        .h(px(2.))
+                        .rounded(px(1.))
+                        .bg(rgb(0xE2E8F0)),
+                )
+                .child(
+                    div()
+                        .w(px((inner_w * 0.74).max(10.0)))
+                        .h(px(2.))
+                        .rounded(px(1.))
+                        .bg(rgb(0xE2E8F0)),
+                ),
+        )
+        .child(
+            div().flex().justify_center().child(
+                div()
+                    .px(px(4.))
+                    .py(px(1.))
+                    .rounded(px(2.))
+                    .bg(rgb(0xFEF2F2))
+                    .border_1()
+                    .border_color(rgb(0xFECACA))
+                    .text_size(px(7.5))
+                    .line_height(px(9.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xDC2626))
+                    .child("PDF"),
+            ),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Frame as TestFrame, Rgba, RgbaImage as TestRgbaImage};
+    use serde_json::{Map, Value, json};
+    use smallvec::smallvec as test_smallvec;
+
+    fn make_item(
+        item_type: &str,
+        title: &str,
+        primary_att: Option<(&str, &str)>,
+        fields: Option<Map<String, Value>>,
+    ) -> ItemSummary {
+        let primary_attachment = primary_att.map(|(k, ct)| {
+            serde_json::from_value(json!({
+                "key": k,
+                "contentType": ct,
+            }))
+            .expect("valid primary attachment json")
+        });
+        ItemSummary {
+            key: "ITEM1".to_owned(),
+            item_type: item_type.to_owned(),
+            title: title.to_owned(),
+            creators_summary: "Smith".to_owned(),
+            year: Some(2025),
+            publication: None,
+            date_added: "2025-01-01T00:00:00Z".to_owned(),
+            primary_attachment,
+            attachment_count: if primary_att.is_some() { 1 } else { 0 },
+            note_count: 0,
+            fields,
+            creators: None,
+            tags: None,
+        }
+    }
+
+    fn fields_map(entries: &[(&str, &str)]) -> Option<Map<String, Value>> {
+        let mut map = Map::new();
+        for &(k, v) in entries {
+            map.insert(k.to_owned(), Value::String(v.to_owned()));
+        }
+        Some(map)
+    }
+
+    fn make_dummy_render_image(seed: u8) -> Arc<RenderImage> {
+        let rgba = TestRgbaImage::from_pixel(1, 1, Rgba([seed, seed, seed, 255]));
+        Arc::new(RenderImage::new(test_smallvec![TestFrame::new(rgba)]))
+    }
+
+    fn build_ico(entries: &[(u8, u8, &[u8])]) -> Vec<u8> {
+        let count = entries.len() as u16;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        buf.extend_from_slice(&1u16.to_le_bytes()); // type = ICO
+        buf.extend_from_slice(&count.to_le_bytes());
+
+        let mut offset = 6usize + entries.len() * 16;
+        for &(w, h, payload) in entries {
+            buf.push(w);
+            buf.push(h);
+            buf.push(0); // color count
+            buf.push(0); // reserved
+            buf.extend_from_slice(&1u16.to_le_bytes()); // planes
+            buf.extend_from_slice(&32u16.to_le_bytes()); // bit count
+            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(offset as u32).to_le_bytes());
+            offset += payload.len();
+        }
+        for &(_, _, payload) in entries {
+            buf.extend_from_slice(payload);
+        }
+        buf
+    }
+
+    #[test]
+    fn resolve_off_always_returns_none() {
+        let item = make_item(
+            "journalArticle",
+            "Paper With PDF",
+            Some(("ATT1", "application/pdf")),
+            fields_map(&[("DOI", "10.1002/hep.32100")]),
+        );
+        assert_eq!(
+            resolve_card_tile(&item, CardTileMode::Off, Some("https://nature.com/a")),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_pdf_only_requires_pdf() {
+        let pdf_item = make_item(
+            "journalArticle",
+            "Liver Outcomes",
+            Some(("ATT_PDF", "application/pdf")),
+            None,
+        );
+        assert_eq!(
+            resolve_card_tile(&pdf_item, CardTileMode::PdfOnly, Some("https://nature.com")),
+            Some(CardTile::Pdf {
+                att_key: "ATT_PDF".to_owned(),
+                title: "Liver Outcomes".to_owned(),
+            })
+        );
+
+        let web_only = make_item("journalArticle", "No PDF Here", None, None);
+        assert_eq!(
+            resolve_card_tile(
+                &web_only,
+                CardTileMode::PdfOnly,
+                Some("https://onlinelibrary.wiley.com/doi/10.1002/abc")
+            ),
+            None
+        );
+
+        let html_att = make_item(
+            "journalArticle",
+            "Snapshot Only",
+            Some(("ATT_HTML", "text/html")),
+            None,
+        );
+        assert_eq!(
+            resolve_card_tile(&html_att, CardTileMode::PdfOnly, None),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_pdf_or_site_prefers_pdf_over_webpage() {
+        let item = make_item(
+            "journalArticle",
+            "Both PDF And URL",
+            Some(("ATT_PDF", "application/pdf")),
+            fields_map(&[("DOI", "10.1038/s41586-024-00001-1")]),
+        );
+        assert_eq!(
+            resolve_card_tile(
+                &item,
+                CardTileMode::PdfOrSite,
+                Some("https://www.nature.com/articles/s41586-024-00001-1")
+            ),
+            Some(CardTile::Pdf {
+                att_key: "ATT_PDF".to_owned(),
+                title: "Both PDF And URL".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_site_extracts_webpage_hosts_and_curated_plates() {
+        let item = make_item("journalArticle", "Wiley Paper", None, None);
+        let tile = resolve_card_tile(
+            &item,
+            CardTileMode::PdfOrSite,
+            Some("https://onlinelibrary.wiley.com/doi/10.1002/hep.32100"),
+        )
+        .expect("should resolve wiley tile");
+        assert_eq!(
+            tile,
+            CardTile::Site {
+                url: "https://onlinelibrary.wiley.com/doi/10.1002/hep.32100".to_owned(),
+                host: "onlinelibrary.wiley.com".to_owned(),
+                short_label: "wiley".to_owned(),
+                monogram: "W".to_owned(),
+                accent_rgb: 0x004B87,
+            }
+        );
+
+        let pubmed = resolve_card_tile(
+            &item,
+            CardTileMode::PdfOrSite,
+            Some("https://pubmed.ncbi.nlm.nih.gov/38123456/"),
+        )
+        .expect("should resolve pubmed tile");
+        assert!(matches!(
+            pubmed,
+            CardTile::Site {
+                ref short_label,
+                ref monogram,
+                ..
+            } if short_label == "pubmed" && monogram == "PM"
+        ));
+
+        let lancet = resolve_card_tile(
+            &item,
+            CardTileMode::PdfOrSite,
+            Some("https://www.thelancet.com/journals/lancet/article/PIIS0140"),
+        )
+        .expect("should resolve lancet tile");
+        assert!(matches!(
+            lancet,
+            CardTile::Site {
+                ref short_label,
+                ref monogram,
+                ..
+            } if short_label == "lancet" && monogram == "L"
+        ));
+
+        let generic = resolve_card_tile(
+            &item,
+            CardTileMode::PdfOrSite,
+            Some("https://www.example-journal.co.uk:8443/papers/42"),
+        )
+        .expect("should resolve generic host");
+        assert!(matches!(
+            generic,
+            CardTile::Site {
+                ref host,
+                ref short_label,
+                ref monogram,
+                ..
+            } if host == "www.example-journal.co.uk"
+                && short_label == "example-journal"
+                && monogram == "EJ"
+        ));
+    }
+
+    #[test]
+    fn resolve_site_infers_publisher_from_doi_prefixes() {
+        let wiley_item = make_item(
+            "journalArticle",
+            "Wiley DOI",
+            None,
+            fields_map(&[("DOI", "10.1002/hep.32100")]),
+        );
+        let tile = resolve_card_tile(&wiley_item, CardTileMode::PdfOrSite, None)
+            .expect("should infer wiley from DOI");
+        assert_eq!(
+            tile,
+            CardTile::Site {
+                url: "https://doi.org/10.1002/hep.32100".to_owned(),
+                host: "onlinelibrary.wiley.com".to_owned(),
+                short_label: "wiley".to_owned(),
+                monogram: "W".to_owned(),
+                accent_rgb: 0x004B87,
+            }
+        );
+
+        let arxiv_item = make_item(
+            "preprint",
+            "arXiv Preprint",
+            None,
+            fields_map(&[("DOI", "https://doi.org/10.48550/arXiv.2401.12345")]),
+        );
+        let arxiv_tile = resolve_card_tile(&arxiv_item, CardTileMode::PdfOrSite, None)
+            .expect("should infer arxiv from DOI");
+        assert!(matches!(
+            arxiv_tile,
+            CardTile::Site {
+                ref url,
+                ref host,
+                ref short_label,
+                ref monogram,
+                ..
+            } if url == "https://doi.org/10.48550/arXiv.2401.12345"
+                && host == "arxiv.org"
+                && short_label == "arxiv"
+                && monogram == "aX"
+        ));
+
+        // When caller passes a `doi.org` webpage derived from DOI, still infer the publisher host.
+        let nature_from_doi_url = resolve_card_tile(
+            &make_item("journalArticle", "Nature Paper", None, None),
+            CardTileMode::PdfOrSite,
+            Some("https://doi.org/10.1038/s41586-024-00001-1"),
+        )
+        .expect("should infer nature from doi.org webpage");
+        assert!(matches!(
+            nature_from_doi_url,
+            CardTile::Site {
+                ref host,
+                ref short_label,
+                ref monogram,
+                ..
+            } if host == "nature.com" && short_label == "nature" && monogram == "N"
+        ));
+    }
+
+    #[test]
+    fn resolve_linked_url_ignored_as_pdf() {
+        let linked = make_item(
+            "attachment",
+            "remote.pdf",
+            None,
+            fields_map(&[
+                ("linkMode", "linked_url"),
+                ("contentType", "application/pdf"),
+                ("filename", "remote.pdf"),
+                ("url", "https://arxiv.org/pdf/2401.00001.pdf"),
+            ]),
+        );
+        assert_eq!(
+            resolve_card_tile(&linked, CardTileMode::PdfOnly, None),
+            None
+        );
+        assert!(matches!(
+            resolve_card_tile(&linked, CardTileMode::PdfOrSite, None),
+            Some(CardTile::Site { ref host, .. }) if host == "arxiv.org"
+        ));
+
+        let stored = make_item(
+            "attachment",
+            "local.PDF",
+            None,
+            fields_map(&[("linkMode", "imported_file"), ("filename", "local.PDF")]),
+        );
+        assert_eq!(
+            resolve_card_tile(&stored, CardTileMode::PdfOnly, None),
+            Some(CardTile::Pdf {
+                att_key: "ITEM1".to_owned(),
+                title: "local.PDF".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_neither_pdf_nor_url_returns_none() {
+        let item = make_item("book", "Offline Monograph", None, None);
+        assert_eq!(
+            resolve_card_tile(&item, CardTileMode::PdfOrSite, None),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_ico_png_valid_bmp_and_truncated() {
+        let mut small_png = PNG_MAGIC.to_vec();
+        small_png.extend_from_slice(b"small-16x16");
+        let mut ideal_png = PNG_MAGIC.to_vec();
+        ideal_png.extend_from_slice(b"ideal-64x64-payload");
+
+        let ico = build_ico(&[(16, 16, &small_png), (64, 64, &ideal_png)]);
+        assert_eq!(extract_ico_png(&ico), Some(ideal_png.as_slice()));
+
+        // BMP-only ICO (BITMAPINFOHEADER starts with 40 = 0x28 LE, not PNG signature).
+        let bmp_payload = [0x28u8, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x20, 0x00];
+        let bmp_ico = build_ico(&[(16, 16, &bmp_payload)]);
+        assert_eq!(extract_ico_png(&bmp_ico), None);
+
+        // Truncated header, truncated directory, and truncated payload.
+        let single_ico = build_ico(&[(32, 32, &ideal_png)]);
+        assert_eq!(extract_ico_png(&[0, 0, 1, 0]), None);
+        assert_eq!(extract_ico_png(&single_ico[..10]), None);
+        assert_eq!(extract_ico_png(&single_ico[..single_ico.len() - 4]), None);
+    }
+
+    #[test]
+    fn lru_eviction_bounds_card_thumbs() {
+        let mut thumbs = CardThumbs::new();
+
+        {
+            let mut guard = thumbs.inner.lock().expect("lock thumbs");
+            for i in 0..MAX_PDF_THUMBS {
+                let key = (format!("ATT_{i}"), 96u32);
+                guard
+                    .pdf_cache
+                    .insert(key, make_dummy_render_image((i % 255) as u8));
+            }
+            // Touch ATT_0 so ATT_1 becomes the least-recently-used entry.
+            assert!(guard.pdf_cache.get(&("ATT_0".to_owned(), 96)).is_some());
+            guard
+                .pdf_cache
+                .insert(("ATT_NEW".to_owned(), 96), make_dummy_render_image(42));
+            assert_eq!(guard.pdf_cache.len(), MAX_PDF_THUMBS);
+        }
+
+        // ATT_1 (true LRU) must be evicted while touched ATT_0 and ATT_NEW remain cached.
+        assert!(thumbs.cached_pdf_thumb("ATT_1", 48.0).is_none());
+        assert!(thumbs.cached_pdf_thumb("ATT_0", 48.0).is_some());
+        assert!(thumbs.cached_pdf_thumb("ATT_NEW", 48.0).is_some());
+
+        // Insert a burst well past capacity and verify strict upper bound.
+        {
+            let mut guard = thumbs.inner.lock().expect("lock thumbs");
+            for i in 0..25 {
+                let key = (format!("BURST_{i}"), 96u32);
+                guard
+                    .pdf_cache
+                    .insert(key, make_dummy_render_image(i as u8));
+            }
+            assert_eq!(guard.pdf_cache.len(), MAX_PDF_THUMBS);
+        }
+
+        // Verify favicon LRU bound too.
+        {
+            let mut guard = thumbs.inner.lock().expect("lock thumbs");
+            for i in 0..(MAX_FAVICONS + 15) {
+                let host = format!("host-{i}.example.org");
+                guard
+                    .favicon_cache
+                    .insert(host, make_dummy_render_image((i % 255) as u8));
+            }
+            assert_eq!(guard.favicon_cache.len(), MAX_FAVICONS);
+        }
+        assert!(thumbs.cached_site_favicon("host-0.example.org").is_none());
+        let last_host = format!("host-{}.example.org", MAX_FAVICONS + 14);
+        assert!(thumbs.cached_site_favicon(&last_host).is_some());
+
+        thumbs.clear();
+        assert!(thumbs.cached_pdf_thumb("BURST_24", 48.0).is_none());
+        assert!(thumbs.cached_site_favicon(&last_host).is_none());
+    }
+
+    #[test]
+    fn quantize_thumb_w_clamps_hidpi_buckets() {
+        assert_eq!(quantize_thumb_w(20.0), 64);
+        assert_eq!(quantize_thumb_w(48.0), 96);
+        assert_eq!(quantize_thumb_w(120.0), 160);
+        assert_eq!(quantize_thumb_w(f32::NAN), 96);
+    }
+}

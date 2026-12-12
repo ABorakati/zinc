@@ -6,10 +6,17 @@ license.workspace = true
 
 [dependencies]
 gpui.workspace = true
+image.workspace = true
+log.workspace = true
 serde_json.workspace = true
+smallvec.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
+zn-ui-reader = { path = "../zn-ui-reader" }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq.workspace = true
 
 [lints]
 workspace = true
