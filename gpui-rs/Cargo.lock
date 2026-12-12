@@ -11564,8 +11564,13 @@ name = "zn-ui-list"
 version = "0.1.0"
 dependencies = [
  "gpui-unofficial",
+ "image",
+ "log",
  "serde_json",
+ "smallvec",
+ "ureq",
  "zn-gpui-workspace-hack",
+ "zn-ui-reader",
  "zn-ui-state",
  "zn-ui-theme",
 ]

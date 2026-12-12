@@ -23,8 +23,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, FontWeight, ImageSource, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, RenderImage, StatefulInteractiveElement, Styled, Window,
-    div, img, px, rgb,
+    IntoElement, ObjectFit, ParentElement, RenderImage, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, img, px, rgb,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, WeakEntity};
@@ -472,6 +472,13 @@ fn quantize_thumb_w(tile_w: f32) -> u32 {
 
 /// Bounded in-memory LRU map using a monotonic access tick.
 struct LruMap<K, V> {
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(
+            dead_code,
+            reason = "LRU capacity is enforced on native background renders"
+        )
+    )]
     capacity: usize,
     tick: u64,
     entries: HashMap<K, (u64, V)>,
@@ -503,6 +510,13 @@ impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
         Some(&entry.1)
     }
 
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(
+            dead_code,
+            reason = "LRU inserts happen on native background renders"
+        )
+    )]
     fn insert(&mut self, key: K, value: V) {
         let t = self.next_tick();
         self.entries.insert(key, (t, value));
