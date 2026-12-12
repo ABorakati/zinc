@@ -82,14 +82,13 @@ jobs:
             --lib \
             repair_mlp::tests
 
-      # Audited pure-Rust --lib test suites (no C FFI calls under Miri; flate2 uses pure-Rust zlib-rs/miniz_oxide;
-      # zn-onnx's optional ort tests short-circuit when vendor/document-worker is absent).
-      # Uses standard Stacked Borrows here because upstream zlib-rs 0.6.8 trips an experimental Tree Borrows check
-      # in allocate.rs:185; our own unsafe SIMD kernels above still run under strict -Zmiri-tree-borrows.
+      # Audited pure-Rust --lib test suites (no C FFI calls under Miri; zn-onnx's optional ort tests short-circuit
+      # when vendor/document-worker is absent). zn-epub (#![forbid(unsafe_code)]) is omitted here because workspace
+      # feature unification pulls in upstream zlib-rs 0.6.8, which hits a Miri UB error in zlib-rs/src/allocate.rs:185.
       # Skip zn-base::schema_l10n / schema:: JSON-pack tests, which deserialize 30+ locale packs and take >20 min under Miri.
       - name: Run Miri on pure-Rust core/native crates
         env:
-          MIRIFLAGS: "-Zmiri-disable-isolation"
+          MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-tree-borrows"
           # Keep zn-richtext's random-edit test fast under Miri (~50-100x slower than native).
           FDL_FUZZ_SEEDS: "2"
           FDL_FUZZ_STEPS: "40"
@@ -98,7 +97,6 @@ jobs:
             --manifest-path core/native/Cargo.toml \
             --locked \
             -p zn-onnx \
-            -p zn-epub \
             -p zn-notes \
             -p zn-richtext \
             --lib
