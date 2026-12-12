@@ -444,6 +444,7 @@ export interface ChromeEvent<T extends (...args: never[]) => unknown> {
 
 export interface PortLike {
 	name: string;
+	sender?: ChromeMessageSender;
 	postMessage(message: unknown): void;
 	disconnect(): void;
 	onMessage: ChromeEvent<(message: unknown, port: PortLike) => void>;
@@ -480,6 +481,7 @@ export interface ChromeApi {
 		getURL(path: string): string;
 		connect(connectInfo?: { name?: string }): PortLike;
 		connectNative(application: string): PortLike;
+		onConnect?: ChromeEvent<(port: PortLike) => void>;
 		sendMessage<T = unknown>(message: unknown): Promise<T>;
 		onMessage: ChromeEvent<
 			(

@@ -2,6 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+	directBrowserDbHost,
 	ensureOffscreenDocument,
 	hasOffscreenApi,
 	installBackgroundListeners,
@@ -264,6 +265,7 @@ function jsonResp(body: unknown, status = 200): Response {
 
 const originalChrome = globalThis.chrome;
 const originalFetch = globalThis.fetch;
+const originalWorker = globalThis.Worker;
 let mock: MockChromeHarness;
 
 beforeEach(() => {
@@ -274,8 +276,12 @@ beforeEach(() => {
 
 afterEach(() => {
 	setTranslatorJsRunner(null);
+	directBrowserDbHost.reset();
+	directBrowserDbHost.setWorkerFactory(undefined);
+	transport.dispose();
 	globalThis.chrome = originalChrome;
 	globalThis.fetch = originalFetch;
+	globalThis.Worker = originalWorker;
 });
 
 describe("background.ts — offscreen lifecycle, settings sanitization, and recent saves", () => {
@@ -313,8 +319,9 @@ describe("background.ts — offscreen lifecycle, settings sanitization, and rece
 		};
 		await expect(ensureOffscreenDocument()).rejects.toThrow("Disk full");
 
-		// Throws when offscreen API is unavailable
+		// Throws when neither offscreen API nor background Worker is available
 		mock.offscreenState.available = false;
+		globalThis.Worker = undefined as unknown as typeof Worker;
 		await expect(ensureOffscreenDocument()).rejects.toThrow("Offscreen API is not available");
 	});
 
@@ -405,6 +412,7 @@ describe("background.ts — service worker message routing & storage proxy secur
 		expect(mock.offscreenState.createCalls).toBe(1);
 
 		mock.offscreenState.available = false;
+		globalThis.Worker = undefined as unknown as typeof Worker;
 		const fail = await mock.dispatchMessage({ zincEnsureDb: true });
 		expect(fail.handled).toBe(true);
 		expect(fail.response).toMatchObject({ ok: false });
@@ -785,11 +793,12 @@ describe("background.ts — service worker message routing & storage proxy secur
 		expect((await loadRecentSaves()).map((r) => r.key)).toEqual(["SEL1", "LINK1"]);
 	});
 
-	test("degrades gracefully without throwing TypeError when chrome.offscreen is absent (Firefox MV3)", async () => {
+	test("degrades gracefully without throwing TypeError when neither chrome.offscreen nor Worker is available", async () => {
 		expect(hasOffscreenApi()).toBe(true);
 
-		// Simulate Firefox MV3 where chrome.offscreen does not exist
+		// Simulate an environment with neither chrome.offscreen nor background Worker
 		mock.offscreenState.available = false;
+		globalThis.Worker = undefined as unknown as typeof Worker;
 		expect(hasOffscreenApi()).toBe(false);
 
 		await expect(ensureOffscreenDocument()).rejects.toThrow(/Offscreen API is not available.*Firefox/i);

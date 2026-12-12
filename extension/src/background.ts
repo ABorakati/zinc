@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { BROWSER_DB_PORT_NAME, DirectBrowserDbHost } from "./browser_db_host.ts";
 import { iconKeyForItemType, labelForItemType, type ItemIconKey } from "./detect.ts";
 import { MAX_SEARCH_RESULTS, type SearchResultCandidate } from "./multi_extract.ts";
 import { TranslatorManager } from "./translators.ts";
@@ -19,6 +20,7 @@ import {
 	type GetSearchResultsResponse,
 	type MatchedTranslatorSummary,
 	type PopupState,
+	type PortLike,
 	type RecentSave,
 	type SaveResult,
 	type SettingsMode,
@@ -26,6 +28,7 @@ import {
 } from "./types.ts";
 
 const OFFSCREEN_PATH = "library/offscreen.html";
+const DB_WORKER_PATH = "library/db-worker.js";
 const LIBRARY_PAGE_PATH = "library/library.html";
 
 const STORAGE_ALLOWED_KEYS = new Set(["zincZoteroApiKey", "zincTestZoteroApiBase"]);
@@ -108,6 +111,8 @@ function resetTabActionAppearance(tabId: number): void {
 	}
 }
 
+export const directBrowserDbHost = new DirectBrowserDbHost();
+
 /** Returns true when the Chromium `chrome.offscreen` API is available in this browser. */
 export function hasOffscreenApi(): boolean {
 	const offscreen = globalThis.chrome?.offscreen;
@@ -115,38 +120,78 @@ export function hasOffscreenApi(): boolean {
 }
 
 /**
- * Ensure the browser library offscreen document (`library/offscreen.html`) exists.
- * Implements the `{ zincEnsureDb: true }` contract in `CONTRACT.md`.
+ * Returns true when this browser lacks `chrome.offscreen` (such as Firefox MV3)
+ * and can host `library/db-worker.js` directly in the background page.
+ */
+export function canUseDirectBrowserDb(): boolean {
+	if (hasOffscreenApi()) return false;
+	const runtime = globalThis.chrome?.runtime;
+	return Boolean(
+		directBrowserDbHost.canHost() &&
+		runtime &&
+		typeof runtime.getURL === "function",
+	);
+}
+
+/**
+ * Open a `zinc-db` port for the background transport. Uses the in-process loopback port
+ * when hosting the database worker directly (Firefox MV3 background page cannot
+ * `runtime.connect` to itself), otherwise falls back to `chrome.runtime.connect`.
+ */
+export function connectBrowserDbPort(): PortLike {
+	if (directBrowserDbHost.isActive()) {
+		return directBrowserDbHost.connectLocalPort();
+	}
+	const runtime = globalThis.chrome?.runtime;
+	if (!runtime?.connect) {
+		throw new Error("Extension runtime port API is unavailable");
+	}
+	return runtime.connect({ name: BROWSER_DB_PORT_NAME });
+}
+
+/**
+ * Ensure the browser library database host is running.
+ * Implements the `{ zincEnsureDb: true }` contract in `CONTRACT.md`:
  *
- * Browsers without `chrome.offscreen` (such as Firefox MV3) fail gracefully with a
- * clear, actionable error instead of throwing an uncaught `TypeError`.
+ * 1. Chromium MV3: creates the `library/offscreen.html` offscreen document.
+ * 2. Firefox MV3 (no `chrome.offscreen`, `Worker` available in background page):
+ *    hosts `library/db-worker.js` directly via `directBrowserDbHost`.
+ * 3. Neither available: fails gracefully with a clear, actionable error.
  */
 export async function ensureOffscreenDocument(): Promise<void> {
-	const offscreen = globalThis.chrome?.offscreen;
-	if (!offscreen || typeof offscreen.createDocument !== "function") {
-		throw new Error(
-			"Offscreen API is not available in this browser (for example Firefox). Connect to Zinc Desktop or open the Zinc Library tab instead.",
-		);
-	}
-	if (typeof offscreen.hasDocument === "function" && (await offscreen.hasDocument())) {
+	if (hasOffscreenApi()) {
+		const offscreen = globalThis.chrome!.offscreen!;
+		if (typeof offscreen.hasDocument === "function" && (await offscreen.hasDocument())) {
+			return;
+		}
+		creatingOffscreen ??= offscreen
+			.createDocument({
+				url: OFFSCREEN_PATH,
+				reasons: ["WORKERS"],
+				justification: "Zinc library database",
+			})
+			.catch((err) => {
+				const msg = String(err instanceof Error ? err.message : err);
+				if (!/single offscreen|already exists/i.test(msg)) {
+					throw err;
+				}
+			})
+			.finally(() => {
+				creatingOffscreen = null;
+			});
+		await creatingOffscreen;
 		return;
 	}
-	creatingOffscreen ??= offscreen
-		.createDocument({
-			url: OFFSCREEN_PATH,
-			reasons: ["WORKERS"],
-			justification: "Zinc library database",
-		})
-		.catch((err) => {
-			const msg = String(err instanceof Error ? err.message : err);
-			if (!/single offscreen|already exists/i.test(msg)) {
-				throw err;
-			}
-		})
-		.finally(() => {
-			creatingOffscreen = null;
-		});
-	await creatingOffscreen;
+
+	if (canUseDirectBrowserDb()) {
+		const runtime = globalThis.chrome!.runtime;
+		await directBrowserDbHost.ensureStarted(runtime.getURL(DB_WORKER_PATH), runtime);
+		return;
+	}
+
+	throw new Error(
+		"Offscreen API is not available in this browser (for example Firefox). Connect to Zinc Desktop or open the Zinc Library tab instead.",
+	);
 }
 
 /** Local mirrors of the library-lookup shapes shared with `types.ts` / `transport.ts`. */
@@ -202,6 +247,7 @@ interface LibraryTransportMethods {
 
 export const transport: ZincTransport & Partial<LibraryTransportMethods> = new ZincTransport({
 	ensureBrowserDb: () => ensureOffscreenDocument(),
+	connectBrowserDb: () => connectBrowserDbPort(),
 });
 
 const translatorManager = new TranslatorManager();
