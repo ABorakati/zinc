@@ -1,5 +1,11 @@
 [
  {
+  "name": "ab_glyph_rasterizer",
+  "version": "0.1.10",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/alexheretic/ab-glyph"
+ },
+ {
   "name": "accesskit",
   "version": "0.24.1",
   "license": "MIT OR Apache-2.0",
@@ -112,6 +118,18 @@
   "version": "0.2.22",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/zakarumych/allocator-api2"
+ },
+ {
+  "name": "alsa",
+  "version": "0.11.0",
+  "license": "Apache-2.0/MIT",
+  "repository": "https://github.com/diwic/alsa-rs"
+ },
+ {
+  "name": "alsa-sys",
+  "version": "0.4.0",
+  "license": "MIT",
+  "repository": "https://github.com/diwic/alsa-sys"
  },
  {
   "name": "android_system_properties",
@@ -416,6 +434,12 @@
  {
   "name": "block-buffer",
   "version": "0.10.4",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/RustCrypto/utils"
+ },
+ {
+  "name": "block-buffer",
+  "version": "0.12.1",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RustCrypto/utils"
  },
@@ -750,6 +774,12 @@
   "repository": "https://github.com/rustwasm/console_error_panic_hook"
  },
  {
+  "name": "const-oid",
+  "version": "0.10.3",
+  "license": "Apache-2.0 OR MIT",
+  "repository": "https://github.com/RustCrypto/formats"
+ },
+ {
   "name": "const_format",
   "version": "0.2.37",
   "license": "Zlib",
@@ -870,10 +900,22 @@
   "repository": "https://github.com/servo/core-foundation-rs"
  },
  {
+  "name": "coreaudio-rs",
+  "version": "0.14.2",
+  "license": "MIT/Apache-2.0",
+  "repository": "https://github.com/RustAudio/coreaudio-rs.git"
+ },
+ {
   "name": "cosmic-text",
   "version": "0.19.0",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/pop-os/cosmic-text"
+ },
+ {
+  "name": "cpal",
+  "version": "0.18.2",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/RustAudio/cpal"
  },
  {
   "name": "cpp_demangle",
@@ -1026,6 +1068,12 @@
   "repository": "https://github.com/RustCrypto/traits"
  },
  {
+  "name": "crypto-common",
+  "version": "0.2.2",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/RustCrypto/traits"
+ },
+ {
   "name": "csl",
   "version": "0.0.1",
   "license": "MPL-2.0",
@@ -1062,6 +1110,12 @@
   "repository": "https://github.com/dalek-cryptography/curve25519-dalek"
  },
  {
+  "name": "dasp_sample",
+  "version": "0.11.0",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/rustaudio/sample.git"
+ },
+ {
   "name": "data-encoding",
   "version": "2.11.1",
   "license": "MIT",
@@ -1084,6 +1138,12 @@
   "version": "0.5.9",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/jhpratt/deranged"
+ },
+ {
+  "name": "derivative",
+  "version": "2.2.0",
+  "license": "MIT/Apache-2.0",
+  "repository": "https://github.com/mcarton/rust-derivative"
  },
  {
   "name": "derive_more",
@@ -1112,6 +1172,12 @@
  {
   "name": "digest",
   "version": "0.10.7",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/RustCrypto/traits"
+ },
+ {
+  "name": "digest",
+  "version": "0.11.3",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RustCrypto/traits"
  },
@@ -1374,6 +1440,12 @@
   "repository": "https://github.com/johannesvollmer/exrs"
  },
  {
+  "name": "extended",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": "https://github.com/depp/extended-rs"
+ },
+ {
   "name": "fallible-iterator",
   "version": "0.3.0",
   "license": "MIT/Apache-2.0",
@@ -1405,13 +1477,13 @@
  },
  {
   "name": "fearless_simd",
-  "version": "0.7.0",
+  "version": "1.2.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/linebender/fearless_simd"
  },
  {
-  "name": "fearless_simd",
-  "version": "1.2.0",
+  "name": "fearless_simd_macros",
+  "version": "0.1.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/linebender/fearless_simd"
  },
@@ -1771,7 +1843,7 @@
  },
  {
   "name": "glifo",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/linebender/vello"
  },
@@ -1813,12 +1885,6 @@
  },
  {
   "name": "gpui-ios-gpui-unofficial",
-  "version": "1.30.2",
-  "license": "Apache-2.0",
-  "repository": "https://github.com/gpui-archipelago/gpui-unofficial"
- },
- {
-  "name": "gpui-linux-gpui-unofficial",
   "version": "1.30.2",
   "license": "Apache-2.0",
   "repository": "https://github.com/gpui-archipelago/gpui-unofficial"
@@ -1981,49 +2047,55 @@
  },
  {
   "name": "hayro",
-  "version": "0.8.0",
+  "version": "0.10.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/LaurenzV/hayro"
  },
  {
   "name": "hayro-ccitt",
-  "version": "0.4.0",
+  "version": "0.6.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/LaurenzV/hayro"
  },
  {
   "name": "hayro-cmap",
-  "version": "0.1.0",
+  "version": "0.1.2",
+  "license": "Apache-2.0 OR MIT",
+  "repository": "https://github.com/LaurenzV/hayro"
+ },
+ {
+  "name": "hayro-font",
+  "version": "0.6.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/LaurenzV/hayro"
  },
  {
   "name": "hayro-interpret",
-  "version": "0.8.0",
+  "version": "0.10.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/LaurenzV/hayro"
  },
  {
   "name": "hayro-jbig2",
-  "version": "0.3.1",
+  "version": "0.5.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/LaurenzV/hayro"
  },
  {
   "name": "hayro-jpeg2000",
-  "version": "0.4.1",
+  "version": "0.6.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/LaurenzV/hayro"
  },
  {
   "name": "hayro-postscript",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/LaurenzV/hayro"
  },
  {
   "name": "hayro-syntax",
-  "version": "0.8.0",
+  "version": "0.10.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/LaurenzV/hayro"
  },
@@ -2122,6 +2194,12 @@
   "version": "1.0.3",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/pyfisch/httpdate"
+ },
+ {
+  "name": "hybrid-array",
+  "version": "0.4.15",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/RustCrypto/hybrid-array"
  },
  {
   "name": "iana-time-zone",
@@ -2397,6 +2475,18 @@
   "name": "jni",
   "version": "0.21.1",
   "license": "MIT/Apache-2.0",
+  "repository": "https://github.com/jni-rs/jni-rs"
+ },
+ {
+  "name": "jni",
+  "version": "0.22.4",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/jni-rs/jni-rs"
+ },
+ {
+  "name": "jni-macros",
+  "version": "0.22.4",
+  "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/jni-rs/jni-rs"
  },
  {
@@ -2754,6 +2844,12 @@
   "repository": "https://github.com/rust-mobile/ndk"
  },
  {
+  "name": "ndk-context",
+  "version": "0.1.1",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/rust-windowing/android-ndk-rs"
+ },
+ {
   "name": "ndk-sys",
   "version": "0.6.0+11769913",
   "license": "MIT OR Apache-2.0",
@@ -2794,6 +2890,12 @@
   "version": "0.3.0",
   "license": "MIT",
   "repository": "https://github.com/lu-zero/noop_proc_macro"
+ },
+ {
+  "name": "normpath",
+  "version": "1.5.2",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/dylni/normpath"
  },
  {
   "name": "notify-rust",
@@ -2935,6 +3037,30 @@
  },
  {
   "name": "objc2-app-kit",
+  "version": "0.3.2",
+  "license": "Zlib OR Apache-2.0 OR MIT",
+  "repository": "https://github.com/madsmtm/objc2"
+ },
+ {
+  "name": "objc2-audio-toolbox",
+  "version": "0.3.2",
+  "license": "Zlib OR Apache-2.0 OR MIT",
+  "repository": "https://github.com/madsmtm/objc2"
+ },
+ {
+  "name": "objc2-avf-audio",
+  "version": "0.3.2",
+  "license": "Zlib OR Apache-2.0 OR MIT",
+  "repository": "https://github.com/madsmtm/objc2"
+ },
+ {
+  "name": "objc2-core-audio",
+  "version": "0.3.2",
+  "license": "Zlib OR Apache-2.0 OR MIT",
+  "repository": "https://github.com/madsmtm/objc2"
+ },
+ {
+  "name": "objc2-core-audio-types",
   "version": "0.3.2",
   "license": "Zlib OR Apache-2.0 OR MIT",
   "repository": "https://github.com/madsmtm/objc2"
@@ -3751,7 +3877,13 @@
  },
  {
   "name": "read-fonts",
-  "version": "0.43.3",
+  "version": "0.46.0",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/googlefonts/fontations"
+ },
+ {
+  "name": "read-fonts",
+  "version": "0.47.0",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/googlefonts/fontations"
  },
@@ -3856,6 +3988,12 @@
   "version": "0.17.14",
   "license": "Apache-2.0 AND ISC",
   "repository": "https://github.com/briansmith/ring"
+ },
+ {
+  "name": "rodio",
+  "version": "0.23.0",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/RustAudio/rodio"
  },
  {
   "name": "roman-numerals-rs",
@@ -3970,6 +4108,18 @@
   "version": "0.3.1",
   "license": "MIT/Apache-2.0",
   "repository": "https://github.com/altsysrq/rusty-fork"
+ },
+ {
+  "name": "rusty_alloc",
+  "version": "2.7.1",
+  "license": "MIT",
+  "repository": "https://github.com/remade-with-rust/rusty_alloc"
+ },
+ {
+  "name": "rusty_alloc-api",
+  "version": "2.7.1",
+  "license": "MIT",
+  "repository": "https://github.com/remade-with-rust/rusty_alloc"
  },
  {
   "name": "ryu",
@@ -4170,6 +4320,12 @@
   "repository": "https://github.com/RustCrypto/hashes"
  },
  {
+  "name": "sha1",
+  "version": "0.11.0",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/RustCrypto/hashes"
+ },
+ {
   "name": "sha1_smol",
   "version": "1.0.1",
   "license": "BSD-3-Clause",
@@ -4178,6 +4334,12 @@
  {
   "name": "sha2",
   "version": "0.10.9",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/RustCrypto/hashes"
+ },
+ {
+  "name": "sha2",
+  "version": "0.11.3",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RustCrypto/hashes"
  },
@@ -4204,6 +4366,12 @@
   "version": "2.2.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/RustCrypto/traits/tree/master/signature"
+ },
+ {
+  "name": "simd_cesu8",
+  "version": "1.2.1",
+  "license": "Apache-2.0 OR MIT",
+  "repository": "https://github.com/seancroach/simd_cesu8"
  },
  {
   "name": "simd_helpers",
@@ -4255,7 +4423,13 @@
  },
  {
   "name": "skrifa",
-  "version": "0.46.2",
+  "version": "0.49.0",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/googlefonts/fontations"
+ },
+ {
+  "name": "skrifa",
+  "version": "0.50.0",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/googlefonts/fontations"
  },
@@ -4450,6 +4624,42 @@
   "version": "0.2.10",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/dfrg/swash"
+ },
+ {
+  "name": "symphonia",
+  "version": "0.5.5",
+  "license": "MPL-2.0",
+  "repository": "https://github.com/pdeljanov/Symphonia"
+ },
+ {
+  "name": "symphonia-bundle-mp3",
+  "version": "0.5.5",
+  "license": "MPL-2.0",
+  "repository": "https://github.com/pdeljanov/Symphonia"
+ },
+ {
+  "name": "symphonia-codec-pcm",
+  "version": "0.5.5",
+  "license": "MPL-2.0",
+  "repository": "https://github.com/pdeljanov/Symphonia"
+ },
+ {
+  "name": "symphonia-core",
+  "version": "0.5.5",
+  "license": "MPL-2.0",
+  "repository": "https://github.com/pdeljanov/Symphonia"
+ },
+ {
+  "name": "symphonia-format-riff",
+  "version": "0.5.5",
+  "license": "MPL-2.0",
+  "repository": "https://github.com/pdeljanov/Symphonia"
+ },
+ {
+  "name": "symphonia-metadata",
+  "version": "0.5.5",
+  "license": "MPL-2.0",
+  "repository": "https://github.com/pdeljanov/Symphonia"
  },
  {
   "name": "syn",
@@ -4758,6 +4968,12 @@
   "repository": "https://github.com/snapview/tungstenite-rs"
  },
  {
+  "name": "typed-path",
+  "version": "0.12.4",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/chipsenkbeil/typed-path"
+ },
+ {
   "name": "typenum",
   "version": "1.20.1",
   "license": "MIT OR Apache-2.0",
@@ -4999,15 +5215,21 @@
  },
  {
   "name": "vello_common",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/linebender/vello"
  },
  {
   "name": "vello_cpu",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/linebender/vello"
+ },
+ {
+  "name": "velopack",
+  "version": "1.2.161",
+  "license": "MIT",
+  "repository": "https://github.com/velopack/velopack"
  },
  {
   "name": "version_check",
@@ -5038,6 +5260,12 @@
   "version": "0.2.1",
   "license": "MIT/Apache-2.0",
   "repository": "https://github.com/alexcrichton/wait-timeout"
+ },
+ {
+  "name": "waitpid-any",
+  "version": "0.3.1",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/oxalica/waitpid-any"
  },
  {
   "name": "waker-fn",
@@ -5934,6 +6162,12 @@
   "repository": "https://github.com/notgull/xkeysym"
  },
  {
+  "name": "xml",
+  "version": "1.4.0",
+  "license": "MIT",
+  "repository": "https://github.com/kornelski/xml-rs"
+ },
+ {
   "name": "xml-rs",
   "version": "0.8.29",
   "license": "MIT",
@@ -6108,6 +6342,12 @@
   "repository": "https://github.com/unicode-org/icu4x"
  },
  {
+  "name": "zip",
+  "version": "8.6.0",
+  "license": "MIT",
+  "repository": "https://github.com/zip-rs/zip2"
+ },
+ {
   "name": "zlib-rs",
   "version": "0.6.9",
   "license": "Zlib",
@@ -6124,6 +6364,12 @@
   "version": "0.3.0",
   "license": "Unicode-3.0",
   "repository": "https://github.com/unicode-org/icu4x"
+ },
+ {
+  "name": "zopfli",
+  "version": "0.8.4",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/zopfli-rs/zopfli"
  },
  {
   "name": "ztracing-gpui-unofficial",

@@ -6,6 +6,7 @@ pub mod item_menu;
 pub mod item_sections;
 pub mod locate;
 pub mod menu_layout;
+pub mod read_aloud;
 pub mod shortcuts;
 pub mod types;
 pub mod window_frame;
@@ -84,6 +85,7 @@ pub use backend::{
 pub use backend::{ExportFullRequest, ExportFullResult, ExportScope};
 pub use collection_style::*;
 pub use item_menu::{ItemMenuEntry, ItemMenuLayout};
+pub use read_aloud::ReadAloudPrefs;
 pub use menu_layout::{MenuPlacement, full_height, item_height, menu_width, place_menu};
 pub use item_sections::{
     DragSectionPayload, ItemSection, SectionDestination, SectionMove, merge_section_order,

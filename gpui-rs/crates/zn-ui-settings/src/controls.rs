@@ -406,7 +406,7 @@ pub fn choice_dropdown<T: Copy + PartialEq + 'static>(
         width_px,
         current_label.into(),
         |v| v == current,
-        options,
+        &owned(options),
         is_open,
         theme,
         on_toggle,
@@ -435,12 +435,48 @@ pub fn choice_dropdown_str(
         width_px,
         current_label.to_owned().into(),
         |v| v == current,
+        &owned(options),
+        is_open,
+        theme,
+        on_toggle,
+        on_select,
+    )
+}
+
+/// Select dropdown for lists made while the app runs (voices, languages): an entry is picked
+/// by its place in `options`, and `active` is the place of the current one.
+#[allow(clippy::too_many_arguments)]
+pub fn choice_dropdown_list(
+    dropdown_id: &'static str,
+    width_px: f32,
+    current_label: SharedString,
+    options: &[(usize, SharedString, Option<SharedString>)],
+    active: Option<usize>,
+    is_open: bool,
+    theme: &ThemeTokens,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+    on_select: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    dropdown(
+        dropdown_id,
+        width_px,
+        current_label,
+        |v| Some(v) == active,
         options,
         is_open,
         theme,
         on_toggle,
         on_select,
     )
+}
+
+fn owned<T: Copy>(
+    options: &[(T, &'static str, Option<&'static str>)],
+) -> Vec<(T, SharedString, Option<SharedString>)> {
+    options
+        .iter()
+        .map(|&(v, label, hint)| (v, label.into(), hint.map(SharedString::from)))
+        .collect()
 }
 
 /// Gap between a dropdown's trigger and its menu.
@@ -454,7 +490,7 @@ fn dropdown<T: Copy + 'static>(
     width_px: f32,
     current_label: SharedString,
     is_active: impl Fn(T) -> bool,
-    options: &[(T, &'static str, Option<&'static str>)],
+    options: &[(T, SharedString, Option<SharedString>)],
     is_open: bool,
     theme: &ThemeTokens,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
@@ -463,6 +499,7 @@ fn dropdown<T: Copy + 'static>(
     let hover_bg = theme.accent;
     let trigger = div()
         .id(dropdown_id)
+        .debug_selector(move || dropdown_id.into())
         .flex()
         .flex_row()
         .h(px(28.))
@@ -518,7 +555,7 @@ fn dropdown<T: Copy + 'static>(
         .p(px(4.))
         .shadow(theme.raised_shadow());
 
-    for (idx, &(value, label, hint)) in options.iter().enumerate() {
+    for (idx, (value, label, hint)) in options.iter().cloned().enumerate() {
         let active = is_active(value);
         let cb = on_select.clone();
         let mut item = div()

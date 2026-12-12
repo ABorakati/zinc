@@ -335,6 +335,12 @@ pub struct AppState {
     pub reader_scroll_mode: String,
     pub reader_spread_mode: String,
     pub reader_open_reading_view: bool,
+    /// Settings > Read Aloud, with API keys loaded from the keychain.
+    pub read_aloud: crate::read_aloud::ReadAloudPrefs,
+    /// Goes up whenever `read_aloud` changes, so an open reader knows to re-read it.
+    pub read_aloud_seq: u64,
+    /// Voices from the computer and the providers that are set up.
+    pub read_aloud_voices: crate::read_aloud::VoiceCatalogue,
     /// Experimental pref: edit notes with the built-in rich editor instead of Markdown source.
     pub native_note_editor: bool,
     /// The main window's last frame, as loaded from preferences and updated by the desktop app
@@ -891,6 +897,10 @@ impl AppState {
             reader_scroll_mode: prefs.reader_scroll_mode,
             reader_spread_mode: prefs.reader_spread_mode,
             reader_open_reading_view: prefs.reader_open_reading_view,
+            // API keys are loaded from the keychain when Read Aloud is first used.
+            read_aloud: prefs.read_aloud.sanitized(),
+            read_aloud_seq: 0,
+            read_aloud_voices: Default::default(),
             native_note_editor: prefs.native_note_editor,
             window_frame: prefs.window_frame,
             shortcuts: ShortcutRegistry::from_overrides(&prefs.shortcut_overrides),
@@ -1157,6 +1167,7 @@ impl AppState {
                 universal_picker_default_format: self.universal_picker_default_format,
                 universal_picker_last_format: self.universal_picker_last_format,
                 universal_picker_latex_command: self.universal_picker_latex_command.clone(),
+                read_aloud: self.read_aloud.clone(),
             };
             if let Some(path) = prefs_file_path() {
                 if let Some(parent) = path.parent() {

@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+- **Read Aloud in the PDF reader:** click the speech button in the toolbar (or press `Ctrl+Shift+Space`) to listen to a paper, with the sentence shaded and the word underlined as it is read (the line, for voices that cannot say when each word starts), Autoscroll keeping the line in view, and the place remembered for next time. The voice is given a paragraph at a time, so sentences flow into each other with a short pause between paragraphs. With the bar open, click a line to read from it; or select text and choose **Read from here**. Reading starts at once on any page of any length: the text is prepared a couple of pages ahead of the voice. Mathematics and chemistry are spelled out (E = mc² as "E equals m c squared", SO₄²⁻ as "S O 4 2 minus"), displayed equations can be read, announced or skipped, and running headers, page numbers, citation markers and the reference list are skipped. Voices are chosen by provider, then language, then voice, and come from macOS, from Kokoro or any OpenAI-compatible server (such as a local model in LM Studio), or online from OpenAI, Azure Speech and Speechify with your own key, kept in the system keychain. Settings › Read Aloud also has pronunciations, so a word or abbreviation can be said your way.
+
 ### Fixed
 - **Restart to Update on macOS:** a Zinc.app installed from the `.pkg` now asks for an administrator password once and updates, instead of starting the old version again with no message.
 - **Reopening Zinc from the Dock on macOS:** after the red close button, clicking Zinc's Dock icon brings the library window back as you left it. On Windows and Linux, closing the window still quits Zinc. With **Background daemon** (or **System tray** without a tray icon), closing on macOS now quits Zinc after the handoff, as on Windows and Linux.
