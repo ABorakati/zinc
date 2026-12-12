@@ -840,7 +840,12 @@ fn attach_pdf_from_url(
     pdf_url: &str,
 ) -> Result<ItemDetail, String> {
     let url = validate_fetch_url(pdf_url).map_err(core_error_message)?;
-    let bytes = http_get_bytes(http, &url, "application/pdf, */*;q=0.5", net_opts)
+    // Fail fast on publisher 403/503/Cloudflare blocks so the browser-session fallback runs promptly.
+    let fast_net = NetOptions {
+        retries: 0,
+        ..net_opts.clone()
+    };
+    let bytes = http_get_bytes(http, &url, "application/pdf, */*;q=0.5", &fast_net)
         .map_err(|e| format!("PDF download failed: {}", core_error_message(e)))?
         .ok_or_else(|| "PDF download failed: not found (HTTP 404)".to_owned())?;
     if !bytes.starts_with(b"%PDF-") {

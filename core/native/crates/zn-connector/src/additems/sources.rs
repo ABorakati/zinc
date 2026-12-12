@@ -1345,6 +1345,83 @@ fn known_for(known: &KnownIdentifiers, p: &ParsedId) -> Option<String> {
     }
 }
 
+fn escape_like_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Fast single-item duplicate check for `add_by_url`: skips SQLite altogether when the item carries
+/// no scholarly identifiers, and otherwise filters in SQL before parsing only matching JSON blobs.
+fn find_existing_in_db(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    data: &Map<String, Value>,
+) -> CoreResult<Option<String>> {
+    let ids = identifiers_of(data);
+    let mut patterns: Vec<String> = Vec::new();
+    if let Some(d) = ids.doi.as_deref() {
+        patterns.push(format!("%{}%", escape_like_literal(&d.to_ascii_lowercase())));
+    }
+    if let Some(p) = ids.pmid.as_deref() {
+        patterns.push(format!("%{}%", escape_like_literal(&p.to_ascii_lowercase())));
+    }
+    if let Some(p) = ids.pmcid.as_deref() {
+        patterns.push(format!("%{}%", escape_like_literal(&p.to_ascii_lowercase())));
+    }
+    for i in &ids.isbns {
+        // Match raw digits or formatted ISBNs via a 4-digit tail prefilter if hyphenated, else exact digits.
+        let tail = if i.len() >= 6 { &i[i.len() - 6..] } else { i.as_str() };
+        patterns.push(format!("%{}%", escape_like_literal(&tail.to_ascii_lowercase())));
+    }
+    if let Some(a) = ids.arxiv.as_deref() {
+        patterns.push(format!("%{}%", escape_like_literal(&a.to_ascii_lowercase())));
+    }
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+
+    let mut sql = String::from(
+        "SELECT key, data FROM items \
+         WHERE parent_key IS NULL AND deleted = 0 AND library_id = ? \
+           AND item_type NOT IN ('attachment','note','annotation') \
+           AND (",
+    );
+    let mut params: Vec<SqlValue> = Vec::with_capacity(1 + patterns.len());
+    params.push(SqlValue::Integer(library_id));
+    for (idx, pat) in patterns.into_iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(" OR ");
+        }
+        sql.push_str("LOWER(data) LIKE ? ESCAPE '\\'");
+        params.push(SqlValue::Text(pat));
+    }
+    sql.push(')');
+
+    let rows = db.query_rows(&sql, &params)?;
+    let mut known = KnownIdentifiers::default();
+    for r in rows {
+        let Some(key) = r.get_str("key") else {
+            continue;
+        };
+        let Some(raw) = r.get_str("data") else {
+            continue;
+        };
+        if let Ok(parsed) = serde_json::from_str::<Map<String, Value>>(raw) {
+            register_known(&mut known, key, &parsed);
+        }
+    }
+    Ok(find_existing(&known, data))
+}
+
 pub fn load_known(db: &dyn SqlBackend, library_id: i64) -> CoreResult<KnownIdentifiers> {
     let mut k = KnownIdentifiers::default();
     let rows = db.query_rows(
@@ -1525,6 +1602,35 @@ pub(crate) fn validate_fetch_url(raw: &str) -> CoreResult<String> {
 
 /// Extract metadata from HTML and optionally enrich sparse pages using Zinc's
 /// existing Crossref / PubMed / Europe PMC / arXiv / ISBN resolvers.
+/// Returns true when the page HTML already yielded complete scholarly metadata (title, creators,
+/// and venue/date) so a blocking external Crossref/PubMed enrichment round-trip is unnecessary.
+fn has_complete_html_metadata(item: &Map<String, Value>) -> bool {
+    let item_type = item.get("itemType").and_then(Value::as_str).unwrap_or("");
+    if item_type.is_empty() || item_type == "webpage" {
+        return false;
+    }
+    let has_title = item
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_creators = item
+        .get("creators")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    let has_venue = ["publicationTitle", "bookTitle", "proceedingsTitle", "university", "repository"]
+        .iter()
+        .any(|k| {
+            item.get(*k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        });
+    let has_date = item
+        .get("date")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    has_title && has_creators && (has_venue || has_date)
+}
+
 pub fn extract_and_enrich_html(
     http: &dyn HttpBackend,
     html: &str,
@@ -1537,9 +1643,14 @@ pub fn extract_and_enrich_html(
     let mut item = extracted.item.clone();
     let mut enriched_via = None;
 
-    if enrich {
+    if enrich && !has_complete_html_metadata(&extracted.item) {
+        // Best-effort enrichment on sparse pages fails fast rather than sleeping on retries.
+        let enrich_opts = NetOptions {
+            retries: 0,
+            ..opts.clone()
+        };
         for pid in extracted.identifiers.to_parsed_ids() {
-            if let Ok(Some(api_item)) = fetch_by_identifier(http, &pid, mailto, opts) {
+            if let Ok(Some(api_item)) = fetch_by_identifier(http, &pid, mailto, &enrich_opts) {
                 item = merge_enriched_with_html(&api_item, &extracted);
                 enriched_via = Some(pid.kind);
                 break;
@@ -1628,8 +1739,7 @@ pub fn add_by_url(
                 .map(str::to_owned)
         });
 
-    let known = load_known(db, lib)?;
-    if let Some(existing_key) = find_existing(&known, &resolved.item) {
+    if let Some(existing_key) = find_existing_in_db(db, lib, &resolved.item)? {
         return Ok(AddByUrlResult {
             item: None,
             existing_key: Some(existing_key),

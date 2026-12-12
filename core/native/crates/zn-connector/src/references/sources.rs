@@ -393,6 +393,9 @@ pub fn http_get_bytes(
                 return Ok(Some(res.body));
             }
             Err(e) => {
+                if matches!(e, CoreError::Unsupported(_)) {
+                    return Err(e);
+                }
                 if let CoreError::Http { status, .. } = &e
                     && *status < 500
                     && *status != 429
@@ -470,6 +473,9 @@ pub fn get_json(http: &dyn HttpBackend, url: &str, opts: &NetOptions) -> CoreRes
                 }
             }
             Err(e) => {
+                if matches!(e, CoreError::Unsupported(_)) {
+                    return Err(e);
+                }
                 if let CoreError::Http { status, .. } = &e
                     && *status < 500
                     && *status != 429

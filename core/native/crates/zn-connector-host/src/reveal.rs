@@ -44,6 +44,8 @@ pub struct RevealOptions<'a> {
     pub exists: Option<Box<dyn FnMut(&str) -> bool + 'a>>,
     /// Also open the item's PDF / EPUB / snapshot in the app's reader.
     pub open: bool,
+    /// Specific attachment key to open in the app's reader when `open` is true.
+    pub open_attachment: Option<String>,
 }
 
 impl Default for RevealOptions<'_> {
@@ -54,6 +56,7 @@ impl Default for RevealOptions<'_> {
             wait_ms: None,
             exists: None,
             open: false,
+            open_attachment: None,
         }
     }
 }
@@ -165,6 +168,31 @@ fn loopback_addr(app_port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], app_port))
 }
 
+fn is_headless_serve_role(app_port: u16) -> bool {
+    let timeout = Duration::from_millis(400);
+    let Ok(mut stream) = TcpStream::connect_timeout(&loopback_addr(app_port), timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!(
+        "GET /api/internal/role HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut raw = Vec::new();
+    let _ = stream.take(4096).read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let Some((_, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("role").and_then(Value::as_str).map(str::to_owned))
+        .is_some_and(|r| r == "serve")
+}
+
 fn api_up(app_port: u16) -> bool {
     let timeout = Duration::from_millis(800);
     let Ok(mut stream) = TcpStream::connect_timeout(&loopback_addr(app_port), timeout) else {
@@ -181,10 +209,16 @@ fn api_up(app_port: u16) -> bool {
     }
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    match reader.read_line(&mut status_line) {
+    let up = match reader.read_line(&mut status_line) {
         Ok(n) if n > 0 => status_line.starts_with("HTTP/"),
         _ => false,
+    };
+    if !up {
+        return false;
     }
+    // A headless `--serve` daemon answers `/api/ui/selection` but has no GUI window;
+    // return false so `reveal_in_app` launches the Desktop GUI binary.
+    !is_headless_serve_role(app_port)
 }
 
 struct HttpReply {
@@ -235,7 +269,12 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn post_reveal(app_port: u16, key: &str, open: bool) -> Result<HttpReply, String> {
+fn post_reveal(
+    app_port: u16,
+    key: &str,
+    open: bool,
+    open_attachment: Option<&str>,
+) -> Result<HttpReply, String> {
     let timeout = Duration::from_millis(5000);
     let mut stream =
         TcpStream::connect_timeout(&loopback_addr(app_port), timeout).map_err(|e| e.to_string())?;
@@ -243,7 +282,11 @@ fn post_reveal(app_port: u16, key: &str, open: bool) -> Result<HttpReply, String
     let _ = stream.set_write_timeout(Some(timeout));
 
     let payload = if open {
-        json!({ "key": key, "open": true })
+        if let Some(att) = open_attachment.filter(|a| is_valid_key_token(a)) {
+            json!({ "key": key, "open": true, "openAttachment": att })
+        } else {
+            json!({ "key": key, "open": true })
+        }
     } else {
         json!({ "key": key })
     };
@@ -394,7 +437,7 @@ pub fn reveal_in_app(
         }
     }
 
-    match post_reveal(app_port, key_str, opts.open) {
+    match post_reveal(app_port, key_str, opts.open, opts.open_attachment.as_deref()) {
         Ok(reply) => {
             let parsed: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
             if !(200..300).contains(&reply.status) {
@@ -431,7 +474,7 @@ pub fn reveal_in_app(
     }
 }
 
-/// Convenience wrapper accepting a parsed JSON body `{ "key": ..., "open": ... }`.
+/// Convenience wrapper accepting a parsed JSON body `{ "key": ..., "open": ..., "openAttachment": ... }`.
 pub fn reveal_in_app_json(
     app_port: u16,
     body: &Value,
@@ -440,6 +483,14 @@ pub fn reveal_in_app_json(
     let key = body.get("key").and_then(Value::as_str);
     if body.get("open").and_then(Value::as_bool) == Some(true) {
         opts.open = true;
+    }
+    if let Some(att) = body
+        .get("openAttachment")
+        .or_else(|| body.get("open_attachment"))
+        .and_then(Value::as_str)
+        .filter(|a| is_valid_key_token(a))
+    {
+        opts.open_attachment = Some(att.to_owned());
     }
     reveal_in_app(app_port, key, opts)
 }
@@ -676,6 +727,7 @@ mod tests {
                 })),
                 wait_ms: Some(4000),
                 open: false,
+                open_attachment: None,
             },
         );
         assert_eq!(r2.status, 200);
@@ -692,6 +744,7 @@ mod tests {
                 launch: Some(Box::new(|_| Ok(()))),
                 wait_ms: Some(300),
                 open: false,
+                open_attachment: None,
             },
         );
         assert_eq!(r3.status, 504);
