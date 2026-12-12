@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { extractSearchResults } from "./multi_extract.ts";
+
 export type ItemIconKey =
 	| "article"
 	| "preprint"
@@ -586,6 +588,25 @@ export function installPageDetector(): void {
 
 	// Initial detection at document_idle
 	report();
+
+	// Answer read-only search-result listing requests immediately without requiring scripting injection.
+	globalThis.chrome?.runtime?.onMessage?.addListener((message, _sender, sendResponse) => {
+		if (!message || typeof message !== "object") return false;
+		if ((message as { type?: unknown }).type !== "zinc:extractSearchResults") return false;
+		if (win.__ZINC_CONTENT_SCRIPT_INSTALLED__) return false;
+		try {
+			sendResponse({
+				ok: true,
+				items: extractSearchResults(document, window.location.href),
+			});
+		} catch (err) {
+			sendResponse({
+				ok: false,
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+		return false;
+	});
 
 	// Re-detect on SPA history navigation
 	window.addEventListener("popstate", scheduleReport);
