@@ -536,6 +536,8 @@ fn hovering_onto_citation_card_body_keeps_card_open_in_pdf_and_reading_view(
             cx,
         );
     });
+    vcx.executor().advance_clock(Duration::from_millis(200));
+    vcx.run_until_parked();
     redraw(vcx, &reader);
     assert!(vcx.read(|cx| reader.read(cx).has_open_popover_for_test()));
 
