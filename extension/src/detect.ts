@@ -37,6 +37,11 @@ export interface PageDetectionResult {
 	label: string;
 	isPdf: boolean;
 	hasPdf: boolean;
+	/** Absolute `<link rel="canonical">` URL, when the page declares one. */
+	canonicalUrl?: string;
+	doi?: string;
+	pmid?: string;
+	arxivId?: string;
 }
 
 const DETECT_FLAG = "__ZINC_PAGE_DETECTOR_INSTALLED__";
@@ -84,17 +89,147 @@ function metaContent(doc: Document, selectors: readonly string[]): string | unde
 	return undefined;
 }
 
-function hasPdfAttachmentHint(doc: Document): boolean {
+function resolveHttpUrl(raw: string | null | undefined, baseUrl: string): URL | undefined {
+	const trimmed = raw?.trim();
+	if (!trimmed) return undefined;
+	try {
+		const resolved = new URL(trimmed, baseUrl);
+		if (resolved.protocol === "http:" || resolved.protocol === "https:") return resolved;
+	} catch {
+		// ignore invalid URLs
+	}
+	return undefined;
+}
+
+/** True when an anchor target looks like a publisher PDF download link. */
+function looksLikePdfLink(target: URL): boolean {
+	const path = target.pathname.toLowerCase();
+	if (/\.pdf$/.test(path)) return true;
+	if (
+		path.includes("/pdf/") ||
+		path.endsWith("/pdf") ||
+		path.includes("/pdfdirect/") ||
+		path.includes("/pdfs/") ||
+		path.includes("/action/showpdf")
+	) {
+		return true;
+	}
+	return (
+		target.searchParams.get("download")?.toLowerCase() === "pdf" ||
+		target.searchParams.get("type")?.toLowerCase() === "pdf"
+	);
+}
+
+const PDF_ANCHOR_CUE_SELECTOR = [
+	'a[href][data-track-action*="pdf" i]',
+	'a[href][data-test*="pdf" i]',
+	'a[href][aria-label*="pdf" i]',
+].join(", ");
+
+function hasPdfAttachmentHint(doc: Document, url: string): boolean {
 	if (
 		metaContent(doc, [
 			'meta[name="citation_pdf_url" i]',
 			'meta[name="eprints.document_url" i]',
 			'meta[name="wkhealth_pdf_url" i]',
+			'meta[name="bepress_citation_pdf_url" i]',
 		])
 	) {
 		return true;
 	}
-	return doc.querySelector('link[rel="alternate" i][type="application/pdf" i]') !== null;
+	if (doc.querySelector('link[rel="alternate" i][type="application/pdf" i]') !== null) {
+		return true;
+	}
+
+	let parsed: URL | null = null;
+	try {
+		parsed = new URL(url);
+	} catch {
+		parsed = null;
+	}
+	if (parsed) {
+		const host = parsed.hostname.toLowerCase();
+		const path = parsed.pathname.toLowerCase();
+		if (hostMatches(host, "arxiv.org") && /^\/abs\/[^/]/.test(path)) return true;
+		if (
+			(hostMatches(host, "biorxiv.org") || hostMatches(host, "medrxiv.org")) &&
+			path.startsWith("/content/")
+		) {
+			return true;
+		}
+	}
+
+	const cueAnchors = doc.querySelectorAll<HTMLAnchorElement>(PDF_ANCHOR_CUE_SELECTOR);
+	for (let i = 0; i < cueAnchors.length && i < 50; i++) {
+		if (resolveHttpUrl(cueAnchors[i]!.getAttribute("href"), url)) return true;
+	}
+
+	const anchors = doc.querySelectorAll<HTMLAnchorElement>("a[href]");
+	for (let i = 0; i < anchors.length && i < 250; i++) {
+		const target = resolveHttpUrl(anchors[i]!.getAttribute("href"), url);
+		if (target && looksLikePdfLink(target)) return true;
+	}
+	return false;
+}
+
+const DOI_PATTERN = /10\.\d{4,9}\/[^\s"<>]+/;
+
+function normalizeDoi(raw: string | null | undefined): string | undefined {
+	const value = raw?.trim();
+	if (!value) return undefined;
+	const match = DOI_PATTERN.exec(value);
+	if (!match) return undefined;
+	const doi = match[0].replace(/[/.,;]+$/, "");
+	return doi || undefined;
+}
+
+function extractDoi(doc: Document, pathname: string): string | undefined {
+	const fromMeta = metaContent(doc, [
+		'meta[name="citation_doi" i]',
+		'meta[name="prism.doi" i]',
+	]);
+	const normalizedMeta = normalizeDoi(fromMeta);
+	if (normalizedMeta) return normalizedMeta;
+
+	const dcIdentifiers = doc.querySelectorAll<HTMLMetaElement>('meta[name="dc.identifier" i]');
+	for (let i = 0; i < dcIdentifiers.length; i++) {
+		const content = dcIdentifiers[i]!.getAttribute("content")?.trim();
+		if (content && /^(doi:\s*|https?:\/\/(dx\.)?doi\.org\/)?10\./i.test(content)) {
+			const doi = normalizeDoi(content);
+			if (doi) return doi;
+		}
+	}
+
+	let decodedPath = pathname;
+	try {
+		decodedPath = decodeURIComponent(pathname);
+	} catch {
+		// keep the raw pathname
+	}
+	const fromPath = /\/doi\/(?:(?:full|abs|pdf|epdf|pdfdirect)\/)?(10\.\d{4,9}\/[^\s?#]+)/i.exec(
+		decodedPath,
+	);
+	return normalizeDoi(fromPath?.[1]);
+}
+
+function extractPmid(doc: Document, url: string): string | undefined {
+	const fromMeta = metaContent(doc, ['meta[name="citation_pmid" i]']);
+	if (fromMeta && /^\d+$/.test(fromMeta)) return fromMeta;
+	return /pubmed\.ncbi\.nlm\.nih\.gov\/(\d+)/i.exec(url)?.[1];
+}
+
+function extractArxivId(doc: Document, url: string): string | undefined {
+	const fromMeta = metaContent(doc, ['meta[name="citation_arxiv_id" i]']);
+	const cleanedMeta = fromMeta?.replace(/^arxiv:\s*/i, "").trim();
+	if (cleanedMeta) return cleanedMeta;
+	const fromUrl = /arxiv\.org\/(?:abs|pdf)\/([^\s?#]+)/i.exec(url)?.[1];
+	const id = fromUrl?.replace(/\.pdf$/i, "").replace(/\/+$/, "");
+	return id || undefined;
+}
+
+function extractCanonicalUrl(doc: Document, url: string): string | undefined {
+	const href = doc.querySelector<HTMLLinkElement>('link[rel="canonical" i]')?.getAttribute("href");
+	return resolveHttpUrl(href, url)?.href;
 }
 
 function collectJsonLdTypes(doc: Document): Set<string> {
@@ -195,6 +330,30 @@ const PREPRINT_DOMAINS = ["arxiv.org", "biorxiv.org", "medrxiv.org", "ssrn.com",
  * Never makes network requests or serializes page bodies.
  */
 export function detectPageItemType(doc: Document, url: string): PageDetectionResult {
+	const result = classifyPage(doc, url);
+	// Listing pages describe many items, so a single identifier would be misleading.
+	if (result.itemType === "multiple") return result;
+
+	let pathname = "";
+	try {
+		pathname = new URL(url).pathname;
+	} catch {
+		pathname = "";
+	}
+	const canonicalUrl = extractCanonicalUrl(doc, url);
+	const doi = extractDoi(doc, pathname);
+	const pmid = extractPmid(doc, url);
+	const arxivId = extractArxivId(doc, url);
+	return {
+		...result,
+		...(canonicalUrl ? { canonicalUrl } : {}),
+		...(doi ? { doi } : {}),
+		...(pmid ? { pmid } : {}),
+		...(arxivId ? { arxivId } : {}),
+	};
+}
+
+function classifyPage(doc: Document, url: string): PageDetectionResult {
 	let parsed: URL | null = null;
 	try {
 		parsed = new URL(url);
@@ -214,7 +373,7 @@ export function detectPageItemType(doc: Document, url: string): PageDetectionRes
 		return buildResult("pdf", true, true);
 	}
 
-	const hasPdf = hasPdfAttachmentHint(doc);
+	const hasPdf = hasPdfAttachmentHint(doc, url);
 
 	// 2. Multi-item search/listing pages (folder icon)
 	if (
@@ -389,7 +548,16 @@ export function installPageDetector(): void {
 		const url = window.location.href;
 		if (!/^https?:/i.test(url)) return;
 		const detected = detectPageItemType(document, url);
-		const sig = `${url}|${detected.itemType}|${detected.isPdf ? 1 : 0}|${detected.hasPdf ? 1 : 0}`;
+		const sig = [
+			url,
+			detected.itemType,
+			detected.isPdf ? 1 : 0,
+			detected.hasPdf ? 1 : 0,
+			detected.canonicalUrl ?? "",
+			detected.doi ?? "",
+			detected.pmid ?? "",
+			detected.arxivId ?? "",
+		].join("|");
 		if (sig === lastSignature) return;
 		lastSignature = sig;
 		try {

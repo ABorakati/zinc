@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { FramedPortClient, ProtocolError, decodeUtf8 } from "./protocol.ts";
+import { FramedPortClient, ProtocolError, decodeUtf8, encodeBase64 } from "./protocol.ts";
 import type {
 	CapturedPage,
 	CollectionSummary,
+	ExistingItemMatch,
+	ExistingPdfAttachment,
 	ExtensionSettings,
 	PortLike,
 	SaveResult,
@@ -43,6 +45,27 @@ export interface SaveOptions {
 	includePdf?: boolean;
 }
 
+/** Query for {@link ZincTransport.lookupExistingItem}; any subset of identifiers may be given. */
+export interface ExistingItemQuery {
+	url?: string;
+	canonicalUrl?: string;
+	doi?: string;
+	pmid?: string;
+	arxiv?: string;
+}
+
+export type AttachPdfBytesResult =
+	| { ok: true; attachmentKey: string; mode: TransportMode }
+	| { ok: false; error: string; mode?: TransportMode };
+
+export type OpenAttachmentResult =
+	| { ok: true; openedInApp?: boolean; openUrl?: string; pdfBase64?: string }
+	| { ok: false; error: string };
+
+export type RevealItemResult =
+	| { ok: true; openedInApp?: boolean; openLibrary?: boolean }
+	| { ok: false; error: string };
+
 interface HttpCallResult {
 	status: number;
 	data: unknown;
@@ -57,6 +80,8 @@ interface ActiveBackend {
 		http: string,
 		body?: unknown,
 	) => Promise<HttpCallResult>;
+	/** GET raw response bytes (the JSON-decoding `callApi` would corrupt a PDF). */
+	callBinary: (path: string) => Promise<{ status: number; body: Uint8Array }>;
 }
 
 function normalizeTags(tags?: string[]): string[] {
@@ -175,6 +200,10 @@ function parseAddUrlResponse(
 		(typeof obj.itemType === "string" && obj.itemType) ||
 		undefined;
 	const pdfUrl = typeof obj.pdfUrl === "string" ? obj.pdfUrl : undefined;
+	const pdfAttachmentKey =
+		typeof obj.pdfAttachmentKey === "string" && obj.pdfAttachmentKey
+			? obj.pdfAttachmentKey
+			: undefined;
 	const pdfAttached = typeof obj.pdfAttached === "boolean" ? obj.pdfAttached : undefined;
 	const pdfError =
 		typeof obj.pdfError === "string" && obj.pdfError.trim() ? obj.pdfError.trim() : undefined;
@@ -195,9 +224,52 @@ function parseAddUrlResponse(
 		duplicate: duplicate || undefined,
 		mode,
 		...(pdfUrl ? { pdfUrl } : {}),
+		...(pdfAttachmentKey ? { pdfAttachmentKey } : {}),
 		...(pdfAttached !== undefined ? { pdfAttached } : {}),
 		...(pdfError ? { pdfError } : {}),
 	};
+}
+
+function normalizePdfAttachment(raw: unknown): ExistingPdfAttachment | undefined {
+	if (!raw || typeof raw !== "object") return undefined;
+	const obj = raw as Record<string, unknown>;
+	if (typeof obj.key !== "string" || !obj.key) return undefined;
+	return {
+		key: obj.key,
+		title: typeof obj.title === "string" ? obj.title : "",
+		contentType: typeof obj.contentType === "string" ? obj.contentType : "application/pdf",
+		hasFile: obj.hasFile === true,
+	};
+}
+
+/** Accepts a bare match or one wrapped as `{ item }` / `{ match }` / `{ existingItem }`. */
+function normalizeExistingItem(raw: unknown): ExistingItemMatch | null {
+	if (!raw || typeof raw !== "object") return null;
+	const wrapper = raw as Record<string, unknown>;
+	const inner = wrapper.item ?? wrapper.match ?? wrapper.existingItem ?? raw;
+	if (!inner || typeof inner !== "object") return null;
+	const obj = inner as Record<string, unknown>;
+	if (typeof obj.key !== "string" || !obj.key) return null;
+	const pdfAttachment = normalizePdfAttachment(obj.pdfAttachment);
+	return {
+		key: obj.key,
+		title: typeof obj.title === "string" ? obj.title : "",
+		itemType: typeof obj.itemType === "string" ? obj.itemType : "",
+		collections: Array.isArray(obj.collections)
+			? obj.collections.filter((c): c is string => typeof c === "string")
+			: [],
+		...(pdfAttachment ? { pdfAttachment } : {}),
+	};
+}
+
+function extractCreatedKey(data: unknown): string | undefined {
+	if (!data || typeof data !== "object") return undefined;
+	const obj = data as Record<string, unknown>;
+	for (const candidate of [obj.attachment, obj.item, obj]) {
+		const fields = extractItemFields(candidate);
+		if (fields.key) return fields.key;
+	}
+	return typeof obj.attachmentKey === "string" && obj.attachmentKey ? obj.attachmentKey : undefined;
 }
 
 const PDF_NOT_REPORTED_ERROR =
@@ -675,9 +747,11 @@ export class ZincTransport {
 			tags: tags.length > 0 ? tags : undefined,
 			enrich: true,
 		};
-		if (pdfUrl) {
-			payload.pdfUrl = pdfUrl;
+		if (includePdf) {
+			// Always request an attachment: with no page-advertised URL, Desktop resolves an
+			// open-access PDF itself from the saved item's identifiers.
 			payload.attachPdf = true;
+			if (pdfUrl) payload.pdfUrl = pdfUrl;
 		}
 
 		try {
@@ -815,6 +889,176 @@ export class ZincTransport {
 		}
 	}
 
+	/** Find the library item that already holds this page, by URL or DOI/PMID/arXiv ID. */
+	async lookupExistingItem(
+		settings: ExtensionSettings,
+		query: ExistingItemQuery,
+	): Promise<ExistingItemMatch | null> {
+		const params = new URLSearchParams();
+		for (const [name, value] of Object.entries(query)) {
+			if (typeof value === "string" && value.trim()) params.set(name, value.trim());
+		}
+		if (params.size === 0) return null;
+
+		try {
+			const resolved = await this.resolveBackend(settings);
+			if (!resolved.backend) return null;
+			const res = await resolved.backend.callApi("GET", `/api/items/lookup?${params.toString()}`);
+			if (res.status < 200 || res.status >= 300) return null;
+			return normalizeExistingItem(res.data);
+		} catch {
+			return null;
+		}
+	}
+
+	/** Attach PDF bytes (already fetched in the page, with its cookies) to an existing item. */
+	async attachPdfBytes(
+		settings: ExtensionSettings,
+		parentKey: string,
+		pdf: { filename: string; dataBase64: string },
+	): Promise<AttachPdfBytesResult> {
+		const resolved = await this.resolveBackend(settings);
+		if (!resolved.backend) {
+			return {
+				ok: false,
+				mode: "offline",
+				error: resolved.error || "Zinc is unavailable. Open Zinc Desktop or enable the browser library.",
+			};
+		}
+		const backend = resolved.backend;
+		try {
+			const res = await backend.callApi("POST", "/api/add/file", {
+				mode: "imported_file",
+				name: pdf.filename,
+				contentType: "application/pdf",
+				dataBase64: pdf.dataBase64,
+				parentKey,
+			});
+			if (res.status < 200 || res.status >= 300) {
+				return {
+					ok: false,
+					mode: backend.mode,
+					error: extractErrorMessage(res.data, `Attaching the PDF failed (HTTP ${res.status})`),
+				};
+			}
+			const attachmentKey = extractCreatedKey(res.data);
+			if (!attachmentKey) {
+				return {
+					ok: false,
+					mode: backend.mode,
+					error: extractErrorMessage(res.data, "Zinc did not return the attachment key"),
+				};
+			}
+			return { ok: true, attachmentKey, mode: backend.mode };
+		} catch (err) {
+			return {
+				ok: false,
+				mode: backend.mode,
+				error: err instanceof Error ? err.message : String(err),
+			};
+		}
+	}
+
+	/**
+	 * Open a stored PDF. Desktop GUI opens it in the app; a headless daemon serves the file over
+	 * loopback HTTP; the native host and browser library hand back the bytes.
+	 */
+	async openAttachment(
+		settings: ExtensionSettings,
+		itemKey: string,
+		attachmentKey: string,
+	): Promise<OpenAttachmentResult> {
+		const resolved = await this.resolveBackend(settings);
+		if (!resolved.backend) {
+			return { ok: false, error: resolved.error || "Zinc is unavailable." };
+		}
+		const backend = resolved.backend;
+		const filePath = `/api/attachments/${encodeURIComponent(attachmentKey)}/file`;
+
+		try {
+			if (backend.mode === "desktop") {
+				const base = `http://127.0.0.1:${settings.desktopPort}`;
+				if ((await this.desktopRole(base)) === "gui") {
+					const res = await backend.callApi("POST", "/api/ui/reveal", {
+						key: itemKey,
+						open: true,
+						openAttachment: attachmentKey,
+					});
+					if (res.status >= 200 && res.status < 300) return { ok: true, openedInApp: true };
+				}
+				return { ok: true, openUrl: `${base}${filePath}` };
+			}
+
+			if (backend.mode === "native" && (await this.revealInNativeApp(backend, itemKey, true))) {
+				return { ok: true, openedInApp: true };
+			}
+
+			const file = await backend.callBinary(filePath);
+			if (file.status < 200 || file.status >= 300) {
+				return { ok: false, error: `Could not read the PDF (HTTP ${file.status})` };
+			}
+			return { ok: true, pdfBase64: encodeBase64(file.body) };
+		} catch (err) {
+			return { ok: false, error: err instanceof Error ? err.message : String(err) };
+		}
+	}
+
+	/** Show an item in the Zinc app when one is running; otherwise ask the caller to open the library. */
+	async revealItem(settings: ExtensionSettings, itemKey: string): Promise<RevealItemResult> {
+		try {
+			const resolved = await this.resolveBackend(settings);
+			const backend = resolved.backend;
+			if (backend?.mode === "desktop") {
+				const base = `http://127.0.0.1:${settings.desktopPort}`;
+				if ((await this.desktopRole(base)) === "gui") {
+					const res = await backend.callApi("POST", "/api/ui/reveal", {
+						key: itemKey,
+						open: false,
+					});
+					if (res.status >= 200 && res.status < 300) return { ok: true, openedInApp: true };
+				}
+			} else if (backend?.mode === "native") {
+				if (await this.revealInNativeApp(backend, itemKey, false)) {
+					return { ok: true, openedInApp: true };
+				}
+			}
+		} catch {
+			// fall through to opening the library
+		}
+		return { ok: true, openLibrary: true };
+	}
+
+	/** `"gui"` when the Desktop on this port is the interactive app, not a `--serve` daemon. */
+	private async desktopRole(baseUrl: string): Promise<string | undefined> {
+		const res = await this.fetchWithTimeout(
+			`${baseUrl}/api/internal/role`,
+			{ method: "GET", headers: { Accept: "application/json" } },
+			this.desktopHealthTimeoutMs,
+		);
+		if (!res.ok || !res.response || res.response.status < 200 || res.response.status >= 300) {
+			return undefined;
+		}
+		const body = await parseFetchBody(res.response);
+		if (body && typeof body === "object" && "role" in body && typeof body.role === "string") {
+			return body.role;
+		}
+		return undefined;
+	}
+
+	private async revealInNativeApp(
+		backend: ActiveBackend,
+		itemKey: string,
+		open: boolean,
+	): Promise<boolean> {
+		if (!backend.callMethod) return false;
+		try {
+			const res = await backend.callMethod("revealInApp", "POST", { key: itemKey, open });
+			return res.status >= 200 && res.status < 300;
+		} catch {
+			return false;
+		}
+	}
+
 	private async savePageViaConnectorSaveItems(
 		backend: ActiveBackend,
 		page: CapturedPage,
@@ -847,7 +1091,7 @@ export class ZincTransport {
 					target: `C${collectionKey}`,
 					tags: tags.join(", "),
 				})
-				.catch(() => {});
+				.catch(() => { });
 		}
 		const sessionRes = await backend
 			.callMethod("sessionItems", "POST", { sessionID })
@@ -992,6 +1236,10 @@ export class ZincTransport {
 						data: await parseFetchBody(res),
 					};
 				},
+				callBinary: async (path) => {
+					const res = await this.fetchFn(`${baseUrl}${path}`, { method: "GET" });
+					return { status: res.status, body: new Uint8Array(await res.arrayBuffer()) };
+				},
 				callMethod: async (methodName, httpMethod, body) => {
 					const init: RequestInit = {
 						method: httpMethod,
@@ -1124,6 +1372,15 @@ export class ZincTransport {
 					timeoutMs: this.portRequestTimeoutMs,
 				});
 				return parsePortResponse(res.status, res.body);
+			},
+			callBinary: async (path) => {
+				const res = await client.request({
+					method: "api",
+					http: "GET",
+					path,
+					timeoutMs: this.portRequestTimeoutMs,
+				});
+				return { status: res.status, body: res.body };
 			},
 			callMethod: async (method, http, body) => {
 				const res = await client.request({

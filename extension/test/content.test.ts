@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { MAX_HTML_BYTES, capturePageSnapshot, installContentScript } from "../src/content.ts";
+import {
+	MAX_HTML_BYTES,
+	MAX_PDF_BYTES,
+	capturePageSnapshot,
+	detectPdf,
+	fetchPdfBytesInPage,
+	installContentScript,
+} from "../src/content.ts";
 import type { ChromeApi } from "../src/types.ts";
 
 interface FakeElement {
@@ -90,6 +97,25 @@ function makeFakeEnv(opts: FakeDocOptions): { doc: Document; win: Window } {
 		}
 		if (s === 'meta[name="wkhealth_pdf_url" i]') {
 			return el.tagName === "META" && el.getAttribute("name")?.toLowerCase() === "wkhealth_pdf_url";
+		}
+		if (s === 'meta[name="bepress_citation_pdf_url" i]') {
+			return (
+				el.tagName === "META" &&
+				el.getAttribute("name")?.toLowerCase() === "bepress_citation_pdf_url"
+			);
+		}
+		if (s.includes("data-track-action")) {
+			// Attribute-cue selector list: any anchor carrying a PDF cue attribute.
+			return (
+				el.tagName === "A" &&
+				el.getAttribute("href") !== null &&
+				[
+					["data-track-action", /pdf/i],
+					["data-test", /pdf/i],
+					["aria-label", /download pdf/i],
+					["title", /pdf/i],
+				].some(([name, re]) => (re as RegExp).test(el.getAttribute(name as string) ?? ""))
+			);
 		}
 		if (s === 'link[rel="alternate" i][type="application/pdf" i]') {
 			return (
@@ -407,6 +433,299 @@ describe("capturePageSnapshot — metadata, canonical URL, title fallbacks, and 
 	});
 });
 
+function detect(url: string, children: { head?: FakeElement[]; body?: FakeElement[] } = {}) {
+	const { doc } = makeFakeEnv({
+		url,
+		headChildren: children.head ?? [],
+		bodyChildren: children.body ?? [],
+	});
+	return detectPdf(doc, url);
+}
+
+describe("detectPdf — in-page PDF link discovery", () => {
+	test("reads bepress_citation_pdf_url metadata", () => {
+		expect(
+			detect("https://repo.example/item/1", {
+				head: [makeEl("meta", { name: "bepress_citation_pdf_url", content: "/viewcontent.cgi?a=1" })],
+			}),
+		).toEqual({ isPdf: false, pdfUrl: "https://repo.example/viewcontent.cgi?a=1" });
+	});
+
+	test("maps arXiv abstract pages to the PDF URL, including old-style IDs and trailing slashes", () => {
+		expect(detect("https://arxiv.org/abs/2101.00001v2").pdfUrl).toBe(
+			"https://arxiv.org/pdf/2101.00001v2.pdf",
+		);
+		expect(detect("https://arxiv.org/abs/hep-th/9901001/").pdfUrl).toBe(
+			"https://arxiv.org/pdf/hep-th/9901001.pdf",
+		);
+		expect(detect("https://arxiv.org/list/cs.AI/recent").pdfUrl).toBeUndefined();
+	});
+
+	test("maps bioRxiv / medRxiv content pages to .full.pdf, stripping .full / .abstract / trailing slash", () => {
+		const expected = "https://www.biorxiv.org/content/10.1101/2020.01.01.123456v1.full.pdf";
+		for (const suffix of ["", ".full", ".abstract", "/", ".full/"]) {
+			expect(detect(`https://www.biorxiv.org/content/10.1101/2020.01.01.123456v1${suffix}`).pdfUrl).toBe(
+				expected,
+			);
+		}
+		expect(detect("https://www.medrxiv.org/content/10.1101/2021.02.03.21251234v2.full").pdfUrl).toBe(
+			"https://www.medrxiv.org/content/10.1101/2021.02.03.21251234v2.full.pdf",
+		);
+		expect(detect("https://www.biorxiv.org/about").pdfUrl).toBeUndefined();
+	});
+
+	test("citation_pdf_url metadata wins over the preprint URL rewrite", () => {
+		expect(
+			detect("https://arxiv.org/abs/2101.00001", {
+				head: [makeEl("meta", { name: "citation_pdf_url", content: "https://arxiv.org/pdf/2101.00001v9" })],
+			}).pdfUrl,
+		).toBe("https://arxiv.org/pdf/2101.00001v9");
+	});
+
+	test.each([
+		["/pdf/10.1021/acs.1", "https://journal.example/pdf/10.1021/acs.1"],
+		["/doi/pdfdirect/10.1002/abc", "https://journal.example/doi/pdfdirect/10.1002/abc"],
+		["/pdfs/2020/paper", "https://journal.example/pdfs/2020/paper"],
+		["/action/showPdf?pii=S0140", "https://journal.example/action/showPdf?pii=S0140"],
+		["/get?id=7&download=pdf", "https://journal.example/get?id=7&download=pdf"],
+		["/get?id=7&type=pdf", "https://journal.example/get?id=7&type=pdf"],
+	])("finds the publisher PDF anchor %s", (href: string, expected: string) => {
+		const result = detect("https://journal.example/article/1", {
+			body: [makeEl("a", { href: "/about" }, "About"), makeEl("a", { href }, "PDF")],
+		});
+		expect(result).toEqual({ isPdf: false, pdfUrl: expected });
+	});
+
+	test("falls back to anchors with PDF cue attributes and skips self-links", () => {
+		const url = "https://journal.example/article/1";
+		expect(
+			detect(url, {
+				body: [makeEl("a", { href: "/dl/77", "data-track-action": "download pdf" }, "Get")],
+			}).pdfUrl,
+		).toBe("https://journal.example/dl/77");
+		expect(
+			detect(url, { body: [makeEl("a", { href: "/dl/78", "data-test": "pdf-link" }, "Get")] }).pdfUrl,
+		).toBe("https://journal.example/dl/78");
+		expect(
+			detect(url, {
+				body: [makeEl("a", { href: "/dl/79", "aria-label": "Download PDF" }, "Get")],
+			}).pdfUrl,
+		).toBe("https://journal.example/dl/79");
+		expect(
+			detect(url, { body: [makeEl("a", { href: "/dl/80", title: "View PDF" }, "Get")] }).pdfUrl,
+		).toBe("https://journal.example/dl/80");
+
+		// `href="#"` and the page's own URL are not PDFs.
+		expect(
+			detect(url, {
+				body: [
+					makeEl("a", { href: "#", "data-track-action": "pdf" }, "Self"),
+					makeEl("a", { href: `${url}#top`, title: "PDF help" }, "Self"),
+				],
+			}),
+		).toEqual({ isPdf: false });
+	});
+
+	test("ignores non-PDF anchors", () => {
+		expect(
+			detect("https://journal.example/article/1", {
+				body: [
+					makeEl("a", { href: "/article/2" }, "Next"),
+					makeEl("a", { href: "/pdfx/readme" }, "Readme"),
+					makeEl("a", { href: "mailto:a@b.example?subject=pdf" }, "Mail"),
+				],
+			}),
+		).toEqual({ isPdf: false });
+	});
+});
+
+function pdfBytes(extra = 64): Uint8Array {
+	const body = new Uint8Array(5 + extra);
+	body.set([0x25, 0x50, 0x44, 0x46, 0x2d]);
+	for (let i = 5; i < body.length; i++) body[i] = i % 251;
+	return body;
+}
+
+describe("fetchPdfBytesInPage", () => {
+	const originalFetch = globalThis.fetch;
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+	});
+
+	function mockFetch(response: Response, seen?: Array<{ url: string; init?: RequestInit }>): void {
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			seen?.push({ url: String(input), init });
+			return response;
+		}) as typeof fetch;
+	}
+
+	test("downloads with page credentials and returns base64, filename, and byte length", async () => {
+		const bytes = pdfBytes();
+		const seen: Array<{ url: string; init?: RequestInit }> = [];
+		mockFetch(
+			new Response(bytes, {
+				status: 200,
+				headers: { "Content-Disposition": 'attachment; filename="Smith 2020.pdf"' },
+			}),
+			seen,
+		);
+		const res = await fetchPdfBytesInPage("https://publisher.example/files/x");
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.filename).toBe("Smith 2020.pdf");
+		expect(res.byteLength).toBe(bytes.byteLength);
+		expect(Buffer.from(res.dataBase64, "base64").equals(Buffer.from(bytes))).toBe(true);
+		expect(seen[0]?.url).toBe("https://publisher.example/files/x");
+		expect(seen[0]?.init?.credentials).toBe("include");
+		expect(seen[0]?.init?.headers).toEqual({ Accept: "application/pdf, */*;q=0.5" });
+	});
+
+	test("base64-encodes multi-megabyte PDFs without overflowing the stack or corrupting chunk seams", async () => {
+		const bytes = pdfBytes(3 * 1024 * 1024 + 1);
+		mockFetch(new Response(bytes, { status: 200 }));
+		const res = await fetchPdfBytesInPage("https://publisher.example/big.pdf");
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.byteLength).toBe(bytes.byteLength);
+		expect(Buffer.from(res.dataBase64, "base64").equals(Buffer.from(bytes))).toBe(true);
+	});
+
+	test("derives the filename from Content-Disposition filename*, then the URL path, then a default", async () => {
+		mockFetch(
+			new Response(pdfBytes(), {
+				headers: { "Content-Disposition": "attachment; filename*=UTF-8''Caf%C3%A9%20paper" },
+			}),
+		);
+		const star = await fetchPdfBytesInPage("https://publisher.example/x");
+		expect(star.ok && star.filename).toBe("Café paper.pdf");
+
+		mockFetch(new Response(pdfBytes()));
+		const fromUrl = await fetchPdfBytesInPage("https://publisher.example/files/My%20Paper.PDF?x=1");
+		expect(fromUrl.ok && fromUrl.filename).toBe("My Paper.PDF");
+
+		mockFetch(new Response(pdfBytes()));
+		const noSuffix = await fetchPdfBytesInPage("https://publisher.example/download/12345");
+		expect(noSuffix.ok && noSuffix.filename).toBe("12345.pdf");
+
+		mockFetch(new Response(pdfBytes()));
+		const fallback = await fetchPdfBytesInPage("https://publisher.example/");
+		expect(fallback.ok && fallback.filename).toBe("document.pdf");
+
+		mockFetch(
+			new Response(pdfBytes(), {
+				headers: { "Content-Disposition": 'attachment; filename="../../etc/passwd"' },
+			}),
+		);
+		const traversal = await fetchPdfBytesInPage("https://publisher.example/x");
+		expect(traversal.ok && traversal.filename).toBe("passwd.pdf");
+	});
+
+	test("rejects non-http(s) and malformed URLs without fetching", async () => {
+		let called = false;
+		globalThis.fetch = (async () => {
+			called = true;
+			return new Response(pdfBytes());
+		}) as unknown as typeof fetch;
+		for (const bad of ["file:///etc/passwd", "ftp://host/x.pdf", "javascript:alert(1)", "not a url", ""]) {
+			expect((await fetchPdfBytesInPage(bad)).ok).toBe(false);
+		}
+		expect(called).toBe(false);
+	});
+
+	test("rejects non-2xx responses", async () => {
+		mockFetch(new Response("denied", { status: 403 }));
+		expect(await fetchPdfBytesInPage("https://publisher.example/x.pdf")).toEqual({
+			ok: false,
+			error: "PDF download failed (HTTP 403)",
+		});
+	});
+
+	test("rejects bodies that do not start with %PDF-", async () => {
+		mockFetch(new Response("<html><body>Sign in</body></html>", { status: 200 }));
+		const html = await fetchPdfBytesInPage("https://publisher.example/x.pdf");
+		expect(html).toEqual({ ok: false, error: "The downloaded file is not a PDF" });
+
+		mockFetch(new Response(new Uint8Array([0x25, 0x50, 0x44]), { status: 200 }));
+		expect((await fetchPdfBytesInPage("https://publisher.example/x.pdf")).ok).toBe(false);
+	});
+
+	test("enforces the 50 MiB cap from Content-Length and while streaming", async () => {
+		expect(MAX_PDF_BYTES).toBe(50 * 1024 * 1024);
+
+		mockFetch(
+			new Response(pdfBytes(), {
+				headers: { "Content-Length": String(MAX_PDF_BYTES + 1) },
+			}),
+		);
+		const declared = await fetchPdfBytesInPage("https://publisher.example/x.pdf");
+		expect(declared.ok).toBe(false);
+		expect(!declared.ok && declared.error).toContain("50 MiB");
+
+		// No Content-Length: the stream itself is cut off once it passes the cap.
+		let pulled = 0;
+		const stream = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				const chunk = new Uint8Array(8 * 1024 * 1024);
+				if (pulled === 0) chunk.set([0x25, 0x50, 0x44, 0x46, 0x2d]);
+				pulled += chunk.byteLength;
+				controller.enqueue(chunk);
+			},
+		});
+		mockFetch(new Response(stream, { status: 200 }));
+		const streamed = await fetchPdfBytesInPage("https://publisher.example/x.pdf");
+		expect(streamed.ok).toBe(false);
+		expect(!streamed.ok && streamed.error).toContain("50 MiB");
+		expect(pulled).toBeLessThan(MAX_PDF_BYTES + 32 * 1024 * 1024);
+	});
+
+	test("reports network failures as errors instead of throwing", async () => {
+		globalThis.fetch = (async () => {
+			throw new TypeError("Failed to fetch");
+		}) as unknown as typeof fetch;
+		const res = await fetchPdfBytesInPage("https://publisher.example/x.pdf");
+		expect(res.ok).toBe(false);
+		expect(!res.ok && res.error).toContain("Failed to fetch");
+	});
+});
+
+describe("installContentScript — zinc:fetchPdfBytes", () => {
+	const originalFetch = globalThis.fetch;
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+	});
+
+	test("answers asynchronously and keeps the message channel open", async () => {
+		const listeners: Array<
+			(msg: unknown, sender: unknown, sendResponse: (res?: unknown) => void) => boolean | void
+		> = [];
+		globalThis.chrome = {
+			runtime: {
+				id: "ext-id",
+				onMessage: { addListener: (cb) => listeners.push(cb), removeListener: () => { } },
+			},
+		} as unknown as ChromeApi;
+		globalThis.fetch = (async () =>
+			new Response(pdfBytes(), { status: 200 })) as unknown as typeof fetch;
+
+		installContentScript();
+		// The extension tsconfig targets ES2022, which lacks `Promise.withResolvers`.
+		const goodReply = new Promise<unknown>((resolve) => {
+			const keepOpen = listeners[0]!(
+				{ type: "zinc:fetchPdfBytes", pdfUrl: "https://publisher.example/p.pdf" },
+				{},
+				resolve,
+			);
+			expect(keepOpen).toBe(true);
+		});
+		expect(await goodReply).toMatchObject({ ok: true, filename: "p.pdf", byteLength: 69 });
+
+		const badReply = new Promise<unknown>((resolve) => {
+			listeners[0]!({ type: "zinc:fetchPdfBytes" }, {}, resolve);
+		});
+		expect(await badReply).toMatchObject({ ok: false });
+	});
+});
+
 describe("installContentScript — message handler wiring", () => {
 	test("handles zinc:capturePage, ignores unknown messages, and installs idempotently", () => {
 		const listeners: Array<
@@ -417,7 +736,7 @@ describe("installContentScript — message handler wiring", () => {
 				id: "ext-id",
 				onMessage: {
 					addListener: (cb) => listeners.push(cb),
-					removeListener: () => {},
+					removeListener: () => { },
 				},
 			},
 		} as unknown as ChromeApi;

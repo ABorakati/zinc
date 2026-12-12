@@ -85,24 +85,41 @@ export interface TranslatorCatalogStatus {
 
 export type SaveResult =
 	| {
-			ok: true;
-			key: string;
-			title: string;
-			itemType?: string;
-			duplicate?: boolean;
-			mode: TransportMode;
-			pdfUrl?: string;
-			/** `true` only when Zinc downloaded the PDF and stored it as an attachment. */
-			pdfAttached?: boolean;
-			/** Why a requested PDF could not be attached; the item itself was still saved. */
-			pdfError?: string;
-			matchedTranslator?: MatchedTranslatorSummary;
-	  }
+		ok: true;
+		key: string;
+		title: string;
+		itemType?: string;
+		duplicate?: boolean;
+		mode: TransportMode;
+		pdfUrl?: string;
+		/** Key of the stored PDF attachment when Zinc reports one. */
+		pdfAttachmentKey?: string;
+		/** `true` only when Zinc downloaded the PDF and stored it as an attachment. */
+		pdfAttached?: boolean;
+		/** Why a requested PDF could not be attached; the item itself was still saved. */
+		pdfError?: string;
+		matchedTranslator?: MatchedTranslatorSummary;
+	}
 	| {
-			ok: false;
-			error: string;
-			mode?: TransportMode;
-	  };
+		ok: false;
+		error: string;
+		mode?: TransportMode;
+	};
+
+export interface ExistingPdfAttachment {
+	key: string;
+	title: string;
+	contentType: string;
+	hasFile: boolean;
+}
+
+export interface ExistingItemMatch {
+	key: string;
+	title: string;
+	itemType: string;
+	collections: string[];
+	pdfAttachment?: ExistingPdfAttachment;
+}
 
 export interface ActiveTabSummary {
 	id?: number;
@@ -113,6 +130,11 @@ export interface ActiveTabSummary {
 	detectedItemType?: string;
 	detectedLabel?: string;
 	hasPdf?: boolean;
+	doi?: string;
+	pmid?: string;
+	arxivId?: string;
+	canonicalUrl?: string;
+	existingItem?: ExistingItemMatch;
 }
 
 export interface PopupState {
@@ -141,6 +163,7 @@ export interface SaveCurrentTabMessage {
 	collectionKey?: string;
 	tags?: string[];
 	includePdf?: boolean;
+	fromPopup?: boolean;
 }
 
 export interface SaveIdentifierMessage {
@@ -148,7 +171,34 @@ export interface SaveIdentifierMessage {
 	identifier: string;
 	collectionKey?: string;
 	tags?: string[];
+	fromPopup?: boolean;
 }
+
+export interface OpenPdfMessage {
+	type: "zinc:openPdf";
+	itemKey: string;
+	attachmentKey: string;
+}
+
+export interface RevealItemMessage {
+	type: "zinc:revealItem";
+	itemKey: string;
+}
+
+export interface AttachPdfToExistingMessage {
+	type: "zinc:attachPdfToExisting";
+	tabId?: number;
+	itemKey: string;
+}
+
+export interface FetchPdfBytesMessage {
+	type: "zinc:fetchPdfBytes";
+	pdfUrl: string;
+}
+
+export type FetchPdfBytesResponse =
+	| { ok: true; dataBase64: string; filename: string; byteLength: number }
+	| { ok: false; error: string };
 
 export interface OpenLibraryMessage {
 	type: "zinc:openLibrary";
@@ -182,6 +232,9 @@ export type ExtensionRpcRequest =
 	| SaveCurrentTabMessage
 	| SaveIdentifierMessage
 	| OpenLibraryMessage
+	| OpenPdfMessage
+	| RevealItemMessage
+	| AttachPdfToExistingMessage
 	| GetSettingsMessage
 	| SaveSettingsMessage
 	| GetTranslatorStatusMessage
@@ -217,7 +270,7 @@ export interface CapturePageMessage {
 	type: "zinc:capturePage";
 }
 
-export type ContentScriptMessage = ToastMessage | CapturePageMessage;
+export type ContentScriptMessage = ToastMessage | CapturePageMessage | FetchPdfBytesMessage;
 
 // ---------------------------------------------------------------------------
 // Browser-Library Offscreen Contract Messages (CONTRACT.md)

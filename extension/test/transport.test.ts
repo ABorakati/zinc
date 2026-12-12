@@ -247,6 +247,8 @@ describe("ZincTransport 3-tier waterfall", () => {
 			collectionKey: "COL1",
 			tags: ["surgery", "review"],
 			enrich: true,
+			// Auto-attach is on by default; Desktop resolves an open-access PDF when no URL is known.
+			attachPdf: true,
 		});
 
 		const idSaved = await transport.saveIdentifier(settings, "10.1000/xyz123", {
@@ -441,7 +443,7 @@ describe("ZincTransport 3-tier waterfall", () => {
 		});
 
 		const transport = new ZincTransport({
-			ensureBrowserDb: async () => {},
+			ensureBrowserDb: async () => { },
 			connectBrowserDb: () => browserPort,
 		});
 
@@ -939,7 +941,7 @@ describe("ZincTransport collection override and PDF attachment outcome", () => {
 				path === "/api/add/url"
 					? saved()
 					: jsonResponse({ added: [{ data: { key: "D1", title: "Id" } }], existing: [], failed: [] }),
-			recorded),
+				recorded),
 		});
 
 		await transport.savePage(withDefault, articlePage, { collectionKey: "" });
@@ -984,6 +986,40 @@ describe("ZincTransport collection override and PDF attachment outcome", () => {
 		expect(recorded[0]?.body).toMatchObject({
 			pdfUrl: "https://journal.example/direct.pdf",
 			attachPdf: true,
+		});
+	});
+
+	test("includePdf with no known PDF URL still asks Desktop to attach (open-access fallback)", async () => {
+		const recorded: Recorded[] = [];
+		const transport = new ZincTransport({
+			fetch: desktopFetch(() => saved({ pdfAttached: true, pdfAttachmentKey: "ATT9" }), recorded),
+		});
+		const res = await transport.savePage(
+			withDefault,
+			{ url: "https://journal.example/paper", title: "Paper", html: "<html></html>", isPdf: false },
+			{ includePdf: true },
+		);
+		expect(recorded[0]?.body.attachPdf).toBe(true);
+		expect(recorded[0]?.body).not.toHaveProperty("pdfUrl");
+		expect(res).toMatchObject({ ok: true, pdfAttached: true, pdfAttachmentKey: "ATT9" });
+	});
+
+	test("preserves pdfAttachmentKey and the resolved pdfUrl reported by Desktop", async () => {
+		const transport = new ZincTransport({
+			fetch: desktopFetch(() =>
+				saved({
+					pdfAttached: true,
+					pdfAttachmentKey: "ATT1",
+					pdfUrl: "https://europepmc.org/articles/PMC1?pdf=render",
+				}),
+			),
+		});
+		const res = await transport.savePage(withDefault, articlePage, { includePdf: true });
+		expect(res).toMatchObject({
+			ok: true,
+			pdfAttached: true,
+			pdfAttachmentKey: "ATT1",
+			pdfUrl: "https://europepmc.org/articles/PMC1?pdf=render",
 		});
 	});
 
@@ -1042,5 +1078,382 @@ describe("ZincTransport collection override and PDF attachment outcome", () => {
 		const res = await transport.savePage(withDefault, articlePage, { includePdf: true });
 		expect(res).toMatchObject({ ok: true, pdfAttached: false });
 		expect(res.ok && res.pdfError).toContain("Update Zinc Desktop");
+	});
+});
+
+describe("ZincTransport existing-item lookup, PDF bytes, open and reveal", () => {
+	interface Seen {
+		method: string;
+		path: string;
+		search: string;
+		body?: Record<string, unknown>;
+	}
+
+	function desktopRouter(
+		routes: Record<string, (seen: Seen) => Response>,
+		seen: Seen[] = [],
+	): typeof fetch {
+		return (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = new URL(typeof input === "string" ? input : input.toString());
+			if (url.pathname === "/api/health") return jsonResponse({ ok: true, version: "1.0.0" });
+			const entry: Seen = {
+				method: init?.method ?? "GET",
+				path: url.pathname,
+				search: url.search,
+				body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+			};
+			seen.push(entry);
+			const route = routes[`${entry.method} ${url.pathname}`];
+			return route ? route(entry) : jsonResponse({ error: "not found" }, 404);
+		}) as typeof fetch;
+	}
+
+	const desktop: ExtensionSettings = { ...DEFAULT_SETTINGS, mode: "desktop", desktopPort: 23999 };
+	const native: ExtensionSettings = { ...DEFAULT_SETTINGS, mode: "native" };
+	const browser: ExtensionSettings = { ...DEFAULT_SETTINGS, mode: "browser" };
+	const offlineFetch = (async () => {
+		throw new TypeError("ECONNREFUSED");
+	}) as unknown as typeof fetch;
+
+	describe("lookupExistingItem", () => {
+		test("queries /api/items/lookup with every given identifier and normalizes the match", async () => {
+			const seen: Seen[] = [];
+			const transport = new ZincTransport({
+				fetch: desktopRouter(
+					{
+						"GET /api/items/lookup": () =>
+							jsonResponse({
+								key: "ITEM1",
+								title: "Paper",
+								itemType: "journalArticle",
+								collections: ["COL1", 7, "COL2"],
+								pdfAttachment: {
+									key: "ATT1",
+									title: "Full Text PDF",
+									contentType: "application/pdf",
+									hasFile: true,
+								},
+							}),
+					},
+					seen,
+				),
+			});
+			const match = await transport.lookupExistingItem(desktop, {
+				url: "https://j.example/a?x=1",
+				canonicalUrl: "https://j.example/a",
+				doi: "10.1000/a b",
+				pmid: "123",
+				arxiv: "2101.00001",
+			});
+			expect(match).toEqual({
+				key: "ITEM1",
+				title: "Paper",
+				itemType: "journalArticle",
+				collections: ["COL1", "COL2"],
+				pdfAttachment: {
+					key: "ATT1",
+					title: "Full Text PDF",
+					contentType: "application/pdf",
+					hasFile: true,
+				},
+			});
+			expect(Object.fromEntries(new URLSearchParams(seen[0]!.search))).toEqual({
+				url: "https://j.example/a?x=1",
+				canonicalUrl: "https://j.example/a",
+				doi: "10.1000/a b",
+				pmid: "123",
+				arxiv: "2101.00001",
+			});
+		});
+
+		test("unwraps { item } responses and omits an absent PDF attachment", async () => {
+			const transport = new ZincTransport({
+				fetch: desktopRouter({
+					"GET /api/items/lookup": () =>
+						jsonResponse({ item: { key: "ITEM2", title: "T", itemType: "webpage" } }),
+				}),
+			});
+			expect(await transport.lookupExistingItem(desktop, { doi: "10.1/x" })).toEqual({
+				key: "ITEM2",
+				title: "T",
+				itemType: "webpage",
+				collections: [],
+			});
+		});
+
+		test("returns null for no identifiers, 404, an empty body, errors, and offline", async () => {
+			const seen: Seen[] = [];
+			const none = new ZincTransport({ fetch: desktopRouter({}, seen) });
+			expect(await none.lookupExistingItem(desktop, {})).toBeNull();
+			expect(await none.lookupExistingItem(desktop, { url: "  ", doi: "" })).toBeNull();
+			expect(seen).toHaveLength(0);
+
+			expect(await none.lookupExistingItem(desktop, { url: "https://j.example/a" })).toBeNull();
+
+			for (const route of [
+				() => jsonResponse(null),
+				() => jsonResponse({ found: false }),
+				() => jsonResponse({ error: "x" }, 500),
+			]) {
+				const transport = new ZincTransport({
+					fetch: desktopRouter({ "GET /api/items/lookup": route }),
+				});
+				expect(await transport.lookupExistingItem(desktop, { doi: "10.1/x" })).toBeNull();
+			}
+
+			const offline = new ZincTransport({ fetch: offlineFetch });
+			expect(await offline.lookupExistingItem(desktop, { doi: "10.1/x" })).toBeNull();
+		});
+	});
+
+	describe("attachPdfBytes", () => {
+		const pdf = { filename: "Smith 2020.pdf", dataBase64: "JVBERi0xLjQ=" };
+
+		test("POSTs an imported_file attachment under the parent and returns its key", async () => {
+			const seen: Seen[] = [];
+			const transport = new ZincTransport({
+				fetch: desktopRouter(
+					{ "POST /api/add/file": () => jsonResponse({ attachment: { key: "ATT7" } }, 201) },
+					seen,
+				),
+			});
+			expect(await transport.attachPdfBytes(desktop, "PARENT1", pdf)).toEqual({
+				ok: true,
+				attachmentKey: "ATT7",
+				mode: "desktop",
+			});
+			expect(seen[0]?.body).toEqual({
+				mode: "imported_file",
+				name: "Smith 2020.pdf",
+				contentType: "application/pdf",
+				dataBase64: "JVBERi0xLjQ=",
+				parentKey: "PARENT1",
+			});
+		});
+
+		test("accepts { key }, { item: { data: { key } } }, and { attachmentKey } responses", async () => {
+			for (const reply of [{ key: "A1" }, { item: { data: { key: "A1" } } }, { attachmentKey: "A1" }]) {
+				const transport = new ZincTransport({
+					fetch: desktopRouter({ "POST /api/add/file": () => jsonResponse(reply, 201) }),
+				});
+				expect(await transport.attachPdfBytes(desktop, "P", pdf)).toMatchObject({
+					ok: true,
+					attachmentKey: "A1",
+				});
+			}
+		});
+
+		test("reports HTTP errors, a missing key, and offline", async () => {
+			const failing = new ZincTransport({
+				fetch: desktopRouter({
+					"POST /api/add/file": () => jsonResponse({ error: "parent not found" }, 404),
+				}),
+			});
+			expect(await failing.attachPdfBytes(desktop, "P", pdf)).toEqual({
+				ok: false,
+				mode: "desktop",
+				error: "parent not found",
+			});
+
+			const keyless = new ZincTransport({
+				fetch: desktopRouter({ "POST /api/add/file": () => jsonResponse({ ok: true }, 201) }),
+			});
+			expect((await keyless.attachPdfBytes(desktop, "P", pdf)).ok).toBe(false);
+
+			const offline = new ZincTransport({ fetch: offlineFetch });
+			expect(await offline.attachPdfBytes(desktop, "P", pdf)).toMatchObject({
+				ok: false,
+				mode: "offline",
+			});
+		});
+
+		test("works through the native host", async () => {
+			const port = new SimulatedHostPort("native", "host-1", (req) =>
+				req.path === "/api/add/file"
+					? { status: 201, body: { attachment: { key: "NATATT" } } }
+					: { status: 404, body: {} },
+			);
+			const transport = new ZincTransport({ fetch: offlineFetch, connectNative: () => port });
+			expect(await transport.attachPdfBytes(native, "P", pdf)).toEqual({
+				ok: true,
+				attachmentKey: "NATATT",
+				mode: "native",
+			});
+			expect(port.calls.find((c) => c.path === "/api/add/file")?.body).toMatchObject({
+				parentKey: "P",
+				dataBase64: pdf.dataBase64,
+			});
+			transport.dispose();
+		});
+	});
+
+	describe("openAttachment", () => {
+		test("Desktop GUI opens the attachment inside the app", async () => {
+			const seen: Seen[] = [];
+			const transport = new ZincTransport({
+				fetch: desktopRouter(
+					{
+						"GET /api/internal/role": () => jsonResponse({ role: "gui" }),
+						"POST /api/ui/reveal": () => jsonResponse({ ok: true }),
+					},
+					seen,
+				),
+			});
+			expect(await transport.openAttachment(desktop, "ITEM1", "ATT1")).toEqual({
+				ok: true,
+				openedInApp: true,
+			});
+			expect(seen.find((s) => s.path === "/api/ui/reveal")?.body).toEqual({
+				key: "ITEM1",
+				open: true,
+				openAttachment: "ATT1",
+			});
+		});
+
+		test("a --serve daemon returns a loopback file URL instead of revealing", async () => {
+			const seen: Seen[] = [];
+			const transport = new ZincTransport({
+				fetch: desktopRouter({ "GET /api/internal/role": () => jsonResponse({ role: "serve" }) }, seen),
+			});
+			expect(await transport.openAttachment(desktop, "ITEM1", "AT/T 1")).toEqual({
+				ok: true,
+				openUrl: "http://127.0.0.1:23999/api/attachments/AT%2FT%201/file",
+			});
+			expect(seen.some((s) => s.path === "/api/ui/reveal")).toBe(false);
+		});
+
+		test("an older Desktop without the role endpoint is treated as a daemon", async () => {
+			const transport = new ZincTransport({ fetch: desktopRouter({}) });
+			expect(await transport.openAttachment(desktop, "ITEM1", "ATT1")).toEqual({
+				ok: true,
+				openUrl: "http://127.0.0.1:23999/api/attachments/ATT1/file",
+			});
+		});
+
+		test("a GUI whose reveal call fails falls back to the loopback file URL", async () => {
+			const transport = new ZincTransport({
+				fetch: desktopRouter({
+					"GET /api/internal/role": () => jsonResponse({ role: "gui" }),
+					"POST /api/ui/reveal": () => jsonResponse({ error: "no window" }, 500),
+				}),
+			});
+			expect(await transport.openAttachment(desktop, "ITEM1", "ATT1")).toMatchObject({
+				ok: true,
+				openUrl: "http://127.0.0.1:23999/api/attachments/ATT1/file",
+			});
+		});
+
+		test("native host reveals in the app when revealInApp succeeds", async () => {
+			const port = new SimulatedHostPort("native", "host-1", (req) =>
+				req.method === "revealInApp" ? { status: 200, body: { ok: true } } : { status: 404, body: {} },
+			);
+			const transport = new ZincTransport({ fetch: offlineFetch, connectNative: () => port });
+			expect(await transport.openAttachment(native, "ITEM1", "ATT1")).toEqual({
+				ok: true,
+				openedInApp: true,
+			});
+			expect(port.calls.find((c) => c.method === "revealInApp")?.body).toEqual({
+				key: "ITEM1",
+				open: true,
+			});
+			expect(port.calls.some((c) => c.path?.includes("/file"))).toBe(false);
+			transport.dispose();
+		});
+
+		test("native host without revealInApp returns the PDF bytes as base64", async () => {
+			const port = new SimulatedHostPort("native", "host-1", (req) =>
+				req.path === "/api/attachments/ATT1/file"
+					? { status: 200, body: { pdf: true } }
+					: { status: 404, body: { error: "unknown method" } },
+			);
+			const transport = new ZincTransport({ fetch: offlineFetch, connectNative: () => port });
+			const res = await transport.openAttachment(native, "ITEM1", "ATT1");
+			expect(res.ok && res.pdfBase64 && decodeUtf8(decodeBase64(res.pdfBase64))).toBe('{"pdf":true}');
+			transport.dispose();
+		});
+
+		test("browser library returns the stored file bytes, and reports a missing file", async () => {
+			const makeTransport = (status: number) => {
+				const port = new SimulatedHostPort("zinc-db", "browser-1", (req) =>
+					req.path === "/api/attachments/ATT1/file"
+						? { status, body: status === 200 ? { pdf: true } : { error: "missing" } }
+						: { status: 404, body: {} },
+				);
+				return new ZincTransport({
+					fetch: offlineFetch,
+					ensureBrowserDb: async () => { },
+					connectBrowserDb: () => port,
+				});
+			};
+
+			const ok = await makeTransport(200).openAttachment(browser, "ITEM1", "ATT1");
+			expect(ok.ok && ok.pdfBase64 && decodeUtf8(decodeBase64(ok.pdfBase64))).toBe('{"pdf":true}');
+
+			expect(await makeTransport(404).openAttachment(browser, "ITEM1", "ATT1")).toEqual({
+				ok: false,
+				error: "Could not read the PDF (HTTP 404)",
+			});
+		});
+
+		test("reports an error when no backend is reachable", async () => {
+			const transport = new ZincTransport({ fetch: offlineFetch });
+			expect((await transport.openAttachment(desktop, "ITEM1", "ATT1")).ok).toBe(false);
+		});
+	});
+
+	describe("revealItem", () => {
+		test("Desktop GUI shows the item without opening a tab", async () => {
+			const seen: Seen[] = [];
+			const transport = new ZincTransport({
+				fetch: desktopRouter(
+					{
+						"GET /api/internal/role": () => jsonResponse({ role: "gui" }),
+						"POST /api/ui/reveal": () => jsonResponse({ ok: true }),
+					},
+					seen,
+				),
+			});
+			expect(await transport.revealItem(desktop, "ITEM1")).toEqual({ ok: true, openedInApp: true });
+			expect(seen.find((s) => s.path === "/api/ui/reveal")?.body).toEqual({
+				key: "ITEM1",
+				open: false,
+			});
+		});
+
+		test("a --serve daemon, a failed reveal, and no backend all ask the caller to open the library", async () => {
+			const daemon = new ZincTransport({
+				fetch: desktopRouter({ "GET /api/internal/role": () => jsonResponse({ role: "serve" }) }),
+			});
+			expect(await daemon.revealItem(desktop, "ITEM1")).toEqual({ ok: true, openLibrary: true });
+
+			const broken = new ZincTransport({
+				fetch: desktopRouter({
+					"GET /api/internal/role": () => jsonResponse({ role: "gui" }),
+					"POST /api/ui/reveal": () => jsonResponse({ error: "x" }, 500),
+				}),
+			});
+			expect(await broken.revealItem(desktop, "ITEM1")).toEqual({ ok: true, openLibrary: true });
+
+			const offline = new ZincTransport({ fetch: offlineFetch });
+			expect(await offline.revealItem(desktop, "ITEM1")).toEqual({ ok: true, openLibrary: true });
+		});
+
+		test("native host reveals via revealInApp and falls back to openLibrary when unsupported", async () => {
+			const supported = new SimulatedHostPort("native", "host-1", (req) =>
+				req.method === "revealInApp" ? { status: 200, body: {} } : { status: 404, body: {} },
+			);
+			const withSupport = new ZincTransport({ fetch: offlineFetch, connectNative: () => supported });
+			expect(await withSupport.revealItem(native, "ITEM1")).toEqual({ ok: true, openedInApp: true });
+			expect(supported.calls.find((c) => c.method === "revealInApp")?.body).toEqual({
+				key: "ITEM1",
+				open: false,
+			});
+			withSupport.dispose();
+
+			const legacy = new SimulatedHostPort("native", "host-0", () => ({ status: 404, body: {} }));
+			const without = new ZincTransport({ fetch: offlineFetch, connectNative: () => legacy });
+			expect(await without.revealItem(native, "ITEM1")).toEqual({ ok: true, openLibrary: true });
+			without.dispose();
+		});
 	});
 });

@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { CapturedPage, ToastMessage, ToastStatus } from "./types.ts";
+import type {
+	CapturedPage,
+	FetchPdfBytesResponse,
+	ToastMessage,
+	ToastStatus,
+} from "./types.ts";
 
 /** Maximum serialized HTML size sent to Zinc (2 MiB UTF-8). */
 export const MAX_HTML_BYTES = 2 * 1024 * 1024;
+/** Maximum PDF size the content script fetches for attaching (50 MiB). */
+export const MAX_PDF_BYTES = 50 * 1024 * 1024;
 const MAX_HEAD_BYTES = 512 * 1024;
 const TOAST_HOST_ID = "zinc-connector-toast-host";
 const CONTENT_FLAG = "__ZINC_CONTENT_SCRIPT_INSTALLED__";
@@ -57,7 +64,67 @@ function resolveHttpUrl(raw: string | null | undefined, baseUrl: string): string
 	return undefined;
 }
 
-function detectPdf(doc: Document, url: string): { isPdf: boolean; pdfUrl?: string } {
+function stripHash(href: string): string {
+	const i = href.indexOf("#");
+	return i === -1 ? href : href.slice(0, i);
+}
+
+/** True when an anchor target looks like a publisher PDF download link. */
+function looksLikePdfLink(target: URL): boolean {
+	const path = target.pathname.toLowerCase();
+	if (/\.pdf$/.test(path)) return true;
+	if (
+		path.includes("/pdf/") ||
+		path.endsWith("/pdf") ||
+		path.includes("/pdfdirect/") ||
+		path.includes("/pdfs/") ||
+		path.includes("/action/showpdf")
+	) {
+		return true;
+	}
+	return (
+		target.searchParams.get("download")?.toLowerCase() === "pdf" ||
+		target.searchParams.get("type")?.toLowerCase() === "pdf"
+	);
+}
+
+const PDF_ANCHOR_CUE_SELECTOR = [
+	'a[href][data-track-action*="pdf" i]',
+	'a[href][data-test*="pdf" i]',
+	'a[href][aria-label*="download pdf" i]',
+	'a[href][title*="pdf" i]',
+].join(", ");
+
+/** Zotero-style PDF URL derived from well-known preprint server URL layouts. */
+function preprintPdfUrl(url: string): string | undefined {
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		return undefined;
+	}
+	const host = parsed.hostname.toLowerCase();
+	const isHost = (domain: string) => host === domain || host.endsWith(`.${domain}`);
+
+	if (isHost("arxiv.org")) {
+		const id = /^\/abs\/(.+?)\/*$/i.exec(parsed.pathname)?.[1];
+		if (id) return `https://arxiv.org/pdf/${id}.pdf`;
+		return undefined;
+	}
+	if (isHost("biorxiv.org") || isHost("medrxiv.org")) {
+		const rest = /^\/content\/(.+)$/i.exec(parsed.pathname)?.[1];
+		if (!rest) return undefined;
+		const bare = rest
+			.replace(/\/+$/, "")
+			.replace(/\.(?:full|abstract)(?:-text)?$/i, "")
+			.replace(/\/+$/, "");
+		if (!bare || /\.pdf$/i.test(bare)) return undefined;
+		return `https://${parsed.hostname}/content/${bare}.full.pdf`;
+	}
+	return undefined;
+}
+
+export function detectPdf(doc: Document, url: string): { isPdf: boolean; pdfUrl?: string } {
 	const embed = doc.querySelector<HTMLEmbedElement>('embed[type="application/pdf"]');
 	const looksLikePdfUrl = (() => {
 		try {
@@ -81,6 +148,7 @@ function detectPdf(doc: Document, url: string): { isPdf: boolean; pdfUrl?: strin
 		'meta[name="citation_pdf_url" i]',
 		'meta[name="eprints.document_url" i]',
 		'meta[name="wkhealth_pdf_url" i]',
+		'meta[name="bepress_citation_pdf_url" i]',
 	];
 	for (const selector of metaPdfSelectors) {
 		const el = doc.querySelector<HTMLMetaElement>(selector);
@@ -94,24 +162,171 @@ function detectPdf(doc: Document, url: string): { isPdf: boolean; pdfUrl?: strin
 	const resolvedAlt = resolveHttpUrl(altPdfLink?.getAttribute("href"), url);
 	if (resolvedAlt) return { isPdf: false, pdfUrl: resolvedAlt };
 
-	// Fallback: look for a direct `.pdf` link with obvious download/PDF cues.
+	const preprint = preprintPdfUrl(url);
+	if (preprint) return { isPdf: false, pdfUrl: preprint };
+
+	// Publisher PDF anchors: URL-shape matches first, then semantic attribute cues.
 	const anchors = doc.querySelectorAll<HTMLAnchorElement>("a[href]");
 	for (let i = 0; i < anchors.length && i < 250; i++) {
-		const a = anchors[i]!;
-		const href = a.getAttribute("href");
-		if (!href) continue;
-		const resolved = resolveHttpUrl(href, url);
+		const resolved = resolveHttpUrl(anchors[i]!.getAttribute("href"), url);
 		if (!resolved) continue;
 		try {
-			if (/\.pdf$/i.test(new URL(resolved).pathname)) {
-				return { isPdf: false, pdfUrl: resolved };
-			}
+			if (looksLikePdfLink(new URL(resolved))) return { isPdf: false, pdfUrl: resolved };
 		} catch {
 			// skip
 		}
 	}
 
+	const pageNoHash = stripHash(url);
+	const cueAnchors = doc.querySelectorAll<HTMLAnchorElement>(PDF_ANCHOR_CUE_SELECTOR);
+	for (let i = 0; i < cueAnchors.length && i < 50; i++) {
+		const resolved = resolveHttpUrl(cueAnchors[i]!.getAttribute("href"), url);
+		// Skip self-links such as `href="#"`: they point at the HTML page, not a PDF.
+		if (resolved && stripHash(resolved) !== pageNoHash) {
+			return { isPdf: false, pdfUrl: resolved };
+		}
+	}
+
 	return { isPdf: false };
+}
+
+function filenameFromContentDisposition(header: string | null): string | undefined {
+	if (!header) return undefined;
+	const star = /filename\*\s*=\s*([^']*)'[^']*'([^;]+)/i.exec(header);
+	if (star?.[2]) {
+		try {
+			return decodeURIComponent(star[2].trim().replace(/^"|"$/g, ""));
+		} catch {
+			// fall through to the plain filename
+		}
+	}
+	const plain = /filename\s*=\s*(?:"([^"]*)"|([^;]+))/i.exec(header);
+	const value = (plain?.[1] ?? plain?.[2])?.trim();
+	return value || undefined;
+}
+
+function sanitizePdfFilename(raw: string | undefined): string {
+	let name = (raw ?? "")
+		// eslint-disable-next-line no-control-regex
+		.replace(/[\u0000-\u001f\u007f]/g, "")
+		.split(/[\\/]/)
+		.pop()!
+		.trim();
+	if (!name || name === "." || name === "..") return "document.pdf";
+	if (!/\.pdf$/i.test(name)) name += ".pdf";
+	return name;
+}
+
+function derivePdfFilename(response: Response, pdfUrl: string): string {
+	const fromHeader = filenameFromContentDisposition(response.headers.get("content-disposition"));
+	if (fromHeader) return sanitizePdfFilename(fromHeader);
+	try {
+		const last = new URL(pdfUrl).pathname.split("/").filter(Boolean).pop();
+		if (last) {
+			let decoded = last;
+			try {
+				decoded = decodeURIComponent(last);
+			} catch {
+				// keep the raw segment
+			}
+			return sanitizePdfFilename(decoded);
+		}
+	} catch {
+		// fall through
+	}
+	return "document.pdf";
+}
+
+/** Base64-encode in chunks (a multiple of 3 bytes) so large PDFs never overflow the call stack. */
+function bytesToBase64(bytes: Uint8Array): string {
+	const CHUNK = 3 * 8192;
+	let out = "";
+	for (let i = 0; i < bytes.length; i += CHUNK) {
+		out += btoa(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK) as unknown as number[]));
+	}
+	return out;
+}
+
+const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d]; // "%PDF-"
+
+function hasPdfMagic(bytes: Uint8Array): boolean {
+	return PDF_MAGIC.every((b, i) => bytes[i] === b);
+}
+
+/**
+ * Download a PDF with the page's own cookies, SSO session, User-Agent, and Referer, so
+ * paywalled files that Zinc Desktop cannot fetch directly still reach the library.
+ */
+export async function fetchPdfBytesInPage(pdfUrl: string): Promise<FetchPdfBytesResponse> {
+	let target: URL;
+	try {
+		target = new URL(pdfUrl);
+	} catch {
+		return { ok: false, error: "Invalid PDF URL" };
+	}
+	if (target.protocol !== "http:" && target.protocol !== "https:") {
+		return { ok: false, error: "PDF URL must use http or https" };
+	}
+
+	try {
+		const response = await fetch(target.href, {
+			credentials: "include",
+			headers: { Accept: "application/pdf, */*;q=0.5" },
+		});
+		if (!response.ok) {
+			return { ok: false, error: `PDF download failed (HTTP ${response.status})` };
+		}
+		const tooLarge = `PDF is larger than ${MAX_PDF_BYTES / (1024 * 1024)} MiB`;
+		const declared = Number(response.headers.get("content-length"));
+		if (Number.isFinite(declared) && declared > MAX_PDF_BYTES) {
+			void response.body?.cancel().catch(() => { });
+			return { ok: false, error: tooLarge };
+		}
+
+		const notPdf = "The downloaded file is not a PDF";
+		let bytes: Uint8Array;
+		if (response.body) {
+			const reader = response.body.getReader();
+			const chunks: Uint8Array[] = [];
+			let total = 0;
+			for (; ;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				chunks.push(value);
+				total += value.byteLength;
+				if (total > MAX_PDF_BYTES) {
+					void reader.cancel().catch(() => { });
+					return { ok: false, error: tooLarge };
+				}
+				if (chunks.length === 1 && total >= PDF_MAGIC.length && !hasPdfMagic(value)) {
+					void reader.cancel().catch(() => { });
+					return { ok: false, error: notPdf };
+				}
+			}
+			bytes = new Uint8Array(total);
+			let offset = 0;
+			for (const chunk of chunks) {
+				bytes.set(chunk, offset);
+				offset += chunk.byteLength;
+			}
+		} else {
+			bytes = new Uint8Array(await response.arrayBuffer());
+			if (bytes.byteLength > MAX_PDF_BYTES) return { ok: false, error: tooLarge };
+		}
+
+		if (!hasPdfMagic(bytes)) return { ok: false, error: notPdf };
+		return {
+			ok: true,
+			dataBase64: bytesToBase64(bytes),
+			filename: derivePdfFilename(response, target.href),
+			byteLength: bytes.byteLength,
+		};
+	} catch (err) {
+		return {
+			ok: false,
+			error: `PDF download failed: ${err instanceof Error ? err.message : String(err)}`,
+		};
+	}
 }
 
 function buildCompactHead(doc: Document): string {
@@ -495,6 +710,13 @@ export function installContentScript(): void {
 			showQuietPaperToast(raw as ToastMessage);
 			sendResponse({ ok: true });
 			return false;
+		}
+
+		if (msg.type === "zinc:fetchPdfBytes") {
+			const pdfUrl = "pdfUrl" in msg && typeof msg.pdfUrl === "string" ? msg.pdfUrl : "";
+			void fetchPdfBytesInPage(pdfUrl).then(sendResponse);
+			// Keep the message channel open for the async reply.
+			return true;
 		}
 
 		if (msg.type === "zinc:capturePage") {
