@@ -27,7 +27,7 @@ const HANDLE = 1;
 /** Raw bytes per response chunk (base64 makes it 4/3 larger, under Chrome's 1 MB per message). */
 const CHUNK = 600_000;
 /** What the extension sees as the "Zotero" version (the connector only shows it in a few messages). */
-const ZOTERO_VERSION_HEADER = "7.0.0-zotero-next";
+const ZOTERO_VERSION_HEADER = "7.0.0-zinc";
 const JSON_HEADERS = { "Content-Type": "application/json", "X-Zotero-Version": ZOTERO_VERSION_HEADER };
 
 /** /api/integrations (tokens of connected services) and /api/sync (the local Zotero sync) do not exist in the browser library. */

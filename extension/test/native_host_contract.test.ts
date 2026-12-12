@@ -2,7 +2,7 @@
 //
 // Cross-layer Native-Messaging contract test: runs the real `ZincTransport` (extension/src/transport.ts)
 // and `FramedPortClient` (extension/src/protocol.ts) over Chrome's 4-byte LE length-prefixed stdio
-// protocol directly against the compiled Rust `zotero-next-host` binary backed by an isolated
+// protocol directly against the compiled Rust `zinc-host` binary backed by an isolated
 // temporary SQLite database (`ZN_DB`).
 //
 // Unlike unit tests using `SimulatedHostPort`, there are NO mocked frames or replies here:
@@ -22,7 +22,7 @@ import { DEFAULT_SETTINGS, type ExtensionSettings, type PortLike } from "../src/
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 
 function resolveNativeHostBin(): string | null {
-	const exe = process.platform === "win32" ? "zotero-next-host.exe" : "zotero-next-host";
+	const exe = process.platform === "win32" ? "zinc-host.exe" : "zinc-host";
 	const candidates = [
 		process.env.ZINC_NATIVE_HOST_BIN,
 		join(homedir(), ".local", "bin", exe),
@@ -42,17 +42,17 @@ const REQUIRE_NATIVE_HOST = process.env.ZINC_REQUIRE_NATIVE_HOST_CONTRACT === "1
 
 if (REQUIRE_NATIVE_HOST && !HOST_BIN) {
 	throw new Error(
-		"ZINC_REQUIRE_NATIVE_HOST_CONTRACT=1 was set, but compiled zotero-next-host binary was not found. " +
+		"ZINC_REQUIRE_NATIVE_HOST_CONTRACT=1 was set, but compiled zinc-host binary was not found. " +
 			"Set ZINC_NATIVE_HOST_BIN or build core/native/crates/zn-connector-host.",
 	);
 }
 
 /**
- * Bridges `PortLike` directly to a spawned `zotero-next-host` child process using
+ * Bridges `PortLike` directly to a spawned `zinc-host` child process using
  * Chrome Native Messaging 4-byte little-endian length-prefixed JSON frames.
  */
 class NativeStdioPort implements PortLike {
-	readonly name = "com.zotero_next.connector_host";
+	readonly name = "org.zinc.connector_host";
 	private readonly proc: ReturnType<typeof Bun.spawn>;
 	private readonly messageListeners = new Set<(message: unknown, port: PortLike) => void>();
 	private readonly disconnectListeners = new Set<(port: PortLike) => void>();
@@ -186,7 +186,7 @@ class NativeStdioPort implements PortLike {
 
 const describeContract = HOST_BIN ? describe : describe.skip;
 
-describeContract("Native-Host contract: ZincTransport <-> real zotero-next-host (framed stdio)", () => {
+describeContract("Native-Host contract: ZincTransport <-> real zinc-host (framed stdio)", () => {
 	let tmpDir: string;
 	let dbPath: string;
 	const spawnedPorts: NativeStdioPort[] = [];
@@ -311,7 +311,7 @@ describeContract("Native-Host contract: ZincTransport <-> real zotero-next-host 
 			client.close();
 		}
 
-		// 4. Exercise ZincTransport.savePage() against real zotero-next-host (`POST /api/add/url`).
+		// 4. Exercise ZincTransport.savePage() against real zinc-host (`POST /api/add/url`).
 		const pageRes = await transport.savePage(nativeSettings, {
 			url: "https://www.bbc.co.uk/news/articles/c1234567890o",
 			title: "Breakthrough in battery storage - BBC News",

@@ -42,7 +42,7 @@ $registry = "Software\ZincInstallerCheck-$id"
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$productName"
 $innoKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ZincInstallerCheck-$id-inno_is1"
 $wordKey = "HKCU:\$registry\word"
-$hostName = 'com.zotero_next.connector_host'
+$hostName = 'org.zinc.connector_host'
 $hostManifest = Join-Path $app "connector\$hostName.json"
 $browserKeys = @('Google\Chrome', 'Microsoft\Edge') | ForEach-Object {
     "HKCU:\$registry\$_\NativeMessagingHosts\$hostName"
@@ -160,7 +160,7 @@ Remove-Item -LiteralPath '$wordKey' -Recurse
     }
     if ($Connector) {
         $connDir = Join-Path $components 'connector'
-        Write-Fixture (Join-Path $connDir 'zotero-next-host.exe')
+        Write-Fixture (Join-Path $connDir 'zinc-host.exe')
         Write-Fixture (Join-Path $connDir 'connector-howto.html')
         Write-Fixture (Join-Path $connDir 'extension\manifest.json') '{}'
         foreach ($script in 'install.ps1', 'uninstall.ps1') {
@@ -210,13 +210,13 @@ function Invoke-Setup([string]$Exe, [string]$Case, [string[]]$Switches = @(), [s
 }
 
 function Assert-Connector([bool]$Present) {
-    Assert-Paths $app @('connector\zotero-next-host.exe', 'connector\install.ps1', 'connector\uninstall.ps1',
+    Assert-Paths $app @('connector\zinc-host.exe', 'connector\install.ps1', 'connector\uninstall.ps1',
         'connector\extension\manifest.json', 'connector\connector-howto.html', "connector\$hostName.json") $Present
     foreach ($key in $browserKeys) {
         if ((Test-Path -LiteralPath $key) -ne $Present) { throw "Unexpected registration at $key" }
         if ($Present -and (Get-Item -LiteralPath $key).GetValue('') -ne $hostManifest) { throw "Wrong manifest at $key" }
     }
-    if ($Present -and (Get-Content -Raw -LiteralPath $hostManifest | ConvertFrom-Json).path -ne (Join-Path $app 'connector\zotero-next-host.exe')) {
+    if ($Present -and (Get-Content -Raw -LiteralPath $hostManifest | ConvertFrom-Json).path -ne (Join-Path $app 'connector\zinc-host.exe')) {
         throw 'Connector manifest does not point at the installed host'
     }
     Assert-Paths $startMenu @('Zinc Connector - how to install.lnk') $Present
@@ -259,7 +259,7 @@ try {
 
     # An installer that offers neither component must leave an installed add-in and connector alone, and must not
     # stop the connector host (which deletes or renames its exe).
-    Write-Fixture (Join-Path $app 'connector\zotero-next-host.exe.old-fixture')
+    Write-Fixture (Join-Path $app 'connector\zinc-host.exe.old-fixture')
     Write-Fixture (Join-Path $app 'word\addin\installed-extra.txt')
     $appOnly = New-Installer app-only
     Invoke-Setup $appOnly app-only-upgrade
@@ -267,7 +267,7 @@ try {
     Assert-Installed $true
     Assert-Word $true
     Assert-Connector $true
-    Assert-Paths $app @('connector\zotero-next-host.exe.old-fixture', 'word\addin\installed-extra.txt')
+    Assert-Paths $app @('connector\zinc-host.exe.old-fixture', 'word\addin\installed-extra.txt')
     Remove-Item -LiteralPath $appOnly
 
     # Remove settings and logs: only the known files go

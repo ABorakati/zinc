@@ -10,6 +10,7 @@ import {
 	MAX_RECENT_SAVES,
 	STORAGE_KEY_RECENT_SAVES,
 	STORAGE_KEY_SETTINGS,
+	normalizeNativeHostName,
 	type ActiveTabSummary,
 	type CapturedPage,
 	type ChromeContextMenuInfo,
@@ -326,7 +327,7 @@ function sanitizeSettings(raw: unknown): ExtensionSettings {
 
 	const nativeHostName =
 		typeof obj.nativeHostName === "string" && obj.nativeHostName.trim().length > 0
-			? obj.nativeHostName.trim()
+			? normalizeNativeHostName(obj.nativeHostName)
 			: DEFAULT_SETTINGS.nativeHostName;
 
 	const defaultCollectionKey =

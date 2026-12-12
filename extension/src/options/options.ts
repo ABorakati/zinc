@@ -17,9 +17,11 @@ import {
   formatByteSize,
   requestTranslatorHostPermission,
 } from "../translators";
-import type {
-  TranslatorCatalogStatus,
-  TranslatorStatusResponse,
+import {
+  DEFAULT_NATIVE_HOST_NAME,
+  normalizeNativeHostName,
+  type TranslatorCatalogStatus,
+  type TranslatorStatusResponse,
 } from "../types";
 
 export type { ExtensionSettings, SettingsMode, TranslatorCatalogStatus };
@@ -27,7 +29,7 @@ export type { ExtensionSettings, SettingsMode, TranslatorCatalogStatus };
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   mode: "auto",
   desktopPort: 23120,
-  nativeHostName: "com.zotero_next.connector_host",
+  nativeHostName: DEFAULT_NATIVE_HOST_NAME,
   defaultCollectionKey: "",
   autoAttachPdf: true,
   showPageToast: true,
@@ -65,7 +67,9 @@ export function validateSettings(
     };
   }
 
-  const nativeHostName = (input.nativeHostName ?? DEFAULT_SETTINGS.nativeHostName).trim();
+  const nativeHostName = normalizeNativeHostName(
+    input.nativeHostName ?? DEFAULT_SETTINGS.nativeHostName,
+  );
   if (!nativeHostName) {
     return {
       ok: false,
@@ -501,7 +505,12 @@ export async function initOptions(): Promise<void> {
   try {
     const res = await sendRuntimeMessage<GetSettingsResponse>({ type: "zinc:getSettings" });
     if (res?.ok && res.settings) {
-      initialSettings = { ...DEFAULT_SETTINGS, ...res.settings };
+      const merged = { ...DEFAULT_SETTINGS, ...res.settings };
+      initialSettings = {
+        ...merged,
+        nativeHostName:
+          normalizeNativeHostName(merged.nativeHostName) || DEFAULT_SETTINGS.nativeHostName,
+      };
     }
   } catch {
     // Fall back to defaults if background service isn't reachable yet.

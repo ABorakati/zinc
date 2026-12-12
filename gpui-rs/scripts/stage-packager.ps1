@@ -12,7 +12,7 @@
        (`$env:ZN_COMPONENTS_DIR`), which `gpui-rs/packaging/nsis/installer.nsi` installs per component:
          installer/   zinc-installer-helper.ps1 (run by the installer and uninstaller)
          word/        the Microsoft Word COM add-in (addin/, install.ps1, uninstall.ps1)
-         connector/   zotero-next-host.exe, install.ps1, uninstall.ps1, connector-howto.html, extension/
+         connector/   zinc-host.exe, install.ps1, uninstall.ps1, connector-howto.html, extension/
        The Word add-in and the connector are built by the shared functions in `windows-packaging-common.ps1`.
     5. Optionally Authenticode-signs Windows binaries when `$env:ZN_SIGN_CERT` is set.
 
@@ -24,7 +24,7 @@
       ZN_SKIP_WORD=1    Leave the Word COM add-in out of the Windows installer
       ZN_SKIP_CONNECTOR=1 Leave the browser connector host out of the Windows installer
       ZN_COMPONENTS_DIR Folder for the staged installer components (default: gpui-rs/dist/packager-components)
-      ZN_CONNECTOR_DIR  Path to sibling `zotero-next-connector` checkout (optional)
+      ZN_CONNECTOR_DIR  Path to unpacked browser extension build (optional)
       ZN_SIGN_CERT      PFX path or SHA-1 thumbprint for optional Authenticode signing (Windows)
       ZN_SIGN_PASSWORD  PFX password (optional, Windows)
       ZN_SIGN_TIMESTAMP Timestamp server URL (default: http://timestamp.digicert.com)

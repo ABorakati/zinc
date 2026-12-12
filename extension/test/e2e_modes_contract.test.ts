@@ -2,7 +2,7 @@
 //
 // End-to-end multi-mode contract test verifying `ZincTransport` works across:
 //   1. Desktop App Open (Tier 1 Desktop HTTP over loopback, including 403/404 fallback),
-//   2. Background Native Host Only (Desktop closed -> Tier 2 real `zotero-next-host` stdio
+//   2. Background Native Host Only (Desktop closed -> Tier 2 real `zinc-host` stdio
 //      writing to an isolated SQLite DB that Desktop reads on reopen), and
 //   3. Automatic waterfall fallback from Desktop -> Native Host -> Browser Library.
 
@@ -19,7 +19,7 @@ import { DEFAULT_SETTINGS, type ExtensionSettings, type PortLike } from "../src/
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 
 function resolveNativeHostBin(): string | null {
-	const exe = process.platform === "win32" ? "zotero-next-host.exe" : "zotero-next-host";
+	const exe = process.platform === "win32" ? "zinc-host.exe" : "zinc-host";
 	const candidates = [
 		process.env.ZINC_NATIVE_HOST_BIN,
 		join(homedir(), ".local", "bin", exe),
@@ -39,12 +39,12 @@ const REQUIRE_NATIVE_HOST = process.env.ZINC_REQUIRE_NATIVE_HOST_CONTRACT === "1
 
 if (REQUIRE_NATIVE_HOST && !HOST_BIN) {
 	throw new Error(
-		"ZINC_REQUIRE_NATIVE_HOST_CONTRACT=1 set, but compiled zotero-next-host binary was not found.",
+		"ZINC_REQUIRE_NATIVE_HOST_CONTRACT=1 set, but compiled zinc-host binary was not found.",
 	);
 }
 
 class NativeStdioPort implements PortLike {
-	readonly name = "com.zotero_next.connector_host";
+	readonly name = "org.zinc.connector_host";
 	private readonly proc: ReturnType<typeof Bun.spawn>;
 	private readonly messageListeners = new Set<(message: unknown, port: PortLike) => void>();
 	private readonly disconnectListeners = new Set<(port: PortLike) => void>();
@@ -168,9 +168,9 @@ describeMultiMode("End-to-end extension modes: Desktop open vs Background Host o
 	});
 
 	test(
-		"auto mode uses live Desktop HTTP when open, then falls back cleanly to real zotero-next-host when Desktop closes and shares the same SQLite library",
+		"auto mode uses live Desktop HTTP when open, then falls back cleanly to real zinc-host when Desktop closes and shares the same SQLite library",
 		async () => {
-		// Phase 1: Desktop HTTP server is OPEN on an ephemeral port (forwards saves directly to real zotero-next-host on dbPath)
+		// Phase 1: Desktop HTTP server is OPEN on an ephemeral port (forwards saves directly to real zinc-host on dbPath)
 		const desktopBridgePort = new NativeStdioPort(HOST_BIN!, dbPath);
 		spawnedPorts.push(desktopBridgePort);
 		const desktopBridgeClient = new FramedPortClient(desktopBridgePort);
@@ -240,7 +240,7 @@ describeMultiMode("End-to-end extension modes: Desktop open vs Background Host o
 		expect(lancetSave.itemType).toBe("journalArticle");
 		expect(lancetSave.title).toBe("Global surgery outcomes in 2026");
 
-		// Phase 2: Close Desktop HTTP server -> ONLY background zotero-next-host remains!
+		// Phase 2: Close Desktop HTTP server -> ONLY background zinc-host remains!
 		desktopServer.stop(true);
 		desktopBridgeClient.close();
 		desktopBridgePort.disconnect();

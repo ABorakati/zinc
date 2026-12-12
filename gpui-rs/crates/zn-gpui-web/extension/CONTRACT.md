@@ -29,7 +29,7 @@ extension-page content security policy (the app, the Rust core and SQLite are We
 The browser library speaks the same protocol as the native host (`core/native/crates/zn-connector-host`), so the library tab and the
 connector only change how they connect:
 
-- Native host: `chrome.runtime.connectNative("com.zotero_next.connector_host")`
+- Native host: `chrome.runtime.connectNative("org.zinc.connector_host")`
 - Browser library: `chrome.runtime.connect({ name: "zinc-db" })`, answered by the offscreen document
 
 Frames are unchanged (JSON, base64 body chunks):

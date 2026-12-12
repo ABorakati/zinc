@@ -270,7 +270,7 @@ describe("validateSettings", () => {
     const res = validateSettings({
       mode: "native",
       desktopPort: 23120,
-      nativeHostName: "com.zotero_next.connector_host",
+      nativeHostName: "org.zinc.connector_host",
       defaultCollectionKey: "COL123",
       autoAttachPdf: false,
       showPageToast: true,
@@ -281,7 +281,7 @@ describe("validateSettings", () => {
       settings: {
         mode: "native",
         desktopPort: 23120,
-        nativeHostName: "com.zotero_next.connector_host",
+        nativeHostName: "org.zinc.connector_host",
         defaultCollectionKey: "COL123",
         autoAttachPdf: false,
         showPageToast: true,
@@ -293,7 +293,32 @@ describe("validateSettings", () => {
       ok: true,
       settings: DEFAULT_SETTINGS,
     });
+    expect(DEFAULT_SETTINGS.nativeHostName).toBe("org.zinc.connector_host");
     expect(DEFAULT_SETTINGS.autoDownloadTranslators).toBe(false);
+  });
+
+  test("migrates legacy default nativeHostName while preserving custom host names", () => {
+    const migrated = validateSettings({
+      nativeHostName: "com.zotero_next.connector_host",
+    });
+    expect(migrated).toEqual({
+      ok: true,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        nativeHostName: "org.zinc.connector_host",
+      },
+    });
+
+    const custom = validateSettings({
+      nativeHostName: "org.example.custom_host",
+    });
+    expect(custom).toEqual({
+      ok: true,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        nativeHostName: "org.example.custom_host",
+      },
+    });
   });
 
   test("rejects out-of-range ports and invalid host names", () => {

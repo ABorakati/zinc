@@ -8,7 +8,7 @@
       Invoke-OptionalCodeSign Authenticode signing with signtool when $env:ZN_SIGN_CERT is set
       Write-ArtifactMetadata  <file>.sha256 and <file>.version sidecars
       Build-ZincWordAddin     builds the Word COM add-in with word/build.ps1 and signs its DLL
-      Build-ZincConnector     builds zotero-next-host.exe and stages it with its scripts, how-to and extension
+      Build-ZincConnector     builds zinc-host.exe and stages it with its scripts, how-to and extension
     Every function takes the repository paths it needs as parameters; none reads script-level variables.
 #>
 
@@ -159,11 +159,11 @@ function Build-ZincConnector {
         [switch]$Offline,
         [string]$Tag = "package"
     )
-    $hostDst = Join-Path $StageDir "zotero-next-host.exe"
+    $hostDst = Join-Path $StageDir "zinc-host.exe"
     $scriptsSrc = Join-Path $RepoRoot "connector-host"
     $nativeManifest = Join-Path (Join-Path $RepoRoot "core\native") "Cargo.toml"
     $nativeTargetDir = Join-Path (Join-Path $RepoRoot "core\native") "target"
-    $builtHost = Join-Path $nativeTargetDir "release\zotero-next-host.exe"
+    $builtHost = Join-Path $nativeTargetDir "release\zinc-host.exe"
 
     New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
     if (-not ($SkipBuild -and (Test-Path -LiteralPath $builtHost -PathType Leaf))) {
@@ -171,7 +171,7 @@ function Build-ZincConnector {
             "build",
             "--release",
             "-p", "zn-connector-host",
-            "--bin", "zotero-next-host",
+            "--bin", "zinc-host",
             "--manifest-path", $nativeManifest,
             "--target-dir", $nativeTargetDir
         )

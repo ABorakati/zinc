@@ -51,7 +51,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
-$HostName = "com.zotero_next.connector_host"
+$HostName = "org.zinc.connector_host"
+$LegacyHostName = "com.zotero_next.connector_host"
 
 # Processes with one of these exe names, optionally only those started from under a folder. Get-Process reads
 # names and paths quickly; the command line (which Windows PowerShell 5.1's Get-Process lacks) is looked up for
@@ -126,31 +127,34 @@ function Move-AsideRunningHost {
     if (-not (Test-Path -LiteralPath $ConnDir -PathType Container)) {
         return
     }
-    # Delete copies moved aside by earlier updates once free.
-    $oldFiles = @(Get-ChildItem -LiteralPath $ConnDir -Filter "zotero-next-host.exe.old-*" -File -ErrorAction SilentlyContinue)
-    foreach ($f in $oldFiles) {
-        try {
-            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
-            Write-Host "[zinc-installer] Deleted earlier connector host: $($f.Name)"
-        } catch {
-            # Still in use; leave for a future install/uninstall.
+    # Delete copies moved aside by earlier updates once free (including previous binary names).
+    foreach ($pattern in @("zinc-host.exe.old-*", "zotero-next-host.exe.old-*")) {
+        $oldFiles = @(Get-ChildItem -LiteralPath $ConnDir -Filter $pattern -File -ErrorAction SilentlyContinue)
+        foreach ($f in $oldFiles) {
+            try {
+                Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
+                Write-Host "[zinc-installer] Deleted earlier connector host: $($f.Name)"
+            } catch {
+                # Still in use; leave for a future install/uninstall.
+            }
         }
     }
-    $hostExe = Join-Path $ConnDir "zotero-next-host.exe"
-    if (-not (Test-Path -LiteralPath $hostExe -PathType Leaf)) {
-        return
-    }
-    try {
-        Remove-Item -LiteralPath $hostExe -Force -ErrorAction Stop
-        return
-    } catch {
-        $stamp = (Get-Date).ToString("yyyyMMddHHmmss")
-        $asideName = "zotero-next-host.exe.old-$stamp"
+    foreach ($exeName in @("zinc-host.exe", "zotero-next-host.exe")) {
+        $hostExe = Join-Path $ConnDir $exeName
+        if (-not (Test-Path -LiteralPath $hostExe -PathType Leaf)) {
+            continue
+        }
         try {
-            Rename-Item -LiteralPath $hostExe -NewName $asideName -Force -ErrorAction Stop
-            Write-Host "[zinc-installer] Connector host in use: moved aside to $asideName"
+            Remove-Item -LiteralPath $hostExe -Force -ErrorAction Stop
         } catch {
-            Write-Host "[zinc-installer] Warning: connector host is in use and could not be moved aside: $($_.Exception.Message)"
+            $stamp = (Get-Date).ToString("yyyyMMddHHmmss")
+            $asideName = "$exeName.old-$stamp"
+            try {
+                Rename-Item -LiteralPath $hostExe -NewName $asideName -Force -ErrorAction Stop
+                Write-Host "[zinc-installer] Connector host in use: moved aside to $asideName"
+            } catch {
+                Write-Host "[zinc-installer] Warning: connector host is in use and could not be moved aside: $($_.Exception.Message)"
+            }
         }
     }
 }
@@ -158,7 +162,7 @@ function Move-AsideRunningHost {
 function Stop-ConnectorHosts {
     param([string]$Dir)
     $connDir = Join-Path $Dir "connector"
-    $procs = @(Get-MatchingProcesses -Names @("zotero-next-host.exe") -UnderDir $connDir)
+    $procs = @(Get-MatchingProcesses -Names @("zinc-host.exe", "zotero-next-host.exe") -UnderDir $connDir)
     foreach ($p in $procs) {
         Write-Host "[zinc-installer] Ending connector host process $($p.ProcessId)"
         try { & taskkill.exe /F /PID $p.ProcessId 2>&1 | Out-Null } catch { }
@@ -167,6 +171,24 @@ function Stop-ConnectorHosts {
         Start-Sleep -Milliseconds 500
     }
     Move-AsideRunningHost -ConnDir $connDir
+}
+
+function Remove-LegacyConnectorRegistration {
+    param([string]$ConnDir)
+    if (Test-Path -LiteralPath $ConnDir -PathType Container) {
+        $legacyManifest = Join-Path $ConnDir "$LegacyHostName.json"
+        if (Test-Path -LiteralPath $legacyManifest -PathType Leaf) {
+            Remove-Item -LiteralPath $legacyManifest -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if (-not $TestHive) {
+        foreach ($browser in @("Google\Chrome", "Microsoft\Edge")) {
+            $legacyKey = "HKCU:\Software\$browser\NativeMessagingHosts\$LegacyHostName"
+            if (Test-Path -LiteralPath $legacyKey) {
+                Remove-Item -LiteralPath $legacyKey -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
 }
 
 # Runs the connector's install or uninstall script in this PowerShell, so no second one has to start: the script only
@@ -181,7 +203,7 @@ function Invoke-ConnectorScript {
     }
     $arguments = @{ ManifestDir = $connDir; HostName = $HostName }
     if ($ScriptName -eq "install.ps1") {
-        $arguments.HostExe = Join-Path $connDir "zotero-next-host.exe"
+        $arguments.HostExe = Join-Path $connDir "zinc-host.exe"
     }
     Write-Host "[zinc-installer] Running connector $ScriptName..."
     $global:LASTEXITCODE = 0
@@ -349,6 +371,7 @@ switch ($Action) {
                 Write-Host "[zinc-installer] Warning: browser connector registration failed (exit code $connRc)."
                 $exitCode = $exitCode -bor 1
             }
+            Remove-LegacyConnectorRegistration -ConnDir (Join-Path $InstallDir "connector")
         }
 
         $wordInstall = Join-Path $InstallDir "word\install.ps1"
@@ -382,6 +405,7 @@ switch ($Action) {
             if ($connRc -ne 0) {
                 Write-Host "[zinc-installer] Warning: browser connector unregistration failed (exit code $connRc)."
             }
+            Remove-LegacyConnectorRegistration -ConnDir (Join-Path $InstallDir "connector")
             Remove-Item -LiteralPath (Join-Path $InstallDir "connector") -Recurse -Force -ErrorAction SilentlyContinue
         } elseif ($Component -eq "word") {
             if (-not $TestHive -and (Test-WordRunning)) {
@@ -403,6 +427,7 @@ switch ($Action) {
         if ($connRc -ne 0) {
             Write-Host "[zinc-installer] Warning: browser connector unregistration failed (exit code $connRc)."
         }
+        Remove-LegacyConnectorRegistration -ConnDir (Join-Path $InstallDir "connector")
 
         $wordUninstall = Join-Path $InstallDir "word\uninstall.ps1"
         if (Test-Path -LiteralPath $wordUninstall -PathType Leaf) {
@@ -427,13 +452,17 @@ switch ($Action) {
     "PostUninstall" {
         $connDir = Join-Path $InstallDir "connector"
         if (Test-Path -LiteralPath $connDir -PathType Container) {
-            $oldFiles = @(Get-ChildItem -LiteralPath $connDir -Filter "zotero-next-host.exe.old-*" -File -ErrorAction SilentlyContinue)
-            foreach ($f in $oldFiles) {
-                Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+            foreach ($pattern in @("zinc-host.exe.old-*", "zotero-next-host.exe.old-*")) {
+                $oldFiles = @(Get-ChildItem -LiteralPath $connDir -Filter $pattern -File -ErrorAction SilentlyContinue)
+                foreach ($f in $oldFiles) {
+                    Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+                }
             }
-            $manifestFile = Join-Path $connDir "$HostName.json"
-            if (Test-Path -LiteralPath $manifestFile -PathType Leaf) {
-                Remove-Item -LiteralPath $manifestFile -Force -ErrorAction SilentlyContinue
+            foreach ($manifestName in @("$HostName.json", "$LegacyHostName.json")) {
+                $manifestFile = Join-Path $connDir $manifestName
+                if (Test-Path -LiteralPath $manifestFile -PathType Leaf) {
+                    Remove-Item -LiteralPath $manifestFile -Force -ErrorAction SilentlyContinue
+                }
             }
             $metaDir = Join-Path $connDir "extension\_metadata"
             if (Test-Path -LiteralPath $metaDir -PathType Container) {

@@ -133,6 +133,10 @@ if [ ! -f "$BUNDLE_DIR/zinc-gpui" ]; then
   echo "Error: expected binary not found at $BUNDLE_DIR/zinc-gpui" >&2
   exit 1
 fi
+if [ ! -f "$BUNDLE_DIR/zinc-host" ]; then
+  echo "Error: expected connector host binary not found at $BUNDLE_DIR/zinc-host" >&2
+  exit 1
+fi
 
 write_metadata() {
   local artifact="$1"
@@ -175,6 +179,8 @@ rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 cp "$BUNDLE_DIR/zinc-gpui" "$STAGE_DIR/zinc-gpui"
 chmod 755 "$STAGE_DIR/zinc-gpui"
+cp "$BUNDLE_DIR/zinc-host" "$STAGE_DIR/zinc-host"
+chmod 755 "$STAGE_DIR/zinc-host"
 cp -R "$BUNDLE_DIR/vendor" "$STAGE_DIR/vendor"
 printf '%s\n' "$BUILD_STAMP" > "$STAGE_DIR/version.txt"
 
@@ -253,8 +259,9 @@ EOF
 
   SIGN_IDENTITY="${ZN_MACOS_SIGN_IDENTITY:-${APPLE_SIGN_IDENTITY:-}}"
   if [ -z "$SIGN_IDENTITY" ] && command -v codesign >/dev/null 2>&1; then
-    echo "[package-velopack] No signing identity set; ad-hoc signing staged binary for Apple Silicon compatibility..."
+    echo "[package-velopack] No signing identity set; ad-hoc signing staged binaries for Apple Silicon compatibility..."
     codesign --force --deep --sign - "$STAGE_DIR/zinc-gpui"
+    codesign --force --deep --sign - "$STAGE_DIR/zinc-host"
   fi
 
   PACK_ARGS=(
@@ -346,6 +353,8 @@ else
 
   cp "$BUNDLE_DIR/zinc-gpui" "$APPDIR/usr/bin/zinc-gpui"
   chmod 755 "$APPDIR/usr/bin/zinc-gpui"
+  cp "$BUNDLE_DIR/zinc-host" "$APPDIR/usr/bin/zinc-host"
+  chmod 755 "$APPDIR/usr/bin/zinc-host"
   cp -R "$BUNDLE_DIR/vendor" "$APPDIR/usr/bin/vendor"
   printf '%s\n' "$BUILD_STAMP" > "$APPDIR/usr/bin/version.txt"
 

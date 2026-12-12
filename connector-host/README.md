@@ -1,32 +1,29 @@
-# zotero-next host
+# Zinc Connector host (`zinc-host`)
 
-Native-messaging host for the **Zinc Connector** browser extension (the fork in
-`C:\Users\<user>\zotero-next-connector`). It lets the extension save web pages, PDFs and references straight into the
-zotero-next library **while neither zotero-next nor Zotero is running**.
+Native-messaging host for the **Zinc Connector** browser extension (`extension/`). It lets the extension save web pages, PDFs and references straight into the
+Zinc library **while neither Zinc nor Zotero is running**.
 
-Chrome starts `zotero-next-host.exe` when the extension connects (`chrome.runtime.connectNative`) and closes it with
+Chrome starts `zinc-host.exe` (or `zinc-host` on macOS/Linux) when the extension connects (`chrome.runtime.connectNative`) and closes it with
 the connection. The host maps each extension call onto the same Zotero-7 connector handlers the app serves on port
 23119 (`core/native/crates/zn-connector/src/connector/handlers.rs`), against the same database, so everything the app's own Connector port would
 create is created: items, `storage/<KEY>/` files, collections, tags, notes, and the `sync_outbox` rows that the next
-zotero-next sync pushes to Zotero.
+Zinc sync pushes to Zotero.
 
 ## Install
 
 ```powershell
-cd C:\Users\<user>\zotero-next\connector-host
-bun install              # once (type definitions only)
-bun run build            # -> dist\zotero-next-host.exe
-powershell -File .\install.ps1
+cargo build --release --manifest-path core/native/Cargo.toml -p zn-connector-host --bin zinc-host
+powershell -File .\connector-host\install.ps1 -HostExe .\core\native\target\release\zinc-host.exe
 ```
 
-`install.ps1` writes `%LOCALAPPDATA%\zotero-next-connector-host\com.zotero_next.connector_host.json` and the registry
-value `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zotero_next.connector_host` (and the same under `Microsoft\Edge`)
+`install.ps1` writes `%LOCALAPPDATA%\zinc-connector-host\org.zinc.connector_host.json` and the registry
+value `HKCU\Software\Google\Chrome\NativeMessagingHosts\org.zinc.connector_host` (and the same under `Microsoft\Edge`)
 pointing at it (`allowed_origins` = the extension id `pakgagonakcalfbmckaolkpidcojacaf`). Nothing else is touched. Remove with
-`uninstall.ps1`. Then load the extension: see `zotero-next-connector\ZOTERO-NEXT.md`.
+`uninstall.ps1`. Then load the unpacked extension from `extension/dist`.
 
 Both scripts take optional `-ManifestDir <folder>` (where the manifest goes; with it `uninstall.ps1` removes only the manifest file),
-`-HostName <name>` (registry key and manifest name; default `com.zotero_next.connector_host`) and, for `install.ps1`, `-HostExe <path>` and
-`-ExtensionId`. The Windows installer (`gpui-ui/installer`, component "Browser connector") calls them with `-ManifestDir <app>\connector` and
+`-HostName <name>` (registry key and manifest name; default `org.zinc.connector_host`) and, for `install.ps1`, `-HostExe <path>` and
+`-ExtensionId`. The Windows installer (`gpui-rs/packaging/nsis/installer.nsi`, component "Browser connector") calls them with `-ManifestDir <app>\connector` and
 the installed exe, and ships the built extension next to it; with the defaults nothing changes from the dev setup above. Do not run the dev
 `install.ps1` and the installed component at once: they use the same registry keys, and the last one run wins.
 
@@ -47,7 +44,7 @@ Frames: 4-byte little-endian length + UTF-8 JSON, both directions (`src/frames.t
 
 `method` is the connector endpoint name (`saveItems`, `saveAttachment`, ...). One method is Zinc's own: `revealInApp` with
 body `{"key": "<item key>"}` asks the running app to show that item (`POST /api/ui/reveal` on `ZN_PORT`, default 23120), starting
-the app first when its API does not answer (`ZN_LAUNCHER`, else `%LOCALAPPDATA%\Programs\Zinc\zotero-next-gpui.exe`), and answers
+the app first when its API does not answer (`ZN_LAUNCHER`, else `%LOCALAPPDATA%\Programs\Zinc\zinc-gpui.exe`), and answers
 `{ok, started, error?}` (`src/reveal.ts`; design: `docs/design/web-connector-wasm.md`). Unknown methods (`getTranslators`,
 `getTranslatorCode`, `document/*`) answer 404, which makes the extension use Zotero's translator repository and show
 no word-processor integration.
@@ -65,8 +62,7 @@ The host formats no citations. A `method: "api"` request for `/api/cite/*` or `/
 
 ## Library, writes and state
 
-* Database: the app's own rule (`core/src/library-location.ts`, read-only here): `ZN_DB` or `ZN_LIBRARY`, else the library path the app saved, else an older `<home>/zotero-next/data/library.sqlite`, else the default library, else
-  `%LOCALAPPDATA%\dev.zotero-next.app\stable\library.sqlite` (the folder of the old Electrobun app, kept so existing libraries still open). If none
+* Database: the app's own rule (`core/native/crates/zn-db`): `ZN_DB` or `ZN_LIBRARY`, else the library path the app saved, else the default Zinc library (falling back to earlier library locations so existing libraries still open). If none
   exists every call answers 500 "library not found".
 * Opened with `openDb()` like the app: WAL, `busy_timeout = 5000`, the sync-outbox triggers. A save is short
   transactions, so it interleaves safely with the running app's writes (tested against the app's local server in
@@ -76,22 +72,15 @@ The host formats no citations. A `method: "api"` request for `/api/cite/*` or `/
   `saveAttachment` loses nothing). Several hosts (browser profiles) share it safely (atomic rename, merge).
 * Selected collection: if the app is running (`http://127.0.0.1:23120/api/ui/selection`, or `ZN_PORT`) its UI selection
   is used; otherwise `lastTarget`; otherwise My Library. `ZNH_APP_PORT=0` turns the app lookup off.
-* Full-text: HTML is indexed in the host; PDFs through zotero-next's own worker pool, loaded from the checkout in
-  `ZNH_REPO` (default `C:/Users/<user>/zotero-next`: `core/src/extract/pdf-worker.ts`, `vendor/document-worker/build`).
-  Without the checkout PDFs are stored but not indexed.
+* Full-text: HTML and PDFs are indexed natively in pure Rust (`zn-pdf`).
 
 ## Tests
 
 ```powershell
-bun run build
-bun test                         # fresh temp library
-$env:ZNH_SOURCE_DB = "<a library file>"; bun test   # same, on a copy (VACUUM INTO) of that library
-$env:ZNH_TEST_DIR = "<folder>"   # keep the temp libraries/storage there instead of deleting them
+cargo test --manifest-path core/native/Cargo.toml -p zn-connector-host
+bun test extension/test/native_host_contract.test.ts extension/test/e2e_modes_contract.test.ts
 ```
 
-They spawn the compiled exe and replay a whole save as frames: ping, getSelectedCollection, saveItems (translator
-output), saveAttachment (9 MB PDF in three chunks), updateSession, saveSingleFile, session survival across a host
-restart, last-target persistence, a >1 MB response, and PDF full-text. Saving while the app's local server writes
+The extension contract tests spawn the compiled `zinc-host` binary and exercise framed stdio saves (`hello`, collections, `saveItems`, `sessionItems`, `POST /api/add/url`, and `/api/translators/status`) against an isolated temp library. Saving while the app's local server writes
 the same database is a Rust test: `cargo test --manifest-path gpui-rs/Cargo.toml -p zn-services --test host_concurrency`
-(25 saves on each side, then integrity and foreign-key checks). The extension
-side is covered by `zotero-next-connector/test/native`.
+(25 saves on each side, then integrity and foreign-key checks).
