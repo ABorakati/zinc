@@ -1530,8 +1530,8 @@ pub(crate) fn render_card_tile(
             accent_rgb,
         } => {
             let url_click = url.clone();
-            // One centered icon fills the tile: 36 px on regular 44 px tiles, 32 px on compact.
-            let icon_size = (tile_w - 8.0).clamp(28.0, 36.0);
+            // Centered icon floating cleanly in the tile column (no outer frame box).
+            let icon_size = (tile_w - 6.0).clamp(30.0, 38.0);
             let badge = match site_favicon {
                 Some(fav_arc) => div()
                     .flex()
@@ -1540,11 +1540,12 @@ pub(crate) fn render_card_tile(
                     .justify_center()
                     .size(px(icon_size))
                     .p(px(3.))
-                    .rounded(px(7.))
+                    .rounded(px(8.))
                     .overflow_hidden()
                     .bg(rgb(0xFFFFFF))
                     .border_1()
                     .border_color(with_alpha(theme.foreground, 0.10))
+                    .hover(move |s| s.border_color(hover_border))
                     .child(
                         img(ImageSource::Render(fav_arc))
                             .size_full()
@@ -1562,8 +1563,11 @@ pub(crate) fn render_card_tile(
                         .items_center()
                         .justify_center()
                         .size(px(icon_size))
-                        .rounded(px(7.))
+                        .rounded(px(8.))
                         .bg(rgb(*accent_rgb))
+                        .border_1()
+                        .border_color(with_alpha(theme.foreground, 0.08))
+                        .hover(move |s| s.border_color(hover_border))
                         .text_size(px(mono_size))
                         .line_height(px(mono_size))
                         .font_weight(FontWeight::BOLD)
@@ -1581,13 +1585,7 @@ pub(crate) fn render_card_tile(
                 .justify_center()
                 .w(px(tile_w))
                 .h(px(tile_h))
-                .rounded(px(4.))
-                .overflow_hidden()
                 .cursor_pointer()
-                .bg(theme.muted)
-                .border_1()
-                .border_color(with_alpha(theme.foreground, 0.14))
-                .hover(move |s| s.border_color(hover_border))
                 .on_click(move |_: &ClickEvent, _window: &mut Window, cx: &mut App| {
                     cx.stop_propagation();
                     cx.open_url(&url_click);
