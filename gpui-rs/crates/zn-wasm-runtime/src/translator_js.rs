@@ -1628,12 +1628,10 @@ fn create_warm_runtime(vendor_hint: Option<&std::path::Path>) -> Result<WarmTran
         .catch(&ctx)
         .map_err(|e| anyhow!("failed to create __zn_parse_context_object: {e}"))?;
 
-        // Fast native HTML parse for the sandbox DOM; returns "" when the JS parser must run.
-        let parse_html_fn = Function::new(ctx.clone(), move |html: String| -> String {
-            crate::translator_dom::parse_html_to_ops(&html)
-        })
-        .catch(&ctx)
-        .map_err(|e| anyhow!("failed to create __zn_parse_html_native: {e}"))?;
+        // Fast native HTML parse for the sandbox DOM; returns `null` when the JS parser must run.
+        let parse_html_fn = Function::new(ctx.clone(), crate::translator_dom::parse_html_to_js)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("failed to create __zn_parse_html_native: {e}"))?;
 
         let globals = ctx.globals();
         globals
@@ -4349,39 +4347,42 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     };
 
     // ---------------- Native (html5ever) HTML parse ----------------
-    // The host function `__zn_parse_html_native(html)` parses a page with html5ever and returns its
-    // tree as one JSON array of ops, in document order:
-    //   1, tag, n, name1, value1, ... nameN, valueN   open an element
-    //   0                                             close the innermost open element
-    //   2, text                                       text node
-    //   3, text                                       comment node
-    // It returns "" when it cannot serve the call; the JavaScript parser below then runs.
+    // The host function `__zn_parse_html_native(html)` parses a page with html5ever and transfers
+    // `[ops, strings]` directly into QuickJS (zero JSON): `ops` is an `Int32Array` of document-order
+    // opcodes and `strings` is a deduplicated string table indexed by `ops`:
+    //   1, tagIdx, n, k1Idx, v1Idx, ... kNIdx, vNIdx   open an element
+    //   0                                               close the innermost open element
+    //   2, textIdx                                      text node
+    //   3, commentIdx                                   comment node
+    // It returns `null` when it cannot serve the call; the JavaScript parser below then runs.
     const NATIVE_OPS_CACHE_MIN_CHARS = 4096;
     const NATIVE_OPS_CACHE_MAX_CHARS = 2000000;
-    // The decoded ops of the last large page. Candidate translators run one after another on the
-    // same page, and each new session gets a fresh DOM built from these ops (a translator may
+    // The `[ops, strings]` IR of the last large page. Candidate translators run one after another on
+    // the same page, and each new session gets a fresh DOM built from this IR (a translator may
     // mutate its DOM, so DOM objects are never shared between sessions).
     let __nativeOpsCache = null;
 
     function nativeHtmlOps(src) {
         const host = global.__zn_parse_html_native;
         if (typeof host !== "function") return null;
-        if (__nativeOpsCache !== null && __nativeOpsCache.src === src) return __nativeOpsCache.ops;
-        let ops = null;
+        if (__nativeOpsCache !== null && __nativeOpsCache.src === src) return __nativeOpsCache.ir;
+        let ir = null;
         try {
             const raw = host(src);
-            if (raw) ops = JSON.parse(raw);
+            if (Array.isArray(raw) && raw.length === 2 && raw[0] instanceof Int32Array && Array.isArray(raw[1])) {
+                ir = raw;
+            }
         } catch (_) {
-            ops = null;
+            ir = null;
         }
-        if (ops !== null && src.length >= NATIVE_OPS_CACHE_MIN_CHARS && src.length <= NATIVE_OPS_CACHE_MAX_CHARS) {
-            __nativeOpsCache = { src: src, ops: ops };
+        if (ir !== null && src.length >= NATIVE_OPS_CACHE_MIN_CHARS && src.length <= NATIVE_OPS_CACHE_MAX_CHARS) {
+            __nativeOpsCache = { src: src, ir: ir };
         }
-        return ops;
+        return ir;
     }
 
-    // Replays `ops` as the children of `doc`.
-    function buildNativeDocument(doc, ops) {
+    // Replays `[ops, strings]` as the children of `doc`.
+    function replayDomOps(doc, ops, strings) {
         const stack = [doc];
         let top = doc;
         let i = 0;
@@ -4389,11 +4390,11 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         while (i < n) {
             const op = ops[i++];
             if (op === 1) {
-                const el = new Element(ops[i++], doc, false);
+                const el = new Element(strings[ops[i++]], doc, false);
                 let na = ops[i++];
                 const attrs = el._attrs;
                 while (na-- > 0) {
-                    attrs[ops[i]] = ops[i + 1];
+                    attrs[strings[ops[i]]] = strings[ops[i + 1]];
                     i += 2;
                 }
                 el.parentNode = top;
@@ -4405,7 +4406,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
                 top = stack[stack.length - 1];
             } else {
                 const t = new Node(op === 2 ? 3 : 8, op === 2 ? "#text" : "#comment", doc);
-                t._value = ops[i++];
+                t._value = strings[ops[i++]];
                 t.parentNode = top;
                 top.childNodes.push(t);
             }
@@ -4464,10 +4465,10 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         let i = 0;
 
         if (!isXml && !fragmentOnly) {
-            const nativeOps = nativeHtmlOps(src);
-            if (nativeOps !== null) {
+            const nativeIr = nativeHtmlOps(src);
+            if (nativeIr !== null) {
                 try {
-                    buildNativeDocument(doc, nativeOps);
+                    replayDomOps(doc, nativeIr[0], nativeIr[1]);
                     i = len;
                 } catch (_) {
                     // Start over with the JavaScript parser on an empty document.

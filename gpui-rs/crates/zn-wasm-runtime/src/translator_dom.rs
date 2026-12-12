@@ -3,26 +3,28 @@
 //! The sandbox DOM is a small JavaScript shim. Its own character-by-character HTML parser needs
 //! seconds in interpreted QuickJS on a multi-megabyte article page. This module parses the page
 //! with `html5ever` (the HTML5 algorithm Gecko and parse5 follow, with the full named-entity
-//! table) in a few milliseconds and hands the tree to JavaScript as one JSON array of ops, which
-//! the prelude replays into its own `Element` / `Node` objects:
+//! table) in a few milliseconds and hands the tree directly to QuickJS as `[Int32Array, string[]]`,
+//! avoiding JSON serialization and `JSON.parse()`. The prelude replays the opcode stream into its
+//! own `Element` / `Node` objects:
 //!
 //! ```text
-//! 1, "tag", <n>, "name1", "value1", ... "nameN", "valueN"   open an element
-//! 0                                                         close the innermost open element
-//! 2, "text"                                                 text node
-//! 3, "text"                                                 comment node
+//! 1, tag_idx, <n>, k1_idx, v1_idx, ... kN_idx, vN_idx   open an element
+//! 0                                                      close the innermost open element
+//! 2, text_idx                                            text node
+//! 3, comment_idx                                         comment node
 //! ```
 //!
-//! Ops come in document order, so JavaScript only needs a stack. The parse runs with scripting
-//! off, so `<noscript>` content is ordinary markup, as in the JavaScript parser it replaces, and
-//! `<template>` content stays under the template element.
+//! Ops come in document order, so JavaScript only needs a stack. Tag names, attribute names, and
+//! short repeated strings are deduplicated in the string table so QuickJS allocates them once. The
+//! parse runs with scripting off, so `<noscript>` content is ordinary markup, as in the JavaScript
+//! parser it replaces, and `<template>` content stays under the template element.
 
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
-use std::fmt::Write as _;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeBuilderOpts, TreeSink};
@@ -44,7 +46,10 @@ const DOCUMENT: NodeId = 0;
 
 enum Kind {
     Document,
-    Element { name: QualName, attrs: Vec<(String, String)> },
+    Element {
+        name: QualName,
+        attrs: Vec<(String, String)>,
+    },
     Text(String),
     Comment(String),
     /// Processing instruction: never part of the sandbox DOM.
@@ -67,13 +72,21 @@ struct Dom {
 impl Dom {
     fn new() -> Dom {
         Dom {
-            nodes: vec![Node { parent: None, children: Vec::new(), kind: Kind::Document }],
+            nodes: vec![Node {
+                parent: None,
+                children: Vec::new(),
+                kind: Kind::Document,
+            }],
             placeholder: QualName::new(None, "".into(), "".into()),
         }
     }
 
     fn add(&mut self, kind: Kind) -> NodeId {
-        self.nodes.push(Node { parent: None, children: Vec::new(), kind });
+        self.nodes.push(Node {
+            parent: None,
+            children: Vec::new(),
+            kind,
+        });
         self.nodes.len() - 1
     }
 
@@ -154,8 +167,16 @@ impl TreeSink for Sink {
         })
     }
 
-    fn create_element(&self, name: QualName, attrs: Vec<Attribute>, _flags: ElementFlags) -> NodeId {
-        let attrs = attrs.into_iter().map(|a| (attr_key(&a.name), a.value.to_string())).collect();
+    fn create_element(
+        &self,
+        name: QualName,
+        attrs: Vec<Attribute>,
+        _flags: ElementFlags,
+    ) -> NodeId {
+        let attrs = attrs
+            .into_iter()
+            .map(|a| (attr_key(&a.name), a.value.to_string()))
+            .collect();
         self.dom.borrow_mut().add(Kind::Element { name, attrs })
     }
 
@@ -189,7 +210,13 @@ impl TreeSink for Sink {
         }
     }
 
-    fn append_doctype_to_document(&self, _name: StrTendril, _public_id: StrTendril, _system_id: StrTendril) {}
+    fn append_doctype_to_document(
+        &self,
+        _name: StrTendril,
+        _public_id: StrTendril,
+        _system_id: StrTendril,
+    ) {
+    }
 
     /// Template content stays under the template element, where the JavaScript parser put it.
     fn get_template_contents(&self, target: &NodeId) -> NodeId {
@@ -204,11 +231,17 @@ impl TreeSink for Sink {
 
     fn append_before_sibling(&self, sibling: &NodeId, new_node: NodeOrText<NodeId>) {
         let mut dom = self.dom.borrow_mut();
-        let Some(parent) = dom.nodes[*sibling].parent else { return };
+        let Some(parent) = dom.nodes[*sibling].parent else {
+            return;
+        };
         match new_node {
             NodeOrText::AppendNode(node) => dom.insert_before(parent, node, *sibling),
             NodeOrText::AppendText(text) => {
-                let at = dom.nodes[parent].children.iter().position(|c| c == sibling).unwrap_or(0);
+                let at = dom.nodes[parent]
+                    .children
+                    .iter()
+                    .position(|c| c == sibling)
+                    .unwrap_or(0);
                 if at > 0 {
                     let prev = dom.nodes[parent].children[at - 1];
                     if let Kind::Text(existing) = &mut dom.nodes[prev].kind {
@@ -224,7 +257,10 @@ impl TreeSink for Sink {
 
     fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<Attribute>) {
         let mut dom = self.dom.borrow_mut();
-        if let Kind::Element { attrs: existing, .. } = &mut dom.nodes[*target].kind {
+        if let Kind::Element {
+            attrs: existing, ..
+        } = &mut dom.nodes[*target].kind
+        {
             for a in attrs {
                 let key = attr_key(&a.name);
                 if !existing.iter().any(|(k, _)| *k == key) {
@@ -252,152 +288,227 @@ fn parse_opts() -> ParseOpts {
     // The JavaScript parser this replaces, jsdom and Gecko-without-scripts all treat <noscript>
     // content as markup.
     ParseOpts {
-        tree_builder: TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
+        tree_builder: TreeBuilderOpts {
+            scripting_enabled: false,
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
 
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if u32::from(c) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+const OP_CLOSE: i32 = 0;
+const OP_OPEN: i32 = 1;
+const OP_TEXT: i32 = 2;
+const OP_COMMENT: i32 = 3;
+/// Short strings (empty values, repeated classes, indentation text) are interned so QuickJS
+/// allocates them once; longer unique strings push directly without hashing overhead.
+const INTERN_MAX_BYTES: usize = 64;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DomOpsIr {
+    /// Compact opcode stream transferred as a single `Int32Array` (zero boxing):
+    /// - `1, tag_idx, attr_count, k1_idx, v1_idx, ...`  open element
+    /// - `0`                                            close element
+    /// - `2, text_idx`                                  text node
+    /// - `3, comment_idx`                               comment node
+    pub(crate) ops: Vec<i32>,
+    /// String table referenced by indices in `ops` (tag names, attr names,
+    /// and short repeated strings deduplicated to cut QuickJS string allocs).
+    pub(crate) strings: Vec<String>,
 }
 
-/// Writes the tree below the document node as the op array described in the module docs.
-fn encode(dom: &Dom) -> String {
-    let mut out = String::with_capacity(4096);
-    out.push('[');
-    let mut first = true;
-    let mut sep = |out: &mut String| {
-        if first {
-            first = false;
-        } else {
-            out.push(',');
+struct StringPool {
+    strings: Vec<String>,
+    interned: HashMap<String, i32>,
+}
+
+impl StringPool {
+    fn new() -> Self {
+        Self {
+            strings: Vec::with_capacity(256),
+            interned: HashMap::with_capacity(256),
         }
-    };
+    }
+
+    fn push_direct(&mut self, s: String) -> Option<i32> {
+        let idx = i32::try_from(self.strings.len()).ok()?;
+        self.strings.push(s);
+        Some(idx)
+    }
+
+    fn intern_str(&mut self, s: &str) -> Option<i32> {
+        if let Some(&idx) = self.interned.get(s) {
+            return Some(idx);
+        }
+        let owned = s.to_owned();
+        let idx = self.push_direct(owned.clone())?;
+        self.interned.insert(owned, idx);
+        Some(idx)
+    }
+
+    fn intern_owned(&mut self, s: String) -> Option<i32> {
+        if let Some(&idx) = self.interned.get(s.as_str()) {
+            return Some(idx);
+        }
+        let idx = self.push_direct(s.clone())?;
+        self.interned.insert(s, idx);
+        Some(idx)
+    }
+
+    fn intern_if_short(&mut self, s: String) -> Option<i32> {
+        if s.len() <= INTERN_MAX_BYTES {
+            self.intern_owned(s)
+        } else {
+            self.push_direct(s)
+        }
+    }
+}
+
+/// Encodes the tree below the document node into [`DomOpsIr`].
+fn encode(mut dom: Dom) -> Option<DomOpsIr> {
+    let mut ops = Vec::with_capacity(dom.nodes.len().saturating_mul(4).max(64));
+    let mut pool = StringPool::new();
     // (node, index of its next child to visit); iterative so nesting depth cannot overflow the stack.
     let mut stack: Vec<(NodeId, usize)> = vec![(DOCUMENT, 0)];
     while let Some(&(id, next)) = stack.last() {
         let Some(&child) = dom.nodes[id].children.get(next) else {
             stack.pop();
             if id != DOCUMENT {
-                sep(&mut out);
-                out.push('0');
+                ops.push(OP_CLOSE);
             }
             continue;
         };
         if let Some(top) = stack.last_mut() {
             top.1 += 1;
         }
-        match &dom.nodes[child].kind {
+        let kind = std::mem::replace(&mut dom.nodes[child].kind, Kind::Other);
+        match kind {
             Kind::Element { name, attrs } => {
-                sep(&mut out);
-                out.push_str("1,");
-                push_json_str(&mut out, &name.local);
-                let _ = write!(out, ",{}", attrs.len());
+                let tag_idx = pool.intern_str(&name.local)?;
+                let attr_count = i32::try_from(attrs.len()).ok()?;
+                ops.push(OP_OPEN);
+                ops.push(tag_idx);
+                ops.push(attr_count);
                 for (key, value) in attrs {
-                    out.push(',');
-                    push_json_str(&mut out, key);
-                    out.push(',');
-                    push_json_str(&mut out, value);
+                    let k_idx = pool.intern_owned(key)?;
+                    let v_idx = pool.intern_if_short(value)?;
+                    ops.push(k_idx);
+                    ops.push(v_idx);
                 }
                 stack.push((child, 0));
             }
             Kind::Text(text) => {
-                sep(&mut out);
-                out.push_str("2,");
-                push_json_str(&mut out, text);
+                let text_idx = pool.intern_if_short(text)?;
+                ops.push(OP_TEXT);
+                ops.push(text_idx);
             }
             Kind::Comment(text) => {
-                sep(&mut out);
-                out.push_str("3,");
-                push_json_str(&mut out, text);
+                let text_idx = pool.intern_if_short(text)?;
+                ops.push(OP_COMMENT);
+                ops.push(text_idx);
             }
             Kind::Document | Kind::Other => {}
         }
     }
-    out.push(']');
-    out
+    if ops.is_empty() {
+        return None;
+    }
+    Some(DomOpsIr {
+        ops,
+        strings: pool.strings,
+    })
 }
 
-/// Parses `html` as a full document and returns its tree as a JSON op array.
+/// Parses `html` as a full document and returns its compact op stream + deduplicated string pool.
 ///
-/// Returns an empty string when the native parser cannot serve the call, which tells the sandbox
-/// to use its JavaScript parser instead.
-pub(crate) fn parse_html_to_ops(html: &str) -> String {
+/// Returns `None` when the native parser cannot serve the call (disabled, panic, empty tree, or
+/// index overflow), which tells the sandbox to use its JavaScript parser instead.
+pub(crate) fn parse_html_to_ir(html: &str) -> Option<DomOpsIr> {
     #[cfg(test)]
     {
         if DISABLE_NATIVE_DOM.load(std::sync::atomic::Ordering::SeqCst) {
-            return String::new();
+            return None;
         }
         NATIVE_PARSE_RUNS.with(|n| n.set(n.get() + 1));
     }
     // A panic must not unwind into QuickJS's C frames.
     catch_unwind(AssertUnwindSafe(|| {
-        let sink = Sink { dom: RefCell::new(Dom::new()) };
+        let sink = Sink {
+            dom: RefCell::new(Dom::new()),
+        };
         let dom = html5ever::parse_document(sink, parse_opts()).one(html);
-        encode(&dom)
+        encode(dom)
     }))
-    .unwrap_or_default()
+    .ok()
+    .flatten()
+}
+
+/// Parses `html` with `html5ever` and transfers the resulting DOM IR directly into QuickJS as
+/// `[Int32Array, string[]]`, avoiding JSON serialization and `JSON.parse()`.
+///
+/// Returns JS `null` when the native parser cannot serve the call so the sandbox falls back to its
+/// JavaScript parser.
+pub(crate) fn parse_html_to_js<'js>(
+    ctx: rquickjs::Ctx<'js>,
+    html: String,
+) -> rquickjs::Result<rquickjs::Value<'js>> {
+    let Some(ir) = parse_html_to_ir(&html) else {
+        return Ok(rquickjs::Value::new_null(ctx));
+    };
+    drop(html);
+    let ops_arr = rquickjs::TypedArray::<i32>::new(ctx.clone(), ir.ops)?;
+    let str_arr = rquickjs::Array::new(ctx.clone())?;
+    for (i, s) in ir.strings.iter().enumerate() {
+        str_arr.set(i, s.as_str())?;
+    }
+    let pair = rquickjs::Array::new(ctx)?;
+    pair.set(0, ops_arr)?;
+    pair.set(1, str_arr)?;
+    Ok(pair.into_value())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
 
-    fn ops(html: &str) -> Vec<Value> {
-        let raw = parse_html_to_ops(html);
-        match serde_json::from_str::<Value>(&raw) {
-            Ok(Value::Array(a)) => a,
-            other => panic!("not an op array: {other:?} from {raw}"),
-        }
+    fn ir(html: &str) -> DomOpsIr {
+        parse_html_to_ir(html).expect("expected native DomOpsIr")
     }
 
-    /// Renders ops as an indented outline: `<tag a=b>`, `"text"`, `<!--c-->`.
-    fn outline(ops: &[Value]) -> Vec<String> {
+    /// Renders `DomOpsIr` as an indented outline: `<tag a=b>`, `"text"`, `<!--c-->`.
+    fn outline(ir: &DomOpsIr) -> Vec<String> {
         let mut out = Vec::new();
         let mut depth = 0usize;
         let mut i = 0;
+        let ops = &ir.ops;
+        let strings = &ir.strings;
+        let str_at = |idx: i32| -> &str {
+            let u = usize::try_from(idx).expect("negative string index");
+            strings.get(u).expect("string index out of bounds").as_str()
+        };
         while i < ops.len() {
-            let op = ops[i].as_u64().unwrap_or(99);
+            let op = ops[i];
             i += 1;
             match op {
-                1 => {
-                    let tag = ops[i].as_str().unwrap_or("").to_owned();
-                    let n = ops[i + 1].as_u64().unwrap_or(0) as usize;
+                OP_OPEN => {
+                    let tag = str_at(ops[i]);
+                    let n = usize::try_from(ops[i + 1]).expect("negative attr count");
                     i += 2;
                     let mut attrs = String::new();
                     for _ in 0..n {
-                        attrs.push_str(&format!(
-                            " {}={}",
-                            ops[i].as_str().unwrap_or(""),
-                            ops[i + 1].as_str().unwrap_or("")
-                        ));
+                        attrs.push_str(&format!(" {}={}", str_at(ops[i]), str_at(ops[i + 1])));
                         i += 2;
                     }
                     out.push(format!("{}<{tag}{attrs}>", "  ".repeat(depth)));
                     depth += 1;
                 }
-                0 => depth = depth.saturating_sub(1),
-                2 => {
-                    out.push(format!("{}{:?}", "  ".repeat(depth), ops[i].as_str().unwrap_or("")));
+                OP_CLOSE => depth = depth.saturating_sub(1),
+                OP_TEXT => {
+                    out.push(format!("{}{:?}", "  ".repeat(depth), str_at(ops[i])));
                     i += 1;
                 }
-                3 => {
-                    out.push(format!("{}<!--{}-->", "  ".repeat(depth), ops[i].as_str().unwrap_or("")));
+                OP_COMMENT => {
+                    out.push(format!("{}<!--{}-->", "  ".repeat(depth), str_at(ops[i])));
                     i += 1;
                 }
                 other => panic!("unknown op {other}"),
@@ -409,7 +520,7 @@ mod tests {
 
     #[test]
     fn builds_html_head_body_around_a_bare_fragment() {
-        let tree = outline(&ops("<p>hi"));
+        let tree = outline(&ir("<p>hi"));
         assert_eq!(
             tree,
             ["<html>", "  <head>", "  <body>", "    <p>", "      \"hi\""].map(str::to_owned)
@@ -418,47 +529,178 @@ mod tests {
 
     #[test]
     fn decodes_entities_and_keeps_attribute_order() {
-        let tree = outline(&ops(
+        let tree = outline(&ir(
             "<!DOCTYPE html><html><head></head><body><a href=\"/x?a=1&amp;b=2\" Class=\"k\">Caf&eacute; &#233; &amp;</a></body></html>",
         ));
-        assert!(tree.contains(&"    <a href=/x?a=1&b=2 class=k>".to_owned()), "{tree:?}");
+        assert!(
+            tree.contains(&"    <a href=/x?a=1&b=2 class=k>".to_owned()),
+            "{tree:?}"
+        );
         assert!(tree.contains(&"      \"Café é &\"".to_owned()), "{tree:?}");
     }
 
     #[test]
-    fn script_and_style_are_raw_text_and_noscript_is_markup() {
-        let tree = outline(&ops(
-            "<html><head><script>if (a < b && c) {}</script></head><body><noscript><img src=x></noscript></body></html>",
+    fn script_style_textarea_raw_text_and_noscript_template_markup() {
+        let tree = outline(&ir(
+            "<html><head><script>if (a < b && c) {}</script><style>a > b { color: red; }</style></head><body><textarea><b>&amp;</b></textarea><noscript><img src=x></noscript><template><span class=t>ok</span></template></body></html>",
         ));
-        assert!(tree.iter().any(|l| l.trim() == "\"if (a < b && c) {}\""), "{tree:?}");
+        assert!(
+            tree.iter().any(|l| l.trim() == "\"if (a < b && c) {}\""),
+            "{tree:?}"
+        );
+        assert!(
+            tree.iter().any(|l| l.trim() == "\"a > b { color: red; }\""),
+            "{tree:?}"
+        );
+        assert!(tree.iter().any(|l| l.trim() == "\"<b>&</b>\""), "{tree:?}");
         assert!(tree.iter().any(|l| l.trim() == "<img src=x>"), "{tree:?}");
+        assert!(tree.iter().any(|l| l.trim() == "<template>"), "{tree:?}");
+        assert!(
+            tree.iter().any(|l| l.trim() == "<span class=t>"),
+            "{tree:?}"
+        );
     }
 
     #[test]
-    fn json_escaping_survives_quotes_controls_and_non_ascii() {
-        let html = "<html><body><p title='a\"b\\c'>line1\nline2\t\u{1}\u{2028}\u{1F600}</p></body></html>";
-        let tree = outline(&ops(html));
-        assert!(tree.iter().any(|l| l.trim() == "<p title=a\"b\\c>"), "{tree:?}");
+    fn special_chars_quotes_controls_and_non_ascii_survive_directly() {
+        let html =
+            "<html><body><p title='a\"b\\c'>line1\nline2\t\u{1}\u{2028}\u{1F600}</p></body></html>";
+        let tree = outline(&ir(html));
         assert!(
-            tree.iter().any(|l| l.contains("\\u{1}") && l.contains('\u{1F600}') && l.contains("line1\\nline2")),
+            tree.iter().any(|l| l.trim() == "<p title=a\"b\\c>"),
+            "{tree:?}"
+        );
+        assert!(
+            tree.iter().any(|l| l.contains("\\u{1}")
+                && l.contains('\u{1F600}')
+                && l.contains("line1\\nline2")),
             "{tree:?}"
         );
     }
 
     #[test]
     fn deep_nesting_does_not_overflow_the_stack() {
-        let html = format!("<html><body>{}x{}</body></html>", "<div>".repeat(20_000), "</div>".repeat(20_000));
-        let ops = ops(&html);
-        let opens = ops.iter().filter(|v| v.as_u64() == Some(1)).count();
+        let html = format!(
+            "<html><body>{}x{}</body></html>",
+            "<div>".repeat(20_000),
+            "</div>".repeat(20_000)
+        );
+        let parsed = ir(&html);
+        let mut i = 0;
+        let mut opens = 0usize;
+        let mut depth = 0usize;
+        while i < parsed.ops.len() {
+            let op = parsed.ops[i];
+            i += 1;
+            match op {
+                OP_OPEN => {
+                    opens += 1;
+                    depth += 1;
+                    let attr_count = usize::try_from(parsed.ops[i + 1]).expect("attr count");
+                    i += 2 + attr_count * 2;
+                }
+                OP_CLOSE => depth = depth.saturating_sub(1),
+                OP_TEXT | OP_COMMENT => i += 1,
+                other => panic!("unknown op {other}"),
+            }
+        }
+        assert_eq!(depth, 0);
         assert!(opens >= 20_000);
+        assert_eq!(
+            parsed
+                .strings
+                .iter()
+                .filter(|s| s.as_str() == "div")
+                .count(),
+            1,
+            "repeated <div> tags must share one string-table entry"
+        );
     }
 
     #[test]
     fn foreign_attribute_names_are_prefixed_and_lowercased() {
-        let tree = outline(&ops(
+        let tree = outline(&ir(
             "<html><body><svg viewBox=\"0 0 1 1\"><use xlink:href=\"#a\"></use></svg></body></html>",
         ));
-        assert!(tree.iter().any(|l| l.trim() == "<svg viewbox=0 0 1 1>"), "{tree:?}");
-        assert!(tree.iter().any(|l| l.trim() == "<use xlink:href=#a>"), "{tree:?}");
+        assert!(
+            tree.iter().any(|l| l.trim() == "<svg viewbox=0 0 1 1>"),
+            "{tree:?}"
+        );
+        assert!(
+            tree.iter().any(|l| l.trim() == "<use xlink:href=#a>"),
+            "{tree:?}"
+        );
+    }
+
+    #[test]
+    fn string_pool_deduplicates_repeated_tags_and_attributes() {
+        let long_a = "A".repeat(INTERN_MAX_BYTES + 16);
+        let long_b = "B".repeat(INTERN_MAX_BYTES + 16);
+        let html = format!(
+            "<html><body>\
+             <div class=\"card\"><span class=\"label\">one</span>{long_a}</div>\
+             <div class=\"card\"><span class=\"label\">one</span>{long_b}</div>\
+             <div class=\"card\"><span class=\"label\">one</span></div>\
+             </body></html>"
+        );
+        let parsed = ir(&html);
+
+        for repeated in ["div", "span", "class", "card", "label", "one"] {
+            assert_eq!(
+                parsed
+                    .strings
+                    .iter()
+                    .filter(|s| s.as_str() == repeated)
+                    .count(),
+                1,
+                "expected {repeated:?} to appear once in string pool: {:?}",
+                parsed.strings
+            );
+        }
+        assert!(parsed.strings.contains(&long_a));
+        assert!(parsed.strings.contains(&long_b));
+    }
+
+    #[test]
+    fn empty_dom_encodes_to_none() {
+        assert_eq!(encode(Dom::new()), None);
+    }
+
+    #[test]
+    fn parse_html_to_js_transfers_typed_array_and_string_pool() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            let f = rquickjs::Function::new(ctx.clone(), parse_html_to_js).unwrap();
+            ctx.globals().set("__zn_parse_html_native", f).unwrap();
+
+            let html =
+                "<div class=\"k\"><span class=\"k\">Caf\u{00e9}\n\"q\"\\s</span><!--note--></div>";
+            let expected = ir(html);
+            ctx.globals().set("__html", html).unwrap();
+
+            let ok: bool = ctx
+                .eval(
+                    r#"
+                    (() => {
+                        const res = __zn_parse_html_native(__html);
+                        if (!Array.isArray(res) || res.length !== 2) return false;
+                        const [ops, strings] = res;
+                        if (!(ops instanceof Int32Array)) return false;
+                        if (!Array.isArray(strings)) return false;
+                        globalThis.__ops = Array.from(ops);
+                        globalThis.__strings = strings;
+                        return true;
+                    })()
+                    "#,
+                )
+                .unwrap();
+            assert!(ok, "expected [Int32Array, string[]] from parse_html_to_js");
+
+            let js_ops: Vec<i32> = ctx.globals().get("__ops").unwrap();
+            let js_strings: Vec<String> = ctx.globals().get("__strings").unwrap();
+            assert_eq!(js_ops, expected.ops);
+            assert_eq!(js_strings, expected.strings);
+        });
     }
 }
