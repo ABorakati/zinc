@@ -11,8 +11,9 @@ use gpui::{
 };
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
-    ConflictResolution, MenuAction, NotificationEntry, OpenMenu, PopupMenuItem, SyncState,
-    TOAST_VISIBLE_LIMIT, ToastKind, ToastMessage, ViewMode, notifications_now_ms, palette_hex,
+    CardTileMode, ConflictResolution, MenuAction, NotificationEntry, OpenMenu, PopupMenuItem,
+    SyncState, TOAST_VISIBLE_LIMIT, ToastKind, ToastMessage, ViewMode, notifications_now_ms,
+    palette_hex,
 };
 use zn_ui_theme::{
     ButtonVariant, PRESS_OFFSET, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
@@ -1666,9 +1667,9 @@ impl OverlayHostView {
     ) -> impl IntoElement {
         let card_w: f32 = match dialog {
             ActiveDialog::TagColorPicker { .. } => 360.,
-            ActiveDialog::CustomizeCards => 400.,
             ActiveDialog::MergeTag { .. } => 430.,
-            ActiveDialog::NewItem { .. }
+            ActiveDialog::CustomizeCards
+            | ActiveDialog::NewItem { .. }
             | ActiveDialog::AddByIdentifier
             | ActiveDialog::RenameAttachmentFile { .. }
             | ActiveDialog::ConfirmMoveAttachments { .. }
@@ -2432,268 +2433,182 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (
-            density,
-            show_star,
-            show_tags,
-            show_venue,
-            show_abstract,
-            show_doi,
-            show_citekey,
-            show_icons,
-            show_actions,
-            show_unread,
-            show_checkboxes,
-        ) = {
-            let st = self.state.read(cx);
-            (
-                st.card_density,
-                st.show_card_star,
-                st.show_card_tags,
-                st.show_card_venue,
-                st.show_card_abstract,
-                st.show_card_doi,
-                st.show_card_citekey,
-                st.show_card_icons,
-                st.show_card_actions,
-                st.show_unread_dots,
-                st.show_list_checkboxes,
+        let cards = self.state.read(cx).card_view_config();
+        let toggle = |id, label, checked, field: fn(&mut AppState) -> &mut bool| {
+            customize_toggle_row(
+                id,
+                label,
+                checked,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        let value = field(st);
+                        *value = !*value;
+                        st.save_prefs_now();
+                        cx.notify();
+                    });
+                }),
             )
         };
-
-        let hover_bg = with_alpha(theme.foreground, 0.05);
-
-        let density_row = div()
+        let heading = |label: &'static str| {
+            div()
+                .text_size(px(13. * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.popover_foreground)
+                .child(label)
+        };
+        let body = div()
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(
-                div()
-                    .text_size(px(13. * theme.scale))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.popover_foreground)
-                    .child("Card density"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .rounded(px(8.))
-                    .bg(theme.muted)
-                    .p(px(2.))
-                    .child(
-                        div()
-                            .id("density-comfortable")
-                            .flex()
-                            .h(px(26.))
-                            .items_center()
-                            .rounded(px(6.))
-                            .px(px(10.))
-                            .cursor_pointer()
-                            .when(density == CardDensity::Comfortable, |d| {
-                                d.bg(theme.background).shadow(theme.sm_shadow())
-                            })
-                            .when(density != CardDensity::Comfortable, |d| {
-                                d.hover(move |s| s.bg(hover_bg))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.update(cx, |st, cx| {
-                                    st.card_density = CardDensity::Comfortable;
-                                    st.save_prefs_now();
-                                    cx.notify();
-                                });
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(12. * theme.scale))
-                                    .font_weight(if density == CardDensity::Comfortable {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(theme.foreground)
-                                    .child("Comfortable"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("density-compact")
-                            .flex()
-                            .h(px(26.))
-                            .items_center()
-                            .rounded(px(6.))
-                            .px(px(10.))
-                            .cursor_pointer()
-                            .when(density == CardDensity::Compact, |d| {
-                                d.bg(theme.background).shadow(theme.sm_shadow())
-                            })
-                            .when(density != CardDensity::Compact, |d| {
-                                d.hover(move |s| s.bg(hover_bg))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.update(cx, |st, cx| {
-                                    st.card_density = CardDensity::Compact;
-                                    st.save_prefs_now();
-                                    cx.notify();
-                                });
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(12. * theme.scale))
-                                    .font_weight(if density == CardDensity::Compact {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(theme.foreground)
-                                    .child("Compact"),
-                            ),
+            .flex_col()
+            .flex_none()
+            .gap(px(10.))
+            .child(card_choice_row(
+                heading("Card density"),
+                cards.density,
+                &[
+                    (
+                        "density-comfortable",
+                        "Comfortable",
+                        CardDensity::Comfortable,
                     ),
-            );
+                    ("density-compact", "Compact", CardDensity::Compact),
+                ],
+                theme,
+                &self.state,
+                |st, density| st.card_density = density,
+            ))
+            .child(card_choice_row(
+                heading("Right-side preview"),
+                cards.tile,
+                &[
+                    ("card-tile-pdf-site", "PDF & Site", CardTileMode::PdfOrSite),
+                    ("card-tile-pdf", "PDF only", CardTileMode::PdfOnly),
+                    ("card-tile-off", "Off", CardTileMode::Off),
+                ],
+                theme,
+                &self.state,
+                |st, mode| st.card_tile_mode = mode,
+            ))
+            .child(toggle(
+                "card-opt-fetch-site-icons",
+                "Fetch website favicons",
+                cards.fetch_site_icons,
+                |st| &mut st.card_fetch_site_icons,
+            ))
+            .child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child("Fetching icons sends requests to websites in your library."),
+            )
+            .child(divider(theme))
+            .child(heading("Fields"))
+            .child(toggle(
+                "card-opt-star",
+                "Show star toggle",
+                cards.show_star,
+                |st| &mut st.show_card_star,
+            ))
+            .child(toggle(
+                "card-opt-tags",
+                "Show tag badges",
+                cards.show_tags,
+                |st| &mut st.show_card_tags,
+            ))
+            .child(toggle(
+                "card-opt-venue",
+                "Show venue / publication",
+                cards.show_venue,
+                |st| &mut st.show_card_venue,
+            ))
+            .child(toggle(
+                "card-opt-abstract",
+                "Show abstract snippet",
+                cards.show_abstract,
+                |st| &mut st.show_card_abstract,
+            ))
+            .child(toggle("card-opt-doi", "Show DOI", cards.show_doi, |st| {
+                &mut st.show_card_doi
+            }))
+            .child(toggle(
+                "card-opt-citekey",
+                "Show citation key",
+                cards.show_citekey,
+                |st| &mut st.show_card_citekey,
+            ))
+            .child(toggle(
+                "card-opt-icons",
+                "Show item type & attachment icons",
+                cards.show_icons,
+                |st| &mut st.show_card_icons,
+            ))
+            .child(toggle(
+                "card-opt-unread",
+                "Show unread dots",
+                cards.show_unread,
+                |st| &mut st.show_unread_dots,
+            ))
+            .child(toggle(
+                "card-opt-checkboxes",
+                "Show selection checkboxes",
+                cards.show_checkbox,
+                |st| &mut st.show_list_checkboxes,
+            ))
+            .child(divider(theme))
+            .child(heading("Action buttons"))
+            .child(toggle(
+                "card-opt-actions",
+                "Show action buttons",
+                cards.show_actions,
+                |st| &mut st.show_card_actions,
+            ))
+            .when(cards.show_actions, |d| {
+                d.child(toggle(
+                    "card-opt-action-primary",
+                    "Open / Find PDF",
+                    cards.actions.primary,
+                    |st| &mut st.show_card_action_primary,
+                ))
+                .child(toggle(
+                    "card-opt-action-webpage",
+                    "Open webpage",
+                    cards.actions.webpage,
+                    |st| &mut st.show_card_action_webpage,
+                ))
+                .child(toggle(
+                    "card-opt-action-cite",
+                    "Cite",
+                    cards.actions.cite,
+                    |st| &mut st.show_card_action_cite,
+                ))
+                .child(toggle(
+                    "card-opt-action-quick-copy",
+                    "Quick Copy",
+                    cards.actions.quick_copy,
+                    |st| &mut st.show_card_action_quick_copy,
+                ))
+            });
 
         div()
             .flex()
             .flex_col()
+            .min_h_0()
             .gap(px(10.))
             .w_full()
             .child(dialog_title("Customise Cards", theme))
-            .child(density_row)
-            .child(divider(theme))
-            .child(customize_toggle_row(
-                "card-opt-star",
-                "Show star toggle",
-                show_star,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |st, cx| {
-                        st.show_card_star = !st.show_card_star;
-                        st.save_prefs_now();
-                        cx.notify();
-                    });
-                }),
-            ))
-            .child(customize_toggle_row(
-                "card-opt-tags",
-                "Show tag badges",
-                show_tags,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |st, cx| {
-                        st.show_card_tags = !st.show_card_tags;
-                        st.save_prefs_now();
-                        cx.notify();
-                    });
-                }),
-            ))
-            .child(customize_toggle_row(
-                "card-opt-venue",
-                "Show venue / publication",
-                show_venue,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |st, cx| {
-                        st.show_card_venue = !st.show_card_venue;
-                        st.save_prefs_now();
-                        cx.notify();
-                    });
-                }),
-            ))
-            .child(customize_toggle_row(
-                "card-opt-abstract",
-                "Show abstract snippet",
-                show_abstract,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |st, cx| {
-                        st.show_card_abstract = !st.show_card_abstract;
-                        st.save_prefs_now();
-                        cx.notify();
-                    });
-                }),
-            ))
-            .child(customize_toggle_row(
-                "card-opt-doi",
-                "Show DOI",
-                show_doi,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |st, cx| {
-                        st.show_card_doi = !st.show_card_doi;
-                        st.save_prefs_now();
-                        cx.notify();
-                    });
-                }),
-            ))
-            .child(customize_toggle_row(
-                "card-opt-citekey",
-                "Show citation key",
-                show_citekey,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |st, cx| {
-                        st.show_card_citekey = !st.show_card_citekey;
-                        st.save_prefs_now();
-                        cx.notify();
-                    });
-                }),
-            ))
-            .child(customize_toggle_row(
-                "card-opt-icons",
-                "Show item type & attachment icons",
-                show_icons,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |st, cx| {
-                        st.show_card_icons = !st.show_card_icons;
-                        st.save_prefs_now();
-                        cx.notify();
-                    });
-                }),
-            ))
-            .child(customize_toggle_row(
-                "card-opt-actions",
-                "Show hover quick actions",
-                show_actions,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |st, cx| {
-                        st.show_card_actions = !st.show_card_actions;
-                        st.save_prefs_now();
-                        cx.notify();
-                    });
-                }),
-            ))
-            .child(customize_toggle_row(
-                "card-opt-unread",
-                "Show unread dots",
-                show_unread,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |st, cx| {
-                        st.show_unread_dots = !st.show_unread_dots;
-                        st.save_prefs_now();
-                        cx.notify();
-                    });
-                }),
-            ))
-            .child(customize_toggle_row(
-                "card-opt-checkboxes",
-                "Show selection checkboxes",
-                show_checkboxes,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |st, cx| {
-                        st.show_list_checkboxes = !st.show_list_checkboxes;
-                        st.save_prefs_now();
-                        cx.notify();
-                    });
-                }),
-            ))
+            .child(
+                div()
+                    .id("customize-cards-scroll")
+                    .debug_selector(|| "customize-cards-scroll".into())
+                    .min_h_0()
+                    .max_h(px(540.))
+                    .overflow_y_scroll()
+                    .child(body),
+            )
             .child(divider(theme))
             .child(
                 div()
+                    .flex_none()
                     .mt(px(2.))
                     .flex()
                     .items_center()
@@ -2708,6 +2623,7 @@ impl OverlayHostView {
                             30.,
                             theme,
                         )
+                        .debug_selector(|| "dialog-customize-reset".into())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |st, cx| {
                                 st.reset_card_defaults(cx);
@@ -2723,6 +2639,7 @@ impl OverlayHostView {
                             30.,
                             theme,
                         )
+                        .debug_selector(|| "dialog-customize-done".into())
                         .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
                     ),
             )
@@ -7694,6 +7611,63 @@ fn dialog_field_label(
         .child(input)
 }
 
+fn card_choice_row<T: Copy + Eq + 'static>(
+    heading: gpui::Div,
+    current: T,
+    choices: &[(&'static str, &'static str, T)],
+    theme: &ThemeTokens,
+    state: &Entity<AppState>,
+    select: fn(&mut AppState, T),
+) -> gpui::Div {
+    let mut bar = div()
+        .flex()
+        .flex_wrap()
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(theme.muted)
+        .p(px(2.));
+    let hover_bg = with_alpha(theme.foreground, 0.05);
+    for &(id, label, value) in choices {
+        let state = state.clone();
+        let active = value == current;
+        bar = bar.child(
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .flex()
+                .h(px(26.))
+                .items_center()
+                .rounded(px(6.))
+                .px(px(10.))
+                .cursor_pointer()
+                .text_size(px(12. * theme.scale))
+                .text_color(theme.foreground)
+                .when(active, |d| {
+                    d.bg(theme.background)
+                        .shadow(theme.sm_shadow())
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |st, cx| {
+                        select(st, value);
+                        st.save_prefs_now();
+                        cx.notify();
+                    });
+                })
+                .child(label),
+        );
+    }
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(heading)
+        .child(bar)
+}
+
 fn customize_toggle_row(
     id: &'static str,
     label: &'static str,
@@ -7712,7 +7686,11 @@ fn customize_toggle_row(
                 .text_color(theme.popover_foreground)
                 .child(label),
         )
-        .child(toggle_switch(id, checked, theme).on_click(on_toggle))
+        .child(
+            toggle_switch(id, checked, theme)
+                .debug_selector(move || id.into())
+                .on_click(on_toggle),
+        )
 }
 
 fn dialog_identity_tag(dialog: &ActiveDialog) -> String {

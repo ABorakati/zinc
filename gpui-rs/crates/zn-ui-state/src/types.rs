@@ -81,12 +81,47 @@ pub enum ViewMode {
     Table,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CardDensity {
     #[default]
     Comfortable,
     Compact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CardTileMode {
+    Off,
+    #[default]
+    PdfOrSite,
+    PdfOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CardActions {
+    pub primary: bool,
+    pub webpage: bool,
+    pub cite: bool,
+    pub quick_copy: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CardViewConfig {
+    pub density: CardDensity,
+    pub show_abstract: bool,
+    pub show_tags: bool,
+    pub tile: CardTileMode,
+    pub fetch_site_icons: bool,
+    pub show_checkbox: bool,
+    pub show_star: bool,
+    pub show_venue: bool,
+    pub show_doi: bool,
+    pub show_citekey: bool,
+    pub show_icons: bool,
+    pub show_actions: bool,
+    pub show_unread: bool,
+    pub actions: CardActions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -882,6 +917,10 @@ pub struct PersistedPrefs {
     pub cite_paper_article_urls: bool,
     pub cite_style: String,
     pub card_density: CardDensity,
+    #[serde(default)]
+    pub card_tile_mode: CardTileMode,
+    #[serde(default)]
+    pub card_fetch_site_icons: bool,
     pub show_unread_dots: bool,
     #[serde(default = "default_true")]
     pub show_card_tags: bool,
@@ -899,6 +938,14 @@ pub struct PersistedPrefs {
     pub show_card_citekey: bool,
     #[serde(default = "default_true")]
     pub show_card_actions: bool,
+    #[serde(default = "default_true")]
+    pub show_card_action_primary: bool,
+    #[serde(default = "default_true")]
+    pub show_card_action_webpage: bool,
+    #[serde(default = "default_true")]
+    pub show_card_action_cite: bool,
+    #[serde(default)]
+    pub show_card_action_quick_copy: bool,
     #[serde(default = "default_true")]
     pub show_list_checkboxes: bool,
     #[serde(default = "default_visible_columns")]
@@ -1013,6 +1060,8 @@ impl Default for PersistedPrefs {
             cite_paper_article_urls: false,
             cite_style: "apa".into(),
             card_density: CardDensity::Comfortable,
+            card_tile_mode: CardTileMode::default(),
+            card_fetch_site_icons: false,
             show_unread_dots: true,
             show_card_tags: true,
             show_card_star: true,
@@ -1022,6 +1071,10 @@ impl Default for PersistedPrefs {
             show_card_doi: false,
             show_card_citekey: false,
             show_card_actions: true,
+            show_card_action_primary: true,
+            show_card_action_webpage: true,
+            show_card_action_cite: true,
+            show_card_action_quick_copy: false,
             show_list_checkboxes: true,
             visible_columns: default_visible_columns(),
             column_widths: default_column_widths(),

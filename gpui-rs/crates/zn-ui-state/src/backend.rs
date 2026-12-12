@@ -243,6 +243,8 @@ pub struct AppState {
     pub qmode: QuickSearchMode,
     pub view_mode: ViewMode,
     pub card_density: CardDensity,
+    pub card_tile_mode: CardTileMode,
+    pub card_fetch_site_icons: bool,
     pub show_card_tags: bool,
     pub show_card_star: bool,
     pub show_card_icons: bool,
@@ -251,6 +253,10 @@ pub struct AppState {
     pub show_card_doi: bool,
     pub show_card_citekey: bool,
     pub show_card_actions: bool,
+    pub show_card_action_primary: bool,
+    pub show_card_action_webpage: bool,
+    pub show_card_action_cite: bool,
+    pub show_card_action_quick_copy: bool,
     pub show_list_checkboxes: bool,
     pub show_unread_dots: bool,
     pub group_by: GroupBy,
@@ -814,6 +820,8 @@ impl AppState {
             qmode: prefs.qmode,
             view_mode: prefs.view_mode,
             card_density: prefs.card_density,
+            card_tile_mode: prefs.card_tile_mode,
+            card_fetch_site_icons: prefs.card_fetch_site_icons,
             show_card_tags: prefs.show_card_tags,
             show_card_star: prefs.show_card_star,
             show_card_icons: prefs.show_card_icons,
@@ -822,6 +830,10 @@ impl AppState {
             show_card_doi: prefs.show_card_doi,
             show_card_citekey: prefs.show_card_citekey,
             show_card_actions: prefs.show_card_actions,
+            show_card_action_primary: prefs.show_card_action_primary,
+            show_card_action_webpage: prefs.show_card_action_webpage,
+            show_card_action_cite: prefs.show_card_action_cite,
+            show_card_action_quick_copy: prefs.show_card_action_quick_copy,
             show_list_checkboxes: prefs.show_list_checkboxes,
             show_unread_dots: prefs.show_unread_dots,
             group_by: prefs.group_by,
@@ -1114,6 +1126,8 @@ impl AppState {
                 cite_paper_article_urls: self.cite_paper_article_urls,
                 cite_style: self.cite_style.clone(),
                 card_density: self.card_density,
+                card_tile_mode: self.card_tile_mode,
+                card_fetch_site_icons: self.card_fetch_site_icons,
                 show_unread_dots: self.show_unread_dots,
                 show_card_tags: self.show_card_tags,
                 show_card_star: self.show_card_star,
@@ -1123,6 +1137,10 @@ impl AppState {
                 show_card_doi: self.show_card_doi,
                 show_card_citekey: self.show_card_citekey,
                 show_card_actions: self.show_card_actions,
+                show_card_action_primary: self.show_card_action_primary,
+                show_card_action_webpage: self.show_card_action_webpage,
+                show_card_action_cite: self.show_card_action_cite,
+                show_card_action_quick_copy: self.show_card_action_quick_copy,
                 show_list_checkboxes: self.show_list_checkboxes,
                 visible_columns: self.visible_columns.clone(),
                 column_widths: self.column_widths.clone(),
@@ -3731,8 +3749,40 @@ impl AppState {
         self.toast("Deleted saved search", None, ToastKind::Success, cx);
     }
 
+    pub fn card_view_config(&self) -> CardViewConfig {
+        CardViewConfig {
+            density: self.card_density,
+            show_abstract: self.show_card_abstract,
+            show_tags: self.show_card_tags,
+            tile: self.card_tile_mode,
+            fetch_site_icons: self.card_fetch_site_icons,
+            show_checkbox: self.show_list_checkboxes,
+            show_star: self.show_card_star,
+            show_venue: self.show_card_venue,
+            show_doi: self.show_card_doi,
+            show_citekey: self.show_card_citekey,
+            show_icons: self.show_card_icons,
+            show_actions: self.show_card_actions,
+            show_unread: self.show_unread_dots,
+            actions: CardActions {
+                primary: self.show_card_action_primary,
+                webpage: self.show_card_action_webpage,
+                cite: self.show_card_action_cite,
+                quick_copy: self.show_card_action_quick_copy,
+            },
+        }
+    }
+
     pub fn reset_card_defaults(&mut self, cx: &mut Context<Self>) {
+        self.restore_card_defaults();
+        self.save_prefs_now();
+        cx.notify();
+    }
+
+    fn restore_card_defaults(&mut self) {
         self.card_density = CardDensity::Comfortable;
+        self.card_tile_mode = CardTileMode::default();
+        self.card_fetch_site_icons = false;
         self.show_card_tags = true;
         self.show_card_star = true;
         self.show_card_icons = true;
@@ -3741,10 +3791,12 @@ impl AppState {
         self.show_card_doi = false;
         self.show_card_citekey = false;
         self.show_card_actions = true;
+        self.show_card_action_primary = true;
+        self.show_card_action_webpage = true;
+        self.show_card_action_cite = true;
+        self.show_card_action_quick_copy = false;
         self.show_list_checkboxes = true;
         self.show_unread_dots = true;
-        self.save_prefs_now();
-        cx.notify();
     }
 
     pub fn create_blank_item(&mut self, item_type: &str, cx: &mut Context<Self>) {
@@ -3975,6 +4027,43 @@ impl AppState {
                 false
             }
         }
+    }
+
+    /// Resolve the local file and web address independently, preserving any recorded values.
+    pub fn resolve_attachment_path_and_url(
+        &self,
+        att_key: &str,
+    ) -> (Option<String>, Option<String>) {
+        let row =
+            get_attachment_with_base(self.db(), att_key, self.attachments_base_dir.as_deref())
+                .ok()
+                .flatten();
+        let (mut path, mut url, stored_candidate) = match row {
+            Some(row) => (row.path, row.url, row.link_mode != "linked_url"),
+            None => (None, None, false),
+        };
+        if (path.is_none() || url.is_none())
+            && let Ok(Some(detail)) = get_item_detail(self.db(), att_key)
+        {
+            if path.is_none() && stored_candidate {
+                path = locate_stored_attachment_file(
+                    &self.db_path,
+                    att_key,
+                    detail.data.get("filename").and_then(Value::as_str),
+                );
+            }
+            let field = |name: &str| {
+                detail
+                    .data
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
+            path = path.or_else(|| field("path"));
+            url = url.or_else(|| field("url"));
+        }
+        (path, url)
     }
 
     pub fn open_attachment_tab(
@@ -7123,6 +7212,12 @@ mod tests {
             "show_unread_dots": true
         });
         let prefs: PersistedPrefs = serde_json::from_value(legacy).unwrap();
+        assert_eq!(prefs.card_tile_mode, CardTileMode::PdfOrSite);
+        assert!(!prefs.card_fetch_site_icons);
+        assert!(prefs.show_card_action_primary);
+        assert!(prefs.show_card_action_webpage);
+        assert!(prefs.show_card_action_cite);
+        assert!(!prefs.show_card_action_quick_copy);
         assert!(!prefs.show_card_abstract);
         assert!(prefs.show_card_venue);
         assert!(!prefs.show_card_doi);
@@ -7138,6 +7233,77 @@ mod tests {
         assert!(!ShortcutRegistry::from_overrides(&prefs.shortcut_overrides).any_customised());
         // Files saved before the paper-article URL setting existed load with it off, as in Zotero.
         assert!(!prefs.cite_paper_article_urls);
+    }
+
+    #[test]
+    fn card_preview_and_actions_survive_a_save_and_load() {
+        for (mode, name) in [
+            (CardTileMode::Off, "off"),
+            (CardTileMode::PdfOnly, "pdf_only"),
+            (CardTileMode::PdfOrSite, "pdf_or_site"),
+        ] {
+            let prefs = PersistedPrefs {
+                card_tile_mode: mode,
+                card_fetch_site_icons: true,
+                show_card_action_primary: false,
+                show_card_action_webpage: false,
+                show_card_action_cite: false,
+                show_card_action_quick_copy: true,
+                ..PersistedPrefs::default()
+            };
+            let json = serde_json::to_value(prefs).unwrap();
+            assert_eq!(json["card_tile_mode"], name);
+            let back: PersistedPrefs = serde_json::from_value(json).unwrap();
+            assert_eq!(back.card_tile_mode, mode);
+            assert!(back.card_fetch_site_icons);
+            assert!(!back.show_card_action_primary);
+            assert!(!back.show_card_action_webpage);
+            assert!(!back.show_card_action_cite);
+            assert!(back.show_card_action_quick_copy);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn card_view_config_preserves_hidden_choices_until_reset() {
+        let mut st = AppState::open(None, true).expect("demo state");
+        st.card_density = CardDensity::Compact;
+        st.card_tile_mode = CardTileMode::Off;
+        st.card_fetch_site_icons = true;
+        st.show_card_abstract = true;
+        st.show_card_tags = false;
+        st.show_list_checkboxes = false;
+        st.show_card_star = false;
+        st.show_card_venue = false;
+        st.show_card_doi = true;
+        st.show_card_citekey = true;
+        st.show_card_icons = false;
+        st.show_card_actions = false;
+        st.show_unread_dots = false;
+        st.show_card_action_primary = false;
+        st.show_card_action_webpage = false;
+        st.show_card_action_cite = false;
+        st.show_card_action_quick_copy = true;
+        let custom = st.card_view_config();
+        assert_eq!(custom.density, CardDensity::Compact);
+        assert_eq!(custom.tile, CardTileMode::Off);
+        assert!(custom.fetch_site_icons && custom.show_abstract);
+        assert!(!custom.show_tags && !custom.show_checkbox && !custom.show_star);
+        assert!(custom.show_doi && custom.show_citekey && !custom.show_venue);
+        assert!(!custom.show_icons && !custom.show_actions && !custom.show_unread);
+        assert!(!custom.actions.primary && !custom.actions.webpage && !custom.actions.cite);
+        assert!(custom.actions.quick_copy);
+
+        st.restore_card_defaults();
+        let reset = st.card_view_config();
+        assert_eq!(reset.density, CardDensity::Comfortable);
+        assert_eq!(reset.tile, CardTileMode::PdfOrSite);
+        assert!(!reset.fetch_site_icons && !reset.show_abstract);
+        assert!(reset.show_tags && reset.show_checkbox && reset.show_star);
+        assert!(!reset.show_doi && !reset.show_citekey && reset.show_venue);
+        assert!(reset.show_icons && reset.show_actions && reset.show_unread);
+        assert!(reset.actions.primary && reset.actions.webpage && reset.actions.cite);
+        assert!(!reset.actions.quick_copy);
     }
 
     #[test]

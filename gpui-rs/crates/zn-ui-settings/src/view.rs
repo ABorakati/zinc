@@ -21,8 +21,9 @@ use zn_cite_runtime::{
 #[cfg(not(target_arch = "wasm32"))]
 use zn_services::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{
-    ActiveDialog, AppState, CardDensity, Chord, CiteEngine, CommandDef, GroupBy,
-    InstalledPluginInfo, MenuAction, QuickSearchMode, ServiceStatus, SyncState, ToastKind, ViewMode,
+    ActiveDialog, AppState, CardDensity, CardTileMode, CardViewConfig, Chord, CiteEngine,
+    CommandDef, GroupBy, InstalledPluginInfo, MenuAction, QuickSearchMode, ServiceStatus,
+    SyncState, ToastKind, ViewMode,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{BaseDirInfo, BaseDirMode, StoragePatch, StorageView};
@@ -684,12 +685,7 @@ pub(crate) struct SettingsSnapshot {
 
     qmode: QuickSearchMode,
     view_mode: ViewMode,
-    card_density: CardDensity,
-    show_card_tags: bool,
-    show_card_star: bool,
-    show_card_icons: bool,
-    show_list_checkboxes: bool,
-    show_unread_dots: bool,
+    cards: CardViewConfig,
     group_by: GroupBy,
 
     settings_section: SectionId,
@@ -766,12 +762,7 @@ impl SettingsSnapshot {
             elastic_scrolling: s.elastic_scrolling,
             qmode: s.qmode,
             view_mode: s.view_mode,
-            card_density: s.card_density,
-            show_card_tags: s.show_card_tags,
-            show_card_star: s.show_card_star,
-            show_card_icons: s.show_card_icons,
-            show_list_checkboxes: s.show_list_checkboxes,
-            show_unread_dots: s.show_unread_dots,
+            cards: s.card_view_config(),
             group_by: s.group_by,
             settings_section: SectionId::from_str_or_default(&s.settings_section),
             settings_query: s.settings_query.clone(),
@@ -3074,7 +3065,7 @@ impl SettingsView {
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "general.unread_dots" => {
-                let ctrl = toggle_switch("settings-unread-dots", snap.show_unread_dots, theme)
+                let ctrl = toggle_switch("settings-unread-dots", snap.cards.show_unread, theme)
                     .on_click(move |_ev, _window, cx| {
                         state.update(cx, |s, cx| {
                             s.show_unread_dots = !s.show_unread_dots;
@@ -3393,7 +3384,7 @@ impl SettingsView {
             "layout.card_density" => {
                 let ctrl = segmented(
                     "settings-card-density",
-                    snap.card_density,
+                    snap.cards.density,
                     &[
                         (CardDensity::Comfortable, "Comfortable"),
                         (CardDensity::Compact, "Compact"),
@@ -3410,8 +3401,45 @@ impl SettingsView {
                 .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
+            "layout.card_tile_mode" => {
+                let ctrl = segmented(
+                    "settings-card-tile-mode",
+                    snap.cards.tile,
+                    &[
+                        (CardTileMode::PdfOrSite, "PDF & Site"),
+                        (CardTileMode::PdfOnly, "PDF only"),
+                        (CardTileMode::Off, "Off"),
+                    ],
+                    theme,
+                    move |mode, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.card_tile_mode = mode;
+                            s.save_prefs_now();
+                            cx.notify();
+                        });
+                    },
+                )
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "layout.card_fetch_site_icons" => {
+                let ctrl = toggle_switch(
+                    "settings-card-fetch-site-icons",
+                    snap.cards.fetch_site_icons,
+                    theme,
+                )
+                .on_click(move |_ev, _window, cx| {
+                    state.update(cx, |s, cx| {
+                        s.card_fetch_site_icons = !s.card_fetch_site_icons;
+                        s.save_prefs_now();
+                        cx.notify();
+                    });
+                })
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
             "layout.card_tags" => {
-                let ctrl = toggle_switch("settings-card-tags", snap.show_card_tags, theme)
+                let ctrl = toggle_switch("settings-card-tags", snap.cards.show_tags, theme)
                     .on_click(move |_ev, _window, cx| {
                         state.update(cx, |s, cx| {
                             s.show_card_tags = !s.show_card_tags;
@@ -3422,7 +3450,7 @@ impl SettingsView {
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "layout.card_star" => {
-                let ctrl = toggle_switch("settings-card-star", snap.show_card_star, theme)
+                let ctrl = toggle_switch("settings-card-star", snap.cards.show_star, theme)
                     .on_click(move |_ev, _window, cx| {
                         state.update(cx, |s, cx| {
                             s.show_card_star = !s.show_card_star;
@@ -3433,7 +3461,7 @@ impl SettingsView {
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "layout.card_icons" => {
-                let ctrl = toggle_switch("settings-card-icons", snap.show_card_icons, theme)
+                let ctrl = toggle_switch("settings-card-icons", snap.cards.show_icons, theme)
                     .on_click(move |_ev, _window, cx| {
                         state.update(cx, |s, cx| {
                             s.show_card_icons = !s.show_card_icons;
@@ -3445,15 +3473,16 @@ impl SettingsView {
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "layout.list_checkboxes" => {
-                let ctrl = toggle_switch("settings-list-checkboxes", snap.show_list_checkboxes, theme)
-                    .on_click(move |_ev, _window, cx| {
-                        state.update(cx, |s, cx| {
-                            s.show_list_checkboxes = !s.show_list_checkboxes;
-                            s.save_prefs_now();
-                            cx.notify();
-                        });
-                    })
-                    .into_any_element();
+                let ctrl =
+                    toggle_switch("settings-list-checkboxes", snap.cards.show_checkbox, theme)
+                        .on_click(move |_ev, _window, cx| {
+                            state.update(cx, |s, cx| {
+                                s.show_list_checkboxes = !s.show_list_checkboxes;
+                                s.save_prefs_now();
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "layout.reset" => {
@@ -3473,12 +3502,7 @@ impl SettingsView {
                         s.itempane_width = 390.0;
                         s.collections_fraction = 0.62;
                         s.view_mode = ViewMode::Cards;
-                        s.card_density = CardDensity::Comfortable;
-                        s.show_card_tags = true;
-                        s.show_card_star = true;
-                        s.show_card_icons = true;
-                        s.show_list_checkboxes = true;
-                        s.save_prefs_now();
+                        s.reset_card_defaults(cx);
                         s.toast("Layout reset", None, ToastKind::Success, cx);
                     });
                 })

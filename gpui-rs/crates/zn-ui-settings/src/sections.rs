@@ -537,6 +537,22 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["density", "comfortable", "compact", "spacing", "cards"],
     },
     SettingMeta {
+        id: "layout.card_tile_mode",
+        section: SectionId::Layout,
+        group: Some("Item cards"),
+        label: "Right-side preview",
+        description: Some("Show a PDF preview or website icon on the right of each card."),
+        keywords: &["preview", "tile", "pdf", "website", "cards"],
+    },
+    SettingMeta {
+        id: "layout.card_fetch_site_icons",
+        section: SectionId::Layout,
+        group: Some("Item cards"),
+        label: "Fetch website favicons",
+        description: Some("Fetching icons sends requests to websites in your library."),
+        keywords: &["favicon", "website", "icons", "privacy", "cards"],
+    },
+    SettingMeta {
         id: "layout.card_tags",
         section: SectionId::Layout,
         group: Some("Item cards"),

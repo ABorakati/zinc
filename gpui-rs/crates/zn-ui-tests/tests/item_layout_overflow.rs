@@ -4,8 +4,7 @@
 //! Both rows now shrink their flexible part (pills in the card, the key in the item pane), so the
 //! tests cover the numbers the layout relies on: which pills a card draws whole, how many the
 //! `+N` chip counts, and how much of the Citekey row the key keeps beside Copy and Pin.
-//! The harness does not expose element bounds, so these assert the pure width logic instead of
-//! the laid-out geometry.
+//! The GPUI tests also check the rendered card and action bounds after a resize.
 
 use gpui::{AppContext as _, IntoElement, TestAppContext, point, px, size};
 use serde_json::json;
@@ -288,6 +287,104 @@ fn narrow_list_toolbar_and_sort_bar_stay_within_bounds_and_never_clip(cx: &mut T
             assert!(vcx.debug_bounds("toolbar-tools-btn").is_some());
         } else {
             assert!(vcx.debug_bounds("toolbar-overflow-btn").is_some());
+        }
+    }
+}
+
+#[gpui::test]
+fn cards_skip_empty_rows_and_reflow_without_overflow_at_each_tier(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("card-variable-heights").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let mut app =
+        AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+
+    // Keep the preview, title and metadata identical. Only these two rows can add height.
+    let mut item = json!({
+        "itemType": "journalArticle",
+        "title": "Card layout study",
+        "publicationTitle": "Journal of Layout",
+        "date": "2025",
+        "url": "https://example.org/study"
+    });
+    for rich in [false, true] {
+        if rich {
+            item["abstractNote"] = json!(
+                "We measured how abstracts and long tag lists fit into a library pane as it narrows."
+            );
+            item["tags"] = json!([{"tag": "Layout"}, {"tag": "Responsive design"}]);
+        }
+        create_item(
+            app.db(),
+            item.as_object().unwrap(),
+            Some(1),
+            CreateItemOptions::default(),
+        )
+        .expect("create card");
+    }
+
+    app.view_mode = ViewMode::Cards;
+    app.group_by = GroupBy::None;
+    app.card_density = CardDensity::Comfortable;
+    app.show_card_abstract = true;
+    app.show_card_tags = true;
+    app.show_card_action_quick_copy = true;
+    app.reload_all_sync();
+    // Tied sort keys need not come back in insertion order.
+    app.items
+        .sort_by_key(|item| item.tags.as_ref().is_none_or(Vec::is_empty));
+
+    cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app));
+    let list_state = state.clone();
+    let (list, vcx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(list_state, cx));
+
+    let mut previous_width = px(0.);
+    for (tier, width) in [
+        ("Narrow", 420.),
+        ("Medium", 600.),
+        ("Wide", 760.),
+        ("Spacious", 920.),
+    ] {
+        let viewport = size(px(width), px(900.));
+        vcx.simulate_resize(viewport);
+        vcx.run_until_parked();
+        for _ in 0..3 {
+            let view = list.clone();
+            vcx.draw(point(px(0.), px(0.)), viewport, move |_, _| {
+                view.into_element()
+            });
+            vcx.run_until_parked();
+        }
+        let rich = vcx.debug_bounds("card-surface-0").expect("rich card");
+        let plain = vcx.debug_bounds("card-surface-1").expect("plain card");
+        assert!(
+            plain.size.height < rich.size.height,
+            "{tier}: missing tags and abstract still take space: {plain:?} vs {rich:?}"
+        );
+        assert!(
+            rich.size.width > previous_width && rich.bottom() <= plain.top() + px(0.5),
+            "{tier}: cards did not reflow or overlap: {rich:?}, {plain:?}"
+        );
+        previous_width = rich.size.width;
+
+        for (card, selector) in [(rich, "card-actions-row-0"), (plain, "card-actions-row-1")] {
+            let actions = vcx.debug_bounds(selector).expect("card actions");
+            assert!(
+                card.left() >= px(-0.5)
+                    && card.right() <= viewport.width + px(0.5)
+                    && card.top() >= px(-0.5)
+                    && card.bottom() <= viewport.height + px(0.5),
+                "{tier}: card outside {viewport:?}: {card:?}"
+            );
+            assert!(
+                actions.size.width > px(0.)
+                    && actions.size.height > px(0.)
+                    && actions.left() >= card.left() - px(0.5)
+                    && actions.right() <= card.right() + px(0.5)
+                    && actions.top() >= card.top()
+                    && actions.bottom() <= card.bottom() - px(10.) + px(0.5),
+                "{tier}: {selector} clipped: {actions:?} in {card:?}"
+            );
         }
     }
 }
