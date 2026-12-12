@@ -44,6 +44,8 @@ pub mod sandbox;
 #[path = "sandbox_wasm.rs"]
 pub mod sandbox;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod translator_dom;
 pub mod translator_js;
 pub mod translator_metadata;
 pub mod translator_sync;

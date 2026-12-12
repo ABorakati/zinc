@@ -24,6 +24,8 @@ zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 flate2 = "1"
 rquickjs.workspace = true
+# Native HTML parse for the translator sandbox DOM (same version `zn-richtext` uses).
+html5ever = "0.29"
 wasmtime.workspace = true
 ureq.workspace = true
 # Plugin secrets at rest: XChaCha20-Poly1305 over an HKDF-SHA256 per-plugin key.

@@ -335,6 +335,9 @@ impl WasmSandboxEngine {
         config.epoch_interruption(true);
         config.wasm_component_model(true);
         config.parallel_compilation(true);
+        // The ELF symbol table of a `.cwasm` only serves profilers and `wasmtime objdump`; dropping
+        // it shrinks every newly written AOT cache file and the mmap that loads it.
+        config.debug_symbols(false);
 
         let engine = Engine::new(&config)
             .map_err(|e| anyhow::anyhow!("failed to initialize Wasmtime engine: {e:#}"))?;

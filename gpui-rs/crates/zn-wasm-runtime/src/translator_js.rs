@@ -1628,7 +1628,18 @@ fn create_warm_runtime(vendor_hint: Option<&std::path::Path>) -> Result<WarmTran
         .catch(&ctx)
         .map_err(|e| anyhow!("failed to create __zn_parse_context_object: {e}"))?;
 
+        // Fast native HTML parse for the sandbox DOM; returns "" when the JS parser must run.
+        let parse_html_fn = Function::new(ctx.clone(), move |html: String| -> String {
+            crate::translator_dom::parse_html_to_ops(&html)
+        })
+        .catch(&ctx)
+        .map_err(|e| anyhow!("failed to create __zn_parse_html_native: {e}"))?;
+
         let globals = ctx.globals();
+        globals
+            .set("__zn_parse_html_native", parse_html_fn)
+            .catch(&ctx)
+            .map_err(|e| anyhow!("failed to register __zn_parse_html_native: {e}"))?;
         globals
             .set("__zn_http_get", http_get_fn)
             .catch(&ctx)
@@ -1673,12 +1684,35 @@ fn create_warm_runtime(vendor_hint: Option<&std::path::Path>) -> Result<WarmTran
         }
 
         if let Some(vendor_js) = vendor_core {
-            let mut vendor_opts = EvalOptions::default();
-            vendor_opts.global = true;
-            vendor_opts.strict = false;
-            ctx.eval_with_options::<(), _>(vendor_js, vendor_opts)
-                .catch(&ctx)
-                .map_err(|e| anyhow!("failed to initialize vendored Zotero utilities bundle: {e}"))?;
+            // Bytecode skips re-parsing the ~1 MB utilities bundle for every new runtime. A
+            // bundle that loads and then throws is an error, as from source (running the source
+            // too would run its top-level code twice); one QuickJS rejects falls back to source.
+            let mut vendor_loaded_from_bytecode = false;
+            if !bytecode_disabled_for_test() {
+                if let Some(bc) = vendor_core_bytecode(vendor_hint, vendor_js) {
+                    match js_bytecode::eval_global_bytecode_split(&ctx, bc) {
+                        Ok(()) => {
+                            vendor_loaded_from_bytecode = true;
+                            #[cfg(test)]
+                            VENDOR_BYTECODE_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Err(js_bytecode::BytecodeEvalError::Threw(e)) => {
+                            return Err(anyhow!(
+                                "failed to initialize vendored Zotero utilities bundle: {e}"
+                            ));
+                        }
+                        Err(js_bytecode::BytecodeEvalError::Rejected(_)) => {}
+                    }
+                }
+            }
+            if !vendor_loaded_from_bytecode {
+                let mut vendor_opts = EvalOptions::default();
+                vendor_opts.global = true;
+                vendor_opts.strict = false;
+                ctx.eval_with_options::<(), _>(vendor_js, vendor_opts)
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("failed to initialize vendored Zotero utilities bundle: {e}"))?;
+            }
         }
 
         let snap: Function = globals
@@ -2329,6 +2363,11 @@ fn drain_quickjs_jobs(rt: &Runtime, ctx: &Context) -> Result<()> {
 pub(crate) static BODY_BYTECODE_LOADS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Test hook: number of runtimes whose vendored utilities bundle loaded from bytecode.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) static VENDOR_BYTECODE_LOADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) static DISABLE_PRELUDE_BYTECODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -2363,28 +2402,86 @@ fn prelude_bytecode(translators_dir: Option<&Path>) -> Option<&'static Vec<u8>> 
     PRELUDE
         .get_or_init(|| {
             let key = prelude_key();
-            if let Some(dir) = translators_dir {
-                if let Some(bc) = js_bytecode::read_valid(&dir.join(PRELUDE_BYTECODE_FILE), &key) {
-                    return Some(bc);
-                }
-            }
-            let cache_file = js_bytecode::cache_dir()
-                .map(|d| d.join(format!("translator-prelude-{key}.qbc")));
-            if let Some(bc) = cache_file
-                .as_deref()
-                .and_then(|f| js_bytecode::read_valid(f, &key))
-            {
-                return Some(bc);
-            }
-            let bc =
-                js_bytecode::compile_global_script(ZOTERO_SANDBOX_PRELUDE_JS, "zotero_prelude.js")
-                    .ok()?;
-            if let Some(file) = cache_file {
-                let _ = js_bytecode::write_file_atomic(&file, &key, &bc);
-            }
-            Some(bc)
+            resolve_bytecode(
+                &key,
+                translators_dir.map(|d| d.join(PRELUDE_BYTECODE_FILE)),
+                js_bytecode::cache_dir().map(|d| d.join(format!("translator-prelude-{key}.qbc"))),
+                ZOTERO_SANDBOX_PRELUDE_JS,
+                "zotero_prelude.js",
+            )
         })
         .as_ref()
+}
+
+/// File name of the shipped bytecode of the vendored Zotero utilities bundle inside the
+/// translators folder.
+#[cfg(not(target_arch = "wasm32"))]
+pub const VENDOR_CORE_BYTECODE_FILE: &str = "_vendor_core.qbc";
+
+/// Cache key of the bytecode of the assembled vendored utilities bundle (`bundle` is the text
+/// [`crate::translator_vendor::vendor_core_bundle_js`] returns).
+#[cfg(not(target_arch = "wasm32"))]
+fn vendor_core_key(bundle: &str) -> String {
+    js_bytecode::cache_key(&[b"zinc-vendor-core-v1", bundle.as_bytes()])
+}
+
+/// Bytecode for the vendored Zotero utilities bundle, resolved once per process like
+/// [`prelude_bytecode`]: shipped `_vendor_core.qbc` in the translators folder, then the cache
+/// folder, then compiled in-process (and cached). `None` means "use the source".
+#[cfg(not(target_arch = "wasm32"))]
+fn vendor_core_bytecode(translators_dir: Option<&Path>, bundle: &str) -> Option<&'static Vec<u8>> {
+    static VENDOR_CORE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    VENDOR_CORE
+        .get_or_init(|| {
+            let key = vendor_core_key(bundle);
+            resolve_bytecode(
+                &key,
+                translators_dir.map(|d| d.join(VENDOR_CORE_BYTECODE_FILE)),
+                js_bytecode::cache_dir().map(|d| d.join(format!("translator-vendor-core-{key}.qbc"))),
+                bundle,
+                "zotero_vendor_core.js",
+            )
+        })
+        .as_ref()
+}
+
+/// Compile `source` to bytecode on a thread with a large stack: QuickJS compiles with a stack
+/// limit of its own, and the calling thread may have a smaller one.
+#[cfg(not(target_arch = "wasm32"))]
+fn compile_on_big_stack(source: &str, name: &str) -> Option<Vec<u8>> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("zn-js-bytecode".to_owned())
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || js_bytecode::compile_global_script(source, name).ok())
+            .ok()?
+            .join()
+            .ok()
+            .flatten()
+    })
+}
+
+/// Bytecode for `source` under `key`: the `shipped` file, then the `cache_file`, then a fresh
+/// compile that is written to `cache_file`. `None` means "use the source".
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_bytecode(
+    key: &str,
+    shipped: Option<PathBuf>,
+    cache_file: Option<PathBuf>,
+    source: &str,
+    name: &str,
+) -> Option<Vec<u8>> {
+    if let Some(bc) = shipped.as_deref().and_then(|f| js_bytecode::read_valid(f, key)) {
+        return Some(bc);
+    }
+    if let Some(bc) = cache_file.as_deref().and_then(|f| js_bytecode::read_valid(f, key)) {
+        return Some(bc);
+    }
+    let bc = compile_on_big_stack(source, name)?;
+    if let Some(file) = &cache_file {
+        let _ = js_bytecode::write_file_atomic(file, key, &bc);
+    }
+    Some(bc)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2487,6 +2584,24 @@ pub fn precompile_translators(dir: &Path) -> Result<PrecompileReport> {
         bytes: prelude.len() as u64,
         ..Default::default()
     };
+    // The vendored utilities bundle ships next to the prelude; absent when no vendor tree exists.
+    if let Some(bundle) = crate::translator_vendor::vendor_core_bundle_js(Some(dir)) {
+        match compile_on_big_stack(bundle, "zotero_vendor_core.js") {
+            Some(bc) => {
+                js_bytecode::write_file_atomic(
+                    &dir.join(VENDOR_CORE_BYTECODE_FILE),
+                    &vendor_core_key(bundle),
+                    &bc,
+                )
+                .with_context(|| format!("failed to write vendor bytecode in {}", dir.display()))?;
+                report.compiled += 1;
+                report.bytes += bc.len() as u64;
+            }
+            None => report
+                .failed
+                .push(format!("{VENDOR_CORE_BYTECODE_FILE}: vendored utilities bundle")),
+        }
+    }
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .with_context(|| format!("failed to read {}", dir.display()))?
         .flatten()
@@ -4233,13 +4348,133 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         serializeToString(node) { return serializeNode(node); }
     };
 
+    // ---------------- Native (html5ever) HTML parse ----------------
+    // The host function `__zn_parse_html_native(html)` parses a page with html5ever and returns its
+    // tree as one JSON array of ops, in document order:
+    //   1, tag, n, name1, value1, ... nameN, valueN   open an element
+    //   0                                             close the innermost open element
+    //   2, text                                       text node
+    //   3, text                                       comment node
+    // It returns "" when it cannot serve the call; the JavaScript parser below then runs.
+    const NATIVE_OPS_CACHE_MIN_CHARS = 4096;
+    const NATIVE_OPS_CACHE_MAX_CHARS = 2000000;
+    // The decoded ops of the last large page. Candidate translators run one after another on the
+    // same page, and each new session gets a fresh DOM built from these ops (a translator may
+    // mutate its DOM, so DOM objects are never shared between sessions).
+    let __nativeOpsCache = null;
+
+    function nativeHtmlOps(src) {
+        const host = global.__zn_parse_html_native;
+        if (typeof host !== "function") return null;
+        if (__nativeOpsCache !== null && __nativeOpsCache.src === src) return __nativeOpsCache.ops;
+        let ops = null;
+        try {
+            const raw = host(src);
+            if (raw) ops = JSON.parse(raw);
+        } catch (_) {
+            ops = null;
+        }
+        if (ops !== null && src.length >= NATIVE_OPS_CACHE_MIN_CHARS && src.length <= NATIVE_OPS_CACHE_MAX_CHARS) {
+            __nativeOpsCache = { src: src, ops: ops };
+        }
+        return ops;
+    }
+
+    // Replays `ops` as the children of `doc`.
+    function buildNativeDocument(doc, ops) {
+        const stack = [doc];
+        let top = doc;
+        let i = 0;
+        const n = ops.length;
+        while (i < n) {
+            const op = ops[i++];
+            if (op === 1) {
+                const el = new Element(ops[i++], doc, false);
+                let na = ops[i++];
+                const attrs = el._attrs;
+                while (na-- > 0) {
+                    attrs[ops[i]] = ops[i + 1];
+                    i += 2;
+                }
+                el.parentNode = top;
+                top.childNodes.push(el);
+                stack.push(el);
+                top = el;
+            } else if (op === 0) {
+                stack.pop();
+                top = stack[stack.length - 1];
+            } else {
+                const t = new Node(op === 2 ? 3 : 8, op === 2 ? "#text" : "#comment", doc);
+                t._value = ops[i++];
+                t.parentNode = top;
+                top.childNodes.push(t);
+            }
+        }
+    }
+
+    // A document whose tree is built from `html` on first use. Everything that reads or writes
+    // the tree goes through `childNodes`, `documentElement`, `head` or `body`, so those four are
+    // accessors until then; `url`, `location`, `createElement` and the like never parse. A
+    // translator whose `detectWeb` only looks at the URL costs no parse at all.
+    const LAZY_TREE_KEYS = ["childNodes", "documentElement", "head", "body"];
+    function lazyHtmlDocument(html, url) {
+        const doc = new Document(url || "", false);
+        let pending = true;
+        function materialize() {
+            if (!pending) return;
+            pending = false;
+            for (const k of LAZY_TREE_KEYS) delete doc[k];
+            doc.childNodes = [];
+            doc.documentElement = null;
+            doc.head = null;
+            doc.body = null;
+            parseDocument(html, url, false, false, doc);
+        }
+        for (const k of LAZY_TREE_KEYS) {
+            Object.defineProperty(doc, k, {
+                configurable: true,
+                enumerable: true,
+                get: function() { materialize(); return doc[k]; },
+                set: function(v) { materialize(); doc[k] = v; },
+            });
+        }
+        return doc;
+    }
+
+    // `<html><head></head><body></body></html>` without going through a parser.
+    function blankHtmlDocument() {
+        const doc = new Document("", false);
+        const htmlEl = doc.createElement("html");
+        doc.head = doc.createElement("head");
+        doc.body = doc.createElement("body");
+        htmlEl.appendChild(doc.head);
+        htmlEl.appendChild(doc.body);
+        doc.appendChild(htmlEl);
+        doc.documentElement = htmlEl;
+        return doc;
+    }
+
     // ---------------- Iterative HTML / XML Parser ----------------
-    function parseDocument(input, url, isXml, fragmentOnly) {
-        const doc = new Document(url || "", isXml);
+    // `intoDoc`: fill this (empty) Document instead of creating one.
+    function parseDocument(input, url, isXml, fragmentOnly, intoDoc) {
+        const doc = intoDoc || new Document(url || "", isXml);
         const src = String(input || "");
         const len = src.length;
         const stack = [doc];
         let i = 0;
+
+        if (!isXml && !fragmentOnly) {
+            const nativeOps = nativeHtmlOps(src);
+            if (nativeOps !== null) {
+                try {
+                    buildNativeDocument(doc, nativeOps);
+                    i = len;
+                } catch (_) {
+                    // Start over with the JavaScript parser on an empty document.
+                    doc.childNodes = [];
+                }
+            }
+        }
 
         while (i < len) {
             const lt = src.indexOf("<", i);
@@ -6784,7 +7019,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
     global.requestText = requestText;
     global.requestJSON = requestJSON;
     global.requestDocument = requestDocument;
-    global.document = parseDocument("<html><head></head><body></body></html>", "", false, false);
+    global.document = blankHtmlDocument();
 
     let __baseGlobals = null;
     let __runEntry = null;
@@ -6884,7 +7119,7 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         __state.error = null;
         __state.rdfInitError = null;
         __state.doneCalled = false;
-        global.document = parseDocument("<html><head></head><body></body></html>", "", false, false);
+        global.document = blankHtmlDocument();
     }
 
     // ---------------- Host Entrypoints ----------------
@@ -6892,7 +7127,8 @@ const ZOTERO_SANDBOX_PRELUDE_JS: &str = r####"
         __resetSession(id, label, displayOptsJson, "web", "", "");
         __state.url = url;
         __state.html = html;
-        __state.doc = parseDocument(html, url, false, false);
+        // The page is parsed when a translator first reads the tree (see `lazyHtmlDocument`).
+        __state.doc = lazyHtmlDocument(html, url);
         __state.selectedKeys = (selectedKeysJson && selectedKeysJson !== "null") ? JSON.parse(selectedKeysJson) : null;
         global.document = __state.doc;
     };
@@ -7305,6 +7541,366 @@ mod bytecode_tests {
         }
         println!("all-source baseline: {:.2} ms/run", t.elapsed().as_secs_f64() * 1e3 / 30.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod native_dom_tests {
+    use super::*;
+    use crate::translator_dom::{DISABLE_NATIVE_DOM, NATIVE_PARSE_RUNS};
+    use std::sync::atomic::Ordering;
+
+    /// Tests that flip `DISABLE_NATIVE_DOM` or read `NATIVE_PARSE_RUNS` run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    const HEADER: &str = r#"{
+        "translatorID": "99999999-0000-4000-8000-0000000000d0",
+        "label": "DOM Test", "creator": "t", "target": "^https://dom\\.example/",
+        "minVersion": "5.0", "maxVersion": "", "priority": 100, "inRepository": false,
+        "translatorType": 4, "lastUpdated": "2025-01-01 00:00:00"
+    }
+    "#;
+
+    /// A scholarly article page, padded past the size where the sandbox memoizes the parse.
+    fn article_html(marker: &str) -> String {
+        let filler = "<p>Lorem ipsum dolor sit amet, consectetur adipiscing elit.</p>\n".repeat(90);
+        format!(
+            r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Deep &amp; shallow learning &#8211; Journal of Tests</title>
+<meta name="citation_title" content="Deep &amp; shallow learning">
+<meta name="citation_author" content="Doe, Jane">
+<meta name="citation_author" content="Roe, Richard">
+<meta name="citation_doi" content="10.1234/jt.2024.001">
+<meta property="og:title" content="Deep learning">
+<link rel="canonical" href="https://dom.example/article/1">
+<script type="application/ld+json">{{"@type":"ScholarlyArticle","headline":"x < y"}}</script>
+</head>
+<body class="article">
+<header><h1 class="title">Deep <em>and</em> shallow learning</h1></header>
+<section id="abstract"><h2>Abstract</h2><p>We study <b>depth</b>.</p></section>
+<section class="body"><div class="sec"><p>Intro with <span class="em">nested <i>markup</i></span> inside.</p></div></section>
+<figure id="fig1" data-src="img/f1.png"><img src="img/f1.png" alt="Figure 1"><figcaption>Fig. 1</figcaption></figure>
+<ol class="refs">
+<li><a href="https://doi.org/10.1/a">Ref A</a></li>
+<li><a href="/rel/b?x=1&amp;y=2">Ref B</a></li>
+</ol>
+{filler}<!-- {marker} -->
+</body>
+</html>"#
+        )
+    }
+
+    fn run(body: &str, html: &str) -> JsTranslatorResult {
+        let source = format!("{HEADER}{body}");
+        run_web_translator_source(
+            &source,
+            "99999999-0000-4000-8000-0000000000d0",
+            "DOM Test",
+            "https://dom.example/article/1",
+            html,
+            false,
+        )
+        .unwrap()
+    }
+
+    fn native_runs() -> usize {
+        NATIVE_PARSE_RUNS.with(|n| n.get())
+    }
+
+    const PARITY: &str = r#"
+    function detectWeb(doc, url) { return "journalArticle"; }
+    function doWeb(doc, url) {
+        var text = function (sel) {
+            var el = doc.querySelector(sel);
+            return el ? el.textContent.replace(/\s+/g, " ").trim() : null;
+        };
+        var report = {
+            title: doc.title,
+            lang: doc.documentElement.getAttribute("lang"),
+            rootTag: doc.documentElement.localName,
+            bodyTag: doc.body.localName,
+            headMeta: doc.head.querySelectorAll("meta").length,
+            citationTitle: doc.querySelector('meta[name="citation_title"]').getAttribute("content"),
+            authors: Array.from(doc.querySelectorAll('meta[name="citation_author"]')).map(function (m) { return m.getAttribute("content"); }),
+            doi: doc.querySelector('meta[name="citation_doi"]').content,
+            og: doc.querySelector('meta[property="og:title"]').getAttribute("content"),
+            canonical: doc.querySelector('link[rel="canonical"]').getAttribute("href"),
+            jsonld: doc.querySelector('script[type="application/ld+json"]').textContent,
+            h1: text("h1.title"),
+            h1Em: text("h1.title em"),
+            abstract: text("#abstract p"),
+            nested: text("section.body div.sec span.em"),
+            nestedItalic: text("span.em > i"),
+            refs: Array.from(doc.querySelectorAll("ol.refs > li a")).map(function (a) { return a.getAttribute("href") + "|" + a.textContent; }),
+            refHref: doc.querySelectorAll("ol.refs li")[1].querySelector("a").href,
+            counts: {
+                meta: doc.querySelectorAll("meta").length,
+                li: doc.querySelectorAll("li").length,
+                a: doc.getElementsByTagName("a").length,
+                p: doc.getElementsByTagName("p").length
+            },
+            figSrc: doc.getElementById("fig1").getAttribute("data-src"),
+            figImgAlt: doc.querySelector("#fig1 img").getAttribute("alt"),
+            bodyClass: doc.body.className,
+            missing: doc.querySelector(".nope"),
+            parentOfEm: doc.querySelector("h1 em").parentNode.localName
+        };
+        var item = new Zotero.Item("journalArticle");
+        item.title = "parity";
+        item.abstractNote = JSON.stringify(report);
+        item.complete();
+    }
+    "#;
+
+    fn parity_report(html: &str) -> Value {
+        let res = run(PARITY, html);
+        assert_eq!(res.items.len(), 1, "logs: {:?}", res.logs);
+        let note = res.items[0]["abstractNote"].as_str().unwrap_or_default().to_owned();
+        serde_json::from_str(&note).unwrap_or_else(|e| panic!("bad report {note:?}: {e}; logs {:?}", res.logs))
+    }
+
+    #[test]
+    fn native_dom_answers_queries_like_the_javascript_parser() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+        DISABLE_NATIVE_DOM.store(false, Ordering::SeqCst);
+        let before = native_runs();
+        let native = parity_report(&article_html("native"));
+        assert!(native_runs() > before, "native parser was not used");
+
+        DISABLE_NATIVE_DOM.store(true, Ordering::SeqCst);
+        let js = parity_report(&article_html("javascript"));
+        DISABLE_NATIVE_DOM.store(false, Ordering::SeqCst);
+
+        assert_eq!(native, js);
+        // Both are right, not both empty.
+        assert_eq!(native["title"], "Deep & shallow learning \u{2013} Journal of Tests");
+        assert_eq!(native["lang"], "en");
+        assert_eq!(native["bodyTag"], "body");
+        assert_eq!(native["authors"], serde_json::json!(["Doe, Jane", "Roe, Richard"]));
+        assert_eq!(native["doi"], "10.1234/jt.2024.001");
+        assert_eq!(native["h1"], "Deep and shallow learning");
+        assert_eq!(native["h1Em"], "and");
+        assert_eq!(native["abstract"], "We study depth.");
+        assert_eq!(native["nested"], "nested markup");
+        assert_eq!(native["nestedItalic"], "markup");
+        assert_eq!(
+            native["refs"],
+            serde_json::json!(["https://doi.org/10.1/a|Ref A", "/rel/b?x=1&y=2|Ref B"])
+        );
+        assert_eq!(native["counts"]["li"], 2);
+        assert_eq!(native["figSrc"], "img/f1.png");
+        assert_eq!(native["jsonld"], "{\"@type\":\"ScholarlyArticle\",\"headline\":\"x < y\"}");
+        assert_eq!(native["missing"], Value::Null);
+        assert_eq!(native["parentOfEm"], "h1");
+    }
+
+    #[test]
+    fn page_is_not_parsed_until_a_translator_reads_the_tree() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        DISABLE_NATIVE_DOM.store(false, Ordering::SeqCst);
+
+        // detectWeb looks at the URL only; doWeb never reads the page.
+        let url_only = r#"
+        function detectWeb(doc, url) { return /\/article\//.test(url) ? "journalArticle" : false; }
+        function doWeb(doc, url) {
+            var item = new Zotero.Item("journalArticle");
+            item.title = "from " + url;
+            item.complete();
+        }
+        "#;
+        let before = native_runs();
+        let res = run(url_only, &article_html("lazy-url-only"));
+        assert_eq!(res.items[0]["title"], "from https://dom.example/article/1");
+        assert_eq!(res.detected_type.as_deref(), Some("journalArticle"));
+        assert_eq!(native_runs(), before, "page parsed although no translator code read it");
+
+        // A detectWeb that bails out before touching `doc` costs nothing either.
+        let early_exit = r#"
+        function detectWeb(doc, url) {
+            if (!/\/nope\//.test(url)) return false;
+            return doc.title ? "journalArticle" : false;
+        }
+        function doWeb(doc, url) { throw new Error("must not run"); }
+        "#;
+        let before = native_runs();
+        let res = run(early_exit, &article_html("lazy-early-exit"));
+        assert_eq!(res.detected_type, None);
+        assert_eq!(native_runs(), before);
+
+        // `url`, `location` and `createElement` do not need the tree either.
+        let no_tree = r#"
+        function detectWeb(doc, url) {
+            doc.createElement("div");
+            return doc.URL === url && doc.location.pathname === "/article/1" ? "journalArticle" : false;
+        }
+        function doWeb(doc, url) {
+            var item = new Zotero.Item("journalArticle");
+            item.title = doc.location.hostname;
+            item.complete();
+        }
+        "#;
+        let before = native_runs();
+        let res = run(no_tree, &article_html("lazy-no-tree"));
+        assert_eq!(res.items[0]["title"], "dom.example");
+        assert_eq!(native_runs(), before);
+    }
+
+    const READS_TREE: &str = r#"
+    function detectWeb(doc, url) { return doc.title ? "journalArticle" : false; }
+    function doWeb(doc, url) {
+        var item = new Zotero.Item("journalArticle");
+        item.title = doc.querySelector("h1.title").textContent;
+        item.complete();
+    }
+    "#;
+
+    #[test]
+    fn detect_and_do_web_share_one_parse_and_candidates_share_the_decoded_page() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        DISABLE_NATIVE_DOM.store(false, Ordering::SeqCst);
+        let html = article_html("memo");
+
+        // detectWeb and doWeb both read the page: one native parse for the run.
+        let before = native_runs();
+        let first = run(READS_TREE, &html);
+        assert_eq!(first.items[0]["title"], "Deep and shallow learning");
+        assert_eq!(native_runs(), before + 1);
+
+        // The next candidate for the same page reuses the decoded tree description.
+        let second = run(READS_TREE, &html);
+        assert_eq!(second.items, first.items);
+        assert_eq!(native_runs(), before + 1, "same page parsed again");
+
+        // Candidates never share DOM objects: a translator that edits its DOM leaves the next
+        // one a pristine page.
+        let mutating = r#"
+        function detectWeb(doc, url) { return "journalArticle"; }
+        function doWeb(doc, url) {
+            doc.querySelector("h1").remove();
+            var item = new Zotero.Item("journalArticle");
+            item.title = "h1 left: " + doc.querySelectorAll("h1").length;
+            item.complete();
+        }
+        "#;
+        let edited = run(mutating, &html);
+        assert_eq!(edited.items[0]["title"], "h1 left: 0");
+        let third = run(READS_TREE, &html);
+        assert_eq!(third.items, first.items);
+        assert_eq!(native_runs(), before + 1);
+
+        // A different page is parsed afresh.
+        let other = run(READS_TREE, &article_html("memo-other"));
+        assert_eq!(other.items, first.items);
+        assert_eq!(native_runs(), before + 2);
+    }
+
+    #[test]
+    fn dom_parser_and_request_style_documents_use_the_native_parser() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        DISABLE_NATIVE_DOM.store(false, Ordering::SeqCst);
+        let body = r#"
+        function detectWeb(doc, url) { return "journalArticle"; }
+        function doWeb(doc, url) {
+            var d = new DOMParser().parseFromString("<p>one<p>two<div>three</div>", "text/html");
+            var item = new Zotero.Item("journalArticle");
+            item.title = d.querySelectorAll("p").length + ":" + d.querySelector("div").parentNode.localName;
+            item.complete();
+        }
+        "#;
+        let before = native_runs();
+        let res = run(body, "<html><head></head><body></body></html>");
+        // The HTML5 algorithm closes an open <p> at <div>, so the div is a body child.
+        assert_eq!(res.items[0]["title"], "2:body");
+        assert_eq!(native_runs(), before + 1);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod vendor_bytecode_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("zn-vendor-bc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    const BROKEN: &str = "this is not ( javascript";
+
+    #[test]
+    fn utilities_bytecode_cache_round_trips() {
+        let dir = temp("round-trip");
+        let source = "globalThis.__znVendorProbe = (globalThis.__znVendorProbe || 0) + 41 + 1;";
+        let key = vendor_core_key(source);
+        let cache = dir.join("vendor.qbc");
+
+        // First use compiles and writes the cache file.
+        let compiled = resolve_bytecode(&key, None, Some(cache.clone()), source, "probe.js").unwrap();
+        assert!(cache.is_file(), "cache file not written");
+
+        // Second use reads it back: the (here unusable) source is never compiled.
+        let cached = resolve_bytecode(&key, None, Some(cache.clone()), BROKEN, "probe.js").unwrap();
+        assert_eq!(cached, compiled);
+
+        // A shipped file beats the cache folder.
+        let shipped = dir.join("shipped.qbc");
+        js_bytecode::write_file_atomic(&shipped, &key, &compiled).unwrap();
+        let from_shipped = resolve_bytecode(&key, Some(shipped), None, BROKEN, "probe.js").unwrap();
+        assert_eq!(from_shipped, compiled);
+
+        // A changed bundle has another key: the stale file is ignored (and is not used to run it).
+        let changed = vendor_core_key("globalThis.__znVendorProbe = 1;");
+        assert_ne!(changed, key);
+        assert!(resolve_bytecode(&changed, None, Some(cache.clone()), BROKEN, "probe.js").is_none());
+
+        // A damaged file is ignored too.
+        let mut bytes = std::fs::read(&cache).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&cache, &bytes).unwrap();
+        assert!(resolve_bytecode(&key, None, Some(cache.clone()), BROKEN, "probe.js").is_none());
+        assert!(resolve_bytecode(&key, None, Some(cache.clone()), source, "probe.js").is_some());
+        assert!(js_bytecode::read_valid(&cache, &key).is_some(), "damaged cache file not rewritten");
+
+        // The cached bytes run like the source: global script semantics, same effect.
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            assert!(js_bytecode::eval_global_bytecode_split(&ctx, &cached).is_ok());
+            let probe: i32 = ctx.eval("globalThis.__znVendorProbe").unwrap();
+            assert_eq!(probe, 42);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_runtimes_load_the_vendored_utilities_from_bytecode() {
+        // The vendored Zotero tree is optional in a checkout.
+        if crate::translator_vendor::vendor_core_bundle_js(None).is_none() {
+            return;
+        }
+        let probe = "typeof Zotero.Utilities.XRegExp + '/' + typeof Zotero.Schema.init + '/' + typeof ZU.cleanAuthor";
+        let eval = |runtime: &WarmTranslatorRuntime| -> String {
+            runtime.ctx.with(|ctx| ctx.eval::<String, _>(probe).unwrap())
+        };
+
+        let before = VENDOR_BYTECODE_LOADS.load(Ordering::SeqCst);
+        let from_bytecode = create_warm_runtime(None).unwrap();
+        assert!(VENDOR_BYTECODE_LOADS.load(Ordering::SeqCst) > before, "bytecode not used");
+
+        DISABLE_PRELUDE_BYTECODE.store(true, Ordering::SeqCst);
+        let from_source = create_warm_runtime(None);
+        DISABLE_PRELUDE_BYTECODE.store(false, Ordering::SeqCst);
+
+        let from_source = from_source.unwrap();
+        assert_eq!(eval(&from_bytecode), eval(&from_source));
+        assert!(eval(&from_bytecode).starts_with("function/"), "{}", eval(&from_bytecode));
     }
 }
 
