@@ -584,7 +584,13 @@ mod tests {
     #[test]
     fn simd_and_scalar_forward_match_naive_reference() {
         let (mlp, w0_raw) = synthetic_mlp();
-        for rows in [0usize, 1, 7, 32] {
+        // Under Miri, 3 rows (0, 1, 2) exercise every SIMD + scalar pointer path and boundary
+        // without spending 20+ minutes interpreting 27M f32 MIR ops across 40 rows.
+        #[cfg(miri)]
+        const ROW_COUNTS: &[usize] = &[0, 1, 2];
+        #[cfg(not(miri))]
+        const ROW_COUNTS: &[usize] = &[0, 1, 7, 32];
+        for &rows in ROW_COUNTS {
             let features: Vec<f32> = (0..(rows * IN_DIM))
                 .map(|i| (((i * 41 + 5) % 101) as f32 - 50.0) / 25.0)
                 .collect();
