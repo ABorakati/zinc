@@ -556,7 +556,8 @@ fn random_reader_scroll_hover_guard_and_reading_view_annotations(cx: &mut TestAp
             // Brief hover enter then leave before 180 ms dwell -> must never flash open.
             1 => {
                 if now_ms <= scroll_until_ms {
-                    advance_ms(cx, &mut now_ms, scroll_until_ms - now_ms + 30);
+                    let wait = scroll_until_ms - now_ms + 30;
+                    advance_ms(cx, &mut now_ms, wait);
                 }
                 if pdf_popover_open(cx, &reader) {
                     reader.update(cx, |v, cx| v.leave_hover_for_test(cx));
@@ -581,7 +582,8 @@ fn random_reader_scroll_hover_guard_and_reading_view_annotations(cx: &mut TestAp
             // Scroll interrupts an in-flight hover dwell -> cancels it cleanly.
             2 => {
                 if now_ms <= scroll_until_ms {
-                    advance_ms(cx, &mut now_ms, scroll_until_ms - now_ms + 30);
+                    let wait = scroll_until_ms - now_ms + 30;
+                    advance_ms(cx, &mut now_ms, wait);
                 }
                 if pdf_popover_open(cx, &reader) {
                     reader.update(cx, |v, cx| v.leave_hover_for_test(cx));
@@ -603,7 +605,8 @@ fn random_reader_scroll_hover_guard_and_reading_view_annotations(cx: &mut TestAp
             // Cooldown elapsed + full >= 180 ms dwell -> popover opens cleanly, then dismisses.
             _ => {
                 if now_ms <= scroll_until_ms {
-                    advance_ms(cx, &mut now_ms, scroll_until_ms - now_ms + 30);
+                    let wait = scroll_until_ms - now_ms + 30;
+                    advance_ms(cx, &mut now_ms, wait);
                 }
                 if pdf_popover_open(cx, &reader) {
                     reader.update(cx, |v, cx| v.leave_hover_for_test(cx));
@@ -646,7 +649,8 @@ fn random_reader_scroll_hover_guard_and_reading_view_annotations(cx: &mut TestAp
 
     // Ensure cooldown has cleared before entering Reading View.
     if now_ms <= scroll_until_ms {
-        advance_ms(cx, &mut now_ms, scroll_until_ms - now_ms + 40);
+        let wait = scroll_until_ms - now_ms + 40;
+        advance_ms(cx, &mut now_ms, wait);
     }
 
     // Part 2: Switch to Reading View, verify scroll/hover guard, select text, and persist a highlight.

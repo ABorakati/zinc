@@ -2542,7 +2542,7 @@ impl AppState {
                     }) => {
                         if library_id == self.library_id && boot_gen == self.boot_generation {
                             self.groups = groups;
-                            self.bump_items_revision();
+                            self.items_revision = self.items_revision.wrapping_add(1);
                             changed = true;
                         }
                     }
@@ -2563,7 +2563,7 @@ impl AppState {
                                 continue;
                             }
                             self.total_items = total;
-                            self.bump_items_revision();
+                            self.items_revision = self.items_revision.wrapping_add(1);
                             self.bg_hydrate_batches += 1;
                             trace_mark(
                                 "bg_items_page",
