@@ -325,6 +325,19 @@ mod tests {
         assert_eq!(plain_rows[0].get_i64("flag"), Some(1));
         assert_eq!(plain_rows[0].get_blob("raw"), Some(&[1u8, 2, 3][..]));
 
+        let columnar = r#"{"cols":["id","title","blob","empty"],"rows":[[1,"a",{"__blob__":[1,2]},null],[2,"b",{"__blob__":[]},null]]}"#;
+        let col_rows = decode_rows_json(columnar).expect("decode columnar rows");
+        assert_eq!(col_rows.len(), 2);
+        assert_eq!(col_rows[1].get_i64("id"), Some(2));
+        assert_eq!(col_rows[0].get_str("title"), Some("a"));
+        assert_eq!(col_rows[0].get_blob("blob"), Some(&[1u8, 2][..]));
+        assert_eq!(col_rows[1].get("empty"), Some(&SqlValue::Null));
+        assert_eq!(
+            decode_rows_json(r#"{"cols":["id"],"rows":[]}"#).expect("empty columnar"),
+            Vec::new()
+        );
+        assert!(decode_rows_json(r#"{"cols":["a","b"],"rows":[[1]]}"#).is_err());
+
         assert!(decode_rows_json(r#"{"error":"syntax error"}"#).is_err());
         assert!(parse_exec_batch_result(r#"{"ok":true}"#).is_ok());
         assert!(parse_exec_batch_result(r#"{"error":"constraint failed"}"#).is_err());

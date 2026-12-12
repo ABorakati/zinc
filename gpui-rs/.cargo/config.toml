@@ -1,2 +1,7 @@
 [target.x86_64-pc-windows-msvc]
 linker = "scripts/win-link.cmd"
+
+# WebAssembly SIMD is stable and supported by every current browser (Chrome 91+, Firefox 89+, Safari 16.4+).
+# Keep this committed (never an ad-hoc RUSTFLAGS env var) so every wasm build shares one set of Cargo fingerprints.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

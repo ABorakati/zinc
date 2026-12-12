@@ -1,5 +1,7 @@
 //! `SqlBackend` implementation bridged to `@sqlite.org/sqlite-wasm` callbacks on `globalThis`.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{SqlBackend, SqlRow, SqlValue};
@@ -136,7 +138,57 @@ fn decode_row_object(mut obj: serde_json::Map<String, Value>) -> CoreResult<SqlR
     Ok(SqlRow::from_pairs(cols))
 }
 
+/// Decode the columnar result `{"cols":["a","b"],"rows":[[1,"x"],[2,"y"]]}`: column names appear
+/// once per query and are shared by every row.
+fn decode_columnar_rows(mut obj: serde_json::Map<String, Value>) -> CoreResult<Vec<SqlRow>> {
+    let Some(Value::Array(col_values)) = obj.remove("cols") else {
+        return Err(CoreError::Sql(
+            "columnar SQL result needs a `cols` array".to_owned(),
+        ));
+    };
+    let mut names = Vec::with_capacity(col_values.len());
+    for col in col_values {
+        let Value::String(name) = col else {
+            return Err(CoreError::Sql(
+                "columnar SQL result column names must be strings".to_owned(),
+            ));
+        };
+        names.push(name);
+    }
+    let names: Arc<[String]> = Arc::from(names);
+
+    let Some(Value::Array(raw_rows)) = obj.remove("rows") else {
+        return Err(CoreError::Sql(
+            "columnar SQL result needs a `rows` array".to_owned(),
+        ));
+    };
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    for raw_row in raw_rows {
+        let Value::Array(cells) = raw_row else {
+            return Err(CoreError::Sql(
+                "columnar SQL row must be a JSON array".to_owned(),
+            ));
+        };
+        if cells.len() != names.len() {
+            return Err(CoreError::Sql(format!(
+                "columnar SQL row has {} values for {} columns",
+                cells.len(),
+                names.len()
+            )));
+        }
+        let mut values = Vec::with_capacity(cells.len());
+        for cell in cells {
+            values.push(json_to_sql_value(cell)?);
+        }
+        rows.push(SqlRow::new(Arc::clone(&names), values));
+    }
+    Ok(rows)
+}
+
 /// Decode JSON returned by `globalThis.js_sql_query` into `Vec<SqlRow>`.
+///
+/// Accepts the columnar object `{"cols":[...],"rows":[[...],...]}` and, for older callers
+/// (the extension db-worker), an array of row objects (`{"cols":[[name,value],...]}` or plain maps).
 pub fn decode_rows_json(raw: &str) -> CoreResult<Vec<SqlRow>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -148,8 +200,11 @@ pub fn decode_rows_json(raw: &str) -> CoreResult<Vec<SqlRow>> {
             if let Some(err) = obj.get("error").and_then(Value::as_str) {
                 return Err(CoreError::Sql(err.to_owned()));
             }
+            if obj.contains_key("cols") && obj.contains_key("rows") {
+                return decode_columnar_rows(obj);
+            }
             Err(CoreError::Sql(
-                "js_sql_query must return a JSON array of rows".to_owned(),
+                "js_sql_query must return a columnar result or a JSON array of rows".to_owned(),
             ))
         }
         Value::Array(arr) => {

@@ -13,7 +13,11 @@ const IDB_STORE = "databases";
 const IDB_KEY = "main";
 const PERSIST_DEBOUNCE_MS = 250;
 const BRIDGE_REFRESH_DEBOUNCE_MS = 250;
+// A tab refocus re-checks the library snapshot at most this often (an unchanged snapshot is a cheap 304).
+const VISIBILITY_REFRESH_MIN_INTERVAL_MS = 5000;
 const DEFAULT_DESKTOP_PORT = 23120;
+// Compiled `sqlite3_stmt`s kept per bootstrap for repeated list/filter/inspector queries.
+const STMT_CACHE_MAX = 64;
 
 const MUTATING_SQL_RE =
   /^\s*(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|VACUUM|COMMIT|RELEASE|REINDEX|ANALYZE)\b/i;
@@ -238,12 +242,13 @@ function deserializeMainDb(sqlite3, db, bytes) {
   ) {
     return false;
   }
-  const copy = bytes.slice();
   // WAL-mode databases (header bytes 18-19 === 2) cannot be deserialized into :memory:.
-  if (copy[18] === 2) copy[18] = 1;
-  if (copy[19] === 2) copy[19] = 1;
+  // `bytes` is a freshly fetched or loaded buffer that the caller does not reuse, so patch it in
+  // place instead of copying the whole snapshot (tens of MiB) first.
+  if (bytes[18] === 2) bytes[18] = 1;
+  if (bytes[19] === 2) bytes[19] = 1;
 
-  const p = sqlite3.wasm.allocFromTypedArray(copy);
+  const p = sqlite3.wasm.allocFromTypedArray(bytes);
   const flags =
     sqlite3.capi.SQLITE_DESERIALIZE_FREEONCLOSE |
     sqlite3.capi.SQLITE_DESERIALIZE_RESIZEABLE;
@@ -251,8 +256,8 @@ function deserializeMainDb(sqlite3, db, bytes) {
     db.pointer,
     "main",
     p,
-    copy.byteLength,
-    copy.byteLength,
+    bytes.byteLength,
+    bytes.byteLength,
     flags,
   );
   if (rc !== 0) {
@@ -286,6 +291,14 @@ function encodeSqlCell(value) {
     return Number(value);
   }
   return value;
+}
+
+// The snapshot (source + ETag) currently loaded into the main DB, or null when unknown or when
+// the main DB was modified locally since. Lets a refresh send If-None-Match and skip an unchanged 24 MiB download.
+let loadedSnapshot = null;
+
+function snapshotEtagFor(source) {
+  return loadedSnapshot && loadedSnapshot.source === source ? loadedSnapshot.etag : null;
 }
 
 function bindSqlParams(stmt, paramsJson) {
@@ -363,6 +376,69 @@ async function setupSqliteBridge(opts = {}) {
     }
   };
 
+  // Bounded LRU of prepared statements (Map keeps insertion order: first key = least recently used).
+  // Keyed by handle + SQL. Every cached statement is reset after use, so it never holds a read lock.
+  const stmtCache = new Map();
+
+  const clearStmtCache = () => {
+    for (const entry of stmtCache.values()) {
+      try {
+        entry.stmt.finalize();
+      } catch {
+        // Statement already finalized with its connection.
+      }
+    }
+    stmtCache.clear();
+  };
+
+  const evictStmt = (key, entry) => {
+    stmtCache.delete(key);
+    try {
+      entry.stmt.finalize();
+    } catch {
+      // Ignore finalize errors.
+    }
+  };
+
+  const acquireStmt = (handle, conn, sql) => {
+    const key = `${handle}\u0000${sql}`;
+    let entry = stmtCache.get(key);
+    if (entry) {
+      stmtCache.delete(key);
+      stmtCache.set(key, entry);
+      return { key, entry };
+    }
+    const stmt = conn.prepare(sql);
+    entry = { stmt, colNames: stmt.columnCount > 0 ? stmt.getColumnNames() : [] };
+    stmtCache.set(key, entry);
+    if (stmtCache.size > STMT_CACHE_MAX) {
+      const oldestKey = stmtCache.keys().next().value;
+      evictStmt(oldestKey, stmtCache.get(oldestKey));
+    }
+    return { key, entry };
+  };
+
+  // Run `fn(entry)` with a reset, binding-free cached statement; drop it from the cache on any error.
+  const withCachedStmt = (handle, sql, fn) => {
+    const conn = getDb(handle);
+    const { key, entry } = acquireStmt(handle, conn, sql);
+    try {
+      entry.stmt.reset(true);
+      return fn(conn, entry);
+    } catch (err) {
+      evictStmt(key, entry);
+      throw err;
+    } finally {
+      if (stmtCache.get(key) === entry) {
+        try {
+          entry.stmt.reset(true);
+        } catch {
+          evictStmt(key, entry);
+        }
+      }
+    }
+  };
+
   const replaceMainDb = (bytes) => {
     if (!(bytes instanceof Uint8Array) || bytes.byteLength < 100) {
       return false;
@@ -377,6 +453,8 @@ async function setupSqliteBridge(opts = {}) {
     } catch {
       // Best-effort check.
     }
+    // Compiled statements belong to the schema being replaced.
+    clearStmtCache();
     const ok = deserializeMainDb(sqlite3, db, bytes);
     if (ok) {
       try {
@@ -496,48 +574,44 @@ async function setupSqliteBridge(opts = {}) {
     return found;
   };
 
-  globalThis.js_sql_query = (handle, sql, paramsJson) => {
-    const conn = getDb(handle);
-    const stmt = conn.prepare(sql);
-    try {
+  // Columnar result: column names once per query, then one value array per row:
+  // `{"cols":["id","title"],"rows":[[1,"a"],[2,"b"]]}`.
+  globalThis.js_sql_query = (handle, sql, paramsJson) =>
+    withCachedStmt(handle, sql, (_conn, { stmt, colNames }) => {
       bindSqlParams(stmt, paramsJson);
-      const colCount = stmt.columnCount;
-      const colNames = colCount > 0 ? stmt.getColumnNames() : [];
+      const n = colNames.length;
       const rows = [];
       while (stmt.step()) {
-        const vals = stmt.get([]);
-        const cols = new Array(colNames.length);
-        for (let i = 0; i < colNames.length; i++) {
-          cols[i] = [colNames[i], encodeSqlCell(vals[i])];
+        const row = new Array(n);
+        stmt.get(row);
+        for (let i = 0; i < n; i++) {
+          const v = row[i];
+          if (v !== null && typeof v !== "number" && typeof v !== "string") {
+            row[i] = encodeSqlCell(v);
+          }
         }
-        rows.push({ cols });
+        rows.push(row);
       }
-      return JSON.stringify(rows);
-    } finally {
-      stmt.finalize();
-    }
-  };
+      return JSON.stringify({ cols: colNames, rows });
+    });
 
-  globalThis.js_sql_exec = (handle, sql, paramsJson) => {
-    const conn = getDb(handle);
-    const stmt = conn.prepare(sql);
-    try {
+  globalThis.js_sql_exec = (handle, sql, paramsJson) =>
+    withCachedStmt(handle, sql, (conn, { stmt }) => {
       bindSqlParams(stmt, paramsJson);
       stmt.step();
       const changed = conn.changes();
       if (handle === 1 && (changed > 0 || isMutatingSql(sql))) {
+        loadedSnapshot = null;
         schedulePersist();
       }
       return changed;
-    } finally {
-      stmt.finalize();
-    }
-  };
+    });
 
   globalThis.js_sql_exec_batch = (handle, sql) => {
     const conn = getDb(handle);
     conn.exec(sql);
     if (handle === 1 && (conn.changes() > 0 || isMutatingSql(sql))) {
+      loadedSnapshot = null;
       schedulePersist();
     }
     return '{"ok":true}';
@@ -700,18 +774,37 @@ async function readConnectorSettings() {
   return { mode: "auto", desktopPort: DEFAULT_DESKTOP_PORT };
 }
 
+const DESKTOP_HTTP_SOURCE = "desktop-http";
+
 async function fetchSnapshotFromDesktopHttp(desktopPort, signal) {
-  const res = await fetch(`http://127.0.0.1:${desktopPort}/api/browser/db`, {
-    method: "GET",
-    cache: "no-store",
-    signal,
-  });
+  const etag = snapshotEtagFor(DESKTOP_HTTP_SOURCE);
+  // `raw=1`: loopback needs no gzip, so skip compressing on the server and gunzipping here.
+  let res;
+  try {
+    res = await fetch(`http://127.0.0.1:${desktopPort}/api/browser/db?raw=1`, {
+      method: "GET",
+      cache: "no-store",
+      headers: etag ? { "If-None-Match": etag } : {},
+      signal,
+    });
+  } catch (err) {
+    // A server that does not allow If-None-Match in its CORS preflight fails the conditional
+    // request outright: forget the ETag and retry once as a plain download.
+    if (etag && !signal?.aborted) {
+      loadedSnapshot = null;
+      return fetchSnapshotFromDesktopHttp(desktopPort, signal);
+    }
+    throw err;
+  }
+  if (res.status === 304 && etag) {
+    return { notModified: true, source: DESKTOP_HTTP_SOURCE };
+  }
   if (!res.ok) {
     throw new Error(`Desktop HTTP /api/browser/db returned HTTP ${res.status}`);
   }
   const raw = new Uint8Array(await res.arrayBuffer());
   const bytes = await gunzipIfNeeded(raw, res.headers.get("content-type") || "");
-  return { bytes, source: "desktop-http" };
+  return { bytes, source: DESKTOP_HTTP_SOURCE, etag: res.headers.get("etag") };
 }
 
 async function fetchBridgeDbSnapshot(bridge, { preferDesktopFirst = false, allowDesktopFallback = true, desktopPort = DEFAULT_DESKTOP_PORT } = {}) {
@@ -731,7 +824,7 @@ async function fetchBridgeDbSnapshot(bridge, { preferDesktopFirst = false, allow
   if (preferDesktopFirst && allowDesktopFallback) {
     try {
       const desk = await tryDesktop(2000);
-      if (desk?.bytes?.byteLength >= 100) {
+      if (desk?.notModified || desk?.bytes?.byteLength >= 100) {
         return desk;
       }
     } catch {
@@ -742,12 +835,19 @@ async function fetchBridgeDbSnapshot(bridge, { preferDesktopFirst = false, allow
   let bridgeErr = null;
   if (bridge) {
     try {
-      const res = await bridge.apiFetch("/api/browser/db");
+      const source = `bridge-${bridge.mode || "unknown"}`;
+      const etag = snapshotEtagFor(source);
+      const res = await bridge.apiFetch("/api/browser/db", {
+        headers: etag ? { "If-None-Match": etag } : {},
+      });
+      if (res.status === 304 && etag) {
+        return { notModified: true, source };
+      }
       if (res.ok) {
         const raw = new Uint8Array(await res.arrayBuffer());
         const bytes = await gunzipIfNeeded(raw, res.headers.get("content-type") || "");
         if (bytes.byteLength >= 100) {
-          return { bytes, source: `bridge-${bridge.mode || "unknown"}` };
+          return { bytes, source, etag: res.headers.get("etag") };
         }
         bridgeErr = new Error("Empty SQLite snapshot from extension bridge");
       } else {
@@ -777,12 +877,18 @@ async function fetchBridgeDbSnapshot(bridge, { preferDesktopFirst = false, allow
   return null;
 }
 
+// Resolves to "replaced" (new snapshot loaded), "unchanged" (server answered 304: the loaded
+// snapshot is current, nothing was touched) or "failed".
 async function hydrateSqliteFromBridge(bridge, sqliteCtx, opts = {}) {
   const snap = await fetchBridgeDbSnapshot(bridge, opts);
+  if (snap?.notModified) {
+    return "unchanged";
+  }
   if (!snap || !snap.bytes || snap.bytes.byteLength < 100) {
-    return false;
+    return "failed";
   }
   const replaced = sqliteCtx.replaceMainDb(snap.bytes);
+  loadedSnapshot = replaced && snap.etag ? { source: snap.source, etag: snap.etag } : null;
   if (replaced) {
     sqliteCtx.setPersistEnabled(false);
     if (window.__zincDb) {
@@ -791,7 +897,7 @@ async function hydrateSqliteFromBridge(bridge, sqliteCtx, opts = {}) {
       window.__zincDb.hydratedAt = Date.now();
     }
   }
-  return replaced;
+  return replaced ? "replaced" : "failed";
 }
 
 async function maybeInitExtensionBridge(sqliteCtx) {
@@ -847,6 +953,8 @@ function wireLiveBridgeRefresh(bridgeCtx, sqliteCtx) {
   let refreshTimer = null;
   let refreshInFlight = false;
   let refreshQueued = false;
+  // The initial hydrate just ran, so a refocus right after boot has nothing new to fetch.
+  let lastRefreshAt = Date.now();
 
   const runRefresh = async () => {
     if (refreshInFlight) {
@@ -855,8 +963,9 @@ function wireLiveBridgeRefresh(bridgeCtx, sqliteCtx) {
     }
     refreshInFlight = true;
     try {
-      const ok = await hydrateSqliteFromBridge(bridge, sqliteCtx, snapOpts);
-      if (ok && typeof znWasm.zinc_notify_db_changed === "function") {
+      // "unchanged" (304): the database and the rendered UI are already current.
+      const result = await hydrateSqliteFromBridge(bridge, sqliteCtx, snapOpts);
+      if (result === "replaced" && typeof znWasm.zinc_notify_db_changed === "function") {
         znWasm.zinc_notify_db_changed();
       }
       if (bridge) {
@@ -866,6 +975,7 @@ function wireLiveBridgeRefresh(bridgeCtx, sqliteCtx) {
       console.warn("[zinc] live library refresh failed:", err);
     } finally {
       refreshInFlight = false;
+      lastRefreshAt = Date.now();
       if (refreshQueued) {
         refreshQueued = false;
         scheduleRefresh();
@@ -890,10 +1000,13 @@ function wireLiveBridgeRefresh(bridgeCtx, sqliteCtx) {
   }
 
   // Also refresh when the user switches back to the Library tab after saving from another tab.
+  // Deduped: skip while a refresh is running or pending, and when one finished moments ago.
+  // The refresh is conditional (If-None-Match), so an unchanged library costs a 304, not a download.
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      scheduleRefresh();
-    }
+    if (document.visibilityState !== "visible") return;
+    if (refreshInFlight || refreshTimer !== null) return;
+    if (Date.now() - lastRefreshAt < VISIBILITY_REFRESH_MIN_INTERVAL_MS) return;
+    scheduleRefresh();
   });
 
   if (window.__zincDb) {

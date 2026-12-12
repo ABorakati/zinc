@@ -263,6 +263,34 @@ if [ ! -f "$OUT_WASM" ]; then
   exit 1
 fi
 
+# Binaryen's wasm-opt -O3 shrinks and speeds up the bundles (the Rust code is compiled with +simd128, see
+# gpui-rs/.cargo/config.toml, so --all-features is required). It is optional: skipped when wasm-opt is not on PATH,
+# or when ZN_SKIP_WASM_OPT=1 (quick debug iterations). A failed wasm-opt keeps the unoptimized file.
+optimize_wasm() {
+  local wasm_file="$1"
+  [ -f "$wasm_file" ] || return 0
+  local before after tmp
+  before="$(wc -c < "$wasm_file" | tr -d '[:space:]')"
+  tmp="$wasm_file.opt"
+  if wasm-opt -O3 --all-features "$wasm_file" -o "$tmp"; then
+    mv -f "$tmp" "$wasm_file"
+    after="$(wc -c < "$wasm_file" | tr -d '[:space:]')"
+    echo "[build-wasm-app] wasm-opt -O3: $(basename "$wasm_file") ${before} -> ${after} bytes"
+  else
+    rm -f "$tmp"
+    echo "Warning: wasm-opt failed on $wasm_file; keeping the unoptimized binary." >&2
+  fi
+}
+
+if [ "${ZN_SKIP_WASM_OPT:-0}" = "1" ]; then
+  echo "[build-wasm-app] Skipping wasm-opt (ZN_SKIP_WASM_OPT=1)"
+elif command -v wasm-opt >/dev/null 2>&1; then
+  optimize_wasm "$OUT_WASM"
+  optimize_wasm "$OUT_DIR/core-wasm/zn_core_wasm_bg.wasm"
+else
+  echo "[build-wasm-app] Skipping wasm-opt (not installed; install binaryen to shrink and speed up the wasm bundles)"
+fi
+
 RAW_BYTES="$(wc -c < "$OUT_WASM" | tr -d '[:space:]')"
 RAW_MB="$(awk -v b="$RAW_BYTES" 'BEGIN { printf "%.2f", b / 1048576 }')"
 

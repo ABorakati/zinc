@@ -192,5 +192,33 @@ if ($Target -eq "extension") {
 }
 
 $outWasm = Join-Path $PkgDir "zn_gpui_web_bg.wasm"
+
+# Binaryen's wasm-opt -O3 shrinks and speeds up the bundles (the Rust code is compiled with +simd128, see
+# gpui-rs/.cargo/config.toml, so --all-features is required). It is optional: skipped when wasm-opt is not on PATH,
+# or when ZN_SKIP_WASM_OPT=1 (quick debug iterations). A failed wasm-opt keeps the unoptimized file.
+function Optimize-Wasm([string]$WasmFile) {
+    if (-not (Test-Path -LiteralPath $WasmFile -PathType Leaf)) { return }
+    $before = (Get-Item -LiteralPath $WasmFile).Length
+    $tmp = "$WasmFile.opt"
+    & wasm-opt -O3 --all-features $WasmFile -o $tmp
+    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmp -PathType Leaf)) {
+        Move-Item -LiteralPath $tmp -Destination $WasmFile -Force
+        $after = (Get-Item -LiteralPath $WasmFile).Length
+        Write-Host "[build-wasm-app] wasm-opt -O3: $(Split-Path -Leaf $WasmFile) $before -> $after bytes"
+    } else {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        Write-Warning "[build-wasm-app] wasm-opt failed on $WasmFile; keeping the unoptimized binary."
+    }
+}
+
+if ($env:ZN_SKIP_WASM_OPT -eq "1") {
+    Write-Host "[build-wasm-app] Skipping wasm-opt (ZN_SKIP_WASM_OPT=1)"
+} elseif (Get-Command wasm-opt -ErrorAction SilentlyContinue) {
+    Optimize-Wasm $outWasm
+    Optimize-Wasm (Join-Path $OutDir "core-wasm\zn_core_wasm_bg.wasm")
+} else {
+    Write-Host "[build-wasm-app] Skipping wasm-opt (not installed; install binaryen to shrink and speed up the wasm bundles)"
+}
+
 $rawMb = [math]::Round((Get-Item -LiteralPath $outWasm).Length / 1MB, 2)
 Write-Host "[build-wasm-app] Built pure-Rust GPUI WebAssembly bundle ($Target) in $OutDir ($rawMb MB raw)" -ForegroundColor Green
