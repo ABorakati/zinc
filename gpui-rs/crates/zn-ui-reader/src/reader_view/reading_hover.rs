@@ -6,11 +6,22 @@
 //! This is a child module of `reader_view` so it can use the reader's private state.
 
 use super::*;
+use crate::reading_selection::{
+    ReadingSelection, fallback_selection_rects, pdf_rects_for_selection, sentence_range_at,
+    word_bounds_at,
+};
 use crate::reading_view::{
     ReadingLightbox, ReadingOverlay, ReflowBlock, build_structured_blocks, canonical_figure_key,
     clear_pending_reading_jump, extract_inline_citations, request_reading_page_jump,
     request_reading_reference_jump,
 };
+
+/// Size of the box the Reading View selection bar is laid out in. The bar sits in its top-left
+/// corner; the box only tells the window how much room to keep free when it snaps the bar inside
+/// the window edges.
+const READING_BAR_BOX_W: f32 = 520.0;
+const READING_BAR_BOX_H: f32 = 84.0;
+const READING_BAR_BOX_H_WITH_COMMENT: f32 = 140.0;
 
 /// Prefix of popover keys created by the Reading View (PDF view keys use `cite:` / `fig:`).
 const RV_KEY_PREFIX: &str = "rv-";
@@ -41,6 +52,14 @@ pub struct ReadingViewProbe {
     pub lightbox_label: Option<String>,
     /// PDF page of the enlarged figure.
     pub lightbox_page: Option<usize>,
+    /// Text is selected in the Reading View (or a sticky note position is being placed).
+    pub has_selection: bool,
+    /// The selected text, once the selection is final.
+    pub selected_text: Option<String>,
+    /// The annotation bar for the selection is showing.
+    pub has_floating_bar: bool,
+    /// Number of annotations the reader holds.
+    pub annotation_count: usize,
 }
 
 fn dummy_anchor() -> NormalizedRect {
@@ -60,12 +79,16 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         match action {
+            ReadingViewAction::ScrollActivity => self.note_scroll_activity(cx),
             ReadingViewAction::HoverCitation {
                 ref_indices,
                 raw_text,
                 x,
                 y,
             } => {
+                if self.reading_selection.as_ref().is_some_and(|s| s.dragging) {
+                    return;
+                }
                 let key = format!("{RV_KEY_PREFIX}cite:{ref_indices:?}:{raw_text}");
                 let popover = ActiveReaderPopover::Citation {
                     page_index: self.current_page,
@@ -73,7 +96,7 @@ impl ReaderView {
                     raw_text,
                     ref_indices,
                 };
-                self.show_reading_hover(key, popover, x, y, cx);
+                self.schedule_hover_popover(key, popover, Some((x, y)), cx);
             }
             ReadingViewAction::HoverFigure {
                 label,
@@ -81,6 +104,9 @@ impl ReaderView {
                 x,
                 y,
             } => {
+                if self.reading_selection.as_ref().is_some_and(|s| s.dragging) {
+                    return;
+                }
                 let (shown, caption, target_page) = match self.find_reading_figure(&label) {
                     Some((id, caption, page)) => (id, caption, page),
                     None => (label.clone(), format!("{label} in document"), page_index),
@@ -93,7 +119,7 @@ impl ReaderView {
                     caption,
                     target_page,
                 };
-                self.show_reading_hover(key, popover, x, y, cx);
+                self.schedule_hover_popover(key, popover, Some((x, y)), cx);
             }
             ReadingViewAction::PreviewInternalLink {
                 source_page,
@@ -146,8 +172,10 @@ impl ReaderView {
                 self.open_external_url(&url, cx);
             }
             ReadingViewAction::HoverEnd => {
-                if self.active_popover.is_some() && self.popover_hit_hovered {
-                    self.popover_hit_hovered = false;
+                // A card still waiting for its dwell never opens once the pointer has left.
+                self.cancel_pending_hover();
+                self.popover_hit_hovered = false;
+                if self.active_popover.is_some() {
                     self.schedule_unpinned_popover_hide(cx);
                 }
             }
@@ -173,30 +201,232 @@ impl ReaderView {
                     cx.notify();
                 }
             }
+            ReadingViewAction::SelectionStart {
+                block_idx,
+                page_index,
+                offset,
+                click_count,
+                x,
+                y,
+            } => {
+                self.cancel_pending_hover();
+                if self.active_popover.is_some() && !self.popover_pinned {
+                    self.close_popover(cx);
+                }
+                let tool = self.active_tool;
+                match tool {
+                    Some(AnnotationTool::Note) => {
+                        // A sticky note is placed with one click; there is no text to select.
+                        self.selection = Some(TextSelection {
+                            page_index,
+                            anchor: (0.12, 0.20),
+                            focus: (0.12, 0.20),
+                            dragging: false,
+                            is_note_pin: true,
+                            rects: vec![NormalizedRect {
+                                x: 0.12,
+                                y: 0.20,
+                                w: 0.03,
+                                h: 0.03,
+                            }],
+                            text: String::new(),
+                        });
+                        self.reading_selection = None;
+                        self.reading_floating_anchor = Some((x, y));
+                        self.selection_comment_open = true;
+                        cx.notify();
+                    }
+                    // Drawing tools have nothing to do with the text of the Reading View.
+                    Some(AnnotationTool::Area | AnnotationTool::Ink | AnnotationTool::Eraser) => {}
+                    _ if click_count >= 2 => {
+                        // Double click selects the word, triple click the whole block.
+                        let range = self
+                            .reading_text_blocks
+                            .borrow()
+                            .iter()
+                            .find(|b| b.block_idx == block_idx)
+                            .and_then(|b| {
+                                if click_count >= 3 {
+                                    (!b.text.trim().is_empty()).then(|| 0..b.text.len())
+                                } else {
+                                    word_bounds_at(&b.text, offset)
+                                }
+                            });
+                        if let Some(range) = range {
+                            self.reading_selection = Some(ReadingSelection {
+                                anchor_block: block_idx,
+                                anchor_offset: range.start,
+                                focus_block: block_idx,
+                                focus_offset: range.end,
+                                dragging: false,
+                                anchor_window_pos: (x, y),
+                            });
+                            self.finalize_reading_selection(x, y, cx);
+                        }
+                    }
+                    _ => {
+                        self.reading_selection = Some(ReadingSelection {
+                            anchor_block: block_idx,
+                            anchor_offset: offset,
+                            focus_block: block_idx,
+                            focus_offset: offset,
+                            dragging: true,
+                            anchor_window_pos: (x, y),
+                        });
+                        self.selection = None;
+                        self.reading_floating_anchor = None;
+                        self.selection_comment_open = false;
+                        cx.notify();
+                    }
+                }
+            }
+            ReadingViewAction::SelectionUpdate {
+                block_idx,
+                offset,
+                x,
+                y,
+            } => {
+                if let Some(sel) = self.reading_selection.as_mut()
+                    && sel.dragging
+                {
+                    sel.anchor_window_pos = (x, y);
+                    if (sel.focus_block, sel.focus_offset) != (block_idx, offset) {
+                        sel.focus_block = block_idx;
+                        sel.focus_offset = offset;
+                        cx.notify();
+                    }
+                }
+            }
+            ReadingViewAction::SelectionEnd { x, y } => {
+                // Only the release of a drag that started on text ends a selection.
+                if self.reading_selection.as_ref().is_some_and(|s| s.dragging) {
+                    self.finalize_reading_selection(x, y, cx);
+                }
+            }
+            ReadingViewAction::SelectionClear => {
+                self.reading_selection = None;
+                self.reading_floating_anchor = None;
+                self.clear_selection(cx);
+            }
             // Handled by `handle_reading_view_action` itself.
             _ => {}
         }
     }
 
-    fn show_reading_hover(
-        &mut self,
-        key: String,
-        popover: ActiveReaderPopover,
-        x: f32,
-        y: f32,
-        cx: &mut Context<Self>,
-    ) {
-        if self.active_popover.is_some() && self.popover_key.as_deref() == Some(key.as_str()) {
-            // Still over the same span: keep the card, keep it where it is.
-            self.popover_hit_hovered = true;
-            self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
+    /// Turn the finished drag (or double click) into a selection the annotation bar can act on:
+    /// the selected text, the PDF page it is on, and the word boxes it covers there.
+    fn finalize_reading_selection(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        let Some(mut sel) = self.reading_selection.take() else {
             return;
+        };
+        sel.dragging = false;
+        if sel.is_empty()
+            && matches!(
+                self.active_tool,
+                Some(AnnotationTool::Highlight | AnnotationTool::Underline)
+            )
+        {
+            // A single click with a marking tool marks the sentence under the pointer.
+            let sentence = self
+                .reading_text_blocks
+                .borrow()
+                .iter()
+                .find(|b| b.block_idx == sel.anchor_block)
+                .and_then(|b| sentence_range_at(&b.text, sel.anchor_offset));
+            if let Some(range) = sentence {
+                sel.anchor_offset = range.start;
+                sel.focus_offset = range.end;
+            }
         }
-        if self.popover_pinned {
+
+        let picked = sel
+            .extract_text(&self.reading_text_blocks.borrow())
+            .filter(|(_, text)| !text.trim().is_empty());
+        let Some((page_index, text)) = picked else {
+            // A plain click: nothing selected, so drop the old selection and its bar.
+            self.selection = None;
+            self.reading_floating_anchor = None;
+            self.selection_comment_open = false;
+            cx.notify();
             return;
+        };
+
+        // A paragraph that continues onto the next page may have its text there.
+        let (page_index, rects) = {
+            let pages = self
+                .doc
+                .as_deref()
+                .map(|d| d.page_words.as_slice())
+                .unwrap_or_default();
+            pages
+                .get(page_index)
+                .and_then(|words| pdf_rects_for_selection(words, &text))
+                .map(|rects| (page_index, rects))
+                .or_else(|| {
+                    pages
+                        .get(page_index + 1)
+                        .and_then(|words| pdf_rects_for_selection(words, &text))
+                        .map(|rects| (page_index + 1, rects))
+                })
+                .unwrap_or_else(|| (page_index, fallback_selection_rects()))
+        };
+        self.selection = Some(TextSelection {
+            page_index,
+            anchor: (0.0, 0.0),
+            focus: (0.0, 0.0),
+            dragging: false,
+            is_note_pin: false,
+            rects,
+            text,
+        });
+        self.reading_selection = Some(sel);
+        self.reading_floating_anchor = Some((x, y));
+        cx.notify();
+    }
+
+    /// The annotation bar for the current Reading View selection should be showing.
+    fn reading_bar_wanted(&self) -> bool {
+        self.reading_floating_anchor.is_some()
+            && self
+                .selection
+                .as_ref()
+                .is_some_and(|s| !s.dragging && (!s.rects.is_empty() || s.is_note_pin))
+    }
+
+    /// The PDF view's annotation bar, laid out in a box of its own so the Reading View can anchor
+    /// it at the pointer instead of at a PDF rectangle.
+    fn reading_floating_bar(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.reading_bar_wanted() {
+            return None;
         }
-        self.reading_popover_anchor = Some((x, y));
-        self.open_hover_popover(key, popover, cx);
+        // An anchor at the box's corner makes the bar's own placement land just inside it.
+        let corner = NormalizedRect {
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+        };
+        let box_h = if self.selection_comment_open {
+            READING_BAR_BOX_H_WITH_COMMENT
+        } else {
+            READING_BAR_BOX_H
+        };
+        let bar = self.render_floating_annotation_bar(
+            theme,
+            corner,
+            0.0,
+            0.0,
+            READING_BAR_BOX_W,
+            box_h,
+            cx,
+        )?;
+        Some(
+            div()
+                .relative()
+                .w(px(READING_BAR_BOX_W))
+                .h(px(box_h))
+                .child(bar),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -402,6 +632,12 @@ impl ReaderView {
         if self.reading_view {
             return;
         }
+        if self.reading_selection.take().is_some() {
+            // The selection was made on Reading View text, which is no longer showing.
+            self.selection = None;
+            self.selection_comment_open = false;
+        }
+        self.reading_floating_anchor = None;
         self.reading_lightbox = None;
         self.reading_popover_anchor = None;
         if self
@@ -433,6 +669,8 @@ impl ReaderView {
         link_card_layout: Option<LinkCardLayout>,
         render_scale: f32,
         link_card_section: Option<&'a str>,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
     ) -> ReadingOverlay<'a> {
         let popover = self.active_popover.as_ref().filter(|_| {
             self.popover_key
@@ -466,6 +704,10 @@ impl ReaderView {
             link_card,
             lightbox: self.reading_lightbox.clone(),
             ref_bounds: Rc::clone(&self.reading_ref_bounds),
+            selection: self.reading_selection.clone(),
+            text_blocks: Rc::clone(&self.reading_text_blocks),
+            floating_bar: self.reading_floating_bar(theme, cx),
+            floating_bar_anchor: self.reading_floating_anchor,
         }
     }
 
@@ -530,7 +772,119 @@ impl ReaderView {
             hover_anchor: popover.and(self.reading_popover_anchor),
             lightbox_label: self.reading_lightbox.as_ref().map(|l| l.label.clone()),
             lightbox_page: self.reading_lightbox.as_ref().map(|l| l.page_index),
+            has_selection: self.reading_selection.is_some() || self.selection.is_some(),
+            selected_text: self
+                .selection
+                .as_ref()
+                .map(|s| s.text.clone())
+                .filter(|t| !t.is_empty()),
+            has_floating_bar: self.reading_bar_wanted(),
+            annotation_count: self.annotations.len(),
         }
+    }
+
+    /// Make sure `reading_text_blocks` holds the document's selectable blocks even if the
+    /// Reading View has not been painted yet (the headless harness).
+    fn seed_reading_text_blocks(&mut self) {
+        if !self.reading_text_blocks.borrow().is_empty() {
+            return;
+        }
+        self.ensure_reading_figures();
+        let blocks = self.reading_cache.borrow_mut().selectable_blocks(
+            &self.title,
+            self.doc.as_deref(),
+            &self.reading_figures_cache,
+            self.doc_intel.links_by_page.as_slice(),
+        );
+        *self.reading_text_blocks.borrow_mut() = blocks;
+    }
+
+    /// Test hook: `(page, text)` of a short run of words from the first block of Reading View
+    /// text that is long enough to select, for tests that must not hard-code the paper's text.
+    #[doc(hidden)]
+    pub fn reading_sample_phrase_for_test(&mut self) -> Option<(usize, String)> {
+        self.seed_reading_text_blocks();
+        self.reading_text_blocks.borrow().iter().find_map(|b| {
+            let words: Vec<&str> = b.text.split_whitespace().collect();
+            if words.len() < 12 {
+                return None;
+            }
+            let phrase = words.get(3..7)?.join(" ");
+            (b.text.contains(&phrase) && phrase.chars().filter(|c| c.is_alphabetic()).count() >= 12)
+                .then(|| (b.page_index, phrase))
+        })
+    }
+
+    /// Test hook: select `text` in the Reading View the way a drag over it does (press at its
+    /// start, move to its end, release). Looks on `page_index` first, then on any page. Returns
+    /// whether the reader now holds a selection.
+    #[doc(hidden)]
+    pub fn select_reading_text_for_test(
+        &mut self,
+        page_index: usize,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.seed_reading_text_blocks();
+        let found = {
+            let blocks = self.reading_text_blocks.borrow();
+            let on_page = blocks
+                .iter()
+                .filter(|b| b.page_index == page_index)
+                .find_map(|b| b.text.find(text).map(|at| (b.block_idx, b.page_index, at)));
+            on_page.or_else(|| {
+                blocks
+                    .iter()
+                    .find_map(|b| b.text.find(text).map(|at| (b.block_idx, b.page_index, at)))
+            })
+        };
+        let Some((block_idx, block_page, start)) = found else {
+            return false;
+        };
+        let end = start + text.len();
+        let (x, y) = (320.0, 240.0);
+        self.handle_reading_overlay_action(
+            ReadingViewAction::SelectionStart {
+                block_idx,
+                page_index: block_page,
+                offset: start,
+                click_count: 1,
+                x,
+                y,
+            },
+            cx,
+        );
+        self.handle_reading_overlay_action(
+            ReadingViewAction::SelectionUpdate {
+                block_idx,
+                offset: end,
+                x: x + 120.0,
+                y,
+            },
+            cx,
+        );
+        self.handle_reading_overlay_action(ReadingViewAction::SelectionEnd { x: x + 120.0, y }, cx);
+        self.selection.is_some()
+    }
+
+    /// Test hook: save the current Reading View selection as an annotation through the bar's own
+    /// path (color swatch, or Save with `comment`). Returns whether an annotation was added.
+    #[doc(hidden)]
+    pub fn commit_selection_for_test(
+        &mut self,
+        color_idx: usize,
+        comment: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let before = self.annotations.len();
+        if !comment.is_empty() {
+            self.selection_comment_input
+                .update(cx, |input, cx| input.set_text(comment, cx));
+        }
+        self.commit_selection_annotation(color_idx, cx);
+        self.reading_selection = None;
+        self.reading_floating_anchor = None;
+        self.annotations.len() > before
     }
 
     /// Test hook: the first in-text citation of the Reading View text whose reference was found

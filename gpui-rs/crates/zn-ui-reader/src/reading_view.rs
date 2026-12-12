@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use gpui::{
     Anchor, App, Bounds, Div, FontWeight, HighlightStyle, Hsla, InteractiveElement,
-    InteractiveText, MouseButton, ObjectFit, ParentElement, Pixels, RenderImage, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, StyledText, UnderlineStyle,
-    Window, anchored, deferred, div, img, px, rgb,
+    InteractiveText, MouseButton, ObjectFit, ParentElement, Pixels, Point, RenderImage,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, StyledText,
+    TextLayout, UnderlineStyle, Window, anchored, deferred, div, img, px, rgb,
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, is_rtl, safe_truncate_chars};
 use zn_ui_theme::{ColorSchemeId, ThemeTokens, WhenExt, icon, parse_hex_color, with_alpha};
@@ -20,6 +20,10 @@ use crate::citations_overlay::{
     render_citation_popover, render_internal_link_card,
 };
 use crate::pdf_engine::{PageAppearance, PdfDocumentData, ReaderAnnotation, TextWord};
+use crate::reading_selection::{
+    ReadingBlockRegistry, ReadingSelection, ReadingTextBlock, merge_selection_highlight,
+    register_block, snap_to_char_boundary,
+};
 
 /// Cropped rasterized figure or table asset passed in from the Reader view for inline display.
 #[derive(Debug, Clone)]
@@ -183,6 +187,33 @@ pub enum ReadingViewAction {
     OpenFigure { label: String, page_index: usize },
     /// Close the enlarged figure.
     CloseFigure,
+    /// The Reading View scrolled (wheel, trackpad, or scrollbar). Hover cards close and stay
+    /// suppressed until scrolling settles.
+    ScrollActivity,
+    /// Mouse pressed on selectable text. `offset` is the byte offset into block `block_idx`'s
+    /// text, `page_index` the PDF page the block starts on, and `(x, y)` the window position.
+    SelectionStart {
+        block_idx: usize,
+        page_index: usize,
+        offset: usize,
+        click_count: usize,
+        x: f32,
+        y: f32,
+    },
+    /// Mouse moved over selectable text with the button held.
+    SelectionUpdate {
+        block_idx: usize,
+        offset: usize,
+        x: f32,
+        y: f32,
+    },
+    /// Mouse released: the selection (if any) is final.
+    SelectionEnd {
+        x: f32,
+        y: f32,
+    },
+    /// Drop the selection and its floating bar.
+    SelectionClear,
 }
 
 /// Enlarged figure shown over the Reading View.
@@ -208,6 +239,15 @@ pub struct ReadingOverlay<'a> {
     /// Filled while painting: window bounds of each reference-list row, keyed by reference
     /// number, so the reader can scroll to a reference.
     pub ref_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// Text selection to paint over the blocks it covers.
+    pub selection: Option<ReadingSelection>,
+    /// Filled while painting: the selectable text blocks and their layouts, so the reader can
+    /// turn a selection into text.
+    pub text_blocks: ReadingBlockRegistry,
+    /// Annotation bar for the finished selection, already laid out for its own width.
+    pub floating_bar: Option<Div>,
+    /// Window position the floating bar opens at.
+    pub floating_bar_anchor: Option<(f32, f32)>,
 }
 
 const ARTICLE_PAD_TOP: f32 = 32.0;
@@ -3435,26 +3475,105 @@ fn resolve_inline_right_click_action(
     }
 }
 
+/// Selection state shared by every selectable text block of one frame.
+struct SelectionPaint<'a> {
+    /// Where each painted block records its text and layout.
+    blocks: &'a ReadingBlockRegistry,
+    selection: Option<&'a ReadingSelection>,
+    selection_bg: Hsla,
+}
+
+/// Byte offset of the character boundary nearest to a pointer `position` inside a painted block.
+///
+/// Call this only from a mouse handler. `TextLayout::index_for_position` panics until the text has
+/// been laid out and painted, and handlers only run on elements of a frame that was painted.
+fn offset_in_block(layout: &TextLayout, text: &str, position: Point<Pixels>) -> usize {
+    let nearest = layout
+        .index_for_position(position)
+        .unwrap_or_else(|outside| outside);
+    snap_to_char_boundary(text, nearest)
+}
+
+/// One selectable block of prose. `span_slot` doubles as the block's stable id in reading order.
+///
+/// `text` stays verbatim inside the `StyledText` (right-aligned when RTL) so the byte offsets of
+/// clickable ranges and of the selection stay exact. Pressing and dragging over it starts and
+/// extends a selection without swallowing the press, so a plain click on a citation or figure
+/// mention still follows it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one value per input of a single painted text block"
+)]
 fn render_rich_inline_text_from_layout(
     element_id: String,
     span_slot: usize,
+    page_index: usize,
     text: &str,
     layout: &InlineSpanLayout,
     active_hover_slot: &Rc<Cell<Option<usize>>>,
     dispatch: &Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
+    select: &SelectionPaint<'_>,
 ) -> Div {
     let rtl = layout.rtl;
+    let block_idx = span_slot;
+    let shared = SharedString::from(text.to_owned());
+    let highlights = match select
+        .selection
+        .and_then(|s| s.range_for_block(block_idx, text.len()))
+    {
+        Some(range) => {
+            merge_selection_highlight(layout.highlights.clone(), range, select.selection_bg, text)
+        }
+        None => layout.highlights.clone(),
+    };
+    let styled = if highlights.is_empty() {
+        StyledText::new(shared.clone())
+    } else {
+        StyledText::new(shared.clone()).with_highlights(highlights)
+    };
+    let text_layout = styled.layout().clone();
+    register_block(select.blocks, block_idx, page_index, text, &text_layout);
+
+    let down_layout = text_layout.clone();
+    let down_text = shared.clone();
+    let down_cb = Rc::clone(dispatch);
+    let drag_text = shared.clone();
+    let drag_cb = Rc::clone(dispatch);
+    let host = div()
+        .when(rtl, |d| d.text_right())
+        .cursor_text()
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            down_cb(
+                ReadingViewAction::SelectionStart {
+                    block_idx,
+                    page_index,
+                    offset: offset_in_block(&down_layout, &down_text, ev.position),
+                    click_count: ev.click_count,
+                    x: f32::from(ev.position.x),
+                    y: f32::from(ev.position.y),
+                },
+                window,
+                cx,
+            );
+        })
+        .on_mouse_move(move |ev, window, cx| {
+            if !ev.dragging() {
+                return;
+            }
+            drag_cb(
+                ReadingViewAction::SelectionUpdate {
+                    block_idx,
+                    offset: offset_in_block(&text_layout, &drag_text, ev.position),
+                    x: f32::from(ev.position.x),
+                    y: f32::from(ev.position.y),
+                },
+                window,
+                cx,
+            );
+        });
 
     if !layout.click_targets.is_empty() {
-        let owned_text = text.to_owned();
-        let hover_text = owned_text.clone();
-        // Preserve `text` verbatim so InteractiveText clickable byte ranges stay 100% exact;
-        // right-align the container when the paragraph is RTL.
-        let styled = if layout.highlights.is_empty() {
-            StyledText::new(owned_text)
-        } else {
-            StyledText::new(owned_text).with_highlights(layout.highlights.clone())
-        };
+        let hover_text = shared;
         let ranges: Vec<Range<usize>> =
             layout.click_targets.iter().map(|(r, _)| r.clone()).collect();
         let targets: Vec<InlineClickTarget> =
@@ -3466,7 +3585,7 @@ fn render_rich_inline_text_from_layout(
         let hover_guard = Rc::clone(active_hover_slot);
         let right_cb = Rc::clone(dispatch);
         let cb = Rc::clone(dispatch);
-        div().when(rtl, |d| d.text_right()).child(
+        host.child(
             InteractiveText::new(SharedString::from(element_id), styled)
                 .on_hover(move |ix, ev, window, cx| {
                     let hit = ix
@@ -3474,7 +3593,8 @@ fn render_rich_inline_text_from_layout(
                         .and_then(|h| hover_targets.get(h).map(|t| (h, t)));
                     let x = f32::from(ev.position.x);
                     let y = f32::from(ev.position.y);
-                    let action = hit.and_then(|(h, target)| {
+                    // Dragging a selection across a citation or figure mention never opens its card.
+                    let action = hit.filter(|_| !ev.dragging()).and_then(|(h, target)| {
                         let raw = hover_text.get(hover_ranges[h].clone()).unwrap_or_default();
                         resolve_inline_hover_action(target, raw, x, y)
                     });
@@ -3551,17 +3671,8 @@ fn render_rich_inline_text_from_layout(
                     }
                 }),
         )
-    } else if !layout.highlights.is_empty() {
-        div()
-            .when(rtl, |d| d.text_right())
-            .child(StyledText::new(text.to_owned()).with_highlights(layout.highlights.clone()))
     } else {
-        let display = if rtl {
-            bidi_isolate(text, Dir::Rtl)
-        } else {
-            text.to_owned()
-        };
-        div().when(rtl, |d| d.text_right()).child(display)
+        host.child(styled)
     }
 }
 
@@ -4041,6 +4152,7 @@ struct ReadingDocModel {
 struct ReadingHeightStore {
     layout_gen: u64,
     item_heights: Vec<f32>,
+    height_index: crate::reading_slice::BlockHeightIndex,
     measured: Vec<bool>,
     notes_height: f32,
     notes_measured_count: usize,
@@ -4072,6 +4184,8 @@ pub struct ReadingViewCache {
     heights: Rc<RefCell<ReadingHeightStore>>,
     synced_nav: Option<(usize, u64, u64)>,
     active_hover_slot: Rc<Cell<Option<usize>>>,
+    /// `tier_a_gen` the selectable-text registry was last cleared for.
+    selectable_gen: u64,
 }
 
 impl Default for ReadingViewCache {
@@ -4088,7 +4202,62 @@ impl Default for ReadingViewCache {
             heights: Rc::new(RefCell::new(ReadingHeightStore::default())),
             synced_nav: None,
             active_hover_slot: Rc::new(Cell::new(None)),
+            selectable_gen: 0,
         }
+    }
+}
+
+impl ReadingViewCache {
+    /// Every selectable text block (paragraphs, reference entries, figure captions) of the
+    /// document in reading order, with block ids equal to the ones painting uses. Layouts are
+    /// empty until a block has been painted. Builds the document model if it is not built yet.
+    pub(crate) fn selectable_blocks(
+        &mut self,
+        title: &str,
+        doc: Option<&PdfDocumentData>,
+        figures: &[ReadingFigureAsset],
+        page_links: &[Vec<PdfLinkHit>],
+    ) -> Vec<ReadingTextBlock> {
+        self.ensure_tier_a(title, doc, figures, page_links);
+        let Some(model) = self.tier_a.as_ref() else {
+            return Vec::new();
+        };
+        let mut blocks: Vec<ReadingTextBlock> = Vec::new();
+        for item in &model.items {
+            let (slot, text, page_index) = match item {
+                CachedReadingItem::Paragraph {
+                    span_slot, text, ..
+                } => (
+                    *span_slot,
+                    text.as_str(),
+                    model
+                        .span_sources
+                        .get(*span_slot)
+                        .map_or(0, |s| s.page_index),
+                ),
+                CachedReadingItem::ReferenceItem {
+                    span_slot,
+                    text,
+                    page_index,
+                    ..
+                } => (*span_slot, text.as_str(), *page_index),
+                CachedReadingItem::Figure {
+                    caption,
+                    caption_span_slot: Some(slot),
+                    page_index,
+                    ..
+                } => (*slot, caption.as_str(), *page_index),
+                _ => continue,
+            };
+            blocks.push(ReadingTextBlock {
+                block_idx: slot,
+                page_index,
+                text: text.to_owned(),
+                layout: TextLayout::default(),
+            });
+        }
+        blocks.sort_by_key(|b| b.block_idx);
+        blocks
     }
 }
 
@@ -4116,6 +4285,7 @@ fn compute_child_tops(heights: &[f32]) -> Vec<f32> {
     tops
 }
 
+#[cfg(test)]
 fn compute_visible_slice(
     heights: &[f32],
     scroll_y: f32,
@@ -4851,6 +5021,11 @@ impl ReadingViewCache {
                 store.item_heights.push(est);
             }
         }
+        store.height_index = crate::reading_slice::BlockHeightIndex::from_heights(
+            store.item_heights.clone(),
+            0.0,
+            ARTICLE_PAD_TOP,
+        );
         self.layout_key = Some(key);
     }
 }
@@ -4940,6 +5115,13 @@ pub(crate) fn render_reading_view_cached(
         theme.amber,
     );
     cache.ensure_layout(options, pane_width, theme.scale);
+
+    // Block ids come from the document model, so a rebuilt model starts a fresh registry.
+    if cache.selectable_gen != cache.tier_a_gen {
+        overlay.text_blocks.borrow_mut().clear();
+        cache.selectable_gen = cache.tier_a_gen;
+    }
+    let selection_bg = with_alpha(theme.primary, 0.28);
 
     let font_size = options.clamped_font_size();
     let max_width = options.clamped_max_width();
@@ -5034,13 +5216,31 @@ pub(crate) fn render_reading_view_cached(
     let viewport_h = f32::from(scroll_handle.bounds().size.height);
     let (slice, notes_placeholder_h) = {
         let mut store = cache.heights.borrow_mut();
-        let slice = compute_visible_slice(
-            &store.item_heights,
-            scroll_y,
-            viewport_h,
-            READING_OVERSCAN_ABOVE,
-            READING_OVERSCAN_BELOW,
-        );
+        let slice = if viewport_h <= 1.0 && store.item_heights.len() <= READING_SMALL_DOC_ITEM_LIMIT
+        {
+            VisibleSlice {
+                start: 0,
+                end: store.item_heights.len(),
+                top_spacer: 0.0,
+                bottom_spacer: 0.0,
+                total_height: store.height_index.total_height(),
+            }
+        } else {
+            let s = store.height_index.visible_slice(
+                scroll_y,
+                viewport_h,
+                READING_OVERSCAN_ABOVE,
+                READING_OVERSCAN_BELOW,
+                READING_FALLBACK_WINDOW_H,
+            );
+            VisibleSlice {
+                start: s.start,
+                end: s.end,
+                top_spacer: s.top_spacer,
+                bottom_spacer: s.bottom_spacer,
+                total_height: s.total_height,
+            }
+        };
         let notes_h = if annotations.is_empty() {
             0.0
         } else {
@@ -5080,6 +5280,11 @@ pub(crate) fn render_reading_view_cached(
         article = article.child(div().w_full().flex_none().h(px(slice.top_spacer)));
     }
 
+    let select = SelectionPaint {
+        blocks: &overlay.text_blocks,
+        selection: overlay.selection.as_ref(),
+        selection_bg,
+    };
     let mut mounted_refs: Vec<(usize, usize)> = Vec::new();
     let empty_layout = InlineSpanLayout {
         highlights: Vec::new(),
@@ -5187,10 +5392,12 @@ pub(crate) fn render_reading_view_cached(
                 render_rich_inline_text_from_layout(
                     format!("reading-para-{item_idx}"),
                     *span_slot,
+                    model.span_sources.get(*span_slot).map_or(0, |s| s.page_index),
                     text,
                     layout,
                     &cache.active_hover_slot,
                     &dispatch,
+                    &select,
                 )
                 .w_full()
                 .font_family(body_font.clone())
@@ -5228,6 +5435,7 @@ pub(crate) fn render_reading_view_cached(
                     fig_teal,
                     theme,
                     &dispatch,
+                    &select,
                 )
             }
             CachedReadingItem::Table {
@@ -5298,10 +5506,12 @@ pub(crate) fn render_reading_view_cached(
                 let ref_text_el = render_rich_inline_text_from_layout(
                     format!("reading-ref-text-{item_idx}"),
                     *span_slot,
+                    *page_index,
                     text,
                     layout,
                     &cache.active_hover_slot,
                     &dispatch,
+                    &select,
                 );
                 div()
                     .flex()
@@ -5508,6 +5718,10 @@ pub(crate) fn render_reading_view_cached(
     );
 
     let dismiss_cb = Rc::clone(&dispatch);
+    let scroll_cb = Rc::clone(&dispatch);
+    let mouse_up_cb = Rc::clone(&dispatch);
+    let mouse_up_out_cb = Rc::clone(&dispatch);
+    let scrollbar_cb = Rc::clone(&dispatch);
     let has_pinned_popover = overlay.popover_pinned;
     // Wheel scroll uses `window.line_height()` on the scroll container (~120px per 3-line notch);
     // `article` resets `.line_height(px(line_height))` so prose spacing stays untouched.
@@ -5530,6 +5744,31 @@ pub(crate) fn render_reading_view_cached(
                 dismiss_cb(ReadingViewAction::DismissPopover, window, cx);
             })
         })
+        .on_scroll(move |_, window, cx| {
+            scroll_cb(ReadingViewAction::ScrollActivity, window, cx);
+        })
+        // A release anywhere ends a drag selection; text blocks do not stop the press, so a
+        // plain click with an empty drag reaches here and clears the old selection.
+        .on_mouse_up(MouseButton::Left, move |ev, window, cx| {
+            mouse_up_cb(
+                ReadingViewAction::SelectionEnd {
+                    x: f32::from(ev.position.x),
+                    y: f32::from(ev.position.y),
+                },
+                window,
+                cx,
+            );
+        })
+        .on_mouse_up_out(MouseButton::Left, move |ev, window, cx| {
+            mouse_up_out_cb(
+                ReadingViewAction::SelectionEnd {
+                    x: f32::from(ev.position.x),
+                    y: f32::from(ev.position.y),
+                },
+                window,
+                cx,
+            );
+        })
         .child(article);
 
     // Seamless full-viewport Quiet Paper surface: sticky 1px-hairline top bar + continuous scroll canvas.
@@ -5544,10 +5783,13 @@ pub(crate) fn render_reading_view_cached(
         .bg(paper_bg)
         .child(typography_bar)
         .child(scroll_canvas)
-        .child(crate::scrollbar::reader_scrollbar(
+        .child(crate::scrollbar::reader_scrollbar_with_on_scroll(
             scroll_handle,
             gpui::Axis::Vertical,
             ink,
+            move |window, cx| {
+                scrollbar_cb(ReadingViewAction::ScrollActivity, window, cx);
+            },
         ));
 
     // Floating hover / pinned card for citations, figure / table mentions, and internal / external
@@ -5561,6 +5803,10 @@ pub(crate) fn render_reading_view_cached(
         link_card,
         lightbox,
         ref_bounds: _,
+        selection: _,
+        text_blocks: _,
+        floating_bar,
+        floating_bar_anchor,
     } = overlay;
     if let (Some(pop), Some((ax, ay))) = (popover, popover_anchor) {
         let action_dispatch = Rc::clone(&dispatch);
@@ -5596,6 +5842,21 @@ pub(crate) fn render_reading_view_cached(
                 .position(gpui::point(px(ax - 12.0), px(ay)))
                 .anchor(Anchor::TopLeft)
                 .snap_to_window_with_margin(px(8.))
+                .child(host),
+        ));
+    }
+
+    // Annotation bar for a finished text selection, opened just below the pointer.
+    if let (Some(bar), Some((fx, fy))) = (floating_bar, floating_bar_anchor) {
+        let host = div()
+            .id("reading-selection-bar")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(bar);
+        root = root.child(deferred(
+            anchored()
+                .position(gpui::point(px(fx - 20.0), px(fy + 10.0)))
+                .anchor(Anchor::TopLeft)
+                .snap_to_window_with_margin(px(10.))
                 .child(host),
         ));
     }
@@ -5778,6 +6039,7 @@ fn attach_virtualized_reading_nav_bounds(
             if store.layout_gen != expected_layout_gen {
                 return;
             }
+            let mut height_updates: Vec<(usize, f32)> = Vec::new();
             let mut old_prefix_top = ARTICLE_PAD_TOP + slice.top_spacer;
             for (rel_idx, item_idx) in (slice.start..slice.end).enumerate() {
                 let Some(&b) = bounds.get(item_offset + rel_idx) else {
@@ -5800,11 +6062,16 @@ fn attach_virtualized_reading_nav_bounds(
                 if !was_measured || delta.abs() > threshold {
                     store.item_heights[item_idx] = measured_h;
                     store.measured[item_idx] = true;
+                    height_updates.push((item_idx, measured_h));
                     heights_changed = true;
                     if cur_scroll_y > 1.0 && old_bottom <= cur_scroll_y + 1.0 {
                         above_viewport_delta += delta;
                     }
                 }
+            }
+
+            if !height_updates.is_empty() {
+                store.height_index.update_measured_heights(&height_updates, 0.0);
             }
 
             if has_notes_block {
@@ -5818,7 +6085,7 @@ fn attach_virtualized_reading_nav_bounds(
                 }
             }
 
-            heights_changed.then(|| compute_child_tops(&store.item_heights))
+            heights_changed.then(|| store.height_index.child_tops())
         };
 
         let article_origin_y = bounds
@@ -5909,6 +6176,7 @@ fn render_inline_figure_block(
     fig_color: Hsla,
     theme: &ThemeTokens,
     dispatch: &Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
+    select: &SelectionPaint<'_>,
 ) -> Div {
     let is_table = label.to_ascii_lowercase().starts_with("table");
     let icon_name = if is_table { "table" } else { "image" };
@@ -6029,10 +6297,12 @@ fn render_inline_figure_block(
         let cap_rich = render_rich_inline_text_from_layout(
             format!("reading-fig-cap-{item_idx}"),
             slot,
+            page_index,
             caption.trim(),
             layout,
             active_hover_slot,
             dispatch,
+            select,
         );
         meta = meta.child(
             cap_rich

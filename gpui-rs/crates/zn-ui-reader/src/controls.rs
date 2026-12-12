@@ -20,7 +20,10 @@
 //! untouched), then replace the file atomically through a temporary file in the
 //! same folder. The caller asks for confirmation and keeps a backup first.
 
-use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Write as _;
@@ -36,7 +39,7 @@ use hayro::hayro_syntax::Pdf;
 // ------------------------------------------------------------------------------------------------
 
 /// Page scroll mode, as in the old reader's View menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ScrollMode {
     /// One page (or spread) per row, stacked downwards (the default).
     #[default]
@@ -82,7 +85,7 @@ impl ScrollMode {
 }
 
 /// Page spreads, as in the old reader's View menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SpreadMode {
     /// One page per unit.
     #[default]
@@ -329,16 +332,13 @@ pub fn build_layout(
 }
 
 impl ReaderLayout {
-    /// The row whose main-axis range contains `main` (clamped to the layout).
+    /// The row whose main-axis range contains `main` (clamped to the layout), in O(log N).
     pub fn row_at(&self, main: f32) -> usize {
-        if self.rows.is_empty() {
+        let upper = self.rows.len().min(self.starts.len());
+        if upper <= 1 {
             return 0;
         }
-        let mut r = 0usize;
-        while r + 1 < self.rows.len() && main >= self.starts[r + 1] {
-            r += 1;
-        }
-        r
+        self.starts[1..upper].partition_point(|&next_start| main >= next_start)
     }
 
     /// Main-axis distance of the row holding `page` (0 when missing).
@@ -349,6 +349,419 @@ impl ReaderLayout {
             }
         }
         0.0
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 2b. Cached PDF canvas geometry
+// ------------------------------------------------------------------------------------------------
+
+/// CSS pixels per PDF point (`96 / 72`), matching `ReaderView`.
+pub const READER_CSS_PER_PT: f32 = 96.0 / 72.0;
+/// Minimum rendered page width in CSS px, matching `ReaderView`.
+pub const READER_MIN_PAGE_W: f32 = 120.0;
+/// Minimum rendered page height in CSS px, matching `ReaderView`.
+pub const READER_MIN_PAGE_H: f32 = 160.0;
+/// Default horizontal outer canvas padding in CSS px (`CANVAS_PAD_X`).
+pub const READER_CANVAS_PAD_X: f32 = 24.0;
+/// Default vertical outer canvas padding in CSS px (`CANVAS_PAD_Y`).
+pub const READER_CANVAS_PAD_Y: f32 = 16.0;
+/// Default gap between consecutive rows/columns in CSS px (`PAGE_GAP`).
+pub const READER_PAGE_GAP: f32 = 12.0;
+/// Default gap between facing pages inside a spread in CSS px (`SPREAD_GAP`).
+pub const READER_SPREAD_GAP: f32 = 14.0;
+
+/// Compute the displayed `(width, height)` in CSS px for a page whose rotated PDF dimensions are
+/// `(pt_w, pt_h)` at `zoom`, matching `ReaderView`'s rounding and minimum-size clamping.
+#[inline]
+pub fn page_display_size(pt_w: f32, pt_h: f32, zoom: f32) -> (f32, f32) {
+    let safe_zoom = if zoom.is_finite() { zoom.max(0.0) } else { 1.0 };
+    let safe_w = if pt_w.is_finite() { pt_w } else { 612.0 };
+    let safe_h = if pt_h.is_finite() { pt_h } else { 792.0 };
+    (
+        (safe_w * READER_CSS_PER_PT * safe_zoom)
+            .round()
+            .max(READER_MIN_PAGE_W),
+        (safe_h * READER_CSS_PER_PT * safe_zoom)
+            .round()
+            .max(READER_MIN_PAGE_H),
+    )
+}
+
+/// Quantize a zoom factor to hundredths (`1.0` -> `100`, `1.25` -> `125`) for stable cache keys.
+#[inline]
+pub fn zoom_to_hundredths(zoom: f32) -> u32 {
+    if zoom.is_finite() && zoom > 0.0 {
+        (zoom * 100.0).round().clamp(0.0, u32::MAX as f32) as u32
+    } else {
+        0
+    }
+}
+
+/// Outer padding and inter-page spacing used by the PDF canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasSpacing {
+    /// Horizontal outer canvas padding (`CANVAS_PAD_X`).
+    pub pad_x: f32,
+    /// Vertical outer canvas padding (`CANVAS_PAD_Y`).
+    pub pad_y: f32,
+    /// Gap between consecutive rows (vertical/wrapped) or columns (horizontal) (`PAGE_GAP`).
+    pub page_gap: f32,
+    /// Gap between facing pages inside a spread (`SPREAD_GAP`).
+    pub spread_gap: f32,
+}
+
+impl Default for CanvasSpacing {
+    fn default() -> Self {
+        Self::READER_DEFAULT
+    }
+}
+
+impl CanvasSpacing {
+    /// Spacing constants matching `ReaderView` (`24 / 16 / 12 / 14`).
+    pub const READER_DEFAULT: Self = Self {
+        pad_x: READER_CANVAS_PAD_X,
+        pad_y: READER_CANVAS_PAD_Y,
+        page_gap: READER_PAGE_GAP,
+        spread_gap: READER_SPREAD_GAP,
+    };
+
+    #[inline]
+    fn bits(self) -> [u32; 4] {
+        [
+            self.pad_x.to_bits(),
+            self.pad_y.to_bits(),
+            self.page_gap.to_bits(),
+            self.spread_gap.to_bits(),
+        ]
+    }
+}
+
+/// View-mode and viewport inputs for building or looking up cached PDF canvas geometry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasLayoutParams {
+    pub spread_mode: SpreadMode,
+    pub scroll_mode: ScrollMode,
+    pub zoom: f32,
+    pub view_w: f32,
+    pub spacing: CanvasSpacing,
+}
+
+/// Cache key identifying all inputs that affect PDF canvas row grouping and geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CanvasGeometryKey {
+    pub page_order_len: usize,
+    pub page_dims_hash: u64,
+    pub rotations_hash: u64,
+    pub spread_mode: SpreadMode,
+    pub scroll_mode: ScrollMode,
+    pub zoom_hundredths: u32,
+    /// Rounded viewport width in CSS px when `scroll_mode == ScrollMode::Wrapped`, else `0`.
+    pub wrap_width_px: u32,
+}
+
+impl CanvasGeometryKey {
+    /// Build a cache key from precomputed dimension and rotation fingerprints.
+    pub fn from_hashes(
+        page_order_len: usize,
+        page_dims_hash: u64,
+        rotations_hash: u64,
+        params: CanvasLayoutParams,
+    ) -> Self {
+        let wrap_width_px =
+            if params.scroll_mode == ScrollMode::Wrapped && params.view_w.is_finite() {
+                params.view_w.max(0.0).round().clamp(0.0, u32::MAX as f32) as u32
+            } else {
+                0
+            };
+        Self {
+            page_order_len,
+            page_dims_hash,
+            rotations_hash,
+            spread_mode: params.spread_mode,
+            scroll_mode: params.scroll_mode,
+            zoom_hundredths: zoom_to_hundredths(params.zoom),
+            wrap_width_px,
+        }
+    }
+
+    /// Fingerprint display-ordered page dimensions and rotations in zero heap allocations.
+    pub fn compute(
+        page_order_len: usize,
+        params: CanvasLayoutParams,
+        raw_page: impl Fn(usize) -> usize,
+        page_rotation: impl Fn(usize) -> u16,
+        rotated_pt_dims: impl Fn(usize, u16) -> (f32, f32),
+    ) -> Self {
+        let mut dims_hasher = DefaultHasher::new();
+        let mut rots_hasher = DefaultHasher::new();
+        page_order_len.hash(&mut dims_hasher);
+        page_order_len.hash(&mut rots_hasher);
+        for disp_idx in 0..page_order_len {
+            let raw_p = raw_page(disp_idx);
+            let rot = page_rotation(raw_p) % 360;
+            let (pw, ph) = rotated_pt_dims(raw_p, rot);
+            raw_p.hash(&mut dims_hasher);
+            pw.to_bits().hash(&mut dims_hasher);
+            ph.to_bits().hash(&mut dims_hasher);
+            raw_p.hash(&mut rots_hasher);
+            rot.hash(&mut rots_hasher);
+        }
+        Self::from_hashes(
+            page_order_len,
+            dims_hasher.finish(),
+            rots_hasher.finish(),
+            params,
+        )
+    }
+}
+
+/// Cached PDF canvas geometry reused across scroll frames.
+///
+/// Mirrors `ReaderView::render_pdf_canvas`:
+/// - Vertical / Wrapped: rows stack vertically starting at `pad_y`, separated by `page_gap`; each
+///   row's main-axis height is the tallest page in that row.
+/// - Horizontal: columns stack sideways starting at `pad_x`, separated by `page_gap`; each
+///   column's main-axis width is the widest page in that column (matching `flex_col()` spread
+///   columns in `ReaderView`).
+#[derive(Debug, Clone, Default)]
+pub struct CachedCanvasGeometry {
+    pub scroll_mode: ScrollMode,
+    pub spread_mode: SpreadMode,
+    /// Display page indices in each visual row (vertical/wrapped) or column (horizontal).
+    pub rows: Vec<Vec<usize>>,
+    /// Main-axis start coordinate (CSS px, including outer canvas padding) of each row/column.
+    pub row_tops: Vec<f32>,
+    /// Main-axis extent (CSS px) of each row/column (tallest page vertically, widest horizontally).
+    pub row_heights: Vec<f32>,
+    /// Per-raw-page `(row_main_start, disp_w, disp_h)` in CSS px.
+    pub page_layout: HashMap<usize, (f32, f32, f32)>,
+    /// Total scroll-axis content extent in CSS px, including outer padding at both ends.
+    pub total_extent: f32,
+    /// Outer padding along the main scroll axis (`pad_x` when horizontal, `pad_y` otherwise).
+    pub pad_main: f32,
+    /// Gap between consecutive rows/columns along the main scroll axis.
+    pub page_gap: f32,
+}
+
+impl CachedCanvasGeometry {
+    /// Return the row index whose midpoint cutoff (`row_tops[i] + row_heights[i] + page_gap * 0.5`)
+    /// is at or after `probe_main` (clamped to the last row), in O(log N).
+    ///
+    /// Matches `ReaderView`'s scroll-to-`current_page` probe loop exactly.
+    pub fn row_at_probe(&self, probe_main: f32) -> Option<usize> {
+        let n = self.rows.len().min(self.row_tops.len());
+        if n == 0 {
+            return None;
+        }
+        if !probe_main.is_finite() {
+            return Some(0);
+        }
+        let idx = self.row_tops[1..n]
+            .partition_point(|&next_top| next_top < probe_main + self.page_gap * 0.5);
+        Some(idx)
+    }
+
+    /// Return the half-open range `start..end` of rows intersecting `[scroll_lo, scroll_hi]`
+    /// (`row_bottom >= scroll_lo && row_top <= scroll_hi`), in O(log N).
+    pub fn visible_row_range(&self, scroll_lo: f32, scroll_hi: f32) -> Range<usize> {
+        let n = self
+            .rows
+            .len()
+            .min(self.row_tops.len())
+            .min(self.row_heights.len());
+        if n == 0 || !scroll_lo.is_finite() || !scroll_hi.is_finite() || scroll_hi < scroll_lo {
+            return 0..0;
+        }
+        let mut start =
+            self.row_tops[1..n].partition_point(|&next_top| next_top < scroll_lo + self.page_gap);
+        if start == n - 1 && self.row_tops[start] + self.row_heights[start] < scroll_lo {
+            start = n;
+        }
+        let end = self.row_tops[..n].partition_point(|&top| top <= scroll_hi);
+        if start >= end {
+            0..0
+        } else {
+            start..end
+        }
+    }
+
+    /// Find the row containing `disp_page` in O(log N) using display-page monotonicity.
+    pub fn row_of_display_page(&self, disp_page: usize) -> Option<usize> {
+        let idx = self
+            .rows
+            .partition_point(|row| row.last().is_some_and(|&last| last < disp_page));
+        self.rows
+            .get(idx)
+            .filter(|row| row.contains(&disp_page))
+            .map(|_| idx)
+    }
+}
+
+/// Per-reader cache for [`CachedCanvasGeometry`], keyed by [`CanvasGeometryKey`].
+#[derive(Debug, Clone, Default)]
+pub struct PdfCanvasLayoutCache {
+    key: Option<CanvasGeometryKey>,
+    spacing_bits: [u32; 4],
+    geometry: CachedCanvasGeometry,
+    recompute_count: u64,
+}
+
+impl PdfCanvasLayoutCache {
+    /// Create an empty canvas layout cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Force the next lookup to recompute geometry.
+    pub fn invalidate(&mut self) {
+        self.key = None;
+    }
+
+    /// Currently cached key, if populated.
+    #[inline]
+    pub fn key(&self) -> Option<CanvasGeometryKey> {
+        self.key
+    }
+
+    /// Currently cached geometry, if populated.
+    #[inline]
+    pub fn cached(&self) -> Option<&CachedCanvasGeometry> {
+        self.key.map(|_| &self.geometry)
+    }
+
+    /// Number of full layout computations performed since creation (useful for tests/telemetry).
+    #[inline]
+    pub fn recompute_count(&self) -> u64 {
+        self.recompute_count
+    }
+
+    /// Return cached PDF canvas geometry or recompute it when any input in [`CanvasGeometryKey`]
+    /// or [`CanvasSpacing`] changes.
+    pub fn get_or_compute(
+        &mut self,
+        page_order_len: usize,
+        params: CanvasLayoutParams,
+        raw_page: impl Fn(usize) -> usize,
+        page_rotation: impl Fn(usize) -> u16,
+        rotated_pt_dims: impl Fn(usize, u16) -> (f32, f32),
+    ) -> &CachedCanvasGeometry {
+        let key = CanvasGeometryKey::compute(
+            page_order_len,
+            params,
+            &raw_page,
+            &page_rotation,
+            &rotated_pt_dims,
+        );
+        self.get_or_compute_with_key(key, params, raw_page, page_rotation, rotated_pt_dims)
+    }
+
+    /// Return cached PDF canvas geometry using a precomputed [`CanvasGeometryKey`] for an O(1)
+    /// cache-hit check without invoking the page closures.
+    pub fn get_or_compute_with_key(
+        &mut self,
+        key: CanvasGeometryKey,
+        params: CanvasLayoutParams,
+        raw_page: impl Fn(usize) -> usize,
+        page_rotation: impl Fn(usize) -> u16,
+        rotated_pt_dims: impl Fn(usize, u16) -> (f32, f32),
+    ) -> &CachedCanvasGeometry {
+        let spacing_bits = params.spacing.bits();
+        if self.key == Some(key) && self.spacing_bits == spacing_bits {
+            return &self.geometry;
+        }
+
+        let count = key.page_order_len;
+        let horizontal = key.scroll_mode.is_horizontal();
+        let pad_main = if horizontal {
+            params.spacing.pad_x
+        } else {
+            params.spacing.pad_y
+        };
+        let page_gap = params.spacing.page_gap;
+
+        if count == 0 {
+            self.geometry = CachedCanvasGeometry {
+                scroll_mode: key.scroll_mode,
+                spread_mode: key.spread_mode,
+                rows: Vec::new(),
+                row_tops: Vec::new(),
+                row_heights: Vec::new(),
+                page_layout: HashMap::new(),
+                total_extent: 0.0,
+                pad_main,
+                page_gap,
+            };
+            self.key = Some(key);
+            self.spacing_bits = spacing_bits;
+            self.recompute_count = self.recompute_count.saturating_add(1);
+            return &self.geometry;
+        }
+
+        // Compute display dimensions once per display page (avoids double lookup per scroll frame).
+        let disp_dims: Vec<(usize, f32, f32)> = (0..count)
+            .map(|disp_idx| {
+                let raw_p = raw_page(disp_idx);
+                let rot = page_rotation(raw_p) % 360;
+                let (pw, ph) = rotated_pt_dims(raw_p, rot);
+                let (disp_w, disp_h) = page_display_size(pw, ph, params.zoom);
+                (raw_p, disp_w, disp_h)
+            })
+            .collect();
+
+        let rows = build_layout(
+            count,
+            key.scroll_mode,
+            key.spread_mode,
+            params.view_w,
+            params.spacing.pad_x,
+            page_gap,
+            params.spacing.spread_gap,
+            |display| display,
+            |display| disp_dims.get(display).map_or(READER_MIN_PAGE_W, |d| d.1),
+            |display| disp_dims.get(display).map_or(READER_MIN_PAGE_H, |d| d.2),
+        )
+        .rows;
+
+        let mut row_tops = Vec::with_capacity(rows.len());
+        let mut row_heights = Vec::with_capacity(rows.len());
+        let mut page_layout = HashMap::with_capacity(count);
+        let mut main_acc = pad_main;
+
+        for row in &rows {
+            row_tops.push(main_acc);
+            let mut max_main = 0.0f32;
+            for &disp_idx in row {
+                if let Some(&(raw_p, disp_w, disp_h)) = disp_dims.get(disp_idx) {
+                    page_layout.insert(raw_p, (main_acc, disp_w, disp_h));
+                    max_main = max_main.max(if horizontal { disp_w } else { disp_h });
+                }
+            }
+            row_heights.push(max_main);
+            main_acc += max_main + page_gap;
+        }
+
+        let total_extent = if rows.is_empty() {
+            0.0
+        } else {
+            (main_acc - page_gap) + pad_main
+        };
+
+        self.geometry = CachedCanvasGeometry {
+            scroll_mode: key.scroll_mode,
+            spread_mode: key.spread_mode,
+            rows,
+            row_tops,
+            row_heights,
+            page_layout,
+            total_extent,
+            pad_main,
+            page_gap,
+        };
+        self.key = Some(key);
+        self.spacing_bits = spacing_bits;
+        self.recompute_count = self.recompute_count.saturating_add(1);
+        &self.geometry
     }
 }
 
@@ -1325,5 +1738,315 @@ mod tests {
             assert_eq!(cmd.args, vec!["C:\\docs\\paper.pdf".to_owned()]);
         }
         assert!(!cmd.description.is_empty());
+    }
+
+    #[test]
+    fn canvas_layout_cache_hit_avoids_recomputation() {
+        use std::cell::Cell;
+
+        let mut cache = PdfCanvasLayoutCache::new();
+        let params = CanvasLayoutParams {
+            spread_mode: SpreadMode::None,
+            scroll_mode: ScrollMode::Vertical,
+            zoom: 1.0,
+            view_w: 1000.0,
+            spacing: CanvasSpacing::READER_DEFAULT,
+        };
+        let dims = [(612.0f32, 792.0f32); 6];
+        let _ = cache.get_or_compute(dims.len(), params, |d| d, |_| 0, |raw, _| dims[raw]);
+        assert_eq!(cache.recompute_count(), 1);
+
+        // Identical inputs hit the cache without recomputing.
+        let _ = cache.get_or_compute(dims.len(), params, |d| d, |_| 0, |raw, _| dims[raw]);
+        assert_eq!(cache.recompute_count(), 1);
+
+        // Changing viewport width in Vertical mode must NOT invalidate the cache.
+        let wider_params = CanvasLayoutParams {
+            view_w: 1600.0,
+            ..params
+        };
+        let _ = cache.get_or_compute(dims.len(), wider_params, |d| d, |_| 0, |raw, _| dims[raw]);
+        assert_eq!(cache.recompute_count(), 1);
+
+        // Precomputed-key lookup avoids invoking page closures entirely on a cache hit.
+        let key = cache.key().expect("populated cache key");
+        let closure_calls = Cell::new(0usize);
+        let _ = cache.get_or_compute_with_key(
+            key,
+            wider_params,
+            |d| {
+                closure_calls.set(closure_calls.get() + 1);
+                d
+            },
+            |_| 0,
+            |raw, _| dims[raw],
+        );
+        assert_eq!(closure_calls.get(), 0);
+        assert_eq!(cache.recompute_count(), 1);
+    }
+
+    #[test]
+    fn canvas_layout_cache_invalidates_on_zoom_rotation_spread_and_scroll_changes() {
+        let mut cache = PdfCanvasLayoutCache::new();
+        let base_dims = [(612.0f32, 792.0f32); 4];
+        let rotated = |raw: usize, rot: u16| -> (f32, f32) {
+            let (w, h) = base_dims[raw];
+            if rot % 180 == 90 {
+                (h, w)
+            } else {
+                (w, h)
+            }
+        };
+        let mut params = CanvasLayoutParams {
+            spread_mode: SpreadMode::None,
+            scroll_mode: ScrollMode::Vertical,
+            zoom: 1.0,
+            view_w: 1100.0,
+            spacing: CanvasSpacing::READER_DEFAULT,
+        };
+        let mut rots = [0u16; 4];
+
+        let _ = cache.get_or_compute(4, params, |d| d, |r| rots[r], rotated);
+        assert_eq!(cache.recompute_count(), 1);
+
+        // Zoom change invalidates.
+        params.zoom = 1.25;
+        let _ = cache.get_or_compute(4, params, |d| d, |r| rots[r], rotated);
+        assert_eq!(cache.recompute_count(), 2);
+
+        // 90-degree rotation invalidates.
+        rots[1] = 90;
+        let _ = cache.get_or_compute(4, params, |d| d, |r| rots[r], rotated);
+        assert_eq!(cache.recompute_count(), 3);
+
+        // 180-degree rotation (same width/height) STILL invalidates via rotations_hash.
+        rots[2] = 180;
+        let _ = cache.get_or_compute(4, params, |d| d, |r| rots[r], rotated);
+        assert_eq!(cache.recompute_count(), 4);
+
+        // Spread mode change invalidates.
+        params.spread_mode = SpreadMode::Odd;
+        let _ = cache.get_or_compute(4, params, |d| d, |r| rots[r], rotated);
+        assert_eq!(cache.recompute_count(), 5);
+
+        // Scroll mode change invalidates.
+        params.scroll_mode = ScrollMode::Horizontal;
+        let _ = cache.get_or_compute(4, params, |d| d, |r| rots[r], rotated);
+        assert_eq!(cache.recompute_count(), 6);
+
+        // Wrapped mode invalidates when viewport width changes.
+        params.scroll_mode = ScrollMode::Wrapped;
+        let _ = cache.get_or_compute(4, params, |d| d, |r| rots[r], rotated);
+        assert_eq!(cache.recompute_count(), 7);
+        params.view_w = 600.0;
+        let _ = cache.get_or_compute(4, params, |d| d, |r| rots[r], rotated);
+        assert_eq!(cache.recompute_count(), 8);
+
+        // Explicit invalidate forces recompute even with unchanged inputs.
+        cache.invalidate();
+        assert!(cache.cached().is_none());
+        let _ = cache.get_or_compute(4, params, |d| d, |r| rots[r], rotated);
+        assert_eq!(cache.recompute_count(), 9);
+    }
+
+    #[test]
+    fn canvas_layout_geometry_matches_reader_view_vertical_and_horizontal_spreads() {
+        let mut cache = PdfCanvasLayoutCache::new();
+        // Mixed-size pages (in PDF points) to verify max-height/max-width row extents.
+        let pt_dims = [
+            (612.0f32, 792.0f32),
+            (612.0, 900.0),
+            (720.0, 600.0),
+            (500.0, 700.0),
+        ];
+        let zoom = 1.0;
+        let disp: Vec<(f32, f32)> = pt_dims
+            .iter()
+            .map(|&(w, h)| page_display_size(w, h, zoom))
+            .collect();
+
+        // 1. Vertical Odd spread: rows [[0, 1], [2, 3]].
+        let v_params = CanvasLayoutParams {
+            spread_mode: SpreadMode::Odd,
+            scroll_mode: ScrollMode::Vertical,
+            zoom,
+            view_w: 1400.0,
+            spacing: CanvasSpacing::READER_DEFAULT,
+        };
+        let v_geom = cache
+            .get_or_compute(pt_dims.len(), v_params, |d| d, |_| 0, |raw, _| pt_dims[raw])
+            .clone();
+        assert_eq!(v_geom.rows, vec![vec![0, 1], vec![2, 3]]);
+        let row0_h = disp[0].1.max(disp[1].1);
+        let row1_h = disp[2].1.max(disp[3].1);
+        let expected_top0 = READER_CANVAS_PAD_Y;
+        let expected_top1 = expected_top0 + row0_h + READER_PAGE_GAP;
+        assert_eq!(v_geom.row_tops, vec![expected_top0, expected_top1]);
+        assert_eq!(v_geom.row_heights, vec![row0_h, row1_h]);
+        assert_eq!(
+            v_geom.total_extent,
+            expected_top1 + row1_h + READER_CANVAS_PAD_Y
+        );
+        assert_eq!(
+            v_geom.page_layout.get(&0),
+            Some(&(expected_top0, disp[0].0, disp[0].1))
+        );
+        assert_eq!(
+            v_geom.page_layout.get(&1),
+            Some(&(expected_top0, disp[1].0, disp[1].1))
+        );
+        assert_eq!(
+            v_geom.page_layout.get(&2),
+            Some(&(expected_top1, disp[2].0, disp[2].1))
+        );
+        assert_eq!(
+            v_geom.page_layout.get(&3),
+            Some(&(expected_top1, disp[3].0, disp[3].1))
+        );
+
+        // 2. Horizontal Odd spread: columns [[0, 1], [2, 3]], using CANVAS_PAD_X and max width.
+        let h_params = CanvasLayoutParams {
+            scroll_mode: ScrollMode::Horizontal,
+            ..v_params
+        };
+        let h_geom = cache
+            .get_or_compute(pt_dims.len(), h_params, |d| d, |_| 0, |raw, _| pt_dims[raw])
+            .clone();
+        assert_eq!(h_geom.rows, vec![vec![0, 1], vec![2, 3]]);
+        let col0_w = disp[0].0.max(disp[1].0);
+        let col1_w = disp[2].0.max(disp[3].0);
+        let expected_col0 = READER_CANVAS_PAD_X;
+        let expected_col1 = expected_col0 + col0_w + READER_PAGE_GAP;
+        assert_eq!(h_geom.row_tops, vec![expected_col0, expected_col1]);
+        assert_eq!(h_geom.row_heights, vec![col0_w, col1_w]);
+        assert_eq!(
+            h_geom.total_extent,
+            expected_col1 + col1_w + READER_CANVAS_PAD_X
+        );
+        assert_eq!(
+            h_geom.page_layout.get(&2),
+            Some(&(expected_col1, disp[2].0, disp[2].1))
+        );
+
+        // 3. Reordered / deleted pages via non-identity `raw_page`.
+        let order = [3usize, 1];
+        let reordered_params = CanvasLayoutParams {
+            spread_mode: SpreadMode::None,
+            scroll_mode: ScrollMode::Vertical,
+            zoom,
+            view_w: 1000.0,
+            spacing: CanvasSpacing::READER_DEFAULT,
+        };
+        let r_geom = cache
+            .get_or_compute(
+                order.len(),
+                reordered_params,
+                |d| order[d],
+                |_| 0,
+                |raw, _| pt_dims[raw],
+            )
+            .clone();
+        assert_eq!(r_geom.rows, vec![vec![0], vec![1]]);
+        assert_eq!(
+            r_geom.row_tops,
+            vec![
+                READER_CANVAS_PAD_Y,
+                READER_CANVAS_PAD_Y + disp[3].1 + READER_PAGE_GAP
+            ]
+        );
+        assert_eq!(
+            r_geom.page_layout.get(&3),
+            Some(&(READER_CANVAS_PAD_Y, disp[3].0, disp[3].1))
+        );
+        assert_eq!(
+            r_geom.page_layout.get(&1),
+            Some(&(
+                READER_CANVAS_PAD_Y + disp[3].1 + READER_PAGE_GAP,
+                disp[1].0,
+                disp[1].1
+            ))
+        );
+        assert!(!r_geom.page_layout.contains_key(&0));
+
+        // 4. Empty document produces empty geometry cleanly.
+        let empty = cache.get_or_compute(0, v_params, |d| d, |_| 0, |_, _| (612.0, 792.0));
+        assert!(empty.rows.is_empty());
+        assert!(empty.row_tops.is_empty());
+        assert!(empty.row_heights.is_empty());
+        assert!(empty.page_layout.is_empty());
+        assert_eq!(empty.total_extent, 0.0);
+        assert_eq!(empty.row_at_probe(80.0), None);
+        assert_eq!(empty.visible_row_range(0.0, 800.0), 0..0);
+    }
+
+    #[test]
+    fn cached_canvas_geometry_binary_search_helpers_match_linear_scan() {
+        let mut cache = PdfCanvasLayoutCache::new();
+        let params = CanvasLayoutParams {
+            spread_mode: SpreadMode::Odd,
+            scroll_mode: ScrollMode::Vertical,
+            zoom: 1.0,
+            view_w: 1400.0,
+            spacing: CanvasSpacing::READER_DEFAULT,
+        };
+        let geom = cache
+            .get_or_compute(
+                25,
+                params,
+                |d| d,
+                |_| 0,
+                |raw, _| (612.0, 650.0 + ((raw * 41) % 240) as f32),
+            )
+            .clone();
+
+        // Verify `row_of_display_page` matches linear search for every page + out-of-range.
+        for disp in 0..27 {
+            let expected = geom.rows.iter().position(|r| r.contains(&disp));
+            assert_eq!(geom.row_of_display_page(disp), expected);
+        }
+
+        // Verify `row_at_probe` matches `ReaderView`'s linear probe loop at every offset.
+        for step in 0..=40 {
+            let probe = (step as f32) * (geom.total_extent / 35.0) - 50.0;
+            let mut expected = None;
+            for (row_idx, (&top, &extent)) in geom
+                .row_tops
+                .iter()
+                .zip(geom.row_heights.iter())
+                .enumerate()
+            {
+                if probe <= top + extent + geom.page_gap * 0.5 || row_idx + 1 == geom.rows.len() {
+                    expected = Some(row_idx);
+                    break;
+                }
+            }
+            assert_eq!(geom.row_at_probe(probe), expected, "probe={probe}");
+        }
+
+        // Verify `visible_row_range` matches linear visibility filter at every viewport window,
+        // including windows falling entirely inside an inter-row gap or past the end.
+        let mut test_windows = vec![
+            (0.0f32, 10.0f32),
+            (0.0, 900.0),
+            (geom.total_extent + 50.0, geom.total_extent + 500.0),
+        ];
+        for i in 0..geom.rows.len() {
+            let top = geom.row_tops[i];
+            let bot = top + geom.row_heights[i];
+            test_windows.push((top, bot));
+            test_windows.push((bot + 1.0, bot + geom.page_gap - 1.0));
+            test_windows.push((top - 200.0, top + 600.0));
+        }
+        for (lo, hi) in test_windows {
+            let expected_rows: Vec<usize> = (0..geom.rows.len())
+                .filter(|&r| {
+                    let top = geom.row_tops[r];
+                    let bot = top + geom.row_heights[r];
+                    bot >= lo && top <= hi
+                })
+                .collect();
+            let got_rows: Vec<usize> = geom.visible_row_range(lo, hi).collect();
+            assert_eq!(got_rows, expected_rows, "window=[{lo}, {hi}]");
+        }
     }
 }

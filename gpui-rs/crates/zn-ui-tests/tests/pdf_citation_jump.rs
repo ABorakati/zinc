@@ -113,3 +113,96 @@ fn hovering_a_citation_offers_go_to_reference_and_it_scrolls_to_the_entry(cx: &m
         assert_eq!(v.jump_highlight_page_for_test(), None);
     });
 }
+
+/// Let `ms` of GPUI executor time pass and run everything it wakes up.
+fn pass_time(cx: &mut TestAppContext, ms: u64) {
+    cx.executor().advance_clock(Duration::from_millis(ms));
+    cx.run_until_parked();
+}
+
+fn popover_open(cx: &mut TestAppContext, reader: &Entity<ReaderView>) -> bool {
+    cx.read(|cx| reader.read(cx).has_open_popover_for_test())
+}
+
+fn first_citation(cx: &mut TestAppContext, reader: &Entity<ReaderView>) -> (usize, usize) {
+    let (page, c_idx, _) = cx
+        .read(|cx| reader.read(cx).first_jumpable_citation_for_test())
+        .expect("the demo PDF has an in-text citation matched to a located reference");
+    (page, c_idx)
+}
+
+#[gpui::test]
+fn scrolling_in_pdf_view_dismisses_unpinned_hover_and_suppresses_during_cooldown(
+    cx: &mut TestAppContext,
+) {
+    let rig = open_demo_reader(cx);
+    let reader = &rig.reader;
+    let (page, c_idx) = first_citation(cx, reader);
+
+    // The card waits for the dwell: not open at 0 ms, open after 200 ms.
+    assert!(reader.update(cx, |v, cx| v.hover_citation_dwell_for_test(page, c_idx, cx)));
+    cx.run_until_parked();
+    assert!(
+        !popover_open(cx, reader),
+        "a hover must not open the card instantly"
+    );
+    pass_time(cx, 200);
+    assert!(
+        popover_open(cx, reader),
+        "the card opens once the cursor has rested"
+    );
+
+    // Scrolling closes the unpinned card at once.
+    reader.update(cx, |v, cx| v.note_scroll_activity_for_test(cx));
+    assert!(
+        !popover_open(cx, reader),
+        "scrolling dismisses an unpinned card"
+    );
+
+    // Hovering during the scroll cooldown never opens a card.
+    reader.update(cx, |v, cx| v.hover_citation_dwell_for_test(page, c_idx, cx));
+    pass_time(cx, 200);
+    assert!(
+        !popover_open(cx, reader),
+        "no card while the scroll cooldown runs"
+    );
+
+    // Past the cooldown a fresh hover opens the card again.
+    pass_time(cx, 200);
+    reader.update(cx, |v, cx| v.leave_hover_for_test(cx));
+    reader.update(cx, |v, cx| v.hover_citation_dwell_for_test(page, c_idx, cx));
+    pass_time(cx, 200);
+    assert!(
+        popover_open(cx, reader),
+        "hover works again after the cooldown"
+    );
+}
+
+#[gpui::test]
+fn brief_hover_pass_in_pdf_view_never_flashes_popover(cx: &mut TestAppContext) {
+    let rig = open_demo_reader(cx);
+    let reader = &rig.reader;
+    let (page, c_idx) = first_citation(cx, reader);
+
+    assert!(reader.update(cx, |v, cx| v.hover_citation_dwell_for_test(page, c_idx, cx)));
+    pass_time(cx, 60);
+    reader.update(cx, |v, cx| v.leave_hover_for_test(cx));
+    pass_time(cx, 300);
+    assert!(
+        !popover_open(cx, reader),
+        "a cursor that only passes over a citation opens nothing"
+    );
+}
+
+#[gpui::test]
+fn scrolling_keeps_pinned_citation_popover_open(cx: &mut TestAppContext) {
+    let rig = open_demo_reader(cx);
+    let reader = &rig.reader;
+    let (page, c_idx) = first_citation(cx, reader);
+
+    assert!(reader.update(cx, |v, cx| v.pin_citation_for_test(page, c_idx, cx)));
+    assert!(popover_open(cx, reader));
+    reader.update(cx, |v, cx| v.note_scroll_activity_for_test(cx));
+    pass_time(cx, 500);
+    assert!(popover_open(cx, reader), "a pinned card survives scrolling");
+}

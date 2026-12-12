@@ -1,8 +1,10 @@
 //! Scrollbar shared by the PDF canvas and the reflowed article.
+use std::rc::Rc;
+
 use gpui::{
-    Along, Axis, Bounds, DispatchPhase, HitboxBehavior, Hsla, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Styled, canvas,
-    fill, px,
+    Along, App, Axis, Bounds, DispatchPhase, HitboxBehavior, Hsla, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Styled, Window,
+    canvas, fill, px,
 };
 use zn_ui_theme::with_alpha;
 
@@ -47,11 +49,15 @@ impl Thumb {
     }
 }
 
-pub(crate) fn reader_scrollbar(
+/// Scrollbar shared by the PDF canvas and the reflowed article, invoking `on_scroll` whenever a
+/// press or drag moves the view.
+pub(crate) fn reader_scrollbar_with_on_scroll<F: Fn(&mut Window, &mut App) + 'static>(
     handle: &ScrollHandle,
     axis: Axis,
     ink: Hsla,
-) -> impl IntoElement + use<> {
+    on_scroll: F,
+) -> impl IntoElement + use<F> {
+    let on_scroll = Rc::new(on_scroll);
     let handle = handle.clone();
     canvas(
         // Prepaint after the scroll container so its bounds and scroll range are current,
@@ -114,6 +120,7 @@ pub(crate) fn reader_scrollbar(
             let press = drag.clone();
             let down_hit = hit.clone();
             let jump = scroll.clone();
+            let down_on_scroll = on_scroll.clone();
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble
                     && ev.button == MouseButton::Left
@@ -123,6 +130,7 @@ pub(crate) fn reader_scrollbar(
                     let grab = thumb.grab(pos);
                     press.write(cx, Some(grab));
                     jump(pos, grab);
+                    down_on_scroll(window, cx);
                     cx.notify(view);
                     cx.stop_propagation();
                 }
@@ -136,6 +144,7 @@ pub(crate) fn reader_scrollbar(
                 if let Some(grab) = *moving.read(cx) {
                     if ev.dragging() {
                         scroll(position(ev.position), grab);
+                        on_scroll(window, cx);
                         cx.stop_propagation();
                     } else {
                         moving.write(cx, None);

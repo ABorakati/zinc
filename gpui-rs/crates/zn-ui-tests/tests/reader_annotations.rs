@@ -207,6 +207,76 @@ fn annotation_created_in_the_reader_is_there_after_reopening(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn highlight_created_in_reading_view_persists_across_reopen(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("reader-annotations-reading-view").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let att = seed_keys::ATT_LANCET_PDF;
+
+    let (id, phrase) = {
+        let first = open_reader(cx, &fixture, att);
+        first
+            .reader
+            .update(cx, |v, cx| v.set_reading_view(true, cx));
+        settle(cx);
+
+        // Select a phrase of the paper's text and save it through the selection bar's own path.
+        let (page, phrase) = first
+            .reader
+            .update(cx, |v, _| v.reading_sample_phrase_for_test())
+            .expect("the paper has a paragraph of selectable text");
+        let selected = first.reader.update(cx, |v, cx| {
+            v.select_reading_text_for_test(page, &phrase, cx)
+        });
+        assert!(selected, "dragging over Reading View text selects it");
+        let saved = first.reader.update(cx, |v, cx| {
+            v.commit_selection_for_test(1, "made in reading view", cx)
+        });
+        assert!(saved, "the bar saves the selection as an annotation");
+        settle(cx);
+
+        let live = shown(cx, &first)
+            .into_iter()
+            .find(|a| a.text.as_deref() == Some(phrase.as_str()))
+            .expect("the new highlight shows in the reader");
+        assert_eq!(live.comment, "made in reading view");
+        assert_eq!(live.annotation_type, "highlight");
+        assert!(!live.rects.is_empty(), "the highlight has PDF rectangles");
+        (live.id, phrase)
+    };
+
+    // The library file holds it in Zotero's format: its text, its comment, and its rectangles.
+    let row = stored_by_id(&fixture, att, &id).expect("highlight saved to the library");
+    assert_eq!(row["type"], "highlight");
+    assert_eq!(row["text"], phrase.as_str());
+    assert_eq!(row["comment"], "made in reading view");
+    let rects = row["position"]["rects"]
+        .as_array()
+        .expect("stored position has rectangles");
+    assert!(!rects.is_empty(), "stored highlight has rectangles: {row}");
+    for rect in rects {
+        let sides: Vec<f64> = rect
+            .as_array()
+            .expect("a rectangle is four numbers")
+            .iter()
+            .filter_map(Value::as_f64)
+            .collect();
+        assert_eq!(sides.len(), 4, "rectangle {rect}");
+        assert!(
+            sides[2] > sides[0] && sides[3] > sides[1],
+            "rectangle has area: {rect}"
+        );
+    }
+
+    // A fresh reader on the same library shows it again, once.
+    let second = open_reader(cx, &fixture, att);
+    let again = shown_by_id(cx, &second, &id).expect("highlight is shown after reopening");
+    assert_eq!(again.text.as_deref(), Some(phrase.as_str()));
+    assert_eq!(again.comment, "made in reading view");
+    assert!(!again.rects.is_empty());
+    assert_eq!(shown(cx, &second).iter().filter(|a| a.id == id).count(), 1);
+}
+
+#[gpui::test]
 fn edit_and_delete_in_the_reader_persist_across_reopening(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::seeded("reader-annotations-edit-delete").expect("fixture");
     let _env = EnvIsolationGuard::enter(Some(&fixture));

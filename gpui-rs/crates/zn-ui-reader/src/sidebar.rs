@@ -8,7 +8,9 @@ use gpui::{
     MouseButton, ObjectFit, ParentElement, Pixels, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, Style, Styled, StyledImage, Window, div, img, px, relative,
 };
-use zn_ui_theme::{ThemeTokens, WhenExt, ZnTextInput, icon, parse_hex_color, v_divider, with_alpha};
+use zn_ui_theme::{
+    ThemeTokens, WhenExt, ZnTextInput, icon, parse_hex_color, v_divider, with_alpha,
+};
 
 use crate::reader_view::ReaderView;
 use crate::right_panel::{
@@ -16,6 +18,149 @@ use crate::right_panel::{
     render_info_tab, render_references_tab,
 };
 use crate::session_and_ops::summarize_pdf_pages;
+
+/// Fallback viewport height (px) before the scroll container's first layout pass.
+pub(crate) const SIDEBAR_FALLBACK_VIEWPORT_H: f32 = 800.0;
+/// Overscan (px) above and below the viewport for fixed-height sidebar lists.
+pub(crate) const SIDEBAR_OVERSCAN_PX: f32 = 400.0;
+/// Generous overscan (px) above and below the viewport for estimated-height card lists.
+pub(crate) const SIDEBAR_ESTIMATED_OVERSCAN_PX: f32 = 600.0;
+/// Minimum row count before applying virtualization to variable/secondary sidebar lists.
+pub(crate) const SIDEBAR_VIRTUALIZE_THRESHOLD: usize = 24;
+
+/// Ordered render segment for a virtualized sidebar list (spacers + mounted index ranges).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum WindowSegment {
+    Spacer(f32),
+    Range(std::ops::Range<usize>),
+}
+
+/// Reads positive scroll offset (relative to top padding) and viewport height from a `ScrollHandle`.
+pub(crate) fn scroll_metrics(scroll_handle: &ScrollHandle, pad_top_px: f32) -> (f32, f32) {
+    let scroll_y = ((-f32::from(scroll_handle.offset().y)) - pad_top_px).max(0.0);
+    let viewport_h = f32::from(scroll_handle.bounds().size.height);
+    (scroll_y, viewport_h)
+}
+
+/// Computes `(start_idx, end_idx, top_spacer_px, bottom_spacer_px)` for a uniform-stride vertical
+/// list so only visible rows plus overscan are mounted while preserving exact total scroll height.
+pub(crate) fn visible_fixed_window(
+    total: usize,
+    row_stride: f32,
+    scroll_y: f32,
+    viewport_h: f32,
+    overscan_px: f32,
+) -> (usize, usize, f32, f32) {
+    if total == 0 {
+        return (0, 0, 0.0, 0.0);
+    }
+    if !row_stride.is_finite() || row_stride <= 0.0 {
+        return (0, total, 0.0, 0.0);
+    }
+
+    let clamped_scroll = if scroll_y.is_finite() {
+        scroll_y.max(0.0)
+    } else {
+        0.0
+    };
+    let effective_vp_h = if !viewport_h.is_finite() || viewport_h <= 1.0 {
+        SIDEBAR_FALLBACK_VIEWPORT_H
+    } else {
+        viewport_h
+    };
+    let overscan = if overscan_px.is_finite() {
+        overscan_px.max(0.0)
+    } else {
+        0.0
+    };
+
+    let total_height = total as f32 * row_stride;
+    let max_scroll = (total_height - effective_vp_h).max(0.0);
+    let effective_scroll = clamped_scroll.min(max_scroll);
+
+    let win_top = (effective_scroll - overscan).max(0.0);
+    let win_bot = effective_scroll + effective_vp_h + overscan;
+
+    let start_idx = ((win_top / row_stride).floor() as usize).min(total.saturating_sub(1));
+    let end_idx = ((win_bot / row_stride).ceil() as usize)
+        .max(start_idx + 1)
+        .min(total);
+
+    let top_spacer_px = start_idx as f32 * row_stride;
+    let bottom_spacer_px = (total - end_idx) as f32 * row_stride;
+    (start_idx, end_idx, top_spacer_px, bottom_spacer_px)
+}
+
+/// Adjusts a stride-based spacer height (`skipped * (item_h + gap)`) for a flex-col container
+/// with `.gap(px(gap_px))`, compensating for the flex gap inserted next to the spacer.
+pub(crate) fn gap_adjusted_spacer(raw_spacer_px: f32, gap_px: f32) -> f32 {
+    if raw_spacer_px <= 0.0 {
+        0.0
+    } else {
+        (raw_spacer_px - gap_px).max(0.0)
+    }
+}
+
+/// Builds an ordered sequence of mounted ranges and gap-adjusted spacers covering `start_idx..end_idx`
+/// plus any valid `pinned` indices (e.g., active edit/tag/expanded cards) in natural sorted order.
+pub(crate) fn build_window_segments(
+    total: usize,
+    start_idx: usize,
+    end_idx: usize,
+    pinned: &[usize],
+    row_stride: f32,
+    gap_px: f32,
+) -> Vec<WindowSegment> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let start = start_idx.min(total);
+    let end = end_idx.clamp(start, total);
+
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(1 + pinned.len());
+    if start < end {
+        ranges.push((start, end));
+    }
+    for &idx in pinned {
+        if idx < total {
+            ranges.push((idx, idx + 1));
+        }
+    }
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+
+    ranges.sort_unstable_by_key(|&(s, _)| s);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+
+    let mut segments = Vec::with_capacity(merged.len() * 2 + 1);
+    let mut cursor = 0usize;
+    for (s, e) in merged {
+        if s > cursor {
+            let skipped = s - cursor;
+            let spacer_h = gap_adjusted_spacer(skipped as f32 * row_stride, gap_px);
+            if spacer_h > 0.0 {
+                segments.push(WindowSegment::Spacer(spacer_h));
+            }
+        }
+        segments.push(WindowSegment::Range(s..e));
+        cursor = e;
+    }
+    if cursor < total {
+        let skipped = total - cursor;
+        let spacer_h = gap_adjusted_spacer(skipped as f32 * row_stride, gap_px);
+        if spacer_h > 0.0 {
+            segments.push(WindowSegment::Spacer(spacer_h));
+        }
+    }
+    segments
+}
 
 /// Standard Zotero 5-color highlight palette used in the Annotations color filter strip.
 pub const ANNOTATION_FILTER_COLORS: [(&str, &str); 5] = [
@@ -311,15 +456,10 @@ fn render_tab_button(
             cx.notify();
         }))
         .child(icon(tab.icon_name(), 14., fg))
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .child(SidebarTabBoundsTracker {
-                    tab_id: tab.id(),
-                    bounds_map: Rc::clone(bounds_map),
-                }),
-        )
+        .child(div().absolute().inset_0().child(SidebarTabBoundsTracker {
+            tab_id: tab.id(),
+            bounds_map: Rc::clone(bounds_map),
+        }))
 }
 
 #[allow(dead_code)]
@@ -433,10 +573,9 @@ pub fn render_sidebar_with_controls(
             .text_color(theme.muted_foreground)
             .child(match active_tab {
                 SidebarTab::Thumbnails => format!("{} pp.", view.page_count()),
-                SidebarTab::Outline => format!(
-                    "{}",
-                    view.doc.as_ref().map_or(0, |d| d.outline.len())
-                ),
+                SidebarTab::Outline => {
+                    format!("{}", view.doc.as_ref().map_or(0, |d| d.outline.len()))
+                }
                 SidebarTab::Annotations => format!("{}", view.annotations.len()),
                 SidebarTab::FindResults => format!("{}", view.find_matches.len()),
                 SidebarTab::References => format!("{}", view.doc_analysis.references.len()),
@@ -503,9 +642,15 @@ pub fn render_sidebar_with_controls(
                 entity.update(cx, |this, cx| this.handle_right_panel_action(act, cx));
             };
             match rp_tab {
-                RightPanelTab::References => render_references_tab(&props, theme, on_action),
-                RightPanelTab::CitedBy => render_cited_by_tab(&props, theme, on_action),
-                RightPanelTab::Figures => render_figures_tab(&props, theme, on_action),
+                RightPanelTab::References => {
+                    render_references_tab(&props, theme, Some(sidebar_scroll), on_action)
+                }
+                RightPanelTab::CitedBy => {
+                    render_cited_by_tab(&props, theme, Some(sidebar_scroll), on_action)
+                }
+                RightPanelTab::Figures => {
+                    render_figures_tab(&props, theme, Some(sidebar_scroll), on_action)
+                }
                 RightPanelTab::Info => render_info_tab(&props, theme, on_action),
             }
             .into_any_element()
@@ -539,13 +684,9 @@ fn render_thumbnails_body(
     let appearance = view.appearance;
     let paper_bg = appearance.paper_color();
     let thumb_w = 124.0f32;
-
-    // Request thumbnails lazily for pages near current_page (and first 12 pages).
-    let req_lo = current_page.saturating_sub(4);
-    let req_hi = (current_page + 12).min(page_count);
-    for idx in req_lo..req_hi {
-        view.ensure_thumbnail_rendered(idx, cx);
-    }
+    let pad_y = 10.0f32;
+    let gap_px = 10.0f32;
+    let label_h = (15.0 * theme.scale).ceil();
 
     let mut list = div()
         .id("reader-sb-thumbs")
@@ -557,15 +698,51 @@ fn render_thumbnails_body(
         .overflow_y_scroll()
         .track_scroll(scroll_handle)
         .items_center()
-        .py(px(10.))
-        .gap(px(10.));
+        .py(px(pad_y))
+        .gap(px(gap_px));
 
     if page_count == 0 {
         return list.child(empty_sidebar_state("No pages to preview", theme));
     }
 
+    let (base_pw, base_ph) = view
+        .doc
+        .as_ref()
+        .map(|d| d.rotated_dims(0, rotation))
+        .unwrap_or((612.0, 792.0));
+    let base_thumb_h = (thumb_w * (base_ph / base_pw)).clamp(64.0, 210.0);
+    // Card height = py(6.)*2 + frame(base_thumb_h) + gap(4.) + label(label_h); stride adds list gap.
+    let row_stride = base_thumb_h + 16.0 + label_h + gap_px;
+
+    let (scroll_y, viewport_h) = scroll_metrics(scroll_handle, pad_y);
+    let (start_idx, end_idx, raw_top, raw_bottom) = visible_fixed_window(
+        page_count,
+        row_stride,
+        scroll_y,
+        viewport_h,
+        SIDEBAR_OVERSCAN_PX,
+    );
+    let top_spacer = gap_adjusted_spacer(raw_top, gap_px);
+    let bottom_spacer = gap_adjusted_spacer(raw_bottom, gap_px);
+
+    // Request thumbnails lazily for the visible window plus a small band around current_page.
+    for idx in start_idx..end_idx {
+        view.ensure_thumbnail_rendered(idx, cx);
+    }
+    let cur_lo = current_page.saturating_sub(2);
+    let cur_hi = (current_page + 4).min(page_count);
+    for idx in cur_lo..cur_hi {
+        if idx < start_idx || idx >= end_idx {
+            view.ensure_thumbnail_rendered(idx, cx);
+        }
+    }
+
+    if top_spacer > 0.0 {
+        list = list.child(div().w_full().h(px(top_spacer)).flex_none());
+    }
+
     let hover_bg = with_alpha(theme.foreground, 0.05);
-    for page_idx in 0..page_count {
+    for page_idx in start_idx..end_idx {
         let (pw, ph) = view
             .doc
             .as_ref()
@@ -612,6 +789,7 @@ fn render_thumbnails_body(
             div()
                 .id(SharedString::from(format!("reader-thumb-{page_idx}")))
                 .flex()
+                .flex_none()
                 .flex_col()
                 .items_center()
                 .gap(px(4.))
@@ -627,6 +805,10 @@ fn render_thumbnails_body(
                 .child(frame)
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .h(px(label_h))
+                        .line_height(px(label_h))
                         .text_size(px(11. * theme.scale))
                         .font_weight(if is_current {
                             FontWeight::SEMIBOLD
@@ -641,6 +823,10 @@ fn render_thumbnails_body(
                         .child(format!("{}", page_idx + 1)),
                 ),
         );
+    }
+
+    if bottom_spacer > 0.0 {
+        list = list.child(div().w_full().h(px(bottom_spacer)).flex_none());
     }
 
     list
@@ -659,6 +845,8 @@ fn render_outline_body(
         .unwrap_or(&[]);
     let current_page = view.current_page;
     let hover_bg = with_alpha(theme.foreground, 0.05);
+    let pad_y = 6.0f32;
+    let gap_px = 2.0f32;
 
     let mut list = div()
         .id("reader-sb-outline")
@@ -669,15 +857,40 @@ fn render_outline_body(
         .w_full()
         .overflow_y_scroll()
         .track_scroll(scroll_handle)
-        .py(px(6.))
+        .py(px(pad_y))
         .px(px(6.))
-        .gap(px(2.));
+        .gap(px(gap_px));
 
     if entries.is_empty() {
         return list.child(empty_sidebar_state("This document has no outline", theme));
     }
 
-    for (idx, entry) in entries.iter().enumerate() {
+    let (start_idx, end_idx, top_spacer, bottom_spacer) =
+        if entries.len() > SIDEBAR_VIRTUALIZE_THRESHOLD {
+            let row_stride = 10.0 + (16.0 * theme.scale).ceil() + gap_px;
+            let (scroll_y, viewport_h) = scroll_metrics(scroll_handle, pad_y);
+            let (s, e, raw_top, raw_bottom) = visible_fixed_window(
+                entries.len(),
+                row_stride,
+                scroll_y,
+                viewport_h,
+                SIDEBAR_OVERSCAN_PX,
+            );
+            (
+                s,
+                e,
+                gap_adjusted_spacer(raw_top, gap_px),
+                gap_adjusted_spacer(raw_bottom, gap_px),
+            )
+        } else {
+            (0, entries.len(), 0.0, 0.0)
+        };
+
+    if top_spacer > 0.0 {
+        list = list.child(div().w_full().h(px(top_spacer)).flex_none());
+    }
+
+    for (idx, entry) in entries.iter().enumerate().take(end_idx).skip(start_idx) {
         let target_page = entry.page;
         let clicked_entry = entry.clone();
         let is_current = target_page == current_page;
@@ -687,6 +900,7 @@ fn render_outline_body(
             div()
                 .id(SharedString::from(format!("reader-outline-{idx}")))
                 .flex()
+                .flex_none()
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -730,6 +944,10 @@ fn render_outline_body(
                         .child(format!("{}", target_page + 1)),
                 ),
         );
+    }
+
+    if bottom_spacer > 0.0 {
+        list = list.child(div().w_full().h(px(bottom_spacer)).flex_none());
     }
 
     list
@@ -808,11 +1026,7 @@ fn render_annotations_body(
                 .child("All"),
         );
 
-    let mut dots = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.));
+    let mut dots = div().flex().flex_row().items_center().gap(px(5.));
 
     for (idx, (_name, hex)) in ANNOTATION_FILTER_COLORS.iter().enumerate() {
         let dot_color = parse_hex_color(hex).unwrap_or(theme.amber);
@@ -956,475 +1170,563 @@ fn render_annotations_body(
     } else {
         let editing_id = view.editing_annotation_id.clone();
         let tagging_id = controls.tagging_annotation_id.clone();
-
-        for (idx, ann) in filtered {
-            let target_page = ann.page_index;
-            let ann_id = ann.id.clone();
-            let bar_color = parse_hex_color(&ann.color).unwrap_or(theme.amber);
-            let type_icon = match ann.annotation_type.as_str() {
-                "note" => "sticky-note",
-                "underline" => "underline",
-                "image" | "area" => "square",
-                "ink" => "pen-tool",
-                _ => "highlighter",
-            };
-            let quote = ann.text.clone().filter(|t| !t.trim().is_empty());
-            let comment = ann.comment.clone();
-            let is_editing = editing_id.as_deref() == Some(ann.id.as_str());
-            let is_tagging = tagging_id.as_deref() == Some(ann.id.as_str());
-
-            let on_delete = Rc::clone(&controls.on_delete_annotation);
-            let del_ann_id = ann_id.clone();
-            let del_hover_bg = with_alpha(theme.destructive, 0.14);
-
-            let mut content = div()
-                .flex()
-                .flex_1()
-                .flex_col()
-                .min_w_0()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(icon(type_icon, 12., bar_color))
-                                .child(
-                                    div()
-                                        .text_size(px(10.5 * theme.scale))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.muted_foreground)
-                                        .child(annotation_type_label(&ann.annotation_type)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .bg(theme.muted)
-                                        .text_size(px(10. * theme.scale))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("p. {}", target_page + 1)),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("reader-ann-del-{idx}")))
-                                        .flex()
-                                        .flex_none()
-                                        .size(px(20.))
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(del_hover_bg))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            (on_delete)(this, del_ann_id.clone(), cx);
-                                        }))
-                                        .child(icon(
-                                            "trash-2",
-                                            11.,
-                                            with_alpha(theme.muted_foreground, 0.80),
-                                        )),
-                                ),
-                        ),
-                );
-
-            if let Some(q) = quote {
-                content = content.child(
-                    div()
-                        .font_family(theme.font_title.clone())
-                        .text_size(px(11.5 * theme.scale))
-                        .line_height(px(15.5 * theme.scale))
-                        .text_color(theme.foreground)
-                        .child(format!("“{q}”")),
-                );
-            }
-
-            if is_editing {
-                let cancel_hover = theme.muted;
-                let save_hover = with_alpha(theme.primary, 0.90);
-                content = content.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .gap(px(5.))
-                        .pt(px(2.))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                        )
-                        .child(view.annot_comment_input.clone())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("reader-ann-cancel-{idx}")))
-                                        .flex()
-                                        .h(px(22.))
-                                        .items_center()
-                                        .px(px(7.))
-                                        .rounded(px(4.))
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(cancel_hover))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.cancel_editing_annotation(cx);
-                                        }))
-                                        .text_size(px(10.5 * theme.scale))
-                                        .text_color(theme.muted_foreground)
-                                        .child("Cancel"),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("reader-ann-save-{idx}")))
-                                        .flex()
-                                        .h(px(22.))
-                                        .items_center()
-                                        .px(px(8.))
-                                        .rounded(px(4.))
-                                        .bg(theme.primary)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(save_hover))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.save_editing_annotation_comment(cx);
-                                        }))
-                                        .text_size(px(10.5 * theme.scale))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.primary_foreground)
-                                        .gap(px(4.))
-                                        .child(icon("save", 11., theme.primary_foreground))
-                                        .child("Save"),
-                                ),
-                        ),
-                );
-            } else if !comment.trim().is_empty() {
-                content = content.child(
-                    div()
-                        .text_size(px(11.5 * theme.scale))
-                        .line_height(px(15.5 * theme.scale))
-                        .text_color(theme.secondary_foreground)
-                        .child(comment.clone()),
-                );
-            } else {
-                content = content.child(
-                    div()
-                        .text_size(px(10.5 * theme.scale))
-                        .italic()
-                        .text_color(with_alpha(theme.muted_foreground, 0.75))
-                        .child("Click to add comment…"),
-                );
-            }
-
-            // Annotation tags (`#tag` pills with remove action) + `+ Tag` toggle.
-            let mut tags_row = div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(4.))
-                .pt(px(2.))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                );
-
-            let rm_hover = with_alpha(theme.foreground, 0.12);
-            for (tag_idx, tag) in ann.tags.iter().enumerate() {
-                let on_rm = Rc::clone(&controls.on_remove_tag);
-                let rm_ann_id = ann_id.clone();
-                let rm_tag = tag.clone();
-
-                tags_row = tags_row.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .flex_row()
-                        .items_center()
-                        .h(px(18.))
-                        .pl(px(5.))
-                        .pr(px(3.))
-                        .gap(px(3.))
-                        .rounded_full()
-                        .bg(theme.muted)
-                        .border_1()
-                        .border_color(theme.border_soft)
-                        .child(
-                            div()
-                                .text_size(px(9.5 * theme.scale))
-                                .text_color(theme.secondary_foreground)
-                                .child(format!("#{tag}")),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "reader-ann-tag-rm-{idx}-{tag_idx}"
-                                )))
-                                .flex()
-                                .flex_none()
-                                .size(px(12.))
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(rm_hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    (on_rm)(this, rm_ann_id.clone(), rm_tag.clone(), cx);
-                                }))
-                                .child(icon("x", 8.5, theme.muted_foreground)),
-                        ),
-                );
-            }
-
-            let on_toggle_tag = Rc::clone(&controls.on_toggle_tag_editor);
-            let next_tag_target = if is_tagging {
-                None
-            } else {
-                Some(ann_id.clone())
-            };
-            let tag_toggle_hover = theme.muted;
-
-            tags_row = tags_row.child(
-                div()
-                    .id(SharedString::from(format!("reader-ann-tag-toggle-{idx}")))
-                    .flex()
-                    .flex_none()
-                    .flex_row()
-                    .items_center()
-                    .h(px(18.))
-                    .px(px(6.))
-                    .gap(px(2.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if is_tagging {
-                        theme.primary
-                    } else {
-                        theme.border
-                    })
-                    .bg(if is_tagging {
-                        theme.primary_soft
-                    } else {
-                        theme.background
-                    })
-                    .cursor_pointer()
-                    .when(!is_tagging, |d| d.hover(move |s| s.bg(tag_toggle_hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        (on_toggle_tag)(this, next_tag_target.clone(), window, cx);
-                    }))
-                    .text_size(px(9.5 * theme.scale))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if is_tagging {
-                        theme.primary
-                    } else {
-                        theme.muted_foreground
-                    })
-                    .child("+ Tag"),
+        let segments = if filtered.len() > SIDEBAR_VIRTUALIZE_THRESHOLD {
+            let pad_y = 8.0f32;
+            let gap_px = 8.0f32;
+            let row_stride = 60.0 + 52.0 * theme.scale;
+            let (scroll_y, viewport_h) = scroll_metrics(scroll_handle, pad_y);
+            let (start_idx, end_idx, _, _) = visible_fixed_window(
+                filtered.len(),
+                row_stride,
+                scroll_y,
+                viewport_h,
+                SIDEBAR_ESTIMATED_OVERSCAN_PX,
             );
+            let mut pinned = [0usize; 2];
+            let mut pinned_len = 0usize;
+            if let Some(pos) = editing_id
+                .as_deref()
+                .and_then(|id| filtered.iter().position(|(_, a)| a.id == id))
+            {
+                pinned[pinned_len] = pos;
+                pinned_len += 1;
+            }
+            if let Some(pos) = tagging_id
+                .as_deref()
+                .and_then(|id| filtered.iter().position(|(_, a)| a.id == id))
+            {
+                pinned[pinned_len] = pos;
+                pinned_len += 1;
+            }
+            build_window_segments(
+                filtered.len(),
+                start_idx,
+                end_idx,
+                &pinned[..pinned_len],
+                row_stride,
+                gap_px,
+            )
+        } else {
+            vec![WindowSegment::Range(0..filtered.len())]
+        };
 
-            content = content.child(tags_row);
+        for segment in segments {
+            match segment {
+                WindowSegment::Spacer(height) => {
+                    list = list.child(div().w_full().h(px(height)).flex_none());
+                }
+                WindowSegment::Range(range) => {
+                    for &(idx, ann) in filtered.iter().skip(range.start).take(range.len()) {
+                        let target_page = ann.page_index;
+                        let ann_id = ann.id.clone();
+                        let bar_color = parse_hex_color(&ann.color).unwrap_or(theme.amber);
+                        let type_icon = match ann.annotation_type.as_str() {
+                            "note" => "sticky-note",
+                            "underline" => "underline",
+                            "image" | "area" => "square",
+                            "ink" => "pen-tool",
+                            _ => "highlighter",
+                        };
+                        let quote = ann.text.clone().filter(|t| !t.trim().is_empty());
+                        let comment = ann.comment.clone();
+                        let is_editing = editing_id.as_deref() == Some(ann.id.as_str());
+                        let is_tagging = tagging_id.as_deref() == Some(ann.id.as_str());
 
-            if is_tagging {
-                let mut picker = div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .gap(px(5.))
-                    .p(px(6.))
-                    .mt(px(2.))
-                    .rounded(px(6.))
-                    .bg(theme.card)
-                    .border_1()
-                    .border_color(theme.border_soft)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                    );
+                        let on_delete = Rc::clone(&controls.on_delete_annotation);
+                        let del_ann_id = ann_id.clone();
+                        let del_hover_bg = with_alpha(theme.destructive, 0.14);
 
-                if let Some(tag_input) = &controls.tag_input {
-                    let input_handle = tag_input.clone();
-                    let on_add_custom = Rc::clone(&controls.on_add_tag);
-                    let custom_ann_id = ann_id.clone();
-                    let add_btn_hover = with_alpha(theme.primary, 0.90);
-
-                    picker = picker.child(
-                        div()
+                        let mut content = div()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .w_full()
+                            .flex_1()
+                            .flex_col()
+                            .min_w_0()
                             .gap(px(4.))
-                            .child(div().flex_1().min_w_0().child(tag_input.clone()))
                             .child(
                                 div()
-                                    .id(SharedString::from(format!(
-                                        "reader-ann-tag-add-btn-{idx}"
-                                    )))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(icon(type_icon, 12., bar_color))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5 * theme.scale))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(annotation_type_label(
+                                                        &ann.annotation_type,
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(theme.muted)
+                                                    .text_size(px(10. * theme.scale))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!("p. {}", target_page + 1)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "reader-ann-del-{idx}"
+                                                    )))
+                                                    .flex()
+                                                    .flex_none()
+                                                    .size(px(20.))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(4.))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(del_hover_bg))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|_, _, _, cx| {
+                                                            cx.stop_propagation()
+                                                        }),
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        (on_delete)(this, del_ann_id.clone(), cx);
+                                                    }))
+                                                    .child(icon(
+                                                        "trash-2",
+                                                        11.,
+                                                        with_alpha(theme.muted_foreground, 0.80),
+                                                    )),
+                                            ),
+                                    ),
+                            );
+
+                        if let Some(q) = quote {
+                            content = content.child(
+                                div()
+                                    .font_family(theme.font_title.clone())
+                                    .text_size(px(11.5 * theme.scale))
+                                    .line_height(px(15.5 * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child(format!("“{q}”")),
+                            );
+                        }
+
+                        if is_editing {
+                            let cancel_hover = theme.muted;
+                            let save_hover = with_alpha(theme.primary, 0.90);
+                            content = content.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .gap(px(5.))
+                                    .pt(px(2.))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                    )
+                                    .child(view.annot_comment_input.clone())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "reader-ann-cancel-{idx}"
+                                                    )))
+                                                    .flex()
+                                                    .h(px(22.))
+                                                    .items_center()
+                                                    .px(px(7.))
+                                                    .rounded(px(4.))
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(cancel_hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.cancel_editing_annotation(cx);
+                                                    }))
+                                                    .text_size(px(10.5 * theme.scale))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Cancel"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "reader-ann-save-{idx}"
+                                                    )))
+                                                    .flex()
+                                                    .h(px(22.))
+                                                    .items_center()
+                                                    .px(px(8.))
+                                                    .rounded(px(4.))
+                                                    .bg(theme.primary)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(save_hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.save_editing_annotation_comment(cx);
+                                                    }))
+                                                    .text_size(px(10.5 * theme.scale))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.primary_foreground)
+                                                    .gap(px(4.))
+                                                    .child(icon(
+                                                        "save",
+                                                        11.,
+                                                        theme.primary_foreground,
+                                                    ))
+                                                    .child("Save"),
+                                            ),
+                                    ),
+                            );
+                        } else if !comment.trim().is_empty() {
+                            content = content.child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .line_height(px(15.5 * theme.scale))
+                                    .text_color(theme.secondary_foreground)
+                                    .child(comment.clone()),
+                            );
+                        } else {
+                            content = content.child(
+                                div()
+                                    .text_size(px(10.5 * theme.scale))
+                                    .italic()
+                                    .text_color(with_alpha(theme.muted_foreground, 0.75))
+                                    .child("Click to add comment…"),
+                            );
+                        }
+
+                        // Annotation tags (`#tag` pills with remove action) + `+ Tag` toggle.
+                        let mut tags_row = div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.))
+                            .pt(px(2.))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                            );
+
+                        let rm_hover = with_alpha(theme.foreground, 0.12);
+                        for (tag_idx, tag) in ann.tags.iter().enumerate() {
+                            let on_rm = Rc::clone(&controls.on_remove_tag);
+                            let rm_ann_id = ann_id.clone();
+                            let rm_tag = tag.clone();
+
+                            tags_row = tags_row.child(
+                                div()
                                     .flex()
                                     .flex_none()
-                                    .h(px(22.))
+                                    .flex_row()
                                     .items_center()
-                                    .px(px(7.))
-                                    .rounded(px(4.))
-                                    .bg(theme.primary)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(add_btn_hover))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let raw = input_handle.read(cx).text().trim().to_owned();
-                                        let cleaned = raw.trim_start_matches('#').trim().to_owned();
-                                        if !cleaned.is_empty() {
-                                            input_handle.update(cx, |inp, cx| inp.set_text("", cx));
-                                            (on_add_custom)(
-                                                this,
-                                                custom_ann_id.clone(),
-                                                cleaned,
-                                                cx,
-                                            );
-                                        }
-                                    }))
-                                    .text_size(px(10. * theme.scale))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.primary_foreground)
-                                    .child("Add"),
-                            ),
-                    );
-                }
+                                    .h(px(18.))
+                                    .pl(px(5.))
+                                    .pr(px(3.))
+                                    .gap(px(3.))
+                                    .rounded_full()
+                                    .bg(theme.muted)
+                                    .border_1()
+                                    .border_color(theme.border_soft)
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5 * theme.scale))
+                                            .text_color(theme.secondary_foreground)
+                                            .child(format!("#{tag}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "reader-ann-tag-rm-{idx}-{tag_idx}"
+                                            )))
+                                            .flex()
+                                            .flex_none()
+                                            .size(px(12.))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rm_hover))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                (on_rm)(
+                                                    this,
+                                                    rm_ann_id.clone(),
+                                                    rm_tag.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(icon("x", 8.5, theme.muted_foreground)),
+                                    ),
+                            );
+                        }
 
-                let mut presets_row = div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(4.));
+                        let on_toggle_tag = Rc::clone(&controls.on_toggle_tag_editor);
+                        let next_tag_target = if is_tagging {
+                            None
+                        } else {
+                            Some(ann_id.clone())
+                        };
+                        let tag_toggle_hover = theme.muted;
 
-                let preset_hover = with_alpha(theme.primary, 0.14);
-                for (p_idx, preset) in PRESET_ANNOTATION_TAGS.iter().enumerate() {
-                    let has_preset = ann.tags.iter().any(|t| t.eq_ignore_ascii_case(preset));
-                    let on_add_p = Rc::clone(&controls.on_add_tag);
-                    let on_rm_p = Rc::clone(&controls.on_remove_tag);
-                    let p_ann_id = ann_id.clone();
-                    let p_val = (*preset).to_owned();
-
-                    presets_row = presets_row.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "reader-ann-tag-preset-{idx}-{p_idx}"
-                            )))
-                            .flex()
-                            .flex_none()
-                            .h(px(18.))
-                            .items_center()
-                            .px(px(6.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(if has_preset {
-                                theme.primary_line
-                            } else {
-                                theme.border
-                            })
-                            .bg(if has_preset {
-                                theme.primary_soft
-                            } else {
-                                theme.background
-                            })
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(preset_hover))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if has_preset {
-                                    (on_rm_p)(this, p_ann_id.clone(), p_val.clone(), cx);
+                        tags_row = tags_row.child(
+                            div()
+                                .id(SharedString::from(format!("reader-ann-tag-toggle-{idx}")))
+                                .flex()
+                                .flex_none()
+                                .flex_row()
+                                .items_center()
+                                .h(px(18.))
+                                .px(px(6.))
+                                .gap(px(2.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if is_tagging {
+                                    theme.primary
                                 } else {
-                                    (on_add_p)(this, p_ann_id.clone(), p_val.clone(), cx);
-                                }
-                            }))
-                            .text_size(px(9.5 * theme.scale))
-                            .font_weight(if has_preset {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if has_preset {
-                                theme.primary
-                            } else {
-                                theme.secondary_foreground
-                            })
-                            .child(format!("#{preset}")),
-                    );
-                }
-
-                picker = picker.child(presets_row);
-                content = content.child(picker);
-            }
-
-            let card_border = if is_editing {
-                theme.primary_line
-            } else {
-                theme.border_soft
-            };
-            let card_bg = if is_editing {
-                theme.primary_soft
-            } else {
-                theme.background
-            };
-
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("reader-ann-{idx}")))
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .min_w_0()
-                    .gap(px(8.))
-                    .p(px(8.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(card_border)
-                    .bg(card_bg)
-                    .cursor_pointer()
-                    .when(!is_editing, |d| d.hover(move |s| s.bg(hover_bg)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_annotation_in_sidebar(
-                            ann_id.clone(),
-                            target_page,
-                            comment.clone(),
-                            window,
-                            cx,
+                                    theme.border
+                                })
+                                .bg(if is_tagging {
+                                    theme.primary_soft
+                                } else {
+                                    theme.background
+                                })
+                                .cursor_pointer()
+                                .when(!is_tagging, |d| d.hover(move |s| s.bg(tag_toggle_hover)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    (on_toggle_tag)(this, next_tag_target.clone(), window, cx);
+                                }))
+                                .text_size(px(9.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_tagging {
+                                    theme.primary
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child("+ Tag"),
                         );
-                    }))
-                    .child(div().w(px(3.)).flex_none().rounded_full().bg(bar_color))
-                    .child(content),
-            );
+
+                        content = content.child(tags_row);
+
+                        if is_tagging {
+                            let mut picker = div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .gap(px(5.))
+                                .p(px(6.))
+                                .mt(px(2.))
+                                .rounded(px(6.))
+                                .bg(theme.card)
+                                .border_1()
+                                .border_color(theme.border_soft)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                );
+
+                            if let Some(tag_input) = &controls.tag_input {
+                                let input_handle = tag_input.clone();
+                                let on_add_custom = Rc::clone(&controls.on_add_tag);
+                                let custom_ann_id = ann_id.clone();
+                                let add_btn_hover = with_alpha(theme.primary, 0.90);
+
+                                picker = picker.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .w_full()
+                                        .gap(px(4.))
+                                        .child(div().flex_1().min_w_0().child(tag_input.clone()))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "reader-ann-tag-add-btn-{idx}"
+                                                )))
+                                                .flex()
+                                                .flex_none()
+                                                .h(px(22.))
+                                                .items_center()
+                                                .px(px(7.))
+                                                .rounded(px(4.))
+                                                .bg(theme.primary)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(add_btn_hover))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let raw = input_handle
+                                                        .read(cx)
+                                                        .text()
+                                                        .trim()
+                                                        .to_owned();
+                                                    let cleaned = raw
+                                                        .trim_start_matches('#')
+                                                        .trim()
+                                                        .to_owned();
+                                                    if !cleaned.is_empty() {
+                                                        input_handle.update(cx, |inp, cx| {
+                                                            inp.set_text("", cx)
+                                                        });
+                                                        (on_add_custom)(
+                                                            this,
+                                                            custom_ann_id.clone(),
+                                                            cleaned,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }))
+                                                .text_size(px(10. * theme.scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.primary_foreground)
+                                                .child("Add"),
+                                        ),
+                                );
+                            }
+
+                            let mut presets_row = div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.));
+
+                            let preset_hover = with_alpha(theme.primary, 0.14);
+                            for (p_idx, preset) in PRESET_ANNOTATION_TAGS.iter().enumerate() {
+                                let has_preset =
+                                    ann.tags.iter().any(|t| t.eq_ignore_ascii_case(preset));
+                                let on_add_p = Rc::clone(&controls.on_add_tag);
+                                let on_rm_p = Rc::clone(&controls.on_remove_tag);
+                                let p_ann_id = ann_id.clone();
+                                let p_val = (*preset).to_owned();
+
+                                presets_row = presets_row.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "reader-ann-tag-preset-{idx}-{p_idx}"
+                                        )))
+                                        .flex()
+                                        .flex_none()
+                                        .h(px(18.))
+                                        .items_center()
+                                        .px(px(6.))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(if has_preset {
+                                            theme.primary_line
+                                        } else {
+                                            theme.border
+                                        })
+                                        .bg(if has_preset {
+                                            theme.primary_soft
+                                        } else {
+                                            theme.background
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(preset_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if has_preset {
+                                                (on_rm_p)(
+                                                    this,
+                                                    p_ann_id.clone(),
+                                                    p_val.clone(),
+                                                    cx,
+                                                );
+                                            } else {
+                                                (on_add_p)(
+                                                    this,
+                                                    p_ann_id.clone(),
+                                                    p_val.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .text_size(px(9.5 * theme.scale))
+                                        .font_weight(if has_preset {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if has_preset {
+                                            theme.primary
+                                        } else {
+                                            theme.secondary_foreground
+                                        })
+                                        .child(format!("#{preset}")),
+                                );
+                            }
+
+                            picker = picker.child(presets_row);
+                            content = content.child(picker);
+                        }
+
+                        let card_border = if is_editing {
+                            theme.primary_line
+                        } else {
+                            theme.border_soft
+                        };
+                        let card_bg = if is_editing {
+                            theme.primary_soft
+                        } else {
+                            theme.background
+                        };
+
+                        list = list.child(
+                            div()
+                                .id(SharedString::from(format!("reader-ann-{idx}")))
+                                .flex()
+                                .flex_none()
+                                .flex_row()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(8.))
+                                .p(px(8.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(card_border)
+                                .bg(card_bg)
+                                .cursor_pointer()
+                                .when(!is_editing, |d| d.hover(move |s| s.bg(hover_bg)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_annotation_in_sidebar(
+                                        ann_id.clone(),
+                                        target_page,
+                                        comment.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(div().w(px(3.)).flex_none().rounded_full().bg(bar_color))
+                                .child(content),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1595,13 +1897,47 @@ fn render_find_results_body(
             theme,
         ));
     } else {
-        for (idx, m) in view.find_matches.iter().enumerate() {
+        let (start_idx, end_idx, top_spacer, bottom_spacer) =
+            if match_count > SIDEBAR_VIRTUALIZE_THRESHOLD {
+                let pad_y = 6.0f32;
+                let gap_px = 4.0f32;
+                let row_stride = 18.0 + 45.0 * theme.scale;
+                let (scroll_y, viewport_h) = scroll_metrics(scroll_handle, pad_y);
+                let (s, e, raw_top, raw_bottom) = visible_fixed_window(
+                    match_count,
+                    row_stride,
+                    scroll_y,
+                    viewport_h,
+                    SIDEBAR_ESTIMATED_OVERSCAN_PX,
+                );
+                (
+                    s,
+                    e,
+                    gap_adjusted_spacer(raw_top, gap_px),
+                    gap_adjusted_spacer(raw_bottom, gap_px),
+                )
+            } else {
+                (0, match_count, 0.0, 0.0)
+            };
+
+        if top_spacer > 0.0 {
+            list = list.child(div().w_full().h(px(top_spacer)).flex_none());
+        }
+
+        for (idx, m) in view
+            .find_matches
+            .iter()
+            .enumerate()
+            .take(end_idx)
+            .skip(start_idx)
+        {
             let is_active = idx == view.active_match_idx;
             let page = m.page;
             list = list.child(
                 div()
                     .id(SharedString::from(format!("reader-find-hit-{idx}")))
                     .flex()
+                    .flex_none()
                     .flex_col()
                     .w_full()
                     .min_w_0()
@@ -1643,6 +1979,10 @@ fn render_find_results_body(
                             .child(m.snippet.clone()),
                     ),
             );
+        }
+
+        if bottom_spacer > 0.0 {
+            list = list.child(div().w_full().h(px(bottom_spacer)).flex_none());
         }
     }
 
@@ -1686,5 +2026,178 @@ fn annotation_type_label(ty: &str) -> &'static str {
         "image" | "area" => "Area",
         "ink" => "Drawing",
         _ => "Annotation",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        SIDEBAR_FALLBACK_VIEWPORT_H, WindowSegment, build_window_segments, gap_adjusted_spacer,
+        visible_fixed_window,
+    };
+
+    #[test]
+    fn visible_fixed_window_handles_empty_list() {
+        let (start, end, top, bottom) = visible_fixed_window(0, 200.0, 0.0, 800.0, 400.0);
+        assert_eq!((start, end), (0, 0));
+        assert_eq!(top, 0.0);
+        assert_eq!(bottom, 0.0);
+    }
+
+    #[test]
+    fn visible_fixed_window_mounts_all_when_fewer_than_viewport() {
+        let (start, end, top, bottom) = visible_fixed_window(4, 150.0, 0.0, 800.0, 400.0);
+        assert_eq!((start, end), (0, 4));
+        assert_eq!(top, 0.0);
+        assert_eq!(bottom, 0.0);
+    }
+
+    #[test]
+    fn visible_fixed_window_slices_middle_with_exact_spacers() {
+        let total = 100usize;
+        let stride = 200.0f32;
+        let (start, end, top, bottom) = visible_fixed_window(total, stride, 5000.0, 800.0, 400.0);
+        // win_top = 4600 -> floor(23) = 23; win_bot = 6200 -> ceil(31) = 31
+        assert_eq!((start, end), (23, 31));
+        assert_eq!(top, 4600.0);
+        assert_eq!(bottom, 13800.0);
+        let mounted_h = (end - start) as f32 * stride;
+        assert_eq!(top + mounted_h + bottom, total as f32 * stride);
+    }
+
+    #[test]
+    fn visible_fixed_window_handles_scrolled_to_bottom() {
+        let total = 100usize;
+        let stride = 200.0f32;
+        let viewport_h = 800.0f32;
+        let bottom_scroll = total as f32 * stride - viewport_h;
+        let (start, end, top, bottom) =
+            visible_fixed_window(total, stride, bottom_scroll, viewport_h, 400.0);
+        assert_eq!(end, total);
+        assert_eq!(start, 94);
+        assert_eq!(bottom, 0.0);
+        assert_eq!(top, 94.0 * stride);
+        let mounted_h = (end - start) as f32 * stride;
+        assert_eq!(top + mounted_h + bottom, total as f32 * stride);
+    }
+
+    #[test]
+    fn visible_fixed_window_clamps_scroll_past_end() {
+        let total = 50usize;
+        let stride = 120.0f32;
+        let (start, end, top, bottom) = visible_fixed_window(total, stride, 99_999.0, 600.0, 400.0);
+        assert_eq!(end, total);
+        assert!(start < end, "must still mount bottom-most rows");
+        assert_eq!(bottom, 0.0);
+        let mounted_h = (end - start) as f32 * stride;
+        assert_eq!(top + mounted_h + bottom, total as f32 * stride);
+    }
+
+    #[test]
+    fn visible_fixed_window_uses_fallback_for_zero_or_unmeasured_viewport() {
+        let total = 100usize;
+        let stride = 100.0f32;
+        let (s0, e0, t0, b0) = visible_fixed_window(total, stride, 0.0, 0.0, 400.0);
+        let (sf, ef, tf, bf) =
+            visible_fixed_window(total, stride, 0.0, SIDEBAR_FALLBACK_VIEWPORT_H, 400.0);
+        assert_eq!((s0, e0, t0, b0), (sf, ef, tf, bf));
+        assert_eq!(s0, 0);
+        assert_eq!(e0, 12);
+        // Negative / NaN viewport height also fall back safely.
+        assert_eq!(
+            visible_fixed_window(total, stride, 0.0, -50.0, 400.0),
+            (sf, ef, tf, bf)
+        );
+        assert_eq!(
+            visible_fixed_window(total, stride, 0.0, f32::NAN, 400.0),
+            (sf, ef, tf, bf)
+        );
+    }
+
+    #[test]
+    fn visible_fixed_window_preserves_total_height_invariant() {
+        for &total in &[1usize, 5, 25, 100, 512] {
+            for &stride in &[28.0f32, 63.0, 112.0, 201.5] {
+                for &viewport_h in &[0.0f32, 320.0, 800.0, 1440.0] {
+                    for &scroll_y in &[-50.0f32, 0.0, 250.0, 2_500.0, 50_000.0, f32::NAN] {
+                        let (start, end, top, bottom) =
+                            visible_fixed_window(total, stride, scroll_y, viewport_h, 400.0);
+                        assert!(start < end);
+                        assert!(end <= total);
+                        assert!(top >= 0.0 && bottom >= 0.0);
+                        let mounted_h = (end - start) as f32 * stride;
+                        let sum = top + mounted_h + bottom;
+                        let expected = total as f32 * stride;
+                        assert!(
+                            (sum - expected).abs() < 1e-2,
+                            "height drift for total={total}, stride={stride}, vp={viewport_h}, scroll={scroll_y}: {sum} != {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn build_window_segments_pins_items_and_preserves_flex_gap_height() {
+        let total = 100usize;
+        let item_h = 90.0f32;
+        let gap = 10.0f32;
+        let stride = item_h + gap;
+        let expected_flex_h = total as f32 * item_h + (total - 1) as f32 * gap;
+
+        for pinned in [
+            vec![],
+            vec![5],
+            vec![19],
+            vec![25],
+            vec![35],
+            vec![80],
+            vec![5, 5, 80, 999],
+        ] {
+            let segments = build_window_segments(total, 20, 35, &pinned, stride, gap);
+            let mut child_count = 0usize;
+            let mut height_sum = 0.0f32;
+            let mut mounted = Vec::new();
+            for seg in &segments {
+                match seg {
+                    WindowSegment::Spacer(h) => {
+                        assert!(*h > 0.0);
+                        child_count += 1;
+                        height_sum += *h;
+                    }
+                    WindowSegment::Range(r) => {
+                        for idx in r.clone() {
+                            mounted.push(idx);
+                            child_count += 1;
+                            height_sum += item_h;
+                        }
+                    }
+                }
+            }
+            let flex_total = height_sum + child_count.saturating_sub(1) as f32 * gap;
+            assert!(
+                (flex_total - expected_flex_h).abs() < 1e-2,
+                "flex total drift for pinned={pinned:?}: {flex_total} != {expected_flex_h}"
+            );
+            // Strictly increasing without duplicates.
+            for pair in mounted.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "mounted indices must stay strictly sorted"
+                );
+            }
+            for idx in 20..35 {
+                assert!(mounted.contains(&idx));
+            }
+            for &p in &pinned {
+                if p < total {
+                    assert!(mounted.contains(&p));
+                }
+            }
+        }
+
+        assert_eq!(gap_adjusted_spacer(0.0, 10.0), 0.0);
+        assert_eq!(gap_adjusted_spacer(100.0, 10.0), 90.0);
     }
 }

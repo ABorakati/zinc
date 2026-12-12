@@ -6,6 +6,8 @@ pub mod controls;
 pub mod ink_and_area;
 pub mod pdf_engine;
 mod reader_view;
+pub mod reading_selection;
+pub mod reading_slice;
 pub mod reading_view;
 pub mod references_engine;
 pub mod right_panel;

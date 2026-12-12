@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use gpui::{
     App, Div, Entity, FontWeight, Hsla, InteractiveElement, ObjectFit, ParentElement, RenderImage,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window,
+    div, img, px,
 };
 use serde_json::Value;
 use zn_db::db::items::ItemDetail;
@@ -21,6 +22,10 @@ use crate::references_engine::{
     CitedByEntry, ExtractedFigure, ExtractedReference, ReaderDocumentAnalysis,
 };
 use crate::session_and_ops::PageOpsSummary;
+use crate::sidebar::{
+    SIDEBAR_ESTIMATED_OVERSCAN_PX, SIDEBAR_VIRTUALIZE_THRESHOLD, WindowSegment,
+    build_window_segments, gap_adjusted_spacer, scroll_metrics, visible_fixed_window,
+};
 
 const PANEL_WIDTH: f32 = 320.0;
 
@@ -107,9 +112,9 @@ pub fn render_right_panel(
     let tab_bar = render_tab_bar(&props, theme, on_action.clone());
 
     let body = match props.active_tab {
-        RightPanelTab::References => render_references_tab(&props, theme, on_action),
-        RightPanelTab::CitedBy => render_cited_by_tab(&props, theme, on_action),
-        RightPanelTab::Figures => render_figures_tab(&props, theme, on_action),
+        RightPanelTab::References => render_references_tab(&props, theme, None, on_action),
+        RightPanelTab::CitedBy => render_cited_by_tab(&props, theme, None, on_action),
+        RightPanelTab::Figures => render_figures_tab(&props, theme, None, on_action),
         RightPanelTab::Info => render_info_tab(&props, theme, on_action),
     };
 
@@ -284,6 +289,7 @@ fn format_ref_meta(authors: &[String], year: Option<&str>, venue: Option<&str>) 
 pub(crate) fn render_references_tab(
     props: &RightPanelProps<'_>,
     theme: &ThemeTokens,
+    scroll_handle: Option<&ScrollHandle>,
     on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let all = &props.analysis.references;
@@ -438,6 +444,8 @@ pub(crate) fn render_references_tab(
                 ),
         );
 
+    let pad_y = 8.0f32;
+    let gap_px = 7.0f32;
     let mut list = div()
         .id("rp-refs-scroll")
         .flex()
@@ -446,8 +454,11 @@ pub(crate) fn render_references_tab(
         .min_h_0()
         .w_full()
         .overflow_y_scroll()
-        .p(px(8.))
-        .gap(px(7.));
+        .p(px(pad_y))
+        .gap(px(gap_px));
+    if let Some(handle) = scroll_handle {
+        list = list.track_scroll(handle);
+    }
 
     if visible.is_empty() {
         let msg = if all.is_empty() {
@@ -457,9 +468,54 @@ pub(crate) fn render_references_tab(
         };
         list = list.child(empty_panel_state("book-open", msg, theme));
     } else {
-        for r in visible {
-            let expanded = props.expanded_ref_index == Some(r.index);
-            list = list.child(render_reference_card(r, expanded, theme, on_action.clone()));
+        let segments = match scroll_handle {
+            Some(handle) if visible.len() > SIDEBAR_VIRTUALIZE_THRESHOLD => {
+                let row_stride = 55.0 + 47.0 * theme.scale;
+                let (scroll_y, viewport_h) = scroll_metrics(handle, pad_y);
+                let (start_idx, end_idx, _, _) = visible_fixed_window(
+                    visible.len(),
+                    row_stride,
+                    scroll_y,
+                    viewport_h,
+                    SIDEBAR_ESTIMATED_OVERSCAN_PX,
+                );
+                let mut pinned = [0usize; 1];
+                let pinned_len = props
+                    .expanded_ref_index
+                    .and_then(|exp| visible.iter().position(|r| r.index == exp))
+                    .map_or(0, |pos| {
+                        pinned[0] = pos;
+                        1
+                    });
+                build_window_segments(
+                    visible.len(),
+                    start_idx,
+                    end_idx,
+                    &pinned[..pinned_len],
+                    row_stride,
+                    gap_px,
+                )
+            }
+            _ => vec![WindowSegment::Range(0..visible.len())],
+        };
+
+        for segment in segments {
+            match segment {
+                WindowSegment::Spacer(height) => {
+                    list = list.child(div().w_full().h(px(height)).flex_none());
+                }
+                WindowSegment::Range(range) => {
+                    for &r in visible.iter().skip(range.start).take(range.len()) {
+                        let expanded = props.expanded_ref_index == Some(r.index);
+                        list = list.child(render_reference_card(
+                            r,
+                            expanded,
+                            theme,
+                            on_action.clone(),
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -601,7 +657,11 @@ fn render_reference_card(
             Some(theme.input),
             theme,
             move |_ev, window, cx| {
-                cb_open(RightPanelAction::OpenLibraryItem(key_owned.clone()), window, cx);
+                cb_open(
+                    RightPanelAction::OpenLibraryItem(key_owned.clone()),
+                    window,
+                    cx,
+                );
             },
         ));
     } else {
@@ -771,11 +831,7 @@ fn render_reference_card(
                 Some(theme.primary_line),
                 theme,
                 move |_ev, window, cx| {
-                    cb_url(
-                        RightPanelAction::OpenExternalUrl(url.clone()),
-                        window,
-                        cx,
-                    );
+                    cb_url(RightPanelAction::OpenExternalUrl(url.clone()), window, cx);
                 },
             ));
         }
@@ -794,6 +850,7 @@ fn render_reference_card(
 pub(crate) fn render_cited_by_tab(
     props: &RightPanelProps<'_>,
     theme: &ThemeTokens,
+    scroll_handle: Option<&ScrollHandle>,
     on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let entries = &props.analysis.cited_by;
@@ -830,6 +887,8 @@ pub(crate) fn render_cited_by_tab(
             },
         ));
 
+    let pad_y = 8.0f32;
+    let gap_px = 8.0f32;
     let mut list = div()
         .id("rp-citedby-scroll")
         .flex()
@@ -838,8 +897,11 @@ pub(crate) fn render_cited_by_tab(
         .min_h_0()
         .w_full()
         .overflow_y_scroll()
-        .p(px(8.))
-        .gap(px(8.));
+        .p(px(pad_y))
+        .gap(px(gap_px));
+    if let Some(handle) = scroll_handle {
+        list = list.track_scroll(handle);
+    }
 
     if entries.is_empty() {
         list = list.child(empty_panel_state(
@@ -848,8 +910,35 @@ pub(crate) fn render_cited_by_tab(
             theme,
         ));
     } else {
-        for (idx, entry) in entries.iter().enumerate() {
+        let (start_idx, end_idx, top_spacer, bottom_spacer) = match scroll_handle {
+            Some(handle) if entries.len() > SIDEBAR_VIRTUALIZE_THRESHOLD => {
+                let row_stride = 64.0 + 47.0 * theme.scale;
+                let (scroll_y, viewport_h) = scroll_metrics(handle, pad_y);
+                let (s, e, raw_top, raw_bottom) = visible_fixed_window(
+                    entries.len(),
+                    row_stride,
+                    scroll_y,
+                    viewport_h,
+                    SIDEBAR_ESTIMATED_OVERSCAN_PX,
+                );
+                (
+                    s,
+                    e,
+                    gap_adjusted_spacer(raw_top, gap_px),
+                    gap_adjusted_spacer(raw_bottom, gap_px),
+                )
+            }
+            _ => (0, entries.len(), 0.0, 0.0),
+        };
+
+        if top_spacer > 0.0 {
+            list = list.child(div().w_full().h(px(top_spacer)).flex_none());
+        }
+        for (idx, entry) in entries.iter().enumerate().take(end_idx).skip(start_idx) {
             list = list.child(render_cited_by_card(idx, entry, theme, on_action.clone()));
+        }
+        if bottom_spacer > 0.0 {
+            list = list.child(div().w_full().h(px(bottom_spacer)).flex_none());
         }
     }
 
@@ -869,7 +958,11 @@ fn render_cited_by_card(
     theme: &ThemeTokens,
     on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
-    let meta = format_ref_meta(&entry.authors, entry.year.as_deref(), entry.venue.as_deref());
+    let meta = format_ref_meta(
+        &entry.authors,
+        entry.year.as_deref(),
+        entry.venue.as_deref(),
+    );
 
     let mut footer = div()
         .flex()
@@ -917,11 +1010,7 @@ fn render_cited_by_card(
             None,
             theme,
             move |_ev, window, cx| {
-                cb_url(
-                    RightPanelAction::OpenExternalUrl(url.clone()),
-                    window,
-                    cx,
-                );
+                cb_url(RightPanelAction::OpenExternalUrl(url.clone()), window, cx);
             },
         ));
     }
@@ -940,7 +1029,11 @@ fn render_cited_by_card(
             None,
             theme,
             move |_ev, window, cx| {
-                cb_open(RightPanelAction::OpenLibraryItem(key_owned.clone()), window, cx);
+                cb_open(
+                    RightPanelAction::OpenLibraryItem(key_owned.clone()),
+                    window,
+                    cx,
+                );
             },
         ));
     } else {
@@ -1001,6 +1094,7 @@ fn render_cited_by_card(
 pub(crate) fn render_figures_tab(
     props: &RightPanelProps<'_>,
     theme: &ThemeTokens,
+    scroll_handle: Option<&ScrollHandle>,
     on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let figures = &props.analysis.figures;
@@ -1026,6 +1120,8 @@ pub(crate) fn render_figures_tab(
                 .child(format!("{fig_count} figures · {tbl_count} tables")),
         );
 
+    let pad_y = 8.0f32;
+    let gap_px = 8.0f32;
     let mut list = div()
         .id("rp-figures-scroll")
         .flex()
@@ -1034,8 +1130,11 @@ pub(crate) fn render_figures_tab(
         .min_h_0()
         .w_full()
         .overflow_y_scroll()
-        .p(px(8.))
-        .gap(px(8.));
+        .p(px(pad_y))
+        .gap(px(gap_px));
+    if let Some(handle) = scroll_handle {
+        list = list.track_scroll(handle);
+    }
 
     if figures.is_empty() {
         list = list.child(empty_panel_state(
@@ -1044,9 +1143,47 @@ pub(crate) fn render_figures_tab(
             theme,
         ));
     } else {
-        for (idx, fig) in figures.iter().enumerate() {
+        let (start_idx, end_idx, top_spacer, bottom_spacer) = match scroll_handle {
+            Some(handle) if figures.len() > SIDEBAR_VIRTUALIZE_THRESHOLD => {
+                let thumb_count = figures
+                    .iter()
+                    .filter(|f| props.figure_thumbs.contains_key(&f.id))
+                    .count();
+                let thumb_ratio = thumb_count as f32 / figures.len() as f32;
+                let row_stride = 58.0 + 36.0 * theme.scale + thumb_ratio * 143.0;
+                let (scroll_y, viewport_h) = scroll_metrics(handle, pad_y);
+                let (s, e, raw_top, raw_bottom) = visible_fixed_window(
+                    figures.len(),
+                    row_stride,
+                    scroll_y,
+                    viewport_h,
+                    SIDEBAR_ESTIMATED_OVERSCAN_PX,
+                );
+                (
+                    s,
+                    e,
+                    gap_adjusted_spacer(raw_top, gap_px),
+                    gap_adjusted_spacer(raw_bottom, gap_px),
+                )
+            }
+            _ => (0, figures.len(), 0.0, 0.0),
+        };
+
+        if top_spacer > 0.0 {
+            list = list.child(div().w_full().h(px(top_spacer)).flex_none());
+        }
+        for (idx, fig) in figures.iter().enumerate().take(end_idx).skip(start_idx) {
             let thumb = props.figure_thumbs.get(&fig.id).cloned();
-            list = list.child(render_figure_card(idx, fig, thumb, theme, on_action.clone()));
+            list = list.child(render_figure_card(
+                idx,
+                fig,
+                thumb,
+                theme,
+                on_action.clone(),
+            ));
+        }
+        if bottom_spacer > 0.0 {
+            list = list.child(div().w_full().h(px(bottom_spacer)).flex_none());
         }
     }
 
@@ -1187,8 +1324,16 @@ fn detail_authors(detail: &ItemDetail) -> Vec<String> {
                     return Some(t.to_owned());
                 }
             }
-            let first = c.get("firstName").and_then(Value::as_str).unwrap_or("").trim();
-            let last = c.get("lastName").and_then(Value::as_str).unwrap_or("").trim();
+            let first = c
+                .get("firstName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let last = c
+                .get("lastName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             match (first.is_empty(), last.is_empty()) {
                 (false, false) => Some(format!("{first} {last}")),
                 (false, true) => Some(first.to_owned()),
@@ -1278,11 +1423,7 @@ pub(crate) fn render_info_tab(
     let item_type = detail_str(detail, "itemType");
     let title = {
         let t = detail_str(detail, "title");
-        if t.is_empty() {
-            props.item_title
-        } else {
-            t
-        }
+        if t.is_empty() { props.item_title } else { t }
     };
     let authors = detail_authors(detail);
     let venue = detail_venue(detail);
