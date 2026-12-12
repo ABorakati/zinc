@@ -6,6 +6,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Fixed
+- **Restart to Update on macOS:** a Zinc.app installed from the `.pkg` now asks for an administrator password once and updates, instead of starting the old version again with no message.
+- **Reopening Zinc from the Dock on macOS:** after the red close button, clicking Zinc's Dock icon brings the library window back as you left it. On Windows and Linux, closing the window still quits Zinc. With **Background daemon** (or **System tray** without a tray icon), closing on macOS now quits Zinc after the handoff, as on Windows and Linux.
+
 ## [0.4.11] - 2026-12-11
 
 ### Changed

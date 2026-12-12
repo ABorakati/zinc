@@ -44,7 +44,7 @@ Open **Settings** (**Ctrl+,**) > **Integrations** to see live port status and co
 
 By default, closing Zinc stops its local ports. Under **Settings > Integrations > When Zinc closes**, you can keep your Zotero plugins working even with the main window closed:
 
-- **Quit completely** (default): Closes Zinc and frees ports 23119 and 23116 immediately.
+- **Quit completely** (default): Closes Zinc and frees ports 23119 and 23116 immediately. On macOS the red close button only closes the window and Zinc stays in the Dock, as Mac apps do: click its Dock icon to bring the library back, and choose **Quit Zinc** (`Cmd+Q`) to stop Zinc and free the ports.
 - **Background daemon**: Closes the desktop window and keeps a lightweight headless service running in the background. Browser saves, Local API reads, Better BibTeX exports and word-processor refreshes keep working without a window on screen. If LibreOffice or WordCraft asks for a citation picker or Document Preferences dialog, Zinc opens only a compact floating picker window—leaving the main library closed—and exits the picker cleanly once your citation is inserted while the background daemon stays running. Reopening Zinc takes the ports back from the daemon cleanly (waiting for any in-progress citation update to finish first).
 - **System tray**: Keeps Zinc tucked in your taskbar tray (Windows), menu bar (macOS) or desktop panel tray (Linux GNOME, KDE and COSMIC) for instant reopening and interactive citation dialogs. Triggering a citation opens only the standalone floating picker window while the main library stays minimized in the tray. Hovering the tray icon shows which ports are active; its menu offers **Open Zinc**, **Integrations Settings…** and **Quit Zinc**.
 
