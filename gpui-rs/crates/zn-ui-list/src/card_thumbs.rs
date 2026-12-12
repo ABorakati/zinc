@@ -1253,6 +1253,7 @@ fn load_or_fetch_favicon(host: &str) -> Option<Arc<RenderImage>> {
         format!("https://{host}/apple-touch-icon.png"),
         format!("https://{host}/favicon.png"),
         format!("https://{host}/favicon.ico"),
+        format!("https://www.google.com/s2/favicons?domain={host}&sz=64"),
     ];
 
     for url in candidates {

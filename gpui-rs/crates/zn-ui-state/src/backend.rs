@@ -3782,7 +3782,7 @@ impl AppState {
     fn restore_card_defaults(&mut self) {
         self.card_density = CardDensity::Comfortable;
         self.card_tile_mode = CardTileMode::default();
-        self.card_fetch_site_icons = false;
+        self.card_fetch_site_icons = true;
         self.show_card_tags = true;
         self.show_card_star = true;
         self.show_card_icons = true;
@@ -7213,7 +7213,7 @@ mod tests {
         });
         let prefs: PersistedPrefs = serde_json::from_value(legacy).unwrap();
         assert_eq!(prefs.card_tile_mode, CardTileMode::PdfOrSite);
-        assert!(!prefs.card_fetch_site_icons);
+        assert!(prefs.card_fetch_site_icons);
         assert!(prefs.show_card_action_primary);
         assert!(prefs.show_card_action_webpage);
         assert!(prefs.show_card_action_cite);
@@ -7269,7 +7269,7 @@ mod tests {
         let mut st = AppState::open(None, true).expect("demo state");
         st.card_density = CardDensity::Compact;
         st.card_tile_mode = CardTileMode::Off;
-        st.card_fetch_site_icons = true;
+        st.card_fetch_site_icons = false;
         st.show_card_abstract = true;
         st.show_card_tags = false;
         st.show_list_checkboxes = false;
@@ -7287,7 +7287,7 @@ mod tests {
         let custom = st.card_view_config();
         assert_eq!(custom.density, CardDensity::Compact);
         assert_eq!(custom.tile, CardTileMode::Off);
-        assert!(custom.fetch_site_icons && custom.show_abstract);
+        assert!(!custom.fetch_site_icons && custom.show_abstract);
         assert!(!custom.show_tags && !custom.show_checkbox && !custom.show_star);
         assert!(custom.show_doi && custom.show_citekey && !custom.show_venue);
         assert!(!custom.show_icons && !custom.show_actions && !custom.show_unread);
@@ -7298,7 +7298,7 @@ mod tests {
         let reset = st.card_view_config();
         assert_eq!(reset.density, CardDensity::Comfortable);
         assert_eq!(reset.tile, CardTileMode::PdfOrSite);
-        assert!(!reset.fetch_site_icons && !reset.show_abstract);
+        assert!(reset.fetch_site_icons && !reset.show_abstract);
         assert!(reset.show_tags && reset.show_checkbox && reset.show_star);
         assert!(!reset.show_doi && !reset.show_citekey && reset.show_venue);
         assert!(reset.show_icons && reset.show_actions && reset.show_unread);

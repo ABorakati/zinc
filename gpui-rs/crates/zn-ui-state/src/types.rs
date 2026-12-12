@@ -919,7 +919,7 @@ pub struct PersistedPrefs {
     pub card_density: CardDensity,
     #[serde(default)]
     pub card_tile_mode: CardTileMode,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub card_fetch_site_icons: bool,
     pub show_unread_dots: bool,
     #[serde(default = "default_true")]
@@ -1061,7 +1061,7 @@ impl Default for PersistedPrefs {
             cite_style: "apa".into(),
             card_density: CardDensity::Comfortable,
             card_tile_mode: CardTileMode::default(),
-            card_fetch_site_icons: false,
+            card_fetch_site_icons: true,
             show_unread_dots: true,
             show_card_tags: true,
             show_card_star: true,
