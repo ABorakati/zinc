@@ -1615,7 +1615,18 @@ fn has_complete_html_metadata(item: &Map<String, Value>) -> bool {
         .get("date")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
-    has_title && has_creators && (has_venue || has_date)
+    if !(has_title && has_creators && (has_venue || has_date)) {
+        return false;
+    }
+    if item_type == "journalArticle" {
+        // Journal pages that omit volume/issue/pages still benefit from Crossref enrichment.
+        return ["volume", "issue", "pages"].iter().any(|k| {
+            item.get(*k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        });
+    }
+    true
 }
 
 pub fn extract_and_enrich_html(

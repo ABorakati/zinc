@@ -690,7 +690,8 @@ export class ZincTransport {
 		};
 	}
 
-	async listCollections(settings: ExtensionSettings): Promise<CollectionsResult> {
+	async listCollections(settings: ExtensionSettings, _retried = false): Promise<CollectionsResult> {
+		const hadDesktopCache = Boolean(this.desktopProbeCache?.ok);
 		const resolved = await this.resolveBackend(settings);
 		if (!resolved.backend) {
 			return {
@@ -717,6 +718,15 @@ export class ZincTransport {
 				collections: normalizeCollections(res.data),
 			};
 		} catch (err) {
+			if (
+				!_retried &&
+				hadDesktopCache &&
+				backend.mode === "desktop" &&
+				settings.mode === "auto"
+			) {
+				this.desktopProbeCache = null;
+				return this.listCollections(settings, true);
+			}
 			return {
 				mode: backend.mode,
 				desktopVersion: backend.desktopVersion,
@@ -730,7 +740,9 @@ export class ZincTransport {
 		settings: ExtensionSettings,
 		page: CapturedPage,
 		options: SaveOptions = {},
+		_retried = false,
 	): Promise<SaveResult> {
+		const hadDesktopCache = Boolean(this.desktopProbeCache?.ok);
 		const resolved = await this.resolveBackend(settings);
 		if (!resolved.backend) {
 			return {
@@ -805,6 +817,15 @@ export class ZincTransport {
 
 			return withPdfOutcome(parsed, Boolean(pdfUrl), PDF_NOT_REPORTED_ERROR);
 		} catch (err) {
+			if (
+				!_retried &&
+				hadDesktopCache &&
+				backend.mode === "desktop" &&
+				settings.mode === "auto"
+			) {
+				this.desktopProbeCache = null;
+				return this.savePage(settings, page, options, true);
+			}
 			return {
 				ok: false,
 				mode: backend.mode,
@@ -817,12 +838,14 @@ export class ZincTransport {
 		settings: ExtensionSettings,
 		identifier: string,
 		options: SaveOptions = {},
+		_retried = false,
 	): Promise<SaveResult> {
 		const trimmed = identifier.trim();
 		if (!trimmed) {
 			return { ok: false, error: "Enter a DOI, PMID, arXiv ID, or ISBN." };
 		}
 
+		const hadDesktopCache = Boolean(this.desktopProbeCache?.ok);
 		const resolved = await this.resolveBackend(settings);
 		if (!resolved.backend) {
 			return {
@@ -893,6 +916,15 @@ export class ZincTransport {
 
 			return parsed;
 		} catch (err) {
+			if (
+				!_retried &&
+				hadDesktopCache &&
+				backend.mode === "desktop" &&
+				settings.mode === "auto"
+			) {
+				this.desktopProbeCache = null;
+				return this.saveIdentifier(settings, identifier, options, true);
+			}
 			return {
 				ok: false,
 				mode: backend.mode,
@@ -905,6 +937,7 @@ export class ZincTransport {
 	async lookupExistingItem(
 		settings: ExtensionSettings,
 		query: ExistingItemQuery,
+		_retried = false,
 	): Promise<ExistingItemMatch | null> {
 		const params = new URLSearchParams();
 		for (const [name, value] of Object.entries(query)) {
@@ -912,9 +945,12 @@ export class ZincTransport {
 		}
 		if (params.size === 0) return null;
 
+		const hadDesktopCache = Boolean(this.desktopProbeCache?.ok);
+		let backendMode: BackendMode | undefined;
 		try {
 			const resolved = await this.resolveBackend(settings);
 			if (!resolved.backend) return null;
+			backendMode = resolved.backend.mode;
 			const lookupPath = `/api/items/lookup?${params.toString()}`;
 			let res = await resolved.backend.callApi("GET", lookupPath);
 			if (res.status === 404 && resolved.backend.mode === "desktop" && settings.mode === "auto") {
@@ -926,6 +962,10 @@ export class ZincTransport {
 			if (res.status < 200 || res.status >= 300) return null;
 			return normalizeExistingItem(res.data);
 		} catch {
+			if (!_retried && hadDesktopCache && backendMode === "desktop" && settings.mode === "auto") {
+				this.desktopProbeCache = null;
+				return this.lookupExistingItem(settings, query, true);
+			}
 			return null;
 		}
 	}
@@ -935,7 +975,9 @@ export class ZincTransport {
 		settings: ExtensionSettings,
 		parentKey: string,
 		pdf: { filename: string; dataBase64: string },
+		_retried = false,
 	): Promise<AttachPdfBytesResult> {
+		const hadDesktopCache = Boolean(this.desktopProbeCache?.ok);
 		const resolved = await this.resolveBackend(settings);
 		if (!resolved.backend) {
 			return {
@@ -970,6 +1012,15 @@ export class ZincTransport {
 			}
 			return { ok: true, attachmentKey, mode: backend.mode };
 		} catch (err) {
+			if (
+				!_retried &&
+				hadDesktopCache &&
+				backend.mode === "desktop" &&
+				settings.mode === "auto"
+			) {
+				this.desktopProbeCache = null;
+				return this.attachPdfBytes(settings, parentKey, pdf, true);
+			}
 			return {
 				ok: false,
 				mode: backend.mode,
