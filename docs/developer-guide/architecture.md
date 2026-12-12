@@ -56,7 +56,7 @@ flowchart LR
   word -->|"HTTP: citation formatting, optional library calls"| api
   agents["AI agents"] -->|"MCP on 23125"| word
 
-  host["zn-connector-host : zotero-next-host.exe (pure Rust)"]
+  host["zn-connector-host : zinc-host.exe (pure Rust)"]
   ext["Zinc Connector extension"] -->|"native messaging"| host
   host -->|"embeds zn-connector + zn-db"| db
 
@@ -185,7 +185,7 @@ The sidebar does not format citations itself. It sends each document to Zinc's d
 
 ### Browser connector host (`core/native/crates/zn-connector-host`)
 
-`zotero-next-host.exe` is a pure-Rust native-messaging host launched by Chrome or Edge for the Zinc Connector extension. It embeds `zn-connector` and `zn-db` directly against the library SQLite file so saving pages, PDFs and references works with Zinc closed. `connector-host/install.ps1` and `uninstall.ps1` register and remove its HKCU native-messaging manifest.
+`zinc-host.exe` is a pure-Rust native-messaging host launched by Chrome or Edge for the Zinc Connector extension. It embeds `zn-connector` and `zn-db` directly against the library SQLite file so saving pages, PDFs and references works with Zinc closed. `connector-host/install.ps1` and `uninstall.ps1` register and remove its HKCU native-messaging manifest.
 
 The host does no citation formatting: its `/api/cite/*` and `/api/translate/*` routes answer 501 ("this route requires the desktop app").
 

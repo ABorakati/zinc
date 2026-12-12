@@ -68,7 +68,7 @@ Installed plugins, their preferences, permission grants and AOT compilation cach
 
 | System | Folder |
 | --- | --- |
-| Windows | `%APPDATA%\Zinc\plugins` (or `%APPDATA%\zotero-next-gpui\plugins` for migrated setups) |
+| Windows | `%APPDATA%\Zinc\plugins` (migrated setups may still use `plugins` in the old settings folder) |
 | macOS | `~/Library/Application Support/Zinc/plugins` |
 | Linux | `$XDG_DATA_HOME/Zinc/plugins`, else `~/.local/share/Zinc/plugins` |
 

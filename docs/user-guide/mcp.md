@@ -18,13 +18,13 @@ Use agents with care. They can edit and trash items (the library server) or rewr
 **HTTP** (the app, or the core server, must be running):
 
 ```
-claude mcp add --transport http zotero-next-http --scope user http://127.0.0.1:23120/mcp
+claude mcp add --transport http zinc-http --scope user http://127.0.0.1:23120/mcp
 ```
 
 **stdio** (works with the app closed; it opens the library file directly, and the database's write-ahead logging lets it coexist with the running app):
 
 ```
-claude mcp add zotero-next --scope user -- <path-to>/zinc-gpui --mcp-stdio
+claude mcp add zinc --scope user -- <path-to>/zinc-gpui --mcp-stdio
 ```
 
 Replace `<path-to>/zinc-gpui` with the full path to the Zinc program (`zinc-gpui.exe` on Windows). Zinc starts without a window, answers the assistant, and quits when the assistant does. It opens the library Zinc normally opens; to use another one, add its path after `--mcp-stdio`, for example `--mcp-stdio <path-to>/library.sqlite` (**Settings > Files and folders > Library location** shows where yours is). Tools added by plugins are only available over HTTP, while the app is running. Register only one of the two under a given name.
@@ -84,13 +84,13 @@ The Word add-in (see [Word add-in](word.md)) runs its own MCP server so an agent
 ### Security
 
 - It listens on `127.0.0.1` port **23125** (change it with the add-in's `mcpPort` setting).
-- Every request needs `Authorization: Bearer <token>`. The token is a random string created the first time the add-in starts and kept in `%APPDATA%\zotero-next-word\mcp-token`. The file is readable only by your Windows user, and the token is never logged. Treat it like a password.
+- Every request needs `Authorization: Bearer <token>`. The token is a random string created the first time the add-in starts and stored in a file named `mcp-token` in the Zinc Word add-in’s data folder under `%APPDATA%`. The file is readable only by your Windows user, and the token is never logged. Treat it like a password.
 - A request with an `Origin` header is refused (browsers send one), and the `Host` header must be the loopback address.
 - Tool calls run one at a time on Word's own thread.
 
 ### Settings
 
-The add-in's settings file is `%APPDATA%\ZoteroNextWord\settings.json`. Relevant keys:
+The Zinc Word add-in keeps `settings.json` in its settings folder under `%APPDATA%`. Relevant keys:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -102,18 +102,21 @@ Restart Word after changing them. If the port is taken (for example by a second 
 
 ### Connecting
 
-Do not paste the token into chat or scripts you share. Read it from the file when you register the server. In Git Bash or another POSIX shell:
+Find the Word add-in’s `mcp-token` file under `%APPDATA%`. Enter the full file path when prompted, not the token itself. Do not paste the token into chat or scripts you share. In Git Bash or another POSIX shell:
 
 ```
-claude mcp add --transport http zotero-next-word --scope user http://127.0.0.1:23125/mcp \
-  --header "Authorization: Bearer $(cat "$APPDATA/zotero-next-word/mcp-token")"
+printf "Full path to the Word add-in mcp-token file: "
+IFS= read -r token_file
+claude mcp add --transport http zinc-word --scope user http://127.0.0.1:23125/mcp \
+  --header "Authorization: Bearer $(cat "$token_file")"
 ```
 
 In PowerShell:
 
 ```
-claude mcp add --transport http zotero-next-word --scope user http://127.0.0.1:23125/mcp `
-  --header "Authorization: Bearer $((Get-Content "$env:APPDATA\zotero-next-word\mcp-token").Trim())"
+$tokenFile = Read-Host "Full path to the Word add-in mcp-token file"
+claude mcp add --transport http zinc-word --scope user http://127.0.0.1:23125/mcp `
+  --header "Authorization: Bearer $((Get-Content -LiteralPath $tokenFile -Raw).Trim())"
 ```
 
 This stores the token in the Claude Code configuration, so if the token file is ever deleted or regenerated you must register the server again. Other clients take the same two things: the URL `http://127.0.0.1:23125/mcp` and an `Authorization: Bearer <token>` header (written here with the placeholder `<token>`).
@@ -144,5 +147,5 @@ A typical agent flow is `search_library` to find the item keys, `insert_citation
 - **Library MCP: connection refused.** The app (or `bun core/src/server.ts --db <library>`) is not running, or something else is using port 23120. Use the stdio form instead.
 - **Word MCP: 401.** The bearer token is missing or wrong. Re-read the token file and re-register.
 - **Word MCP: 403.** The request carries an `Origin` header or a non-loopback `Host`; use a non-browser client.
-- **Word MCP: nothing listening on 23125.** Word is closed, the add-in is not loaded, `mcpEnabled` is off, or the port is in use. The add-in writes a small log at `%LOCALAPPDATA%\ZoteroNextWord\addin.log`; look for lines starting `mcp:`.
+- **Word MCP: nothing listening on 23125.** Word is closed, the add-in is not loaded, `mcpEnabled` is off, or the port is in use. The add-in writes a small log named `addin.log` in its cache folder under `%LOCALAPPDATA%`; look for lines starting `mcp:`.
 - General problems: [Troubleshooting](troubleshooting.md).

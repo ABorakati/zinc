@@ -32,35 +32,35 @@ The text in the zip name is the same string in three places: `version_name` (or 
 
 ## Building the zips locally
 
-Needs the connector repository (branch `zotero-next`, with submodules and `bun install`) next to zotero-next, Rust with the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.127 (see [Building](building.md)), and, for the EPUB and snapshot reader tab, `reader-host/dist` (`bash reader-host/build.sh`; without it the build warns and leaves the reader tab out).
+Place the `zinc-connector` checkout next to `zinc`, initialize its submodules and run `bun install` in `zinc-connector`. You also need Rust with the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.127 (see [Building](building.md)), and, for the EPUB and snapshot reader tab, `reader-host/dist` (`bash reader-host/build.sh`; without it the build warns and leaves the reader tab out).
 
 ```
-# 1. the library page, in zotero-next (needs citeproc_commonjs.js: set ZN_CITEPROC_JS, or run `bun install` in core/)
+# 1. the library page, in the Zinc repository (needs citeproc_commonjs.js: set ZN_CITEPROC_JS, or run `bun install` in core/)
 pwsh gpui-rs/scripts/build-wasm-app.ps1 -Target extension -Release      # or: bash gpui-rs/scripts/build-wasm-app.sh --target extension --release
                                                                        # writes gpui-rs/dist/extension
 
 # 2. both zips, in the connector repository
 cd ../zinc-connector
-bun scripts/package.ts --tag v0.2.0 --library ../zotero-next/gpui-rs/dist/extension --out dist
+bun scripts/package.ts --tag v0.2.0 --library ../zinc/gpui-rs/dist/extension --out dist
 ```
 
 `gpui-rs/dist/extension` holds `library.html` (the app), `pkg/` and `sqlite/` (its WebAssembly and SQLite), `citeproc-web.js`, `extension-bridge.js`, the database owner (`offscreen.html`, `offscreen.js`, `db-worker.js`, `core-wasm/`) and `reader/`. The extension's manifest needs `wasm-unsafe-eval` in its extension-page content security policy, and the permissions `offscreen` and `unlimitedStorage`; the frames the pages speak, and what the database owner does and does not serve yet, are in `gpui-rs/crates/zn-gpui-web/extension/CONTRACT.md`.
 
-`package.ts` runs `scripts/build-win.ts` for you (`--skip-build` packs an existing `build/manifestv3`). The build needs the public key that verifies the update feed: it reads `gpui-ui/update-pubkey.txt` from `../zotero-next` (an identical copy is committed at `gpui-rs/assets/update-pubkey.txt`, which is what the workflow uses), or `ZN_UPDATE_PUBKEY_FILE` / `ZN_UPDATE_PUBKEY`. Without one the build stops with a message (`ZN_ALLOW_NO_UPDATE_KEY=1` allows a local build with no update notice). The version mapping is unit tested: `bun test scripts/package.test.ts` in the connector repository.
+`package.ts` runs `scripts/build-win.ts` for you (`--skip-build` packs an existing `build/manifestv3`). The build needs the public key that verifies the update feed: set `ZN_UPDATE_PUBKEY_FILE` to `../zinc/gpui-rs/assets/update-pubkey.txt` (the key the workflow uses) or supply the key in `ZN_UPDATE_PUBKEY`. Without one the build stops with a message (`ZN_ALLOW_NO_UPDATE_KEY=1` allows a local build with no update notice). The version mapping is unit tested: `bun test scripts/package.test.ts` in the connector repository.
 
 ## What the workflow does
 
 `.github/workflows/extension.yml` (a Windows runner, the platform `build-win.ts` has been run on). `web.yml` builds the website's read-only demo of the app, not the extension; this workflow builds the extension.
 
 - **When:** every push to `main` that touches `gpui-rs/`, `core/native/`, `connector-host/`, `reader-host/` or the workflow; a published release; and by hand (`workflow_dispatch`, optionally with `release_tag` for a release that already exists).
-- **Steps:** checks out zotero-next and the connector (branch `zotero-next`, submodules) with the secret `CONNECTOR_REPO_TOKEN` when it is set, else the workflow's own token (the connector repository is public); installs Bun 1.4.5 and Rust with the `wasm32-unknown-unknown` target and the pinned `wasm-bindgen-cli`; fetches `citeproc_commonjs.js` (as `web.yml` does) and builds the Zotero reader and document worker into `reader-host/dist` (the reader repository is cloned at the commit pinned as `READER_COMMIT` in the workflow); builds the library page with `gpui-rs/scripts/build-wasm-app.sh --target extension --release`; packages the connector. Nothing from `gpui-ui/` is used.
+- **Steps:** checks out Zinc and the connector with its submodules with the secret `CONNECTOR_REPO_TOKEN` when it is set, else the workflow's own token (the connector repository is public); installs Bun 1.4.5 and Rust with the `wasm32-unknown-unknown` target and the pinned `wasm-bindgen-cli`; fetches `citeproc_commonjs.js` (as `web.yml` does) and builds the Zotero reader and document worker into `reader-host/dist` (the reader repository is cloned at the commit pinned as `READER_COMMIT` in the workflow); builds the library page with `gpui-rs/scripts/build-wasm-app.sh --target extension --release`; packages the connector. Nothing from `gpui-ui/` is used.
 - **Every run** uploads the unpacked zip as the artifact `zinc-connector-unpacked` (kept 7 days). Its version is `0.0.0.<run number>` (`v0.0.0-ci.<run number>`).
 - **A release** builds both zips with the version from the tag and attaches both to the release with `gh release upload`.
 - It fails with a clear message if the connector checkout lacks `scripts/package.ts` or its submodules. Without `gpui-rs/assets/update-pubkey.txt` it warns and builds zips that show no update notice, a release included (`ZN_ALLOW_NO_UPDATE_KEY=1`). The repository commits that file, and the workflow passes it to the build as `ZN_UPDATE_PUBKEY_FILE` only when it exists, so releases carry the key.
 
 ### The secret `CONNECTOR_REPO_TOKEN` (only for a private connector repository)
 
-The connector repository is public, so the workflow checks it out with its own token and needs no secret. If the repository is made private again, the default workflow token cannot read it: create a **fine-grained personal access token** with the one repository `ABorakati/zinc-connector` and the single permission **Contents: read-only**, and save it as the Actions secret `CONNECTOR_REPO_TOKEN` in the zotero-next repository (Settings, Secrets and variables, Actions). Give it an expiry and put the renewal date in your calendar; when it expires the first step of the workflow fails and says so. Nothing in the workflow can write to the connector repository.
+The connector repository is public, so the workflow checks it out with its own token and needs no secret. If the repository is made private again, the default workflow token cannot read it: create a **fine-grained personal access token** with the one repository `ABorakati/zinc-connector` and the single permission **Contents: read-only**, and save it as the Actions secret `CONNECTOR_REPO_TOKEN` in the `ABorakati/zinc` repository (Settings, Secrets and variables, Actions). Give it an expiry and put the renewal date in your calendar; when it expires the first step of the workflow fails and says so. Nothing in the workflow can write to the connector repository.
 
 ## The update feed for unpacked installs
 

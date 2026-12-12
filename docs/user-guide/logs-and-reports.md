@@ -4,9 +4,9 @@ Errors and crashes are written to a log on your computer. Nothing is uploaded. I
 
 ## The log
 
-- Folder: the `logs` subfolder of the settings folder (see [Folders](first-run.md#folders)), for example `%APPDATA%\zotero-next-gpui\logs` on Windows. Set `ZN_LOG_DIR` to put it somewhere else.
+- Folder: the `logs` subfolder of the settings folder (see [Folders](first-run.md#folders)). Set `ZN_LOG_DIR` to put it somewhere else.
 - Open it from **Settings > System > Diagnostics > Error log > Open logs folder**.
-- One file per day, `zotero-next-YYYY-MM-DD.log`, with one JSON object per line: time, level (`debug`, `info`, `warn`, `error`, `fatal`), area (`ui`, `core`, `reader`, `sync`, `websync`, `translate`, `bbt`, `worker`, `word`, `update`), message, stack, version, OS and a little context.
+- One file per day, with a name ending in `YYYY-MM-DD.log`, with one JSON object per line: time, level (`debug`, `info`, `warn`, `error`, `fatal`), area (`ui`, `core`, `reader`, `sync`, `websync`, `translate`, `bbt`, `worker`, `word`, `update`), message, stack, version, OS and a little context.
 - Files older than 14 days are deleted. A file that would pass about 5 MB is renamed to `.old.log` and a new one starts, so a day takes at most about 10 MB.
 - Passwords, API keys, tokens, cookies, long key-like strings and the fields that carry titles and notes are removed before anything is written. Your user folder is shown as `%USERPROFILE%`.
 - A marker file `running-<pid>.json` is kept in the log folder while the app runs and removed on a clean exit. One left behind by a process that is gone means that session ended unexpectedly.

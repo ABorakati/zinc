@@ -45,7 +45,7 @@ cargo check --offline --manifest-path core/native/Cargo.toml -p <crate> --target
 | 17 | `zn-core-wasm` | **PASS** | `zn-core`, `wasm-bindgen 0.2`, `serde_json` | `cdylib` + `rlib` WASM bridge with `JsSqlBackend` (`globalThis.js_sql_*`) and coarse JSON/byte exports. |
 | 18 | `zn-onnx` | **FAIL (native-only)** | `ort 2.0.0-rc.15` (`ort-sys`) | Error: `ort-sys@2.0.0-rc.15: no prebuilt binaries available for target wasm32-unknown-unknown`. Desktop ML layout acceleration only (browser uses geometric text-layer fallback or optional WebGPU ONNX in JS). |
 | 19 | `zn-core-napi` | **FAIL (native-only)** | `napi 3.12`, `zn-onnx` | Node/Bun native `.node` addon; not used in browsers. |
-| 20 | `zn-connector-host` | **FAIL (native-only)** | `zn-core` (`RusqliteBackend`, `NativeFs`) | Standalone OS native-messaging executable (`zotero-next-host.exe`) talking Chrome stdio. |
+| 20 | `zn-connector-host` | **FAIL (native-only)** | `zn-core` (`RusqliteBackend`, `NativeFs`) | Standalone OS native-messaging executable (`zinc-host.exe`) talking Chrome stdio. |
 
 ---
 

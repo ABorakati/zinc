@@ -21,7 +21,7 @@ Everything in the screenshots on this page comes from a demo library of well-kno
 
 ## Why Zinc
 
-- **A name of its own.** The project started as Zotero Next. Zotero is a trademark of the Corporation for Digital Scholarship, so the app needed a name of its own.
+- **A name of its own.** Zinc works with Zotero but is a separate project. Zotero is a trademark of the Corporation for Digital Scholarship.
 - **Zn.** Zn is the chemical symbol for zinc, and ZN was already the project's short name. You will still see it in settings.
 - **Zinc keeps iron from rusting.** Galvanised steel has a coat of zinc. This Zinc is written in the Rust programming language, and its job is to keep your library in good shape.
 - **It keeps the Z**, so it still sits next to Zotero in an alphabetical list.
@@ -333,7 +333,7 @@ It also runs a small **MCP server** so an AI agent can read the open document an
 Two routes put web pages and references into the library:
 
 1. **The Zotero connector port.** While the app runs it answers on port 23119 like Zotero does, so the official Zotero Connector extension works. Only one program can own that port, so close desktop Zotero first.
-2. **The native-messaging fork (Chrome and Edge, Windows).** A fork of the connector talks to the pure-Rust native host (`zn-connector-host`, installed as `zotero-next-host.exe`), so you can save pages, PDFs and references **while the app is closed**. They go straight into the library and sync the next time the app runs. The installer registers the host and shows how to load the extension. The extension's source is its own repository, [ABorakati/zinc-connector](https://github.com/ABorakati/zinc-connector) (branch `zotero-next`), a fork of [zotero/zotero-connectors](https://github.com/zotero/zotero-connectors) under Zotero's AGPL-3.0 licence.
+2. **The native-messaging fork (Chrome and Edge, Windows).** A fork of the connector talks to the pure-Rust native host (`zn-connector-host`, installed as `zinc-host.exe`), so you can save pages, PDFs and references **while the app is closed**. They go straight into the library and sync the next time the app runs. The installer registers the host and shows how to load the extension. The extension's source is its own repository, [ABorakati/zinc-connector](https://github.com/ABorakati/zinc-connector), a fork of [zotero/zotero-connectors](https://github.com/zotero/zotero-connectors) under Zotero's AGPL-3.0 licence.
 
    With the fork, clicking the toolbar button saves the page and opens a popup under the button: choose or search the target collection, **Cancel** or **Remove** the save (to the Trash), or **Open PDF**, **Open in Zinc** and **Open library**. Right-click the button and choose **Open Zinc library** to browse and edit your library in a browser tab. A computer has one library: the app's, when the app is installed. A library held in the browser can be moved into the app. The helper refuses account routes (sync, integrations), routes that act on the computer (open a URL, reveal a file, raw files, Mendeley import) and any request that names a local path or linked file. See [Adding items](docs/user-guide/adding-items.md#the-browser-connector).
 

@@ -28,7 +28,7 @@ The Rust commands run in CI (`.github/workflows/gpui-rs.yml`, `.github/workflows
 | `gpui-ui` UI harness (legacy) | `cd gpui-ui && bun run test:ui` | Legacy packaged app driven with real input (Windows and macOS). See [The legacy UI harness](#the-ui-harness) |
 | `word/sidebar` | `cd word/sidebar && bun check && bun test` | Live Word COM tests (`word-e2e*.test.ts`, `word-track.test.ts`, `mcp-e2e.test.ts`) skip unless `ZN_WORD_E2E=1`; see [Word with real Word](#word-with-real-word) |
 | `word/officejs` | `cd word/officejs && bun test` | Cross-platform Office.js host and citation formatting tests |
-| `word/addin` | `dotnet build word/addin/ZoteroNextWord.csproj -c Release -nologo -v q -o "$TEMP/addin-out"` | `-o` keeps the build out of `word/dist` |
+| `word/addin` | `dotnet build word/addin -c Release -nologo -v q -o "$TEMP/addin-out"` | `-o` keeps the build out of `word/dist` |
 | `connector-host` | `cd connector-host && bun run build && bun test` | Not in CI; the test needs the compiled exe |
 
 The Rust and Bun commands work on Windows, Linux, and macOS, apart from `word/addin`, live Word COM tests, and `connector-host`, which are Windows only. The `--timeout 30000` matters on a cold Windows machine: a few translator tests copy about 750 files and exceed Bun's 5 s default.
@@ -103,7 +103,7 @@ Run that line (with the real file and property name) to reproduce exactly the fa
 
 `cd gpui-ui && bun run test:ui` is how a change to the interface is tested. It drives the app as people get it and sends it real input: clicks go through hit testing, keys through focus and key dispatch. So it catches what component tests cannot, such as a row that is drawn but ignores clicks.
 
-On Windows the default is the **packaged app**: the AOT build in `out/package-aot/zotero-next-gpui/`, with the renderer that ships. The harness builds the package first when anything it is made from (`src/`, `patches/`, `assets/`, the lock file, the renderer addon) is newer than it (`test/ui/appPackage.ts`), then starts it per scenario with automation on (`ZN_AUTOMATION=stdio`, `src/automation.ts`) and talks to it over its standard input and output. A scenario marked `inProcessOnly: "<reason>"` needs what only the in-process mode has (the test renderer's own calls, such as page geometry in the reader); in the default run it runs in-process instead, and the summary counts it apart.
+On Windows the default is the **packaged app**: the AOT build in `out/package-aot/zinc-gpui/`, with the renderer that ships. The harness builds the package first when anything it is made from (`src/`, `patches/`, `assets/`, the lock file, the renderer addon) is newer than it (`test/ui/appPackage.ts`), then starts it per scenario with automation on (`ZN_AUTOMATION=stdio`, `src/automation.ts`) and talks to it over its standard input and output. A scenario marked `inProcessOnly: "<reason>"` needs what only the in-process mode has (the test renderer's own calls, such as page geometry in the reader); in the default run it runs in-process instead, and the summary counts it apart.
 
 ```
 bun run test:ui                     # everything, on the packaged app (built first if it is out of date)

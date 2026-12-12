@@ -25,7 +25,7 @@ ZN_UI_STATE=off bun test src/wasmplugins/extend/extend.test.ts        # builds t
 bun scripts/shot-wasm-extend.tsx [dark|light]                         # needs no core: it makes a throw-away library and runs the core in-process
 ```
 
-Turn plugins on in the real app: Settings > Plugins (takes effect at the next start) or `ZN_WASM_PLUGINS=1`. Installed plugins are the folders under `ZN_PLUGINS_DIR` (default `%APPDATA%\zotero-next-gpui\plugins`), each in the layout of `plugin-host/src/manifest.ts` (`manifest.json`, `transpiled/plugin.js`). Off by default: with the switch off nothing starts, no menubar is drawn and the default app is unchanged.
+Turn plugins on in the real app: Settings > Plugins (takes effect at the next start) or `ZN_WASM_PLUGINS=1`. Installed plugins are the folders under `ZN_PLUGINS_DIR` (default the `plugins` subfolder of the Zinc settings folder), each in the layout of `plugin-host/src/manifest.ts` (`manifest.json`, `transpiled/plugin.js`). Off by default: with the switch off nothing starts, no menubar is drawn and the default app is unchanged.
 
 ## What the tests prove
 

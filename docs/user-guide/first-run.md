@@ -18,7 +18,7 @@ On every start the app picks its library in this order:
 
 1. The `ZN_DB` or `ZN_LIBRARY` environment variable.
 2. The path saved in `library.json` in the settings folder (see [Folders](#folders)).
-3. A library left in the older location `<home>\zotero-next\data\library.sqlite`. It is adopted, which means its path is saved to the file above, so it keeps opening from there.
+3. A library in the older `data` folder under your home directory. If Zinc finds it, it saves the path in `library.json` and continues to open the library there.
 4. The default library file (see [Folders](#folders)), if it exists.
 5. None of these: the first-run screen.
 
@@ -30,12 +30,12 @@ Zinc keeps its files in these places. On Linux, `$XDG_CONFIG_HOME` and `$XDG_DAT
 
 | What | Windows | macOS | Linux |
 | --- | --- | --- | --- |
-| Settings, logs and interface state (logs are in the `logs` subfolder) | `%APPDATA%\zotero-next-gpui` | `~/Library/Application Support/zotero-next-gpui` | `~/.config/zotero-next-gpui` |
-| Default library | `%APPDATA%\zotero-next\library.sqlite` | `~/Library/Application Support/zotero-next/library.sqlite` | `~/.local/share/zotero-next/library.sqlite` |
+| Zinc settings folder (includes interface state and the `logs` subfolder) | Under `%APPDATA%` | Under `~/Library/Application Support` | Under `~/.config` |
+| Zinc data folder (contains the default `library.sqlite`) | Under `%APPDATA%` | Under `~/Library/Application Support` | Under `~/.local/share` |
 | Zotero's profile (where Zinc finds Zotero's data folder) | `%APPDATA%\Zotero\Zotero\Profiles` | `~/Library/Application Support/Zotero/Profiles` | `~/.zotero/zotero` |
 | Mendeley Desktop data | `%LOCALAPPDATA%\Mendeley Ltd\Mendeley Desktop` | `~/Library/Application Support/Mendeley Desktop` | `~/.local/share/data/Mendeley Ltd./Mendeley Desktop` |
 
-Other pages call the first row "the settings folder".
+To find the settings folder, choose **Settings > System > Diagnostics > Error log > Open logs folder** and go up one level. **Settings > Files and folders > Library location** shows the exact path to your library.
 
 ## After importing
 

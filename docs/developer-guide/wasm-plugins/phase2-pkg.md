@@ -22,7 +22,7 @@ Status 2026-11-18. Code: `plugin-host/src/package/`, `plugin-host/src/permission
 
 ## Layout on disk
 
-`<root>` is `%APPDATA%\zotero-next-gpui\plugins` (`ZN_PLUGINS_DIR` overrides; `APPDATA` is honoured on every platform as in `core/src/platform-dirs.ts`; tests pass a temp folder):
+`<root>` is the `plugins` subfolder of the Zinc settings folder (`ZN_PLUGINS_DIR` overrides; `APPDATA` is honoured on every platform as in `core/src/platform-dirs.ts`; tests pass a temp folder):
 
 ```
 installed/<id>/     manifest.json (sha256 pinned), plugin.wasm, transpiled/plugin.js (+ core wasm files), locale/, icons/, anything else shipped

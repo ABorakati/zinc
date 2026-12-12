@@ -32,7 +32,7 @@ Run the checks for every project you touched. CI runs all of them on every push.
 cd core        && bun check && bun test --timeout 30000
 cd gpui-ui     && bun check && bun test --timeout 30000
 cd word/sidebar && bun check && bun test
-dotnet build word/addin/ZoteroNextWord.csproj -c Release -nologo -v q -o "$TEMP/addin-out"   # if you touched word/addin
+dotnet build word/addin -c Release -nologo -v q -o "$TEMP/addin-out"   # if you touched word/addin
 cd connector-host && bun run build && bun test                                                # if you touched connector-host or core/src/connector
 ```
 

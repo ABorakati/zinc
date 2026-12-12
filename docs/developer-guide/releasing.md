@@ -5,7 +5,7 @@ How a build becomes an installer, and how an installer becomes an update that in
 ## Overview
 
 ```
-bun gpui-ui/scripts/package.ts --aot       # gpui-ui/out/package-aot/zotero-next-gpui/
+bun gpui-ui/scripts/package.ts --aot       # gpui-ui/out/package-aot/zinc-gpui/
 bun gpui-ui/scripts/installer.ts           # gpui-ui/out/installer/Zinc-Setup-<version>.exe
 bun gpui-ui/scripts/release.ts --installer <that exe> --notes <file> ...   # signs latest.json, optionally publishes
 ```
@@ -41,7 +41,7 @@ Two different signatures exist. Do not confuse them.
 - **Authenticode code signing** of the executables and the installer is the job of the hooks in `gpui-ui/scripts/sign.ts`. The hooks exist, but no certificate is configured and **nothing is signed today**. `package.ts` and `installer.ts` print `unsigned: no certificate configured` and carry on.
 - **Update-manifest signing** (Ed25519, `release.ts`) protects the auto-update feed. It is in use and independent of code signing.
 
-If a certificate is configured, `package.ts` signs `zotero-next-gpui.exe` and `zn_pdf.dll`; `installer.ts` signs the add-in DLL and the connector host if they are not signed yet, and the setup and uninstaller through Inno's `SignTool` hook (which calls `sign.ts`). A configured but failing signature is an error, never a silently unsigned release. `bun gpui-ui/scripts/sign.ts --check <file>` reports whether a file carries a signature.
+If a certificate is configured, `package.ts` signs `zinc-gpui.exe` and `zn_pdf.dll`; `installer.ts` signs the add-in DLL and the connector host if they are not signed yet, and the setup and uninstaller through Inno's `SignTool` hook (which calls `sign.ts`). A configured but failing signature is an error, never a silently unsigned release. `bun gpui-ui/scripts/sign.ts --check <file>` reports whether a file carries a signature.
 
 | Variables | Signs with |
 | --- | --- |
@@ -192,10 +192,10 @@ The feed is `latest.json` at an https URL (plain http is accepted for localhost 
 What the app does (`core/src/update/`, `gpui-ui/src/update/`):
 
 - It checks about 20 seconds after the first items load, then every 24 hours, if "Check automatically" is on (default). "Download automatically" is off by default. "Check now" always works.
-- It downloads to `%LOCALAPPDATA%\zotero-next-gpui\updates\zotero-next-<version>-setup.exe`, resumable. Size and SHA-256 must match the signed manifest or the file is deleted; it is verified again right before running.
+- Zinc can resume the download of `zinc-<version>-setup.exe` in its `updates` folder under `%LOCALAPPDATA%`. Size and SHA-256 must match the signed manifest or the file is deleted; it is verified again right before running.
 - "Install now" closes the database cleanly, starts the installer detached with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ZNRELAUNCH` and exits. The NSIS installer still accepts these Inno switches (`/VERYSILENT` and `/SUPPRESSMSGBOXES` mean silent, `/NORESTART` is ignored), so installed copies can update through it. "Install on exit" does the same at the next normal quit, without `/ZNRELAUNCH`. A crash exit installs nothing. `ZN_INSTALLER_ARGS` (a JSON array, with `{pid}` and `{file}` placeholders) overrides the arguments.
 - The relaunched app is started from the old one, so it inherits the old process's environment. A packaged app replaces an inherited `ZN_PDF_DLL`, `ZN_ROOT`, `ZN_READER_HOST`, `ZN_NOTE_HOST`, `ZN_ZOTERO_VENDOR` or worker path that points into another Zinc package folder, or at nothing, so the new version loads its own files. Other values stay as the user's overrides (`gpui-ui/src/packagedEnv.ts`).
-- Logs go to `%APPDATA%\zotero-next-gpui\logs`, area `update`.
+- Zinc writes update events to the `logs` subfolder of its settings folder under the `update` area.
 
 ## Release checklist
 
@@ -204,7 +204,7 @@ This is the Windows installer. The Linux and macOS packages follow [the section 
 1. Check `main` is green in CI and run the checks in [Testing](testing.md).
 2. Decide the release number (`ZN_RELEASE`) and build with `bun gpui-ui/scripts/package.ts --aot` (the committed `gpui-ui/update-pubkey.txt` and the default feed URL are used unless you override them). On the release machine this uses the local Windows canary; elsewhere the pinned npm canary is downloaded (see [Building](building.md#the-aot-canary)).
 3. Build the installer with `bun gpui-ui/scripts/installer.ts`. Install it on a clean machine or in a sandbox (`--test`) and check a silent upgrade over the previous version.
-4. Check the packaged app itself, as it ships: `cd gpui-ui && bun test/ui/real/smoke.ts --app out/package-aot/zotero-next-gpui/zotero-next-gpui.exe`. It runs the executable on a background desktop with a throwaway library (never on screen, never on your data) and checks the top rows, the library, the item pane and Settings. Look at the screenshots it leaves in `out/ui-real` too: a test window can differ from the real one.
+4. Check the packaged app itself, as it ships: `cd gpui-ui && bun test/ui/real/smoke.ts --app out/package-aot/zinc-gpui/zinc-gpui.exe`. It runs the executable on a background desktop with a throwaway library (never on screen, never on your data) and checks the top rows, the library, the item pane and Settings. Look at the screenshots it leaves in `out/ui-real` too: a test window can differ from the real one.
 5. Run `release.ts` with `--dry-run`, read the command, then publish.
 6. Check that an installed older build offers the update and installs it.
 

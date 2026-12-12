@@ -37,7 +37,7 @@ Zinc does **not** bundle Zotero's AGPL-3.0 translators in its source tree or def
 `TranslatorCatalog` checks translator folders in this order:
 
 1. `ZN_TRANSLATORS_DIR`, if set and non-empty;
-2. `<ZN_DATA_DIR>/translators` (if `ZN_DATA_DIR` is set), else `<platform data dir>/zotero-next/translators`;
+2. `<ZN_DATA_DIR>/translators` (if `ZN_DATA_DIR` is set), else the `translators` subfolder of the Zinc data folder;
 3. An opt-in `vendor/translators` folder next to the executable (only staged when packaging with `ZN_BUNDLE_ZOTERO_TRANSLATORS=1`, off by default);
 4. `core/vendor/zotero/translators` in debug builds or when `ZN_TRANSLATORS_SEARCH_CWD=1`.
 
