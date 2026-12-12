@@ -644,30 +644,31 @@ async function handleGetState(tabId?: number): Promise<PopupState> {
 	]);
 
 	const detected = tab?.id !== undefined ? tabDetections.get(tab.id) : undefined;
-	const detectedMatchesTab = Boolean(detected && tab?.url && detected.url === tab.url);
+	const effectiveUrl = tab?.url || detected?.url;
+	const detectedMatchesTab = Boolean(detected && effectiveUrl && detected.url === effectiveUrl);
 
 	const [collectionsRes, existingItem] = await Promise.all([
 		transport.listCollections(settings),
-		tab && isCapturableUrl(tab.url)
+		tab && isCapturableUrl(effectiveUrl)
 			? lookupExistingItem(
 				settings,
-				existingQueryFor(tab.url, detectedMatchesTab ? detected : undefined),
+				existingQueryFor(effectiveUrl, detectedMatchesTab ? detected : undefined),
 			)
 			: Promise.resolve(null),
 	]);
-	if (tab?.id !== undefined && isCapturableUrl(tab.url)) {
+	if (tab?.id !== undefined && isCapturableUrl(effectiveUrl)) {
 		applyExistingState(tab.id, existingItem);
 	}
 
 	const activeTab: ActiveTabSummary | undefined = tab
 		? {
 			id: tab.id,
-			url: tab.url,
+			url: effectiveUrl,
 			title: tab.title,
 			favIconUrl: tab.favIconUrl,
 			isPdf:
 				(detectedMatchesTab && detected?.isPdf) ||
-				(tab.url ? looksLikePdfUrl(tab.url) : false),
+				(effectiveUrl ? looksLikePdfUrl(effectiveUrl) : false),
 			...(detectedMatchesTab && detected
 				? {
 					detectedItemType: detected.itemType,
@@ -1012,10 +1013,11 @@ function sanitizeCandidates(raw: unknown): SearchResultCandidate[] {
 
 async function handleGetSearchResults(tabId?: number): Promise<GetSearchResultsResponse> {
 	const tab = await resolveTab(tabId);
-	if (!tab || tab.id === undefined || !isCapturableUrl(tab.url)) {
+	const effectiveUrl = tab?.url || (tab?.id !== undefined ? tabDetections.get(tab.id)?.url : undefined);
+	if (!tab || tab.id === undefined || !isCapturableUrl(effectiveUrl)) {
 		return { ok: false, error: "Open a search results page to pick items." };
 	}
-	// A page whose content script is already running still answers when injection is refused.
+	// A page whose content script or detect.js is already running answers even if injection is refused.
 	await ensureContentScript(tab.id);
 	try {
 		const res = (await globalThis.chrome?.tabs?.sendMessage(tab.id, {
