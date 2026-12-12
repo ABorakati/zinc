@@ -10,8 +10,8 @@ Short answer: yes. The WebAssembly app runs unchanged as a Manifest V3 extension
 
 | Piece | Where | What it does |
 |---|---|---|
-| Zinc Connector | `C:\Users\<user>\zotero-next-connector` (separate repo, fork of Zotero Connectors, Chrome MV3) | Saves pages. Every connector call goes over Chrome native messaging (`src/browserExt/nativeHost.js`), not HTTP. |
-| Native host | `connector-host/` | `zotero-next-host.exe`, started by Chrome on demand. Runs the core's connector handlers against `library.sqlite` (WAL, safe next to the running app). Frames: 4-byte length + JSON; host-to-browser messages are cut into chunks under 1 MB. |
+| Zinc Connector | `C:\Users\<user>\zinc-connector` (separate repo, fork of Zotero Connectors, Chrome MV3) | Saves pages. Every connector call goes over Chrome native messaging (`src/browserExt/nativeHost.js`), not HTTP. |
+| Native host | `connector-host/` | `zinc-host.exe`, started by Chrome on demand. Runs the core's connector handlers against `library.sqlite` (WAL, safe next to the running app). Frames: 4-byte length + JSON; host-to-browser messages are cut into chunks under 1 MB. |
 | Browser build of the app | `gpui-ui/web/` (`build.ts`, `main.tsx`, `sqlite.ts`, `pdf.ts`), CI job "Browser build" (`.github/workflows/web.yml`) | The real UI (GPUI compiled to WebAssembly, GPUIX `browser.mjs`) on the real core (`core/src/api.ts` `handleApi`), SQLite WebAssembly, PDFium WebAssembly. A demo library loaded into memory. |
 | UI-to-core seam | `gpui-ui/src/api.ts` `setDirect()` | The UI sends every API call as a `Request` to one function. The desktop app points it at the in-process core or loopback HTTP. The web build points it at `handleApi(req, db)` in the tab (`gpui-ui/web/main.tsx`). |
 | Reveal route | `core/src/connector/ui.ts` | `POST /api/ui/reveal {key}` stores "show this item"; `GET /api/ui/selection` returns it with a sequence number. Used by the Word add-in (`word/addin/ZnClient.cs` `Reveal`, which also starts the app and raises its window). |
@@ -111,7 +111,7 @@ Use Zotero's URL grammar under the new scheme, so `keyOfUri()` in `gpui-ui/src/w
 ### Prototype on this branch
 
 - `gpui-ui/src/shell/revealRequests.ts` (+ test): the app polls `GET /api/ui/selection` every 1.5 s. On a new reveal sequence number it switches to the library tab and selects the item. Started from `gpui-ui/src/main.tsx` after the first page is drawn. This also makes the Word add-in's "Open in Zinc" work in the GPUI app.
-- `connector-host/src/reveal.ts` (+ `test/reveal.test.ts`, 9 tests): host method `revealInApp` with body `{key}`. If the app's API answers, it posts the reveal. If not, it starts the app (`ZN_LAUNCHER`, then `%LOCALAPPDATA%\Programs\Zinc\zotero-next-gpui.exe`), waits up to 40 s, then posts. It answers `{ok, started, error?}`.
+- `connector-host/src/reveal.ts` (+ `test/reveal.test.ts`, 9 tests): host method `revealInApp` with body `{key}`. If the app's API answers, it posts the reveal. If not, it starts the app (`ZN_LAUNCHER`, then `%LOCALAPPDATA%\Programs\Zinc\zinc-gpui.exe`), waits up to 40 s, then posts. It answers `{ok, started, error?}`.
 - The extension side (in the connector repo, not changed here) is one call, for example from the save progress window or a context menu:
 
 ```js
@@ -135,7 +135,7 @@ Main risks: a GPUI code path that needs `eval` or blob workers (blocked by MV3);
 
 ## 6. Phase 2 built: the library in the connector
 
-Status: 2026-11-12. Branches: `claude/connector-library-05fc7d` (zotero-next) and `connector-library` (zotero-next-connector, worktree `C:\Users\<user>\zotero-next-connector-library`). Not merged, not pushed.
+Status: 2026-11-12. Branches: `claude/connector-library-05fc7d` (Zinc) and `connector-library` (zinc-connector, worktree `C:\Users\<user>\zinc-connector-library`). Not merged, not pushed.
 
 What was built:
 
@@ -145,15 +145,15 @@ What was built:
 | Page transport | `gpui-ui/web/native-host.ts` (+ test) | A `fetch`-like function over `chrome.runtime.connectNative`. The page opens its own port, so it gets its own host process and database connection. Reconnects after the host goes away. |
 | Outside changes | `gpui-ui/src/shell/outsideChanges.ts` (+ test) | Polls `ext` (`PRAGMA data_version`) from `GET /api/ui/selection` every 2 s, while the tab is visible. When it moves, it calls `store.refresh()`. |
 | Extension build | `gpui-ui/web/extension.tsx`, `bun web/build.ts --target extension` | Writes `gpui-ui/dist-extension/` (87 files, 30.5 MB): `library.html` with module scripts only. No inline script, service worker or web-app manifest. Every `.wasm` file is inside. The document worker is left out unless `--docworker` is given. |
-| Connector | `scripts/build-win.ts` step 6, `src/browserExt/background.js`, `manifest-v3.json` | The build copies the page into `library/` (from `--library <dir>`, `ZINC_LIBRARY_DIST`, or `../zotero-next/gpui-ui/dist-extension`). The toolbar button's right-click menu gets "Open Zinc library", which opens the page or focuses an open one. The item is hidden when the build has no page. `extension_pages` CSP: `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'`. Package: 35.6 MB unpacked. |
-| Headless check | `gpui-ui/web/extension-check.ts` | Builds a fixture library (`web/demo-library.ts`) and compiles the host. Registers it as `com.zotero_next.connector_host_e2e` under `HKCU\Software\Chromium` and never writes `Software\Google\Chrome`. Chrome for Testing reads both keys, and the installed host (`com.zotero_next.connector_host`, the user's real library) is registered under the Google one. So every headless check calls `web/check-safety.ts` before it starts Chrome: it loads a test copy of the connector (real host name replaced by an unregistered one) or an extension whose manifest has `zinc_test: true` (the library pages then never default to the real name), and it refuses to start if anything it loads could reach a name registered under the Google key. The check opens the page with `?host=` that name. It first confirms which library the host serves. Then it checks the list, a collection, an item's details and an outside write, takes screenshots, and removes the registration, the profile and the host. |
+| Connector | `scripts/build-win.ts` step 6, `src/browserExt/background.js`, `manifest-v3.json` | The build copies the page into `library/` (from `--library <dir>`, `ZINC_LIBRARY_DIST`, or `../zinc/gpui-ui/dist-extension`). The toolbar button's right-click menu gets "Open Zinc library", which opens the page or focuses an open one. The item is hidden when the build has no page. `extension_pages` CSP: `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'`. Package: 35.6 MB unpacked. |
+| Headless check | `gpui-ui/web/extension-check.ts` | Builds a fixture library (`web/demo-library.ts`) and compiles the host. Registers it as `org.zinc.connector_host_e2e` under `HKCU\Software\Chromium` and never writes `Software\Google\Chrome`. Chrome for Testing reads both keys, and the installed host (`org.zinc.connector_host`, the user's real library) is registered under the Google one. So every headless check calls `web/check-safety.ts` before it starts Chrome: it loads a test copy of the connector (real host name replaced by an unregistered one) or an extension whose manifest has `zinc_test: true` (the library pages then never default to the real name), and it refuses to start if anything it loads could reach a name registered under the Google key. The check opens the page with `?host=` that name. It first confirms which library the host serves. Then it checks the list, a collection, an item's details and an outside write, takes screenshots, and removes the registration, the profile and the host. |
 
 Result of the headless check (Chrome for Testing 151): 7/7 checks passed. The fixture's 19 items loaded, "Thesis" opened with 6 items, the item pane showed "Attention Is All You Need", and an item written by another process appeared within the 2 s poll. There were no CSP violations and no page errors. The only refused requests were the sync status poll (403).
 
 Try it:
 
-1. In zotero-next: `bash gpui-rs/scripts/build-wasm-app.sh --target extension --release` (or `pwsh gpui-rs/scripts/build-wasm-app.ps1 -Target extension -Release`). The old `gpui-ui` build (`bun web/build.ts --target extension`, which wrote `gpui-ui/dist-extension/`) is retired: the Rust build writes `gpui-rs/dist/extension/`.
-2. In the connector worktree: `bun scripts/build-win.ts --library <zotero-next>/gpui-rs/dist/extension`.
+1. In the Zinc repository: `bash gpui-rs/scripts/build-wasm-app.sh --target extension --release` (or `pwsh gpui-rs/scripts/build-wasm-app.ps1 -Target extension -Release`). The old `gpui-ui` build (`bun web/build.ts --target extension`, which wrote `gpui-ui/dist-extension/`) is retired: the Rust build writes `gpui-rs/dist/extension/`.
+2. In the connector worktree: `bun scripts/build-win.ts --library ../zinc/gpui-rs/dist/extension`.
 3. Rebuild and reinstall the host (`connector-host`: `bun run build`, then `install.ps1`). The installed host must have the `api` method.
 4. Load `build/manifestv3` unpacked, then right-click the toolbar button and choose **Open Zinc library**.
 5. Or headless, without touching the installed host: in `gpui-ui`, `bun web/extension-check.ts --ext <connector>/build/manifestv3`.
@@ -179,7 +179,7 @@ Status: 2026-11-12, same branches as section 6. The toolbar button now opens a p
 | Remove / Cancel | connector-host `src/sessions.ts`, methods `sessionItems`, `trashSession`, `cancelSession` | Remove moves the session's own top-level items to the Trash (`deleted = 1`, the app's soft delete, synced and restorable). It only touches items the session created, added after the session started. Cancel does the same, and the host then refuses the save's later calls (409 `SESSION_CANCELLED`): a PDF still downloading is never stored. If Cancel races a `saveItems` call, what that call creates is trashed when it returns. These are host methods, not `/api` routes, so the library page cannot call them. |
 | Open item / Open in Zinc | core `connector/ui.ts` (`POST /api/ui/reveal {key, open}`), host `revealInApp {key, open}`, app `shell/revealRequests.ts` + `main.tsx` | Open in Zinc selects the item in the desktop app, starting the app if needed. Open item also opens the item's PDF, else its EPUB, else its snapshot, in the app's reader (the core picks it). Without a file it only selects. |
 | Open library | connector `background.js` `openLibrary(key)`, `gpui-ui/web/extension.tsx` | Opens `library/library.html?select=<key>`, or sends `{zincLibrarySelect: key}` to an open one, which reloads its lists and selects the item. |
-| Test hook | connector `nativeHost.js` `useHostForTests(name)` | Points the background at another host registration (`com.zotero_next.*` only). Used by the headless check. |
+| Test hook | connector `nativeHost.js` `useHostForTests(name)` | Points the background at another host registration (`org.zinc.*` only). Used by the headless check. |
 
 Headless check (`gpui-ui/web/popup-check.ts`, Chrome for Testing 151): 15/15 checks passed. It uses the same safety rules as section 6, and the background is pointed at the test host before anything is saved. A local server gives two fixture articles with `citation_*` metadata and a PDF sent slowly. The check confirms:
 - the translator is found, and the popup shows the save while it runs while the in-page window stays hidden
@@ -268,7 +268,7 @@ A snapshot's scripts do not run: the page CSP blocks inline scripts, and the rea
 
 ### Try it
 
-1. In zotero-next: `bash gpui-rs/scripts/build-wasm-app.sh --target extension --release` (`gpui-rs/dist/extension`, with `reader/` when `reader-host/dist` exists). The old `gpui-ui` build (`bun web/build.ts --target extension`) is retired.
+1. In the Zinc repository: `bash gpui-rs/scripts/build-wasm-app.sh --target extension --release` (`gpui-rs/dist/extension`, with `reader/` when `reader-host/dist` exists). The old `gpui-ui` build (`bun web/build.ts --target extension`) is retired.
 2. Rebuild and reinstall the host (it needs the new allow-list), then rebuild the connector as in section 6.
 3. Or headless: in `gpui-ui`, `bun web/library-pdf-check.ts` (options `--modes 0,2`, `--keep`, `--host-exe`). It builds its own fixture library and host, and removes them afterwards.
 

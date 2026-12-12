@@ -19,7 +19,7 @@ Status 2026-11-18. Package: [`plugin-host/`](https://github.com/ABorakati/zinc/t
 
 ## Which process starts the plugin host
 
-**The Zinc app process creates the supervisor, and the supervisor spawns the plugin host.** Read of `architecture.md`: the UI (`gpui-ui`), the core and the in-process services all run in one Bun process (`zotero-next-gpui.exe`). The spike said "started by core". In this architecture core is a module inside the app process, not a separate service, and three of the five interface families that plugins need (`ui`, `extend`, `reader`, plus `clipboard` and `shell`) can only be answered by code that holds the UI. If the supervisor lived in `core/`, every one of those calls would need a second hop from core to the UI. So:
+**The Zinc app process creates the supervisor, and the supervisor spawns the plugin host.** Read of `architecture.md`: the UI (`gpui-ui`), the core and the in-process services all run in one Bun process (`zinc-gpui.exe`). The spike said "started by core". In this architecture core is a module inside the app process, not a separate service, and three of the five interface families that plugins need (`ui`, `extend`, `reader`, plus `clipboard` and `shell`) can only be answered by code that holds the UI. If the supervisor lived in `core/`, every one of those calls would need a second hop from core to the UI. So:
 
 - `gpui-ui` (for example `src/platform.ts` next to the other background workers) creates the one supervisor: `createPluginSupervisor({ importHandlers: await discoverHandlers("zinc"), coreUrl, ... })`. Core does not import it.
 - `where: "zinc"` handlers run in that process and can import UI and core modules directly.

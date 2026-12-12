@@ -107,7 +107,7 @@ Switching between an in-text style and a note style moves citations between the 
 
 ### Add-in settings file
 
-The add-in keeps its own settings in `%APPDATA%\ZoteroNextWord\settings.json`. Besides the library path, user id and default style that the panel writes, you can set `citationPopup` (`false` turns the popup off), `citeEngine` (see [Formatting engine](#formatting-engine)), and the MCP keys described in [MCP for AI agents](mcp.md). A small log for diagnosing load problems is at `%LOCALAPPDATA%\ZoteroNextWord\addin.log`.
+The add-in keeps `settings.json` in its own settings folder under `%APPDATA%`. Besides the library path, user id and default style that the panel writes, you can set `citationPopup` (`false` turns the popup off), `citeEngine` (see [Formatting engine](#formatting-engine)), and the MCP keys described in [MCP for AI agents](mcp.md). A small log for diagnosing load problems is in the add-in’s cache folder under `%LOCALAPPDATA%` (`addin.log`).
 
 ## Using an AI agent with Word
 

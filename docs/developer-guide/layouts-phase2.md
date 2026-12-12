@@ -120,7 +120,7 @@ Owns: `shell/sectionPanes.tsx`, everything under `itempane/`, `settings/defs/sid
 
 ## Rules for every agent
 
-- Work only in your worktree (`C:\Users\<user>\zotero-next\.claude\worktrees\layouts-p2-<agent>`), on your branch
+- Work only in your worktree (`C:\Users\<user>\zinc\.claude\worktrees\layouts-p2-<agent>`), on your branch
   (`claude/layouts-p2-<agent>`). Commit there when done; never merge, push, switch branches or touch `main`.
 - Bun only: `bun check` (typecheck), `bun test`. Never `npm`, `npx`, `node`, `bun install`, `bun add`, `bun remove`.
   `node_modules`, `core/vendor` are junctions to the main checkout: never delete them.

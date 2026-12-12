@@ -212,10 +212,10 @@ The extension bundle also builds `zn-core-wasm` from `core/native` (the browser 
 ### Pure-Rust browser connector host (`zn-connector-host`)
 
 ```bash
-cargo build --release --manifest-path core/native/Cargo.toml -p zn-connector-host --bin zotero-next-host
+cargo build --release --manifest-path core/native/Cargo.toml -p zn-connector-host --bin zinc-host
 ```
 
-`package.ps1` builds and stages `zotero-next-host.exe` automatically alongside `connector-host/install.ps1` and `uninstall.ps1` (which register the HKCU native-messaging manifest for Chrome and Edge); pass `-SkipConnector` to leave it out. To bundle the unpacked MV3 extension too, clone `https://github.com/ABorakati/zinc-connector.git` (branch `zotero-next`) into a sibling folder `zotero-next-connector` (or set `ZN_CONNECTOR_DIR`).
+`package.ps1` builds and stages `zinc-host.exe` automatically alongside `connector-host/install.ps1` and `uninstall.ps1` (which register the HKCU native-messaging manifest for Chrome and Edge); pass `-SkipConnector` to leave it out. To bundle the unpacked MV3 extension too, clone `https://github.com/ABorakati/zinc-connector.git` into a sibling folder `zinc-connector` (or set `ZN_CONNECTOR_DIR`).
 
 ### Word add-in (`word/`)
 
@@ -225,7 +225,7 @@ pwsh word/build.ps1 -Harness         # also the test harness into word/dist/harn
 pwsh word/build.ps1 -OutDir <dir>    # build into <dir>/addin instead (used by the installer)
 ```
 
-`word/build.ps1` compiles `word/addin/ZoteroNextWord.csproj` (`net48`, Release) and bundles `word/sidebar` with Bun. `word/install.ps1` registers the COM add-in per user in HKCU (no admin rights); close Word before installing or uninstalling.
+`word/build.ps1` compiles the project in `word/addin/` (`net48`, Release) and bundles `word/sidebar` with Bun. `word/install.ps1` registers the COM add-in per user in HKCU (no admin rights); close Word before installing or uninstalling.
 
 ## Vendored Zotero translators and optional assets
 

@@ -13,7 +13,7 @@ Phase 2 (a later round, not now) builds the host. Do not write host code, TypeSc
 
 ## Five agents, one worktree
 
-All five agents work at the same time in `C:\Users\<user>\zotero-next\.claude\worktrees\wasm-plugins` (branch
+All five agents work at the same time in `C:\Users\<user>\zinc\.claude\worktrees\wasm-plugins` (branch
 `claude/wasm-plugins`, cut from `main`). Each agent owns files. Edit only your own files.
 
 | Area | Owner files |
@@ -37,7 +37,7 @@ All five agents work at the same time in `C:\Users\<user>\zotero-next\.claude\wo
 
 ## Decisions already made (from the spike)
 
-Read `C:\Users\<user>\zotero-next\.claude\worktrees\wasm-plugin-spike-b1f662\docs\developer-guide\wasm-plugins-spike.md` and
+Read `C:\Users\<user>\zinc\.claude\worktrees\wasm-plugin-spike-b1f662\docs\developer-guide\wasm-plugins-spike.md` and
 the spike's WIT at `...\wasm-plugin-spike-b1f662\spikes\wasm-plugins\wit\plugin.wit`. In short:
 
 - Plugins are WebAssembly components (the component model, WIT interfaces), run by Wasmtime (`zhw`).
@@ -63,7 +63,7 @@ the spike's WIT at `...\wasm-plugin-spike-b1f662\spikes\wasm-plugins\wit\plugin.
 - Zotero 7 developer docs: https://www.zotero.org/support/dev/zotero_7_for_developers ; `windingwind/zotero-plugin-toolkit`
   and `windingwind/zotero-types` on GitHub (what real plugins use in practice).
 - Zinc's Zotero-compat layer (a different, JS-sandbox approach; useful as a map of what Zinc already exposes and how):
-  `C:\Users\<user>\zotero-next\.claude\worktrees\zotero-plugins\gpui-ui\src\plugins\` and its doc
+  `C:\Users\<user>\zinc\.claude\worktrees\zotero-plugins\gpui-ui\src\plugins\` and its doc
   `...\zotero-plugins\docs\developer-guide\zotero-plugins.md`. Read-only.
 - Zinc itself, in your worktree: `gpui-ui/src/` (the UI: `itempane/`, `table/`, `sidebar/`, `reader/` including
   `reader/plugins.ts`, `settings/`, `shell/`, `ui/`, `theme.ts`), `core/` (the local server; `core/schema.sql`), and

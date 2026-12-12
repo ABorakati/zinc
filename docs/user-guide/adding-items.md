@@ -88,7 +88,7 @@ The Zinc Word add-in on Windows does not use port 23119 — it talks to Zinc on 
 
 ### Route 2: Zinc's MV3 browser extension (works with or without the app open)
 
-Zinc ships its own clean-room Manifest V3 browser extension (`extension/`, `Apache-2.0`) for Chrome, Edge, and Firefox. It connects through a three-tier waterfall — **Desktop HTTP** (when Zinc is open) → **Native Messaging Host** (`zotero-next-host`, works with the app closed) → **Embedded Browser WASM Library** (your library compiled to WebAssembly inside the extension, with a clean-room EPUB and web-snapshot reader).
+Zinc ships its own clean-room Manifest V3 browser extension (`extension/`, `Apache-2.0`) for Chrome, Edge, and Firefox. It connects through a three-tier waterfall — **Desktop HTTP** (when Zinc is open) → **Native Messaging Host** (`zinc-host`, or `zinc-host.exe` on Windows, works with the app closed) → **Embedded Browser WASM Library** (your library compiled to WebAssembly inside the extension, with a clean-room EPUB and web-snapshot reader).
 
 To set up the unpacked extension on Windows, open **Settings > Integrations** and use **Browser connector (Edge / Chrome)**:
 

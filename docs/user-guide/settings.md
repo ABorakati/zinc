@@ -15,7 +15,7 @@ Where settings are stored:
 | Reading view typography | `reading-settings.json` next to `ui-state.json` |
 | Zotero port compatibility & background service | `zotero-compat.json` next to `ui-state.json` |
 | Quick Copy style | `cite-settings.json` next to the library database |
-| Attachment storage and the Zotero data folder | `zotero-next.config.json` next to the library database |
+| Attachment storage and the Zotero data folder | The Zinc configuration file (`*.config.json`) next to the library database |
 | Better BibTeX | the library database (this computer only) |
 | zotero.org API key | the operating system's secret store, never the library |
 

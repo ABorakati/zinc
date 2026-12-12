@@ -43,7 +43,7 @@ The browser connector has its own signed feed, `latest-extension.json`, separate
 ## Safety
 
 - The feed is a manifest signed with an Ed25519 key. The app only accepts a manifest that verifies against the public key built into it.
-- The download is resumable. On Windows it goes to `%LOCALAPPDATA%\zotero-next-gpui\updates`, on macOS to `~/Library/Application Support/zotero-next-gpui/updates`, on Linux next to the AppImage. Its size and SHA-256 must match the signed manifest, or the file is deleted. It is checked again right before it is installed.
+- The download is resumable. Zinc saves it in its `updates` folder under `%LOCALAPPDATA%` on Windows or `~/Library/Application Support` on macOS. On Linux it goes next to the AppImage. Its size and SHA-256 must match the signed manifest, or the file is deleted. It is checked again right before it is installed.
 - Each platform has its own signed manifest, and Zinc refuses a manifest meant for another platform.
 - A manifest can mark an older install as too old to update in place; it is then told to install by hand.
 - Your library is migrated when the new version first opens it. A backup `library.backup-v<from>-to-v<to>-<time>.sqlite` is made next to the library first (the last 3 are kept). A library that is newer than the app understands is refused, unchanged.

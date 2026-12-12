@@ -33,7 +33,7 @@ The AppImage is a single file that runs without root or administrator rights.
 
 To add Zinc to your applications menu, keep the AppImage in a permanent folder (such as `~/AppImages` or `~/Applications`) and use Gear Lever, AppImageLauncher, or a `.desktop` launcher. PDFs, citations, and imports are 100% built-in; embedded web tabs use WebKitGTK (`libwebkit2gtk-4.1-0`).
 
-Zinc updates itself in place via Velopack ([Updates](updates.md)) when the AppImage lives in a writable folder. Settings and logs stay in `~/.config/zotero-next-gpui`, and libraries stay where you create them (by default `~/.local/share/zotero-next/library.sqlite`).
+Zinc updates itself in place via Velopack ([Updates](updates.md)) when the AppImage lives in a writable folder. Settings and logs stay in the Zinc settings folder under `~/.config`. Libraries stay where you create them (by default in the Zinc data folder under `~/.local/share`).
 
 ## macOS
 
@@ -41,7 +41,7 @@ Zinc updates itself in place via Velopack ([Updates](updates.md)) when the AppIm
 2. Because the build is ad-hoc signed rather than Apple-notarized yet, approve the first launch in Gatekeeper: right-click **Zinc.app** → **Open** → **Open**. On macOS 15+, try opening it once, then open **System Settings → Privacy & Security** and click **Open Anyway**.
 3. Follow First-Run Setup to open or import a library and configure connectors.
 
-Zinc updates itself via Velopack ([Updates](updates.md)). Settings and logs stay in `~/Library/Application Support/zotero-next-gpui`.
+Zinc updates itself via Velopack ([Updates](updates.md)). Settings and logs stay in the Zinc settings folder under `~/Library/Application Support`.
 
 ## Browser Extension & Web Edition (All Platforms)
 

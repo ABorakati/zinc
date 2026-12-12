@@ -154,5 +154,5 @@ desktop. Reopening it reuses the pane's running browser process; that case was n
   matching the plugin's source and on a test that refreshes a document written in its exact format.
 - DOCX saved from Writer: whether LibreOffice exports these reference marks as Word `ADDIN` fields was not checked.
 - No installer or signing. The `.oxt` is installed with Tools > Extensions or `unopkg add`.
-- The pane writes its log to the Word add-in's cache folder (`%LOCALAPPDATA%\ZoteroNextWord\addin.log`, lines starting
+- The pane writes its log to the Word add-in's cache folder (`addin.log` under `%LOCALAPPDATA%`, lines starting
   "libreoffice pane:"). The extension writes to `%LOCALAPPDATA%\ZincLibreOffice\extension.log`.

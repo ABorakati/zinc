@@ -65,7 +65,7 @@ Right-click an item and use the **Attachment Files** submenu:
 - Moving a file is done in steps: the file is copied, checked against the original, recorded in the database, and only then removed from its old place. If something fails the file stays where it was and the result is reported.
 - OneDrive files that are online-only are skipped, not downloaded.
 - Files that cannot be moved (for example a file open in another program) are skipped and reported with a reason.
-- The settings are stored in `zotero-next.config.json`, in the same folder as `library.sqlite`.
+- Zinc stores these settings in its configuration file (`*.config.json`) next to `library.sqlite`.
 
 ## Related
 
