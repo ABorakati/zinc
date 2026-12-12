@@ -40,6 +40,7 @@ mod item_section_panels;
 mod list_scrollbar;
 mod menus_extra;
 mod native_notes;
+mod new_features_random_ui;
 mod note_child_open;
 mod notifications;
 mod plugin_host_ui;

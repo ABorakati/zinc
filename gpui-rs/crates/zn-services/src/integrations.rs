@@ -747,6 +747,103 @@ fn browser_root_exists(target: &NativeHostTarget) -> bool {
         .is_some_and(Path::is_dir)
 }
 
+/// Extract extension IDs from an existing native messaging manifest file (if readable JSON).
+///
+/// For Chromium manifests, extracts `<id>` from valid `"chrome-extension://<id>/"` entries in
+/// `"allowed_origins"`. For Firefox manifests, extracts non-empty strings from
+/// `"allowed_extensions"`.
+fn read_manifest_extension_ids(path: &Path, kind: NativeHostKind) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let key = match kind {
+        NativeHostKind::Chromium => "allowed_origins",
+        NativeHostKind::Firefox => "allowed_extensions",
+    };
+    let Some(arr) = val.get(key).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(Value::as_str)
+        .filter_map(|entry| {
+            let trimmed = entry.trim();
+            match kind {
+                NativeHostKind::Chromium => {
+                    let id = trimmed
+                        .strip_prefix("chrome-extension://")?
+                        .strip_suffix('/')?;
+                    if id.is_empty()
+                        || id.contains('/')
+                        || id.chars().any(char::is_whitespace)
+                    {
+                        None
+                    } else {
+                        Some(id.to_owned())
+                    }
+                }
+                NativeHostKind::Firefox => {
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_owned())
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// Candidate existing manifest paths (current + same-directory legacy + OS legacy target) whose
+/// custom extension IDs should be preserved when rewriting `target`.
+fn manifest_preservation_sources(
+    target: &NativeHostTarget,
+    legacy_targets: &[NativeHostTarget],
+) -> Vec<PathBuf> {
+    let mut paths = vec![target.manifest_path.clone()];
+    if let (Some(parent), Some(name)) = (
+        target.manifest_path.parent(),
+        target.manifest_path.file_name().and_then(|n| n.to_str()),
+    ) {
+        let legacy_name = name.replace(NATIVE_HOST_NAME, LEGACY_NATIVE_HOST_NAME);
+        if legacy_name != name {
+            let sibling = parent.join(legacy_name);
+            if !paths.iter().any(|p| p == &sibling) {
+                paths.push(sibling);
+            }
+        }
+    }
+    for lt in legacy_targets {
+        if lt.browser == target.browser
+            && lt.kind == target.kind
+            && !paths.iter().any(|p| p == &lt.manifest_path)
+        {
+            paths.push(lt.manifest_path.clone());
+        }
+    }
+    paths
+}
+
+/// Merge the default extension ID (first) with any deduplicated custom IDs found in
+/// `existing_paths` (preserving their discovery order).
+fn merged_extension_ids(kind: NativeHostKind, existing_paths: &[PathBuf]) -> Vec<String> {
+    let default_id = match kind {
+        NativeHostKind::Chromium => CONNECTOR_EXTENSION_ID,
+        NativeHostKind::Firefox => FIREFOX_EXTENSION_ID,
+    };
+    let mut ids = vec![default_id.to_owned()];
+    for path in existing_paths {
+        for id in read_manifest_extension_ids(path, kind) {
+            if !ids.iter().any(|existing| existing == &id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
 /// Write the `org.zinc.connector_host` manifests pointing at `host_exe` and delete every
 /// pre-rename `com.zotero_next.connector_host` manifest. With `detected_browsers_only`, skip
 /// browsers whose profile folder does not exist. Returns the manifests now in place.
@@ -756,10 +853,11 @@ pub(super) fn migrate_and_refresh_manifests(
     host_exe: &Path,
     detected_browsers_only: bool,
 ) -> Result<Vec<PathBuf>, String> {
+    let legacy_targets = legacy_native_host_targets_for_os(target_os, base_dir);
     let targets = native_host_targets_for_os(target_os, base_dir)
         .into_iter()
         .filter(|t| !detected_browsers_only || browser_root_exists(t));
-    let written = write_manifests(targets, host_exe)?;
+    let written = write_manifests(targets, &legacy_targets, host_exe)?;
     remove_legacy_manifests(target_os, base_dir)?;
     Ok(written)
 }
@@ -873,28 +971,32 @@ fn delete_legacy_windows_host_keys() {
 }
 
 /// Write one manifest per distinct path; a file that already holds the same JSON is left alone.
+///
+/// Preserves any custom `allowed_origins` / `allowed_extensions` entries already present in either
+/// the target manifest or its corresponding legacy manifest.
 fn write_manifests(
     targets: impl IntoIterator<Item = NativeHostTarget>,
+    legacy_targets: &[NativeHostTarget],
     host_exe: &Path,
 ) -> Result<Vec<PathBuf>, String> {
-    let chromium_json = serde_json::to_string_pretty(&build_chromium_native_host_manifest(
-        host_exe,
-        &[],
-    ))
-    .map_err(|e| format!("failed to serialize Chromium native host manifest: {e}"))?;
-    let firefox_json =
-        serde_json::to_string_pretty(&build_firefox_native_host_manifest(host_exe, &[]))
-            .map_err(|e| format!("failed to serialize Firefox native host manifest: {e}"))?;
-
     let mut written = Vec::new();
     for target in targets {
         if written.iter().any(|p| p == &target.manifest_path) {
             continue;
         }
-        let body = match target.kind {
-            NativeHostKind::Chromium => &chromium_json,
-            NativeHostKind::Firefox => &firefox_json,
+        let sources = manifest_preservation_sources(&target, legacy_targets);
+        let ids = merged_extension_ids(target.kind, &sources);
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let manifest = match target.kind {
+            NativeHostKind::Chromium => build_chromium_native_host_manifest(host_exe, &id_refs),
+            NativeHostKind::Firefox => build_firefox_native_host_manifest(host_exe, &id_refs),
         };
+        let body = serde_json::to_string_pretty(&manifest).map_err(|e| {
+            format!(
+                "failed to serialize native host manifest for {}: {e}",
+                target.browser
+            )
+        })?;
         if std::fs::read(&target.manifest_path).is_ok_and(|old| old == body.as_bytes()) {
             written.push(target.manifest_path);
             continue;
@@ -1340,6 +1442,18 @@ fn handle_chrome_action(action: &str, p: &IntegrationPaths) -> Option<ApiRespons
                 Err(msg) => return Some(json_resp(500, &json!({ "error": msg }))),
             };
             if p.host_install.is_file() {
+                let win_targets = native_host_targets_for_os("windows", &local_app_data);
+                let win_legacy = legacy_native_host_targets_for_os("windows", &local_app_data);
+                // Snapshot custom origins/extensions before install.ps1 overwrites/removes manifests.
+                let mut preserved: Vec<(PathBuf, NativeHostKind, Vec<String>)> = Vec::new();
+                for target in &win_targets {
+                    if preserved.iter().any(|(path, _, _)| path == &target.manifest_path) {
+                        continue;
+                    }
+                    let sources = manifest_preservation_sources(target, &win_legacy);
+                    let ids = merged_extension_ids(target.kind, &sources);
+                    preserved.push((target.manifest_path.clone(), target.kind, ids));
+                }
                 let (code, out) = run_powershell(&p.host_install);
                 if code != 0 {
                     return Some(json_resp(
@@ -1347,19 +1461,54 @@ fn handle_chrome_action(action: &str, p: &IntegrationPaths) -> Option<ApiRespons
                         &json!({ "error": format!("The {action}er failed: {}", tail_lines(&out)) }),
                     ));
                 }
-                // Also register Firefox native messaging host alongside Chrome/Edge.
-                let targets = native_host_targets_for_os("windows", &local_app_data);
-                if let Some(ff) = targets.into_iter().find(|t| t.kind == NativeHostKind::Firefox) {
-                    if let Some(parent) = ff.manifest_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+                // Re-apply preserved custom origins/extensions to both Chromium and Firefox
+                // manifests, and register the Firefox native messaging host alongside Chrome/Edge.
+                for (manifest_path, kind, pre_ids) in preserved {
+                    let mut merged = merged_extension_ids(kind, &[manifest_path.clone()]);
+                    for id in pre_ids {
+                        if !merged.iter().any(|existing| existing == &id) {
+                            merged.push(id);
+                        }
                     }
-                    if let Ok(body) = serde_json::to_string_pretty(
-                        &build_firefox_native_host_manifest(&resolved_exe, &[]),
-                    ) && std::fs::write(&ff.manifest_path, body.as_bytes()).is_ok()
-                        && let Some(reg_key) = ff.registry_key
+                    let id_refs: Vec<&str> = merged.iter().map(String::as_str).collect();
+                    let manifest = match kind {
+                        NativeHostKind::Chromium => {
+                            build_chromium_native_host_manifest(&resolved_exe, &id_refs)
+                        }
+                        NativeHostKind::Firefox => {
+                            build_firefox_native_host_manifest(&resolved_exe, &id_refs)
+                        }
+                    };
+                    if let Some(parent) = manifest_path.parent()
+                        && let Err(e) = std::fs::create_dir_all(parent)
                     {
-                        let _ = reg_set_default_value(reg_key, &ff.manifest_path);
+                        log::info!(
+                            "failed to create native messaging directory {}: {e}",
+                            parent.display()
+                        );
+                        continue;
                     }
+                    match serde_json::to_string_pretty(&manifest) {
+                        Ok(body) => {
+                            if !std::fs::read(&manifest_path)
+                                .is_ok_and(|old| old == body.as_bytes())
+                                && let Err(e) = std::fs::write(&manifest_path, body.as_bytes())
+                            {
+                                log::info!(
+                                    "failed to write native messaging manifest {}: {e}",
+                                    manifest_path.display()
+                                );
+                            }
+                        }
+                        Err(e) => log::info!("failed to serialize native host manifest: {e}"),
+                    }
+                }
+                if let Some(ff) = win_targets
+                    .into_iter()
+                    .find(|t| t.kind == NativeHostKind::Firefox)
+                    && let Some(reg_key) = ff.registry_key
+                {
+                    let _ = reg_set_default_value(reg_key, &ff.manifest_path);
                 }
                 if let Err(msg) = remove_legacy_manifests("windows", &local_app_data) {
                     log::info!("legacy connector host manifests left behind: {msg}");
@@ -2033,6 +2182,143 @@ mod tests {
         let parsed: Value =
             serde_json::from_str(&std::fs::read_to_string(&written[0]).unwrap()).unwrap();
         assert_eq!(parsed["path"], &*stable.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn migrate_and_refresh_manifests_preserves_custom_origins_and_extensions() {
+        let root = scratch_dir("host-preserve-origins");
+        let custom_chrome_id = "eppaficedmefeepfigmgilmbfkdhcdol";
+        let custom_chrome_origin = format!("chrome-extension://{custom_chrome_id}/");
+        let default_chrome_origin = format!("chrome-extension://{CONNECTOR_EXTENSION_ID}/");
+        let custom_firefox_id = "zinc-dev@example.org";
+
+        // 1. Migrating a legacy com.zotero_next.connector_host.json preserves custom origins
+        //    (Chromium) and custom extensions (Firefox) alongside the defaults.
+        let home = root.join("linux-home");
+        let chrome_dir = home
+            .join(".config")
+            .join("google-chrome")
+            .join("NativeMessagingHosts");
+        let firefox_dir = home.join(".mozilla").join("native-messaging-hosts");
+        std::fs::create_dir_all(&chrome_dir).unwrap();
+        std::fs::create_dir_all(&firefox_dir).unwrap();
+
+        let legacy_chrome = chrome_dir.join("com.zotero_next.connector_host.json");
+        std::fs::write(
+            &legacy_chrome,
+            serde_json::to_vec_pretty(&json!({
+                "name": "com.zotero_next.connector_host",
+                "path": "/tmp/.mount_old/usr/bin/zotero-next-host",
+                "type": "stdio",
+                "allowed_origins": [
+                    custom_chrome_origin,
+                    "https://not-an-extension.example/",
+                    "chrome-extension://",
+                    "chrome-extension://has/slash/",
+                    custom_chrome_origin,
+                    default_chrome_origin,
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let legacy_firefox = firefox_dir.join("com.zotero_next.connector_host.json");
+        std::fs::write(
+            &legacy_firefox,
+            serde_json::to_vec_pretty(&json!({
+                "name": "com.zotero_next.connector_host",
+                "path": "/tmp/.mount_old/usr/bin/zotero-next-host",
+                "type": "stdio",
+                "allowed_extensions": [
+                    custom_firefox_id,
+                    "",
+                    "   ",
+                    FIREFOX_EXTENSION_ID,
+                    custom_firefox_id,
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let host_v1 = home.join(".local").join("bin").join("zinc-host");
+        let written = native_impl::migrate_and_refresh_manifests("linux", &home, &host_v1, true)
+            .expect("migrate legacy manifests");
+        assert_eq!(written.len(), 2);
+        assert!(!legacy_chrome.exists());
+        assert!(!legacy_firefox.exists());
+
+        let current_chrome = chrome_dir.join("org.zinc.connector_host.json");
+        let parsed_chrome: Value =
+            serde_json::from_str(&std::fs::read_to_string(&current_chrome).unwrap()).unwrap();
+        assert_eq!(
+            parsed_chrome["allowed_origins"],
+            json!([default_chrome_origin, custom_chrome_origin])
+        );
+
+        let current_firefox = firefox_dir.join("org.zinc.connector_host.json");
+        let parsed_firefox: Value =
+            serde_json::from_str(&std::fs::read_to_string(&current_firefox).unwrap()).unwrap();
+        assert_eq!(
+            parsed_firefox["allowed_extensions"],
+            json!([FIREFOX_EXTENSION_ID, custom_firefox_id])
+        );
+
+        // 2. Re-running sync when org.zinc.connector_host.json already holds a custom origin
+        //    preserves it across refreshes (including when the host binary path changes).
+        let host_v2 = home.join(".local").join("bin").join("zinc-host-v2");
+        let refreshed = native_impl::migrate_and_refresh_manifests("linux", &home, &host_v2, true)
+            .expect("refresh existing manifests");
+        assert_eq!(refreshed.len(), 2);
+
+        let parsed_chrome_v2: Value =
+            serde_json::from_str(&std::fs::read_to_string(&current_chrome).unwrap()).unwrap();
+        assert_eq!(parsed_chrome_v2["path"], &*host_v2.to_string_lossy());
+        assert_eq!(
+            parsed_chrome_v2["allowed_origins"],
+            json!([default_chrome_origin, custom_chrome_origin])
+        );
+
+        let parsed_firefox_v2: Value =
+            serde_json::from_str(&std::fs::read_to_string(&current_firefox).unwrap()).unwrap();
+        assert_eq!(parsed_firefox_v2["path"], &*host_v2.to_string_lossy());
+        assert_eq!(
+            parsed_firefox_v2["allowed_extensions"],
+            json!([FIREFOX_EXTENSION_ID, custom_firefox_id])
+        );
+
+        // 3. Windows legacy folder migration also preserves custom origins across syncs.
+        let win_base = root.join("win-localappdata");
+        let win_legacy_dir = win_base.join("zotero-next-connector-host");
+        std::fs::create_dir_all(&win_legacy_dir).unwrap();
+        std::fs::write(
+            win_legacy_dir.join("com.zotero_next.connector_host.json"),
+            serde_json::to_vec_pretty(&json!({
+                "name": "com.zotero_next.connector_host",
+                "path": "C:\\old\\zotero-next-host.exe",
+                "type": "stdio",
+                "allowed_origins": [custom_chrome_origin]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let win_host = win_base.join("zinc-host.exe");
+        native_impl::migrate_and_refresh_manifests("windows", &win_base, &win_host, false)
+            .expect("windows migrate");
+        let win_current = win_base
+            .join("zinc-connector-host")
+            .join("org.zinc.connector_host.json");
+        let parsed_win: Value =
+            serde_json::from_str(&std::fs::read_to_string(&win_current).unwrap()).unwrap();
+        assert_eq!(
+            parsed_win["allowed_origins"],
+            json!([default_chrome_origin, custom_chrome_origin])
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
