@@ -1,4 +1,4 @@
-//! Entry point of the standalone `zotero-next-host` binary (`connector-host/src/main.ts`).
+//! Entry point of the standalone `zinc-host` binary (`connector-host/src/main.ts`).
 //!
 //! Chrome launches this process for `chrome.runtime.connectNative()`; stdin and stdout carry
 //! 4-byte LE length-prefixed JSON native-messaging frames, so all logs go to stderr.

@@ -21,7 +21,7 @@ use crate::http_client::percent_encode;
 use crate::proxies::{ProxyConfig, ProxyRule};
 
 /// Contact sent with OpenAlex lookups.
-const POLITE_EMAIL: &str = "zinc@zotero-next.local";
+const POLITE_EMAIL: &str = "zinc@zinc.local";
 
 /// Snapshot of a background Find-Full-Text batch job's progress.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

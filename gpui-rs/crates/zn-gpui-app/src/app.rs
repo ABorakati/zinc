@@ -397,6 +397,18 @@ impl ZincApp {
         if !is_demo {
             settings_view.update(cx, |view, cx| view.start_auto_update_checks(cx));
         }
+        // Keep an installed browser connector pointed at this build's zinc-host: a Linux
+        // AppImage mounts at a new path every launch, and updates replace the binary.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !is_demo
+            && !cfg!(test)
+            && std::env::var_os("ZN_TEST_MODE").is_none()
+            && std::env::var_os("ZN_AUTOMATION").is_none()
+        {
+            let _ = std::thread::Builder::new()
+                .name("zinc-host-sync".into())
+                .spawn(zn_services::integrations::sync_native_host_on_startup);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let overlay_host = cx.new(|cx| {
             OverlayHostView::new(state.clone(), cx).with_standalone_integration_dialog(!cfg!(test))

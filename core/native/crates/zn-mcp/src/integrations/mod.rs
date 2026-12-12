@@ -16,9 +16,9 @@ use zn_base::types::{ApiRequest, ApiResponse};
 pub const WORD_ADDIN_KEY: &str =
     r"HKCU\Software\Microsoft\Office\Word\Addins\ZoteroNext.WordAddIn";
 pub const CHROME_HOST_KEY: &str =
-    r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zotero_next.connector_host";
+    r"HKCU\Software\Google\Chrome\NativeMessagingHosts\org.zinc.connector_host";
 pub const EDGE_HOST_KEY: &str =
-    r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.zotero_next.connector_host";
+    r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\org.zinc.connector_host";
 pub const CONNECTOR_EXTENSION_ID: &str = "pakgagonakcalfbmckaolkpidcojacaf";
 pub const UNSUPPORTED_MESSAGE: &str = "These integrations are only available on Windows.";
 
@@ -284,11 +284,8 @@ fn build_paths(repo: &str) -> IntegrationPaths {
         word_built: join_path(repo, &["word", "dist", "addin", "ZoteroNextWord.dll"]),
         host_install: join_path(repo, &["connector-host", "install.ps1"]),
         host_uninstall: join_path(repo, &["connector-host", "uninstall.ps1"]),
-        host_exe: join_path(repo, &["connector-host", "dist", "zotero-next-host.exe"]),
-        extension_dir: join_path(
-            repo,
-            &["..", "zotero-next-connector", "build", "manifestv3"],
-        ),
+        host_exe: join_path(repo, &["connector-host", "dist", "zinc-host.exe"]),
+        extension_dir: join_path(repo, &["extension", "dist"]),
     }
 }
 
@@ -434,7 +431,7 @@ pub fn integrations_status_with(host: &dyn IntegrationsHost) -> IntegrationsStat
             problem: if chrome_avail {
                 None
             } else {
-                Some("The connector or its helper is not built (connector-host\\dist, zotero-next-connector\\build).".to_owned())
+                Some("The connector or its helper is not built (connector-host\\dist, extension\\dist).".to_owned())
             },
             chrome_found,
             edge_found,

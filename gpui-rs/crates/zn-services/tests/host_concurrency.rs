@@ -4,7 +4,7 @@
 //! The server runs in this process (`ConnectorServerHandle`, as the app starts it). The host runs
 //! in a separate process, the way Chrome launches it: this test binary runs itself again with
 //! `ZN_TEST_RUN_HOST=1`, and that child calls the host's own entry point (`run_host`, exactly
-//! what `zotero-next-host` runs) over native-messaging frames on stdin/stdout.
+//! what `zinc-host` runs) over native-messaging frames on stdin/stdout.
 //!
 //! `harness = false` (see Cargo.toml) so `main` can pick the role before any test runs.
 

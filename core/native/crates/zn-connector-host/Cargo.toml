@@ -7,7 +7,7 @@ description = "Standalone native messaging host for Chrome/Edge Zinc Connector."
 publish = false
 
 [[bin]]
-name = "zotero-next-host"
+name = "zinc-host"
 path = "src/main.rs"
 
 [dependencies]

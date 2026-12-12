@@ -24,10 +24,67 @@ pub const CONNECTOR_EXTENSION_ID: &str = "pakgagonakcalfbmckaolkpidcojacaf";
 pub const FIREFOX_EXTENSION_ID: &str = "zinc@borakati.com";
 
 /// Native messaging host identifier registered with Chrome, Chromium, Edge, and Firefox.
-pub const NATIVE_HOST_NAME: &str = "com.zotero_next.connector_host";
+pub const NATIVE_HOST_NAME: &str = "org.zinc.connector_host";
+
+/// Host identifier used before the rename; only read to migrate and remove old registrations.
+#[cfg(not(target_arch = "wasm32"))]
+const LEGACY_NATIVE_HOST_NAME: &str = "com.zotero_next.connector_host";
 
 const NATIVE_HOST_DESCRIPTION: &str =
     "Zinc Connector host: saves from the browser extension into the Zinc library";
+
+/// File name of the browser-connector host binary shipped beside `zinc-gpui`.
+#[cfg(not(target_arch = "wasm32"))]
+const HOST_BINARY: &str = if cfg!(target_os = "windows") {
+    "zinc-host.exe"
+} else {
+    "zinc-host"
+};
+
+/// File name of the host binary before the rename (old `~/.local/bin` copies on Linux).
+#[cfg(not(target_arch = "wasm32"))]
+const LEGACY_HOST_BINARY: &str = "zotero-next-host";
+
+const CHROME_HOST_KEY: &str =
+    r"HKCU\Software\Google\Chrome\NativeMessagingHosts\org.zinc.connector_host";
+const EDGE_HOST_KEY: &str =
+    r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\org.zinc.connector_host";
+const FIREFOX_HOST_KEY: &str =
+    r"HKCU\Software\Mozilla\NativeMessagingHosts\org.zinc.connector_host";
+#[cfg(not(target_arch = "wasm32"))]
+const LEGACY_CHROME_HOST_KEY: &str =
+    r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zotero_next.connector_host";
+#[cfg(not(target_arch = "wasm32"))]
+const LEGACY_EDGE_HOST_KEY: &str =
+    r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.zotero_next.connector_host";
+#[cfg(not(target_arch = "wasm32"))]
+const LEGACY_FIREFOX_HOST_KEY: &str =
+    r"HKCU\Software\Mozilla\NativeMessagingHosts\com.zotero_next.connector_host";
+
+/// The names one host registration uses: manifest `name`, Windows manifest folder, and the
+/// Chrome, Edge, and Firefox HKCU keys.
+struct HostNaming {
+    name: &'static str,
+    windows_dir: &'static str,
+    registry_keys: [&'static str; 3],
+}
+
+const CURRENT_HOST: HostNaming = HostNaming {
+    name: NATIVE_HOST_NAME,
+    windows_dir: "zinc-connector-host",
+    registry_keys: [CHROME_HOST_KEY, EDGE_HOST_KEY, FIREFOX_HOST_KEY],
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+const LEGACY_HOST: HostNaming = HostNaming {
+    name: LEGACY_NATIVE_HOST_NAME,
+    windows_dir: "zotero-next-connector-host",
+    registry_keys: [
+        LEGACY_CHROME_HOST_KEY,
+        LEGACY_EDGE_HOST_KEY,
+        LEGACY_FIREFOX_HOST_KEY,
+    ],
+};
 
 /// Browser family determining whether the native messaging manifest uses `allowed_origins`
 /// (Chromium-based browsers) or `allowed_extensions` (Firefox).
@@ -93,36 +150,45 @@ pub fn build_firefox_native_host_manifest(host_exe: &Path, extension_ids: &[&str
 ///
 /// `base_dir` is `%LOCALAPPDATA%` on Windows and `$HOME` on macOS/Linux.
 pub fn native_host_targets_for_os(target_os: &str, base_dir: &Path) -> Vec<NativeHostTarget> {
-    let host_file = format!("{NATIVE_HOST_NAME}.json");
+    host_targets_for_os(&CURRENT_HOST, target_os, base_dir)
+}
+
+/// Manifest locations (and Windows HKCU keys) of the pre-rename host registration.
+#[cfg(not(target_arch = "wasm32"))]
+fn legacy_native_host_targets_for_os(target_os: &str, base_dir: &Path) -> Vec<NativeHostTarget> {
+    host_targets_for_os(&LEGACY_HOST, target_os, base_dir)
+}
+
+fn host_targets_for_os(
+    naming: &HostNaming,
+    target_os: &str,
+    base_dir: &Path,
+) -> Vec<NativeHostTarget> {
+    let host_file = format!("{}.json", naming.name);
     match target_os {
         "windows" => {
-            let dir = base_dir.join("zotero-next-connector-host");
+            let dir = base_dir.join(naming.windows_dir);
             let chromium_manifest = dir.join(&host_file);
-            let firefox_manifest = dir.join(format!("{NATIVE_HOST_NAME}.firefox.json"));
+            let firefox_manifest = dir.join(format!("{}.firefox.json", naming.name));
+            let [chrome_key, edge_key, firefox_key] = naming.registry_keys;
             vec![
                 NativeHostTarget {
                     browser: "chrome",
                     kind: NativeHostKind::Chromium,
                     manifest_path: chromium_manifest.clone(),
-                    registry_key: Some(
-                        r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zotero_next.connector_host",
-                    ),
+                    registry_key: Some(chrome_key),
                 },
                 NativeHostTarget {
                     browser: "edge",
                     kind: NativeHostKind::Chromium,
                     manifest_path: chromium_manifest,
-                    registry_key: Some(
-                        r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.zotero_next.connector_host",
-                    ),
+                    registry_key: Some(edge_key),
                 },
                 NativeHostTarget {
                     browser: "firefox",
                     kind: NativeHostKind::Firefox,
                     manifest_path: firefox_manifest,
-                    registry_key: Some(
-                        r"HKCU\Software\Mozilla\NativeMessagingHosts\com.zotero_next.connector_host",
-                    ),
+                    registry_key: Some(firefox_key),
                 },
             ]
         }
@@ -219,15 +285,6 @@ pub fn native_host_targets_for_os(target_os: &str, base_dir: &Path) -> Vec<Nativ
 
 #[cfg(target_os = "windows")]
 const WORD_ADDIN_KEY: &str = r"HKCU\Software\Microsoft\Office\Word\Addins\ZoteroNext.WordAddIn";
-#[cfg(target_os = "windows")]
-const CHROME_HOST_KEY: &str =
-    r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zotero_next.connector_host";
-#[cfg(target_os = "windows")]
-const EDGE_HOST_KEY: &str =
-    r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.zotero_next.connector_host";
-#[cfg(target_os = "windows")]
-const FIREFOX_HOST_KEY: &str =
-    r"HKCU\Software\Mozilla\NativeMessagingHosts\com.zotero_next.connector_host";
 
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 const UNSUPPORTED_WORD_MSG: &str =
@@ -432,14 +489,10 @@ fn integration_paths(repo: &Path) -> IntegrationPaths {
         local_ext
     };
 
-    let host_bin = if cfg!(target_os = "windows") {
-        "zotero-next-host.exe"
-    } else {
-        "zotero-next-host"
-    };
+    let host_bin = HOST_BINARY;
 
     // Support both the packaged Velopack layout (`word/addin/ZoteroNextWord.dll`,
-    // `connector/{install.ps1,uninstall.ps1,zotero-next-host.exe}`) and the dev repo layout.
+    // `connector/{install.ps1,uninstall.ps1,zinc-host.exe}`) and the dev repo layout.
     let packaged_word_dll = repo.join("word").join("addin").join("ZoteroNextWord.dll");
     let dev_word_dll = repo
         .join("word")
@@ -519,9 +572,309 @@ fn canonical_manifest_host_path(host_exe: &Path) -> PathBuf {
     resolved
 }
 
-pub(super) fn write_native_host_manifests_for_os(
+/// The OS layout [`native_host_targets_for_os`] uses for this build.
+#[cfg(not(target_os = "windows"))]
+const HOST_OS: &str = if cfg!(target_os = "macos") {
+    "macos"
+} else {
+    "linux"
+};
+
+/// Linux and other desktop Unixes share the XDG layout (`~/.config`, `~/.local/bin`).
+fn is_linux_like(target_os: &str) -> bool {
+    !matches!(target_os, "windows" | "macos")
+}
+
+fn local_bin(home: &Path) -> PathBuf {
+    home.join(".local").join("bin")
+}
+
+/// Delete a file that may already be gone; any other failure is logged.
+fn remove_file_if_present(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::info!("could not remove {}: {e}", path.display());
+    }
+}
+
+/// True when both paths exist and resolve to the same file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(x), Ok(y)) if x == y
+    )
+}
+
+/// Path the browser manifests point at for a host bundled at `bundled_exe`.
+///
+/// On Linux, Zinc often runs from an AppImage whose mount (`/tmp/.mount_*`) disappears when
+/// Zinc exits, so the host lives at `~/.local/bin/zinc-host`. On macOS (`Zinc.app`) and Windows
+/// (`connector\zinc-host.exe`) the bundled binary sits in the install folder that Velopack
+/// updates in place, so it is already stable.
+pub fn stable_native_host_path(target_os: &str, bundled_exe: &Path, home: &Path) -> PathBuf {
+    if is_linux_like(target_os) {
+        local_bin(home).join(HOST_BINARY)
+    } else {
+        bundled_exe.to_path_buf()
+    }
+}
+
+/// Copy `bundled_exe` to `stable_dst` unless `stable_dst` already holds the same bytes.
+///
+/// The copy goes to a temp sibling first and is renamed over `stable_dst`, so a browser that
+/// runs the old host keeps its file and never starts a half-written one. Returns `Ok(true)`
+/// when a new copy was written and `Ok(false)` when `stable_dst` was already current.
+pub fn sync_bundled_host_binary(bundled_exe: &Path, stable_dst: &Path) -> Result<bool, String> {
+    let src_len = std::fs::metadata(bundled_exe)
+        .map_err(|e| format!("cannot read connector host {}: {e}", bundled_exe.display()))?
+        .len();
+    if same_file(bundled_exe, stable_dst) {
+        return Ok(false);
+    }
+    if let Ok(dst_meta) = std::fs::metadata(stable_dst)
+        && dst_meta.len() == src_len
+        && is_executable(&dst_meta)
+        && same_bytes(bundled_exe, stable_dst).unwrap_or(false)
+    {
+        return Ok(false);
+    }
+
+    let parent = stable_dst
+        .parent()
+        .ok_or_else(|| format!("{} has no parent folder", stable_dst.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    let mut tmp_name = stable_dst
+        .file_name()
+        .unwrap_or(std::ffi::OsStr::new(HOST_BINARY))
+        .to_os_string();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = parent.join(tmp_name);
+    let copied =
+        copy_executable(bundled_exe, &tmp).and_then(|()| std::fs::rename(&tmp, stable_dst));
+    if let Err(e) = copied {
+        remove_file_if_present(&tmp);
+        return Err(format!(
+            "failed to update connector host {}: {e}",
+            stable_dst.display()
+        ));
+    }
+    Ok(true)
+}
+
+fn copy_executable(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::copy(src, dst)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Compare two files chunk by chunk; stops at the first difference.
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    const CHUNK: usize = 64 * 1024;
+    let mut fa = std::fs::File::open(a)?;
+    let mut fb = std::fs::File::open(b)?;
+    let mut buf_a = vec![0u8; CHUNK];
+    let mut buf_b = vec![0u8; CHUNK];
+    loop {
+        let na = read_full(&mut fa, &mut buf_a)?;
+        let nb = read_full(&mut fb, &mut buf_b)?;
+        if na != nb || buf_a[..na] != buf_b[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Fill `buf` unless the file ends first; returns the number of bytes read.
+fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// Put the host where the manifests can point at it for good and return that path.
+///
+/// On Linux this copies `bundled_exe` to `~/.local/bin/zinc-host` and removes the pre-rename
+/// `~/.local/bin/zotero-next-host`.
+fn install_host_binary(
+    target_os: &str,
+    bundled_exe: &Path,
+    home: &Path,
+) -> Result<PathBuf, String> {
+    let stable = stable_native_host_path(target_os, bundled_exe, home);
+    if stable != bundled_exe {
+        sync_bundled_host_binary(bundled_exe, &stable)?;
+    }
+    if is_linux_like(target_os) {
+        remove_file_if_present(&local_bin(home).join(LEGACY_HOST_BINARY));
+    }
+    Ok(canonical_manifest_host_path(&stable))
+}
+
+/// A browser counts as present when the folder holding its `NativeMessagingHosts` folder
+/// exists (`~/.config/google-chrome`, `~/.mozilla`, ...); on Windows that is `%LOCALAPPDATA%`.
+fn browser_root_exists(target: &NativeHostTarget) -> bool {
+    target
+        .manifest_path
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(Path::is_dir)
+}
+
+/// Write the `org.zinc.connector_host` manifests pointing at `host_exe` and delete every
+/// pre-rename `com.zotero_next.connector_host` manifest. With `detected_browsers_only`, skip
+/// browsers whose profile folder does not exist. Returns the manifests now in place.
+pub(super) fn migrate_and_refresh_manifests(
     target_os: &str,
     base_dir: &Path,
+    host_exe: &Path,
+    detected_browsers_only: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let targets = native_host_targets_for_os(target_os, base_dir)
+        .into_iter()
+        .filter(|t| !detected_browsers_only || browser_root_exists(t));
+    let written = write_manifests(targets, host_exe)?;
+    remove_legacy_manifests(target_os, base_dir)?;
+    Ok(written)
+}
+
+/// Startup refresh for one OS layout under `base_dir` (`$HOME`, or `%LOCALAPPDATA%` on Windows).
+///
+/// Does nothing unless the connector was installed before: a current or legacy manifest, a
+/// `~/.local/bin` copy on Linux, or `registered()` (checked last; Windows HKCU keys).
+/// Returns the manifests now in place, or `None` when nothing was installed.
+pub(super) fn refresh_installed_host(
+    target_os: &str,
+    base_dir: &Path,
+    bundled: &Path,
+    registered: impl FnOnce() -> bool,
+) -> Result<Option<Vec<PathBuf>>, String> {
+    let installed = native_host_targets_for_os(target_os, base_dir)
+        .into_iter()
+        .chain(legacy_native_host_targets_for_os(target_os, base_dir))
+        .any(|t| t.manifest_path.is_file())
+        || (is_linux_like(target_os)
+            && [HOST_BINARY, LEGACY_HOST_BINARY]
+                .iter()
+                .any(|name| local_bin(base_dir).join(name).is_file()))
+        || registered();
+    if !installed {
+        return Ok(None);
+    }
+    let host = install_host_binary(target_os, bundled, base_dir)?;
+    migrate_and_refresh_manifests(target_os, base_dir, &host, true).map(Some)
+}
+
+/// The host shipped with this build: `connector/zinc-host.exe` (Windows packages) or
+/// `zinc-host` beside `current_exe()` (macOS `Zinc.app/Contents/MacOS`, Linux AppImage).
+fn bundled_host_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    [
+        dir.join("connector").join(HOST_BINARY),
+        dir.join(HOST_BINARY),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+/// Keep an existing browser-connector registration pointed at this build's `zinc-host`.
+///
+/// Meant to run once per launch on a background thread. It does nothing when this build ships
+/// no `zinc-host` (a `cargo run` session) or the connector was never installed. Otherwise it
+/// refreshes the `org.zinc.connector_host` manifests (and HKCU keys on Windows), removes
+/// pre-rename `com.zotero_next.connector_host` registrations, and on Linux copies the host out
+/// of the AppImage mount into `~/.local/bin`. Never panics; logs only.
+pub fn sync_native_host_on_startup() {
+    let Some(bundled) = bundled_host_exe() else {
+        log::debug!("no bundled zinc-host beside the app; connector host sync skipped");
+        return;
+    };
+    match sync_native_host_for_host_os(&bundled) {
+        Ok(Some(manifests)) => log::info!(
+            "browser connector host is current ({} manifests)",
+            manifests.len()
+        ),
+        Ok(None) => log::debug!("browser connector host not installed; startup sync skipped"),
+        Err(e) => log::info!("browser connector host startup sync failed: {e}"),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn sync_native_host_for_host_os(bundled: &Path) -> Result<Option<Vec<PathBuf>>, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "HOME environment variable is not set.".to_owned())?;
+    refresh_installed_host(HOST_OS, Path::new(&home), bundled, || false)
+}
+
+#[cfg(target_os = "windows")]
+fn sync_native_host_for_host_os(bundled: &Path) -> Result<Option<Vec<PathBuf>>, String> {
+    let local_app_data = windows_local_app_data()?;
+    let registered = || {
+        CURRENT_HOST
+            .registry_keys
+            .iter()
+            .chain(&LEGACY_HOST.registry_keys)
+            .any(|key| reg_key_exists(key))
+    };
+    let Some(written) = refresh_installed_host("windows", &local_app_data, bundled, registered)?
+    else {
+        return Ok(None);
+    };
+    register_windows_host_keys(&local_app_data)?;
+    Ok(Some(written))
+}
+
+/// Point the current HKCU keys at the `%LOCALAPPDATA%\zinc-connector-host` manifests and delete
+/// the pre-rename keys.
+#[cfg(target_os = "windows")]
+fn register_windows_host_keys(local_app_data: &Path) -> Result<(), String> {
+    for target in native_host_targets_for_os("windows", local_app_data) {
+        if let Some(reg_key) = target.registry_key {
+            reg_set_default_value(reg_key, &target.manifest_path)?;
+        }
+    }
+    delete_legacy_windows_host_keys();
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn delete_legacy_windows_host_keys() {
+    for key in LEGACY_HOST.registry_keys {
+        reg_delete_key_quiet(key);
+    }
+}
+
+/// Write one manifest per distinct path; a file that already holds the same JSON is left alone.
+fn write_manifests(
+    targets: impl IntoIterator<Item = NativeHostTarget>,
     host_exe: &Path,
 ) -> Result<Vec<PathBuf>, String> {
     let chromium_json = serde_json::to_string_pretty(&build_chromium_native_host_manifest(
@@ -534,8 +887,16 @@ pub(super) fn write_native_host_manifests_for_os(
             .map_err(|e| format!("failed to serialize Firefox native host manifest: {e}"))?;
 
     let mut written = Vec::new();
-    for target in native_host_targets_for_os(target_os, base_dir) {
+    for target in targets {
         if written.iter().any(|p| p == &target.manifest_path) {
+            continue;
+        }
+        let body = match target.kind {
+            NativeHostKind::Chromium => &chromium_json,
+            NativeHostKind::Firefox => &firefox_json,
+        };
+        if std::fs::read(&target.manifest_path).is_ok_and(|old| old == body.as_bytes()) {
+            written.push(target.manifest_path);
             continue;
         }
         if let Some(parent) = target.manifest_path.parent() {
@@ -546,10 +907,6 @@ pub(super) fn write_native_host_manifests_for_os(
                 )
             })?;
         }
-        let body = match target.kind {
-            NativeHostKind::Chromium => &chromium_json,
-            NativeHostKind::Firefox => &firefox_json,
-        };
         std::fs::write(&target.manifest_path, body.as_bytes()).map_err(|e| {
             format!(
                 "failed to write native messaging manifest {}: {e}",
@@ -561,13 +918,32 @@ pub(super) fn write_native_host_manifests_for_os(
     Ok(written)
 }
 
+/// Remove the current and the pre-rename manifests; returns the files deleted.
 pub(super) fn remove_native_host_manifests_for_os(
     target_os: &str,
     base_dir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
+    let mut removed = remove_manifests(native_host_targets_for_os(target_os, base_dir))?;
+    removed.extend(remove_legacy_manifests(target_os, base_dir)?);
+    Ok(removed)
+}
+
+/// Remove the pre-rename manifests and, on Windows, their now-empty
+/// `%LOCALAPPDATA%\zotero-next-connector-host` folder.
+fn remove_legacy_manifests(target_os: &str, base_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let removed = remove_manifests(legacy_native_host_targets_for_os(target_os, base_dir))?;
+    if target_os == "windows" {
+        let _ = std::fs::remove_dir(base_dir.join(LEGACY_HOST.windows_dir));
+    }
+    Ok(removed)
+}
+
+fn remove_manifests(
+    targets: impl IntoIterator<Item = NativeHostTarget>,
+) -> Result<Vec<PathBuf>, String> {
     let mut removed = Vec::new();
     let mut seen = Vec::new();
-    for target in native_host_targets_for_os(target_os, base_dir) {
+    for target in targets {
         if seen.iter().any(|p| p == &target.manifest_path) {
             continue;
         }
@@ -739,12 +1115,7 @@ fn native_host_manifest_exists(browser: &str) -> bool {
         return false;
     };
     let h = PathBuf::from(home);
-    let target_os = if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    };
-    native_host_targets_for_os(target_os, &h)
+    native_host_targets_for_os(HOST_OS, &h)
         .into_iter()
         .filter(|t| match browser {
             "edge" => t.browser == "edge",
@@ -810,7 +1181,7 @@ pub fn integrations_status_for_repo(repo: &Path) -> IntegrationsStatus {
                 problem: if chrome_avail {
                     None
                 } else {
-                    Some("The connector or its helper is not built (connector-host\\dist, zotero-next-connector\\build).".to_owned())
+                    Some("The connector or its helper is not built (connector-host\\dist, extension\\dist).".to_owned())
                 },
                 chrome_found,
                 edge_found,
@@ -838,7 +1209,7 @@ pub fn integrations_status_for_repo(repo: &Path) -> IntegrationsStatus {
         } else if !chrome_found && !edge_found && !firefox_found {
             Some("No supported browser (Chrome, Chromium, Edge, or Firefox) was detected.".to_owned())
         } else {
-            Some("The browser connector helper binary (zotero-next-host) is not built or bundled yet.".to_owned())
+            Some("The browser connector helper binary (zinc-host) is not built or bundled yet.".to_owned())
         };
 
         IntegrationsStatus {
@@ -990,18 +1361,18 @@ fn handle_chrome_action(action: &str, p: &IntegrationPaths) -> Option<ApiRespons
                         let _ = reg_set_default_value(reg_key, &ff.manifest_path);
                     }
                 }
+                if let Err(msg) = remove_legacy_manifests("windows", &local_app_data) {
+                    log::info!("legacy connector host manifests left behind: {msg}");
+                }
+                delete_legacy_windows_host_keys();
             } else {
                 if let Err(msg) =
-                    write_native_host_manifests_for_os("windows", &local_app_data, &resolved_exe)
+                    migrate_and_refresh_manifests("windows", &local_app_data, &resolved_exe, false)
                 {
                     return Some(json_resp(500, &json!({ "error": msg })));
                 }
-                for target in native_host_targets_for_os("windows", &local_app_data) {
-                    if let Some(reg_key) = target.registry_key
-                        && let Err(msg) = reg_set_default_value(reg_key, &target.manifest_path)
-                    {
-                        return Some(json_resp(500, &json!({ "error": msg })));
-                    }
+                if let Err(msg) = register_windows_host_keys(&local_app_data) {
+                    return Some(json_resp(500, &json!({ "error": msg })));
                 }
             }
             return Some(json_resp(
@@ -1021,6 +1392,7 @@ fn handle_chrome_action(action: &str, p: &IntegrationPaths) -> Option<ApiRespons
                 ));
             }
             reg_delete_key_quiet(FIREFOX_HOST_KEY);
+            delete_legacy_windows_host_keys();
             if let Some(ref lad) = local_app_data {
                 let _ = remove_native_host_manifests_for_os("windows", lad);
             }
@@ -1028,6 +1400,7 @@ fn handle_chrome_action(action: &str, p: &IntegrationPaths) -> Option<ApiRespons
             reg_delete_key_quiet(CHROME_HOST_KEY);
             reg_delete_key_quiet(EDGE_HOST_KEY);
             reg_delete_key_quiet(FIREFOX_HOST_KEY);
+            delete_legacy_windows_host_keys();
             if let Some(ref lad) = local_app_data
                 && let Err(msg) = remove_native_host_manifests_for_os("windows", lad)
             {
@@ -1049,21 +1422,20 @@ fn handle_chrome_action(action: &str, p: &IntegrationPaths) -> Option<ApiRespons
             ));
         };
         let home = PathBuf::from(home_raw);
-        let target_os = if cfg!(target_os = "macos") {
-            "macos"
-        } else {
-            "linux"
-        };
 
         if action == "install" {
             if !p.host_exe.is_file() {
                 return Some(json_resp(
                     409,
-                    &json!({ "error": "The connector helper binary (zotero-next-host) is not built or bundled yet." }),
+                    &json!({ "error": "The connector helper binary (zinc-host) is not built or bundled yet." }),
                 ));
             }
-            let resolved_exe = canonical_manifest_host_path(&p.host_exe);
-            match write_native_host_manifests_for_os(target_os, &home, &resolved_exe) {
+            // On Linux the manifests point at ~/.local/bin/zinc-host, never at the AppImage mount.
+            let resolved_exe = match install_host_binary(HOST_OS, &p.host_exe, &home) {
+                Ok(path) => path,
+                Err(msg) => return Some(json_resp(500, &json!({ "error": msg }))),
+            };
+            match migrate_and_refresh_manifests(HOST_OS, &home, &resolved_exe, false) {
                 Ok(written) => {
                     let paths: Vec<String> = written
                         .iter()
@@ -1081,8 +1453,17 @@ fn handle_chrome_action(action: &str, p: &IntegrationPaths) -> Option<ApiRespons
                 Err(msg) => Some(json_resp(500, &json!({ "error": msg }))),
             }
         } else {
-            match remove_native_host_manifests_for_os(target_os, &home) {
+            match remove_native_host_manifests_for_os(HOST_OS, &home) {
                 Ok(removed) => {
+                    if is_linux_like(HOST_OS) {
+                        let bin = local_bin(&home);
+                        let stable = bin.join(HOST_BINARY);
+                        // A package that installs zinc-host into ~/.local/bin itself keeps it.
+                        if !same_file(&stable, &p.host_exe) {
+                            remove_file_if_present(&stable);
+                        }
+                        remove_file_if_present(&bin.join(LEGACY_HOST_BINARY));
+                    }
                     let paths: Vec<String> = removed
                         .iter()
                         .map(|path| path.to_string_lossy().into_owned())
@@ -1210,8 +1591,9 @@ fn run_chrome_action_direct(
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_impl::{
     default_integrations_repo, handle_integrations_api, install_browser_connector,
-    install_word_addin, integrations_status, integrations_status_for_repo,
-    uninstall_browser_connector, uninstall_word_addin,
+    install_word_addin, integrations_status, integrations_status_for_repo, stable_native_host_path,
+    sync_bundled_host_binary, sync_native_host_on_startup, uninstall_browser_connector,
+    uninstall_word_addin,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -1362,11 +1744,11 @@ mod tests {
 
     #[test]
     fn native_host_manifests_match_chromium_and_firefox_schemas() {
-        let host = Path::new("/opt/zinc/zotero-next-host");
+        let host = Path::new("/opt/zinc/zinc-host");
         let chromium = build_chromium_native_host_manifest(host, &[]);
-        assert_eq!(chromium["name"], NATIVE_HOST_NAME);
+        assert_eq!(chromium["name"], "org.zinc.connector_host");
         assert_eq!(chromium["type"], "stdio");
-        assert_eq!(chromium["path"], "/opt/zinc/zotero-next-host");
+        assert_eq!(chromium["path"], "/opt/zinc/zinc-host");
         assert_eq!(
             chromium["allowed_origins"],
             json!([format!("chrome-extension://{CONNECTOR_EXTENSION_ID}/")])
@@ -1376,7 +1758,7 @@ mod tests {
         let firefox = build_firefox_native_host_manifest(host, &[]);
         assert_eq!(firefox["name"], NATIVE_HOST_NAME);
         assert_eq!(firefox["type"], "stdio");
-        assert_eq!(firefox["path"], "/opt/zinc/zotero-next-host");
+        assert_eq!(firefox["path"], "/opt/zinc/zinc-host");
         assert_eq!(firefox["allowed_extensions"], json!(["zinc@borakati.com"]));
         assert!(firefox.get("allowed_origins").is_none());
     }
@@ -1396,22 +1778,22 @@ mod tests {
                 (
                     "chrome",
                     NativeHostKind::Chromium,
-                    "/Users/ada/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                    "/Users/ada/Library/Application Support/Google/Chrome/NativeMessagingHosts/org.zinc.connector_host.json".to_owned()
                 ),
                 (
                     "chromium",
                     NativeHostKind::Chromium,
-                    "/Users/ada/Library/Application Support/Chromium/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                    "/Users/ada/Library/Application Support/Chromium/NativeMessagingHosts/org.zinc.connector_host.json".to_owned()
                 ),
                 (
                     "edge",
                     NativeHostKind::Chromium,
-                    "/Users/ada/Library/Application Support/Microsoft Edge/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                    "/Users/ada/Library/Application Support/Microsoft Edge/NativeMessagingHosts/org.zinc.connector_host.json".to_owned()
                 ),
                 (
                     "firefox",
                     NativeHostKind::Firefox,
-                    "/Users/ada/Library/Application Support/Mozilla/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                    "/Users/ada/Library/Application Support/Mozilla/NativeMessagingHosts/org.zinc.connector_host.json".to_owned()
                 ),
             ]
         );
@@ -1427,22 +1809,22 @@ mod tests {
                 (
                     "chrome",
                     NativeHostKind::Chromium,
-                    "/home/ada/.config/google-chrome/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                    "/home/ada/.config/google-chrome/NativeMessagingHosts/org.zinc.connector_host.json".to_owned()
                 ),
                 (
                     "chromium",
                     NativeHostKind::Chromium,
-                    "/home/ada/.config/chromium/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                    "/home/ada/.config/chromium/NativeMessagingHosts/org.zinc.connector_host.json".to_owned()
                 ),
                 (
                     "edge",
                     NativeHostKind::Chromium,
-                    "/home/ada/.config/microsoft-edge/NativeMessagingHosts/com.zotero_next.connector_host.json".to_owned()
+                    "/home/ada/.config/microsoft-edge/NativeMessagingHosts/org.zinc.connector_host.json".to_owned()
                 ),
                 (
                     "firefox",
                     NativeHostKind::Firefox,
-                    "/home/ada/.mozilla/native-messaging-hosts/com.zotero_next.connector_host.json".to_owned()
+                    "/home/ada/.mozilla/native-messaging-hosts/org.zinc.connector_host.json".to_owned()
                 ),
             ]
         );
@@ -1451,23 +1833,34 @@ mod tests {
         assert_eq!(win.len(), 3);
         assert_eq!(
             win[0].registry_key,
-            Some(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zotero_next.connector_host")
+            Some(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\org.zinc.connector_host")
         );
         assert_eq!(
             win[1].registry_key,
-            Some(r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.zotero_next.connector_host")
+            Some(r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\org.zinc.connector_host")
         );
         assert_eq!(
             win[2].registry_key,
-            Some(r"HKCU\Software\Mozilla\NativeMessagingHosts\com.zotero_next.connector_host")
+            Some(r"HKCU\Software\Mozilla\NativeMessagingHosts\org.zinc.connector_host")
         );
         assert_eq!(
             norm(&win[0].manifest_path),
-            "C:/Users/Ada/AppData/Local/zotero-next-connector-host/com.zotero_next.connector_host.json"
+            "C:/Users/Ada/AppData/Local/zinc-connector-host/org.zinc.connector_host.json"
         );
         assert_eq!(
             norm(&win[2].manifest_path),
-            "C:/Users/Ada/AppData/Local/zotero-next-connector-host/com.zotero_next.connector_host.firefox.json"
+            "C:/Users/Ada/AppData/Local/zinc-connector-host/org.zinc.connector_host.firefox.json"
+        );
+
+        let legacy_win =
+            legacy_native_host_targets_for_os("windows", Path::new("C:/Users/Ada/AppData/Local"));
+        assert_eq!(
+            norm(&legacy_win[0].manifest_path),
+            "C:/Users/Ada/AppData/Local/zotero-next-connector-host/com.zotero_next.connector_host.json"
+        );
+        assert_eq!(
+            legacy_win[2].registry_key,
+            Some(r"HKCU\Software\Mozilla\NativeMessagingHosts\com.zotero_next.connector_host")
         );
     }
 
@@ -1479,16 +1872,13 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        let fake_host = root.join("zotero-next-host");
+        let fake_host = root.join("zinc-host");
 
         for target_os in ["macos", "linux", "windows"] {
             let base = root.join(target_os);
-            let written = native_impl::write_native_host_manifests_for_os(
-                target_os,
-                &base,
-                &fake_host,
-            )
-            .expect("write manifests");
+            let written =
+                native_impl::migrate_and_refresh_manifests(target_os, &base, &fake_host, false)
+                    .expect("write manifests");
             assert!(!written.is_empty());
 
             for target in native_host_targets_for_os(target_os, &base) {
@@ -1524,6 +1914,125 @@ mod tests {
                 assert!(!target.manifest_path.exists());
             }
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A fresh, empty temp folder unique to this test and process.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("zn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sync_bundled_host_binary_copies_skips_identical_and_replaces_changed() {
+        let root = scratch_dir("host-binary-sync");
+        let bundled = root.join("mount").join("zinc-host");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"host v1").unwrap();
+        let stable = root.join(".local").join("bin").join("zinc-host");
+
+        assert_eq!(sync_bundled_host_binary(&bundled, &stable), Ok(true));
+        assert_eq!(std::fs::read(&stable).unwrap(), b"host v1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&stable).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+
+        assert_eq!(sync_bundled_host_binary(&bundled, &stable), Ok(false));
+        assert_eq!(sync_bundled_host_binary(&bundled, &bundled), Ok(false));
+
+        // Same length, different bytes: an update must still replace the copy.
+        std::fs::write(&bundled, b"host v2").unwrap();
+        assert_eq!(sync_bundled_host_binary(&bundled, &stable), Ok(true));
+        assert_eq!(std::fs::read(&stable).unwrap(), b"host v2");
+
+        let leftovers: Vec<_> = std::fs::read_dir(stable.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("zinc-host")]);
+
+        assert!(sync_bundled_host_binary(&root.join("missing"), &stable).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn migrate_and_refresh_manifests_replaces_legacy_manifest() {
+        let home = scratch_dir("host-manifest-migrate");
+        let legacy_dir = home
+            .join(".config")
+            .join("google-chrome")
+            .join("NativeMessagingHosts");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy = legacy_dir.join("com.zotero_next.connector_host.json");
+        std::fs::write(
+            &legacy,
+            br#"{"path":"/tmp/.mount_old/usr/bin/zotero-next-host"}"#,
+        )
+        .unwrap();
+        let host = home.join(".local").join("bin").join("zinc-host");
+
+        let written = native_impl::migrate_and_refresh_manifests("linux", &home, &host, true)
+            .expect("migrate manifests");
+
+        let current = legacy_dir.join("org.zinc.connector_host.json");
+        assert_eq!(written, vec![current.clone()]);
+        assert!(!legacy.exists());
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&current).unwrap()).unwrap();
+        assert_eq!(parsed["name"], "org.zinc.connector_host");
+        assert_eq!(parsed["path"], &*host.to_string_lossy());
+        // Browsers without a profile folder get no manifest at startup.
+        assert!(!home.join(".mozilla").exists());
+        assert!(!home.join(".config").join("chromium").exists());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_refresh_moves_linux_host_out_of_appimage_mount() {
+        let root = scratch_dir("host-startup-refresh");
+        let home = root.join("home");
+        let bundled = root.join("mount").join("usr").join("bin").join("zinc-host");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"host").unwrap();
+
+        // Never installed: nothing is written.
+        std::fs::create_dir_all(home.join(".mozilla")).unwrap();
+        assert_eq!(
+            native_impl::refresh_installed_host("linux", &home, &bundled, || false),
+            Ok(None)
+        );
+        assert!(!home.join(".local").exists());
+
+        // A pre-rename install: legacy manifest plus legacy ~/.local/bin copy.
+        let ff_dir = home.join(".mozilla").join("native-messaging-hosts");
+        std::fs::create_dir_all(&ff_dir).unwrap();
+        std::fs::write(ff_dir.join("com.zotero_next.connector_host.json"), b"{}").unwrap();
+        let bin = home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("zotero-next-host"), b"old").unwrap();
+
+        let written = native_impl::refresh_installed_host("linux", &home, &bundled, || false)
+            .expect("refresh")
+            .expect("installed");
+        let stable = std::fs::canonicalize(bin.join("zinc-host")).unwrap();
+        assert_eq!(std::fs::read(&stable).unwrap(), b"host");
+        assert!(!bin.join("zotero-next-host").exists());
+        assert!(!ff_dir.join("com.zotero_next.connector_host.json").exists());
+        assert_eq!(written, vec![ff_dir.join("org.zinc.connector_host.json")]);
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&written[0]).unwrap()).unwrap();
+        assert_eq!(parsed["path"], &*stable.to_string_lossy());
 
         let _ = std::fs::remove_dir_all(&root);
     }
