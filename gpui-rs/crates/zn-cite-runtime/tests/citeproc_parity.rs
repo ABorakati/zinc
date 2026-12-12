@@ -12,8 +12,10 @@
 //! * `X`  real difference in text
 //! * `E`  an engine failed, fell back to another engine, or only one of them failed
 //!
-//! The test fails on any cell worse than `~` unless a [`KNOWN`] entry tolerates it (with a reason).
-//! Allowlisted cells print as `m*` / `X*` in the report. The report is printed (use `--nocapture`)
+//! The two engines must give byte-identical HTML: the test fails on any cell that is not `=`
+//! unless a [`KNOWN`] entry tolerates it, and a KNOWN entry is only for a bug in citeproc-js
+//! (what Zotero shows) that citeproc-rs deliberately does not copy, with the reason.
+//! Allowlisted cells print as `~*` / `m*` / `X*` in the report. The report is printed (use `--nocapture`)
 //! and written to `$ZN_PARITY_REPORT`, default `<target>/tmp/citeproc_parity_report.md`.
 //!
 //! Run:
@@ -117,6 +119,8 @@ const STYLES_NOTES_OTHER: &[StyleSpec] = &[
     StyleSpec { label: "oscola", src: StyleSrc::Id("oscola") },
     StyleSpec { label: "mhra", src: StyleSrc::Id("modern-humanities-research-association") },
     StyleSpec { label: "turabian", src: StyleSrc::Id("turabian-fullnote-bibliography") },
+    // The one built-in style with `display="block"` (author block above each entry).
+    StyleSpec { label: "aaa", src: StyleSrc::Id("american-anthropological-association") },
 ];
 
 fn xml_is_note(xml: &str) -> bool {
@@ -269,6 +273,15 @@ fn corpus() -> Vec<Value> {
                        { "family": "O'Brien", "given": "Seán" }],
             "container-title": "Annalen der Physik", "volume": "9", "page": "1-12",
             "issued": { "date-parts": [[2011]] }
+        }),
+        // Characters the HTML writers escape or convert: & < >, straight quotes, Unicode
+        // superscripts (each becomes <sup>) and subscripts (kept as they are), a double space.
+        json!({
+            "id": "chars1", "type": "article-journal",
+            "title": "Uptake of CO₂ and H₂O in 2ⁿᵈ-generation crops™: yields <5% & \"field\" trials",
+            "author": [{ "family": "D'Arcy", "given": "Ellen" }],
+            "container-title": "Revue d'écologie  appliquée", "volume": "3", "page": "7-19",
+            "issued": { "date-parts": [[2022]] }
         }),
         // Dates.
         json!({
@@ -448,6 +461,7 @@ fn scenarios() -> Vec<Scenario> {
         plain("creators", singles(&["art1", "art2", "art3", "corp1", "lit1", "noauth1", "book2"])),
         plain("name_particles", singles(&["particle1", "particle2"])),
         plain("non_latin", singles(&["cjk1", "cyr1", "acc1"])),
+        plain("special_chars", singles(&["chars1", "art1", "chars1"])),
         plain(
             "dates",
             singles(&["range1", "circa1", "nodate1", "newsr1", "news1", "web1", "art1"]),
@@ -958,7 +972,7 @@ fn allowed(c: &Cell) -> Class {
         .iter()
         .filter(|k| matches(k.style, c.style) && matches(k.scenario, c.scenario))
         .map(|k| k.up_to)
-        .fold(Class::Cosmetic, |a, b| a.max(b))
+        .fold(Class::Identical, |a, b| a.max(b))
 }
 
 fn report(cells: &[Cell], styles: &[&'static str], scenarios: &[&'static str]) -> String {
@@ -999,7 +1013,7 @@ fn report(cells: &[Cell], styles: &[&'static str], scenarios: &[&'static str]) -
             let cell = cells.iter().find(|c| c.style == *st && c.scenario == *sc);
             let sym = cell
                 .map(|c| {
-                    let star = if c.class > Class::Cosmetic && c.class <= allowed(c) { "*" } else { "" };
+                    let star = if c.class > Class::Identical && c.class <= allowed(c) { "*" } else { "" };
                     format!("{}{star}", c.class.symbol())
                 })
                 .unwrap_or_default();
@@ -1017,9 +1031,9 @@ fn report(cells: &[Cell], styles: &[&'static str], scenarios: &[&'static str]) -
         let _ = writeln!(out);
     }
     // Same text and Word runs, different raw HTML: the first such place per cell, verbatim.
-    let _ = writeln!(out, "## Cosmetic differences (raw HTML, first place per cell)\n");
+    let _ = writeln!(out, "## Cosmetic differences (raw HTML, up to 3 places per cell)\n");
     for c in cells.iter().filter(|c| c.class == Class::Cosmetic) {
-        if let Some(d) = c.diffs.iter().find(|d| d.class == Class::Cosmetic) {
+        for d in c.diffs.iter().filter(|d| d.class == Class::Cosmetic).take(3) {
             if let Some((js, rs)) = &d.raw {
                 let _ = writeln!(
                     out,
@@ -1099,7 +1113,7 @@ fn run_parity_group(group: &str, styles: &[StyleSpec]) {
         .iter()
         .filter(|c| c.class > allowed(c))
         .map(|c| {
-            let first = c.diffs.iter().find(|d| d.class > Class::Cosmetic);
+            let first = c.diffs.iter().find(|d| d.class > Class::Identical);
             format!(
                 "{} / {}: {} (first: {})",
                 c.style,
@@ -1118,7 +1132,7 @@ fn run_parity_group(group: &str, styles: &[StyleSpec]) {
         let hit = cells.iter().any(|c| {
             matches(k.style, c.style)
                 && matches(k.scenario, c.scenario)
-                && c.class > Class::Cosmetic
+                && c.class > Class::Identical
                 && c.class <= k.up_to
         });
         if !hit {
