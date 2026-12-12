@@ -1204,6 +1204,32 @@ describe("ZincTransport existing-item lookup, PDF bytes, open and reveal", () =>
 			const offline = new ZincTransport({ fetch: offlineFetch });
 			expect(await offline.lookupExistingItem(desktop, { doi: "10.1/x" })).toBeNull();
 		});
+
+		test("auto mode falls back to native host when older Desktop returns 404 for lookup", async () => {
+			const autoSettings: ExtensionSettings = { ...DEFAULT_SETTINGS, mode: "auto", desktopPort: 23999 };
+			const port = new SimulatedHostPort("native", "host-1", (req) =>
+				req.path?.startsWith("/api/items/lookup")
+					? {
+							status: 200,
+							body: {
+								found: true,
+								item: { key: "NATITEM", title: "Native Match", itemType: "journalArticle", collections: [] },
+							},
+						}
+					: { status: 404, body: {} },
+			);
+			const transport = new ZincTransport({
+				fetch: desktopRouter({}),
+				connectNative: () => port,
+			});
+			expect(await transport.lookupExistingItem(autoSettings, { doi: "10.1/x" })).toEqual({
+				key: "NATITEM",
+				title: "Native Match",
+				itemType: "journalArticle",
+				collections: [],
+			});
+			transport.dispose();
+		});
 	});
 
 	describe("attachPdfBytes", () => {
@@ -1308,6 +1334,24 @@ describe("ZincTransport existing-item lookup, PDF bytes, open and reveal", () =>
 				open: true,
 				openAttachment: "ATT1",
 			});
+		});
+
+		test("a --serve daemon in auto mode falls back to native host to reveal or read the PDF", async () => {
+			const autoSettings: ExtensionSettings = { ...DEFAULT_SETTINGS, mode: "auto", desktopPort: 23999 };
+			const port = new SimulatedHostPort("native", "host-1", (req) => {
+				if (req.method === "revealInApp") return { status: 404, body: { error: "unknown method" } };
+				if (req.path === "/api/attachments/ATT1/file") {
+					return { status: 200, body: { pdf: true } };
+				}
+				return { status: 404, body: {} };
+			});
+			const transport = new ZincTransport({
+				fetch: desktopRouter({ "GET /api/internal/role": () => jsonResponse({ role: "serve" }) }),
+				connectNative: () => port,
+			});
+			const res = await transport.openAttachment(autoSettings, "ITEM1", "ATT1");
+			expect(res.ok && res.pdfBase64 && decodeUtf8(decodeBase64(res.pdfBase64))).toBe('{"pdf":true}');
+			transport.dispose();
 		});
 
 		test("a --serve daemon returns a loopback file URL instead of revealing", async () => {

@@ -903,7 +903,14 @@ export class ZincTransport {
 		try {
 			const resolved = await this.resolveBackend(settings);
 			if (!resolved.backend) return null;
-			const res = await resolved.backend.callApi("GET", `/api/items/lookup?${params.toString()}`);
+			const lookupPath = `/api/items/lookup?${params.toString()}`;
+			let res = await resolved.backend.callApi("GET", lookupPath);
+			if (res.status === 404 && resolved.backend.mode === "desktop" && settings.mode === "auto") {
+				const native = await this.tryNative(settings.nativeHostName);
+				if (native.backend) {
+					res = await native.backend.callApi("GET", lookupPath);
+				}
+			}
 			if (res.status < 200 || res.status >= 300) return null;
 			return normalizeExistingItem(res.data);
 		} catch {
@@ -985,6 +992,18 @@ export class ZincTransport {
 						openAttachment: attachmentKey,
 					});
 					if (res.status >= 200 && res.status < 300) return { ok: true, openedInApp: true };
+				}
+				if (settings.mode === "auto") {
+					const native = await this.tryNative(settings.nativeHostName);
+					if (native.backend) {
+						if (await this.revealInNativeApp(native.backend, itemKey, true)) {
+							return { ok: true, openedInApp: true };
+						}
+						const file = await native.backend.callBinary(filePath);
+						if (file.status >= 200 && file.status < 300) {
+							return { ok: true, pdfBase64: encodeBase64(file.body) };
+						}
+					}
 				}
 				return { ok: true, openUrl: `${base}${filePath}` };
 			}
