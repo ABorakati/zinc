@@ -173,4 +173,42 @@ describe("workflows", () => {
 		expect(osList).toContain("macos-latest");
 		expect(osList).toContain("ubuntu-latest");
 	});
+
+	test("verify.yml is read-only and configures miri, mutants-pr, and mutants-nightly", () => {
+		expect(files).toContain("verify.yml");
+		const wf = parse("verify.yml");
+		expect(wf.permissions).toEqual({ contents: "read" });
+		expect(writes(wf.permissions)).toBe(false);
+
+		for (const jobId of ["miri", "mutants-pr", "mutants-nightly"]) {
+			const job = wf.jobs[jobId];
+			expect(job, `verify.yml missing job ${jobId}`).toBeDefined();
+			expect(writes(job!.permissions), `verify.yml ${jobId} has write permissions`).toBe(false);
+		}
+
+		// Miri checks pure-Rust core/native crates and AVX2+FMA SIMD kernels under Tree Borrows
+		const miriRuns = (wf.jobs.miri!.steps ?? []).map((s) => s.run ?? "").join("\n");
+		expect(miriRuns).toContain("cargo +nightly miri test");
+		expect(miriRuns).toContain("-p zn-onnx");
+		expect(miriRuns).toContain("repair_mlp::tests");
+
+		// PR mutation testing is PR-only, fetches full history for diffing, and uses --in-diff
+		const mutantsPr = wf.jobs["mutants-pr"]!;
+		expect(mutantsPr.if).toBe("github.event_name == 'pull_request'");
+		const prCheckout = (mutantsPr.steps ?? []).find((s) => s.uses?.startsWith("actions/checkout@"));
+		expect(prCheckout?.with?.["fetch-depth"]).toBe(0);
+		expect(prCheckout?.with?.["persist-credentials"]).toBe(false);
+		const prRuns = (mutantsPr.steps ?? []).map((s) => s.run ?? "").join("\n");
+		expect(prRuns).toContain("--in-diff /tmp/pr.diff");
+
+		// Nightly mutation testing runs on schedule or opt-in workflow_dispatch
+		const mutantsNightly = wf.jobs["mutants-nightly"]!;
+		expect(mutantsNightly.if).toContain("github.event_name == 'schedule'");
+		expect(mutantsNightly.if).toContain("inputs.run_full_mutants");
+		const nightlyRuns = (mutantsNightly.steps ?? []).map((s) => s.run ?? "").join("\n");
+		expect(nightlyRuns).toContain("-p zn-sync");
+		expect(nightlyRuns).toContain("-p zn-connector");
+		expect(nightlyRuns).toContain("-p zn-onnx");
+		expect(nightlyRuns).toContain("-p zn-cite");
+	});
 });

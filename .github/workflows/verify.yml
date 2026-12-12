@@ -1,0 +1,229 @@
+name: Rust Verification (Miri & Mutants)
+
+# Undefined-behavior checking (Miri + Tree Borrows) on pure-Rust core/native crates and AVX2+FMA SIMD kernels,
+# plus diff-scoped PR mutation testing and nightly mutation testing on critical logic crates (`cargo-mutants`).
+on:
+  pull_request:
+    paths:
+      - "core/native/**"
+      - "gpui-rs/crates/zn-ui-reader/**"
+      - ".github/workflows/verify.yml"
+  push:
+    branches: [main]
+    paths:
+      - "core/native/**"
+      - "gpui-rs/crates/zn-ui-reader/**"
+      - ".github/workflows/verify.yml"
+  schedule:
+    - cron: "30 4 * * *" # 04:30 UTC daily (offset from fuzz-nightly.yml at 03:17 UTC)
+  workflow_dispatch:
+    inputs:
+      run_full_mutants:
+        description: "Run the nightly cargo-mutants suite across critical crates"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: verify-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  miri:
+    name: Miri (pure-Rust core/native & SIMD)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install nightly toolchain with Miri
+        run: |
+          rustup toolchain install nightly --component miri --component rust-src --profile minimal
+          cargo +nightly miri setup
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-registry-verify-${{ runner.os }}-${{ hashFiles('core/native/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-verify-${{ runner.os }}-
+
+      # Audited pure-Rust --lib test suites (no C FFI calls under Miri; flate2 uses pure-Rust zlib-rs/miniz_oxide;
+      # zn-onnx's optional ort tests short-circuit when vendor/document-worker is absent).
+      - name: Run Miri on pure-Rust core/native crates
+        env:
+          MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-tree-borrows"
+          # Keep zn-richtext's random-edit test fast under Miri (~50-100x slower than native).
+          FDL_FUZZ_SEEDS: "2"
+          FDL_FUZZ_STEPS: "40"
+        run: |
+          cargo +nightly miri test \
+            --manifest-path core/native/Cargo.toml \
+            --locked \
+            -p zn-onnx \
+            -p zn-base \
+            -p zn-epub \
+            -p zn-notes \
+            -p zn-richtext \
+            --lib
+
+      # Enable AVX2+FMA compile-time features so is_x86_feature_detected! dispatches into repair_mlp.rs's
+      # unsafe AVX2/FMA pointer arithmetic kernels under Miri + Tree Borrows.
+      - name: Run Miri on zn-onnx AVX2+FMA SIMD kernels
+        env:
+          MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-tree-borrows"
+          RUSTFLAGS: "-C target-feature=+avx2,+fma"
+        run: |
+          cargo +nightly miri test \
+            --manifest-path core/native/Cargo.toml \
+            --locked \
+            -p zn-onnx \
+            --lib \
+            repair_mlp::tests
+
+  mutants-pr:
+    name: cargo-mutants (PR diff)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install mold linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang mold
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-registry-verify-${{ runner.os }}-${{ hashFiles('core/native/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-verify-${{ runner.os }}-
+
+      - name: Install prebuilt cargo-mutants
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-mutants
+          fallback: none
+
+      # Generate paths relative to the core/native Cargo workspace root (`crates/...`) so
+      # `cargo mutants --manifest-path core/native/Cargo.toml --in-diff` matches changed files.
+      - name: Generate core/native PR diff
+        id: diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git -C core/native diff --relative "origin/$BASE_REF...HEAD" -- crates/ > /tmp/pr.diff
+          if [ ! -s /tmp/pr.diff ]; then
+            echo "has_diff=false" >> "$GITHUB_OUTPUT"
+            echo "No core/native/crates/ changes in PR diff; skipping cargo-mutants." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "has_diff=true" >> "$GITHUB_OUTPUT"
+            echo "Generated /tmp/pr.diff ($(wc -l < /tmp/pr.diff) lines)."
+          fi
+
+      - name: Run diff-scoped cargo-mutants
+        if: steps.diff.outputs.has_diff == 'true'
+        run: |
+          cargo mutants \
+            --manifest-path core/native/Cargo.toml \
+            --workspace \
+            --in-diff /tmp/pr.diff \
+            --timeout 120 \
+            --jobs 2 \
+            --output /tmp/mutants-pr \
+            --no-shuffle \
+            -- --lib
+
+      - name: Upload PR mutation testing report
+        if: always() && steps.diff.outputs.has_diff == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-pr-${{ github.run_id }}
+          path: /tmp/mutants-pr
+          retention-days: 14
+          if-no-files-found: warn
+
+  mutants-nightly:
+    name: cargo-mutants (nightly critical crates)
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_full_mutants)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install mold linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang mold
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-registry-verify-${{ runner.os }}-${{ hashFiles('core/native/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-verify-${{ runner.os }}-
+
+      - name: Install prebuilt cargo-mutants
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-mutants
+          fallback: none
+
+      - name: Run nightly cargo-mutants on critical crates
+        run: |
+          cargo mutants \
+            --manifest-path core/native/Cargo.toml \
+            -p zn-sync \
+            -p zn-connector \
+            -p zn-onnx \
+            -p zn-cite \
+            --timeout 120 \
+            --jobs 2 \
+            --output /tmp/mutants-nightly \
+            --no-shuffle \
+            -- --lib
+
+      - name: Upload nightly mutation testing report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-nightly-${{ github.run_id }}
+          path: /tmp/mutants-nightly
+          retention-days: 30
+          if-no-files-found: warn
