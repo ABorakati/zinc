@@ -482,3 +482,233 @@ describe("popup save forms", () => {
     expect(plain.nodes["save-feedback"]!.textContent).toBe("Saved to Desktop: Study");
   });
 });
+
+describe("popup in-library banner", () => {
+  type FakeNode = Record<string, any>;
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  const originalChrome = (globalThis as { chrome?: unknown }).chrome;
+
+  afterEach(() => {
+    (globalThis as { document?: unknown }).document = originalDocument;
+    (globalThis as { chrome?: unknown }).chrome = originalChrome;
+  });
+
+  const PDF_ATTACHMENT = {
+    key: "ATT1",
+    title: "PDF",
+    contentType: "application/pdf",
+    hasFile: true,
+  };
+
+  async function mountPopup(
+    activeTab: Record<string, unknown>,
+    replies: Record<string, unknown> = {},
+  ) {
+    const sent: Array<Record<string, unknown>> = [];
+    const settings = { ...DEFAULT_SETTINGS };
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: {
+        lastError: undefined,
+        sendMessage: (msg: Record<string, unknown>, cb: (res: unknown) => void) => {
+          sent.push(msg);
+          switch (msg.type) {
+            case "zinc:getSettings":
+              return cb({ ok: true, settings });
+            case "zinc:getState":
+              return cb({
+                ok: true,
+                mode: "desktop",
+                collections: [],
+                recentSaves: [],
+                activeTab,
+                settings,
+              });
+            default:
+              return cb(replies[String(msg.type)] ?? { ok: true });
+          }
+        },
+      },
+      tabs: { query: (_info: unknown, cb: (tabs: Array<{ id: number }>) => void) => cb([{ id: 7 }]) },
+    };
+
+    const nodes: Record<string, FakeNode> = {};
+    const makeNode = (): FakeNode => {
+      const classes = new Set<string>();
+      return {
+        value: "",
+        className: "",
+        textContent: "",
+        disabled: false,
+        classList: {
+          toggle(name: string, force?: boolean) {
+            const on = force ?? !classes.has(name);
+            if (on) classes.add(name);
+            else classes.delete(name);
+          },
+          add: (name: string) => classes.add(name),
+          remove: (name: string) => classes.delete(name),
+          contains: (name: string) => classes.has(name),
+        },
+        addEventListener(name: string, fn: unknown) {
+          this[name] = fn;
+        },
+        replaceChildren() {},
+        appendChild() {},
+        focus() {},
+      };
+    };
+    (globalThis as { document?: unknown }).document = {
+      getElementById: (id: string) => (nodes[id] ??= makeNode()),
+      createElement: makeNode,
+      addEventListener() {},
+    };
+
+    await initPopup();
+    const hidden = (id: string): boolean => nodes[id]!.classList.contains("hidden");
+    const sentOf = (type: string) => sent.filter((m) => m.type === type);
+    const settle = async (type: string, count = 1) => {
+      for (let i = 0; i < 200 && sentOf(type).length < count; i++) await Bun.sleep(5);
+      await Bun.sleep(5);
+    };
+    return { nodes, hidden, sentOf, settle };
+  }
+
+  test("a page already in the library shows the banner with Attach PDF, which then becomes Open PDF", async () => {
+    const { nodes, hidden, sentOf } = await mountPopup(
+      {
+        id: 7,
+        url: "https://journal.example/paper.pdf",
+        title: "Paper",
+        isPdf: true,
+        existingItem: { key: "K1", title: "Paper", itemType: "journalArticle", collections: [] },
+      },
+      { "zinc:attachPdfToExisting": { ok: true, pdfAttachmentKey: "ATT2" } },
+    );
+
+    expect(hidden("existing-banner")).toBe(false);
+    expect(nodes["existing-status-text"]!.textContent).toBe("In your library");
+    expect(hidden("existing-pdf-badge")).toBe(true);
+    expect(hidden("open-pdf-btn")).toBe(true);
+    expect(hidden("attach-pdf-btn")).toBe(false);
+    expect(nodes["save-btn-label"]!.textContent).toBe("Save another copy");
+
+    await nodes["attach-pdf-btn"]!.click();
+    expect(sentOf("zinc:attachPdfToExisting")).toEqual([
+      { type: "zinc:attachPdfToExisting", tabId: 7, itemKey: "K1" },
+    ]);
+    expect(hidden("attach-pdf-btn")).toBe(true);
+    expect(hidden("open-pdf-btn")).toBe(false);
+    expect(hidden("existing-pdf-badge")).toBe(false);
+
+    nodes["open-pdf-btn"]!.click();
+    expect(sentOf("zinc:openPdf")).toEqual([
+      { type: "zinc:openPdf", itemKey: "K1", attachmentKey: "ATT2" },
+    ]);
+  });
+
+  test("an item with an attached PDF offers Open PDF and Open in Zinc, never Attach PDF", async () => {
+    const { nodes, hidden, sentOf, settle } = await mountPopup({
+      id: 7,
+      url: "https://journal.example/paper",
+      title: "Paper",
+      hasPdf: true,
+      existingItem: {
+        key: "K1",
+        title: "Paper",
+        itemType: "journalArticle",
+        collections: [],
+        pdfAttachment: PDF_ATTACHMENT,
+      },
+    });
+    expect(hidden("open-pdf-btn")).toBe(false);
+    expect(hidden("attach-pdf-btn")).toBe(true);
+    expect(hidden("existing-pdf-badge")).toBe(false);
+
+    nodes["reveal-item-btn"]!.click();
+    await settle("zinc:revealItem");
+    expect(sentOf("zinc:revealItem")).toEqual([{ type: "zinc:revealItem", itemKey: "K1" }]);
+  });
+
+  test("a page not in the library hides the banner and keeps the plain save label", async () => {
+    const { nodes, hidden } = await mountPopup({
+      id: 7,
+      url: "https://journal.example/new",
+      title: "New",
+    });
+    expect(hidden("existing-banner")).toBe(true);
+    expect(nodes["save-btn-label"]!.textContent).toBe("Save to Zinc");
+  });
+
+  test("saves from the popup are marked fromPopup, and the banner shows Open PDF straight after a save that attached one", async () => {
+    const { nodes, hidden, sentOf, settle } = await mountPopup(
+      { id: 7, url: "https://journal.example/new.pdf", title: "New", isPdf: true },
+      {
+        "zinc:saveCurrentTab": {
+          ok: true,
+          key: "K9",
+          title: "New",
+          mode: "desktop",
+          itemType: "journalArticle",
+          pdfAttached: true,
+          pdfAttachmentKey: "ATT9",
+        },
+        "zinc:saveIdentifier": { ok: true, key: "K8", title: "By DOI", mode: "desktop" },
+      },
+    );
+    expect(hidden("existing-banner")).toBe(true);
+
+    nodes["save-page-form"]!.submit({ preventDefault() {} });
+    await settle("zinc:saveCurrentTab");
+    expect(sentOf("zinc:saveCurrentTab")[0]).toHaveProperty("fromPopup", true);
+    // getState does not report the item yet; the save result alone drives the banner.
+    expect(hidden("existing-banner")).toBe(false);
+    expect(hidden("open-pdf-btn")).toBe(false);
+    expect(hidden("attach-pdf-btn")).toBe(true);
+
+    nodes["open-pdf-btn"]!.click();
+    expect(sentOf("zinc:openPdf")[0]).toMatchObject({ itemKey: "K9", attachmentKey: "ATT9" });
+
+    nodes["identifier-input"]!.value = "10.1000/xyz123";
+    nodes["identifier-form"]!.submit({ preventDefault() {} });
+    await settle("zinc:saveIdentifier");
+    expect(sentOf("zinc:saveIdentifier")[0]).toHaveProperty("fromPopup", true);
+  });
+});
+
+describe("popup.html in-library banner markup and styles", () => {
+  const html = readFileSync(resolve(EXT_ROOT, "src/popup/popup.html"), "utf8");
+  const css = readFileSync(resolve(EXT_ROOT, "src/popup/popup.css"), "utf8");
+
+  test("the banner sits between the page meta and the save form, hidden by default", () => {
+    const meta = html.indexOf('class="page-meta"');
+    const banner = html.indexOf('id="existing-banner"');
+    const form = html.indexOf('id="save-page-form"');
+    expect(meta).toBeGreaterThan(-1);
+    expect(banner).toBeGreaterThan(meta);
+    expect(form).toBeGreaterThan(banner);
+    expect(html).toMatch(/id="existing-banner"\s+class="existing-banner hidden"/);
+    for (const id of [
+      "existing-status-text",
+      "existing-pdf-badge",
+      "open-pdf-btn",
+      "attach-pdf-btn",
+      "reveal-item-btn",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    expect(html).toMatch(/id="reveal-item-btn"[^>]*>Open in Zinc</);
+  });
+
+  test("the MV3 CSP allows no inline styles or handlers, and the banner has light and dark styling", () => {
+    expect(html).not.toMatch(/\sstyle\s*=/i);
+    expect(html).not.toMatch(/\son[a-z]+\s*=/i);
+    for (const selector of [".existing-banner", ".existing-actions", ".btn-pdf", ".pill-attached"]) {
+      expect(css).toContain(selector);
+    }
+    // Colors come from theme variables that the dark-mode block redefines.
+    const banner = css.slice(css.indexOf(".existing-banner {"));
+    expect(banner.slice(0, banner.indexOf("}"))).toContain("var(--success-bg)");
+    const dark = css.slice(css.indexOf("@media (prefers-color-scheme: dark)"));
+    expect(dark.slice(0, dark.indexOf("}\n}"))).toContain("--success-bg");
+  });
+});

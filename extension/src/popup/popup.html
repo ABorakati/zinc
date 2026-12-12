@@ -106,6 +106,31 @@
             </div>
           </div>
 
+          <div id="existing-banner" class="existing-banner hidden" role="status" aria-live="polite">
+            <div class="existing-status">
+              <svg
+                class="icon existing-icon"
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.4"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+              <span id="existing-status-text" class="existing-status-text">In your library</span>
+              <span id="existing-pdf-badge" class="pill pill-attached hidden">PDF attached</span>
+            </div>
+            <div class="existing-actions">
+              <button id="open-pdf-btn" type="button" class="btn btn-pdf btn-sm hidden">Open PDF</button>
+              <button id="attach-pdf-btn" type="button" class="btn btn-secondary btn-sm hidden">Attach PDF</button>
+              <button id="reveal-item-btn" type="button" class="btn btn-secondary btn-sm">Open in Zinc</button>
+            </div>
+          </div>
+
           <form id="save-page-form" class="save-form" novalidate>
             <div class="field">
               <label class="field-label" for="collection-select">Collection</label>

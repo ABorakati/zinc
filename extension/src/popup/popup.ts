@@ -28,6 +28,21 @@ export interface RecentSaveItem {
   duplicate?: boolean;
 }
 
+export interface ExistingPdfAttachmentInfo {
+  key: string;
+  title: string;
+  contentType: string;
+  hasFile: boolean;
+}
+
+export interface ExistingItemInfo {
+  key: string;
+  title: string;
+  itemType: string;
+  collections: string[];
+  pdfAttachment?: ExistingPdfAttachmentInfo;
+}
+
 export interface ActiveTabInfo {
   id?: number;
   url?: string;
@@ -36,6 +51,7 @@ export interface ActiveTabInfo {
   detectedItemType?: string;
   detectedLabel?: string;
   hasPdf?: boolean;
+  existingItem?: ExistingItemInfo;
 }
 
 export interface ExtensionSettings {
@@ -71,7 +87,9 @@ export type SaveTabResponse =
       title: string;
       duplicate?: boolean;
       mode: string;
+    itemType?: string;
       pdfAttached?: boolean;
+    pdfAttachmentKey?: string;
       pdfError?: string;
     }
   | {
@@ -630,6 +648,13 @@ export async function initPopup(): Promise<void> {
   const saveBtnLabel = document.getElementById("save-btn-label");
   const saveFeedback = document.getElementById("save-feedback");
 
+  const existingBanner = document.getElementById("existing-banner");
+  const existingStatusText = document.getElementById("existing-status-text");
+  const existingPdfBadge = document.getElementById("existing-pdf-badge");
+  const openPdfBtn = document.getElementById("open-pdf-btn") as HTMLButtonElement | null;
+  const attachPdfBtn = document.getElementById("attach-pdf-btn") as HTMLButtonElement | null;
+  const revealItemBtn = document.getElementById("reveal-item-btn") as HTMLButtonElement | null;
+
   const identifierForm = document.getElementById("identifier-form") as HTMLFormElement | null;
   const identifierInput = document.getElementById("identifier-input") as HTMLInputElement | null;
   const identifierBtn = document.getElementById("identifier-btn") as HTMLButtonElement | null;
@@ -674,6 +699,27 @@ export async function initPopup(): Promise<void> {
   let canSaveCurrentTab = true;
   let isSavingTab = false;
   let isSavingIdentifier = false;
+  let currentExisting: ExistingItemInfo | undefined;
+  let currentTabInfo: ActiveTabInfo | undefined;
+
+  const renderExistingBanner = (existing?: ExistingItemInfo): void => {
+    currentExisting = existing;
+    const pdf = existing?.pdfAttachment;
+    const canAttach = Boolean(
+      existing && !pdf && (currentTabInfo?.isPdf || currentTabInfo?.hasPdf),
+    );
+    existingBanner?.classList.toggle("hidden", !existing);
+    existingPdfBadge?.classList.toggle("hidden", !pdf);
+    openPdfBtn?.classList.toggle("hidden", !pdf);
+    attachPdfBtn?.classList.toggle("hidden", !canAttach);
+    if (existingStatusText) {
+      existingStatusText.textContent = "In your library";
+      existingStatusText.title = existing?.title ?? "";
+    }
+    if (!isSavingTab) {
+      saveBtnLabel.textContent = existing ? "Save another copy" : "Save to Zinc";
+    }
+  };
 
   const renderStatus = (mode: ConnectionModeState, desktopVersion?: string): void => {
     currentMode = mode;
@@ -766,6 +812,8 @@ export async function initPopup(): Promise<void> {
   };
 
   const renderActiveTab = (tab?: ActiveTabInfo): void => {
+    currentTabInfo = tab;
+    renderExistingBanner(tab?.existingItem);
     if (!tab || !tab.url) {
       canSaveCurrentTab = false;
       pageTitleEl.textContent = "No active page";
@@ -801,7 +849,11 @@ export async function initPopup(): Promise<void> {
     saveBtn.disabled = busy || !canSaveCurrentTab;
     saveBtnSpinner.classList.toggle("hidden", !busy);
     saveBtnIcon.classList.toggle("hidden", busy);
-    saveBtnLabel.textContent = busy ? "Saving…" : "Save to Zinc";
+    saveBtnLabel.textContent = busy
+      ? "Saving…"
+      : currentExisting
+        ? "Save another copy"
+        : "Save to Zinc";
   };
 
   const setIdentifierBusy = (busy: boolean): void => {
@@ -812,7 +864,10 @@ export async function initPopup(): Promise<void> {
     identifierBtnLabel.textContent = busy ? "Adding…" : "Add";
   };
 
-  const refreshState = async (preferredCollectionKey?: string): Promise<void> => {
+  const refreshState = async (
+    preferredCollectionKey?: string,
+    fallbackExisting?: ExistingItemInfo,
+  ): Promise<void> => {
     try {
       const state = await sendRuntimeMessage<GetStateResponse>({
         type: "zinc:getState",
@@ -825,6 +880,10 @@ export async function initPopup(): Promise<void> {
         renderCollections(state.collections ?? [], effectiveSelection);
         renderRecentSaves(state.recentSaves ?? []);
         renderActiveTab(state.activeTab);
+        if (fallbackExisting && !state.activeTab?.existingItem) {
+          // The library lookup can lag a just-finished save; keep what the save reported.
+          renderExistingBanner(fallbackExisting);
+        }
         if (state.error) {
           setFeedback(saveFeedback, "error", state.error);
         }
@@ -858,6 +917,7 @@ export async function initPopup(): Promise<void> {
         collectionKey,
         ...(tags.length > 0 ? { tags } : {}),
         includePdf,
+        fromPopup: true,
       });
 
       if (res && res.ok) {
@@ -875,7 +935,26 @@ export async function initPopup(): Promise<void> {
             setFeedback(saveFeedback, "success", saved);
           }
         }
-        await refreshState(collectionSelect.value);
+        const savedExisting: ExistingItemInfo = {
+          key: res.key,
+          title,
+          itemType: res.itemType ?? currentExisting?.itemType ?? "webpage",
+          collections: currentExisting?.key === res.key ? currentExisting.collections : [],
+          ...(res.pdfAttached && res.pdfAttachmentKey
+            ? {
+              pdfAttachment: {
+                key: res.pdfAttachmentKey,
+                title: "PDF",
+                contentType: "application/pdf",
+                hasFile: true,
+              },
+            }
+            : currentExisting?.key === res.key && currentExisting.pdfAttachment
+              ? { pdfAttachment: currentExisting.pdfAttachment }
+              : {}),
+        };
+        renderExistingBanner(savedExisting);
+        await refreshState(collectionSelect.value, savedExisting);
       } else {
         setFeedback(saveFeedback, "error", res?.error || "Failed to save current page.");
       }
@@ -909,6 +988,7 @@ export async function initPopup(): Promise<void> {
       const res = await sendRuntimeMessage<SaveIdentifierResponse>({
         type: "zinc:saveIdentifier",
         identifier: parsed.normalized,
+        fromPopup: true,
         collectionKey,
         ...(tags.length > 0 ? { tags } : {}),
       });
@@ -973,6 +1053,88 @@ export async function initPopup(): Promise<void> {
 
   openOptionsBtn?.addEventListener("click", () => {
     openOptionsPage();
+  });
+
+  openPdfBtn?.addEventListener("click", () => {
+    const existing = currentExisting;
+    if (!existing?.pdfAttachment) return;
+    void sendRuntimeMessage<{ ok: boolean; error?: string }>({
+      type: "zinc:openPdf",
+      itemKey: existing.key,
+      attachmentKey: existing.pdfAttachment.key,
+    }).then(
+      (res) => {
+        if (res && res.ok === false) {
+          setFeedback(saveFeedback, "error", res.error || "Could not open the PDF.");
+        }
+      },
+      (err) => {
+        setFeedback(saveFeedback, "error", err instanceof Error ? err.message : "Could not open the PDF.");
+      },
+    );
+  });
+
+  revealItemBtn?.addEventListener("click", () => {
+    const existing = currentExisting;
+    if (!existing) return;
+    void sendRuntimeMessage<{ ok: boolean; error?: string }>({
+      type: "zinc:revealItem",
+      itemKey: existing.key,
+    }).then(
+      (res) => {
+        if (res && res.ok === false) {
+          setFeedback(saveFeedback, "error", res.error || "Could not open the item in Zinc.");
+        }
+      },
+      (err) => {
+        setFeedback(
+          saveFeedback,
+          "error",
+          err instanceof Error ? err.message : "Could not open the item in Zinc.",
+        );
+      },
+    );
+  });
+
+  attachPdfBtn?.addEventListener("click", async () => {
+    const existing = currentExisting;
+    if (!existing || existing.pdfAttachment) return;
+    attachPdfBtn.disabled = true;
+    attachPdfBtn.textContent = "Attaching…";
+    setFeedback(saveFeedback, null, "");
+    try {
+      const res = await sendRuntimeMessage<
+        { ok: true; pdfAttachmentKey?: string } | { ok: false; error?: string }
+      >({
+        type: "zinc:attachPdfToExisting",
+        ...(activeTabId !== undefined ? { tabId: activeTabId } : {}),
+        itemKey: existing.key,
+      });
+      if (res && res.ok) {
+        const updated: ExistingItemInfo = {
+          ...existing,
+          pdfAttachment: {
+            key: res.pdfAttachmentKey ?? "",
+            title: "PDF",
+            contentType: "application/pdf",
+            hasFile: true,
+          },
+        };
+        renderExistingBanner(updated);
+        setFeedback(saveFeedback, "success", "PDF attached");
+      } else {
+        setFeedback(
+          saveFeedback,
+          "error",
+          (res && !res.ok && res.error) || "Could not attach the PDF.",
+        );
+      }
+    } catch (err) {
+      setFeedback(saveFeedback, "error", err instanceof Error ? err.message : "Could not attach the PDF.");
+    } finally {
+      attachPdfBtn.disabled = false;
+      attachPdfBtn.textContent = "Attach PDF";
+    }
   });
 
   // Bootstrap initial state & settings in parallel.

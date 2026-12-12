@@ -9,6 +9,7 @@ import {
 	loadSettings,
 	recordRecentSave,
 	saveSettings,
+	transport,
 } from "../src/background.ts";
 import { setTranslatorJsRunner } from "../src/translators.ts";
 import {
@@ -135,7 +136,7 @@ function createMockChrome(): MockChromeHarness {
 				addListener: (cb) => {
 					installedListeners.push(cb);
 				},
-				removeListener: () => {},
+				removeListener: () => { },
 			},
 		},
 		storage: {
@@ -228,7 +229,7 @@ function createMockChrome(): MockChromeHarness {
 				addListener: (cb) => {
 					contextMenuClickListeners.push(cb);
 				},
-				removeListener: () => {},
+				removeListener: () => { },
 			},
 		},
 		action: {
@@ -1051,5 +1052,332 @@ describe("background.ts — service worker message routing & storage proxy secur
 				hasPdf: true,
 			},
 		});
+	});
+});
+
+describe("background.ts — in-library state, popup toast suppression, and browser-session PDF capture", () => {
+	const PDF_URL = "https://journal.example/study.pdf";
+	const PDF_BYTES = new TextEncoder().encode("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF");
+	const stubbed = [
+		"lookupExistingItem",
+		"attachPdfBytes",
+		"openAttachment",
+		"revealItem",
+	] as const;
+
+	interface LibraryStubs {
+		lookupExistingItem?: (settings: unknown, query: Record<string, string>) => Promise<unknown>;
+		attachPdfBytes?: (
+			settings: unknown,
+			parentKey: string,
+			pdf: { filename: string; dataBase64: string },
+		) => Promise<unknown>;
+		openAttachment?: (settings: unknown, itemKey: string, attachmentKey: string) => Promise<unknown>;
+		revealItem?: (settings: unknown, itemKey: string) => Promise<unknown>;
+	}
+	const stubs = transport as unknown as LibraryStubs;
+
+	afterEach(() => {
+		for (const name of stubbed) delete (stubs as Record<string, unknown>)[name];
+	});
+
+	async function waitFor(check: () => boolean): Promise<void> {
+		for (let i = 0; i < 200 && !check(); i++) await Bun.sleep(5);
+		expect(check()).toBe(true);
+	}
+
+	const toastsOf = () =>
+		mock.tabMessages.filter((m) => (m.message as { type?: string }).type === "zinc:toast");
+
+	function mockDesktop(addUrl: Record<string, unknown>): void {
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (url.endsWith("/api/health")) return jsonResp({ error: "not found" }, 404);
+			if (url.endsWith("/connector/ping")) return jsonResp({ zinc: true, version: "0.9.0" }, 200);
+			if (url.endsWith("/api/add/url")) return jsonResp(addUrl, 201);
+			if (url.endsWith("/api/add/identifier")) {
+				return jsonResp({ item: { data: { key: "ID1", title: "By DOI" } } }, 201);
+			}
+			return jsonResp({ error: "not found" }, 404);
+		}) as typeof fetch;
+	}
+
+	test("fromPopup suppresses every in-page toast; other callers keep them", async () => {
+		await saveSettings({ mode: "desktop", desktopPort: 23120, showPageToast: true });
+		mockDesktop({ item: { data: { key: "T1", title: "Toast Study" } } });
+		mock.tabsById.set(31, { id: 31, url: "https://journal.example/toast", title: "Toast Study" });
+
+		const quiet = await mock.dispatchMessage({
+			type: "zinc:saveCurrentTab",
+			tabId: 31,
+			includePdf: false,
+			fromPopup: true,
+		});
+		expect(quiet.response).toMatchObject({ ok: true, key: "T1" });
+		await mock.dispatchMessage({
+			type: "zinc:saveIdentifier",
+			identifier: "10.1000/toast",
+			tabId: 31,
+			fromPopup: true,
+		});
+		expect(toastsOf()).toHaveLength(0);
+
+		await mock.dispatchMessage({
+			type: "zinc:saveCurrentTab",
+			tabId: 31,
+			includePdf: false,
+			fromPopup: false,
+		});
+		expect(toastsOf().length).toBe(2);
+		expect((toastsOf()[0]!.message as { status: string }).status).toBe("saving");
+
+		await mock.dispatchMessage({
+			type: "zinc:saveIdentifier",
+			identifier: "10.1000/toast",
+			tabId: 31,
+		});
+		expect(toastsOf().length).toBe(3);
+	});
+
+	test("pageDetected looks the page up and shows a persistent green check plus 'In Zinc' tooltip", async () => {
+		const tabUrl = "https://journal.example/known";
+		mock.tabsById.set(32, { id: 32, url: tabUrl, title: "Known" });
+		const queries: Array<Record<string, string>> = [];
+		stubs.lookupExistingItem = async (_s, query) => {
+			queries.push(query);
+			return {
+				key: "K1",
+				title: "Known Paper",
+				itemType: "journalArticle",
+				collections: [],
+				pdfAttachment: { key: "A1", title: "PDF", contentType: "application/pdf", hasFile: true },
+			};
+		};
+
+		const res = await mock.dispatchMessage(
+			{
+				type: "zinc:pageDetected",
+				url: tabUrl,
+				itemType: "journalArticle",
+				label: "Journal Article",
+				doi: "10.1000/known",
+				canonicalUrl: "https://journal.example/canonical",
+			},
+			{ id: EXT_ID, tab: { id: 32, url: tabUrl } },
+		);
+		expect(res.response).toEqual({ ok: true, iconKey: "article" });
+
+		await waitFor(() =>
+			mock.badgeCalls.some((c) => c.fn === "setTitle" && String(c.details.title).startsWith("In Zinc:")),
+		);
+		expect(queries[0]).toMatchObject({
+			url: tabUrl,
+			canonicalUrl: "https://journal.example/canonical",
+			doi: "10.1000/known",
+		});
+		expect(
+			mock.badgeCalls.some(
+				(c) => c.fn === "setBadgeBackgroundColor" && c.details.tabId === 32 && c.details.color === "#1F7A4C",
+			),
+		).toBe(true);
+		expect(
+			mock.badgeCalls.some(
+				(c) => c.fn === "setBadgeText" && c.details.tabId === 32 && c.details.text === "✓",
+			),
+		).toBe(true);
+		expect(mock.badgeCalls.filter((c) => c.fn === "setTitle").at(-1)?.details).toEqual({
+			tabId: 32,
+			title: "In Zinc: Known Paper (PDF attached)",
+		});
+
+		// getState does a live lookup, so a newly removed item clears the badge.
+		await saveSettings({ mode: "desktop", desktopPort: 23120 });
+		mockDesktop({});
+		const state = await mock.dispatchMessage({ type: "zinc:getState", tabId: 32 });
+		expect(state.response).toMatchObject({
+			ok: true,
+			activeTab: { existingItem: { key: "K1", pdfAttachment: { key: "A1" } } },
+		});
+
+		stubs.lookupExistingItem = async () => null;
+		const gone = await mock.dispatchMessage({ type: "zinc:getState", tabId: 32 });
+		expect((gone.response as { activeTab: Record<string, unknown> }).activeTab).not.toHaveProperty(
+			"existingItem",
+		);
+		expect(mock.badgeCalls.filter((c) => c.fn === "setBadgeText").at(-1)?.details).toEqual({
+			tabId: 32,
+			text: "",
+		});
+	});
+
+	test("saving a PDF page falls back to the browser session and uploads verified %PDF- bytes", async () => {
+		await saveSettings({ mode: "desktop", desktopPort: 23120 });
+		mockDesktop({
+			item: { data: { key: "P1", title: "Study" } },
+			pdfAttached: false,
+			pdfError: "PDF download failed: forbidden (HTTP 403)",
+		});
+		mock.tabsById.set(33, { id: 33, url: PDF_URL, title: "Study PDF" });
+		const uploads: Array<{ parentKey: string; filename: string; dataBase64: string }> = [];
+		stubs.attachPdfBytes = async (_s, parentKey, pdf) => {
+			uploads.push({ parentKey, ...pdf });
+			return { ok: true, attachmentKey: "ATT9", mode: "desktop" };
+		};
+
+		// The page cannot fetch it (cross-origin viewer); the service worker can.
+		const bgFetches: Array<{ url: string; init?: RequestInit }> = [];
+		const desktopFetch = globalThis.fetch;
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (url === PDF_URL) {
+				bgFetches.push({ url, init });
+				return new Response(PDF_BYTES, { status: 200 });
+			}
+			return desktopFetch(input, init);
+		}) as typeof fetch;
+		mock.chrome.tabs.sendMessage = async (tabId, message) => {
+			mock.tabMessages.push({ tabId, message });
+			const type = (message as { type?: string }).type;
+			if (type === "zinc:capturePage") throw new Error("no capture");
+			if (type === "zinc:fetchPdfBytes") return { ok: false, error: "blocked by CORS" } as never;
+			return { ok: true } as never;
+		};
+
+		const saved = await mock.dispatchMessage({
+			type: "zinc:saveCurrentTab",
+			tabId: 33,
+			includePdf: true,
+			fromPopup: true,
+		});
+		expect(saved.response).toMatchObject({
+			ok: true,
+			key: "P1",
+			pdfAttached: true,
+			pdfAttachmentKey: "ATT9",
+		});
+		expect((saved.response as { pdfError?: string }).pdfError).toBeUndefined();
+		expect(
+			mock.tabMessages.some(
+				(m) => (m.message as { type?: string; pdfUrl?: string }).type === "zinc:fetchPdfBytes",
+			),
+		).toBe(true);
+		expect(bgFetches[0]?.init?.headers).toEqual({ Accept: "application/pdf, */*;q=0.5" });
+		expect(uploads).toHaveLength(1);
+		expect(uploads[0]).toMatchObject({ parentKey: "P1", filename: "study.pdf" });
+		expect(atob(uploads[0]!.dataBase64).startsWith("%PDF-")).toBe(true);
+
+		// The tab now carries the in-library check and "PDF attached" tooltip.
+		expect(mock.badgeCalls.filter((c) => c.fn === "setTitle").at(-1)?.details).toEqual({
+			tabId: 33,
+			title: "In Zinc: Study (PDF attached)",
+		});
+	});
+
+	test("a non-PDF response is never uploaded and keeps the save, surfacing pdfError", async () => {
+		await saveSettings({ mode: "desktop", desktopPort: 23120 });
+		mockDesktop({
+			item: { data: { key: "P2", title: "Login wall" } },
+			pdfAttached: false,
+		});
+		mock.tabsById.set(34, { id: 34, url: PDF_URL, title: "Login wall" });
+		let uploaded = false;
+		stubs.attachPdfBytes = async () => {
+			uploaded = true;
+			return { ok: true, attachmentKey: "NO" };
+		};
+		const desktopFetch = globalThis.fetch;
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (url === PDF_URL) return new Response("<html>Sign in</html>", { status: 200 });
+			return desktopFetch(input, init);
+		}) as typeof fetch;
+
+		const res = await mock.dispatchMessage({
+			type: "zinc:saveCurrentTab",
+			tabId: 34,
+			includePdf: true,
+			fromPopup: true,
+		});
+		expect(res.response).toMatchObject({
+			ok: true,
+			key: "P2",
+			pdfError: "The link did not return a PDF file",
+		});
+		expect((res.response as { pdfAttached?: boolean }).pdfAttached).toBeFalsy();
+		expect(uploaded).toBe(false);
+	});
+
+	test("zinc:attachPdfToExisting uploads the tab's PDF to the existing item and updates its badge title", async () => {
+		await saveSettings({ mode: "desktop", desktopPort: 23120 });
+		mock.tabsById.set(35, { id: 35, url: PDF_URL, title: "Existing" });
+		const tabUrl = PDF_URL;
+		stubs.lookupExistingItem = async () => ({
+			key: "E1",
+			title: "Existing",
+			itemType: "journalArticle",
+			collections: [],
+		});
+		await mock.dispatchMessage(
+			{ type: "zinc:pageDetected", url: tabUrl, itemType: "journalArticle", isPdf: true },
+			{ id: EXT_ID, tab: { id: 35, url: tabUrl } },
+		);
+		await waitFor(() =>
+			mock.badgeCalls.some((c) => c.fn === "setTitle" && c.details.title === "In Zinc: Existing"),
+		);
+
+		let uploadedTo = "";
+		stubs.attachPdfBytes = async (_s, parentKey) => {
+			uploadedTo = parentKey;
+			return { ok: true, attachmentKey: "ATT5", mode: "desktop" };
+		};
+		const desktopFetch = globalThis.fetch;
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (url === PDF_URL) return new Response(PDF_BYTES, { status: 200 });
+			return desktopFetch(input, init);
+		}) as typeof fetch;
+
+		const res = await mock.dispatchMessage({
+			type: "zinc:attachPdfToExisting",
+			tabId: 35,
+			itemKey: "E1",
+		});
+		expect(res.response).toEqual({ ok: true, pdfAttachmentKey: "ATT5" });
+		expect(uploadedTo).toBe("E1");
+		expect(mock.badgeCalls.filter((c) => c.fn === "setTitle").at(-1)?.details).toEqual({
+			tabId: 35,
+			title: "In Zinc: Existing (PDF attached)",
+		});
+	});
+
+	test("zinc:openPdf opens the URL or data URL Desktop returns, and zinc:revealItem falls back to the library", async () => {
+		const opened: unknown[] = [];
+		stubs.openAttachment = async (_s, itemKey, attachmentKey) => {
+			opened.push({ itemKey, attachmentKey });
+			return opened.length === 1
+				? { ok: true, openUrl: "http://127.0.0.1:23120/file/A1.pdf" }
+				: opened.length === 2
+					? { ok: true, pdfBase64: "JVBERi0=" }
+					: { ok: false, error: "Attachment file is missing" };
+		};
+
+		const viaUrl = await mock.dispatchMessage({ type: "zinc:openPdf", itemKey: "K1", attachmentKey: "A1" });
+		expect(viaUrl.response).toEqual({ ok: true });
+		expect(mock.createdTabs.at(-1)).toEqual({ url: "http://127.0.0.1:23120/file/A1.pdf", active: true });
+
+		await mock.dispatchMessage({ type: "zinc:openPdf", itemKey: "K1", attachmentKey: "A1" });
+		expect(mock.createdTabs.at(-1)).toEqual({
+			url: "data:application/pdf;base64,JVBERi0=",
+			active: true,
+		});
+
+		const failed = await mock.dispatchMessage({ type: "zinc:openPdf", itemKey: "K1", attachmentKey: "A1" });
+		expect(failed.response).toEqual({ ok: false, error: "Attachment file is missing" });
+		expect(opened[0]).toEqual({ itemKey: "K1", attachmentKey: "A1" });
+
+		stubs.revealItem = async () => ({ ok: true, openLibrary: true });
+		const revealed = await mock.dispatchMessage({ type: "zinc:revealItem", itemKey: "K1" });
+		expect(revealed.response).toEqual({ ok: true });
+		expect(mock.createdTabs.at(-1)?.url).toContain("library/library.html");
 	});
 });
