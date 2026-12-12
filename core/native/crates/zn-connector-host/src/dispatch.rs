@@ -677,6 +677,25 @@ fn done_json(status: u16, val: &Value) -> HostResult {
     )
 }
 
+/// Reveal options from a `revealInApp` body: `open` plus an optional `openAttachment` key.
+/// A named attachment implies `open`, because the app only opens an attachment on `open`.
+pub(crate) fn reveal_options_from_body(parsed: &Value) -> RevealOptions<'static> {
+    let open_attachment = parsed
+        .get("openAttachment")
+        .or_else(|| parsed.get("open_attachment"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned);
+    let open =
+        parsed.get("open").and_then(Value::as_bool) == Some(true) || open_attachment.is_some();
+    RevealOptions {
+        open,
+        open_attachment,
+        ..Default::default()
+    }
+}
+
 fn max_item_rowid(db: &dyn SqlBackend) -> i64 {
     db.query_rows("SELECT COALESCE(MAX(rowid), 0) AS m FROM items", &[])
         .ok()
@@ -748,15 +767,7 @@ pub fn handle_request(
             _ => Value::Null,
         };
         let key = parsed.get("key").and_then(Value::as_str);
-        let open = parsed.get("open").and_then(Value::as_bool) == Some(true);
-        let r = reveal_in_app(
-            env.app_port,
-            key,
-            RevealOptions {
-                open,
-                ..Default::default()
-            },
-        );
+        let r = reveal_in_app(env.app_port, key, reveal_options_from_body(&parsed));
         return done_json(r.status, &serde_json::to_value(r.body).unwrap_or(Value::Null));
     }
 
@@ -1101,6 +1112,26 @@ mod tests {
             )])),
             body: None,
         }
+    }
+
+    #[test]
+    fn reveal_in_app_body_keeps_open_attachment() {
+        let opts =
+            reveal_options_from_body(&json!({"key": "ABCD2345", "openAttachment": " PDF0001 "}));
+        assert!(opts.open);
+        assert_eq!(opts.open_attachment.as_deref(), Some("PDF0001"));
+
+        let snake =
+            reveal_options_from_body(&json!({"key": "ABCD2345", "open_attachment": "PDF0002"}));
+        assert_eq!(snake.open_attachment.as_deref(), Some("PDF0002"));
+
+        let plain = reveal_options_from_body(&json!({"key": "ABCD2345", "open": true}));
+        assert!(plain.open);
+        assert_eq!(plain.open_attachment, None);
+
+        let blank = reveal_options_from_body(&json!({"key": "ABCD2345", "openAttachment": "  "}));
+        assert!(!blank.open);
+        assert_eq!(blank.open_attachment, None);
     }
 
     #[test]

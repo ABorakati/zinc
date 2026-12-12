@@ -386,6 +386,15 @@ pub struct AppState {
     connector_probe_started: bool,
     /// Set when a word processor requests an interactive dialog so the desktop window raises itself.
     pub pending_window_activate: bool,
+    /// Set by an "Open in Zinc" reveal so the main library window comes to the front.
+    /// Kept apart from `pending_window_activate`: a word-processor dialog has its own floating
+    /// window and must leave the main library window behind.
+    pending_reveal_activate: bool,
+    /// Item the list scrolls to and focuses on its next render (set by a successful reveal).
+    pending_scroll_to_item: Option<String>,
+    /// A reveal (item key, attachment to open) that arrived before the library had loaded the
+    /// item; retried by `replay_pending_reveal` once the list has loaded.
+    pending_reveal_after_load: Option<(String, Option<String>)>,
     /// PDF attachments just added; the item list renders their card thumbnails even when off-screen.
     pending_thumb_prewarms: Vec<String>,
     /// Dialog ID currently being relayed from a `--serve` daemon still finishing an active
@@ -518,6 +527,38 @@ fn build_plugin_host_context(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     PluginHostContext::new(db_opt, cite_runtime, att_opt, None)
+}
+
+fn has_suffix_ignore_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// The child attachment a reveal opens when no primary attachment is known: a PDF first, then
+/// an EPUB, then a saved web page (by content type, else by file name).
+fn readable_child_attachment(children: &[ChildSummary]) -> Option<&ChildSummary> {
+    let rank = |c: &ChildSummary| -> Option<u8> {
+        let ct = c.content_type.as_deref().unwrap_or_default();
+        let name = c.title.as_str();
+        if ct.contains("pdf") || has_suffix_ignore_case(name, ".pdf") {
+            Some(0)
+        } else if ct.contains("epub") || has_suffix_ignore_case(name, ".epub") {
+            Some(1)
+        } else if ct.contains("html")
+            || has_suffix_ignore_case(name, ".html")
+            || has_suffix_ignore_case(name, ".htm")
+        {
+            Some(2)
+        } else {
+            None
+        }
+    };
+    children
+        .iter()
+        .filter(|c| c.item_type == "attachment")
+        .filter_map(|c| rank(c).map(|r| (r, c)))
+        .min_by_key(|(r, _)| *r)
+        .map(|(_, c)| c)
 }
 
 fn make_plugin_mcp_bridge(host: Arc<Mutex<PluginHostRuntime>>) -> Arc<dyn PluginMcpBridge> {
@@ -949,6 +990,9 @@ impl AppState {
                 webdav_url: None,
             },
             pending_window_activate: false,
+            pending_reveal_activate: false,
+            pending_scroll_to_item: None,
+            pending_reveal_after_load: None,
             pending_thumb_prewarms: Vec::new(),
             integrations_status: zn_services::IntegrationsStatus::default(),
             integrations_loaded: false,
@@ -2863,8 +2907,11 @@ impl AppState {
         if self.set_keys_read(&[key.to_owned()], true) {
             self.save_read_state_now();
         }
+        // A collapsed group would hide the revealed row.
+        self.collapsed_groups.clear();
         self.selected_keys = vec![key.to_owned()];
         self.primary_selected = Some(key.to_owned());
+        self.pending_scroll_to_item = Some(key.to_owned());
         self.focus_index = idx;
         self.editing_field = None;
         self.editing_note_key = None;
@@ -2880,6 +2927,137 @@ impl AppState {
         let found = self.reveal_item_sync(key);
         cx.notify();
         found
+    }
+
+    /// Whether the item list is still being loaded in the background (startup hydration).
+    fn library_still_loading(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.bg_hydrate_rx.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// Reveal `key` and open `open_attachment` (`"primary"` = the best readable attachment).
+    /// When the item is not loaded yet (startup hydration, or an empty list waiting for its
+    /// database), the reveal is kept and replayed once the list has loaded.
+    /// Returns true when the item was revealed now.
+    pub fn reveal_item_when_loaded(
+        &mut self,
+        key: &str,
+        open_attachment: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.reveal_item(key, cx) {
+            self.pending_reveal_after_load = None;
+            if let Some(att) = open_attachment.as_deref() {
+                self.open_revealed_attachment(key, att, cx);
+            }
+            return true;
+        }
+        if self.library_still_loading() || self.items.is_empty() {
+            self.queue_reveal_when_loaded(key.to_owned(), open_attachment);
+        }
+        false
+    }
+
+    /// Keep a reveal of `key` until the next load of the list (see `replay_pending_reveal`).
+    /// A newer reveal replaces an older one.
+    pub fn queue_reveal_when_loaded(&mut self, key: String, open_attachment: Option<String>) {
+        self.pending_reveal_after_load = Some((key, open_attachment));
+    }
+
+    pub fn has_pending_reveal_after_load(&self) -> bool {
+        self.pending_reveal_after_load.is_some()
+    }
+
+    /// Retry a queued reveal. Returns the revealed key and the attachment to open.
+    /// While the list is still loading without the item, the reveal stays queued. A finished
+    /// load that is not empty and lacks the item drops it, so it never fires later by surprise.
+    pub fn replay_pending_reveal_sync(&mut self) -> Option<(String, Option<String>)> {
+        let (key, open_attachment) = self.pending_reveal_after_load.take()?;
+        let loaded = !self.library_still_loading() || self.items.iter().any(|i| i.key == key);
+        if loaded && self.reveal_item_sync(&key) {
+            return Some((key, open_attachment));
+        }
+        if !loaded || self.items.is_empty() {
+            self.pending_reveal_after_load = Some((key, open_attachment));
+        }
+        None
+    }
+
+    /// [`Self::replay_pending_reveal_sync`], then open the requested attachment.
+    /// Returns true when the queued item was revealed.
+    pub fn replay_pending_reveal(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((key, open_attachment)) = self.replay_pending_reveal_sync() else {
+            return false;
+        };
+        if let Some(att) = open_attachment.as_deref() {
+            self.open_revealed_attachment(&key, att, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Open the attachment a reveal asked for: a named attachment key, or for `"primary"` (or an
+    /// empty name) the item's primary attachment, else its best readable child (PDF, EPUB, page).
+    fn open_revealed_attachment(&mut self, item_key: &str, open_att: &str, cx: &mut Context<Self>) {
+        let item = self.items.iter().find(|i| i.key == item_key);
+        let item_title = item.map(|i| i.title.clone()).unwrap_or_default();
+        let detail = self
+            .selected_detail
+            .as_ref()
+            .filter(|_| self.primary_selected.as_deref() == Some(item_key));
+        let wanted = open_att.trim();
+        let target: Option<(String, String)> = if !wanted.is_empty() && wanted != "primary" {
+            let att_title = detail
+                .and_then(|d| d.children.iter().find(|c| c.key == wanted))
+                .map(|c| c.title.clone())
+                .unwrap_or_default();
+            Some((wanted.to_owned(), att_title))
+        } else if let Some(pa) = item.and_then(|i| i.primary_attachment.as_ref()) {
+            Some((pa.key.clone(), String::new()))
+        } else if let Some(c) = detail.and_then(|d| readable_child_attachment(&d.children)) {
+            Some((c.key.clone(), c.title.clone()))
+        } else {
+            get_item_detail(&*self.db, item_key)
+                .ok()
+                .flatten()
+                .and_then(|d| {
+                    readable_child_attachment(&d.children).map(|c| (c.key.clone(), c.title.clone()))
+                })
+        };
+        let Some((att_key, att_title)) = target else {
+            return;
+        };
+        // Reader tabs carry the parent item's title, like opening the item from the list.
+        let title = [item_title, att_title]
+            .into_iter()
+            .find(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "(untitled)".to_owned());
+        self.open_attachment_tab(&att_key, &title, item_key, cx);
+    }
+
+    /// Consume the item the list should scroll to and focus after a reveal.
+    pub fn take_pending_scroll_to_item(&mut self) -> Option<String> {
+        self.pending_scroll_to_item.take()
+    }
+
+    pub fn has_pending_scroll_to_item(&self) -> bool {
+        self.pending_scroll_to_item.is_some()
+    }
+
+    /// The item the list should scroll to after a reveal, without consuming it.
+    pub fn pending_scroll_to_item(&self) -> Option<&str> {
+        self.pending_scroll_to_item.as_deref()
+    }
+
+    /// Consume the request to bring the main library window to the front after a reveal.
+    pub fn take_pending_reveal_activate(&mut self) -> bool {
+        std::mem::take(&mut self.pending_reveal_activate)
     }
 
     pub fn is_selected(&self, key: &str) -> bool {
@@ -4925,32 +5103,11 @@ impl AppState {
                     should_notify = true;
                 }
                 ServiceEvent::Reveal(req) => {
-                    let found = self.reveal_item(&req.item_key, cx);
-                    if found && let Some(ref open_att) = req.open_attachment {
-                        if let Some(item) =
-                            self.items.iter().find(|i| i.key == req.item_key).cloned()
-                        {
-                            let target_att_key = if open_att != "primary" && !open_att.is_empty() {
-                                Some(open_att.clone())
-                            } else {
-                                item.primary_attachment
-                                    .as_ref()
-                                    .map(|a| a.key.clone())
-                                    .or_else(|| {
-                                        self.selected_detail.as_ref().and_then(|det| {
-                                            det.children
-                                                .iter()
-                                                .find(|c| c.item_type == "attachment" && c.has_file)
-                                                .map(|c| c.key.clone())
-                                        })
-                                    })
-                            };
-                            if let Some(att_key) = target_att_key {
-                                self.open_attachment_tab(&att_key, &item.title, &item.key, cx);
-                            }
-                        }
+                    self.pending_reveal_activate = true;
+                    if self.reveal_item_when_loaded(&req.item_key, req.open_attachment, cx) {
+                        self.toast("Revealed item", Some(req.item_key), ToastKind::Info, cx);
                     }
-                    self.toast("Revealed item", Some(req.item_key), ToastKind::Info, cx);
+                    should_notify = true;
                 }
             }
         }
@@ -5108,6 +5265,10 @@ impl AppState {
         {
             // 8. Pick up deferred background hydration (full 500-item page & group buckets).
             if self.drain_bg_hydration() {
+                should_notify = true;
+            }
+            // 8b. A reveal that arrived before its item was loaded.
+            if self.pending_reveal_after_load.is_some() && self.replay_pending_reveal(cx) {
                 should_notify = true;
             }
 
@@ -7477,6 +7638,97 @@ mod tests {
         assert_eq!(st.view, LibraryView::MyLibrary);
         assert_eq!(st.primary_selected.as_deref(), Some(target.as_str()));
         assert_eq!(st.selected_keys, vec![target]);
+    }
+
+    #[test]
+    fn reveal_item_expands_collapsed_groups_and_requests_one_scroll() {
+        let mut st = AppState::open(None, true).expect("demo state");
+        let target = st.items.last().expect("demo has items").key.clone();
+        st.collapsed_groups.insert("2024".to_owned());
+
+        assert!(st.reveal_item_sync(&target));
+        assert!(st.collapsed_groups.is_empty());
+        assert!(st.has_pending_scroll_to_item());
+        assert_eq!(
+            st.take_pending_scroll_to_item().as_deref(),
+            Some(target.as_str())
+        );
+        assert_eq!(st.take_pending_scroll_to_item(), None);
+
+        assert!(!st.reveal_item_sync("NOPE0000"));
+        assert_eq!(st.take_pending_scroll_to_item(), None);
+    }
+
+    #[test]
+    fn deferred_reveal_replays_once_items_load() {
+        let mut st = AppState::open(None, true).expect("demo state");
+        let target = st.items.last().expect("demo has items").key.clone();
+
+        // The list has not loaded yet: the reveal fails and is kept.
+        st.items.clear();
+        assert!(!st.reveal_item_sync(&target));
+        st.queue_reveal_when_loaded(target.clone(), Some("primary".to_owned()));
+        assert_eq!(st.replay_pending_reveal_sync(), None);
+        assert!(
+            st.has_pending_reveal_after_load(),
+            "an empty list keeps the reveal"
+        );
+
+        // The items arrive: the reveal runs once, with its attachment request.
+        st.reload_items_sync();
+        assert_eq!(
+            st.replay_pending_reveal_sync(),
+            Some((target.clone(), Some("primary".to_owned())))
+        );
+        assert_eq!(st.primary_selected.as_deref(), Some(target.as_str()));
+        assert_eq!(
+            st.take_pending_scroll_to_item().as_deref(),
+            Some(target.as_str())
+        );
+        assert!(!st.has_pending_reveal_after_load());
+        assert_eq!(st.replay_pending_reveal_sync(), None);
+
+        // A loaded list without the item drops the request instead of keeping it forever.
+        st.queue_reveal_when_loaded("NOPE0000".to_owned(), None);
+        assert_eq!(st.replay_pending_reveal_sync(), None);
+        assert!(!st.has_pending_reveal_after_load());
+    }
+
+    #[test]
+    fn readable_child_attachment_prefers_pdf_then_epub_then_page() {
+        let child = |key: &str, item_type: &str, title: &str, ct: Option<&str>| ChildSummary {
+            key: key.into(),
+            item_type: item_type.into(),
+            title: title.into(),
+            content_type: ct.map(str::to_owned),
+            link_mode: None,
+            has_file: true,
+            annotation_count: 0,
+        };
+        let children = vec![
+            child("NOTE0001", "note", "paper.pdf", None),
+            child("PAGE0001", "attachment", "Snapshot", Some("text/html")),
+            child("BOOK0001", "attachment", "book.EPUB", None),
+            child(
+                "PDF00001",
+                "attachment",
+                "Full Text",
+                Some("application/pdf"),
+            ),
+        ];
+        assert_eq!(
+            readable_child_attachment(&children).map(|c| c.key.as_str()),
+            Some("PDF00001")
+        );
+        assert_eq!(
+            readable_child_attachment(&children[..3]).map(|c| c.key.as_str()),
+            Some("BOOK0001")
+        );
+        assert_eq!(
+            readable_child_attachment(&children[..2]).map(|c| c.key.as_str()),
+            Some("PAGE0001")
+        );
+        assert_eq!(readable_child_attachment(&children[..1]), None);
     }
 
     #[test]

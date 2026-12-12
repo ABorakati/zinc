@@ -15,18 +15,54 @@ use zn_gpui_app::{Quit, ZincApp};
 use zn_ui_state::AppState;
 use zn_ui_theme::{ThemeMode, ZincAssets, bind_text_input_keys, register_bundled_fonts};
 
-/// Startup options parsed from the browser URL query string (`?theme=dark|light`, `?open=demo`, `?view=reading`).
+/// Startup options parsed from the browser URL query string (`?theme=dark|light`, `?open=demo`,
+/// `?view=reading`, `?item=<key>`) or its fragment (`#item=<key>`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LaunchQuery {
     pub theme_mode: Option<ThemeMode>,
     pub open_demo: bool,
     pub reading_view: bool,
+    /// Item to reveal and select at startup, in its original case (`ABCD2345`).
+    pub item_key: Option<String>,
 }
 
-/// Parse URL query parameters for launching the WebAssembly demo.
+/// Decode `%XX` escapes; any other byte is kept as it is.
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// An item key from a URL parameter: trimmed, percent-decoded, ASCII letters and digits only.
+/// The case is kept, because item keys are upper case (`ABCD2345`).
+fn parse_item_key(raw: &str) -> Option<String> {
+    let decoded = percent_decode(raw.trim());
+    let key = decoded.trim();
+    (!key.is_empty() && key.len() <= 64 && key.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| key.to_owned())
+}
+
+/// Parse URL query parameters (`?a=1&b=2`) or a URL fragment (`#a=1&b=2`) for launching the
+/// WebAssembly app.
 pub fn parse_launch_query(search: &str) -> LaunchQuery {
     let mut out = LaunchQuery::default();
-    let trimmed = search.trim().trim_start_matches('?');
+    let trimmed = search.trim().trim_start_matches(['?', '#']);
     if trimmed.is_empty() {
         return out;
     }
@@ -39,6 +75,10 @@ pub fn parse_launch_query(search: &str) -> LaunchQuery {
             None => (pair, ""),
         };
         let key = raw_key.trim().to_ascii_lowercase();
+        if key == "item" {
+            out.item_key = parse_item_key(raw_val);
+            continue;
+        }
         let val = raw_val.trim().to_ascii_lowercase();
         match key.as_str() {
             "theme" => match val.as_str() {
@@ -64,6 +104,12 @@ pub fn parse_launch_query(search: &str) -> LaunchQuery {
 }
 
 static DB_RELOAD_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Bumped by [`zinc_reveal_item`]; the app's 250 ms poll reveals [`REVEAL_ITEM_KEY`] when it moves.
+#[cfg(target_arch = "wasm32")]
+static REVEAL_ITEM_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "wasm32")]
+static REVEAL_ITEM_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Returns true when the page protocol indicates a browser extension origin
 /// (`chrome-extension:`, `moz-extension:`, `safari-web-extension:`).
@@ -94,13 +140,44 @@ pub fn zinc_notify_db_changed() {
     DB_RELOAD_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
+/// Reveal and select the item `key` in the library list (called by `bootstrap.js`, e.g. for
+/// "Open in Zinc" from the browser extension). A key the library has not loaded yet is kept
+/// and revealed after the next database reload.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn zinc_reveal_item(key: String) {
+    let Some(key) = parse_item_key(&key) else {
+        return;
+    };
+    *REVEAL_ITEM_KEY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
+    REVEAL_ITEM_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Reveal `key` now, or keep it until the real library is loaded (`bootstrap.js` swaps in the
+/// Desktop / OPFS database after the app started, then calls `zinc_notify_db_changed`).
+fn reveal_or_queue(s: &mut AppState, key: String, cx: &mut gpui::Context<AppState>) {
+    if !s.reveal_item(&key, cx) {
+        s.queue_reveal_when_loaded(key, None);
+    }
+}
+
 fn read_launch_query() -> LaunchQuery {
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
-            if let Ok(search) = win.location().search() {
-                return parse_launch_query(&search);
+            let location = win.location();
+            let mut out = location
+                .search()
+                .map(|search| parse_launch_query(&search))
+                .unwrap_or_default();
+            if out.item_key.is_none()
+                && let Ok(hash) = location.hash()
+            {
+                out.item_key = parse_launch_query(&hash).item_key;
             }
+            return out;
         }
     }
     LaunchQuery::default()
@@ -207,25 +284,44 @@ pub fn run_zinc_web() {
             });
 
             #[cfg(target_arch = "wasm32")]
-            if is_extension {
-                let state_reload = app_state.clone();
-                let mut seen_gen = DB_RELOAD_GENERATION.load(Ordering::SeqCst);
+            {
+                let state_poll = app_state.clone();
+                let mut seen_db_gen = DB_RELOAD_GENERATION.load(Ordering::SeqCst);
+                // Starts at zero so a `zinc_reveal_item` call made before this poll runs counts.
+                let mut seen_reveal_gen = 0;
                 cx.spawn(async move |cx| {
                     loop {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(250))
                             .await;
-                        let current = DB_RELOAD_GENERATION.load(Ordering::SeqCst);
-                        if current != seen_gen {
-                            seen_gen = current;
-                            let _ = state_reload.update(cx, |s, cx| {
+                        let db_gen = DB_RELOAD_GENERATION.load(Ordering::SeqCst);
+                        if is_extension && db_gen != seen_db_gen {
+                            seen_db_gen = db_gen;
+                            let _ = state_poll.update(cx, |s, cx| {
                                 s.reload_all_sync();
+                                // A deep link or `zinc_reveal_item` waiting for this library.
+                                s.replay_pending_reveal(cx);
                                 cx.notify();
                             });
+                        }
+                        let reveal_gen = REVEAL_ITEM_GENERATION.load(Ordering::SeqCst);
+                        if reveal_gen != seen_reveal_gen {
+                            seen_reveal_gen = reveal_gen;
+                            let key = REVEAL_ITEM_KEY
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take();
+                            if let Some(key) = key {
+                                let _ = state_poll.update(cx, |s, cx| reveal_or_queue(s, key, cx));
+                            }
                         }
                     }
                 })
                 .detach();
+            }
+
+            if let Some(key) = launch.item_key.clone() {
+                app_state.update(cx, |s, cx| reveal_or_queue(s, key, cx));
             }
 
             let initial_theme = app_state.read(cx).build_theme_tokens();
@@ -382,6 +478,7 @@ mod tests {
                 theme_mode: Some(ThemeMode::Dark),
                 open_demo: true,
                 reading_view: true,
+                item_key: None,
             }
         );
         assert_eq!(
@@ -390,6 +487,7 @@ mod tests {
                 theme_mode: Some(ThemeMode::Light),
                 open_demo: true,
                 reading_view: false,
+                item_key: None,
             }
         );
         assert_eq!(
@@ -398,6 +496,7 @@ mod tests {
                 theme_mode: Some(ThemeMode::Dark),
                 open_demo: false,
                 reading_view: true,
+                item_key: None,
             }
         );
         assert_eq!(
@@ -406,10 +505,28 @@ mod tests {
                 theme_mode: Some(ThemeMode::System),
                 open_demo: false,
                 reading_view: false,
+                item_key: None,
             }
         );
         assert_eq!(parse_launch_query(""), LaunchQuery::default());
         assert_eq!(parse_launch_query("?theme=sepia&open=other&view=grid"), LaunchQuery::default());
+    }
+
+    #[test]
+    fn parse_launch_query_reads_item_keys_in_their_case() {
+        let item = |q: &str| parse_launch_query(q).item_key;
+        assert_eq!(item("?item=ABCD1234").as_deref(), Some("ABCD1234"));
+        assert_eq!(
+            item("?mode=browser&item=XY123456").as_deref(),
+            Some("XY123456")
+        );
+        assert_eq!(item("#item=PQ789012").as_deref(), Some("PQ789012"));
+        assert_eq!(item("#foo=1&item=PQ789012").as_deref(), Some("PQ789012"));
+        assert_eq!(item("?ITEM=%20AB12CD34%20").as_deref(), Some("AB12CD34"));
+        assert_eq!(item("?item="), None);
+        assert_eq!(item("?item=%20"), None);
+        assert_eq!(item("?item=../etc"), None);
+        assert_eq!(item("?theme=dark"), None);
     }
 
     #[test]

@@ -15,16 +15,16 @@ mod toolbar;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::ExternalPaths;
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, ScrollStrategy, Styled, Subscription,
-    UniformListScrollHandle, Window, div, px,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Render, ScrollStrategy, Styled, Subscription, UniformListScrollHandle, Window,
+    div, px,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::LibraryView;
 use zn_ui_state::{
-    AppState, CardDensity, CardTileMode, CitationCopy, GroupBy, MenuAction, QuickSearchMode,
-    ToastKind, ViewMode,
+    ActiveTab, AppState, CardDensity, CardTileMode, CitationCopy, GroupBy, MenuAction,
+    QuickSearchMode, ToastKind, ViewMode,
 };
 use zn_ui_theme::{ElasticScroll, TextInputEvent, ThemeTokens, ZnTextInput, glass_panel, hot_call};
 
@@ -743,6 +743,55 @@ impl ItemsPaneView {
         }
     }
 
+    /// After a reveal ("Open in Zinc", a web deep link), scroll the revealed row into view and
+    /// give the list the keyboard so Up/Down continue from it. Runs after this frame rebuilt
+    /// `card_rows` / `table_rows`, so the row index matches the items on screen. The request
+    /// waits while the item is not in the loaded list yet.
+    fn apply_pending_reveal_scroll(
+        &mut self,
+        in_fulltext: bool,
+        view_mode: ViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (item_idx, library_shown) = {
+            let st = self.state.read(cx);
+            let Some(key) = st.pending_scroll_to_item() else {
+                return;
+            };
+            let Some(idx) = st.items.iter().position(|i| i.key == key) else {
+                return;
+            };
+            (idx, st.active_tab == ActiveTab::Library)
+        };
+        self.state.update(cx, |st, _| {
+            st.take_pending_scroll_to_item();
+        });
+        if !in_fulltext {
+            match view_mode {
+                ViewMode::Cards => {
+                    let row = self.card_rows.iter().position(|r| match r {
+                        CardListRow::Item { item_index, .. } => *item_index == item_idx,
+                        _ => false,
+                    });
+                    if let Some(row_idx) = row {
+                        // Put the card at the top. `scroll_to_reveal_item` measures with the row
+                        // heights it knows, and rows not laid out since `reset` count as zero.
+                        self.card_list_state.scroll_to(ListOffset {
+                            item_ix: row_idx,
+                            offset_in_item: px(0.),
+                        });
+                    }
+                }
+                ViewMode::Table => self.scroll_to_item(item_idx, ScrollStrategy::Center, view_mode),
+            }
+        }
+        // A reader tab opened by the same reveal keeps the keyboard.
+        if library_shown {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
     fn open_selected_primary(&mut self, cx: &mut Context<Self>) {
         let mut open_url: Option<String> = None;
         self.state.update(cx, |st, cx| {
@@ -830,6 +879,7 @@ impl ItemsPaneView {
                 ViewMode::Table => render_table_view(self, &theme, window, stretch, cx),
             }
         };
+        self.apply_pending_reveal_scroll(in_fulltext, view_mode, window, cx);
 
         let mut root = glass_panel(&theme)
             .flex()

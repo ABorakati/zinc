@@ -3022,6 +3022,15 @@ impl ZincApp {
         let _ = self
             .state
             .update(cx, |s, _| s.take_pending_window_activate());
+
+        // "Open in Zinc" (browser connector, Word, a local API client) brings the library
+        // window to the front, where the list already shows the revealed item.
+        if self
+            .state
+            .update(cx, |s, _| s.take_pending_reveal_activate())
+        {
+            Self::activate_desktop_window(window, cx);
+        }
     }
 
     fn activate_desktop_window(window: &mut Window, cx: &mut Context<Self>) {
