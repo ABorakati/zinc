@@ -13,6 +13,7 @@ zn-db = { path = "../zn-db" }
 zn-search = { path = "../zn-search" }
 zn-ops = { path = "../zn-ops" }
 serde.workspace = true
+memchr = "2"
 serde_json.workspace = true
 unicode-normalization.workspace = true
 zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }

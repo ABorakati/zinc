@@ -10,6 +10,9 @@ use crate::db::attachments::{
     update_attachment_fields,
 };
 use crate::db::collections::collection_exists;
+use crate::db::item_ident::{
+    KIND_ARXIV, KIND_DOI, KIND_PMID, KIND_URL, candidate_item_keys, sync_item_ident,
+};
 use crate::db::keys::{derive_columns, generate_key, in_tx, is_valid_key, resolve_now_iso};
 use crate::db::libraries::{
     USER_LIBRARY, assert_writable, item_uri, library_of_collection, library_of_item,
@@ -2053,7 +2056,7 @@ fn normalize_lookup_arxiv(raw: &str) -> Option<String> {
 
 /// Scheme-agnostic comparison key: lowercase host without `www.`, no fragment, no tracking
 /// query parameters, sorted remaining parameters, no trailing slash.
-fn normalize_lookup_url(raw: &str) -> Option<String> {
+pub(crate) fn normalize_lookup_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let without_scheme = match trimmed.split_once("://") {
         Some((scheme, rest)) if !scheme.contains(['/', '?', '#']) => {
@@ -2100,7 +2103,7 @@ fn normalize_lookup_url(raw: &str) -> Option<String> {
     Some(out)
 }
 
-fn item_text<'a>(data: &'a Map<String, Value>, field: &str) -> &'a str {
+pub(crate) fn item_text<'a>(data: &'a Map<String, Value>, field: &str) -> &'a str {
     data.get(field).and_then(Value::as_str).unwrap_or("")
 }
 
@@ -2119,14 +2122,14 @@ fn extra_values<'a>(data: &'a Map<String, Value>, label: &str) -> Vec<&'a str> {
         .collect()
 }
 
-fn item_dois(data: &Map<String, Value>) -> Vec<String> {
+pub(crate) fn item_dois(data: &Map<String, Value>) -> Vec<String> {
     std::iter::once(item_text(data, "DOI"))
         .chain(extra_values(data, "DOI"))
         .filter_map(normalize_lookup_doi)
         .collect()
 }
 
-fn item_pmids(data: &Map<String, Value>) -> Vec<String> {
+pub(crate) fn item_pmids(data: &Map<String, Value>) -> Vec<String> {
     let mut out: Vec<String> = extra_values(data, "PMID")
         .into_iter()
         .filter_map(normalize_lookup_pmid)
@@ -2144,7 +2147,7 @@ fn item_pmids(data: &Map<String, Value>) -> Vec<String> {
     out
 }
 
-fn item_arxiv_ids(data: &Map<String, Value>) -> Vec<String> {
+pub(crate) fn item_arxiv_ids(data: &Map<String, Value>) -> Vec<String> {
     let mut out: Vec<String> = extra_values(data, "arXiv")
         .into_iter()
         .filter_map(normalize_lookup_arxiv)
@@ -2204,27 +2207,14 @@ fn lookup_pdf_attachment(
     Ok(best)
 }
 
-/// First top-level item (oldest first) whose `data` passes `is_match`, among rows whose JSON
-/// text contains any of the `LIKE` needles.
-fn find_lookup_match(
+/// First row (rows arrive oldest first) whose `data` passes `is_match`, with its collections and
+/// best PDF attachment.
+fn first_lookup_match(
     db: &dyn SqlBackend,
-    library_id: i64,
-    needles: &[String],
+    rows: Vec<SqlRow>,
     is_match: &dyn Fn(&Map<String, Value>) -> bool,
 ) -> CoreResult<Option<LookupExistingItem>> {
-    if needles.is_empty() {
-        return Ok(None);
-    }
-    let likes = vec!["data LIKE ? ESCAPE '\\'"; needles.len()].join(" OR ");
-    let sql = format!(
-        "SELECT key, item_type, title, data FROM items
-         WHERE deleted = 0 AND parent_key IS NULL AND library_id = ? AND ({likes})
-         ORDER BY date_added, key"
-    );
-    let mut params = Vec::with_capacity(needles.len() + 1);
-    params.push(SqlValue::Integer(library_id));
-    params.extend(needles.iter().map(|n| SqlValue::Text(n.clone())));
-    for row in db.query_rows(&sql, &params)? {
+    for row in rows {
         let (Some(key), Some(raw)) = (row.get_str("key"), row.get_str("data")) else {
             continue;
         };
@@ -2253,16 +2243,76 @@ fn find_lookup_match(
     Ok(None)
 }
 
+/// Scan fallback: top-level items whose JSON text contains any of the `LIKE` needles. Only used
+/// when the `item_ident` index cannot be brought up to date (read-only database).
+fn find_lookup_match(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    needles: &[String],
+    is_match: &dyn Fn(&Map<String, Value>) -> bool,
+) -> CoreResult<Option<LookupExistingItem>> {
+    if needles.is_empty() {
+        return Ok(None);
+    }
+    let likes = vec!["data LIKE ? ESCAPE '\\'"; needles.len()].join(" OR ");
+    let sql = format!(
+        "SELECT key, item_type, title, data FROM items
+         WHERE deleted = 0 AND parent_key IS NULL AND library_id = ? AND ({likes})
+         ORDER BY date_added, key"
+    );
+    let mut params = Vec::with_capacity(needles.len() + 1);
+    params.push(SqlValue::Integer(library_id));
+    params.extend(needles.iter().map(|n| SqlValue::Text(n.clone())));
+    first_lookup_match(db, db.query_rows(&sql, &params)?, is_match)
+}
+
+/// Indexed lookup: top-level items carrying `(kind, value)` in `item_ident`, oldest first.
+fn find_indexed_match(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    kind: &str,
+    value: &str,
+    is_match: &dyn Fn(&Map<String, Value>) -> bool,
+) -> CoreResult<Option<LookupExistingItem>> {
+    let rows = db.query_rows(
+        "SELECT i.key AS key, i.item_type AS item_type, i.title AS title, i.data AS data
+         FROM item_ident n JOIN items i ON i.key = n.item_key
+         WHERE n.library_id = ? AND n.kind = ? AND n.value = ?
+           AND i.library_id = ? AND i.parent_key IS NULL AND i.deleted = 0
+         ORDER BY i.date_added, i.key",
+        &[
+            SqlValue::Integer(library_id),
+            SqlValue::Text(kind.to_owned()),
+            SqlValue::Text(value.to_owned()),
+            SqlValue::Integer(library_id),
+        ],
+    )?;
+    first_lookup_match(db, rows, is_match)
+}
+
 /// Find the library item (non-trashed, top-level) matching a DOI, PMID, arXiv ID, or URL, in that
-/// priority order. `LIKE` narrows candidates in SQL; exact normalized equality decides in Rust.
+/// priority order. The `item_ident` index narrows candidates by primary key; exact normalized
+/// equality on the item's JSON decides in Rust.
 pub fn lookup_existing_item(
     db: &dyn SqlBackend,
     query: &LookupItemQuery<'_>,
 ) -> CoreResult<Option<LookupExistingItem>> {
     let lib = query.library_id.unwrap_or(USER_LIBRARY);
+    // A read-only or locked database cannot refresh a stale index: scan instead.
+    let indexed = sync_item_ident(db).is_ok();
+    let find = |kind: &str,
+                value: &str,
+                needles: &[String],
+                is_match: &dyn Fn(&Map<String, Value>) -> bool| {
+        if indexed {
+            find_indexed_match(db, lib, kind, value, is_match)
+        } else {
+            find_lookup_match(db, lib, needles, is_match)
+        }
+    };
 
     if let Some(doi) = query.doi.and_then(normalize_lookup_doi)
-        && let Some(found) = find_lookup_match(db, lib, &[like_contains(&doi)], &|d| {
+        && let Some(found) = find(KIND_DOI, &doi, &[like_contains(&doi)], &|d| {
             item_dois(d).contains(&doi)
         })?
     {
@@ -2276,15 +2326,13 @@ pub fn lookup_existing_item(
             like_contains(&format!("pubmed.ncbi.nlm.nih.gov/{pmid}")),
             like_contains(&format!("ncbi.nlm.nih.gov/pubmed/{pmid}")),
         ];
-        if let Some(found) =
-            find_lookup_match(db, lib, &needles, &|d| item_pmids(d).contains(&pmid))?
-        {
+        if let Some(found) = find(KIND_PMID, &pmid, &needles, &|d| item_pmids(d).contains(&pmid))? {
             return Ok(Some(found));
         }
     }
 
     if let Some(arxiv) = query.arxiv.and_then(normalize_lookup_arxiv)
-        && let Some(found) = find_lookup_match(db, lib, &[like_contains(&arxiv)], &|d| {
+        && let Some(found) = find(KIND_ARXIV, &arxiv, &[like_contains(&arxiv)], &|d| {
             item_arxiv_ids(d).contains(&arxiv)
         })?
     {
@@ -2293,7 +2341,7 @@ pub fn lookup_existing_item(
 
     if let Some(url) = query.url.and_then(normalize_lookup_url) {
         let location = url.split('?').next().unwrap_or(&url);
-        if let Some(found) = find_lookup_match(db, lib, &[like_contains(location)], &|d| {
+        if let Some(found) = find(KIND_URL, &url, &[like_contains(location)], &|d| {
             normalize_lookup_url(item_text(d, "url")).as_deref() == Some(url.as_str())
         })? {
             return Ok(Some(found));
@@ -2301,6 +2349,22 @@ pub fn lookup_existing_item(
     }
 
     Ok(None)
+}
+
+/// Keys of non-trashed top-level items of `library_id` indexed under any `(kind, value)` pair
+/// (`KIND_*` from [`crate::db::item_ident`], values already normalized by the caller), oldest
+/// database row first. An empty `ids` returns no keys. The result is a candidate set: callers
+/// confirm each hit with their own identifier comparison.
+pub fn find_existing_by_identifiers(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    ids: &[(&str, &str)],
+) -> CoreResult<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sync_item_ident(db)?;
+    candidate_item_keys(db, library_id, ids)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -3676,5 +3740,289 @@ mod tests {
         assert_eq!(lookup_key(&db, &q("10.1/a_b")).as_deref(), Some("WILD0001"));
         assert_eq!(lookup_key(&db, &q("10.1/axb")), None);
         assert_eq!(lookup_key(&db, &q("10.1/%")), None);
+    }
+
+    // ------------------------------------------------------------ item_ident index
+
+    fn insert_raw_item(db: &dyn SqlBackend, key: &str, data: Value) {
+        db.execute(
+            "INSERT INTO items (key, item_type, title, data, library_id, date_added, date_modified)
+             VALUES (?, 'book', ?, ?, 1, '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')",
+            &[
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(data.to_string()),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn ident_for(db: &dyn SqlBackend, key: &str) -> Vec<(String, String)> {
+        db.query_rows(
+            "SELECT kind, value FROM item_ident WHERE item_key = ? ORDER BY kind, value",
+            &[SqlValue::Text(key.to_owned())],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r.get_str("kind").unwrap_or("").to_owned(),
+                r.get_str("value").unwrap_or("").to_owned(),
+            )
+        })
+        .collect()
+    }
+
+    fn pair(kind: &str, value: &str) -> (String, String) {
+        (kind.to_owned(), value.to_owned())
+    }
+
+    fn meta_value(db: &dyn SqlBackend, name: &str) -> Option<String> {
+        db.query_rows(
+            "SELECT value FROM meta WHERE name = ?",
+            &[SqlValue::Text(name.to_owned())],
+        )
+        .unwrap()
+        .first()
+        .and_then(|r| r.get_str("value"))
+        .map(str::to_owned)
+    }
+
+    fn max_change_seq(db: &dyn SqlBackend) -> i64 {
+        db.query_rows("SELECT coalesce(max(seq), 0) AS n FROM change_log", &[])
+            .unwrap()
+            .first()
+            .and_then(|r| r.get_i64("n"))
+            .unwrap_or(0)
+    }
+
+    fn add_sentinel(db: &dyn SqlBackend) {
+        db.execute(
+            "INSERT INTO item_ident(library_id, kind, value, item_key) VALUES (1, 'doi', '10.9/sentinel', 'SENTINEL')",
+            &[],
+        )
+        .unwrap();
+    }
+
+    fn has_sentinel(db: &dyn SqlBackend) -> bool {
+        !ident_for(db, "SENTINEL").is_empty()
+    }
+
+    fn ident_table_exists(db: &dyn SqlBackend) -> bool {
+        !db.query_rows("SELECT 1 AS n FROM sqlite_master WHERE name = 'item_ident'", &[])
+            .unwrap()
+            .is_empty()
+    }
+
+    #[test]
+    fn item_ident_backfills_every_identifier_kind_on_first_sync() {
+        use crate::db::item_ident::{KIND_ISBN, KIND_PMCID};
+        let db = open_mem();
+        insert_raw_item(
+            &db,
+            "IDENT001",
+            json!({
+                "itemType": "book",
+                "title": "All ids",
+                "DOI": "https://doi.org/10.1000/ALL.1",
+                "ISBN": "0-306-40615-2",
+                "url": "https://pubmed.ncbi.nlm.nih.gov/4242/?utm_source=x",
+                "extra": "PMCID: PMC777\nPMID: 4242\narXiv: 2301.00001v2"
+            }),
+        );
+        // Trashed items and children are not indexed.
+        insert_raw_item(&db, "TRASH001", json!({ "title": "t", "DOI": "10.1/trashed" }));
+        db.execute("UPDATE items SET deleted = 1 WHERE key = 'TRASH001'", &[]).unwrap();
+        insert_raw_item(&db, "CHILD001", json!({ "title": "c", "DOI": "10.1/child" }));
+        db.execute("UPDATE items SET parent_key = 'IDENT001' WHERE key = 'CHILD001'", &[]).unwrap();
+        assert!(!ident_table_exists(&db));
+
+        sync_item_ident(&db).unwrap();
+
+        assert_eq!(
+            ident_for(&db, "IDENT001"),
+            vec![
+                pair(KIND_ARXIV, "2301.00001"),
+                pair(KIND_DOI, "10.1000/all.1"),
+                pair(KIND_ISBN, "9780306406157"),
+                pair(KIND_PMCID, "PMC777"),
+                pair(KIND_PMID, "4242"),
+                pair(KIND_URL, "pubmed.ncbi.nlm.nih.gov/4242"),
+            ]
+        );
+        assert!(ident_for(&db, "TRASH001").is_empty());
+        assert!(ident_for(&db, "CHILD001").is_empty());
+        assert_eq!(meta_value(&db, "item_ident_seq"), Some(max_change_seq(&db).to_string()));
+        assert_eq!(meta_value(&db, "item_ident_fp").as_deref(), Some("2"));
+
+        // An unchanged library returns without touching the table.
+        add_sentinel(&db);
+        sync_item_ident(&db).unwrap();
+        assert!(has_sentinel(&db));
+    }
+
+    #[test]
+    fn item_ident_catches_up_from_the_change_log_without_rebuilding() {
+        let db = open_mem();
+        lookup_item(
+            &db,
+            "ITEMAAAA",
+            json!({ "itemType": "journalArticle", "title": "A", "DOI": "10.1/a" }),
+        );
+        sync_item_ident(&db).unwrap();
+        assert_eq!(ident_for(&db, "ITEMAAAA"), vec![pair(KIND_DOI, "10.1/a")]);
+
+        // A sentinel row that a full rebuild would delete proves the catch-ups below are partial.
+        add_sentinel(&db);
+        lookup_item(
+            &db,
+            "ITEMBBBB",
+            json!({ "itemType": "journalArticle", "title": "B", "DOI": "10.1/b" }),
+        );
+        patch_item(&db, "ITEMAAAA", &obj(json!({ "DOI": "10.1/a2" }))).unwrap();
+        sync_item_ident(&db).unwrap();
+        assert_eq!(ident_for(&db, "ITEMAAAA"), vec![pair(KIND_DOI, "10.1/a2")]);
+        assert_eq!(ident_for(&db, "ITEMBBBB"), vec![pair(KIND_DOI, "10.1/b")]);
+        assert_eq!(meta_value(&db, "item_ident_seq"), Some(max_change_seq(&db).to_string()));
+
+        patch_item(&db, "ITEMAAAA", &obj(json!({ "deleted": 1 }))).unwrap();
+        sync_item_ident(&db).unwrap();
+        assert!(ident_for(&db, "ITEMAAAA").is_empty());
+
+        patch_item(&db, "ITEMAAAA", &obj(json!({ "deleted": 0 }))).unwrap();
+        sync_item_ident(&db).unwrap();
+        assert_eq!(ident_for(&db, "ITEMAAAA"), vec![pair(KIND_DOI, "10.1/a2")]);
+
+        db.execute("DELETE FROM items WHERE key = 'ITEMAAAA'", &[]).unwrap();
+        sync_item_ident(&db).unwrap();
+        assert!(ident_for(&db, "ITEMAAAA").is_empty());
+        assert_eq!(ident_for(&db, "ITEMBBBB"), vec![pair(KIND_DOI, "10.1/b")]);
+        assert!(has_sentinel(&db));
+    }
+
+    #[test]
+    fn item_ident_rebuilds_after_writes_that_bypass_or_outlive_the_change_log() {
+        let db = open_mem();
+        lookup_item(
+            &db,
+            "ITEMAAAA",
+            json!({ "itemType": "journalArticle", "title": "A", "DOI": "10.1/a" }),
+        );
+        sync_item_ident(&db).unwrap();
+
+        // A write the triggers did not log: only the item fingerprint notices it.
+        add_sentinel(&db);
+        db.execute("INSERT OR REPLACE INTO change_ctx(name, value) VALUES('nolog', '1')", &[]).unwrap();
+        insert_raw_item(&db, "ITEMBBBB", json!({ "title": "B", "DOI": "10.1/b" }));
+        db.execute("DELETE FROM change_ctx WHERE name = 'nolog'", &[]).unwrap();
+        sync_item_ident(&db).unwrap();
+        assert!(!has_sentinel(&db));
+        assert_eq!(ident_for(&db, "ITEMBBBB"), vec![pair(KIND_DOI, "10.1/b")]);
+        assert_eq!(lookup_key(&db, &LookupItemQuery { doi: Some("10.1/b"), ..Default::default() }).as_deref(), Some("ITEMBBBB"));
+
+        // A fully pruned log leaves nothing to replay.
+        add_sentinel(&db);
+        lookup_item(
+            &db,
+            "ITEMCCCC",
+            json!({ "itemType": "journalArticle", "title": "C", "DOI": "10.1/c" }),
+        );
+        db.execute("DELETE FROM change_log", &[]).unwrap();
+        sync_item_ident(&db).unwrap();
+        assert!(!has_sentinel(&db));
+        assert_eq!(ident_for(&db, "ITEMCCCC"), vec![pair(KIND_DOI, "10.1/c")]);
+        assert_eq!(meta_value(&db, "item_ident_seq").as_deref(), Some("0"));
+
+        // New entries after a prune carry sequence numbers far above the stored one: the gap
+        // is detected and the index is rebuilt instead of trusting a partial log.
+        add_sentinel(&db);
+        lookup_item(
+            &db,
+            "ITEMDDDD",
+            json!({ "itemType": "journalArticle", "title": "D", "DOI": "10.1/d" }),
+        );
+        sync_item_ident(&db).unwrap();
+        assert!(!has_sentinel(&db));
+        assert_eq!(ident_for(&db, "ITEMDDDD"), vec![pair(KIND_DOI, "10.1/d")]);
+        assert_eq!(meta_value(&db, "item_ident_seq"), Some(max_change_seq(&db).to_string()));
+    }
+
+    #[test]
+    fn find_existing_by_identifiers_returns_live_candidates_of_one_library_oldest_first() {
+        use crate::db::item_ident::{KIND_ISBN, KIND_PMCID};
+        let db = open_mem();
+        let group = upsert_group_library(
+            &db,
+            &GroupInfo {
+                group_id: 8,
+                name: "Lab".into(),
+                editable: true,
+                files_editable: true,
+                version: 1,
+            },
+        )
+        .unwrap();
+        lookup_item(
+            &db,
+            "FIRST001",
+            json!({ "itemType": "journalArticle", "title": "First", "DOI": "10.1/shared" }),
+        );
+        lookup_item(
+            &db,
+            "SECOND01",
+            json!({ "itemType": "book", "title": "Second", "extra": "DOI: 10.1/shared\nPMID: 77" }),
+        );
+        lookup_item(
+            &db,
+            "THIRD001",
+            json!({ "itemType": "journalArticle", "title": "Third", "DOI": "10.1/shared" }),
+        );
+        patch_item(&db, "THIRD001", &obj(json!({ "deleted": 1 }))).unwrap();
+        create_item(
+            &db,
+            &obj(json!({ "itemType": "journalArticle", "title": "Group copy", "DOI": "10.1/shared" })),
+            Some(group.id),
+            Default::default(),
+        )
+        .unwrap();
+        insert_raw_item(
+            &db,
+            "ISBNITEM",
+            json!({ "title": "isbn", "ISBN": "9780306406157", "extra": "PMCID: PMC5" }),
+        );
+
+        let keys = |ids: &[(&str, &str)], library_id: i64| {
+            find_existing_by_identifiers(&db, library_id, ids).unwrap()
+        };
+        assert_eq!(keys(&[(KIND_DOI, "10.1/shared")], USER_LIBRARY), vec!["FIRST001", "SECOND01"]);
+        // Several identifiers reaching the same item report it once, in database order.
+        assert_eq!(
+            keys(&[(KIND_PMID, "77"), (KIND_DOI, "10.1/shared")], USER_LIBRARY),
+            vec!["FIRST001", "SECOND01"]
+        );
+        assert_eq!(keys(&[(KIND_PMID, "77")], USER_LIBRARY), vec!["SECOND01"]);
+        assert_eq!(keys(&[(KIND_ISBN, "9780306406157")], USER_LIBRARY), vec!["ISBNITEM"]);
+        assert_eq!(keys(&[(KIND_PMCID, "PMC5")], USER_LIBRARY), vec!["ISBNITEM"]);
+        assert_eq!(keys(&[(KIND_DOI, "10.1/shared")], group.id).len(), 1);
+        assert!(keys(&[], USER_LIBRARY).is_empty());
+        assert!(keys(&[(KIND_DOI, "10.9/none")], USER_LIBRARY).is_empty());
+    }
+
+    #[test]
+    fn lookup_falls_back_to_the_scan_when_the_index_cannot_be_written() {
+        let db = open_mem();
+        lookup_item(
+            &db,
+            "RDONLY01",
+            json!({ "itemType": "journalArticle", "title": "Read only", "DOI": "10.1/ro" }),
+        );
+        db.execute_batch("PRAGMA query_only = ON;").unwrap();
+        let q = LookupItemQuery { doi: Some("10.1/ro"), ..Default::default() };
+        assert_eq!(lookup_key(&db, &q).as_deref(), Some("RDONLY01"));
+        assert!(!ident_table_exists(&db));
+
+        db.execute_batch("PRAGMA query_only = OFF;").unwrap();
+        assert_eq!(lookup_key(&db, &q).as_deref(), Some("RDONLY01"));
+        assert!(ident_table_exists(&db));
     }
 }

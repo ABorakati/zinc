@@ -1,6 +1,8 @@
 pub mod annotations;
 pub mod attachments;
 pub mod collections;
+pub mod ident_extract;
+pub mod item_ident;
 pub mod items;
 pub mod items_by_uri;
 pub mod keys;

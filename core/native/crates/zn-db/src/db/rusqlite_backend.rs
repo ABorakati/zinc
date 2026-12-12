@@ -18,6 +18,8 @@ use zn_base::traits::{SqlBackend, SqlRow, SqlValue};
 pub struct RusqliteBackend {
     conn: RefCell<Connection>,
     path: String,
+    /// Run `PRAGMA optimize` when the connection closes (file-backed library connections).
+    optimize_on_close: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,6 +33,7 @@ impl RusqliteBackend {
         Ok(Self {
             conn: RefCell::new(conn),
             path: path.to_owned(),
+            optimize_on_close: false,
         })
     }
 
@@ -40,6 +43,7 @@ impl RusqliteBackend {
         Ok(Self {
             conn: RefCell::new(conn),
             path: path.to_owned(),
+            optimize_on_close: false,
         })
     }
 
@@ -48,12 +52,23 @@ impl RusqliteBackend {
         Ok(Self {
             conn: RefCell::new(conn),
             path: ":memory:".to_owned(),
+            optimize_on_close: false,
         })
+    }
+
+    /// Refresh planner statistics now and again when this file-backed connection closes.
+    fn enable_optimize(&mut self) -> CoreResult<()> {
+        if self.path == ":memory:" {
+            return Ok(());
+        }
+        self.execute_batch("PRAGMA analysis_limit = 400; PRAGMA optimize;")?;
+        self.optimize_on_close = true;
+        Ok(())
     }
 
     /// Opens and migrates a Zinc library database, applying the standard runtime PRAGMAs (`openDb` parity).
     pub fn open_library(path: &str) -> CoreResult<Self> {
-        let db = if path == ":memory:" {
+        let mut db = if path == ":memory:" {
             Self::open_in_memory()?
         } else {
             Self::open_file(path)?
@@ -63,12 +78,13 @@ impl RusqliteBackend {
         db.execute_batch(
             "PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456;",
         )?;
+        db.enable_optimize()?;
         Ok(db)
     }
 
     /// Opens an already-migrated Zinc library database without re-running migrations or WAL mode switches.
     pub fn open_existing(path: &str) -> CoreResult<Self> {
-        let db = if path == ":memory:" {
+        let mut db = if path == ":memory:" {
             Self::open_in_memory()?
         } else {
             Self::open_file(path)?
@@ -76,13 +92,14 @@ impl RusqliteBackend {
         db.execute_batch(
             "PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456;",
         )?;
+        db.enable_optimize()?;
         Ok(db)
     }
 
     /// Exports a compact, self-contained SQLite 3 image containing all user metadata tables
     /// (`libraries`, `collections`, `items`, `collection_items`, `item_tags`, `attachments`,
-    /// `annotations`, `saved_searches`, `bbt_keys`, `tag_colors`, `view_state`) without the large
-    /// `change_log`, `fulltext`, or `sync_base` history tables.
+    /// `annotations`, `saved_searches`, `bbt_keys`, `tag_colors`, `view_state`, and the `item_ident`
+    /// identifier index) without the large `change_log`, `fulltext`, or `sync_base` history tables.
     ///
     /// Uses an in-memory migrated SQLite DB + `VACUUM INTO` to produce a single rollback-journal
     /// database file suitable for `sqlite3_deserialize` in `zn-gpui-web`.
@@ -99,13 +116,20 @@ impl RusqliteBackend {
             "bbt_keys",
             "tag_colors",
             "view_state",
+            "item_ident",
         ];
 
+        // Index identifiers once so the snapshot ships a ready `item_ident`. A source that cannot
+        // be written (read-only) leaves it empty and the snapshot backfills on its first lookup.
+        let ident_ready = crate::db::item_ident::sync_item_ident(source).is_ok();
+
         let dest = Self::open_library(":memory:")?;
+        crate::db::item_ident::ensure_item_ident_schema(&dest)?;
         dest.execute_batch("PRAGMA foreign_keys = OFF;")?;
 
         // Drop all triggers before bulk copy so inserting 100k+ tags/items does not fire
-        // per-row FTS5/change_log triggers; we rebuild the FTS indexes once and restore triggers.
+        // per-row FTS5/change_log triggers; the search indexes are copied (or rebuilt) once and
+        // the triggers are restored afterwards.
         let trigger_defs: Vec<(String, String)> = dest
             .query_rows(
                 "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
@@ -123,63 +147,17 @@ impl RusqliteBackend {
             dest.execute(&format!("DROP TRIGGER IF EXISTS \"{name}\""), &[])?;
         }
 
-        // Read existing tables on both sides so schema drift never causes failures.
-        let table_columns = |backend: &dyn SqlBackend, table: &str| -> CoreResult<Vec<String>> {
-            let rows = backend.query_rows(&format!("PRAGMA table_info(\"{table}\")"), &[])?;
-            Ok(rows
-                .into_iter()
-                .filter_map(|r| r.get_str("name").map(str::to_owned))
-                .collect())
-        };
+        // A file-backed source is copied set-based inside SQLite (`ATTACH` + `INSERT .. SELECT`);
+        // an in-memory or foreign backend falls back to copying rows through `SqlBackend`.
+        let attached = dest.attach_source_file(source);
 
         dest.execute_batch("BEGIN IMMEDIATE;")?;
         let copy_res = (|| -> CoreResult<()> {
             for &table in METADATA_TABLES {
-                let src_cols = table_columns(source, table)?;
-                if src_cols.is_empty() {
-                    continue;
-                }
-                let dst_cols = table_columns(&dest, table)?;
-                if dst_cols.is_empty() {
-                    continue;
-                }
-                let shared: Vec<String> = src_cols
-                    .into_iter()
-                    .filter(|c| dst_cols.contains(c))
-                    .collect();
-                if shared.is_empty() {
-                    continue;
-                }
-
-                // Clear any default seed row (e.g. libraries id=1) before copying exact source rows.
-                dest.execute(&format!("DELETE FROM \"{table}\""), &[])?;
-
-                let col_list = shared
-                    .iter()
-                    .map(|c| format!("\"{c}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let placeholders = vec!["?"; shared.len()].join(", ");
-                let select_sql = format!("SELECT {col_list} FROM \"{table}\"");
-                let insert_sql =
-                    format!("INSERT OR REPLACE INTO \"{table}\" ({col_list}) VALUES ({placeholders})");
-
-                let rows = source.query_rows(&select_sql, &[])?;
-                if rows.is_empty() {
-                    continue;
-                }
-
-                let conn = dest.conn.borrow();
-                let mut stmt = conn
-                    .prepare(&insert_sql)
-                    .map_err(|e| CoreError::Sql(e.to_string()))?;
-                for row in rows {
-                    let vals: Vec<SqlValue> = shared
-                        .iter()
-                        .map(|c| row.get(c).cloned().unwrap_or(SqlValue::Null))
-                        .collect();
-                    stmt.execute(params_from_iter(vals.iter().map(SqlValueRef)))
-                        .map_err(|e| CoreError::Sql(e.to_string()))?;
+                if attached {
+                    dest.copy_table_attached(table)?;
+                } else {
+                    dest.copy_table_rows(source, table)?;
                 }
             }
 
@@ -187,8 +165,15 @@ impl RusqliteBackend {
             // transient browser snapshot: `zn-db` checks `has_quick_all()` at query time and falls
             // back cleanly to `LIKE`, while `quick_search` and `tag_trigram` stay fast and compact.
             dest.execute("DROP TABLE IF EXISTS quick_all", &[])?;
-            crate::migrations::rebuild_quick_index(&dest)?;
-            crate::migrations::rebuild_tag_trigram(&dest)?;
+            // The attached copy keeps `items.rowid`, so the source's trigram indexes carry over
+            // as they are; otherwise rebuild them from the copied rows.
+            if !(attached && dest.copy_search_indexes_attached()) {
+                crate::migrations::rebuild_quick_index(&dest)?;
+                crate::migrations::rebuild_tag_trigram(&dest)?;
+            }
+            if ident_ready {
+                crate::db::item_ident::record_item_ident_state(&dest)?;
+            }
             Ok(())
         })();
 
@@ -206,6 +191,10 @@ impl RusqliteBackend {
                 let _ = dest.execute_batch("ROLLBACK;");
                 return Err(err);
             }
+        }
+        if attached {
+            // Release the source file before the snapshot is vacuumed out of `main`.
+            let _ = dest.execute_batch("DETACH DATABASE src;");
         }
 
         // Write a clean, single-file rollback-journal SQLite image via VACUUM INTO.
@@ -235,8 +224,162 @@ impl RusqliteBackend {
         bytes
     }
 
+    /// Attach the file behind `source`'s `main` database as schema `src`. `false` when `source`
+    /// is in-memory, not a file, or the attach fails.
+    fn attach_source_file(&self, source: &dyn SqlBackend) -> bool {
+        let Ok(rows) = source.query_rows("PRAGMA database_list", &[]) else {
+            return false;
+        };
+        let Some(file) = rows
+            .iter()
+            .find(|r| r.get_str("name") == Some("main"))
+            .and_then(|r| r.get_str("file"))
+            .filter(|f| !f.is_empty())
+        else {
+            return false;
+        };
+        self.execute("ATTACH DATABASE ? AS src", &[SqlValue::Text(file.to_owned())])
+            .is_ok()
+    }
+
+    /// Replace `main.<table>` with the columns it shares with `src.<table>` in one statement.
+    fn copy_table_attached(&self, table: &str) -> CoreResult<()> {
+        let src_cols = pragma_columns(self, "src", table)?;
+        if src_cols.is_empty() {
+            return Ok(());
+        }
+        let dst_cols = pragma_columns(self, "main", table)?;
+        let shared: Vec<String> = src_cols
+            .into_iter()
+            .filter(|c| dst_cols.contains(c))
+            .collect();
+        if shared.is_empty() {
+            return Ok(());
+        }
+        // Clear any default seed row (e.g. libraries id=1) before copying exact source rows.
+        self.execute(&format!("DELETE FROM main.\"{table}\""), &[])?;
+        let col_list = shared
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // `items` keeps its rowids: the trigram indexes address items by rowid.
+        let cols = if table == "items" {
+            format!("rowid, {col_list}")
+        } else {
+            col_list
+        };
+        self.execute_batch(&format!(
+            "INSERT OR REPLACE INTO main.\"{table}\" ({cols}) SELECT {cols} FROM src.\"{table}\""
+        ))
+    }
+
+    /// Copy `quick_search` and `tag_trigram` from `src` as they are. Returns `false` (leaving the
+    /// destination empty) when `src` lacks them or the copy fails, so the caller rebuilds.
+    fn copy_search_indexes_attached(&self) -> bool {
+        let present = |name: &str| {
+            self.query_rows(
+                "SELECT 1 AS n FROM src.sqlite_master WHERE name = ?",
+                &[SqlValue::Text(name.to_owned())],
+            )
+            .is_ok_and(|rows| !rows.is_empty())
+        };
+        if !(present("quick_search") && present("tag_trigram") && present("tag_trigram_ids")) {
+            return false;
+        }
+        let copied = self.execute_batch(
+            "SAVEPOINT search_copy;
+             DELETE FROM main.quick_search;
+             INSERT INTO main.quick_search(rowid, b) SELECT rowid, b FROM src.quick_search;
+             DELETE FROM main.tag_trigram;
+             DELETE FROM main.tag_trigram_ids;
+             INSERT INTO main.tag_trigram_ids(id, tag) SELECT id, tag FROM src.tag_trigram_ids;
+             INSERT INTO main.tag_trigram(rowid, tag) SELECT rowid, tag FROM src.tag_trigram;
+             RELEASE search_copy;",
+        );
+        if copied.is_err() {
+            let _ = self.execute_batch("ROLLBACK TO search_copy; RELEASE search_copy;");
+            return false;
+        }
+        true
+    }
+
+    /// Row-by-row copy of the columns `source` and `self` share for `table`.
+    fn copy_table_rows(&self, source: &dyn SqlBackend, table: &str) -> CoreResult<()> {
+        let src_cols = pragma_columns(source, "main", table)?;
+        if src_cols.is_empty() {
+            return Ok(());
+        }
+        let dst_cols = pragma_columns(self, "main", table)?;
+        if dst_cols.is_empty() {
+            return Ok(());
+        }
+        let shared: Vec<String> = src_cols
+            .into_iter()
+            .filter(|c| dst_cols.contains(c))
+            .collect();
+        if shared.is_empty() {
+            return Ok(());
+        }
+
+        // Clear any default seed row (e.g. libraries id=1) before copying exact source rows.
+        self.execute(&format!("DELETE FROM \"{table}\""), &[])?;
+
+        let col_list = shared
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let placeholders = vec!["?"; shared.len()].join(", ");
+        let select_sql = format!("SELECT {col_list} FROM \"{table}\"");
+        let insert_sql =
+            format!("INSERT OR REPLACE INTO \"{table}\" ({col_list}) VALUES ({placeholders})");
+
+        let rows = source.query_rows(&select_sql, &[])?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        let conn = self.conn.borrow();
+        let mut stmt = conn
+            .prepare(&insert_sql)
+            .map_err(|e| CoreError::Sql(e.to_string()))?;
+        for row in rows {
+            let vals: Vec<SqlValue> = shared
+                .iter()
+                .map(|c| row.get(c).cloned().unwrap_or(SqlValue::Null))
+                .collect();
+            stmt.execute(params_from_iter(vals.iter().map(SqlValueRef)))
+                .map_err(|e| CoreError::Sql(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     pub fn path(&self) -> &str {
         &self.path
+    }
+}
+
+/// Column names of `schema.table` (empty when the table does not exist), so schema drift between
+/// source and destination never causes failures.
+#[cfg(not(target_arch = "wasm32"))]
+fn pragma_columns(backend: &dyn SqlBackend, schema: &str, table: &str) -> CoreResult<Vec<String>> {
+    let rows = backend.query_rows(&format!("PRAGMA {schema}.table_info(\"{table}\")"), &[])?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.get_str("name").map(str::to_owned))
+        .collect())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RusqliteBackend {
+    fn drop(&mut self) {
+        if self.optimize_on_close {
+            // Best effort: never wait for a lock or fail a close over refreshed query statistics.
+            let _ = self.conn.get_mut().execute_batch(
+                "PRAGMA busy_timeout = 0; PRAGMA analysis_limit = 400; PRAGMA optimize;",
+            );
+        }
     }
 }
 
@@ -430,5 +573,175 @@ mod tests {
             .query_rows("SELECT count(*) AS n FROM change_log", &[])
             .unwrap();
         assert_eq!(changelog[0].get_i64("n"), Some(0));
+    }
+
+    fn temp_db_path(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("zinc-{tag}-{}-{nanos}.sqlite", std::process::id()))
+    }
+
+    fn remove_db_files(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(name));
+        }
+    }
+
+    fn insert_snapshot_item(db: &RusqliteBackend, key: &str, title: &str, doi: &str) {
+        let data = serde_json::json!({
+            "key": key,
+            "itemType": "journalArticle",
+            "title": title,
+            "DOI": doi,
+        });
+        db.execute(
+            "INSERT INTO items (key, item_type, title, data, library_id, date_added, date_modified) VALUES (?, 'journalArticle', ?, ?, 1, '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')",
+            &[
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(title.to_owned()),
+                SqlValue::Text(data.to_string()),
+            ],
+        )
+        .unwrap();
+    }
+
+    /// Open a snapshot image as a writable database; the caller removes the file when done
+    /// (SQLite refuses writes to a database file unlinked while open).
+    fn reopen_snapshot(bytes: &[u8], tag: &str) -> (RusqliteBackend, std::path::PathBuf) {
+        let path = temp_db_path(tag);
+        std::fs::write(&path, bytes).unwrap();
+        let db = RusqliteBackend::open_existing(path.to_str().unwrap()).unwrap();
+        (db, path)
+    }
+
+    fn rowids(db: &RusqliteBackend) -> Vec<(String, i64)> {
+        db.query_rows("SELECT key, rowid AS rid FROM items ORDER BY key", &[])
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r.get_str("key").unwrap_or("").to_owned(),
+                    r.get_i64("rid").unwrap_or(-1),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_snapshot_carries_search_and_ident_state(snap: &RusqliteBackend) {
+        use crate::db::item_ident::sync_item_ident;
+        use crate::db::items::{LookupItemQuery, lookup_existing_item};
+
+        let alpha_rowid = snap
+            .query_rows("SELECT rowid AS rid FROM items WHERE key = 'ITMSNAP1'", &[])
+            .unwrap()[0]
+            .get_i64("rid");
+        let quick = snap
+            .query_rows(
+                "SELECT rowid AS rid FROM quick_search WHERE quick_search MATCH 'Verification'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(quick.len(), 1);
+        assert_eq!(quick[0].get_i64("rid"), alpha_rowid);
+
+        let tags = snap
+            .query_rows("SELECT tag FROM tag_trigram WHERE tag_trigram MATCH 'hepat'", &[])
+            .unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].get_str("tag"), Some("hepatology"));
+
+        let ident = snap
+            .query_rows(
+                "SELECT item_key FROM item_ident WHERE kind = 'doi' AND value = '10.1000/beta.2'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(ident.len(), 1);
+        assert_eq!(ident[0].get_str("item_key"), Some("ITMSNAP2"));
+
+        // The recorded index position makes the first sync in the snapshot a no-op: a sentinel
+        // row that a rebuild would erase survives it.
+        snap.execute(
+            "INSERT INTO item_ident(library_id, kind, value, item_key) VALUES (1, 'doi', '10.9/sentinel', 'SENTINEL')",
+            &[],
+        )
+        .unwrap();
+        sync_item_ident(snap).unwrap();
+        let sentinel = snap
+            .query_rows("SELECT 1 AS n FROM item_ident WHERE item_key = 'SENTINEL'", &[])
+            .unwrap();
+        assert_eq!(sentinel.len(), 1);
+
+        let hit = lookup_existing_item(
+            snap,
+            &LookupItemQuery {
+                doi: Some("https://doi.org/10.1000/ALPHA.1"),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.key, "ITMSNAP1");
+    }
+
+    #[test]
+    fn export_metadata_snapshot_from_a_file_source_keeps_rowids_search_indexes_and_ident_state() {
+        let src_path = temp_db_path("snap-src");
+        let src = RusqliteBackend::open_library(src_path.to_str().unwrap()).unwrap();
+        insert_snapshot_item(&src, "ITMSNAP1", "Alpha Verification Paper", "10.1000/alpha.1");
+        insert_snapshot_item(&src, "ITMSNAP2", "Beta Cohort Study", "10.1000/beta.2");
+        src.execute(
+            "INSERT INTO item_tags (item_key, tag) VALUES ('ITMSNAP1', 'hepatology')",
+            &[],
+        )
+        .unwrap();
+
+        let bytes = RusqliteBackend::export_metadata_snapshot(&src).unwrap();
+        assert!(bytes.starts_with(b"SQLite format 3\0"));
+        let (snap, snap_path) = reopen_snapshot(&bytes, "snap-file");
+
+        assert_eq!(rowids(&snap), rowids(&src));
+        assert_snapshot_carries_search_and_ident_state(&snap);
+
+        drop(snap);
+        drop(src);
+        remove_db_files(&snap_path);
+        remove_db_files(&src_path);
+    }
+
+    #[test]
+    fn export_metadata_snapshot_from_an_in_memory_source_carries_the_same_state() {
+        let src = RusqliteBackend::open_library(":memory:").unwrap();
+        insert_snapshot_item(&src, "ITMSNAP1", "Alpha Verification Paper", "10.1000/alpha.1");
+        insert_snapshot_item(&src, "ITMSNAP2", "Beta Cohort Study", "10.1000/beta.2");
+        src.execute(
+            "INSERT INTO item_tags (item_key, tag) VALUES ('ITMSNAP1', 'hepatology')",
+            &[],
+        )
+        .unwrap();
+
+        let bytes = RusqliteBackend::export_metadata_snapshot(&src).unwrap();
+        let (snap, snap_path) = reopen_snapshot(&bytes, "snap-mem");
+        assert_snapshot_carries_search_and_ident_state(&snap);
+        drop(snap);
+        remove_db_files(&snap_path);
+    }
+
+    #[test]
+    fn file_backed_connections_optimize_on_close_without_error() {
+        let path = temp_db_path("optimize");
+        {
+            let db = RusqliteBackend::open_library(path.to_str().unwrap()).unwrap();
+            insert_snapshot_item(&db, "ITMSNAP1", "Alpha Verification Paper", "10.1000/alpha.1");
+        }
+        let db = RusqliteBackend::open_existing(path.to_str().unwrap()).unwrap();
+        let rows = db.query_rows("SELECT count(*) AS n FROM items", &[]).unwrap();
+        assert_eq!(rows[0].get_i64("n"), Some(1));
+        drop(db);
+        remove_db_files(&path);
     }
 }

@@ -13,7 +13,10 @@ use crate::additems::html_meta::{
 };
 use crate::additems::identifiers::{find_arxiv_id, normalize_isbn, parse_identifiers, IdKind, ParsedId};
 use zn_db::db::collections::add_items_to_collection;
-use zn_db::db::items::{create_item, get_item_detail, CreateItemOptions, ItemDetail};
+use zn_db::db::item_ident::{KIND_ARXIV, KIND_DOI, KIND_ISBN, KIND_PMCID, KIND_PMID};
+use zn_db::db::items::{
+    create_item, find_existing_by_identifiers, get_item_detail, CreateItemOptions, ItemDetail,
+};
 use zn_db::db::keys::resolve_now_iso;
 use zn_db::db::libraries::{
     assert_files_writable, assert_writable, library_of_collection, library_of_item, USER_LIBRARY,
@@ -1345,66 +1348,50 @@ fn known_for(known: &KnownIdentifiers, p: &ParsedId) -> Option<String> {
     }
 }
 
-fn escape_like_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Fast single-item duplicate check for `add_by_url`: skips SQLite altogether when the item carries
-/// no scholarly identifiers, and otherwise filters in SQL before parsing only matching JSON blobs.
+/// no scholarly identifiers. Otherwise the `item_ident` index returns the few items sharing an
+/// identifier (a primary-key lookup, independent of library size) and only those are parsed and
+/// compared with the exact identifier rules used for batch imports.
 fn find_existing_in_db(
     db: &dyn SqlBackend,
     library_id: i64,
     data: &Map<String, Value>,
 ) -> CoreResult<Option<String>> {
     let ids = identifiers_of(data);
-    let mut patterns: Vec<String> = Vec::new();
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
     if let Some(d) = ids.doi.as_deref() {
-        patterns.push(format!("%{}%", escape_like_literal(&d.to_ascii_lowercase())));
+        pairs.push((KIND_DOI, d));
     }
     if let Some(p) = ids.pmid.as_deref() {
-        patterns.push(format!("%{}%", escape_like_literal(&p.to_ascii_lowercase())));
+        pairs.push((KIND_PMID, p));
     }
     if let Some(p) = ids.pmcid.as_deref() {
-        patterns.push(format!("%{}%", escape_like_literal(&p.to_ascii_lowercase())));
+        pairs.push((KIND_PMCID, p));
     }
     for i in &ids.isbns {
-        // Match raw digits or formatted ISBNs via a 4-digit tail prefilter if hyphenated, else exact digits.
-        let tail = if i.len() >= 6 { &i[i.len() - 6..] } else { i.as_str() };
-        patterns.push(format!("%{}%", escape_like_literal(&tail.to_ascii_lowercase())));
+        pairs.push((KIND_ISBN, i.as_str()));
     }
     if let Some(a) = ids.arxiv.as_deref() {
-        patterns.push(format!("%{}%", escape_like_literal(&a.to_ascii_lowercase())));
+        pairs.push((KIND_ARXIV, a));
     }
-    if patterns.is_empty() {
+    if pairs.is_empty() {
         return Ok(None);
     }
 
-    let mut sql = String::from(
-        "SELECT key, data FROM items \
-         WHERE parent_key IS NULL AND deleted = 0 AND library_id = ? \
-           AND item_type NOT IN ('attachment','note','annotation') \
-           AND (",
-    );
-    let mut params: Vec<SqlValue> = Vec::with_capacity(1 + patterns.len());
-    params.push(SqlValue::Integer(library_id));
-    for (idx, pat) in patterns.into_iter().enumerate() {
-        if idx > 0 {
-            sql.push_str(" OR ");
-        }
-        sql.push_str("LOWER(data) LIKE ? ESCAPE '\\'");
-        params.push(SqlValue::Text(pat));
+    let keys = find_existing_by_identifiers(db, library_id, &pairs)?;
+    if keys.is_empty() {
+        return Ok(None);
     }
-    sql.push(')');
+
+    let placeholders = vec!["?"; keys.len()].join(", ");
+    let sql = format!(
+        "SELECT key, data FROM items \
+         WHERE key IN ({placeholders}) AND parent_key IS NULL AND deleted = 0 AND library_id = ? \
+           AND item_type NOT IN ('attachment','note','annotation') \
+         ORDER BY rowid"
+    );
+    let mut params: Vec<SqlValue> = keys.into_iter().map(SqlValue::Text).collect();
+    params.push(SqlValue::Integer(library_id));
 
     let rows = db.query_rows(&sql, &params)?;
     let mut known = KnownIdentifiers::default();
@@ -3324,5 +3311,130 @@ mod tests {
         assert_eq!(blog.data["title"], "Native Rust HTML Metadata");
         assert_eq!(blog.data["date"], "2026-12-08");
         assert_eq!(blog.data["creators"][0]["lastName"], "Hopper");
+    }
+
+    fn data_map(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().unwrap_or_default()
+    }
+
+    fn add_fixture(db: &dyn SqlBackend, key: &str, v: Value) {
+        create_item(
+            db,
+            &data_map(v),
+            None,
+            CreateItemOptions {
+                key: Some(key.to_owned()),
+                now_iso: None,
+            },
+        )
+        .unwrap();
+    }
+
+    fn existing(db: &dyn SqlBackend, library_id: i64, v: Value) -> Option<String> {
+        find_existing_in_db(db, library_id, &data_map(v)).unwrap()
+    }
+
+    #[test]
+    fn find_existing_in_db_uses_the_ident_index_with_connector_identifier_rules() {
+        let db = setup();
+        add_fixture(
+            &db,
+            "DOIITEM1",
+            json!({ "itemType": "journalArticle", "title": "By doi", "DOI": "10.1000/Match.Doi" }),
+        );
+        add_fixture(
+            &db,
+            "PMIDITEM",
+            json!({ "itemType": "journalArticle", "title": "By pmid", "extra": "PMID: 00123\nPMCID: PMC456" }),
+        );
+        add_fixture(
+            &db,
+            "ISBNITEM",
+            json!({ "itemType": "book", "title": "By isbn", "ISBN": "0-306-40615-2" }),
+        );
+        add_fixture(
+            &db,
+            "ARXIVITM",
+            json!({ "itemType": "webpage", "title": "By arxiv", "url": "https://arxiv.org/abs/2101.00001v3" }),
+        );
+        add_fixture(
+            &db,
+            "TRASHED1",
+            json!({ "itemType": "journalArticle", "title": "Gone", "DOI": "10.1000/gone.1" }),
+        );
+        zn_db::db::items::patch_item(&db, "TRASHED1", &data_map(json!({ "deleted": 1 }))).unwrap();
+
+        let hit = |v: Value| existing(&db, USER_LIBRARY, v);
+        // Every identifier kind, in any spelling the connector normalizes.
+        assert_eq!(hit(json!({ "DOI": "https://doi.org/10.1000/MATCH.DOI" })).as_deref(), Some("DOIITEM1"));
+        assert_eq!(hit(json!({ "extra": "PMID: 00123" })).as_deref(), Some("PMIDITEM"));
+        assert_eq!(hit(json!({ "url": "https://pubmed.ncbi.nlm.nih.gov/00123/" })).as_deref(), Some("PMIDITEM"));
+        assert_eq!(hit(json!({ "extra": "PMCID: pmc456" })).as_deref(), Some("PMIDITEM"));
+        assert_eq!(hit(json!({ "ISBN": "9780306406157" })).as_deref(), Some("ISBNITEM"));
+        assert_eq!(hit(json!({ "ISBN": "0306406152" })).as_deref(), Some("ISBNITEM"));
+        assert_eq!(hit(json!({ "url": "https://arxiv.org/abs/2101.00001" })).as_deref(), Some("ARXIVITM"));
+        assert_eq!(hit(json!({ "archiveID": "arXiv:2101.00001v1" })).as_deref(), Some("ARXIVITM"));
+        // DOI outranks PMID like the batch importer.
+        assert_eq!(
+            hit(json!({ "DOI": "10.1000/match.doi", "extra": "PMID: 00123" })).as_deref(),
+            Some("DOIITEM1")
+        );
+
+        // Connector rules, not the lookup endpoint's: PMIDs compare as typed (no zero stripping).
+        assert_eq!(hit(json!({ "extra": "PMID: 123" })), None);
+        // Trashed items, unknown identifiers, and items without identifiers never match.
+        assert_eq!(hit(json!({ "DOI": "10.1000/gone.1" })), None);
+        assert_eq!(hit(json!({ "DOI": "10.1000/unknown" })), None);
+        assert_eq!(hit(json!({ "title": "No identifiers" })), None);
+        // Other libraries are separate namespaces.
+        assert_eq!(existing(&db, 99, json!({ "DOI": "10.1000/match.doi" })), None);
+    }
+
+    #[test]
+    fn find_existing_in_db_sees_edits_and_deletions_made_after_indexing() {
+        let db = setup();
+        add_fixture(
+            &db,
+            "EDITME01",
+            json!({ "itemType": "journalArticle", "title": "Editable", "DOI": "10.1000/before.1" }),
+        );
+        let doi = |d: &str| existing(&db, USER_LIBRARY, json!({ "DOI": d }));
+        assert_eq!(doi("10.1000/before.1").as_deref(), Some("EDITME01"));
+
+        zn_db::db::items::patch_item(&db, "EDITME01", &data_map(json!({ "DOI": "10.1000/after.2" }))).unwrap();
+        assert_eq!(doi("10.1000/before.1"), None);
+        assert_eq!(doi("10.1000/after.2").as_deref(), Some("EDITME01"));
+
+        db.execute("DELETE FROM items WHERE key = 'EDITME01'", &[]).unwrap();
+        assert_eq!(doi("10.1000/after.2"), None);
+    }
+
+    #[test]
+    fn zn_db_identifier_extractor_matches_identifiers_of() {
+        let corpus = [
+            json!({ "DOI": "https://doi.org/10.1000/ABC.Def)." }),
+            json!({ "DOI": "doi:10.1234/Mixed%2FCase", "extra": "PMID: 042" }),
+            json!({ "extra": "Citation Key: x\nDOI: 10.5555/Quartz-Loom,\nPMCID: PMC84271903" }),
+            json!({ "url": "https://doi.org/10.1038/s41586-020-2649-2" }),
+            json!({ "url": "https://pubmed.ncbi.nlm.nih.gov/814206731/?view=abstract" }),
+            json!({ "url": "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC7000001/" }),
+            json!({ "ISBN": "0-306-40615-2; 978-1-976-40326-2, 9780134685991 not-an-isbn" }),
+            json!({ "archiveID": "arXiv:2101.01234v2" }),
+            json!({ "extra": "arXiv: hep-th/9901001v2" }),
+            json!({ "url": "https://arxiv.org/pdf/1706.03762" }),
+            json!({ "DOI": "10.48550/arXiv.2312.00001" }),
+            json!({ "title": "Café résumé", "extra": "ünï DOI: 10.1000/ünï" }),
+            json!({}),
+        ];
+        for v in corpus {
+            let data = data_map(v);
+            let mine = identifiers_of(&data);
+            let theirs = zn_db::db::ident_extract::connector_identifiers(&data);
+            assert_eq!(
+                (mine.doi, mine.pmid, mine.pmcid, mine.isbns, mine.arxiv),
+                (theirs.doi, theirs.pmid, theirs.pmcid, theirs.isbns, theirs.arxiv),
+                "{data:?}"
+            );
+        }
     }
 }

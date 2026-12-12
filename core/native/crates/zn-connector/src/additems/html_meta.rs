@@ -445,7 +445,7 @@ struct MetaTag {
 
 /// Decode HTML named and numeric character references (`&amp;`, `&eacute;`, `&#8211;`, `&#x2014;`).
 pub fn decode_html_entities(input: &str) -> String {
-    if !input.as_bytes().contains(&b'&') {
+    if memchr::memchr(b'&', input.as_bytes()).is_none() {
         return input.to_owned();
     }
     let bytes = input.as_bytes();
@@ -456,7 +456,7 @@ pub fn decode_html_entities(input: &str) -> String {
     while i < len {
         if bytes[i] == b'&' {
             let search_end = (i + 16).min(len);
-            if let Some(rel) = bytes[i + 1..search_end].iter().position(|&b| b == b';') {
+            if let Some(rel) = memchr::memchr(b';', &bytes[i + 1..search_end]) {
                 let entity = &input[i + 1..i + 1 + rel];
                 if let Some(ch) = decode_entity(entity) {
                     out.push(ch);
@@ -467,10 +467,7 @@ pub fn decode_html_entities(input: &str) -> String {
             out.push('&');
             i += 1;
         } else {
-            let next_amp = bytes[i..]
-                .iter()
-                .position(|&b| b == b'&')
-                .map_or(len, |rel| i + rel);
+            let next_amp = memchr::memchr(b'&', &bytes[i..]).map_or(len, |rel| i + rel);
             out.push_str(&input[i..next_amp]);
             i = next_amp;
         }
@@ -1675,9 +1672,7 @@ fn scan_tag_attrs<'a>(
                 let quote = bytes[pos];
                 pos += 1;
                 let val_start = pos;
-                while pos < len && bytes[pos] != quote {
-                    pos += 1;
-                }
+                pos = memchr::memchr(quote, &bytes[pos..]).map_or(len, |rel| pos + rel);
                 let slice = &html[val_start..pos];
                 if pos < len {
                     pos += 1;
@@ -2011,7 +2006,7 @@ fn find_closing_raw_tag(html: &str, start: usize, tag_lower: &str) -> (usize, us
     let mut pos = start;
 
     while pos + 2 + tag_bytes.len() <= len {
-        let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') else {
+        let Some(rel) = memchr::memchr(b'<', &bytes[pos..]) else {
             return (len, len);
         };
         let lt = pos + rel;
@@ -2021,10 +2016,7 @@ fn find_closing_raw_tag(html: &str, start: usize, tag_lower: &str) -> (usize, us
         {
             let after = lt + 2 + tag_bytes.len();
             if after == len || bytes[after] == b'>' || bytes[after].is_ascii_whitespace() {
-                let next_pos = bytes[after..]
-                    .iter()
-                    .position(|&b| b == b'>')
-                    .map_or(len, |gt| after + gt + 1);
+                let next_pos = memchr::memchr(b'>', &bytes[after..]).map_or(len, |gt| after + gt + 1);
                 return (lt, next_pos);
             }
         }
@@ -2038,10 +2030,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
-    if needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 fn push_capped(buf: &mut String, text: &str, max_bytes: usize) {
@@ -2100,7 +2089,7 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
     let mut pos = 0usize;
 
     while pos < len {
-        let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') else {
+        let Some(rel) = memchr::memchr(b'<', &bytes[pos..]) else {
             if in_title {
                 push_capped(&mut title_buf, &html[pos..], MAX_TITLE_BYTES);
             }
@@ -2142,10 +2131,7 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
 
         // Declaration / Processing instruction: <!DOCTYPE ...> or <?xml ...?>
         if bytes[lt + 1] == b'!' || bytes[lt + 1] == b'?' {
-            pos = bytes[lt + 2..]
-                .iter()
-                .position(|&b| b == b'>')
-                .map_or(len, |gt| lt + 2 + gt + 1);
+            pos = memchr::memchr(b'>', &bytes[lt + 2..]).map_or(len, |gt| lt + 2 + gt + 1);
             continue;
         }
 
@@ -2161,10 +2147,7 @@ fn scan_html(html: &str, page_url: &str) -> ScannedHtml {
                 p += 1;
             }
             let close_name = &html[name_start..p];
-            let next_pos = bytes[p..]
-                .iter()
-                .position(|&b| b == b'>')
-                .map_or(len, |gt| p + gt + 1);
+            let next_pos = memchr::memchr(b'>', &bytes[p..]).map_or(len, |gt| p + gt + 1);
             if in_title && close_name.eq_ignore_ascii_case("title") {
                 in_title = false;
                 let cleaned = clean_text(&title_buf);
