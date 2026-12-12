@@ -1456,6 +1456,7 @@ impl crate::ServicesManager {
 #[cfg(not(target_arch = "wasm32"))]
 mod native_impl {
     use super::*;
+    use std::sync::mpsc::{self, TrySendError};
     pub(super) mod connector_security;
     #[cfg(test)]
     mod reveal_tests;
@@ -1485,6 +1486,223 @@ fn open_server_db(db_path: Option<&str>) -> Option<RusqliteBackend> {
     }
 }
 
+/// Worker threads that answer read-only requests, each on its own SQLite reader connection.
+const READ_WORKERS: usize = 4;
+/// Requests queued per lane before the server answers `503 Retry-After` instead of waiting.
+const READ_QUEUE: usize = 64;
+const WRITE_QUEUE: usize = 32;
+
+/// Which worker pool and SQLite connection serves a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    /// Read-only endpoints (and ones that never touch the library) on a worker's own reader.
+    Read,
+    /// `GET /api/ui/selection` reports `PRAGMA data_version`, which is counted per connection,
+    /// so every worker asks the same shared reader to keep the value consistent.
+    Selection,
+    /// Everything else, serialized through the single writer connection.
+    Write,
+}
+
+/// Picks the lane from the method and raw request target, before the body is read.
+///
+/// Only endpoints that never write may leave the writer lane: a slow `/api/add/url` fetch or a
+/// snapshot export must not stall `/connector/ping`, library reads or the UI selection poll.
+fn classify_lane(method: &str, raw_url: &str) -> Lane {
+    let path = raw_url.split(['?', '#']).next().unwrap_or(raw_url);
+    let is_get = method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
+
+    if method.eq_ignore_ascii_case("OPTIONS")
+        || path == "/connector/ping"
+        || path.starts_with("/api/internal/")
+        || path.starts_with("/api/translators/")
+    {
+        return Lane::Read;
+    }
+    if path == "/api/ui/selection" {
+        // POST only updates in-memory state; other methods answer 405 without the library.
+        return if is_get { Lane::Selection } else { Lane::Read };
+    }
+    if is_get {
+        let single_item = path
+            .strip_prefix("/api/items/")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
+        if single_item
+            || matches!(
+                path,
+                "/api/collections" | "/api/items" | "/api/items/lookup" | "/api/browser/db"
+            )
+        {
+            return Lane::Read;
+        }
+    }
+    Lane::Write
+}
+
+/// State shared by the accept loop and every worker of one listener.
+struct ServerShared {
+    ui_selection: Arc<UiSelectionState>,
+    sessions: Arc<SessionManager>,
+    events: Arc<Mutex<Vec<ConnectorEvent>>>,
+    db_path: Option<String>,
+    /// The single writer: every mutating request runs under this lock.
+    writer: Mutex<RusqliteBackend>,
+    /// Shared reader for [`Lane::Selection`]; `None` for in-memory libraries.
+    selection_reader: Option<Mutex<RusqliteBackend>>,
+    /// File path the workers open their readers on; `None` for in-memory libraries, where reads
+    /// share the writer connection.
+    reader_path: Option<String>,
+}
+
+struct Job {
+    request: Request,
+    lane: Lane,
+}
+
+fn lock_ignoring_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Opens a connection that is only used for read-only endpoints on the (already migrated)
+/// library, with a small page cache so several of them stay cheap.
+fn open_reader(path: &str) -> Option<RusqliteBackend> {
+    let db = match RusqliteBackend::open_existing(path) {
+        Ok(db) => db,
+        Err(e) => {
+            log::warn!("zn-services: read-only connection unavailable ({e}); reads use the writer");
+            return None;
+        }
+    };
+    if let Err(e) = db.execute_batch("PRAGMA cache_size = -16384; PRAGMA query_only = ON;") {
+        log::warn!("zn-services: could not restrict read-only connection ({e}); reads use the writer");
+        return None;
+    }
+    Some(db)
+}
+
+fn respond_busy(request: Request) {
+    let mut resp = Response::from_data(br#"{"error":"the Zinc server is busy"}"#.to_vec())
+        .with_status_code(StatusCode(503));
+    for (name, value) in [
+        ("Content-Type", "application/json"),
+        ("Retry-After", "1"),
+    ] {
+        if let Ok(header) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
+            resp = resp.with_header(header);
+        }
+    }
+    if let Err(e) = request.respond(resp) {
+        log::debug!("zn-services: failed sending busy response: {e}");
+    }
+}
+
+fn dispatch_on(
+    shared: &ServerShared,
+    db: &RusqliteBackend,
+    http_backend: &UreqHttpBackend,
+    request: Request,
+) -> std::io::Result<()> {
+    dispatch_http_request(
+        db,
+        shared.db_path.as_deref(),
+        &shared.ui_selection,
+        &shared.sessions,
+        &shared.events,
+        http_backend,
+        request,
+    )
+}
+
+fn dispatch_on_writer(
+    shared: &ServerShared,
+    http_backend: &UreqHttpBackend,
+    request: Request,
+) -> std::io::Result<()> {
+    let db = lock_ignoring_poison(&shared.writer);
+    dispatch_on(shared, &db, http_backend, request)
+}
+
+fn serve_job(
+    shared: &ServerShared,
+    reader: Option<&RusqliteBackend>,
+    http_backend: &UreqHttpBackend,
+    job: Job,
+) {
+    let Job { request, lane } = job;
+    // Without a reader (in-memory library) reads fall back to the writer connection.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match lane {
+        Lane::Read => match reader {
+            Some(db) => dispatch_on(shared, db, http_backend, request),
+            None => dispatch_on_writer(shared, http_backend, request),
+        },
+        Lane::Selection => match shared.selection_reader.as_ref() {
+            Some(conn) => {
+                let db = lock_ignoring_poison(conn);
+                dispatch_on(shared, &db, http_backend, request)
+            }
+            None => dispatch_on_writer(shared, http_backend, request),
+        },
+        Lane::Write => dispatch_on_writer(shared, http_backend, request),
+    }));
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::debug!("zn-services: failed sending HTTP response: {e}"),
+        Err(_) => log::error!("zn-services: HTTP request handler panicked"),
+    }
+}
+
+fn worker_loop(
+    shared: Arc<ServerShared>,
+    queue: Arc<Mutex<mpsc::Receiver<Job>>>,
+    http_backend: UreqHttpBackend,
+    own_reader: bool,
+) {
+    let reader = if own_reader {
+        shared.reader_path.as_deref().and_then(open_reader)
+    } else {
+        None
+    };
+    loop {
+        let job = {
+            let rx = lock_ignoring_poison(&queue);
+            match rx.recv() {
+                Ok(job) => job,
+                Err(_) => return,
+            }
+        };
+        serve_job(&shared, reader.as_ref(), &http_backend, job);
+    }
+}
+
+fn spawn_worker(
+    name: String,
+    shared: &Arc<ServerShared>,
+    queue: &Arc<Mutex<mpsc::Receiver<Job>>>,
+    http_backend: &UreqHttpBackend,
+    own_reader: bool,
+) -> Option<JoinHandle<()>> {
+    let shared = Arc::clone(shared);
+    let queue = Arc::clone(queue);
+    let http_backend = http_backend.clone();
+    match thread::Builder::new()
+        .name(name)
+        .spawn(move || worker_loop(shared, queue, http_backend, own_reader))
+    {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            log::error!("zn-services: failed to spawn HTTP worker thread: {e}");
+            None
+        }
+    }
+}
+
+/// Accepts connections and hands each request to a small fixed worker pool.
+///
+/// Read-only endpoints run on [`READ_WORKERS`] threads with their own reader connections (the
+/// library is in WAL mode, so readers never wait on the writer); every other request runs on one
+/// writer thread under the single writer connection. A slow write, such as an `/api/add/url`
+/// fetch, therefore cannot stall reads. In-memory libraries have one connection, so all lanes
+/// share it through the writer lock.
 pub(super) fn run_server_loop(
     server: Arc<Server>,
     stop: Arc<AtomicBool>,
@@ -1493,11 +1711,63 @@ pub(super) fn run_server_loop(
     sessions: Arc<SessionManager>,
     db_path: Option<String>,
 ) {
-    let Some(db) = open_server_db(db_path.as_deref()) else {
+    let Some(writer) = open_server_db(db_path.as_deref()) else {
         log::error!("zn-services: unable to initialize SQLite backend for HTTP server");
         return;
     };
+    let reader_path = (writer.path() != ":memory:").then(|| writer.path().to_owned());
+    let selection_reader = reader_path
+        .as_deref()
+        .and_then(open_reader)
+        .map(Mutex::new);
+    let shared = Arc::new(ServerShared {
+        ui_selection,
+        sessions,
+        events,
+        db_path,
+        writer: Mutex::new(writer),
+        selection_reader,
+        reader_path,
+    });
     let http_backend = UreqHttpBackend::web();
+
+    let (read_tx, read_rx) = mpsc::sync_channel::<Job>(READ_QUEUE);
+    let (write_tx, write_rx) = mpsc::sync_channel::<Job>(WRITE_QUEUE);
+    let read_rx = Arc::new(Mutex::new(read_rx));
+    let write_rx = Arc::new(Mutex::new(write_rx));
+
+    let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(READ_WORKERS + 1);
+    let write_worker = spawn_worker(
+        "zn-connector-write".to_owned(),
+        &shared,
+        &write_rx,
+        &http_backend,
+        false,
+    );
+    let mut read_workers = 0usize;
+    for i in 0..READ_WORKERS {
+        if let Some(handle) = spawn_worker(
+            format!("zn-connector-read-{i}"),
+            &shared,
+            &read_rx,
+            &http_backend,
+            true,
+        ) {
+            workers.push(handle);
+            read_workers += 1;
+        }
+    }
+    let have_write_worker = write_worker.is_some();
+    workers.extend(write_worker);
+    if !have_write_worker || read_workers == 0 {
+        // Dropping the senders ends the workers that did start.
+        drop(read_tx);
+        drop(write_tx);
+        for handle in workers {
+            let _ = handle.join();
+        }
+        return;
+    }
 
     while !stop.load(Ordering::Relaxed) {
         let request = match server.recv_timeout(Duration::from_millis(150)) {
@@ -1511,18 +1781,20 @@ pub(super) fn run_server_loop(
             }
         };
 
-        // One request at a time on this thread: the SQLite connection is not shareable.
-        if let Err(e) = dispatch_http_request(
-            &db,
-            db_path.as_deref(),
-            &ui_selection,
-            &sessions,
-            &events,
-            &http_backend,
-            request,
-        ) {
-            log::debug!("zn-services: failed sending HTTP response: {e}");
+        let lane = classify_lane(request.method().as_str(), request.url());
+        let queue = if lane == Lane::Write { &write_tx } else { &read_tx };
+        match queue.try_send(Job { request, lane }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
+                respond_busy(job.request);
+            }
         }
+    }
+
+    drop(read_tx);
+    drop(write_tx);
+    for handle in workers {
+        let _ = handle.join();
     }
 }
 
@@ -6114,6 +6386,171 @@ mod items_lookup_tests {
 
         assert_eq!(lookup(&db, &[]).0, 400);
         assert_eq!(lookup(&db, &[("doi", "10.1000/saved.2"), ("library", "999")]).0, 404);
+    }
+}
+#[cfg(test)]
+mod worker_pool_tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::net::TcpStream;
+
+    fn temp_library(tag: &str) -> String {
+        let path = std::env::temp_dir()
+            .join(format!("zn-pool-{tag}-{}.sqlite", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        remove_library(&path);
+        drop(RusqliteBackend::open_library(&path).expect("init library"));
+        path
+    }
+
+    fn remove_library(path: &str) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{suffix}"));
+        }
+    }
+
+    fn start(db_path: &str) -> ConnectorServerHandle {
+        ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: Some(db_path.to_owned()),
+        })
+        .expect("start connector server")
+    }
+
+    fn get(url: &str, headers: &[(&str, &str)]) -> ureq::http::Response<ureq::Body> {
+        let mut req = ureq::get(url);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        req.config()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .call()
+            .expect("GET")
+    }
+
+    fn header(resp: &ureq::http::Response<ureq::Body>, name: &str) -> String {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    }
+
+    #[test]
+    fn classify_lane_keeps_only_read_endpoints_off_the_writer() {
+        for (method, url) in [
+            ("GET", "/connector/ping"),
+            ("POST", "/connector/ping"),
+            ("GET", "/api/internal/role"),
+            ("GET", "/api/collections"),
+            ("GET", "/api/items?limit=5"),
+            ("GET", "/api/items/lookup?doi=10.1/x"),
+            ("GET", "/api/items/ABCD2345"),
+            ("GET", "/api/browser/db?raw=1"),
+            ("POST", "/api/ui/selection"),
+            ("OPTIONS", "/api/add/url"),
+        ] {
+            assert_eq!(classify_lane(method, url), Lane::Read, "{method} {url}");
+        }
+        assert_eq!(classify_lane("GET", "/api/ui/selection"), Lane::Selection);
+        for (method, url) in [
+            ("POST", "/api/add/url"),
+            ("POST", "/connector/saveItems"),
+            ("POST", "/api/ui/reveal"),
+            ("POST", "/api/items"),
+            ("GET", "/api/items/ABCD2345/children"),
+            ("GET", "/api/cite/styles"),
+        ] {
+            assert_eq!(classify_lane(method, url), Lane::Write, "{method} {url}");
+        }
+    }
+
+    #[test]
+    fn stalled_write_does_not_block_reads() {
+        let db_path = temp_library("stalled-write");
+        let mut server = start(&db_path);
+        let base = server.base_url();
+
+        // A write whose body never arrives holds the writer lane for as long as the socket lives.
+        let addr = base.trim_start_matches("http://").to_owned();
+        let mut stalled = TcpStream::connect(&addr).expect("connect");
+        stalled
+            .write_all(
+                b"POST /connector/saveItems HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                  Content-Type: application/json\r\nContent-Length: 1048576\r\n\r\n",
+            )
+            .expect("send headers");
+        std::thread::sleep(Duration::from_millis(300));
+
+        for path in [
+            "/api/internal/role",
+            "/api/ui/selection",
+            "/api/collections",
+            "/api/items",
+            "/api/browser/db",
+        ] {
+            let started = std::time::Instant::now();
+            let resp = get(&format!("{base}{path}"), &[]);
+            assert_eq!(resp.status().as_u16(), 200, "{path}");
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "{path} waited behind the stalled write"
+            );
+        }
+
+        drop(stalled);
+        server.stop();
+        remove_library(&db_path);
+    }
+
+    #[test]
+    fn browser_db_serves_raw_gzip_and_not_modified_over_http() {
+        let db_path = temp_library("browser-db");
+        let mut server = start(&db_path);
+        let url = format!("{}/api/browser/db", server.base_url());
+
+        let mut plain = get(&url, &[("Accept-Encoding", "identity")]);
+        assert_eq!(plain.status().as_u16(), 200);
+        assert_eq!(header(&plain, "content-type"), "application/vnd.sqlite3");
+        let etag = header(&plain, "etag");
+        assert!(etag.starts_with("W/\""), "etag: {etag}");
+        let raw = plain.body_mut().read_to_vec().expect("raw body");
+        assert!(raw.starts_with(b"SQLite format 3\0"));
+
+        let mut gz = get(&url, &[("Accept-Encoding", "gzip")]);
+        assert_eq!(header(&gz, "content-type"), "application/x-sqlite3+gzip");
+        let gz_etag = header(&gz, "etag");
+        assert_ne!(gz_etag, etag);
+        let gz_body = gz.body_mut().read_to_vec().expect("gzip body");
+        assert!(gz_body.starts_with(&[0x1f, 0x8b]));
+
+        // `?raw=1` wins over an `Accept-Encoding` that lists gzip.
+        let mut forced = get(&format!("{url}?raw=1"), &[("Accept-Encoding", "gzip")]);
+        assert_eq!(header(&forced, "content-type"), "application/vnd.sqlite3");
+        assert!(forced
+            .body_mut()
+            .read_to_vec()
+            .expect("forced raw body")
+            .starts_with(b"SQLite format 3\0"));
+
+        let mut again = get(
+            &url,
+            &[
+                ("Accept-Encoding", "identity"),
+                ("If-None-Match", etag.as_str()),
+            ],
+        );
+        assert_eq!(again.status().as_u16(), 304);
+        assert_eq!(header(&again, "etag"), etag);
+        assert!(again.body_mut().read_to_vec().expect("304 body").is_empty());
+
+        server.stop();
+        remove_library(&db_path);
     }
 }
 } // mod native_impl

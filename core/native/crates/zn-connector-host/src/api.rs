@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -265,7 +267,7 @@ pub const ROUTES: &[Rule] = &[
     rq(GET, "translate/export-formats", &["all"]),
     r(GET, "translators/status"),
     r(POST, "translators/sync"),
-    r(GET, "browser/db"),
+    rq(GET, "browser/db", &["raw"]),
     // citations
     r(&["GET", "PUT"], "cite/settings"),
     rq(
@@ -920,6 +922,13 @@ pub fn forward_api(
     {
         req_headers.insert("range".to_owned(), range.to_owned());
     }
+    if method == "GET" || method == "HEAD" {
+        for name in ["if-none-match", "accept-encoding"] {
+            if let Some(v) = header_ci(&call.headers, name) {
+                req_headers.insert(name.to_owned(), v.to_owned());
+            }
+        }
+    }
 
     let db = match db_src.get_db() {
         Ok(d) => d,
@@ -1059,6 +1068,228 @@ fn build_list_options(db: &dyn SqlBackend, req: &ApiRequest, include_limits: boo
     })
 }
 
+/// One cached `GET /api/browser/db` export: the raw SQLite image of a library state, plus its
+/// gzip form once a client has asked for it.
+struct SnapshotCacheEntry {
+    db_path: String,
+    state: String,
+    raw: Arc<Vec<u8>>,
+    gz: Option<Arc<Vec<u8>>>,
+}
+
+/// Most recent snapshots, at most one per library file (snapshots run to tens of MiB).
+static SNAPSHOT_CACHE: Mutex<Vec<SnapshotCacheEntry>> = Mutex::new(Vec::new());
+/// Serializes exports so concurrent first requests for one state export it once.
+static SNAPSHOT_BUILD: Mutex<()> = Mutex::new(());
+const SNAPSHOT_CACHE_MAX: usize = 4;
+
+fn lock_ignoring_poison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// FNV-1a over the length and mtime of the library file and its `-wal`: catches commits that the
+/// change log does not record (tag colours, view state) at the cost of two `stat` calls.
+fn library_file_stamp(db_path: &str) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(PRIME);
+        }
+    };
+    for path in [db_path.to_owned(), format!("{db_path}-wal")] {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            mix(&meta.len().to_le_bytes());
+            mix(&mtime_ns.to_le_bytes());
+        }
+        mix(&[0xff]);
+    }
+    h
+}
+
+/// A cheap fingerprint of the library's current state, or `None` when it cannot be read (the
+/// snapshot is then exported without an ETag and without caching).
+fn snapshot_state(db: &RusqliteBackend) -> Option<String> {
+    let rows = db
+        .query_rows(
+            "SELECT (SELECT COALESCE(MAX(seq), 0) FROM change_log) AS seq, \
+             (SELECT COUNT(*) FROM items) AS items, \
+             (SELECT COUNT(*) FROM collections) AS collections, \
+             (SELECT COUNT(*) FROM attachments) AS attachments",
+            &[],
+        )
+        .ok()?;
+    let row = rows.first()?;
+    let seq = row.get_i64("seq")?;
+    let items = row.get_i64("items")?;
+    let collections = row.get_i64("collections")?;
+    let attachments = row.get_i64("attachments")?;
+    let stamp = if db.path() == ":memory:" {
+        0
+    } else {
+        library_file_stamp(db.path())
+    };
+    Some(format!(
+        "seq-{seq}-n-{items}-{collections}-{attachments}-f{stamp:x}"
+    ))
+}
+
+/// `Accept-Encoding` accepts gzip when it lists `gzip` (or `x-gzip`) without `q=0`.
+fn accepts_gzip(accept_encoding: &str) -> bool {
+    accept_encoding.split(',').any(|part| {
+        let mut pieces = part.split(';');
+        let name = pieces.next().unwrap_or("").trim();
+        if !(name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip")) {
+            return false;
+        }
+        !pieces.any(|p| {
+            p.trim()
+                .strip_prefix("q=")
+                .and_then(|q| q.trim().parse::<f32>().ok())
+                .is_some_and(|q| q <= 0.0)
+        })
+    })
+}
+
+/// `If-None-Match` matches `etag` (weak comparison; `*` matches any current representation).
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let bare = |s: &str| s.trim().trim_start_matches("W/").to_owned();
+    let want = bare(etag);
+    if_none_match
+        .split(',')
+        .any(|candidate| candidate.trim() == "*" || bare(candidate) == want)
+}
+
+fn snapshot_cache_get(db_path: &str, state: &str, raw_mode: bool) -> Option<Arc<Vec<u8>>> {
+    let cache = lock_ignoring_poison(&SNAPSHOT_CACHE);
+    let entry = cache
+        .iter()
+        .find(|e| e.db_path == db_path && e.state == state)?;
+    if raw_mode {
+        Some(Arc::clone(&entry.raw))
+    } else {
+        entry.gz.as_ref().map(Arc::clone)
+    }
+}
+
+fn snapshot_cache_put(
+    db_path: &str,
+    state: &str,
+    raw: Arc<Vec<u8>>,
+    gz: Option<Arc<Vec<u8>>>,
+) {
+    let mut cache = lock_ignoring_poison(&SNAPSHOT_CACHE);
+    cache.retain(|e| e.db_path != db_path);
+    if cache.len() >= SNAPSHOT_CACHE_MAX {
+        cache.remove(0);
+    }
+    cache.push(SnapshotCacheEntry {
+        db_path: db_path.to_owned(),
+        state: state.to_owned(),
+        raw,
+        gz,
+    });
+}
+
+/// The snapshot bytes for the library's current `state`, from memory when this state was already
+/// exported.
+fn snapshot_bytes(
+    db: &RusqliteBackend,
+    state: Option<&str>,
+    raw_mode: bool,
+) -> CoreResult<Arc<Vec<u8>>> {
+    // In-memory libraries share one path string, so they are never cached.
+    let cache_state = state.filter(|_| db.path() != ":memory:");
+    let Some(state) = cache_state else {
+        let raw = RusqliteBackend::export_metadata_snapshot(db)?;
+        return Ok(Arc::new(if raw_mode {
+            raw
+        } else {
+            zn_core::gzip_fast(&raw)?
+        }));
+    };
+    let path = db.path();
+    if let Some(hit) = snapshot_cache_get(path, state, raw_mode) {
+        return Ok(hit);
+    }
+
+    let _build = lock_ignoring_poison(&SNAPSHOT_BUILD);
+    if let Some(hit) = snapshot_cache_get(path, state, raw_mode) {
+        return Ok(hit);
+    }
+    let cached_raw = {
+        let cache = lock_ignoring_poison(&SNAPSHOT_CACHE);
+        cache
+            .iter()
+            .find(|e| e.db_path == path && e.state == state)
+            .map(|e| Arc::clone(&e.raw))
+    };
+    let raw = match cached_raw {
+        Some(raw) => raw,
+        None => Arc::new(RusqliteBackend::export_metadata_snapshot(db)?),
+    };
+    if raw_mode {
+        snapshot_cache_put(path, state, Arc::clone(&raw), None);
+        return Ok(raw);
+    }
+    let gz = Arc::new(zn_core::gzip_fast(&raw)?);
+    snapshot_cache_put(path, state, raw, Some(Arc::clone(&gz)));
+    Ok(gz)
+}
+
+/// `GET /api/browser/db`: the metadata-only SQLite image for the browser's Open Library.
+///
+/// Gzip by default (`application/x-sqlite3+gzip`); the plain image (`application/vnd.sqlite3`)
+/// when `?raw=1` or when `Accept-Encoding` is sent without gzip (loopback skips ~200 ms of
+/// compress + decompress). The response carries a weak `ETag` built from the change-log head and
+/// the table counts; a matching `If-None-Match` answers `304` without exporting anything.
+fn handle_browser_db(db: &RusqliteBackend, req: &ApiRequest) -> CoreResult<ApiResponse> {
+    let raw_mode = req
+        .query
+        .get("raw")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || header_ci(&req.headers, "accept-encoding").is_some_and(|v| !accepts_gzip(v));
+
+    let state = snapshot_state(db);
+    let etag = state
+        .as_deref()
+        .map(|s| format!("W/\"{s}-{}\"", if raw_mode { "raw" } else { "gz" }));
+
+    let mut headers = BTreeMap::new();
+    headers.insert("cache-control".to_owned(), "no-cache".to_owned());
+    headers.insert("vary".to_owned(), "Accept-Encoding".to_owned());
+    if let Some(tag) = &etag {
+        headers.insert("etag".to_owned(), tag.clone());
+        if header_ci(&req.headers, "if-none-match").is_some_and(|inm| etag_matches(inm, tag)) {
+            return Ok(ApiResponse {
+                status: 304,
+                headers,
+                body: Vec::new(),
+            });
+        }
+    }
+
+    let body = snapshot_bytes(db, state.as_deref(), raw_mode)?;
+    let (content_type, marker) = if raw_mode {
+        ("application/vnd.sqlite3", "metadata-raw")
+    } else {
+        ("application/x-sqlite3+gzip", "metadata-gzip")
+    };
+    headers.insert("content-type".to_owned(), content_type.to_owned());
+    headers.insert("x-zinc-snapshot".to_owned(), marker.to_owned());
+    Ok(ApiResponse {
+        status: 200,
+        headers,
+        body: body.as_slice().to_vec(),
+    })
+}
+
 /// Library API routes over a library, answering with the network switched off (the browser host).
 fn dispatch_api_inner(
     db: &RusqliteBackend,
@@ -1180,20 +1411,7 @@ pub fn dispatch_api_with_http(
         if method != "GET" {
             return Err(CoreError::http(405, "method not allowed"));
         }
-        let raw = zn_core::db::rusqlite_backend::RusqliteBackend::export_metadata_snapshot(db)?;
-        let gz = zn_core::gzip_fast(&raw)?;
-        let mut headers = BTreeMap::new();
-        headers.insert(
-            "content-type".to_owned(),
-            "application/x-sqlite3+gzip".to_owned(),
-        );
-        headers.insert("x-zinc-snapshot".to_owned(), "metadata-gzip".to_owned());
-        headers.insert("cache-control".to_owned(), "no-store".to_owned());
-        return Ok(Some(ApiResponse {
-            status: 200,
-            headers,
-            body: gz,
-        }));
+        return handle_browser_db(db, req).map(Some);
     }
 
     if path == "/api/translators/status" {
@@ -3024,5 +3242,74 @@ mod tests {
         assert!(snap_res.body.starts_with(&[0x1f, 0x8b]));
         let raw_sqlite = zn_core::gunzip(&snap_res.body).expect("gunzip snapshot");
         assert!(raw_sqlite.starts_with(b"SQLite format 3\0"));
+
+        // ETag + 304 + cache: a repeat request with the ETag is a bodyless 304.
+        let etag = snap_res.headers.get("etag").cloned().expect("snapshot etag");
+        let snap_call = |extra: &[(&str, &str)], path: &str| {
+            let mut headers = BTreeMap::new();
+            for (k, v) in extra {
+                headers.insert((*k).to_owned(), (*v).to_owned());
+            }
+            forward_api(
+                &mut &db,
+                ApiCall {
+                    http: "GET".to_owned(),
+                    path: path.to_owned(),
+                    headers,
+                    body: None,
+                },
+                None,
+            )
+        };
+        let same = snap_call(&[("If-None-Match", etag.as_str())], "/api/browser/db");
+        assert_eq!(same.status, 304);
+        assert!(same.body.is_empty());
+        assert_eq!(same.headers.get("etag"), Some(&etag));
+        let again = snap_call(&[], "/api/browser/db");
+        assert_eq!(again.status, 200);
+        assert_eq!(again.body, snap_res.body, "cached snapshot is served unchanged");
+
+        // Raw mode: `?raw=1`, or Accept-Encoding without gzip, skips compression.
+        let raw_res = snap_call(&[], "/api/browser/db?raw=1");
+        assert_eq!(raw_res.status, 200);
+        assert_eq!(
+            raw_res.headers.get("content-type").map(String::as_str),
+            Some("application/vnd.sqlite3")
+        );
+        assert!(raw_res.body.starts_with(b"SQLite format 3\0"));
+        assert_ne!(raw_res.headers.get("etag"), Some(&etag));
+        let identity = snap_call(&[("Accept-Encoding", "identity")], "/api/browser/db");
+        assert!(identity.body.starts_with(b"SQLite format 3\0"));
+        let gzip_ok = snap_call(&[("Accept-Encoding", "gzip, br")], "/api/browser/db");
+        assert!(gzip_ok.body.starts_with(&[0x1f, 0x8b]));
+        // A gzip ETag never validates the raw representation.
+        let cross = snap_call(&[("If-None-Match", etag.as_str())], "/api/browser/db?raw=1");
+        assert_eq!(cross.status, 200);
+
+        // A library change moves the ETag, so the old one no longer yields 304.
+        let (new_st, _, _, _) = call_api(
+            &db,
+            "POST",
+            "/api/items",
+            Some(br#"{"data":{"itemType":"book","title":"Added after snapshot"}}"#),
+            Some("application/json"),
+        );
+        assert_eq!(new_st, 201);
+        let stale = snap_call(&[("If-None-Match", etag.as_str())], "/api/browser/db");
+        assert_eq!(stale.status, 200);
+        assert_ne!(stale.headers.get("etag"), Some(&etag));
+    }
+
+    #[test]
+    fn accept_encoding_and_etag_matching() {
+        assert!(accepts_gzip("gzip, deflate, br"));
+        assert!(accepts_gzip("deflate, GZIP;q=0.5"));
+        assert!(!accepts_gzip("gzip;q=0"));
+        assert!(!accepts_gzip("identity"));
+        assert!(!accepts_gzip(""));
+        assert!(etag_matches("W/\"a\"", "W/\"a\""));
+        assert!(etag_matches("\"x\", W/\"a\"", "W/\"a\""));
+        assert!(etag_matches("*", "W/\"a\""));
+        assert!(!etag_matches("W/\"b\"", "W/\"a\""));
     }
 }

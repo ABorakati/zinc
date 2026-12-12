@@ -190,7 +190,7 @@ fn is_headless_serve_role(app_port: u16) -> bool {
     serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| v.get("role").and_then(Value::as_str).map(str::to_owned))
-        .is_some_and(|r| r == "serve")
+        .is_some_and(|r| matches!(r.as_str(), "daemon" | "serve"))
 }
 
 fn api_up(app_port: u16) -> bool {
@@ -523,6 +523,15 @@ mod tests {
             missing: Vec<String>,
             opened_key: Option<String>,
         ) -> Self {
+            Self::start_on_with_role(listener, missing, opened_key, None)
+        }
+
+        fn start_on_with_role(
+            listener: TcpListener,
+            missing: Vec<String>,
+            opened_key: Option<String>,
+            role: Option<&'static str>,
+        ) -> Self {
             let port = listener.local_addr().unwrap().port();
             listener.set_nonblocking(true).unwrap();
             let reveals = Arc::new(Mutex::new(Vec::new()));
@@ -567,6 +576,10 @@ mod tests {
                                         "OK",
                                         json!({"selection": {"kind": "library"}, "rev": 1}),
                                     )
+                                } else if let Some(role) = role
+                                    && first.starts_with("GET /api/internal/role ")
+                                {
+                                    (200, "OK", json!({"role": role, "pid": 4242}))
                                 } else if first.starts_with("POST /api/ui/reveal ") {
                                     let req_val: Value =
                                         serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -749,6 +762,62 @@ mod tests {
         );
         assert_eq!(r3.status, 504);
         assert!(r3.body.started);
+    }
+
+    #[test]
+    fn headless_daemon_or_serve_role_launches_gui() {
+        for role in ["daemon", "serve"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let app = MockApp::start_on_with_role(listener, vec![], None, Some(role));
+            let launched = Arc::new(Mutex::new(Vec::<String>::new()));
+            let l_clone = Arc::clone(&launched);
+            let r = reveal_in_app(
+                app.port,
+                Some("ABCD2345"),
+                RevealOptions {
+                    candidates: Some(vec!["/opt/zinc/zinc-gpui".into()]),
+                    exists: Some(Box::new(|_| true)),
+                    launch: Some(Box::new(move |exe| {
+                        l_clone.lock().unwrap().push(exe.to_owned());
+                        Ok(())
+                    })),
+                    wait_ms: Some(300),
+                    open: false,
+                    open_attachment: None,
+                },
+            );
+            // The headless daemon never becomes a GUI, so the wait times out,
+            // but the GUI launcher candidate must have been started.
+            assert_eq!(r.status, 504, "role {role}");
+            assert!(r.body.started, "role {role}");
+            assert_eq!(
+                *launched.lock().unwrap(),
+                vec!["/opt/zinc/zinc-gpui".to_owned()],
+                "role {role}"
+            );
+        }
+
+        // A GUI role (anything else) is treated as up: no launch.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let app = MockApp::start_on_with_role(listener, vec![], None, Some("gui"));
+        let launched = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l_clone = Arc::clone(&launched);
+        let r = reveal_in_app(
+            app.port,
+            Some("ABCD2345"),
+            RevealOptions {
+                candidates: Some(vec!["/opt/zinc/zinc-gpui".into()]),
+                exists: Some(Box::new(|_| true)),
+                launch: Some(Box::new(move |exe| {
+                    l_clone.lock().unwrap().push(exe.to_owned());
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r.status, 200);
+        assert!(!r.body.started);
+        assert!(launched.lock().unwrap().is_empty());
     }
 
     #[test]
