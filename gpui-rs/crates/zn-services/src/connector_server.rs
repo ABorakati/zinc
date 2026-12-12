@@ -1069,6 +1069,9 @@ pub enum ConnectorEvent {
     ProxyDetected { scheme: String, host: String },
     /// An external tool requested revealing/opening an item via `POST /api/ui/reveal`.
     Reveal(RevealRequest),
+    /// `POST /api/add/url` or `POST /api/add/file` stored these PDF attachments; the desktop
+    /// card view renders their page-1 thumbnails ahead of time.
+    PdfThumbPrewarm { att_keys: Vec<String> },
 }
 
 /// Configuration for [`ConnectorServerHandle::start`].
@@ -2050,6 +2053,9 @@ fn route_request(
             {
                 let mut keys = Vec::new();
                 let mut titles = Vec::new();
+                let url_hints = (path == "/api/add/url")
+                    .then(|| AddUrlHints::from_request(req))
+                    .unwrap_or_default();
                 if let Some(item) = val.get("item")
                     && let Some(data) = item.get("data")
                     && let Some(key) = data.get("key").and_then(Value::as_str)
@@ -2057,6 +2063,7 @@ fn route_request(
                     if path == "/api/add/url" && is_sparse_webpage_json(data) {
                         ui_selection.notify_sparse_webpage_saved();
                     }
+                    prewarm_saved_item_favicon(data, &url_hints);
                     keys.push(key.to_owned());
                     titles.push(
                         data.get("title")
@@ -2069,6 +2076,7 @@ fn route_request(
                     for entry in added {
                         let data = entry.get("data").unwrap_or(entry);
                         if let Some(key) = data.get("key").and_then(Value::as_str) {
+                            prewarm_saved_item_favicon(data, &AddUrlHints::default());
                             keys.push(key.to_owned());
                             titles.push(
                                 data.get("title")
@@ -2079,14 +2087,20 @@ fn route_request(
                         }
                     }
                 }
-                if !keys.is_empty()
+                let pdf_keys = added_pdf_attachment_keys(path, &val);
+                if (!keys.is_empty() || !pdf_keys.is_empty())
                     && let Ok(mut queue) = events.lock()
                 {
-                    queue.push(ConnectorEvent::ItemsSaved {
-                        keys,
-                        titles,
-                        raw_items: Vec::new(),
-                    });
+                    if !keys.is_empty() {
+                        queue.push(ConnectorEvent::ItemsSaved {
+                            keys,
+                            titles,
+                            raw_items: Vec::new(),
+                        });
+                    }
+                    if !pdf_keys.is_empty() {
+                        queue.push(ConnectorEvent::PdfThumbPrewarm { att_keys: pdf_keys });
+                    }
                 }
             }
             return if path.starts_with("/connector/") {
@@ -2662,6 +2676,7 @@ fn handle_save_items(
 
     if !saved_keys.is_empty() {
         ui_selection.bump_rev();
+        prewarm_saved_items_favicons(&parsed, &items_slice);
     }
         let proxy_event = if saved_keys.is_empty() {
             None
@@ -2722,6 +2737,132 @@ fn handle_save_items(
             scheme: proxy.scheme,
             host,
         })
+}
+
+/// The fields of a `POST /api/add/url` body that help pre-warm the saved page's favicon.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddUrlHints {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    doi: Option<String>,
+    /// The browser tab's `favIconUrl`.
+    #[serde(default, alias = "faviconUrl")]
+    fav_icon_url: Option<String>,
+}
+
+impl AddUrlHints {
+    /// Reads the hints; a body that does not parse gives none (the add itself already succeeded).
+    fn from_request(req: &ApiRequest) -> Self {
+        req.body
+            .as_deref()
+            .and_then(|body| serde_json::from_slice(body).ok())
+            .unwrap_or_default()
+    }
+}
+
+fn non_empty_str<'a>(value: Option<&'a Value>) -> Option<&'a str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Queues a background favicon fetch for a saved item's site (never blocks the request).
+fn prewarm_saved_item_favicon(data: &Value, hints: &AddUrlHints) {
+    let url = non_empty_str(data.get("url")).or(hints.url.as_deref());
+    let doi = non_empty_str(data.get("DOI")).or(hints.doi.as_deref());
+    crate::favicon_cache::prewarm_favicon_for_url(url, doi, hints.fav_icon_url.as_deref());
+}
+
+/// `POST /connector/saveItems`: one favicon pre-warm per saved item, using the item's own
+/// `favIconUrl` or the request's top-level one.
+fn prewarm_saved_items_favicons(payload: &Value, items: &[Value]) {
+    let shared_icon = non_empty_str(payload.get("favIconUrl"))
+        .or_else(|| non_empty_str(payload.get("faviconUrl")));
+    for item in items {
+        let icon = non_empty_str(item.get("favIconUrl"))
+            .or_else(|| non_empty_str(item.get("faviconUrl")))
+            .or(shared_icon);
+        crate::favicon_cache::prewarm_favicon_for_url(
+            non_empty_str(item.get("url")),
+            non_empty_str(item.get("DOI")),
+            icon,
+        );
+    }
+}
+
+/// PDF attachment keys a successful `/api/add/*` response created: `pdfAttachmentKey` of
+/// `POST /api/add/url`, or the stored PDF of `POST /api/add/file`.
+fn added_pdf_attachment_keys(path: &str, response: &Value) -> Vec<String> {
+    match path.trim_end_matches('/') {
+        "/api/add/url" => non_empty_str(response.get("pdfAttachmentKey"))
+            .map(|key| vec![key.to_owned()])
+            .unwrap_or_default(),
+        "/api/add/file" => {
+            let Some(data) = response.get("data") else {
+                return Vec::new();
+            };
+            let is_pdf = non_empty_str(data.get("contentType"))
+                .is_some_and(|ct| ct.eq_ignore_ascii_case("application/pdf"));
+            match non_empty_str(data.get("key")) {
+                Some(key) if is_pdf => vec![key.to_owned()],
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod prewarm_hint_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pdf_keys_come_from_add_url_and_pdf_add_file_responses() {
+        let keys = |path: &str, response: Value| added_pdf_attachment_keys(path, &response);
+        assert_eq!(
+            keys("/api/add/url", json!({ "item": {}, "pdfAttachmentKey": "PDF1" })),
+            vec!["PDF1"]
+        );
+        assert!(keys("/api/add/url", json!({ "pdfAttached": false, "pdfAttachmentKey": "" })).is_empty());
+        assert_eq!(
+            keys(
+                "/api/add/file/",
+                json!({ "data": { "key": "ATT1", "contentType": "application/pdf" } })
+            ),
+            vec!["ATT1"]
+        );
+        assert!(
+            keys(
+                "/api/add/file",
+                json!({ "data": { "key": "ATT2", "contentType": "text/html" } })
+            )
+            .is_empty()
+        );
+        assert!(keys("/api/add/identifier", json!({ "pdfAttachmentKey": "X" })).is_empty());
+    }
+
+    #[test]
+    fn add_url_hints_read_the_tab_favicon_and_ignore_bad_bodies() {
+        let req = |body: &[u8]| ApiRequest {
+            method: "POST".into(),
+            path: "/api/add/url".into(),
+            query: Default::default(),
+            headers: Default::default(),
+            body: Some(body.to_vec()),
+        };
+        let hints = AddUrlHints::from_request(&req(
+            br#"{"url":"https://a.org/x","faviconUrl":"https://a.org/f.png","html":"<p>","tags":["t"]}"#,
+        ));
+        assert_eq!(hints.url.as_deref(), Some("https://a.org/x"));
+        assert_eq!(hints.fav_icon_url.as_deref(), Some("https://a.org/f.png"));
+        let hints = AddUrlHints::from_request(&req(br#"{"favIconUrl":"data:image/png;base64,AA=="}"#));
+        assert_eq!(hints.fav_icon_url.as_deref(), Some("data:image/png;base64,AA=="));
+        assert!(AddUrlHints::from_request(&req(b"not json")).url.is_none());
+    }
 }
 
 fn parse_csv_query(req: &ApiRequest, key: &str) -> Vec<String> {

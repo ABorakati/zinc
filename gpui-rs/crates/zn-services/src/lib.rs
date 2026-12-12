@@ -16,6 +16,7 @@ pub mod connector_server;
 pub mod bbt_service;
 pub mod db_watcher;
 pub mod duplicates_service;
+pub mod favicon_cache;
 pub mod fulltext_finder;
 pub mod fulltext_sources;
 pub mod http_client;
@@ -127,6 +128,8 @@ pub enum ServiceEvent {
     ProxyDetected { scheme: String, host: String },
     /// An external client (Word, Obsidian, browser) asked GPUI to reveal/open an item.
     Reveal(RevealRequest),
+    /// PDF attachments a local API add just stored; the card view renders their page-1 thumbnails.
+    PdfThumbPrewarm { att_keys: Vec<String> },
 }
 
 impl From<ConnectorEvent> for ServiceEvent {
@@ -143,6 +146,7 @@ impl From<ConnectorEvent> for ServiceEvent {
             },
             ConnectorEvent::ProxyDetected { scheme, host } => Self::ProxyDetected { scheme, host },
             ConnectorEvent::Reveal(req) => Self::Reveal(req),
+            ConnectorEvent::PdfThumbPrewarm { att_keys } => Self::PdfThumbPrewarm { att_keys },
         }
     }
 }

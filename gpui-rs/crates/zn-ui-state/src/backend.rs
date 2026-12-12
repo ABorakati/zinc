@@ -147,6 +147,9 @@ pub use watched_folders::{
     WATCHED_ACTIVITY_LIMIT, WatchedImportActivity, WatchedImportStatus, abbreviate_folder_path,
 };
 
+/// Most PDF thumbnail pre-warms waiting for the item list (the list drains them on its next update).
+const MAX_PENDING_THUMB_PREWARMS: usize = 64;
+
 #[cfg(target_arch = "wasm32")]
 static WASM_CLOCK_SEQ: AtomicI64 = AtomicI64::new(1);
 
@@ -383,6 +386,8 @@ pub struct AppState {
     connector_probe_started: bool,
     /// Set when a word processor requests an interactive dialog so the desktop window raises itself.
     pub pending_window_activate: bool,
+    /// PDF attachments just added; the item list renders their card thumbnails even when off-screen.
+    pending_thumb_prewarms: Vec<String>,
     /// Dialog ID currently being relayed from a `--serve` daemon still finishing an active
     /// word-processor transaction on the preferred API port.
     remote_daemon_dialog_id: Option<String>,
@@ -944,6 +949,7 @@ impl AppState {
                 webdav_url: None,
             },
             pending_window_activate: false,
+            pending_thumb_prewarms: Vec::new(),
             integrations_status: zn_services::IntegrationsStatus::default(),
             integrations_loaded: false,
             integrations_busy: None,
@@ -4829,6 +4835,27 @@ impl AppState {
         std::mem::take(&mut self.pending_window_activate)
     }
 
+    /// Ask the item list to render the page-1 card thumbnail of a newly added PDF attachment.
+    /// Keeps at most [`MAX_PENDING_THUMB_PREWARMS`] keys; a repeated key is ignored.
+    pub fn queue_pdf_thumb_prewarm(&mut self, att_key: impl Into<String>) {
+        let att_key = att_key.into();
+        if att_key.is_empty()
+            || self.pending_thumb_prewarms.len() >= MAX_PENDING_THUMB_PREWARMS
+            || self.pending_thumb_prewarms.contains(&att_key)
+        {
+            return;
+        }
+        self.pending_thumb_prewarms.push(att_key);
+    }
+
+    pub fn has_pending_thumb_prewarms(&self) -> bool {
+        !self.pending_thumb_prewarms.is_empty()
+    }
+
+    pub fn take_pending_thumb_prewarms(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_thumb_prewarms)
+    }
+
     pub fn poll_services(&mut self, cx: &mut Context<Self>) {
         self.poll_service_events(cx);
     }
@@ -4847,7 +4874,9 @@ impl AppState {
             should_notify = true;
         }
 
-        // 1. Drain HTTP Connector / MCP / Word reveal events.
+        // 1. Drain HTTP Connector / MCP / Word reveal events. Connector saves pre-warm favicons
+        // only while the card setting allows site icon fetches.
+        zn_services::favicon_cache::set_prewarm_enabled(self.card_fetch_site_icons);
         let events = self.services.drain_events();
         for ev in events {
             match ev {
@@ -4888,6 +4917,12 @@ impl AppState {
                         ToastKind::Success,
                         cx,
                     );
+                }
+                ServiceEvent::PdfThumbPrewarm { att_keys } => {
+                    for att_key in att_keys {
+                        self.queue_pdf_thumb_prewarm(att_key);
+                    }
+                    should_notify = true;
                 }
                 ServiceEvent::Reveal(req) => {
                     let found = self.reveal_item(&req.item_key, cx);

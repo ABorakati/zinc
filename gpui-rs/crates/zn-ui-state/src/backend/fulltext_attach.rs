@@ -482,6 +482,7 @@ mod native {
                 None,
             )
             .map_err(|_| ("Could not save the PDF in this library", ToastKind::Error))?;
+            self.queue_pdf_thumb_prewarm(attachment_key.as_str());
             self.queue_attachment_index(vec![attachment_key], cx);
             self.institutional_pdf.publisher_pages.remove(parent_key);
             self.services.acknowledge_db_self_write();

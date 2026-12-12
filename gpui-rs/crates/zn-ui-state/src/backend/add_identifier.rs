@@ -871,12 +871,20 @@ impl AppState {
                                     let sparse_webpage =
                                         is_web_page && is_sparse_webpage_item(&item);
                                     let info = run.begin_item(&mut item);
+                                    let site = st.card_fetch_site_icons.then(|| site_of(&item));
                                     match st.save_identifier_item(
                                         item,
                                         library_id,
                                         collection.as_deref(),
                                     ) {
                                         Ok(key) => {
+                                            if let Some((url, doi)) = &site {
+                                                zn_services::favicon_cache::prewarm_favicon_for_url(
+                                                    url.as_deref(),
+                                                    doi.as_deref(),
+                                                    None,
+                                                );
+                                            }
                                             if sparse_webpage {
                                                 saved_sparse_webpage = true;
                                             }
@@ -990,6 +998,18 @@ impl AppState {
 enum SaveError {
     MissingTitle,
     Database,
+}
+
+/// The web address and DOI of a found item: what the card view's site icon is looked up by.
+fn site_of(item: &ItemData) -> (Option<String>, Option<String>) {
+    let field = |name: &str| {
+        item.get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    (field("url"), field("DOI"))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

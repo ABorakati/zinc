@@ -23,7 +23,8 @@ use gpui::{
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::LibraryView;
 use zn_ui_state::{
-    AppState, CitationCopy, GroupBy, MenuAction, QuickSearchMode, ToastKind, ViewMode,
+    AppState, CardDensity, CardTileMode, CitationCopy, GroupBy, MenuAction, QuickSearchMode,
+    ToastKind, ViewMode,
 };
 use zn_ui_theme::{ElasticScroll, TextInputEvent, ThemeTokens, ZnTextInput, glass_panel, hot_call};
 
@@ -215,6 +216,27 @@ impl ItemsPaneView {
                 };
                 let placeholder_changed = is_ft != last_is_ft;
                 last_is_ft = is_ft;
+
+                // Render the card thumbnails of just-added PDFs now, even for cards scrolled
+                // off-screen, so they show at once when the user reaches them.
+                if st_entity.read(cx).has_pending_thumb_prewarms() {
+                    let (att_keys, cfg) = st_entity.update(cx, |st, _| {
+                        (st.take_pending_thumb_prewarms(), st.card_view_config())
+                    });
+                    if !matches!(cfg.tile, CardTileMode::Off) {
+                        // The tile size of `CardMetrics::new` in `cards.rs` (not UI-scaled), so the
+                        // thumbnail lands under the cache key the card itself asks for.
+                        let (tile_w, tile_h) = if cfg.density == CardDensity::Compact {
+                            (40.0, 52.0)
+                        } else {
+                            (44.0, 58.0)
+                        };
+                        for att_key in &att_keys {
+                            this.card_thumbs
+                                .request_pdf_thumb(att_key, tile_w, tile_h, &st_entity, cx);
+                        }
+                    }
+                }
 
                 input_for_state.update(cx, |inp, cx| {
                     if placeholder_changed {
