@@ -1014,11 +1014,93 @@ function wireLiveBridgeRefresh(bridgeCtx, sqliteCtx) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Live item reveal bridge (extension message & hashchange -> WASM)
+// ---------------------------------------------------------------------------
+
+let wasmReady = false;
+let pendingRevealItemKey = null;
+
+function parseItemKeyFromHash(hash) {
+  if (typeof hash !== "string" || hash.length <= 1) {
+    return null;
+  }
+  const raw = hash.startsWith("#") ? hash.slice(1) : hash;
+  const params = new URLSearchParams(raw);
+  const key = params.get("item");
+  if (typeof key !== "string") {
+    return null;
+  }
+  const trimmed = key.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function deliverRevealItem(key) {
+  if (typeof key !== "string") {
+    return false;
+  }
+  const trimmed = key.trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (wasmReady && typeof znWasm.zinc_reveal_item === "function") {
+    znWasm.zinc_reveal_item(trimmed);
+    return true;
+  }
+  pendingRevealItemKey = trimmed;
+  return false;
+}
+
+function flushPendingRevealItem() {
+  if (!wasmReady || !pendingRevealItemKey) {
+    return;
+  }
+  const key = pendingRevealItemKey;
+  pendingRevealItemKey = null;
+  if (typeof znWasm.zinc_reveal_item === "function") {
+    znWasm.zinc_reveal_item(key);
+  }
+}
+
+function installLiveRevealBridge() {
+  window.__zincRevealItem = deliverRevealItem;
+
+  window.addEventListener("hashchange", () => {
+    const key = parseItemKeyFromHash(window.location.hash);
+    if (key) {
+      deliverRevealItem(key);
+    }
+  });
+
+  if (
+    typeof chrome !== "undefined" &&
+    chrome.runtime &&
+    chrome.runtime.onMessage &&
+    typeof chrome.runtime.onMessage.addListener === "function"
+  ) {
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (msg && msg.type === "zinc:revealInWeb" && typeof msg.itemKey === "string") {
+        deliverRevealItem(msg.itemKey);
+        try {
+          sendResponse?.({ ok: true });
+        } catch {
+          // Ignore response errors if sender channel closed.
+        }
+        return false;
+      }
+      return undefined;
+    });
+  }
+}
+
 async function boot() {
+  installLiveRevealBridge();
   const inExtension = isExtensionOrigin();
   const sqliteCtx = await setupSqliteBridge({ skipIdbLoad: inExtension });
   const bridgeCtx = await maybeInitExtensionBridge(sqliteCtx);
   await init();
+  wasmReady = true;
+  flushPendingRevealItem();
   wireLiveBridgeRefresh(bridgeCtx, sqliteCtx);
   installCanvasViewportSync();
   setLoadingHidden();

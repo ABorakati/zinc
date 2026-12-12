@@ -738,6 +738,7 @@ export async function initPopup(): Promise<void> {
   const openPdfBtn = document.getElementById("open-pdf-btn") as HTMLButtonElement | null;
   const attachPdfBtn = document.getElementById("attach-pdf-btn") as HTMLButtonElement | null;
   const revealItemBtn = document.getElementById("reveal-item-btn") as HTMLButtonElement | null;
+  const openInWebBtn = document.getElementById("open-in-web-btn") as HTMLButtonElement | null;
 
   const identifierForm = document.getElementById("identifier-form") as HTMLFormElement | null;
   const identifierInput = document.getElementById("identifier-input") as HTMLInputElement | null;
@@ -1359,6 +1360,28 @@ export async function initPopup(): Promise<void> {
           saveFeedback,
           "error",
           err instanceof Error ? err.message : "Could not open the item in Zinc.",
+        );
+      },
+    );
+  });
+
+  openInWebBtn?.addEventListener("click", () => {
+    const existing = currentExisting;
+    if (!existing?.key) return;
+    void sendRuntimeMessage<{ ok: boolean; error?: string }>({
+      type: "zinc:openLibrary",
+      itemKey: existing.key,
+    }).then(
+      (res) => {
+        if (!res?.ok) {
+          setFeedback(saveFeedback, "error", res?.error || "Could not open the item in Zinc Web.");
+        }
+      },
+      (err) => {
+        setFeedback(
+          saveFeedback,
+          "error",
+          err instanceof Error ? err.message : "Could not open the item in Zinc Web.",
         );
       },
     );

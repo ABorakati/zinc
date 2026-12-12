@@ -207,6 +207,12 @@ export type FetchPdfBytesResponse =
 
 export interface OpenLibraryMessage {
 	type: "zinc:openLibrary";
+	itemKey?: string;
+}
+
+export interface RevealInWebMessage {
+	type: "zinc:revealInWeb";
+	itemKey: string;
 }
 
 /** Popup → background: list the result rows of the search page in a tab. */
@@ -277,6 +283,7 @@ export type ExtensionRpcRequest =
 	| SaveCurrentTabMessage
 	| SaveIdentifierMessage
 	| OpenLibraryMessage
+	| RevealInWebMessage
 	| GetSearchResultsMessage
 	| SaveBatchItemsMessage
 	| OpenPdfMessage
