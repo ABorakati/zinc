@@ -111,6 +111,8 @@ fn launcher_candidates_for_os(
         }
         "linux" => {
             if let Some(home) = env_get("HOME").filter(|s| !s.is_empty()) {
+                let appimage: PathBuf = Path::new(&home).join("AppImages").join("zinc.appimage");
+                out.push(appimage.to_string_lossy().into_owned());
                 let local_bin: PathBuf = Path::new(&home)
                     .join(".local")
                     .join("bin")
@@ -748,6 +750,7 @@ mod tests {
         assert_eq!(
             got_linux,
             vec![
+                "/Users/tester/AppImages/zinc.appimage",
                 "/Users/tester/.local/bin/zinc-gpui",
                 "/usr/local/bin/zinc-gpui",
                 "/usr/bin/zinc-gpui",

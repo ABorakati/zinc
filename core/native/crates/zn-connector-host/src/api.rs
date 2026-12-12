@@ -28,7 +28,8 @@ use zn_core::db::collections::{
 };
 use zn_core::db::items::{
     add_related, create_item, get_item_detail, item_index, list_item_groups, list_items,
-    patch_item, remove_related, CreateItemOptions, ExtraFilter, ListOptions,
+    lookup_existing_item, patch_item, remove_related, CreateItemOptions, ExtraFilter,
+    ListOptions, LookupItemQuery,
 };
 use zn_core::db::libraries::{list_libraries, resolve_library, resolve_library_str, USER_LIBRARY};
 use zn_core::db::rusqlite_backend::RusqliteBackend;
@@ -198,6 +199,7 @@ pub const ROUTES: &[Rule] = &[
     r(POST, "items"),
     rq(GET, "items/groups", ITEM_GROUPS_QUERY),
     rq(GET, "items/index", ITEM_INDEX_QUERY),
+    rq(GET, "items/lookup", &["url", "doi", "pmid", "arxiv", "library"]),
     r(&["GET", "PATCH"], "items/:key"),
     r_none(POST, "items/:key/duplicate"),
     r(&["POST", "DELETE"], "items/:key/tags"),
@@ -1378,6 +1380,27 @@ pub fn dispatch_api_with_http(
                 .ok_or_else(|| CoreError::http(400, "key is required"))?;
             let opts = build_list_options(db, req, false)?;
             json_ok(200, &json!({ "index": item_index(db, key, &opts)? }))
+        }
+        ["items", "lookup"] => {
+            if method != "GET" {
+                return Err(CoreError::http(405, "method not allowed"));
+            }
+            let url = opt_str_param(req, "url");
+            let doi = opt_str_param(req, "doi");
+            let pmid = opt_str_param(req, "pmid");
+            let arxiv = opt_str_param(req, "arxiv");
+            if url.is_none() && doi.is_none() && pmid.is_none() && arxiv.is_none() {
+                return Err(CoreError::http(400, "url, doi, pmid, or arxiv is required"));
+            }
+            let query = LookupItemQuery {
+                url: url.as_deref(),
+                doi: doi.as_deref(),
+                pmid: pmid.as_deref(),
+                arxiv: arxiv.as_deref(),
+                library_id: lib_param(db, req)?,
+            };
+            let item = lookup_existing_item(db, &query)?;
+            json_ok(200, &json!({ "found": item.is_some(), "item": item }))
         }
         ["items", key] => match method {
             "GET" => {
@@ -2641,6 +2664,62 @@ mod tests {
         let text = String::from_utf8_lossy(&r.body).into_owned();
         let json = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
         (r.status, json, text, r.headers)
+    }
+
+    #[test]
+    fn items_lookup_route_finds_existing_items_before_the_key_route() {
+        assert_eq!(
+            api_refusal("GET", "/api/items/lookup?doi=10.1000%2Fabc&url=https%3A%2F%2Fa.org%2Fx"),
+            None
+        );
+        assert_eq!(api_refusal("POST", "/api/items/lookup"), Some("method not allowed".into()));
+        assert!(api_refusal("GET", "/api/items/lookup?q=x").is_some());
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        create_item(
+            &db,
+            json!({
+                "itemType": "journalArticle",
+                "title": "Known paper",
+                "DOI": "10.1000/Known.1",
+                "url": "https://journal.example/paper"
+            })
+            .as_object()
+            .unwrap(),
+            None,
+            CreateItemOptions {
+                key: Some("KNOWN001".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (st, j, _, _) = call_api(&db, "GET", "/api/items/lookup?doi=https%3A%2F%2Fdoi.org%2F10.1000%2Fknown.1", None, None);
+        assert_eq!(st, 200);
+        assert_eq!(j["found"], true);
+        assert_eq!(j["item"]["key"], "KNOWN001");
+        assert_eq!(j["item"]["itemType"], "journalArticle");
+        assert_eq!(j["item"]["collections"], json!([]));
+        assert!(j["item"].get("pdfAttachment").is_none());
+
+        let (st, j, _, _) = call_api(
+            &db,
+            "GET",
+            "/api/items/lookup?url=http%3A%2F%2Fwww.journal.example%2Fpaper%2F%3Futm_source%3Dx",
+            None,
+            None,
+        );
+        assert_eq!(st, 200);
+        assert_eq!(j["item"]["key"], "KNOWN001");
+
+        let (st, j, _, _) = call_api(&db, "GET", "/api/items/lookup?pmid=1", None, None);
+        assert_eq!(st, 200);
+        assert_eq!(j, json!({ "found": false, "item": null }));
+
+        let (st, _, _, _) = call_api(&db, "GET", "/api/items/lookup", None, None);
+        assert_eq!(st, 400);
+        let (st, _, _, _) = call_api(&db, "GET", "/api/items/lookup?doi=10.1%2Fx&library=999", None, None);
+        assert_eq!(st, 404);
     }
 
     #[test]

@@ -50,7 +50,10 @@ use zn_connector::connector::targets::selected_collection;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_core::http::route_core_api;
 #[cfg(not(target_arch = "wasm32"))]
-use zn_db::db::items::{ExtraFilter, ListOptions, get_item_detail, item_index, list_items};
+use zn_db::db::items::{
+    ExtraFilter, ListOptions, LookupItemQuery, get_item_detail, item_index, list_items,
+    lookup_existing_item,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::libraries::{LibraryType, list_libraries};
 #[cfg(not(target_arch = "wasm32"))]
@@ -1907,6 +1910,9 @@ fn route_request(
     if path == "/api/items/by-uri" && method == "POST" {
         return handle_items_by_uri(db, req);
     }
+    if path == "/api/items/lookup" && method == "GET" {
+        return handle_items_lookup(db, req);
+    }
     if path == "/api/items" && method == "GET" {
         return handle_list_items(db, req);
     }
@@ -2586,6 +2592,41 @@ fn handle_items_index(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
             )
         }
         Err(e) => json_resp(400, &json!({ "error": e.to_string() })),
+    }
+}
+
+/// `GET /api/items/lookup?url=&doi=&pmid=&arxiv=&library=`: the saved top-level item that matches.
+fn handle_items_lookup(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
+    let param = |name: &str| {
+        req.query
+            .get(name)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    };
+    let (url, doi, pmid, arxiv) = (param("url"), param("doi"), param("pmid"), param("arxiv"));
+    if url.is_none() && doi.is_none() && pmid.is_none() && arxiv.is_none() {
+        return json_resp(
+            400,
+            &json!({ "error": "url, doi, pmid, or arxiv is required" }),
+        );
+    }
+    let library_id = match param("library") {
+        Some(v) => match zn_db::db::libraries::resolve_library_str(db, Some(v)) {
+            Ok(id) => Some(id),
+            Err(e) => return zn_base::http::error_response(&e),
+        },
+        None => None,
+    };
+    let query = LookupItemQuery {
+        url,
+        doi,
+        pmid,
+        arxiv,
+        library_id,
+    };
+    match lookup_existing_item(db, &query) {
+        Ok(item) => json_resp(200, &json!({ "found": item.is_some(), "item": item })),
+        Err(e) => zn_base::http::error_response(&e),
     }
 }
 
@@ -5981,6 +6022,65 @@ mod reader_tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{db_path_str}{suffix}"));
         }
+    }
+}
+#[cfg(test)]
+mod items_lookup_tests {
+    use super::*;
+    use zn_db::db::items::{CreateItemOptions, create_item};
+
+    fn lookup(db: &RusqliteBackend, query: &[(&str, &str)]) -> (u16, Value) {
+        let req = ApiRequest {
+            method: "GET".to_owned(),
+            path: "/api/items/lookup".to_owned(),
+            query: query
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            headers: BTreeMap::new(),
+            body: None,
+        };
+        let res = handle_items_lookup(db, &req);
+        (res.status, serde_json::from_slice(&res.body).expect("json body"))
+    }
+
+    #[test]
+    fn items_lookup_reports_found_item_and_misses() {
+        let db = RusqliteBackend::open_library(":memory:").expect("open library");
+        create_item(
+            &db,
+            json!({
+                "itemType": "journalArticle",
+                "title": "Saved article",
+                "DOI": "10.1000/saved.2",
+                "url": "https://journal.example/saved-2"
+            })
+            .as_object()
+            .expect("object"),
+            None,
+            CreateItemOptions {
+                key: Some("SAVED002".into()),
+                ..Default::default()
+            },
+        )
+        .expect("create item");
+
+        let (status, body) = lookup(&db, &[("doi", "doi:10.1000/SAVED.2")]);
+        assert_eq!(status, 200);
+        assert_eq!(body["found"], true);
+        assert_eq!(body["item"]["key"], "SAVED002");
+        assert_eq!(body["item"]["title"], "Saved article");
+
+        let (status, body) = lookup(&db, &[("url", "http://www.journal.example/saved-2/#frag")]);
+        assert_eq!(status, 200);
+        assert_eq!(body["item"]["key"], "SAVED002");
+
+        let (status, body) = lookup(&db, &[("arxiv", "2401.00001")]);
+        assert_eq!(status, 200);
+        assert_eq!(body, json!({ "found": false, "item": null }));
+
+        assert_eq!(lookup(&db, &[]).0, 400);
+        assert_eq!(lookup(&db, &[("doi", "10.1000/saved.2"), ("library", "999")]).0, 404);
     }
 }
 } // mod native_impl

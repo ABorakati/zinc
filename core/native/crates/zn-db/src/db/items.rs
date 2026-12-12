@@ -1895,6 +1895,414 @@ pub fn patch_item_value(
     patch_item(db, key, obj)
 }
 
+// ---------------------------------------------------------------- existing-item lookup
+
+/// A child PDF attachment of a looked-up item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LookupPdfAttachment {
+    pub key: String,
+    pub title: String,
+    pub content_type: String,
+    pub has_file: bool,
+}
+
+/// A library item that matched a `GET /api/items/lookup` query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LookupExistingItem {
+    pub key: String,
+    pub title: String,
+    pub item_type: String,
+    pub collections: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf_attachment: Option<LookupPdfAttachment>,
+}
+
+/// Identifiers to search for. Checked in priority order: DOI, PMID, arXiv ID, URL.
+#[derive(Debug, Clone, Default)]
+pub struct LookupItemQuery<'a> {
+    pub url: Option<&'a str>,
+    pub doi: Option<&'a str>,
+    pub pmid: Option<&'a str>,
+    pub arxiv: Option<&'a str>,
+    pub library_id: Option<i64>,
+}
+
+const DOI_PREFIXES: &[&str] = &[
+    "https://doi.org/",
+    "http://doi.org/",
+    "https://dx.doi.org/",
+    "http://dx.doi.org/",
+    "doi.org/",
+    "dx.doi.org/",
+    "doi:",
+];
+
+const TRACKING_PARAMS: &[&str] = &[
+    "fbclid",
+    "gclid",
+    "mc_cid",
+    "mc_eid",
+    "ref",
+    "at_medium",
+    "at_campaign",
+];
+
+fn strip_any_prefix<'a>(s: &'a str, prefixes: &[&str]) -> &'a str {
+    for p in prefixes {
+        if let Some(rest) = s.strip_prefix(p) {
+            return rest;
+        }
+    }
+    s
+}
+
+/// `%needle%` for `LIKE ? ESCAPE '\'`, escaping the LIKE wildcards in `needle`.
+fn like_contains(needle: &str) -> String {
+    let mut out = String::with_capacity(needle.len() + 2);
+    out.push('%');
+    for c in needle.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+fn normalize_lookup_doi(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_lowercase();
+    let mut s = lower.as_str();
+    loop {
+        let next = strip_any_prefix(s, DOI_PREFIXES).trim_start();
+        if next.len() == s.len() {
+            break;
+        }
+        s = next;
+    }
+    let s = s.trim();
+    (s.starts_with("10.") && s.len() > 3).then(|| s.to_owned())
+}
+
+fn normalize_lookup_pmid(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let s = match lower.strip_prefix("pmid") {
+        Some(rest) => rest.trim_start_matches([':', ' ', '\t']),
+        None => lower.as_str(),
+    }
+    .trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let digits = s.trim_start_matches('0');
+    (!digits.is_empty()).then(|| digits.to_owned())
+}
+
+fn is_arxiv_id(s: &str) -> bool {
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    if let Some((year_month, number)) = s.split_once('.')
+        && year_month.len() == 4
+        && digits(year_month)
+        && (4..=5).contains(&number.len())
+        && digits(number)
+    {
+        return true;
+    }
+    if let Some((category, number)) = s.rsplit_once('/') {
+        return !category.is_empty()
+            && number.len() == 7
+            && digits(number)
+            && category
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'-' || b == b'.');
+    }
+    false
+}
+
+fn normalize_lookup_arxiv(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let s = strip_any_prefix(&lower, &["https://", "http://"]);
+    let s = strip_any_prefix(s, &["www."]);
+    let s = strip_any_prefix(
+        s,
+        &[
+            "arxiv.org/abs/",
+            "arxiv.org/pdf/",
+            "arxiv:",
+            "10.48550/arxiv.",
+            "doi.org/10.48550/arxiv.",
+            "doi:10.48550/arxiv.",
+        ],
+    );
+    let s = s.trim_start();
+    let end = s
+        .find(|c: char| c.is_whitespace() || c == '?' || c == '#')
+        .unwrap_or(s.len());
+    let s = &s[..end];
+    let s = s.strip_suffix(".pdf").unwrap_or(s);
+    let s = match s.rfind('v') {
+        Some(i) if i > 0 && s[i + 1..].bytes().all(|b| b.is_ascii_digit()) && i + 1 < s.len() => {
+            &s[..i]
+        }
+        _ => s,
+    };
+    is_arxiv_id(s).then(|| s.to_owned())
+}
+
+/// Scheme-agnostic comparison key: lowercase host without `www.`, no fragment, no tracking
+/// query parameters, sorted remaining parameters, no trailing slash.
+fn normalize_lookup_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let without_scheme = match trimmed.split_once("://") {
+        Some((scheme, rest)) if !scheme.contains(['/', '?', '#']) => {
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return None;
+            }
+            rest
+        }
+        _ => trimmed,
+    };
+    let without_fragment = without_scheme.split('#').next().unwrap_or("");
+    let (location, query) = match without_fragment.split_once('?') {
+        Some((l, q)) => (l, q),
+        None => (without_fragment, ""),
+    };
+    let (authority, path) = match location.find('/') {
+        Some(i) => (&location[..i], &location[i..]),
+        None => (location, ""),
+    };
+    let host = authority.rsplit('@').next().unwrap_or("").to_ascii_lowercase();
+    let host = host.strip_suffix(":80").or_else(|| host.strip_suffix(":443")).unwrap_or(&host);
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let host_ok = host.chars().all(|c| {
+        !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']')
+    });
+    if host.is_empty() || !host_ok {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    let mut params: Vec<&str> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .filter(|p| {
+            let name = p.split('=').next().unwrap_or("").to_ascii_lowercase();
+            !(name.starts_with("utm_") || TRACKING_PARAMS.contains(&name.as_str()))
+        })
+        .collect();
+    params.sort_unstable();
+    let mut out = format!("{host}{path}");
+    if !params.is_empty() {
+        out.push('?');
+        out.push_str(&params.join("&"));
+    }
+    Some(out)
+}
+
+fn item_text<'a>(data: &'a Map<String, Value>, field: &str) -> &'a str {
+    data.get(field).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Values of `Label: value` lines in an item's Extra field (label matched case-insensitively).
+fn extra_values<'a>(data: &'a Map<String, Value>, label: &str) -> Vec<&'a str> {
+    item_text(data, "extra")
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let head = line.get(..label.len())?;
+            if !head.eq_ignore_ascii_case(label) {
+                return None;
+            }
+            Some(line[label.len()..].strip_prefix(':')?.trim())
+        })
+        .collect()
+}
+
+fn item_dois(data: &Map<String, Value>) -> Vec<String> {
+    std::iter::once(item_text(data, "DOI"))
+        .chain(extra_values(data, "DOI"))
+        .filter_map(normalize_lookup_doi)
+        .collect()
+}
+
+fn item_pmids(data: &Map<String, Value>) -> Vec<String> {
+    let mut out: Vec<String> = extra_values(data, "PMID")
+        .into_iter()
+        .filter_map(normalize_lookup_pmid)
+        .collect();
+    let url = item_text(data, "url").to_ascii_lowercase();
+    for marker in ["pubmed.ncbi.nlm.nih.gov/", "ncbi.nlm.nih.gov/pubmed/"] {
+        if let Some(i) = url.find(marker) {
+            let digits: String = url[i + marker.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            out.extend(normalize_lookup_pmid(&digits));
+        }
+    }
+    out
+}
+
+fn item_arxiv_ids(data: &Map<String, Value>) -> Vec<String> {
+    let mut out: Vec<String> = extra_values(data, "arXiv")
+        .into_iter()
+        .filter_map(normalize_lookup_arxiv)
+        .collect();
+    out.extend(normalize_lookup_arxiv(item_text(data, "archiveID")));
+    let doi = item_text(data, "DOI");
+    if doi.to_ascii_lowercase().contains("10.48550/arxiv.") {
+        out.extend(normalize_lookup_arxiv(doi));
+    }
+    let url = item_text(data, "url").to_ascii_lowercase();
+    for marker in ["arxiv.org/abs/", "arxiv.org/pdf/"] {
+        if let Some(i) = url.find(marker) {
+            out.extend(normalize_lookup_arxiv(&url[i..]));
+        }
+    }
+    out
+}
+
+fn lookup_pdf_attachment(
+    db: &dyn SqlBackend,
+    parent_key: &str,
+) -> CoreResult<Option<LookupPdfAttachment>> {
+    let rows = db.query_rows(
+        "SELECT i.key, i.title, a.content_type, a.path
+         FROM items i LEFT JOIN attachments a ON a.item_key = i.key
+         WHERE i.parent_key = ? AND i.item_type = 'attachment' AND i.deleted = 0
+         ORDER BY i.date_added, i.key",
+        &[SqlValue::Text(parent_key.to_owned())],
+    )?;
+    let mut best: Option<LookupPdfAttachment> = None;
+    for r in rows {
+        let content_type = r.get_str("content_type").unwrap_or("");
+        let path = r.get_str("path");
+        let title = r.get_str("title").unwrap_or("");
+        let ends_pdf = |s: &str| s.trim().to_ascii_lowercase().ends_with(".pdf");
+        let is_pdf = content_type.eq_ignore_ascii_case("application/pdf")
+            || path.is_some_and(ends_pdf)
+            || ends_pdf(title);
+        if !is_pdf {
+            continue;
+        }
+        let has_file = path.is_some_and(|p| !p.trim().is_empty());
+        if best.as_ref().is_some_and(|b| b.has_file || !has_file) {
+            continue;
+        }
+        best = Some(LookupPdfAttachment {
+            key: r.get_str("key").unwrap_or("").to_owned(),
+            title: title.to_owned(),
+            content_type: if content_type.is_empty() {
+                "application/pdf".to_owned()
+            } else {
+                content_type.to_owned()
+            },
+            has_file,
+        });
+    }
+    Ok(best)
+}
+
+/// First top-level item (oldest first) whose `data` passes `is_match`, among rows whose JSON
+/// text contains any of the `LIKE` needles.
+fn find_lookup_match(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    needles: &[String],
+    is_match: &dyn Fn(&Map<String, Value>) -> bool,
+) -> CoreResult<Option<LookupExistingItem>> {
+    if needles.is_empty() {
+        return Ok(None);
+    }
+    let likes = vec!["data LIKE ? ESCAPE '\\'"; needles.len()].join(" OR ");
+    let sql = format!(
+        "SELECT key, item_type, title, data FROM items
+         WHERE deleted = 0 AND parent_key IS NULL AND library_id = ? AND ({likes})
+         ORDER BY date_added, key"
+    );
+    let mut params = Vec::with_capacity(needles.len() + 1);
+    params.push(SqlValue::Integer(library_id));
+    params.extend(needles.iter().map(|n| SqlValue::Text(n.clone())));
+    for row in db.query_rows(&sql, &params)? {
+        let (Some(key), Some(raw)) = (row.get_str("key"), row.get_str("data")) else {
+            continue;
+        };
+        let Ok(data) = serde_json::from_str::<Map<String, Value>>(raw) else {
+            continue;
+        };
+        if !is_match(&data) {
+            continue;
+        }
+        let collections = db
+            .query_rows(
+                "SELECT collection_key FROM collection_items WHERE item_key = ? ORDER BY collection_key",
+                &[SqlValue::Text(key.to_owned())],
+            )?
+            .into_iter()
+            .filter_map(|r| r.get_str("collection_key").map(str::to_owned))
+            .collect();
+        return Ok(Some(LookupExistingItem {
+            key: key.to_owned(),
+            title: row.get_str("title").unwrap_or("").to_owned(),
+            item_type: row.get_str("item_type").unwrap_or("").to_owned(),
+            collections,
+            pdf_attachment: lookup_pdf_attachment(db, key)?,
+        }));
+    }
+    Ok(None)
+}
+
+/// Find the library item (non-trashed, top-level) matching a DOI, PMID, arXiv ID, or URL, in that
+/// priority order. `LIKE` narrows candidates in SQL; exact normalized equality decides in Rust.
+pub fn lookup_existing_item(
+    db: &dyn SqlBackend,
+    query: &LookupItemQuery<'_>,
+) -> CoreResult<Option<LookupExistingItem>> {
+    let lib = query.library_id.unwrap_or(USER_LIBRARY);
+
+    if let Some(doi) = query.doi.and_then(normalize_lookup_doi)
+        && let Some(found) = find_lookup_match(db, lib, &[like_contains(&doi)], &|d| {
+            item_dois(d).contains(&doi)
+        })?
+    {
+        return Ok(Some(found));
+    }
+
+    if let Some(pmid) = query.pmid.and_then(normalize_lookup_pmid) {
+        let needles = [
+            like_contains(&format!("pmid: {pmid}")),
+            like_contains(&format!("pmid:{pmid}")),
+            like_contains(&format!("pubmed.ncbi.nlm.nih.gov/{pmid}")),
+            like_contains(&format!("ncbi.nlm.nih.gov/pubmed/{pmid}")),
+        ];
+        if let Some(found) =
+            find_lookup_match(db, lib, &needles, &|d| item_pmids(d).contains(&pmid))?
+        {
+            return Ok(Some(found));
+        }
+    }
+
+    if let Some(arxiv) = query.arxiv.and_then(normalize_lookup_arxiv)
+        && let Some(found) = find_lookup_match(db, lib, &[like_contains(&arxiv)], &|d| {
+            item_arxiv_ids(d).contains(&arxiv)
+        })?
+    {
+        return Ok(Some(found));
+    }
+
+    if let Some(url) = query.url.and_then(normalize_lookup_url) {
+        let location = url.split('?').next().unwrap_or(&url);
+        if let Some(found) = find_lookup_match(db, lib, &[like_contains(location)], &|d| {
+            normalize_lookup_url(item_text(d, "url")).as_deref() == Some(url.as_str())
+        })? {
+            return Ok(Some(found));
+        }
+    }
+
+    Ok(None)
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -2878,5 +3286,395 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn lookup_item(db: &dyn SqlBackend, key: &str, v: Value) {
+        create_with_key(db, v, key);
+    }
+
+    fn lookup_key(db: &dyn SqlBackend, query: &LookupItemQuery<'_>) -> Option<String> {
+        lookup_existing_item(db, query).unwrap().map(|i| i.key)
+    }
+
+    #[test]
+    fn lookup_normalizers_canonicalize_identifiers_and_urls() {
+        for raw in [
+            "10.1000/XYZ.1",
+            " https://doi.org/10.1000/xyz.1 ",
+            "http://dx.doi.org/10.1000/XYZ.1",
+            "doi:10.1000/xyz.1",
+            "DOI: 10.1000/xyz.1",
+        ] {
+            assert_eq!(normalize_lookup_doi(raw).as_deref(), Some("10.1000/xyz.1"), "{raw}");
+        }
+        assert_eq!(normalize_lookup_doi("not a doi"), None);
+        assert_eq!(normalize_lookup_doi("10."), None);
+
+        assert_eq!(normalize_lookup_pmid("PMID: 0123").as_deref(), Some("123"));
+        assert_eq!(normalize_lookup_pmid("pmid:123").as_deref(), Some("123"));
+        assert_eq!(normalize_lookup_pmid("12a"), None);
+        assert_eq!(normalize_lookup_pmid("0"), None);
+
+        for raw in [
+            "2301.00001",
+            "arXiv:2301.00001v3",
+            "https://arxiv.org/abs/2301.00001v2",
+            "http://www.arxiv.org/pdf/2301.00001v2.pdf",
+            "10.48550/arXiv.2301.00001",
+            "https://doi.org/10.48550/arXiv.2301.00001",
+            "arXiv:2301.00001 [cs.CL]",
+        ] {
+            assert_eq!(normalize_lookup_arxiv(raw).as_deref(), Some("2301.00001"), "{raw}");
+        }
+        assert_eq!(
+            normalize_lookup_arxiv("arXiv:hep-th/9901001v2").as_deref(),
+            Some("hep-th/9901001")
+        );
+        assert_eq!(normalize_lookup_arxiv("arXiv:solv-int/9901001").as_deref(), Some("solv-int/9901001"));
+        assert_eq!(normalize_lookup_arxiv("hello"), None);
+
+        let canonical = Some("example.com/a/b?id=7".to_owned());
+        for raw in [
+            "https://example.com/a/b?id=7",
+            "http://www.EXAMPLE.com/a/b/?id=7#section",
+            "https://example.com/a/b?utm_source=x&id=7&fbclid=abc&gclid=1&mc_cid=2&mc_eid=3&ref=tw&at_medium=m&at_campaign=c",
+            "example.com/a/b?id=7",
+            "https://example.com:443/a/b?id=7",
+        ] {
+            assert_eq!(normalize_lookup_url(raw), canonical, "{raw}");
+        }
+        assert_eq!(normalize_lookup_url("https://example.com/"), Some("example.com".to_owned()));
+        assert_eq!(
+            normalize_lookup_url("https://example.com/a?b=2&a=1"),
+            normalize_lookup_url("https://example.com/a?a=1&b=2")
+        );
+        assert_ne!(
+            normalize_lookup_url("https://example.com/a?id=1"),
+            normalize_lookup_url("https://example.com/a?id=2")
+        );
+        assert_eq!(normalize_lookup_url("ftp://example.com/a"), None);
+        assert_eq!(normalize_lookup_url("javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn lookup_matches_doi_from_field_and_extra_in_any_spelling() {
+        let db = open_mem();
+        lookup_item(
+            &db,
+            "DOIFIELD",
+            json!({ "itemType": "journalArticle", "title": "By field", "DOI": "10.1000/Field.1" }),
+        );
+        lookup_item(
+            &db,
+            "DOIEXTRA",
+            json!({ "itemType": "book", "title": "By extra", "extra": "Citation Key: x\nDOI: 10.1000/extra.2\nPMID: 5" }),
+        );
+        let q = |doi: &'static str| LookupItemQuery { doi: Some(doi), ..Default::default() };
+
+        for doi in [
+            "10.1000/field.1",
+            "https://doi.org/10.1000/FIELD.1",
+            "doi:10.1000/field.1",
+        ] {
+            assert_eq!(lookup_key(&db, &q(doi)).as_deref(), Some("DOIFIELD"), "{doi}");
+        }
+        assert_eq!(lookup_key(&db, &q("http://dx.doi.org/10.1000/extra.2")).as_deref(), Some("DOIEXTRA"));
+
+        let hit = lookup_existing_item(&db, &q("10.1000/extra.2")).unwrap().unwrap();
+        assert_eq!(hit.title, "By extra");
+        assert_eq!(hit.item_type, "book");
+        assert!(hit.collections.is_empty());
+        assert_eq!(hit.pdf_attachment, None);
+
+        assert_eq!(lookup_key(&db, &q("10.1000/field")), None);
+        assert_eq!(lookup_key(&db, &q("10.1000/field.10")), None);
+        assert_eq!(lookup_key(&db, &q("10.9999/nothing")), None);
+        assert_eq!(lookup_key(&db, &LookupItemQuery::default()), None);
+    }
+
+    #[test]
+    fn lookup_matches_pmid_from_extra_and_pubmed_url() {
+        let db = open_mem();
+        lookup_item(
+            &db,
+            "PMIDEXTR",
+            json!({ "itemType": "journalArticle", "title": "Extra pmid", "extra": "PMID: 31452104" }),
+        );
+        lookup_item(
+            &db,
+            "PMIDURL1",
+            json!({
+                "itemType": "webpage",
+                "title": "Pubmed page",
+                "url": "https://pubmed.ncbi.nlm.nih.gov/99887766/"
+            }),
+        );
+        let q = |pmid: &'static str| LookupItemQuery { pmid: Some(pmid), ..Default::default() };
+        assert_eq!(lookup_key(&db, &q("31452104")).as_deref(), Some("PMIDEXTR"));
+        assert_eq!(lookup_key(&db, &q("PMID: 31452104")).as_deref(), Some("PMIDEXTR"));
+        assert_eq!(lookup_key(&db, &q("pmid:99887766")).as_deref(), Some("PMIDURL1"));
+        // Digit substrings of a longer PMID must not match.
+        assert_eq!(lookup_key(&db, &q("3145210")), None);
+        assert_eq!(lookup_key(&db, &q("887766")), None);
+    }
+
+    #[test]
+    fn lookup_matches_arxiv_from_extra_doi_and_url() {
+        let db = open_mem();
+        lookup_item(
+            &db,
+            "ARXEXTRA",
+            json!({ "itemType": "preprint", "title": "Extra", "extra": "arXiv:2301.00001 [cs.CL]" }),
+        );
+        lookup_item(
+            &db,
+            "ARXDOI01",
+            json!({ "itemType": "preprint", "title": "Doi", "DOI": "10.48550/arXiv.2302.00002" }),
+        );
+        lookup_item(
+            &db,
+            "ARXURL01",
+            json!({ "itemType": "webpage", "title": "Url", "url": "https://arxiv.org/abs/2303.00003v2" }),
+        );
+        lookup_item(
+            &db,
+            "ARXOLD01",
+            json!({ "itemType": "preprint", "title": "Old", "extra": "arXiv: hep-th/9901001" }),
+        );
+        let q = |arxiv: &'static str| LookupItemQuery { arxiv: Some(arxiv), ..Default::default() };
+        assert_eq!(lookup_key(&db, &q("https://arxiv.org/pdf/2301.00001v4.pdf")).as_deref(), Some("ARXEXTRA"));
+        assert_eq!(lookup_key(&db, &q("arxiv:2302.00002")).as_deref(), Some("ARXDOI01"));
+        assert_eq!(lookup_key(&db, &q("2303.00003")).as_deref(), Some("ARXURL01"));
+        assert_eq!(lookup_key(&db, &q("hep-th/9901001v1")).as_deref(), Some("ARXOLD01"));
+        assert_eq!(lookup_key(&db, &q("2301.0000")), None);
+        assert_eq!(lookup_key(&db, &q("2304.00004")), None);
+    }
+
+    #[test]
+    fn lookup_matches_url_ignoring_scheme_host_case_tracking_and_fragment() {
+        let db = open_mem();
+        lookup_item(
+            &db,
+            "URLITEM1",
+            json!({
+                "itemType": "webpage",
+                "title": "Article",
+                "url": "http://www.Example.com/news/story/?utm_source=nl&id=42&fbclid=zzz#top"
+            }),
+        );
+        let q = |url: &'static str| LookupItemQuery { url: Some(url), ..Default::default() };
+        for url in [
+            "https://example.com/news/story?id=42",
+            "https://EXAMPLE.com/news/story/?id=42&utm_medium=email",
+            "http://example.com/news/story?id=42#comments",
+            "https://www.example.com/news/story?ref=home&id=42&gclid=1",
+        ] {
+            assert_eq!(lookup_key(&db, &q(url)).as_deref(), Some("URLITEM1"), "{url}");
+        }
+        for url in [
+            "https://example.com/news/story",
+            "https://example.com/news/story?id=43",
+            "https://example.com/news",
+            "https://example.org/news/story?id=42",
+            "https://example.com/news/story/extra?id=42",
+        ] {
+            assert_eq!(lookup_key(&db, &q(url)), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn lookup_priority_is_doi_then_pmid_then_arxiv_then_url() {
+        let db = open_mem();
+        lookup_item(
+            &db,
+            "BYURL001",
+            json!({ "itemType": "webpage", "title": "u", "url": "https://example.com/p" }),
+        );
+        lookup_item(
+            &db,
+            "BYARXIV1",
+            json!({ "itemType": "preprint", "title": "a", "extra": "arXiv:2301.00001" }),
+        );
+        lookup_item(
+            &db,
+            "BYPMID01",
+            json!({ "itemType": "journalArticle", "title": "p", "extra": "PMID: 77" }),
+        );
+        lookup_item(
+            &db,
+            "BYDOI001",
+            json!({ "itemType": "journalArticle", "title": "d", "DOI": "10.1/d" }),
+        );
+        let mut q = LookupItemQuery {
+            url: Some("https://example.com/p"),
+            arxiv: Some("2301.00001"),
+            pmid: Some("77"),
+            doi: Some("10.1/d"),
+            library_id: None,
+        };
+        assert_eq!(lookup_key(&db, &q).as_deref(), Some("BYDOI001"));
+        q.doi = Some("10.1/none");
+        assert_eq!(lookup_key(&db, &q).as_deref(), Some("BYPMID01"));
+        q.pmid = Some("78");
+        assert_eq!(lookup_key(&db, &q).as_deref(), Some("BYARXIV1"));
+        q.arxiv = Some("2301.99999");
+        assert_eq!(lookup_key(&db, &q).as_deref(), Some("BYURL001"));
+        q.url = Some("https://example.com/other");
+        assert_eq!(lookup_key(&db, &q), None);
+    }
+
+    #[test]
+    fn lookup_skips_trashed_children_and_other_libraries() {
+        let db = open_mem();
+        let group = upsert_group_library(
+            &db,
+            &GroupInfo {
+                group_id: 7,
+                name: "Lab".into(),
+                editable: true,
+                files_editable: true,
+                version: 1,
+            },
+        )
+        .unwrap();
+        lookup_item(
+            &db,
+            "TRASHED1",
+            json!({ "itemType": "journalArticle", "title": "Trashed", "DOI": "10.1/trashed" }),
+        );
+        patch_item(&db, "TRASHED1", &obj(json!({ "deleted": 1 }))).unwrap();
+        lookup_item(
+            &db,
+            "PARENT01",
+            json!({ "itemType": "journalArticle", "title": "Parent" }),
+        );
+        lookup_item(
+            &db,
+            "CHILDURL",
+            json!({
+                "itemType": "attachment",
+                "title": "Snapshot",
+                "linkMode": "linked_url",
+                "url": "https://example.com/child",
+                "extra": "DOI: 10.1/child",
+                "parentItem": "PARENT01"
+            }),
+        );
+        create_item(
+            &db,
+            &obj(json!({ "itemType": "journalArticle", "title": "Group copy", "DOI": "10.1/grp" })),
+            Some(group.id),
+            Default::default(),
+        )
+        .unwrap();
+
+        let doi = |d: &'static str, library_id: Option<i64>| LookupItemQuery {
+            doi: Some(d),
+            library_id,
+            ..Default::default()
+        };
+        assert_eq!(lookup_key(&db, &doi("10.1/trashed", None)), None);
+        assert_eq!(lookup_key(&db, &doi("10.1/child", None)), None);
+        assert_eq!(
+            lookup_key(&db, &LookupItemQuery { url: Some("https://example.com/child"), ..Default::default() }),
+            None
+        );
+        assert_eq!(lookup_key(&db, &doi("10.1/grp", None)), None);
+        let in_group = lookup_existing_item(&db, &doi("10.1/grp", Some(group.id))).unwrap().unwrap();
+        assert_eq!(in_group.title, "Group copy");
+        assert_eq!(lookup_key(&db, &doi("10.1/grp", Some(USER_LIBRARY))), None);
+    }
+
+    #[test]
+    fn lookup_reports_collections_and_best_pdf_attachment() {
+        let db = open_mem();
+        create_collection(&db, "A", None, None, CreateCollectionOptions { key: Some("COLLAAA1".into()) }).unwrap();
+        create_collection(&db, "B", None, None, CreateCollectionOptions { key: Some("COLLBBB2".into()) }).unwrap();
+        lookup_item(
+            &db,
+            "PAPER001",
+            json!({
+                "itemType": "journalArticle",
+                "title": "Paper",
+                "DOI": "10.5/paper",
+                "collections": ["COLLBBB2", "COLLAAA1"]
+            }),
+        );
+        let q = LookupItemQuery { doi: Some("10.5/paper"), ..Default::default() };
+
+        // No children yet.
+        let hit = lookup_existing_item(&db, &q).unwrap().unwrap();
+        assert_eq!(hit.collections, vec!["COLLAAA1", "COLLBBB2"]);
+        assert_eq!(hit.pdf_attachment, None);
+
+        // Non-PDF children never count.
+        lookup_item(
+            &db,
+            "HTMLATT1",
+            json!({ "itemType": "attachment", "title": "Snapshot", "contentType": "text/html", "linkMode": "imported_file", "parentItem": "PAPER001" }),
+        );
+        assert_eq!(lookup_existing_item(&db, &q).unwrap().unwrap().pdf_attachment, None);
+
+        // A PDF without a stored file is reported with has_file = false.
+        lookup_item(
+            &db,
+            "PDFNOFIL",
+            json!({ "itemType": "attachment", "title": "Link", "contentType": "application/pdf", "linkMode": "linked_url", "url": "https://x.org/a.pdf", "parentItem": "PAPER001" }),
+        );
+        let att = lookup_existing_item(&db, &q).unwrap().unwrap().pdf_attachment.unwrap();
+        assert_eq!(att.key, "PDFNOFIL");
+        assert!(!att.has_file);
+        assert_eq!(att.content_type, "application/pdf");
+
+        // A PDF with a stored path wins over an earlier file-less one.
+        lookup_item(
+            &db,
+            "PDFFILE1",
+            json!({ "itemType": "attachment", "title": "Full text", "contentType": "application/pdf", "linkMode": "imported_file", "parentItem": "PAPER001" }),
+        );
+        db.execute(
+            "UPDATE attachments SET path = ? WHERE item_key = ?",
+            &[SqlValue::Text("/data/storage/PDFFILE1/paper.pdf".into()), SqlValue::Text("PDFFILE1".into())],
+        )
+        .unwrap();
+        let att = lookup_existing_item(&db, &q).unwrap().unwrap().pdf_attachment.unwrap();
+        assert_eq!(att.key, "PDFFILE1");
+        assert_eq!(att.title, "Full text");
+        assert!(att.has_file);
+
+        // A PDF recognised only by its title counts as a PDF, but a blank path is not a file,
+        // so it never displaces the attachment that has one.
+        lookup_item(
+            &db,
+            "PDFBYEXT",
+            json!({ "itemType": "attachment", "title": "scan.PDF", "linkMode": "imported_file", "parentItem": "PAPER001" }),
+        );
+        db.execute(
+            "UPDATE attachments SET path = ?, content_type = NULL WHERE item_key = ?",
+            &[SqlValue::Text("   ".into()), SqlValue::Text("PDFBYEXT".into())],
+        )
+        .unwrap();
+        let att = lookup_existing_item(&db, &q).unwrap().unwrap().pdf_attachment.unwrap();
+        assert_eq!(att.key, "PDFFILE1");
+
+        // A trashed PDF is ignored.
+        patch_item(&db, "PDFFILE1", &obj(json!({ "deleted": 1 }))).unwrap();
+        let att = lookup_existing_item(&db, &q).unwrap().unwrap().pdf_attachment.unwrap();
+        assert_ne!(att.key, "PDFFILE1");
+        assert!(!att.has_file);
+    }
+
+    #[test]
+    fn lookup_treats_like_wildcards_in_the_query_literally() {
+        let db = open_mem();
+        lookup_item(
+            &db,
+            "WILD0001",
+            json!({ "itemType": "journalArticle", "title": "Wild", "DOI": "10.1/a_b" }),
+        );
+        let q = |d: &'static str| LookupItemQuery { doi: Some(d), ..Default::default() };
+        assert_eq!(lookup_key(&db, &q("10.1/a_b")).as_deref(), Some("WILD0001"));
+        assert_eq!(lookup_key(&db, &q("10.1/axb")), None);
+        assert_eq!(lookup_key(&db, &q("10.1/%")), None);
     }
 }

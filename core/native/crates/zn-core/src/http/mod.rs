@@ -111,6 +111,36 @@ fn dispatch_inner(db: &dyn SqlBackend, req: &ApiRequest) -> CoreResult<Option<Ap
         )?;
         return Ok(Some(json_response(200, &res)));
     }
+    if method == "GET" && path == "/api/items/lookup" {
+        let param = |name: &str| {
+            req.query
+                .get(name)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        };
+        let (url, doi, pmid, arxiv) = (param("url"), param("doi"), param("pmid"), param("arxiv"));
+        if url.is_none() && doi.is_none() && pmid.is_none() && arxiv.is_none() {
+            return Err(CoreError::http(400, "url, doi, pmid, or arxiv is required"));
+        }
+        let library_id = match req.query.get("library") {
+            Some(v) => Some(crate::db::libraries::resolve_library_str(db, Some(v.as_str()))?),
+            None => None,
+        };
+        let item = crate::db::items::lookup_existing_item(
+            db,
+            &crate::db::items::LookupItemQuery {
+                url,
+                doi,
+                pmid,
+                arxiv,
+                library_id,
+            },
+        )?;
+        return Ok(Some(json_response(
+            200,
+            &serde_json::json!({ "found": item.is_some(), "item": item }),
+        )));
+    }
     if method == "POST" && (path == "/api/add/url" || path == "/api/add/url/") {
         let body = read_json_body(req)?;
         let lib = match body.get("library") {
@@ -249,6 +279,57 @@ mod tests {
         assert_eq!(list.status, 200);
         let parsed: Value = serde_json::from_slice(&list.body).unwrap();
         assert_eq!(parsed.as_array().unwrap().len(), 1);
+    }
+
+    fn get_lookup(db: &RusqliteBackend, query: &[(&str, &str)]) -> (u16, Value) {
+        let mut r = req("GET", "/api/items/lookup");
+        for (k, v) in query {
+            r.query.insert((*k).to_owned(), (*v).to_owned());
+        }
+        let res = route_core_api(db, &r).expect("/api/items/lookup must be routed");
+        let json: Value = serde_json::from_slice(&res.body).unwrap();
+        (res.status, json)
+    }
+
+    #[test]
+    fn items_lookup_finds_an_existing_item_by_each_identifier() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        crate::db::items::create_item(
+            &db,
+            serde_json::json!({
+                "itemType": "journalArticle",
+                "title": "Already saved",
+                "DOI": "10.1000/saved.1",
+                "url": "https://journal.example/saved",
+                "extra": "PMID: 4242\narXiv:2401.01234"
+            })
+            .as_object()
+            .unwrap(),
+            None,
+            crate::db::items::CreateItemOptions {
+                key: Some("SAVED001".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for query in [
+            ("doi", "https://doi.org/10.1000/SAVED.1"),
+            ("pmid", "PMID:4242"),
+            ("arxiv", "https://arxiv.org/abs/2401.01234v2"),
+            ("url", "http://www.journal.example/saved/?utm_source=x#top"),
+        ] {
+            let (st, j) = get_lookup(&db, &[query]);
+            assert_eq!(st, 200, "{query:?}");
+            assert_eq!(j["found"], true, "{query:?}");
+            assert_eq!(j["item"]["key"], "SAVED001", "{query:?}");
+        }
+
+        let (st, j) = get_lookup(&db, &[("doi", "10.1000/other")]);
+        assert_eq!(st, 200);
+        assert_eq!(j, serde_json::json!({ "found": false, "item": null }));
+        assert_eq!(get_lookup(&db, &[]).0, 400);
+        assert_eq!(get_lookup(&db, &[("doi", "10.1000/saved.1"), ("library", "999")]).0, 404);
     }
 
     fn post_add_url(db: &RusqliteBackend, payload: Value) -> (u16, Value) {
