@@ -174,17 +174,22 @@ describe("workflows", () => {
 		expect(osList).toContain("ubuntu-latest");
 	});
 
-	test("verify.yml is read-only and configures miri, mutants-pr, and mutants-nightly", () => {
+	test("verify.yml is read-only and configures miri, verus, mutants-pr, and mutants-nightly", () => {
 		expect(files).toContain("verify.yml");
 		const wf = parse("verify.yml");
 		expect(wf.permissions).toEqual({ contents: "read" });
 		expect(writes(wf.permissions)).toBe(false);
 
-		for (const jobId of ["miri", "mutants-pr", "mutants-nightly"]) {
+		for (const jobId of ["miri", "verus", "mutants-pr", "mutants-nightly"]) {
 			const job = wf.jobs[jobId];
 			expect(job, `verify.yml missing job ${jobId}`).toBeDefined();
 			expect(writes(job!.permissions), `verify.yml ${jobId} has write permissions`).toBe(false);
 		}
+
+		// Verus verifies the zn-sync conflict/retry state machine with a SHA-256 pinned binary
+		const verusRuns = (wf.jobs.verus!.steps ?? []).map((s) => s.run ?? "").join("\n");
+		expect(verusRuns).toContain("sha256sum -c -");
+		expect(verusRuns).toContain("docs/spikes/verus-zn-sync/sync_state_machine.rs");
 
 		// Miri checks pure-Rust core/native crates and AVX2+FMA SIMD kernels under Tree Borrows
 		const miriRuns = (wf.jobs.miri!.steps ?? []).map((s) => s.run ?? "").join("\n");

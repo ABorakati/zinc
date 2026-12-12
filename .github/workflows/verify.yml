@@ -1,18 +1,21 @@
-name: Rust Verification (Miri & Mutants)
+name: Rust Verification (Miri, Verus & Mutants)
 
 # Undefined-behavior checking (Miri + Tree Borrows) on pure-Rust core/native crates and AVX2+FMA SIMD kernels,
-# plus diff-scoped PR mutation testing and nightly mutation testing on critical logic crates (`cargo-mutants`).
+# unbounded Z3 SMT proofs (Verus) for zn-sync state-machine invariants, plus diff-scoped PR mutation testing
+# and nightly mutation testing on critical logic crates (`cargo-mutants`).
 on:
   pull_request:
     paths:
       - "core/native/**"
       - "gpui-rs/crates/zn-ui-reader/**"
+      - "docs/spikes/verus-zn-sync/**"
       - ".github/workflows/verify.yml"
   push:
     branches: [main]
     paths:
       - "core/native/**"
       - "gpui-rs/crates/zn-ui-reader/**"
+      - "docs/spikes/verus-zn-sync/**"
       - ".github/workflows/verify.yml"
   schedule:
     - cron: "30 4 * * *" # 04:30 UTC daily (offset from fuzz-nightly.yml at 03:17 UTC)
@@ -65,27 +68,8 @@ jobs:
           restore-keys: |
             cargo-registry-verify-${{ runner.os }}-
 
-      # Audited pure-Rust --lib test suites (no C FFI calls under Miri; flate2 uses pure-Rust zlib-rs/miniz_oxide;
-      # zn-onnx's optional ort tests short-circuit when vendor/document-worker is absent).
-      - name: Run Miri on pure-Rust core/native crates
-        env:
-          MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-tree-borrows"
-          # Keep zn-richtext's random-edit test fast under Miri (~50-100x slower than native).
-          FDL_FUZZ_SEEDS: "2"
-          FDL_FUZZ_STEPS: "40"
-        run: |
-          cargo +nightly miri test \
-            --manifest-path core/native/Cargo.toml \
-            --locked \
-            -p zn-onnx \
-            -p zn-base \
-            -p zn-epub \
-            -p zn-notes \
-            -p zn-richtext \
-            --lib
-
-      # Enable AVX2+FMA compile-time features so is_x86_feature_detected! dispatches into repair_mlp.rs's
-      # unsafe AVX2/FMA pointer arithmetic kernels under Miri + Tree Borrows.
+      # Enable AVX2+FMA compile-time features first so Miri + Tree Borrows exercises repair_mlp.rs's
+      # 18 unsafe AVX2/FMA SIMD pointer-arithmetic kernels right away.
       - name: Run Miri on zn-onnx AVX2+FMA SIMD kernels
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-tree-borrows"
@@ -97,6 +81,68 @@ jobs:
             -p zn-onnx \
             --lib \
             repair_mlp::tests
+
+      # Audited pure-Rust --lib test suites (no C FFI calls under Miri; flate2 uses pure-Rust zlib-rs/miniz_oxide;
+      # zn-onnx's optional ort tests short-circuit when vendor/document-worker is absent).
+      # Skip zn-base::schema_l10n / schema:: JSON-pack tests, which deserialize 30+ locale packs and take >20 min under Miri.
+      - name: Run Miri on pure-Rust core/native crates
+        env:
+          MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-tree-borrows"
+          # Keep zn-richtext's random-edit test fast under Miri (~50-100x slower than native).
+          FDL_FUZZ_SEEDS: "2"
+          FDL_FUZZ_STEPS: "40"
+        run: |
+          cargo +nightly miri test \
+            --manifest-path core/native/Cargo.toml \
+            --locked \
+            -p zn-onnx \
+            -p zn-epub \
+            -p zn-notes \
+            -p zn-richtext \
+            --lib
+          cargo +nightly miri test \
+            --manifest-path core/native/Cargo.toml \
+            --locked \
+            -p zn-base \
+            --lib \
+            -- --skip schema_l10n --skip schema::
+
+  verus:
+    name: Verus (zn-sync Z3 proofs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERUS_VERSION: "0.2026.12.06.d8ac11a"
+      VERUS_RUST_TOOLCHAIN: "1.100.1-x86_64-unknown-linux-gnu"
+      VERUS_SHA256: "48b15010f46aa5a8f9bf3452dd8729643db2b99bd536dc74367310e15a156d0e"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Verus-pinned Rust toolchain
+        run: rustup toolchain install "$VERUS_RUST_TOOLCHAIN" --profile minimal
+
+      - name: Cache prebuilt Verus binary
+        id: verus-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/verus-ci
+          key: verus-${{ runner.os }}-0.2026.12.06.d8ac11a
+
+      - name: Download and verify prebuilt Verus binary
+        if: steps.verus-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/verus-ci
+          URL="https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip"
+          curl -fsSL -o /tmp/verus.zip "$URL"
+          echo "${VERUS_SHA256}  /tmp/verus.zip" | sha256sum -c -
+          unzip -q -o /tmp/verus.zip -d /tmp/verus-ci
+          rm -f /tmp/verus.zip
+
+      - name: Verify zn-sync conflict, retry, and push invariants with Verus
+        run: |
+          /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-sync/sync_state_machine.rs
 
   mutants-pr:
     name: cargo-mutants (PR diff)
