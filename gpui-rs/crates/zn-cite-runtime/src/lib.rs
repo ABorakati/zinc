@@ -23,10 +23,12 @@ mod cite_session_v8;
 mod cite_session_web;
 pub mod citeproc_install;
 pub mod citeproc_js;
+pub mod clipboard_refresh;
 #[cfg(not(target_arch = "wasm32"))]
 mod collation;
 pub mod csl_convert;
 pub mod doc_scanner;
+pub mod doc_scanner_ooxml;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod js_bytecode;
 #[cfg(not(target_arch = "wasm32"))]
@@ -74,18 +76,26 @@ pub use citeproc_install::{
     download_and_install_citeproc_js, install_citeproc_js_from_tarball_bytes,
     remove_user_citeproc_js,
 };
+pub use clipboard_refresh::{ClipboardRefreshResult, refresh_clipboard_citations};
 pub use csl_convert::{zotero_item_to_csl_json, zotero_item_to_csl_json_with};
 pub use doc_scanner::{
     ScanDocumentKind, ScanDocumentOptions, ScanDocumentResult, ScanPreviewResult, ScanPreviewRow,
     ScannedCitationItem, ScannedCluster, UnmatchedMarker, default_scanned_output_path,
     escape_rtf_plain, html_to_markdown, html_to_rtf, parse_markdown_clusters,
     parse_pandoc_cluster_inner, parse_rtf_clusters, parse_scannable_cluster_inner,
-    unescape_rtf_text,
+    preview_document_bytes, scan_document_bytes, unescape_rtf_text,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use doc_scanner::{preview_document_file, scan_document_file};
+pub use doc_scanner_ooxml::{
+    html_to_odt_inline, html_to_ooxml_runs, preview_docx_bytes, preview_odt_bytes, scan_docx_bytes,
+    scan_odt_bytes,
 };
 pub use universal_cite::{
     LATEX_CITE_COMMANDS, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions,
-    UniversalCiteOutput, format_latex_cluster, format_locator_short, format_pandoc_cluster,
-    format_scannable_cluster, normalize_latex_command,
+    UniversalCiteOutput, ZN_CITE_HREF_PREFIX, ZN_CITE_TAG_PREFIX, decode_zn_cite_href,
+    encode_zn_cite_href, format_latex_cluster, format_locator_short, format_pandoc_cluster,
+    format_scannable_cluster, normalize_latex_command, wrap_citation_html_with_anchor,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use js_host::precompile_citeproc_files;
