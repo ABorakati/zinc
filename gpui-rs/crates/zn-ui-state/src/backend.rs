@@ -55,8 +55,9 @@ use zn_services::{
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::telemetry::{TraceSpan, trace_mark};
 use zn_ui_theme::tokens::{
-    CardSurfaceStyle, ColorSchemeId, FontChoice, SectionHeaderStyle, ThemeAppearance, ThemeMode,
-    ThemeTokens, TitleFontChoice,
+    BasePalette, CardSurfaceStyle, ColorSchemeId, ContrastLevel, CornerStyle, CustomThemeOverrides,
+    FontChoice, ItemHeaderStyle, JournalColorStyle, SectionHeaderStyle, ThemeAppearance, ThemeMode,
+    ThemeTokens, TitleFontChoice, default_custom_journal,
 };
 use zn_wasm_runtime::{
     ContributionKind, PluginHostContext, PluginHostRuntime, PluginUiAction, PluginUiTree,
@@ -336,6 +337,13 @@ pub struct AppState {
     pub title_font: TitleFontChoice,
     pub card_surface: CardSurfaceStyle,
     pub section_header: SectionHeaderStyle,
+    pub base_palette: BasePalette,
+    pub contrast_level: ContrastLevel,
+    pub corner_style: CornerStyle,
+    pub item_header_style: ItemHeaderStyle,
+    pub journal_color_style: JournalColorStyle,
+    pub custom_journal: String,
+    pub custom_theme: Option<CustomThemeOverrides>,
     pub cite_engine: CiteEngine,
     /// Zotero's "Include URLs of paper articles in references" (off by default).
     pub cite_paper_article_urls: bool,
@@ -955,6 +963,13 @@ impl AppState {
             title_font: prefs.title_font,
             card_surface: prefs.card_surface,
             section_header: prefs.section_header,
+            base_palette: prefs.base_palette,
+            contrast_level: prefs.contrast_level,
+            corner_style: prefs.corner_style,
+            item_header_style: prefs.item_header_style,
+            journal_color_style: prefs.journal_color_style,
+            custom_journal: prefs.custom_journal,
+            custom_theme: prefs.custom_theme,
             cite_engine: prefs.cite_engine,
             cite_paper_article_urls: prefs.cite_paper_article_urls,
             cite_style: prefs.cite_style,
@@ -1166,6 +1181,21 @@ impl AppState {
         &*self.db
     }
 
+    fn theme_appearance(&self) -> ThemeAppearance {
+        ThemeAppearance {
+            base_palette: self.base_palette,
+            contrast: self.contrast_level,
+            corners: self.corner_style,
+            title_font: self.title_font,
+            card_surface: self.card_surface,
+            section_header: self.section_header,
+            item_header: self.item_header_style,
+            journal_color: self.journal_color_style,
+            custom_journal: self.custom_journal.clone(),
+            custom_theme: self.custom_theme.clone(),
+        }
+    }
+
     pub fn build_theme_tokens(&self) -> ThemeTokens {
         ThemeTokens::build_with_appearance(
             self.theme_mode,
@@ -1174,11 +1204,7 @@ impl AppState {
             &self.custom_accent,
             self.font_choice,
             self.base_font_size,
-            ThemeAppearance {
-                title_font: self.title_font,
-                card_surface: self.card_surface,
-                section_header: self.section_header,
-            },
+            self.theme_appearance(),
         )
     }
 
@@ -1189,6 +1215,89 @@ impl AppState {
         cx.set_global(tokens);
         self.save_prefs_now();
         cx.notify();
+    }
+
+    /// Exports the current Light and Dark theme tokens plus appearance settings as pretty JSON.
+    pub fn export_current_theme_json(&self) -> String {
+        let appearance = self.theme_appearance();
+        let light = ThemeTokens::build_with_appearance(
+            ThemeMode::Light,
+            false,
+            self.color_scheme,
+            &self.custom_accent,
+            self.font_choice,
+            self.base_font_size,
+            appearance.clone(),
+        );
+        let dark = ThemeTokens::build_with_appearance(
+            ThemeMode::Dark,
+            true,
+            self.color_scheme,
+            &self.custom_accent,
+            self.font_choice,
+            self.base_font_size,
+            appearance,
+        );
+        let name = self.custom_theme.as_ref().and_then(|ct| ct.name.as_deref());
+        ThemeTokens::export_theme_json(&light, &dark, name)
+    }
+
+    fn apply_custom_theme_json_inner(&mut self, raw: &str) -> Result<String, String> {
+        let parsed = CustomThemeOverrides::from_json(raw)?;
+        let count = parsed.override_count();
+        let name = parsed
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.custom_theme = Some(parsed);
+        let noun = if count == 1 { "override" } else { "overrides" };
+        let summary = match name {
+            Some(title) => format!("Applied custom theme '{title}' ({count} {noun})"),
+            None => format!("Applied custom theme ({count} {noun})"),
+        };
+        Ok(summary)
+    }
+
+    /// Parses and validates a custom theme JSON payload, stores it, and applies it immediately.
+    pub fn import_custom_theme_json(
+        &mut self,
+        raw: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let summary = self.apply_custom_theme_json_inner(raw)?;
+        self.apply_theme(cx);
+        Ok(summary)
+    }
+
+    /// Removes the active custom theme override and reapplies the base appearance tokens.
+    pub fn clear_custom_theme(&mut self, cx: &mut Context<Self>) {
+        self.custom_theme = None;
+        self.apply_theme(cx);
+    }
+
+    fn reset_appearance_fields(&mut self) {
+        self.color_scheme = ColorSchemeId::Paper;
+        self.custom_accent = "#2f6fdc".into();
+        self.font_choice = FontChoice::Inter;
+        self.base_font_size = 13.0;
+        self.title_font = TitleFontChoice::default();
+        self.card_surface = CardSurfaceStyle::default();
+        self.section_header = SectionHeaderStyle::default();
+        self.base_palette = BasePalette::default();
+        self.contrast_level = ContrastLevel::default();
+        self.corner_style = CornerStyle::default();
+        self.item_header_style = ItemHeaderStyle::default();
+        self.journal_color_style = JournalColorStyle::default();
+        self.custom_journal = default_custom_journal();
+        self.custom_theme = None;
+    }
+
+    /// Resets appearance customization to defaults while keeping `theme_mode` unchanged.
+    pub fn reset_appearance_defaults(&mut self, cx: &mut Context<Self>) {
+        self.reset_appearance_fields();
+        self.apply_theme(cx);
     }
 
     pub fn save_prefs_now(&self) {
@@ -1206,6 +1315,13 @@ impl AppState {
                 title_font: self.title_font,
                 card_surface: self.card_surface,
                 section_header: self.section_header,
+                base_palette: self.base_palette,
+                contrast_level: self.contrast_level,
+                corner_style: self.corner_style,
+                item_header_style: self.item_header_style,
+                journal_color_style: self.journal_color_style,
+                custom_journal: self.custom_journal.clone(),
+                custom_theme: self.custom_theme.clone(),
                 view_mode: self.view_mode,
                 group_by: self.group_by,
                 sort_levels: self.sort_levels.clone(),
@@ -8384,5 +8500,120 @@ mod tests {
             !reloaded_off.auto_download_zotero_translators,
             "auto_download_zotero_translators=false must persist across AppState reload"
         );
+    }
+
+    #[test]
+    fn full_theme_prefs_backward_compat_and_custom_theme_round_trip() {
+        let legacy = json!({
+            "theme_mode": "light",
+            "color_scheme": "paper",
+            "custom_accent": "#2f6fdc",
+            "font_choice": "inter",
+            "base_font_size": 13.0,
+            "view_mode": "cards",
+            "group_by": "year",
+            "sort_levels": [{ "key": "year", "dir": "desc" }],
+            "qmode": "titleCreatorYear",
+            "left_open": true,
+            "right_open": true,
+            "sidebar_width": 244.0,
+            "itempane_width": 390.0,
+            "cite_engine": "citeproc-rs",
+            "cite_style": "apa",
+            "card_density": "comfortable",
+            "show_unread_dots": true
+        });
+        let parsed: PersistedPrefs = serde_json::from_value(legacy).expect("legacy prefs");
+        assert_eq!(parsed.base_palette, BasePalette::Paper);
+        assert_eq!(parsed.contrast_level, ContrastLevel::Standard);
+        assert_eq!(parsed.corner_style, CornerStyle::Rounded);
+        assert_eq!(parsed.item_header_style, ItemHeaderStyle::Tinted);
+        assert_eq!(parsed.journal_color_style, JournalColorStyle::Teal);
+        assert_eq!(parsed.custom_journal, "#1f7a62");
+        assert!(parsed.custom_theme.is_none());
+
+        let custom_override = CustomThemeOverrides::from_json(
+            r##"{"name":"Rosé Lab","base_palette":"rose_pine","light":{"primary":"#907aa9"}}"##,
+        )
+        .expect("valid custom theme");
+        let prefs = PersistedPrefs {
+            base_palette: BasePalette::RosePine,
+            contrast_level: ContrastLevel::High,
+            corner_style: CornerStyle::Sharp,
+            item_header_style: ItemHeaderStyle::Transparent,
+            journal_color_style: JournalColorStyle::Custom,
+            custom_journal: "#286983".into(),
+            custom_theme: Some(custom_override.clone()),
+            ..PersistedPrefs::default()
+        };
+        let encoded = serde_json::to_string_pretty(&prefs).expect("serialize prefs");
+        let decoded: PersistedPrefs = serde_json::from_str(&encoded).expect("deserialize prefs");
+        assert_eq!(decoded.base_palette, BasePalette::RosePine);
+        assert_eq!(decoded.contrast_level, ContrastLevel::High);
+        assert_eq!(decoded.corner_style, CornerStyle::Sharp);
+        assert_eq!(decoded.item_header_style, ItemHeaderStyle::Transparent);
+        assert_eq!(decoded.journal_color_style, JournalColorStyle::Custom);
+        assert_eq!(decoded.custom_journal, "#286983");
+        assert_eq!(decoded.custom_theme, Some(custom_override));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn export_import_clear_and_reset_custom_theme_helpers() {
+        // Verify public GPUI method signatures expected by Settings UI.
+        let _: fn(&AppState) -> String = AppState::export_current_theme_json;
+        let _: fn(&mut AppState, &str, &mut Context<AppState>) -> Result<String, String> =
+            AppState::import_custom_theme_json;
+        let _: fn(&mut AppState, &mut Context<AppState>) = AppState::clear_custom_theme;
+        let _: fn(&mut AppState, &mut Context<AppState>) = AppState::reset_appearance_defaults;
+
+        let mut st = AppState::open(None, true).expect("demo state");
+        st.theme_mode = ThemeMode::Dark;
+        st.base_palette = BasePalette::RosePine;
+        st.contrast_level = ContrastLevel::High;
+        st.corner_style = CornerStyle::Subtle;
+        st.item_header_style = ItemHeaderStyle::Neutral;
+        st.journal_color_style = JournalColorStyle::Accent;
+
+        let exported = st.export_current_theme_json();
+        let parsed = CustomThemeOverrides::from_json(&exported).expect("valid exported theme");
+        assert_eq!(parsed.base_palette, Some(BasePalette::RosePine));
+        assert_eq!(parsed.contrast, Some(ContrastLevel::High));
+        assert_eq!(parsed.corners, Some(CornerStyle::Subtle));
+        assert_eq!(parsed.item_header, Some(ItemHeaderStyle::Neutral));
+
+        let summary = st
+            .apply_custom_theme_json_inner(
+                r##"{"name":"My Theme","light":{"canvas":"#faf6ee","primary":"#2b5fa8"},"dark":{"canvas":"#191724","primary":"#c4a7e7"}}"##,
+            )
+            .expect("import valid theme");
+        assert_eq!(summary, "Applied custom theme 'My Theme' (4 overrides)");
+        assert!(st.custom_theme.is_some());
+        let tokens = st.build_theme_tokens();
+        assert_eq!(tokens.canvas, gpui::rgb(0x191724).into());
+        assert_eq!(tokens.primary, gpui::rgb(0xC4A7E7).into());
+
+        // Malformed hex must fail without replacing existing custom theme.
+        let err = st
+            .apply_custom_theme_json_inner(r##"{"light":{"canvas":"bad"}}"##)
+            .unwrap_err();
+        assert!(err.contains("light.canvas"), "unexpected err: {err}");
+        assert_eq!(
+            st.custom_theme.as_ref().and_then(|c| c.name.as_deref()),
+            Some("My Theme")
+        );
+
+        // Clearing custom theme removes overrides; resetting appearance preserves theme_mode.
+        st.custom_theme = None;
+        assert!(st.custom_theme.is_none());
+        st.reset_appearance_fields();
+        assert_eq!(st.theme_mode, ThemeMode::Dark);
+        assert_eq!(st.base_palette, BasePalette::Paper);
+        assert_eq!(st.contrast_level, ContrastLevel::Standard);
+        assert_eq!(st.corner_style, CornerStyle::Rounded);
+        assert_eq!(st.item_header_style, ItemHeaderStyle::Tinted);
+        assert_eq!(st.journal_color_style, JournalColorStyle::Teal);
+        assert_eq!(st.custom_journal, "#1f7a62");
+        assert!(st.custom_theme.is_none());
     }
 }

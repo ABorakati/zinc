@@ -22,8 +22,8 @@ use gpui::{
 };
 use web_time::Instant;
 
-use crate::primitives::{CARD_INNER_RADIUS, CARD_RADIUS};
-use crate::tokens::{mix_hsla, with_alpha, ThemeTokens};
+use crate::primitives::CARD_BORDER_WIDTH;
+use crate::tokens::{BasePalette, ThemeTokens, mix_hsla, with_alpha};
 
 /// How long the spotlight takes to appear once the pointer is over the element.
 pub const GLOW_FADE_IN_SECS: f32 = 0.10;
@@ -171,6 +171,144 @@ impl GlassTokens {
                 pressed_shade: black(0.08),
             }
         }
+    }
+
+    /// Palette- and contrast-aware glass tokens. For `BasePalette::Paper` at standard contrast,
+    /// this is byte-identical to [`Self::build`].
+    pub fn for_palette(palette: BasePalette, dark: bool, high_contrast: bool) -> Self {
+        let mut g = Self::build(dark);
+        match (palette, dark) {
+            (BasePalette::Paper, _) => {}
+            (BasePalette::Slate, true) => {
+                g.backdrop_from = rgb(0x0E1117).into();
+                g.backdrop_to = rgb(0x191F2B).into();
+                g.panel = rgba(0x181C24BF).into();
+                g.panel_border = rgba(0x9FB4D11C).into();
+                g.row = rgba(0xD5E3F509).into();
+                g.row_border = rgba(0x9FB4D116).into();
+                g.row_hover = rgba(0xD5E3F510).into();
+                g.row_selected = rgba(0xD5E3F518).into();
+                g.bar = rgba(0xD5E3F50A).into();
+                g.menu = rgba(0x1C222EEF).into();
+                g.menu_border = rgba(0x9FB4D12C).into();
+                g.menu_row_hover = rgba(0xD5E3F516).into();
+            }
+            (BasePalette::Slate, false) => {
+                g.backdrop_from = rgb(0xEEF2F6).into();
+                g.backdrop_to = rgb(0xE3EAF2).into();
+                g.panel = rgba(0xFFFFFFBE).into();
+                g.panel_border = rgba(0x141B2421).into();
+                g.row = rgba(0xFFFFFF78).into();
+                g.row_border = rgba(0x141B2416).into();
+                g.row_hover = rgba(0x141B240A).into();
+                g.row_selected = rgba(0x141B2411).into();
+                g.bar = rgba(0xF8FAFC88).into();
+                g.menu = rgba(0xFFFFFFF2).into();
+                g.menu_border = rgba(0x141B2428).into();
+                g.menu_row_hover = rgba(0x141B240F).into();
+                g.glow = rgb(0x141B24).into();
+                g.row_selected_ring = rgba(0x141B2447).into();
+            }
+            (BasePalette::Sepia, true) => {
+                g.backdrop_from = rgb(0x14110E).into();
+                g.backdrop_to = rgb(0x231E18).into();
+                g.panel = rgba(0x211D18BF).into();
+                g.panel_border = rgba(0xEDE6DA18).into();
+                g.row = rgba(0xEDE6DA09).into();
+                g.row_border = rgba(0xEDE6DA14).into();
+                g.row_hover = rgba(0xEDE6DA0F).into();
+                g.row_selected = rgba(0xEDE6DA17).into();
+                g.bar = rgba(0xEDE6DA0A).into();
+                g.menu = rgba(0x27221CEE).into();
+                g.menu_border = rgba(0xEDE6DA2A).into();
+                g.menu_row_hover = rgba(0xEDE6DA16).into();
+            }
+            (BasePalette::Sepia, false) => {
+                g.backdrop_from = rgb(0xECE4D5).into();
+                g.backdrop_to = rgb(0xE2D7C3).into();
+                g.panel = rgba(0xFAF6EEBE).into();
+                g.panel_border = rgba(0x2B241B22).into();
+                g.row = rgba(0xFAF6EE78).into();
+                g.row_border = rgba(0x2B241B16).into();
+                g.row_hover = rgba(0x2B241B0A).into();
+                g.row_selected = rgba(0x2B241B11).into();
+                g.bar = rgba(0xFAF6EE88).into();
+                g.menu = rgba(0xFAF6EEF2).into();
+                g.menu_border = rgba(0x2B241B29).into();
+                g.menu_row_hover = rgba(0x2B241B0F).into();
+                g.glow = rgb(0x2B241B).into();
+                g.row_selected_ring = rgba(0x2B241B47).into();
+            }
+            (BasePalette::RosePine, true) => {
+                g.backdrop_from = rgb(0x191724).into();
+                g.backdrop_to = rgb(0x26233A).into();
+                g.panel = rgba(0x1F1D2EC4).into();
+                g.panel_border = rgba(0xE0DEF41C).into();
+                g.row = rgba(0xE0DEF40A).into();
+                g.row_border = rgba(0xE0DEF416).into();
+                g.row_hover = rgba(0xE0DEF411).into();
+                g.row_selected = rgba(0xE0DEF41A).into();
+                g.bar = rgba(0xE0DEF40B).into();
+                g.menu = rgba(0x26233AF0).into();
+                g.menu_border = rgba(0xE0DEF42B).into();
+                g.menu_row_hover = rgba(0xE0DEF417).into();
+                g.glow = rgb(0xE0DEF4).into();
+                g.row_selected_ring = rgba(0xE0DEF452).into();
+            }
+            (BasePalette::RosePine, false) => {
+                g.backdrop_from = rgb(0xF2E9E1).into();
+                g.backdrop_to = rgb(0xEAE0D7).into();
+                g.panel = rgba(0xFFFAF3C2).into();
+                g.panel_border = rgba(0x57527922).into();
+                g.row = rgba(0xFFFAF37A).into();
+                g.row_border = rgba(0x57527916).into();
+                g.row_hover = rgba(0x5752790B).into();
+                g.row_selected = rgba(0x57527912).into();
+                g.bar = rgba(0xFAF4ED8C).into();
+                g.menu = rgba(0xFFFAF3F2).into();
+                g.menu_border = rgba(0x5752792A).into();
+                g.menu_row_hover = rgba(0x57527910).into();
+                g.glow = rgb(0x575279).into();
+                g.row_selected_ring = rgba(0x5752794A).into();
+            }
+            (BasePalette::Oled, true) => {
+                g.backdrop_from = rgb(0x000000).into();
+                g.backdrop_to = rgb(0x0D0D10).into();
+                g.panel = rgba(0x0D0D0FD4).into();
+                g.panel_border = rgba(0xFFFFFF18).into();
+                g.row = rgba(0xFFFFFF09).into();
+                g.row_border = rgba(0xFFFFFF14).into();
+                g.row_hover = rgba(0xFFFFFF0F).into();
+                g.row_selected = rgba(0xFFFFFF17).into();
+                g.bar = rgba(0xFFFFFF0A).into();
+                g.menu = rgba(0x121215F2).into();
+                g.menu_border = rgba(0xFFFFFF2B).into();
+                g.menu_row_hover = rgba(0xFFFFFF16).into();
+            }
+            (BasePalette::Oled, false) => {
+                g.backdrop_from = rgb(0xF0F0F3).into();
+                g.backdrop_to = rgb(0xE6E6EC).into();
+                g.panel = rgba(0xFFFFFFC0).into();
+                g.panel_border = rgba(0x11111422).into();
+                g.row = rgba(0xFFFFFF7A).into();
+                g.row_border = rgba(0x11111416).into();
+                g.row_hover = rgba(0x1111140A).into();
+                g.row_selected = rgba(0x11111411).into();
+                g.bar = rgba(0xF9F9FB8C).into();
+                g.menu = rgba(0xFFFFFFF4).into();
+                g.menu_border = rgba(0x1111142A).into();
+                g.menu_row_hover = rgba(0x1111140F).into();
+                g.glow = rgb(0x111114).into();
+                g.row_selected_ring = rgba(0x1111144A).into();
+            }
+        }
+        if high_contrast {
+            g.panel_border.a = (g.panel_border.a * 2.1).clamp(0.28, 0.65);
+            g.row_border.a = (g.row_border.a * 2.2).clamp(0.22, 0.55);
+            g.menu_border.a = (g.menu_border.a * 1.8).clamp(0.32, 0.72);
+            g.row_selected_ring.a = (g.row_selected_ring.a * 1.6).clamp(0.55, 0.90);
+        }
+        g
     }
 
     /// The gradient behind a glass panel.
@@ -518,15 +656,17 @@ where
         })
 }
 
-/// A glass pane: the 14px rounded card with a gradient backdrop and a translucent panel fill
+/// A glass pane: rounded card with a gradient backdrop and a translucent panel fill
 /// over it. Add the content as children; the fill is already the first child, so content
 /// draws above it.
 pub fn glass_panel(theme: &ThemeTokens) -> Div {
     let glass = theme.glass;
+    let outer_radius = theme.radius_panel;
+    let inner_radius = (outer_radius - CARD_BORDER_WIDTH).max(0.0);
     div()
         .relative()
         .min_w_0()
-        .rounded(px(CARD_RADIUS))
+        .rounded(px(outer_radius))
         .border_1()
         .border_color(glass.panel_border)
         .bg(glass.backdrop())
@@ -535,7 +675,7 @@ pub fn glass_panel(theme: &ThemeTokens) -> Div {
             div()
                 .absolute()
                 .inset_0()
-                .rounded(px(CARD_INNER_RADIUS))
+                .rounded(px(inner_radius))
                 .bg(glass.panel),
         )
 }

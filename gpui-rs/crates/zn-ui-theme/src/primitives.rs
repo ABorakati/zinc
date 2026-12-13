@@ -16,7 +16,7 @@ use crate::tokens::{ThemeTokens, with_alpha};
 pub fn card_surface(theme: &ThemeTokens) -> Div {
     div()
         .min_w_0()
-        .rounded(px(CARD_RADIUS))
+        .rounded(px(theme.radius_panel))
         .border_1()
         .border_color(theme.border)
         .bg(theme.background)
@@ -118,7 +118,7 @@ pub fn icon_button(
         .size(px(box_px))
         .items_center()
         .justify_center()
-        .rounded(px(6.))
+        .rounded(px(theme.radius_md))
         .cursor_pointer()
         .child(icon(icon_name, icon_px, fg));
     if active {
@@ -210,7 +210,7 @@ pub fn button(
         .items_center()
         .justify_center()
         .gap(px(6.))
-        .rounded(px(7.))
+        .rounded(px(theme.radius_md))
         .px(px(12.))
         .bg(bg)
         .cursor_pointer();
@@ -265,7 +265,7 @@ pub fn list_checkbox(
         .size(px(16.))
         .items_center()
         .justify_center()
-        .rounded(px(4.))
+        .rounded(px(theme.radius_sm))
         .border_1()
         .border_color(border_col)
         .bg(if active {
