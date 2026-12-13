@@ -348,8 +348,27 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::Appearance,
         group: None,
         label: "Interface font",
-        description: Some("The font for menus, lists and panels. Item titles keep their serif."),
+        description: Some("The font for menus, lists and panels."),
         keywords: &["typeface", "inter", "manrope", "ibm plex", "source sans", "system font"],
+    },
+    SettingMeta {
+        id: "appearance.title_font",
+        section: SectionId::Appearance,
+        group: None,
+        label: "Heading font",
+        description: Some("The font for item titles, card headings, and panel titles."),
+        keywords: &[
+            "heading",
+            "title font",
+            "typeface",
+            "manrope",
+            "match ui",
+            "source serif",
+            "serif",
+            "inter",
+            "ibm plex",
+            "card title",
+        ],
     },
     SettingMeta {
         id: "appearance.size",
@@ -358,6 +377,39 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         label: "Text size",
         description: Some("Base size of interface text. The default is 13 px."),
         keywords: &["font size", "zoom", "larger", "smaller", "scale", "12px", "13px", "14px", "15px"],
+    },
+    SettingMeta {
+        id: "appearance.card_surface",
+        section: SectionId::Appearance,
+        group: None,
+        label: "Card surface",
+        description: Some("Resting fill and border treatment for library item cards."),
+        keywords: &[
+            "cards",
+            "surface",
+            "quiet",
+            "outlined",
+            "elevated",
+            "border",
+            "elevation",
+        ],
+    },
+    SettingMeta {
+        id: "appearance.section_header",
+        section: SectionId::Appearance,
+        group: None,
+        label: "Group & section headers",
+        description: Some(
+            "Background and border tint for library group bands and item-pane section headers.",
+        ),
+        keywords: &[
+            "group header",
+            "section header",
+            "accordion",
+            "neutral",
+            "tinted",
+            "band",
+        ],
     },
     SettingMeta {
         id: "appearance.elastic_scrolling",
@@ -372,7 +424,9 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::Appearance,
         group: None,
         label: "Reset appearance",
-        description: Some("Back to Light theme, Quiet Paper, Inter, 13 px."),
+        description: Some(
+            "Back to Light theme, Quiet Paper, Inter, Manrope headings, Quiet cards, Neutral headers, 13 px.",
+        ),
         keywords: &["default", "restore", "reset"],
     },
     // ---- General
@@ -1832,6 +1886,25 @@ mod tests {
                     .iter()
                     .any(|m| m.id == "files.watched_enabled" || m.id == "files.watched_folders"),
                 "expected query '{query}' to match watched folders settings under Files & Storage"
+            );
+        }
+    }
+
+    #[test]
+    fn appearance_customization_settings_are_searchable_under_appearance() {
+        for (query, expected_id) in [
+            ("heading font", "appearance.title_font"),
+            ("source serif", "appearance.title_font"),
+            ("card surface", "appearance.card_surface"),
+            ("elevated", "appearance.card_surface"),
+            ("section header", "appearance.section_header"),
+            ("tinted", "appearance.section_header"),
+        ] {
+            let tokens = query_tokens(query);
+            let matches = matching_settings_for_section(SectionId::Appearance, &tokens);
+            assert!(
+                matches.iter().any(|m| m.id == expected_id),
+                "expected query '{query}' to match '{expected_id}' under Appearance"
             );
         }
     }

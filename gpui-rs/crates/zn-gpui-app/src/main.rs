@@ -1303,12 +1303,18 @@ fn main() {
                 st
             });
 
-            // Register only the bundled fonts needed for the active UI font choice + item/card
-            // titles + lightweight RTL fallbacks; secondary UI and reading fonts load on demand.
+            // Register only the bundled fonts needed for the active UI font choice + heading
+            // font + lightweight RTL fallbacks; secondary UI and reading fonts load on demand.
             {
-                let initial_font_choice = app_state.read(cx).font_choice;
+                let (initial_font_choice, initial_title_font) = {
+                    let s = app_state.read(cx);
+                    (s.font_choice, s.title_font)
+                };
                 let _span = telemetry::TraceSpan::start("fonts_register", "");
                 register_initial_bundled_fonts(cx, initial_font_choice);
+                let ui_sans = gpui::SharedString::from(initial_font_choice.family());
+                let title_family = initial_title_font.font_family(&ui_sans);
+                zn_ui_theme::ensure_font_family_loaded(cx, title_family.as_ref());
             }
             telemetry::trace_mark("fonts_ready", "");
 

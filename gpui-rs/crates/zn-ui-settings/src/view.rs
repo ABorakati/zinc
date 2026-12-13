@@ -28,10 +28,10 @@ use zn_ui_state::{
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{BaseDirInfo, BaseDirMode, StoragePatch, StorageView};
 use zn_ui_theme::{
-    ButtonVariant, ColorSchemeId, ElasticScroll, FontChoice, ScrollEdges, TextInputEvent,
-    ThemeMode, ThemeTokens, WhenExt, ZnTextInput, button, divider, elastic_viewport,
-    format_number, hot_call, icon, icon_button, parse_hex_color, toggle_switch, v_divider,
-    with_alpha,
+    ButtonVariant, CardSurfaceStyle, ColorSchemeId, ElasticScroll, FontChoice, ScrollEdges,
+    SectionHeaderStyle, TextInputEvent, ThemeMode, ThemeTokens, TitleFontChoice, WhenExt,
+    ZnTextInput, button, divider, elastic_viewport, format_number, hot_call, icon, icon_button,
+    parse_hex_color, toggle_switch, v_divider, with_alpha,
 };
 
 use crate::controls::{
@@ -694,6 +694,9 @@ pub(crate) struct SettingsSnapshot {
     color_scheme: ColorSchemeId,
     custom_accent: String,
     font_choice: FontChoice,
+    title_font: TitleFontChoice,
+    card_surface: CardSurfaceStyle,
+    section_header: SectionHeaderStyle,
     base_font_size: f32,
 
     cite_engine: CiteEngine,
@@ -770,6 +773,9 @@ impl SettingsSnapshot {
             color_scheme: s.color_scheme,
             custom_accent: s.custom_accent.clone(),
             font_choice: s.font_choice,
+            title_font: s.title_font,
+            card_surface: s.card_surface,
+            section_header: s.section_header,
             base_font_size: s.base_font_size,
             cite_engine: s.cite_engine,
             cite_paper_article_urls: s.cite_paper_article_urls,
@@ -1553,6 +1559,9 @@ impl SettingsView {
             s.color_scheme = ColorSchemeId::Paper;
             s.custom_accent = "#2f6fdc".into();
             s.font_choice = FontChoice::Inter;
+            s.title_font = TitleFontChoice::default();
+            s.card_surface = CardSurfaceStyle::default();
+            s.section_header = SectionHeaderStyle::default();
             s.base_font_size = 13.0;
             s.apply_theme(cx);
             s.toast("Appearance reset to defaults", None, ToastKind::Info, cx);
@@ -2890,6 +2899,52 @@ impl SettingsView {
                 let ctrl = self.render_font_picker(snap, theme, cx).into_any_element();
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
+            "appearance.title_font" => {
+                let is_open = self.open_dropdown == Some("title_font");
+                let view_toggle = cx.entity();
+                let view_close = cx.entity();
+                let ctrl = choice_dropdown(
+                    "settings-title-font-dd",
+                    210.,
+                    snap.title_font,
+                    &[
+                        (
+                            TitleFontChoice::Manrope,
+                            TitleFontChoice::Manrope.label(),
+                            Some("Default"),
+                        ),
+                        (
+                            TitleFontChoice::MatchUi,
+                            TitleFontChoice::MatchUi.label(),
+                            Some("Same as interface"),
+                        ),
+                        (
+                            TitleFontChoice::SourceSerif4,
+                            TitleFontChoice::SourceSerif4.label(),
+                            Some("Editorial serif"),
+                        ),
+                        (TitleFontChoice::Inter, TitleFontChoice::Inter.label(), None),
+                        (TitleFontChoice::Plex, TitleFontChoice::Plex.label(), None),
+                    ],
+                    is_open,
+                    theme,
+                    move |_window, cx| {
+                        view_toggle.update(cx, |this, cx| this.toggle_dropdown("title_font", cx));
+                    },
+                    move |choice, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.title_font = choice;
+                            s.apply_theme(cx);
+                        });
+                        view_close.update(cx, |this, cx| {
+                            this.open_dropdown = None;
+                            cx.notify();
+                        });
+                    },
+                )
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
             "appearance.size" => {
                 let current_sz = (snap.base_font_size.round() as u32).clamp(12, 15);
                 let ctrl = segmented(
@@ -2900,6 +2955,57 @@ impl SettingsView {
                     move |sz, _window, cx| {
                         state.update(cx, |s, cx| {
                             s.base_font_size = sz as f32;
+                            s.apply_theme(cx);
+                        });
+                    },
+                )
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "appearance.card_surface" => {
+                let ctrl = segmented(
+                    "settings-card-surface",
+                    snap.card_surface,
+                    &[
+                        (CardSurfaceStyle::Quiet, CardSurfaceStyle::Quiet.label()),
+                        (
+                            CardSurfaceStyle::Outlined,
+                            CardSurfaceStyle::Outlined.label(),
+                        ),
+                        (
+                            CardSurfaceStyle::Elevated,
+                            CardSurfaceStyle::Elevated.label(),
+                        ),
+                    ],
+                    theme,
+                    move |style, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.card_surface = style;
+                            s.apply_theme(cx);
+                        });
+                    },
+                )
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "appearance.section_header" => {
+                let ctrl = segmented(
+                    "settings-section-header",
+                    snap.section_header,
+                    &[
+                        (
+                            SectionHeaderStyle::Neutral,
+                            SectionHeaderStyle::Neutral.label(),
+                        ),
+                        (
+                            SectionHeaderStyle::Tinted,
+                            SectionHeaderStyle::Tinted.label(),
+                        ),
+                    ],
+                    theme,
+                    move |style, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.section_header = style;
                             s.apply_theme(cx);
                         });
                     },
@@ -5766,25 +5872,8 @@ impl SettingsView {
             picker = picker.child(menu);
         }
 
-        // Exact font preview box from appearance.tsx
-        picker.child(
-            div()
-                .max_w(px(560.))
-                .w_full()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.muted)
-                .px(px(10.))
-                .py(px(8.))
-                .child(
-                    div()
-                        .font_family(theme.font_sans.clone())
-                        .text_size(px(13.5 * theme.scale))
-                        .text_color(theme.foreground)
-                        .child("The quick brown fox jumps over the lazy dog. Patel et al., 2026 — 0123456789"),
-                ),
-        )
+        // Live appearance preview showing section header, card surface, heading font, and UI font
+        picker.child(render_appearance_preview(theme))
     }
 
     fn render_cite_engine_cards(
@@ -9443,6 +9532,81 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         hot_call(|| self.render_inner(window, cx))
     }
+}
+
+fn render_appearance_preview(theme: &ThemeTokens) -> Div {
+    div()
+        .max_w(px(560.))
+        .w_full()
+        .overflow_hidden()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(10.))
+                .py(px(6.))
+                .bg(theme.section_header_bg())
+                .border_b_1()
+                .border_color(theme.section_header_border())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(icon("chevron-down", 12., theme.muted_foreground))
+                        .child(
+                            div()
+                                .font_family(theme.font_sans.clone())
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("2026"),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(theme.font_sans.clone())
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child("3 items"),
+                ),
+        )
+        .child(
+            div().p(px(8.)).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(theme.card_surface_border(false))
+                    .bg(theme.card_surface_bg())
+                    .px(px(10.))
+                    .py(px(8.))
+                    .child(
+                        div()
+                            .font_family(theme.font_title.clone())
+                            .text_size(px(13.5 * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("The quick brown fox jumps over the lazy dog"),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme.font_sans.clone())
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("Patel et al., 2026 · Journal of Open Science — 0123456789"),
+                    ),
+            ),
+        )
 }
 
 fn render_swatch(

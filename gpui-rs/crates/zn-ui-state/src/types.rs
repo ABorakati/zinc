@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 pub use zn_services::{
     ConflictResolution, FullTextJobProgress, OAuthCallbackPayload, SyncConflict,
 };
-use zn_ui_theme::tokens::{ColorSchemeId, FontChoice, ThemeMode};
+use zn_ui_theme::tokens::{
+    CardSurfaceStyle, ColorSchemeId, FontChoice, SectionHeaderStyle, ThemeMode, TitleFontChoice,
+};
 
 use crate::collection_style::{CollectionGroupKey, CollectionSortKey};
 
@@ -911,6 +913,12 @@ pub struct PersistedPrefs {
     pub custom_accent: String,
     pub font_choice: FontChoice,
     pub base_font_size: f32,
+    #[serde(default)]
+    pub title_font: TitleFontChoice,
+    #[serde(default)]
+    pub card_surface: CardSurfaceStyle,
+    #[serde(default)]
+    pub section_header: SectionHeaderStyle,
     pub view_mode: ViewMode,
     pub group_by: GroupBy,
     pub sort_levels: Vec<SortLevel>,
@@ -1058,6 +1066,9 @@ impl Default for PersistedPrefs {
             custom_accent: "#2f6fdc".into(),
             font_choice: FontChoice::Inter,
             base_font_size: 13.0,
+            title_font: TitleFontChoice::default(),
+            card_surface: CardSurfaceStyle::default(),
+            section_header: SectionHeaderStyle::default(),
             view_mode: ViewMode::Cards,
             group_by: GroupBy::Year,
             sort_levels: vec![SortLevel {
