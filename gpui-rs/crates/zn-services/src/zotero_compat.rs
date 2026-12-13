@@ -50,6 +50,10 @@ const WINDOWS_RUN_VALUE: &str = "ZincBackgroundService";
 #[cfg(not(target_arch = "wasm32"))]
 const WAKE_DEBOUNCE_MS: u64 = 5_000;
 
+/// Minimum interval between debounced `--cite-picker` / `--edge-sidebar` launches.
+#[cfg(not(target_arch = "wasm32"))]
+const CITE_SPAWN_DEBOUNCE_MS: u64 = 1_500;
+
 /// Behavior when the last Zinc desktop window closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -637,6 +641,58 @@ fn is_daemon_role_response(status: u16, body: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn is_app_role_response(status: u16, body: &str) -> bool {
+    if !(200..300).contains(&status) {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("role").and_then(|r| r.as_str()).map(|s| s == "app"))
+        .unwrap_or(false)
+}
+
+/// Probe `GET /api/internal/role` on `127.0.0.1:{api_port}` to check whether the full Zinc
+/// desktop app (not just the headless `--serve` daemon) is currently running.
+///
+/// Returns `true` only when a local server responds 2xx with `"role": "app"`. Returns `false`
+/// if `api_port` is 0, closed, times out within 150 ms, or is owned by `--serve`
+/// (`"role": "daemon"`).
+pub fn is_desktop_app_running(api_port: u16) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if api_port == 0 {
+            return false;
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], api_port));
+        let io_timeout = Duration::from_millis(150);
+
+        let mut stream = match TcpStream::connect_timeout(&addr, io_timeout) {
+            Ok(stream) => stream,
+            Err(_) => return false,
+        };
+        let _ = stream.set_read_timeout(Some(io_timeout));
+        let _ = stream.set_write_timeout(Some(io_timeout));
+
+        let req = format!(
+            "GET /api/internal/role HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nConnection: close\r\n\r\n"
+        );
+        if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+            return false;
+        }
+
+        let Some((status, body)) = read_http_response(&mut stream) else {
+            return false;
+        };
+        is_app_role_response(status, &body)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = api_port;
+        false
+    }
+}
+
 /// Signal an existing Zinc background daemon on `127.0.0.1:{api_port}` to hand off and exit
 /// once any active word-processor transaction completes, without waiting for the port to close.
 ///
@@ -954,24 +1010,57 @@ pub fn spawn_headless_daemon(exe: &Path, db_path: Option<&str>) -> anyhow::Resul
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn claim_wake_slot(now_ms: u64, last_token: &AtomicU64) -> Option<(u64, u64)> {
+fn claim_debounce_slot(
+    now_ms: u64,
+    debounce_ms: u64,
+    last_token: &AtomicU64,
+) -> Option<(u64, u64)> {
     // Store (now_ms + 1) so 0 unambiguously represents "never woken yet".
     let now_token = now_ms.saturating_add(1);
     let mut prev = last_token.load(Ordering::Acquire);
     loop {
-        if prev != 0 && now_token.saturating_sub(prev) < WAKE_DEBOUNCE_MS {
+        if prev != 0 && now_token.saturating_sub(prev) < debounce_ms {
             return None;
         }
-        match last_token.compare_exchange_weak(
-            prev,
-            now_token,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match last_token.compare_exchange_weak(prev, now_token, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) => return Some((prev, now_token)),
             Err(actual) => prev = actual,
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn claim_wake_slot(now_ms: u64, last_token: &AtomicU64) -> Option<(u64, u64)> {
+    claim_debounce_slot(now_ms, WAKE_DEBOUNCE_MS, last_token)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_debounced_flag(
+    exe: &Path,
+    flag: &str,
+    db_path: Option<&str>,
+    debounce_ms: u64,
+    epoch_lock: &OnceLock<Instant>,
+    last_token: &AtomicU64,
+) -> anyhow::Result<()> {
+    let epoch = epoch_lock.get_or_init(Instant::now);
+    let now_ms = u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+    let Some((prev_token, new_token)) = claim_debounce_slot(now_ms, debounce_ms, last_token) else {
+        return Ok(());
+    };
+
+    let mut args = vec![flag];
+    if let Some(db) = db_path.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--db");
+        args.push(db);
+    }
+    let res = spawn_detached(exe, &args);
+    if res.is_err() {
+        let _ =
+            last_token.compare_exchange(new_token, prev_token, Ordering::AcqRel, Ordering::Acquire);
+    }
+    res
 }
 
 /// Wake the Zinc desktop GUI (`<exe> --focus-dialog [--db <path>]`), debounced to at most once
@@ -982,27 +1071,62 @@ pub fn wake_gui_for_dialog(exe: &Path, db_path: Option<&str>) -> anyhow::Result<
         static EPOCH: OnceLock<Instant> = OnceLock::new();
         static LAST_WAKE_TOKEN: AtomicU64 = AtomicU64::new(0);
 
-        let epoch = EPOCH.get_or_init(Instant::now);
-        let now_ms = u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
-        let Some((prev_token, new_token)) = claim_wake_slot(now_ms, &LAST_WAKE_TOKEN) else {
-            return Ok(());
-        };
+        spawn_debounced_flag(
+            exe,
+            "--focus-dialog",
+            db_path,
+            WAKE_DEBOUNCE_MS,
+            &EPOCH,
+            &LAST_WAKE_TOKEN,
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (exe, db_path);
+        Ok(())
+    }
+}
 
-        let mut args = vec!["--focus-dialog"];
-        if let Some(db) = db_path.map(str::trim).filter(|s| !s.is_empty()) {
-            args.push("--db");
-            args.push(db);
-        }
-        let res = spawn_detached(exe, &args);
-        if res.is_err() {
-            let _ = LAST_WAKE_TOKEN.compare_exchange(
-                new_token,
-                prev_token,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
-        res
+/// Spawn a detached standalone floating citation picker (`<exe> --cite-picker [--db <path>]`),
+/// debounced to at most once every 1.5 seconds so rapid double-taps do not spawn duplicate pickers.
+pub fn spawn_cite_picker(exe: &Path, db_path: Option<&str>) -> anyhow::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        static LAST_CITE_PICKER_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+        spawn_debounced_flag(
+            exe,
+            "--cite-picker",
+            db_path,
+            CITE_SPAWN_DEBOUNCE_MS,
+            &EPOCH,
+            &LAST_CITE_PICKER_TOKEN,
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (exe, db_path);
+        Ok(())
+    }
+}
+
+/// Spawn a detached standalone right-edge citation tab (`<exe> --edge-sidebar [--db <path>]`),
+/// debounced to at most once every 1.5 seconds so rapid requests do not spawn duplicate windows.
+pub fn spawn_edge_sidebar(exe: &Path, db_path: Option<&str>) -> anyhow::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        static LAST_EDGE_SIDEBAR_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+        spawn_debounced_flag(
+            exe,
+            "--edge-sidebar",
+            db_path,
+            CITE_SPAWN_DEBOUNCE_MS,
+            &EPOCH,
+            &LAST_EDGE_SIDEBAR_TOKEN,
+        )
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -1299,6 +1423,99 @@ mod tests {
         assert!(claim_wake_slot(4_999, &last).is_none());
         assert!(claim_wake_slot(5_000, &last).is_some());
         assert!(claim_wake_slot(6_000, &last).is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cite_spawn_debounce_allows_after_1500ms() {
+        let last = AtomicU64::new(0);
+        assert!(claim_debounce_slot(0, CITE_SPAWN_DEBOUNCE_MS, &last).is_some());
+        assert!(claim_debounce_slot(100, CITE_SPAWN_DEBOUNCE_MS, &last).is_none());
+        assert!(claim_debounce_slot(1_499, CITE_SPAWN_DEBOUNCE_MS, &last).is_none());
+        assert!(claim_debounce_slot(1_500, CITE_SPAWN_DEBOUNCE_MS, &last).is_some());
+        assert!(claim_debounce_slot(2_500, CITE_SPAWN_DEBOUNCE_MS, &last).is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn is_desktop_app_running_handles_closed_daemon_and_desktop_app() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use zn_connector::connector::session::SessionManager;
+
+        use crate::connector_server::{
+            ConnectorServerConfig, ConnectorServerHandle, UiSelectionState,
+        };
+
+        // 1. Port 0 and closed ephemeral port return false.
+        assert!(!is_desktop_app_running(0));
+        let unused_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_port = unused_listener.local_addr().expect("local addr").port();
+        drop(unused_listener);
+        assert!(!is_desktop_app_running(closed_port));
+
+        // 2. Mock `--serve` daemon role endpoint returns false.
+        let daemon_listener = TcpListener::bind("127.0.0.1:0").expect("bind daemon mock");
+        let daemon_port = daemon_listener.local_addr().expect("local addr").port();
+        let daemon_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = daemon_listener.accept() {
+                let line = read_request_line(&mut stream);
+                assert!(line.starts_with("GET /api/internal/role "), "got: {line}");
+                let body = r#"{"role":"daemon","pid":42}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        assert!(!is_desktop_app_running(daemon_port));
+        daemon_thread.join().expect("join daemon mock");
+
+        // 3. Mock full Desktop app role endpoint returns true.
+        let app_listener = TcpListener::bind("127.0.0.1:0").expect("bind app mock");
+        let app_port = app_listener.local_addr().expect("local addr").port();
+        let app_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = app_listener.accept() {
+                let line = read_request_line(&mut stream);
+                assert!(line.starts_with("GET /api/internal/role "), "got: {line}");
+                let body = r#"{"role":"app","pid":99}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        assert!(is_desktop_app_running(app_port));
+        app_thread.join().expect("join app mock");
+
+        // 4. End-to-end check against real ConnectorServerHandle in daemon vs desktop mode.
+        let ui = Arc::new(UiSelectionState::new());
+        let mut server = ConnectorServerHandle::start_with_shared(
+            ConnectorServerConfig {
+                port: 0,
+                fallback_ephemeral: false,
+                retry_preferred: false,
+                db_path: None,
+            },
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::clone(&ui),
+            Arc::new(SessionManager::new()),
+        )
+        .expect("start local connector server");
+        let port = server.port();
+
+        assert!(is_desktop_app_running(port));
+        ui.set_is_daemon(true);
+        assert!(!is_desktop_app_running(port));
+        ui.set_is_daemon(false);
+        assert!(is_desktop_app_running(port));
+        server.stop();
     }
 
     #[cfg(not(target_arch = "wasm32"))]

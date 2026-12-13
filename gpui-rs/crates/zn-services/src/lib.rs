@@ -122,11 +122,11 @@ pub use word_processor_server::{
 pub use zotero_compat::{
     BackgroundServiceMode, ZOTERO_COMPAT_SETTINGS_FILE, ZoteroCompatSettings, ZoteroPortState,
     answer_remote_daemon_dialog, apply_start_at_login, apply_start_at_login_for_exe,
-    classify_port_state, load_zotero_compat_settings, load_zotero_compat_settings_in,
-    poll_remote_daemon_dialog, request_daemon_handoff, request_running_app_open_cite_picker,
-    save_zotero_compat_settings,
-    save_zotero_compat_settings_in, settings_file_path, signal_daemon_handoff,
-    spawn_headless_daemon, wake_gui_for_dialog,
+    classify_port_state, is_desktop_app_running, load_zotero_compat_settings,
+    load_zotero_compat_settings_in, poll_remote_daemon_dialog, request_daemon_handoff,
+    request_running_app_open_cite_picker, save_zotero_compat_settings,
+    save_zotero_compat_settings_in, settings_file_path, signal_daemon_handoff, spawn_cite_picker,
+    spawn_edge_sidebar, spawn_headless_daemon, wake_gui_for_dialog,
 };
 
 /// Unified service events drained by the GPUI event loop.

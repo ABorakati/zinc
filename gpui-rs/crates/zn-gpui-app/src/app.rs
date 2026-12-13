@@ -503,7 +503,7 @@ pub fn open_integration_dialog_window_with_view(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn open_edge_cite_handle_window(
+pub fn open_edge_cite_handle_window(
     state: Entity<AppState>,
     cx: &mut App,
 ) -> anyhow::Result<gpui::WindowHandle<EdgeCiteHandleView>> {
@@ -563,7 +563,7 @@ fn open_edge_cite_handle_window(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn open_edge_cite_sidebar_window(
+pub fn open_edge_cite_sidebar_window(
     state: Entity<AppState>,
     cx: &mut App,
 ) -> anyhow::Result<gpui::WindowHandle<EdgeCiteSidebarView>> {
