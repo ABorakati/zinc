@@ -392,6 +392,15 @@ pub struct DragCollectionPayload {
     pub name: String,
 }
 
+/// Read-only status snapshot for the standalone `.bib` live-sync banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandaloneBibStatus {
+    pub path: String,
+    pub file_name: String,
+    pub last_status: String,
+    pub dirty: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct DuplicateGroupUi {
     pub id: String,
@@ -604,6 +613,7 @@ pub enum MenuAction {
     RebuildSearchIndex,
     IndexMissingFiles,
     OpenImportDialog,
+    OpenBibFile,
     OpenExportDialog,
     OpenSavedSearchBuilder,
     OpenDuplicateMerge,

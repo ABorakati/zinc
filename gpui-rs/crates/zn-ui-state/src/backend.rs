@@ -136,6 +136,7 @@ pub use web_sync::{
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod zotero_local_sync;
 pub mod bbt_app;
+pub mod live_bib_app;
 pub mod saved_search_full;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod library_backup;
@@ -480,6 +481,8 @@ pub struct AppState {
     plugin_lifecycle_subs: Vec<Subscription>,
     /// Better BibTeX: key upkeep, automatic export schedule and window hints (`backend/bbt_app.rs`).
     bbt: bbt_app::BbtAppState,
+    /// Standalone `.bib` live-sync session and bidirectional auto-export poll (`backend/live_bib_app.rs`).
+    live_bib: live_bib_app::LiveBibAppState,
     /// Syncing with the Zotero desktop app's library on this computer (`backend/zotero_local_sync.rs`).
     #[cfg(not(target_arch = "wasm32"))]
     zotero_local: zotero_local_sync::LocalSyncUi,
@@ -1068,6 +1071,7 @@ impl AppState {
             #[cfg(not(target_arch = "wasm32"))]
             plugin_lifecycle_subs: Vec::new(),
             bbt: Default::default(),
+            live_bib: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             zotero_local: Default::default(),
             zotero_sync: sync_account::ZoteroSyncAccountState::load(is_demo),
@@ -3284,6 +3288,8 @@ impl AppState {
             Ok(_) => {
                 self.reindex_item(key);
                 self.services.acknowledge_db_self_write();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.live_bib.mark_dirty();
                 self.reload_items_sync();
                 self.load_selected_detail_sync();
                 cx.notify();
@@ -5255,8 +5261,15 @@ impl AppState {
             should_notify = true;
         }
 
+        // 1b3. Standalone `.bib` live two-way sync and bidirectional linked `.bib` auto-exports
+        // (throttled to ~1 s; zero work when neither is active).
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.poll_live_bib_if_due(cx) {
+            should_notify = true;
+        }
+
         // 2. Check outside-DB-change file watcher.
-        if self.services.external_db_changed() {
+        if !self.is_standalone_bib() && self.services.external_db_changed() {
             #[cfg(not(target_arch = "wasm32"))]
             self.queue_missing_file_index(cx);
             self.reload_all_sync();
@@ -5772,6 +5785,22 @@ impl AppState {
             MenuAction::OpenImportDialog => {
                 self.open_dialog = Some(ActiveDialog::ImportFile);
                 cx.notify();
+            }
+            MenuAction::OpenBibFile => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.live_bib.pending_open_bib_picker = true;
+                    cx.notify();
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.toast(
+                        "Open .bib file",
+                        Some("Standalone .bib mode requires the desktop app.".to_owned()),
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
             }
             MenuAction::OpenExportDialog => {
                 self.export_collection_key = None;
