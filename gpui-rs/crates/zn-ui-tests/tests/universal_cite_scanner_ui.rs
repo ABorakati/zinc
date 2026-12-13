@@ -13,14 +13,17 @@ use gpui::{
     AppContext as _, ClipboardItem, Entity, IntoElement, Modifiers, TestAppContext,
     VisualTestContext, point, px, size,
 };
+use serde_json::json;
+use zn_services::{DEFAULT_SETTLE_MS, PendingIntegrationDialog, default_live_cited_output_path};
+use zn_sync::websync::zip::{ZipWriteEntry, is_zip, read_zip, write_zip_with_dos_time};
 use zn_ui_chrome::{
     EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EDGE_CITE_SIDEBAR_W, EdgeCiteHandleView,
     EdgeCiteSidebarView, IntegrationDialogView, OverlayHostView,
 };
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{
-    ActiveDialog, AppState, MenuAction, UNIVERSAL_CITE_DIALOG_KIND, UniversalCiteFormat,
-    default_scanned_output_path,
+    ActiveDialog, AppState, DocWatchMode, ItemSummary, MenuAction, ScanDocumentKind,
+    UNIVERSAL_CITE_DIALOG_KIND, UniversalCiteFormat, default_scanned_output_path,
 };
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::bind_text_input_keys;
@@ -251,9 +254,7 @@ fn universal_picker_opens_without_lifting_main_window_and_cycles_all_five_format
 }
 
 #[gpui::test]
-fn universal_picker_copies_plain_and_rich_html_flashes_and_auto_dismisses(
-    cx: &mut TestAppContext,
-) {
+fn universal_picker_copies_plain_and_rich_html_flashes_and_auto_dismisses(cx: &mut TestAppContext) {
     let (state, _fixture, _env) = open_seeded_state(cx, "universal-picker-rich-copy");
     let rich_writes: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let rich_writes_cb = Arc::clone(&rich_writes);
@@ -593,7 +594,10 @@ fn settings_cite_view_renders_and_searches_universal_citation_picker_controls(
     vcx.read(|cx| {
         let s = state.read(cx);
         assert!(!s.universal_picker_hotkey_enabled);
-        assert_eq!(s.universal_picker_default_format, UniversalCiteFormat::Pandoc);
+        assert_eq!(
+            s.universal_picker_default_format,
+            UniversalCiteFormat::Pandoc
+        );
         assert_eq!(s.universal_picker_latex_command, "\\parencite");
     });
 
@@ -880,4 +884,1086 @@ fn edge_cite_handle_expands_sidebar_copies_and_respects_pin(cx: &mut TestAppCont
     let reopened_disabled = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
         .expect("reopen temp library");
     assert!(!reopened_disabled.universal_picker_edge_tab_enabled);
+}
+
+const VALID_DOS_DATE_1980: u16 = 0x0021;
+
+fn build_test_odt_bytes(content_xml: &str, styles_xml: &str, manifest_xml: &str) -> Vec<u8> {
+    write_zip_with_dos_time(
+        &[
+            ZipWriteEntry {
+                name: "mimetype",
+                data: b"application/vnd.oasis.opendocument.text",
+                deflate: false,
+            },
+            ZipWriteEntry {
+                name: "META-INF/manifest.xml",
+                data: manifest_xml.as_bytes(),
+                deflate: false,
+            },
+            ZipWriteEntry {
+                name: "styles.xml",
+                data: styles_xml.as_bytes(),
+                deflate: false,
+            },
+            ZipWriteEntry {
+                name: "content.xml",
+                data: content_xml.as_bytes(),
+                deflate: false,
+            },
+        ],
+        0,
+        VALID_DOS_DATE_1980,
+        true,
+    )
+    .expect("build spec-valid .odt ZIP archive")
+}
+
+fn build_test_docx_bytes(
+    document_xml: &str,
+    styles_xml: &str,
+    comments_xml: &str,
+    content_types_xml: &str,
+    rels_xml: &str,
+) -> Vec<u8> {
+    write_zip_with_dos_time(
+        &[
+            ZipWriteEntry {
+                name: "[Content_Types].xml",
+                data: content_types_xml.as_bytes(),
+                deflate: false,
+            },
+            ZipWriteEntry {
+                name: "_rels/.rels",
+                data: rels_xml.as_bytes(),
+                deflate: false,
+            },
+            ZipWriteEntry {
+                name: "word/styles.xml",
+                data: styles_xml.as_bytes(),
+                deflate: false,
+            },
+            ZipWriteEntry {
+                name: "word/comments.xml",
+                data: comments_xml.as_bytes(),
+                deflate: false,
+            },
+            ZipWriteEntry {
+                name: "word/document.xml",
+                data: document_xml.as_bytes(),
+                deflate: false,
+            },
+        ],
+        0,
+        VALID_DOS_DATE_1980,
+        true,
+    )
+    .expect("build spec-valid .docx ZIP archive")
+}
+
+fn read_zip_entry_utf8(bytes: &[u8], entry_name: &str) -> String {
+    let entries = read_zip(bytes).expect("read ZIP archive entries");
+    let found = entries
+        .into_iter()
+        .find(|entry| entry.name == entry_name)
+        .unwrap_or_else(|| panic!("expected ZIP entry `{entry_name}`"));
+    String::from_utf8(found.data)
+        .unwrap_or_else(|err| panic!("ZIP entry `{entry_name}` must be valid UTF-8: {err}"))
+}
+
+fn assert_odt_mimetype_first_uncompressed(bytes: &[u8]) {
+    assert!(is_zip(bytes), "expected valid ZIP signature");
+    assert!(
+        bytes.len() >= 38,
+        "ODT archive too short for local file header: {} bytes",
+        bytes.len()
+    );
+    let compression_method = u16::from_le_bytes([bytes[8], bytes[9]]);
+    assert_eq!(
+        compression_method, 0,
+        "ODF spec requires first entry `mimetype` to be stored uncompressed (method 0)"
+    );
+    let name_len = u16::from_le_bytes([bytes[26], bytes[27]]) as usize;
+    assert_eq!(name_len, "mimetype".len());
+    assert_eq!(&bytes[30..30 + name_len], b"mimetype");
+
+    let entries = read_zip(bytes).expect("parse exported .odt ZIP");
+    assert_eq!(entries.first().map(|e| e.name.as_str()), Some("mimetype"));
+    assert_eq!(
+        entries[0].data.as_slice(),
+        b"application/vnd.oasis.opendocument.text"
+    );
+}
+
+#[gpui::test]
+fn edge_sidebar_and_picker_refresh_rich_html_for_browser_and_google_docs(cx: &mut TestAppContext) {
+    let (state, _fixture, _env) = open_seeded_state(cx, "edge-browser-gdocs-refresh");
+    let mock_clipboard: Arc<Mutex<(Option<String>, Option<String>)>> =
+        Arc::new(Mutex::new((None, None)));
+    let writer_clip = Arc::clone(&mock_clipboard);
+    let reader_clip = Arc::clone(&mock_clipboard);
+
+    state.update(cx, |s, cx| {
+        s.set_rich_clipboard_writer(Arc::new(move |plain, html| {
+            *writer_clip.lock().unwrap() = (Some(plain.to_owned()), Some(html.to_owned()));
+            true
+        }));
+        s.set_rich_clipboard_reader(Arc::new(move || reader_clip.lock().unwrap().clone()));
+        s.set_universal_picker_pinned(true, cx);
+        s.set_edge_cite_sidebar_open(true, cx);
+    });
+    cx.run_until_parked();
+
+    {
+        let st = state.clone();
+        let (sidebar, vcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st, cx));
+        draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+
+        // Switch to Formatted (rich HTML + plain text) mode.
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-format-pill-0",
+            EDGE_CITE_SIDEBAR_W,
+            720.,
+        );
+        assert_eq!(
+            vcx.read(|cx| sidebar.read(cx).format_for_test()),
+            UniversalCiteFormat::Formatted
+        );
+
+        // Copy citation 1 (`smith2026enhanced`).
+        let sidebar_ref = sidebar.clone();
+        vcx.update(|window, cx| {
+            let fh = sidebar_ref.read(cx).input_focus_handle(cx);
+            window.focus(&fh, cx);
+            sidebar_ref.update(cx, |v, cx| {
+                v.set_search_query_for_test("smith2026enhanced", window, cx);
+            });
+        });
+        draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-copy-btn",
+            EDGE_CITE_SIDEBAR_W,
+            720.,
+        );
+        let (p1, h1) = mock_clipboard.lock().unwrap().clone();
+        let plain_1 = p1.expect("first copy plain text");
+        let html_1 = h1.expect("first copy rich HTML");
+        assert!(
+            plain_1.contains("Smith") && plain_1.contains("2026"),
+            "unexpected first plain citation: {plain_1}"
+        );
+        assert!(
+            !plain_1.contains("#zn-cite:"),
+            "plain text must not leak anchor metadata: {plain_1}"
+        );
+        assert!(
+            html_1.contains(r##"<a href="#zn-cite:v1:"##) && html_1.contains("smith2026enhanced"),
+            "expected #zn-cite:v1 anchor in first HTML copy: {html_1}"
+        );
+
+        // Copy citation 2 (`patel2026foundation`).
+        vcx.update(|window, cx| {
+            let fh = sidebar_ref.read(cx).input_focus_handle(cx);
+            window.focus(&fh, cx);
+            sidebar_ref.update(cx, |v, cx| {
+                v.set_search_query_for_test("patel2026foundation", window, cx);
+            });
+        });
+        draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-copy-btn",
+            EDGE_CITE_SIDEBAR_W,
+            720.,
+        );
+        let (p2, h2) = mock_clipboard.lock().unwrap().clone();
+        let plain_2 = p2.expect("second copy plain text");
+        let html_2 = h2.expect("second copy rich HTML");
+        assert!(
+            plain_2.contains("Patel") && plain_2.contains("2026"),
+            "unexpected second plain citation: {plain_2}"
+        );
+        assert!(
+            !plain_2.contains("#zn-cite:"),
+            "plain text must not leak anchor metadata: {plain_2}"
+        );
+        assert!(
+            html_2.contains(r##"<a href="#zn-cite:v1:"##) && html_2.contains("patel2026foundation"),
+            "expected #zn-cite:v1 anchor in second HTML copy: {html_2}"
+        );
+
+        // Simulate a Google Docs HTML document where Google Docs prepended a full document URL
+        // before `#zn-cite:v1:...` AND the user reordered citation 2 (Patel) before citation 1 (Smith).
+        let gdocs_cite_2 = html_2.replace(
+            r##"href="#zn-cite:v1:"##,
+            r#"href="https://docs.google.com/document/d/demo123/edit#zn-cite:v1:"#,
+        );
+        let gdocs_cite_1 = html_1.replace(
+            r##"href="#zn-cite:v1:"##,
+            r#"href="https://docs.google.com/document/d/demo123/edit#zn-cite:v1:"#,
+        );
+        assert!(
+            gdocs_cite_2.contains("https://docs.google.com/document/d/demo123/edit#zn-cite:v1:")
+        );
+        assert!(
+            gdocs_cite_1.contains("https://docs.google.com/document/d/demo123/edit#zn-cite:v1:")
+        );
+
+        let gdocs_html = format!(
+            "<p><b>Radiology calibration:</b> multi-centre accuracy {gdocs_cite_2}.</p>\n\
+             <p><b>Surgical pathway:</b> enhanced recovery {gdocs_cite_1}.</p>"
+        );
+        let gdocs_plain = format!(
+            "Radiology calibration: multi-centre accuracy {plain_2}.\n\n\
+             Surgical pathway: enhanced recovery {plain_1}."
+        );
+        *mock_clipboard.lock().unwrap() = (Some(gdocs_plain), Some(gdocs_html));
+
+        // Switch style to Vancouver (numeric citation-sequence: `(1)`, `(2)`) and click Refresh.
+        state.update(vcx, |s, cx| {
+            s.cite_style = "vancouver".into();
+            cx.notify();
+        });
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-refresh-clipboard-btn",
+            EDGE_CITE_SIDEBAR_W,
+            720.,
+        );
+        vcx.run_until_parked();
+
+        let (refreshed_plain, refreshed_html) = mock_clipboard.lock().unwrap().clone();
+        let refreshed_plain = refreshed_plain.expect("refreshed Vancouver plain clipboard");
+        let refreshed_html = refreshed_html.expect("refreshed Vancouver HTML clipboard");
+
+        // Vancouver numbers `(1)` before `(2)` matching NEW order (Patel first, Smith second),
+        // preserves `#zn-cite:v1:` anchors, and emits the `data-zn-bib="1"` bibliography.
+        let html_1_pos = refreshed_html
+            .find("(1)")
+            .unwrap_or_else(|| panic!("expected Vancouver (1) in HTML: {refreshed_html}"));
+        let html_2_pos = refreshed_html
+            .find("(2)")
+            .unwrap_or_else(|| panic!("expected Vancouver (2) in HTML: {refreshed_html}"));
+        assert!(
+            html_1_pos < html_2_pos,
+            "expected (1) before (2) in HTML: {refreshed_html}"
+        );
+        let patel_anchor = refreshed_html
+            .find("#zn-cite:v1:patel2026foundation")
+            .unwrap_or_else(|| panic!("missing Patel anchor in HTML: {refreshed_html}"));
+        let smith_anchor = refreshed_html
+            .find("#zn-cite:v1:smith2026enhanced")
+            .unwrap_or_else(|| panic!("missing Smith anchor in HTML: {refreshed_html}"));
+        assert!(
+            patel_anchor < smith_anchor,
+            "expected Patel anchor before Smith anchor after reorder: {refreshed_html}"
+        );
+        assert!(
+            refreshed_html.contains(r#"data-zn-bib="1""#),
+            "expected data-zn-bib wrapper in refreshed HTML: {refreshed_html}"
+        );
+        let html_bib_pos = refreshed_html
+            .find(r#"data-zn-bib="1""#)
+            .expect("data-zn-bib position");
+        let html_bib = &refreshed_html[html_bib_pos..];
+        let bib_patel = html_bib
+            .find("Diagnostic accuracy of foundation models")
+            .unwrap_or_else(|| panic!("missing Patel entry in Vancouver HTML bib: {html_bib}"));
+        let bib_smith = html_bib
+            .find("Enhanced recovery after surgery")
+            .unwrap_or_else(|| panic!("missing Smith entry in Vancouver HTML bib: {html_bib}"));
+        assert!(
+            bib_patel < bib_smith,
+            "expected Patel before Smith in Vancouver HTML bibliography: {html_bib}"
+        );
+
+        // Plain text matches Vancouver `(1)`, `(2)`, references list, and contains zero raw HTML.
+        let plain_1_pos = refreshed_plain
+            .find("(1)")
+            .unwrap_or_else(|| panic!("expected (1) in plain text: {refreshed_plain}"));
+        let plain_2_pos = refreshed_plain
+            .find("(2)")
+            .unwrap_or_else(|| panic!("expected (2) in plain text: {refreshed_plain}"));
+        assert!(plain_1_pos < plain_2_pos, "plain: {refreshed_plain}");
+        assert!(
+            refreshed_plain.contains("--- References ---"),
+            "expected plain bibliography header: {refreshed_plain}"
+        );
+        assert!(
+            !refreshed_plain.contains("<a")
+                && !refreshed_plain.contains("<div")
+                && !refreshed_plain.contains("<p>"),
+            "plain text must contain zero raw HTML tags: {refreshed_plain}"
+        );
+        let gpui_clip = vcx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .expect("GPUI plain clipboard after async refresh");
+        assert_eq!(gpui_clip, refreshed_plain);
+    }
+
+    // Also open IntegrationDialogView in Universal mode, verify `cite-picker-refresh-clipboard-btn`
+    // renders, switch style to IEEE (`[1]`, `[2]`), and click it to restyle in-place without
+    // duplicating the bibliography.
+    {
+        let st = state.clone();
+        let (picker, vcx) =
+            cx.add_window_view(move |_, cx| IntegrationDialogView::new(st, true, cx));
+        state.update(vcx, |s, cx| {
+            s.cite_style = "ieee".into();
+            s.open_universal_cite_picker(cx);
+        });
+        draw_view(vcx, &picker, 640., 560.);
+
+        assert!(
+            vcx.debug_bounds("cite-picker-refresh-clipboard-btn")
+                .is_some(),
+            "expected cite-picker-refresh-clipboard-btn to render in universal picker"
+        );
+        click_selector(
+            vcx,
+            &picker,
+            "cite-picker-refresh-clipboard-btn",
+            640.,
+            560.,
+        );
+        vcx.run_until_parked();
+
+        let (ieee_plain, ieee_html) = mock_clipboard.lock().unwrap().clone();
+        let ieee_plain = ieee_plain.expect("IEEE plain clipboard after universal picker refresh");
+        let ieee_html = ieee_html.expect("IEEE HTML clipboard after universal picker refresh");
+        let p1 = ieee_plain
+            .find("[1]")
+            .unwrap_or_else(|| panic!("expected IEEE [1] in plain text: {ieee_plain}"));
+        let p2 = ieee_plain
+            .find("[2]")
+            .unwrap_or_else(|| panic!("expected IEEE [2] in plain text: {ieee_plain}"));
+        assert!(p1 < p2, "expected [1] before [2]: {ieee_plain}");
+        assert!(
+            ieee_plain.contains("--- References ---")
+                && !ieee_plain.contains("<a")
+                && !ieee_plain.contains("<div"),
+            "unexpected IEEE plain text: {ieee_plain}"
+        );
+        assert_eq!(
+            ieee_html.matches(r#"data-zn-bib="1""#).count(),
+            1,
+            "refreshing again must replace bibliography without duplicating it: {ieee_html}"
+        );
+        assert!(
+            ieee_html.contains("#zn-cite:v1:patel2026foundation")
+                && ieee_html.contains("#zn-cite:v1:smith2026enhanced"),
+            "expected preserved #zn-cite:v1 anchors after IEEE refresh: {ieee_html}"
+        );
+    }
+}
+
+#[gpui::test]
+fn notepad_plain_text_citation_copy_and_clipboard_refresh(cx: &mut TestAppContext) {
+    let (state, _fixture, _env) = open_seeded_state(cx, "notepad-plain-refresh");
+    let mock_clipboard: Arc<Mutex<(Option<String>, Option<String>)>> =
+        Arc::new(Mutex::new((None, None)));
+    let writer_clip = Arc::clone(&mock_clipboard);
+    let reader_clip = Arc::clone(&mock_clipboard);
+
+    state.update(cx, |s, cx| {
+        s.set_rich_clipboard_writer(Arc::new(move |plain, html| {
+            *writer_clip.lock().unwrap() = (Some(plain.to_owned()), Some(html.to_owned()));
+            true
+        }));
+        s.set_rich_clipboard_reader(Arc::new(move || reader_clip.lock().unwrap().clone()));
+        s.set_universal_picker_pinned(true, cx);
+        s.set_edge_cite_sidebar_open(true, cx);
+    });
+    cx.run_until_parked();
+
+    let st = state.clone();
+    let (sidebar, vcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st, cx));
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+
+    // 1. Copy Pandoc marker (`[@smith2026enhanced]`) via EdgeCiteSidebarView.
+    click_selector(
+        vcx,
+        &sidebar,
+        "edge-cite-format-pill-3",
+        EDGE_CITE_SIDEBAR_W,
+        720.,
+    );
+    assert_eq!(
+        vcx.read(|cx| sidebar.read(cx).format_for_test()),
+        UniversalCiteFormat::Pandoc
+    );
+    let sidebar_ref = sidebar.clone();
+    vcx.update(|window, cx| {
+        let fh = sidebar_ref.read(cx).input_focus_handle(cx);
+        window.focus(&fh, cx);
+        sidebar_ref.update(cx, |v, cx| {
+            v.set_search_query_for_test("smith2026enhanced", window, cx);
+        });
+    });
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+    click_selector(
+        vcx,
+        &sidebar,
+        "edge-cite-copy-btn",
+        EDGE_CITE_SIDEBAR_W,
+        720.,
+    );
+    let pandoc_smith = vcx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("copied Pandoc marker");
+    assert_eq!(pandoc_smith, "[@smith2026enhanced]");
+
+    // 2. Copy Scannable marker (`{Author, Year #patel2026foundation}`) via EdgeCiteSidebarView.
+    click_selector(
+        vcx,
+        &sidebar,
+        "edge-cite-format-pill-4",
+        EDGE_CITE_SIDEBAR_W,
+        720.,
+    );
+    assert_eq!(
+        vcx.read(|cx| sidebar.read(cx).format_for_test()),
+        UniversalCiteFormat::Scannable
+    );
+    vcx.update(|window, cx| {
+        let fh = sidebar_ref.read(cx).input_focus_handle(cx);
+        window.focus(&fh, cx);
+        sidebar_ref.update(cx, |v, cx| {
+            v.set_search_query_for_test("patel2026foundation", window, cx);
+        });
+    });
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+    click_selector(
+        vcx,
+        &sidebar,
+        "edge-cite-copy-btn",
+        EDGE_CITE_SIDEBAR_W,
+        720.,
+    );
+    let scannable_patel = vcx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("copied Scannable marker");
+    assert!(
+        scannable_patel.starts_with('{')
+            && scannable_patel.ends_with('}')
+            && scannable_patel.contains("#patel2026foundation"),
+        "unexpected Scannable citation: {scannable_patel}"
+    );
+
+    // 3. Reorder the two citations inside a plain-text Notepad draft (Patel before Smith)
+    //    and store `(Some(notepad_plain), None)` on the clipboard (zero HTML format).
+    let notepad_plain = format!(
+        "Draft clinical notes in Notepad.\n\n\
+         First paragraph cites radiology calibration {scannable_patel}.\n\
+         Second paragraph cites surgical pathways {pandoc_smith}."
+    );
+    *mock_clipboard.lock().unwrap() = (Some(notepad_plain.clone()), None);
+    vcx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(notepad_plain)));
+
+    state.update(vcx, |s, cx| {
+        s.cite_style = "vancouver".into();
+        cx.notify();
+    });
+    click_selector(
+        vcx,
+        &sidebar,
+        "edge-cite-refresh-clipboard-btn",
+        EDGE_CITE_SIDEBAR_W,
+        720.,
+    );
+    vcx.run_until_parked();
+
+    let output_plain = vcx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("refreshed Notepad plain clipboard");
+    assert!(
+        !output_plain.contains("[@smith2026enhanced]")
+            && !output_plain.contains("#patel2026foundation"),
+        "raw markers should be replaced: {output_plain}"
+    );
+    let pos_1 = output_plain
+        .find("(1)")
+        .unwrap_or_else(|| panic!("expected Vancouver (1) in plain output: {output_plain}"));
+    let pos_2 = output_plain
+        .find("(2)")
+        .unwrap_or_else(|| panic!("expected Vancouver (2) in plain output: {output_plain}"));
+    assert!(
+        pos_1 < pos_2,
+        "expected (1) before (2) in document order: {output_plain}"
+    );
+    let bib_idx = output_plain
+        .find("--- References ---")
+        .unwrap_or_else(|| panic!("expected plain bibliography separator: {output_plain}"));
+    let bib_part = &output_plain[bib_idx..];
+    let patel_bib = bib_part
+        .find("Diagnostic accuracy of foundation models")
+        .unwrap_or_else(|| panic!("expected Patel in plain bibliography: {bib_part}"));
+    let smith_bib = bib_part
+        .find("Enhanced recovery after surgery")
+        .unwrap_or_else(|| panic!("expected Smith in plain bibliography: {bib_part}"));
+    assert!(
+        patel_bib < smith_bib,
+        "expected reordered bibliography (Patel before Smith): {bib_part}"
+    );
+    assert!(
+        !output_plain.contains("<a") && !output_plain.contains("<div"),
+        "Notepad plain output must contain zero HTML tags: {output_plain}"
+    );
+}
+
+#[gpui::test]
+fn libreoffice_odt_document_scanner_modal_and_watch_on_save(cx: &mut TestAppContext) {
+    let (state, fixture, _env) = open_seeded_state(cx, "odt-scanner-watch");
+    let input_path = fixture.dir.join("libreoffice_draft.odt");
+
+    let manifest_xml = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">"#,
+        r#"<manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/>"#,
+        r#"<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>"#,
+        r#"<manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>"#,
+        r#"</manifest:manifest>"#,
+    );
+    let styles_xml = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<!-- ZINC_ODT_STYLES_SENTINEL -->"#,
+        r#"<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"/>"#,
+    );
+    let content_xml = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0">"#,
+        r#"<office:automatic-styles/>"#,
+        r#"<office:body><office:text>"#,
+        r#"<text:tracked-changes><text:changed-region><text:deletion><text:p>Deleted draft citation [@patel2026foundation].</text:p></text:deletion></text:changed-region></text:tracked-changes>"#,
+        r#"<text:p>Perioperative pathways shorten stay [@smith2026enhanced].</text:p>"#,
+        r#"</office:text></office:body></office:document-content>"#,
+    );
+    let initial_odt = build_test_odt_bytes(content_xml, styles_xml, manifest_xml);
+    fs::write(&input_path, &initial_odt).expect("write source .odt");
+
+    let st = state.clone();
+    let (overlay, vcx) = cx.add_window_view(move |_, cx| OverlayHostView::new(st, cx));
+
+    // Open DocumentScannerDialog via ActiveDialog::DocumentScanner.
+    state.update(vcx, |s, cx| s.open_document_scanner(cx));
+    draw_view(vcx, &overlay, 1024., 820.);
+    assert!(vcx.read(|cx| matches!(
+        state.read(cx).open_dialog,
+        Some(ActiveDialog::DocumentScanner)
+    )));
+
+    let path_str = input_path.to_string_lossy().into_owned();
+    vcx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(path_str.clone())));
+    vcx.simulate_keystrokes("ctrl-v");
+    draw_view(vcx, &overlay, 1024., 820.);
+
+    // Preview detects ODT + 1 matched cluster (tracked deletion ignored).
+    click_selector(vcx, &overlay, "doc-scan-preview", 1024., 820.);
+    assert!(vcx.debug_bounds("doc-scan-summary").is_some());
+    assert!(vcx.debug_bounds("doc-scan-row-0").is_some());
+    assert!(
+        vcx.debug_bounds("doc-scan-row-1").is_none(),
+        "tracked-changes deletion must not appear as a scanned cluster"
+    );
+    let preview = vcx.read(|cx| {
+        state
+            .read(cx)
+            .preview_document_file(&input_path)
+            .expect("preview .odt file")
+    });
+    assert_eq!(preview.kind, ScanDocumentKind::Odt);
+    assert_eq!(preview.total_clusters, 1);
+    assert_eq!(preview.matched_clusters, 1);
+    assert!(preview.unmatched_markers.is_empty());
+
+    // Export formatted `.odt` copy and verify ZIP structure, preserved parts, and bookmarks.
+    click_selector(vcx, &overlay, "doc-scan-export", 1024., 820.);
+    let expected_out = default_scanned_output_path(&input_path);
+    assert!(
+        expected_out.is_file(),
+        "expected exported .odt at {}",
+        expected_out.display()
+    );
+    assert_eq!(
+        fs::read(&input_path).expect("read original .odt"),
+        initial_odt,
+        "export must never overwrite the source .odt"
+    );
+
+    let exported_bytes = fs::read(&expected_out).expect("read exported .odt");
+    assert_odt_mimetype_first_uncompressed(&exported_bytes);
+    assert_eq!(
+        read_zip_entry_utf8(&exported_bytes, "styles.xml"),
+        styles_xml,
+        "styles.xml must survive byte-for-byte"
+    );
+    assert_eq!(
+        read_zip_entry_utf8(&exported_bytes, "META-INF/manifest.xml"),
+        manifest_xml
+    );
+    let exported_content = read_zip_entry_utf8(&exported_bytes, "content.xml");
+    assert!(
+        exported_content.contains("<text:tracked-changes>")
+            && exported_content.contains("[@patel2026foundation]"),
+        "tracked deletion block must remain untouched: {exported_content}"
+    );
+    assert!(
+        !exported_content.contains("Diagnostic accuracy of foundation models"),
+        "deleted citation must not enter bibliography: {exported_content}"
+    );
+    assert!(
+        exported_content
+            .contains(r#"text:bookmark-start text:name="zn-cite:1:v1:smith2026enhanced"#),
+        "expected zn-cite bookmark wrapping formatted citation: {exported_content}"
+    );
+    assert!(
+        exported_content.contains("Smith") && exported_content.contains("2026"),
+        "expected formatted Smith citation: {exported_content}"
+    );
+    assert!(
+        exported_content.contains(r#"<text:section text:name="zn-bibliography">"#)
+            && exported_content.contains("Enhanced recovery after surgery"),
+        "expected formatted ODT bibliography section: {exported_content}"
+    );
+
+    // Reopen scanner modal and enable Watch on Save via `doc-scan-watch-btn`.
+    state.update(vcx, |s, cx| s.open_document_scanner(cx));
+    draw_view(vcx, &overlay, 1024., 820.);
+    vcx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(path_str)));
+    vcx.simulate_keystrokes("ctrl-v");
+    draw_view(vcx, &overlay, 1024., 820.);
+    click_selector(vcx, &overlay, "doc-scan-watch-btn", 1024., 820.);
+
+    vcx.read(|cx| {
+        let entries = state.read(cx).doc_watch.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source_path, input_path);
+        assert_eq!(entries[0].mode, DocWatchMode::LiveCitedCopy);
+    });
+
+    // Complete initial immediate scan triggered by Watch on Save.
+    let initial_synced = state.update(vcx, |s, cx| s.poll_watched_documents_at(1_000, cx));
+    assert!(initial_synced, "initial watch scan should sync immediately");
+
+    // Modify source `.odt` on disk to add a second citation (`[@sobo2025gpu]`).
+    let updated_content_xml = content_xml.replace(
+        "</office:text>",
+        "<text:p>Retained GPU layout pacing [@sobo2025gpu].</text:p></office:text>",
+    );
+    let updated_odt = build_test_odt_bytes(&updated_content_xml, styles_xml, manifest_xml);
+    fs::write(&input_path, &updated_odt).expect("write updated .odt");
+
+    // Poll twice across `DEFAULT_SETTLE_MS`: first observes change, second performs live sync.
+    let first_poll = state.update(vcx, |s, cx| s.poll_watched_documents_at(2_000, cx));
+    assert!(!first_poll, "first poll must debounce within settle window");
+    let second_poll = state.update(vcx, |s, cx| {
+        s.poll_watched_documents_at(2_000 + DEFAULT_SETTLE_MS + 50, cx)
+    });
+    assert!(second_poll, "second poll past settle window must sync");
+
+    let live_cited_path = default_live_cited_output_path(&input_path);
+    let live_bytes = fs::read(&live_cited_path).expect("read live cited .odt");
+    assert_odt_mimetype_first_uncompressed(&live_bytes);
+    let live_content = read_zip_entry_utf8(&live_bytes, "content.xml");
+    assert!(
+        live_content.contains("Enhanced recovery after surgery")
+            && live_content.contains("Sub-millisecond retained-mode GPU layout"),
+        "expected both citations in auto-updated live .odt: {live_content}"
+    );
+    assert!(
+        !live_content.contains("Diagnostic accuracy of foundation models"),
+        "tracked deletion must remain excluded after live update: {live_content}"
+    );
+    assert_eq!(
+        vcx.read(|cx| state.read(cx).doc_watch.entries()[0].last_scan_citations),
+        2
+    );
+}
+
+#[gpui::test]
+fn wordcraft_and_word_docx_scanner_watch_on_save_and_live_protocol(cx: &mut TestAppContext) {
+    let (state, fixture, _env) = open_seeded_state(cx, "docx-wordcraft-watch-live");
+    let input_path = fixture.dir.join("wordcraft_draft.docx");
+
+    let content_types_xml = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
+    let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+    let styles_xml = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<!-- ZINC_DOCX_STYLES_SENTINEL -->"#,
+        r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#,
+    );
+    let comments_xml = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<!-- ZINC_DOCX_COMMENTS_SENTINEL -->"#,
+        r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="1"><w:p><w:r><w:t>Reviewer note</w:t></w:r></w:p></w:comment></w:comments>"#,
+    );
+    let doc_xml = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        r#"<w:p><w:r><w:t>Split citation [@patel</w:t></w:r><w:proofErr w:type="spellStart"/><w:r><w:t>2026foundation]</w:t></w:r><w:proofErr w:type="spellEnd"/><w:del w:id="7"><w:r><w:delText>[@sobo2025gpu]</w:delText></w:r><w:r><w:t>[@sobo2025gpu]</w:t></w:r></w:del><w:r><w:t>.</w:t></w:r></w:p>"#,
+        r#"<w:sectPr/>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let initial_docx = build_test_docx_bytes(
+        doc_xml,
+        styles_xml,
+        comments_xml,
+        content_types_xml,
+        rels_xml,
+    );
+    fs::write(&input_path, &initial_docx).expect("write source .docx");
+
+    // 1. Preview & export `.docx` through DocumentScannerDialog.
+    {
+        let st = state.clone();
+        let (overlay, vcx) = cx.add_window_view(move |_, cx| OverlayHostView::new(st, cx));
+
+        state.update(vcx, |s, cx| s.open_document_scanner(cx));
+        draw_view(vcx, &overlay, 1024., 820.);
+
+        let path_str = input_path.to_string_lossy().into_owned();
+        vcx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(path_str)));
+        vcx.simulate_keystrokes("ctrl-v");
+        draw_view(vcx, &overlay, 1024., 820.);
+
+        click_selector(vcx, &overlay, "doc-scan-preview", 1024., 820.);
+        assert!(vcx.debug_bounds("doc-scan-summary").is_some());
+        assert!(vcx.debug_bounds("doc-scan-row-0").is_some());
+        assert!(
+            vcx.debug_bounds("doc-scan-row-1").is_none(),
+            "<w:del> Track Changes deletion must not appear as a scanned cluster"
+        );
+        let preview = vcx.read(|cx| {
+            state
+                .read(cx)
+                .preview_document_file(&input_path)
+                .expect("preview .docx file")
+        });
+        assert_eq!(preview.kind, ScanDocumentKind::Docx);
+        assert_eq!(preview.total_clusters, 1);
+        assert_eq!(preview.matched_clusters, 1);
+
+        click_selector(vcx, &overlay, "doc-scan-export", 1024., 820.);
+        let expected_out = default_scanned_output_path(&input_path);
+        assert!(
+            expected_out.is_file(),
+            "expected exported .docx at {}",
+            expected_out.display()
+        );
+        let exported_bytes = fs::read(&expected_out).expect("read exported .docx");
+        assert!(is_zip(&exported_bytes));
+        assert_eq!(
+            read_zip_entry_utf8(&exported_bytes, "word/styles.xml"),
+            styles_xml,
+            "word/styles.xml must survive byte-for-byte"
+        );
+        assert_eq!(
+            read_zip_entry_utf8(&exported_bytes, "word/comments.xml"),
+            comments_xml,
+            "word/comments.xml must survive byte-for-byte"
+        );
+        let exported_doc = read_zip_entry_utf8(&exported_bytes, "word/document.xml");
+        assert!(
+            exported_doc.contains(r#"<w:del w:id="7">"#) && exported_doc.contains("[@sobo2025gpu]"),
+            "<w:del> block must remain untouched: {exported_doc}"
+        );
+        assert!(
+            !exported_doc.contains("Sub-millisecond retained-mode GPU layout"),
+            "deleted citation must not enter bibliography: {exported_doc}"
+        );
+        assert!(
+            exported_doc.contains("<w:sdt>")
+                && exported_doc.contains(r#"<w:tag w:val="zn-cite:v1:patel2026foundation"#),
+            "expected native <w:sdt> Content Control with zn-cite tag: {exported_doc}"
+        );
+        let bib_pos = exported_doc
+            .find(r#"<w:tag w:val="zn-bibliography"/>"#)
+            .unwrap_or_else(|| panic!("expected zn-bibliography SDT: {exported_doc}"));
+        let sect_pos = exported_doc
+            .find("<w:sectPr/>")
+            .unwrap_or_else(|| panic!("expected preserved <w:sectPr/>: {exported_doc}"));
+        assert!(
+            bib_pos < sect_pos,
+            "bibliography must be inserted before <w:sectPr/>: {exported_doc}"
+        );
+        assert!(
+            exported_doc.contains("Diagnostic accuracy of foundation models"),
+            "expected Patel bibliography entry: {exported_doc}"
+        );
+
+        // 2. Watch-on-Save in InPlaceWhenUnlocked mode: defer while Word lock file exists,
+        //    then surgically update in-place after unlock without echo loops.
+        state.update(vcx, |s, cx| {
+            s.watch_document_on_save(
+                input_path.clone(),
+                "apa".into(),
+                DocWatchMode::InPlaceWhenUnlocked,
+                false,
+                cx,
+            );
+        });
+        let lock_path = fixture.dir.join("~$wordcraft_draft.docx");
+        fs::write(&lock_path, b"word-lock").expect("create Word lock file");
+
+        let updated_doc_xml = doc_xml.replace(
+            "<w:sectPr/>",
+            "<w:p><w:r><w:t>Second claim [@smith2026enhanced].</w:t></w:r></w:p><w:sectPr/>",
+        );
+        let updated_docx = build_test_docx_bytes(
+            &updated_doc_xml,
+            styles_xml,
+            comments_xml,
+            content_types_xml,
+            rels_xml,
+        );
+        fs::write(&input_path, &updated_docx).expect("write modified .docx while locked");
+
+        let poll_observe = state.update(vcx, |s, cx| s.poll_watched_documents_at(1_000, cx));
+        assert!(!poll_observe, "first poll should only start settle timer");
+        let poll_locked = state.update(vcx, |s, cx| {
+            s.poll_watched_documents_at(1_000 + DEFAULT_SETTLE_MS + 50, cx)
+        });
+        assert!(
+            !poll_locked,
+            "in-place watch must defer while Word lock file is present"
+        );
+        assert_eq!(
+            fs::read(&input_path).expect("read locked .docx"),
+            updated_docx,
+            "locked .docx must not be modified in place"
+        );
+
+        fs::remove_file(&lock_path).expect("remove Word lock file");
+        let poll_unlocked = state.update(vcx, |s, cx| {
+            s.poll_watched_documents_at(1_000 + DEFAULT_SETTLE_MS + 100, cx)
+        });
+        assert!(
+            poll_unlocked,
+            "in-place watch must update once Word lock file is removed"
+        );
+
+        let inplace_bytes = fs::read(&input_path).expect("read in-place updated .docx");
+        assert_eq!(
+            read_zip_entry_utf8(&inplace_bytes, "word/styles.xml"),
+            styles_xml
+        );
+        assert_eq!(
+            read_zip_entry_utf8(&inplace_bytes, "word/comments.xml"),
+            comments_xml
+        );
+        let inplace_doc = read_zip_entry_utf8(&inplace_bytes, "word/document.xml");
+        assert!(
+            inplace_doc.contains("Diagnostic accuracy of foundation models")
+                && inplace_doc.contains("Enhanced recovery after surgery"),
+            "expected both citations in in-place updated .docx: {inplace_doc}"
+        );
+        assert!(
+            inplace_doc.contains(r#"<w:del w:id="7">"#),
+            "expected preserved <w:del> after in-place update: {inplace_doc}"
+        );
+        let inplace_bib = inplace_doc
+            .find(r#"<w:tag w:val="zn-bibliography"/>"#)
+            .expect("zn-bibliography in-place");
+        let inplace_sect = inplace_doc.find("<w:sectPr/>").expect("sectPr in-place");
+        assert!(inplace_bib < inplace_sect);
+
+        // Verify self-write echo suppression: subsequent polls must be no-ops.
+        let echo_poll_1 = state.update(vcx, |s, cx| s.poll_watched_documents_at(5_000, cx));
+        let echo_poll_2 = state.update(vcx, |s, cx| {
+            s.poll_watched_documents_at(5_000 + DEFAULT_SETTLE_MS + 100, cx)
+        });
+        assert!(
+            !echo_poll_1 && !echo_poll_2,
+            "self-write must not echo-loop"
+        );
+        assert_eq!(
+            fs::read(&input_path).expect("re-read .docx after echo polls"),
+            inplace_bytes
+        );
+    }
+
+    // 3. Test IntegrationDialogView in WordCraft / LibreOffice live socket mode
+    //    (Port 23116 `"citation"` dialog carrying `processorName: "LibreOffice / WordCraft"`).
+    {
+        let st = state.clone();
+        let (picker, vcx) =
+            cx.add_window_view(move |_, cx| IntegrationDialogView::new(st, true, cx));
+        state.update(vcx, |s, cx| {
+            s.open_dialog = Some(ActiveDialog::IntegrationDialog(PendingIntegrationDialog {
+                id: "dlg-wordcraft-live-1".into(),
+                secret: "sec-wordcraft-live-1".into(),
+                kind: "citation".into(),
+                payload: json!({
+                    "isNote": false,
+                    "unsorted": false,
+                    "style": "https://www.zotero.org/styles/apa",
+                    "processorName": "LibreOffice / WordCraft",
+                    "items": []
+                }),
+            }));
+            cx.notify();
+        });
+        draw_view(vcx, &picker, 560., 510.);
+
+        assert!(
+            vcx.debug_bounds("cite-picker-refresh-clipboard-btn")
+                .is_none(),
+            "live word-processor dialog must not render universal-only clipboard refresh button"
+        );
+        assert!(
+            vcx.debug_bounds("universal-format-pill-0").is_none(),
+            "live word-processor dialog must not render universal-only format pills"
+        );
+
+        vcx.simulate_input("patel2026foundation");
+        draw_view(vcx, &picker, 560., 510.);
+        click_selector(vcx, &picker, "integration-result-0", 560., 510.);
+        assert_eq!(vcx.read(|cx| picker.read(cx).cluster_len()), 1);
+
+        click_selector(vcx, &picker, "integration-citation-submit", 560., 510.);
+        assert!(
+            vcx.read(|cx| state.read(cx).open_dialog.is_none()),
+            "submitting WordCraft/LibreOffice citation dialog must answer and close cleanly"
+        );
+    }
+}
+
+#[gpui::test]
+fn pinned_edge_sidebar_rapid_sequential_citations_and_cache_coherence(cx: &mut TestAppContext) {
+    let (state, _fixture, _env) = open_seeded_state(cx, "edge-sidebar-rapid-cache");
+    state.update(cx, |s, cx| {
+        s.set_universal_picker_default_format(UniversalCiteFormat::Pandoc, cx);
+        s.set_universal_picker_pinned(true, cx);
+        s.set_edge_cite_sidebar_open(true, cx);
+    });
+    cx.run_until_parked();
+
+    let st = state.clone();
+    let (sidebar, vcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st, cx));
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+
+    let sidebar_ref = sidebar.clone();
+
+    // Query A -> copy via `edge-cite-copy-btn` -> sidebar stays open and `copied_flash` triggers.
+    vcx.update(|window, cx| {
+        let fh = sidebar_ref.read(cx).input_focus_handle(cx);
+        window.focus(&fh, cx);
+        sidebar_ref.update(cx, |v, cx| {
+            v.set_search_query_for_test("patel2026foundation", window, cx);
+        });
+    });
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+    click_selector(
+        vcx,
+        &sidebar,
+        "edge-cite-copy-btn",
+        EDGE_CITE_SIDEBAR_W,
+        720.,
+    );
+    assert!(
+        vcx.debug_bounds("edge-cite-copied-banner").is_some(),
+        "expected copied_flash confirmation banner after query A copy"
+    );
+    assert!(
+        vcx.read(|cx| state.read(cx).edge_cite_sidebar_open),
+        "pinned edge sidebar must stay open after query A copy"
+    );
+    let copied_a = vcx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied_a.as_deref(), Some("[@patel2026foundation]"));
+
+    // Advance past unpinned collapse delay (320 ms): pinned sidebar stays open.
+    vcx.executor().advance_clock(Duration::from_millis(400));
+    vcx.run_until_parked();
+    assert!(vcx.read(|cx| state.read(cx).edge_cite_sidebar_open));
+
+    // Query B -> copy via `edge-cite-copy-btn` -> second citation copied cleanly.
+    vcx.update(|window, cx| {
+        let fh = sidebar_ref.read(cx).input_focus_handle(cx);
+        window.focus(&fh, cx);
+        sidebar_ref.update(cx, |v, cx| {
+            v.set_search_query_for_test("smith2026enhanced", window, cx);
+        });
+    });
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+    click_selector(
+        vcx,
+        &sidebar,
+        "edge-cite-copy-btn",
+        EDGE_CITE_SIDEBAR_W,
+        720.,
+    );
+    assert!(
+        vcx.debug_bounds("edge-cite-copied-banner").is_some(),
+        "expected copied_flash confirmation banner after query B copy"
+    );
+    assert!(vcx.read(|cx| state.read(cx).edge_cite_sidebar_open));
+    let copied_b = vcx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied_b.as_deref(), Some("[@smith2026enhanced]"));
+
+    // Cache coherence: search for an item that does not exist yet -> 0 matches cached.
+    vcx.update(|window, cx| {
+        let fh = sidebar_ref.read(cx).input_focus_handle(cx);
+        window.focus(&fh, cx);
+        sidebar_ref.update(cx, |v, cx| {
+            v.set_search_query_for_test("quasar2026cache", window, cx);
+        });
+    });
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+    assert!(
+        vcx.debug_bounds("edge-cite-item-0").is_none(),
+        "no item should match `quasar2026cache` before library mutation"
+    );
+
+    // Mutate `AppState.items` + bump items revision and redraw: cached match list must invalidate
+    // immediately and surface the newly added item.
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "citationKey".to_owned(),
+        serde_json::Value::String("quasar2026cache".to_owned()),
+    );
+    state.update(vcx, |s, cx| {
+        s.items.push(ItemSummary {
+            key: "ITEMCACHE1".to_owned(),
+            item_type: "journalArticle".to_owned(),
+            title: "Quasar cache invalidation in pinned citation sidebars".to_owned(),
+            creators_summary: "Ada Lovelace".to_owned(),
+            year: Some(2026),
+            publication: Some("Journal of Interactive Systems".to_owned()),
+            date_added: "2026-12-13".to_owned(),
+            primary_attachment: None,
+            attachment_count: 0,
+            note_count: 0,
+            fields: Some(fields),
+            creators: None,
+            tags: None,
+        });
+        s.bump_items_revision();
+        cx.notify();
+    });
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+    assert!(
+        vcx.debug_bounds("edge-cite-item-0").is_some(),
+        "cached match list must immediately invalidate and show newly added item"
+    );
+
+    // Copying the newly surfaced item succeeds immediately with the new citation key.
+    click_selector(
+        vcx,
+        &sidebar,
+        "edge-cite-copy-btn",
+        EDGE_CITE_SIDEBAR_W,
+        720.,
+    );
+    let copied_c = vcx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied_c.as_deref(), Some("[@quasar2026cache]"));
 }
