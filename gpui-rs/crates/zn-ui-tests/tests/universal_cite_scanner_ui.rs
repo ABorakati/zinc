@@ -22,8 +22,8 @@ use zn_ui_chrome::{
 };
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{
-    ActiveDialog, AppState, DocWatchMode, ItemSummary, MenuAction, ScanDocumentKind,
-    UNIVERSAL_CITE_DIALOG_KIND, UniversalCiteFormat, default_scanned_output_path,
+    ActiveDialog, AppState, CiteEngine, CitePreviewSample, DocWatchMode, ItemSummary, MenuAction,
+    ScanDocumentKind, UNIVERSAL_CITE_DIALOG_KIND, UniversalCiteFormat, default_scanned_output_path,
 };
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::bind_text_input_keys;
@@ -1966,4 +1966,274 @@ fn pinned_edge_sidebar_rapid_sequential_citations_and_cache_coherence(cx: &mut T
     );
     let copied_c = vcx.read_from_clipboard().and_then(|c| c.text());
     assert_eq!(copied_c.as_deref(), Some("[@quasar2026cache]"));
+}
+
+#[gpui::test]
+fn standalone_cite_settings_panel_updates_engine_style_sample_and_prefs(cx: &mut TestAppContext) {
+    let (state, fixture, _env) = open_seeded_state(cx, "standalone-cite-settings");
+    state.update(cx, |s, cx| {
+        s.set_cite_engine(CiteEngine::Hayagriva, cx);
+        s.cite_style = "apa".to_owned();
+        s.set_cite_preview_sample(CitePreviewSample::Book, cx);
+        s.set_universal_picker_default_format(UniversalCiteFormat::Formatted, cx);
+        s.set_universal_picker_pinned(false, cx);
+        s.set_universal_picker_hotkey_enabled(true, cx);
+        s.set_universal_picker_edge_tab_enabled(true, cx);
+        s.set_edge_cite_sidebar_open(true, cx);
+        s.save_prefs_now();
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // 1. EdgeCiteSidebarView: toggle standalone settings, switch engine/style/sample/format/prefs,
+    //    and verify Escape closes Settings back to search without collapsing the sidebar.
+    {
+        let st = state.clone();
+        let (sidebar, vcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st, cx));
+        draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+        draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 1100.);
+
+        assert!(!vcx.read(|cx| sidebar.read(cx).settings_open_for_test()));
+        assert!(
+            vcx.debug_bounds("edge-cite-settings-btn").is_some(),
+            "expected settings gear button in edge sidebar header"
+        );
+
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-settings-btn",
+            EDGE_CITE_SIDEBAR_W,
+            1100.,
+        );
+        assert!(
+            vcx.read(|cx| sidebar.read(cx).settings_open_for_test()),
+            "clicking gear button must open inline citation settings"
+        );
+
+        for sel in [
+            "edge-cite-settings-back-btn",
+            "edge-cite-engine-rs",
+            "edge-cite-engine-js",
+            "edge-cite-engine-hayagriva",
+            "edge-cite-style-apa",
+            "edge-cite-style-vancouver",
+            "edge-cite-sample-article",
+            "edge-cite-sample-book",
+            "edge-cite-sample-webpage",
+            "edge-cite-sample-all",
+            "edge-cite-live-preview-card",
+            "edge-cite-fmt-formatted",
+            "edge-cite-fmt-pandoc",
+            "edge-cite-toggle-hotkey",
+            "edge-cite-toggle-pin",
+            "edge-cite-toggle-edge-tab",
+        ] {
+            assert!(
+                vcx.debug_bounds(sel).is_some(),
+                "expected standalone settings control `{sel}` to render"
+            );
+        }
+
+        // Switch engine: Hayagriva -> CiteprocRs
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-engine-rs",
+            EDGE_CITE_SIDEBAR_W,
+            1100.,
+        );
+        assert_eq!(
+            vcx.read(|cx| state.read(cx).cite_engine),
+            CiteEngine::CiteprocRs
+        );
+
+        // Switch citation style: apa -> vancouver
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-style-vancouver",
+            EDGE_CITE_SIDEBAR_W,
+            1100.,
+        );
+        assert_eq!(
+            vcx.read(|cx| state.read(cx).cite_style.clone()),
+            "vancouver"
+        );
+
+        // Switch preview sample: Book -> Webpage
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-sample-webpage",
+            EDGE_CITE_SIDEBAR_W,
+            1100.,
+        );
+        assert_eq!(
+            vcx.read(|cx| state.read(cx).cite_preview_sample),
+            CitePreviewSample::Webpage
+        );
+
+        // Switch default copy format -> Pandoc
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-fmt-pandoc",
+            EDGE_CITE_SIDEBAR_W,
+            1100.,
+        );
+        assert_eq!(
+            vcx.read(|cx| state.read(cx).universal_picker_default_format),
+            UniversalCiteFormat::Pandoc
+        );
+
+        // Toggle pin and global shortcut
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-toggle-pin",
+            EDGE_CITE_SIDEBAR_W,
+            1100.,
+        );
+        assert!(vcx.read(|cx| state.read(cx).universal_picker_pinned));
+
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-toggle-hotkey",
+            EDGE_CITE_SIDEBAR_W,
+            1100.,
+        );
+        assert!(!vcx.read(|cx| state.read(cx).universal_picker_hotkey_enabled));
+
+        // Pressing Escape while settings is open closes settings back to search without
+        // collapsing the sidebar itself.
+        vcx.simulate_keystrokes("escape");
+        draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 1100.);
+        assert!(
+            !vcx.read(|cx| sidebar.read(cx).settings_open_for_test()),
+            "Escape must close inline settings panel"
+        );
+        assert!(
+            vcx.read(|cx| state.read(cx).edge_cite_sidebar_open),
+            "Escape from inline settings must keep edge sidebar open"
+        );
+
+        // Reopen settings and verify Back button returns to search view cleanly.
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-settings-btn",
+            EDGE_CITE_SIDEBAR_W,
+            1100.,
+        );
+        assert!(vcx.read(|cx| sidebar.read(cx).settings_open_for_test()));
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-settings-back-btn",
+            EDGE_CITE_SIDEBAR_W,
+            1100.,
+        );
+        assert!(!vcx.read(|cx| sidebar.read(cx).settings_open_for_test()));
+
+        // Reopen settings and toggle always-on right-edge tab off.
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-settings-btn",
+            EDGE_CITE_SIDEBAR_W,
+            1100.,
+        );
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-toggle-edge-tab",
+            EDGE_CITE_SIDEBAR_W,
+            1100.,
+        );
+        assert!(!vcx.read(|cx| state.read(cx).universal_picker_edge_tab_enabled));
+    }
+
+    // Verify all updated preferences persisted to disk.
+    let reopened = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("reopen temp library");
+    assert_eq!(reopened.cite_engine, CiteEngine::CiteprocRs);
+    assert_eq!(reopened.cite_style, "vancouver");
+    assert_eq!(
+        reopened.universal_picker_default_format,
+        UniversalCiteFormat::Pandoc
+    );
+    assert!(reopened.universal_picker_pinned);
+    assert!(!reopened.universal_picker_hotkey_enabled);
+    assert!(!reopened.universal_picker_edge_tab_enabled);
+
+    // 2. IntegrationDialogView (Universal Cite mode): renders settings toggle, updates prefs,
+    //    and Escape closes inline settings before dismissing the picker dialog.
+    state.update(cx, |s, cx| {
+        s.set_universal_picker_pinned(false, cx);
+    });
+    cx.run_until_parked();
+
+    {
+        let st = state.clone();
+        let (picker, vcx) =
+            cx.add_window_view(move |_, cx| IntegrationDialogView::new(st, true, cx));
+        state.update(vcx, |s, cx| s.open_universal_cite_picker(cx));
+        draw_view(vcx, &picker, 580., 560.);
+
+        assert!(!vcx.read(|cx| picker.read(cx).settings_open_for_test()));
+        assert!(
+            vcx.debug_bounds("cite-picker-settings-btn").is_some(),
+            "expected settings gear button in universal picker header"
+        );
+
+        click_selector(vcx, &picker, "cite-picker-settings-btn", 580., 560.);
+        assert!(
+            vcx.read(|cx| picker.read(cx).settings_open_for_test()),
+            "clicking gear button must open inline settings in universal picker"
+        );
+        for sel in [
+            "cite-picker-settings-back-btn",
+            "cite-picker-engine-hayagriva",
+            "cite-picker-style-apa",
+            "cite-picker-sample-book",
+            "cite-picker-live-preview-card",
+        ] {
+            assert!(
+                vcx.debug_bounds(sel).is_some(),
+                "expected picker standalone settings control `{sel}` to render"
+            );
+        }
+
+        click_selector(vcx, &picker, "cite-picker-engine-hayagriva", 580., 560.);
+        click_selector(vcx, &picker, "cite-picker-style-apa", 580., 560.);
+        click_selector(vcx, &picker, "cite-picker-sample-book", 580., 560.);
+        vcx.read(|cx| {
+            let s = state.read(cx);
+            assert_eq!(s.cite_engine, CiteEngine::Hayagriva);
+            assert_eq!(s.cite_style, "apa");
+            assert_eq!(s.cite_preview_sample, CitePreviewSample::Book);
+        });
+
+        // First Escape closes inline settings back to the citation picker (dialog stays open).
+        vcx.simulate_keystrokes("escape");
+        draw_view(vcx, &picker, 580., 560.);
+        assert!(
+            !vcx.read(|cx| picker.read(cx).settings_open_for_test()),
+            "first Escape must close inline settings panel"
+        );
+        assert!(
+            vcx.read(|cx| state.read(cx).open_dialog.is_some()),
+            "first Escape must keep the universal citation picker open"
+        );
+
+        // Second Escape dismisses the unpinned universal citation picker dialog.
+        vcx.simulate_keystrokes("escape");
+        draw_view(vcx, &picker, 580., 560.);
+        assert!(
+            vcx.read(|cx| state.read(cx).open_dialog.is_none()),
+            "second Escape must close the universal citation picker dialog"
+        );
+    }
 }

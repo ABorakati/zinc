@@ -19,7 +19,8 @@ use zn_ui_theme::{
     ThemeTokens, WhenExt, ZnTextInput,
 };
 
-use super::{dialog_description, dialog_title, parse_mini_json, MiniJson};
+use super::edge_cite_sidebar::{cite_settings_tooltip, render_standalone_cite_settings};
+use super::{MiniJson, dialog_description, dialog_title, parse_mini_json};
 
 /// Preferred native floating window title and initial dimensions `(title, width, height)` for an
 /// integration dialog kind (`"citation"`, `"prefs"`, `"bibliography"`).
@@ -33,7 +34,7 @@ pub fn integration_dialog_window_spec(
 ) -> (&'static str, f32, f32) {
     let (w, h) = integration_dialog_desired_size(kind, editing_existing, true);
     let title = match kind {
-        UNIVERSAL_CITE_DIALOG_KIND => "Zinc — Quick Cite Anywhere",
+        UNIVERSAL_CITE_DIALOG_KIND => "Zinc — Citation Manager",
         "citation" => {
             if is_note {
                 "Zinc — Insert Note"
@@ -94,7 +95,7 @@ const LOCALE_OPTIONS: &[(&str, &str)] = &[
     ("es-ES", "Español"),
 ];
 
-const BUNDLED_STYLES: &[(&str, &str, &str)] = &[
+pub(super) const BUNDLED_STYLES: &[(&str, &str, &str)] = &[
     ("apa", "American Psychological Association 7th edition", "author-date"),
     ("vancouver", "Vancouver", "numeric"),
     ("ieee", "IEEE", "numeric"),
@@ -224,6 +225,8 @@ pub struct IntegrationDialogView {
     pub(crate) integration_dialog: IntegrationDialogState,
     focus_handle: FocusHandle,
     needs_input_focus: bool,
+    needs_settings_focus: bool,
+    settings_open: bool,
     standalone: bool,
     last_window_title: Option<&'static str>,
     last_window_size: Option<(f32, f32)>,
@@ -253,6 +256,18 @@ impl IntegrationDialogView {
                         );
                         this.needs_input_focus =
                             matches!(pending_dlg.kind.as_str(), "citation" | UNIVERSAL_CITE_DIALOG_KIND | "prefs");
+                        this.settings_open = false;
+                        this.needs_settings_focus = false;
+                    }
+                    if this.integration_dialog.is_universal() {
+                        let st = state_entity.read(cx);
+                        if this.integration_dialog.citation_style_label != st.cite_style {
+                            this.integration_dialog.citation_style_label = st.cite_style.clone();
+                        }
+                        let eff = st.effective_universal_picker_format();
+                        if this.integration_dialog.universal_format != eff {
+                            this.integration_dialog.universal_format = eff;
+                        }
                     }
                 }
                 cx.notify();
@@ -282,6 +297,8 @@ impl IntegrationDialogView {
             integration_dialog,
             focus_handle,
             needs_input_focus,
+            needs_settings_focus: false,
+            settings_open: false,
             standalone,
             last_window_title: None,
             last_window_size: None,
@@ -300,12 +317,33 @@ impl IntegrationDialogView {
     }
 
     pub fn handle_escape(&mut self, cx: &mut Context<Self>) {
+        if self.integration_dialog.is_universal() && self.settings_open {
+            self.settings_open = false;
+            self.needs_input_focus = true;
+            cx.notify();
+            return;
+        }
         if self.integration_dialog.is_universal() && self.state.read(cx).universal_picker_pinned {
             self.integration_dialog.clear_selection_and_query(cx);
             cx.notify();
         } else {
             self.close_dialog(cx);
         }
+    }
+
+    pub fn settings_open_for_test(&self) -> bool {
+        self.settings_open
+    }
+
+    fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.needs_settings_focus = true;
+            self.state.update(cx, |st, cx| st.ensure_cite_preview(cx));
+        } else {
+            self.needs_input_focus = true;
+        }
+        cx.notify();
     }
 
     pub fn submit_dialog(&mut self, cx: &mut Context<Self>) {
@@ -384,6 +422,8 @@ impl IntegrationDialogView {
                 );
                 self.needs_input_focus =
                     matches!(pending_dlg.kind.as_str(), "citation" | UNIVERSAL_CITE_DIALOG_KIND | "prefs");
+                self.settings_open = false;
+                self.needs_settings_focus = false;
             }
         }
     }
@@ -400,7 +440,11 @@ impl Render for IntegrationDialogView {
         zn_ui_theme::hot_call(|| {
             self.sync_from_state_if_needed(cx);
 
-            if self.needs_input_focus {
+            if self.settings_open && self.needs_settings_focus {
+                self.needs_settings_focus = false;
+                let fh = self.focus_handle.clone();
+                window.focus(&fh, cx);
+            } else if !self.settings_open && self.needs_input_focus {
                 self.needs_input_focus = false;
                 let fh = self.integration_dialog.focus_handle(cx);
                 window.focus(&fh, cx);
@@ -431,7 +475,8 @@ impl Render for IntegrationDialogView {
 
             let body = match pending {
                 Some(p) => {
-                    let has_cluster = !self.integration_dialog.cluster.is_empty();
+                    let has_cluster = !self.integration_dialog.cluster.is_empty()
+                        || (self.integration_dialog.is_universal() && self.settings_open);
                     let has_bib = !self.integration_dialog.bib_entries.is_empty();
                     let (title, _, _) = integration_dialog_window_spec(
                         &p.kind,
@@ -498,6 +543,10 @@ impl Render for IntegrationDialogView {
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                     if ev.keystroke.key == "escape" {
                         this.handle_escape(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.integration_dialog.is_universal() && this.settings_open {
                         return;
                     }
                     if this.integration_dialog.is_universal() {
@@ -1086,43 +1135,17 @@ impl IntegrationDialogView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let query = self.integration_dialog.search_input.read(cx).text().to_owned();
-        let notes_only = self.integration_dialog.is_note;
-        let matches: Vec<ItemSummary> = {
-            let st = self.state.read(cx);
-            filter_library_items(&st.items, &query, notes_only)
-                .into_iter()
-                .cloned()
-                .collect()
-        };
-
         let is_universal = self.integration_dialog.is_universal();
+        let settings_open = is_universal && self.settings_open;
         let universal_pinned = self.state.read(cx).universal_picker_pinned;
         let title = if is_universal {
-            "Quick Cite Anywhere"
+            "Citation Manager"
         } else if self.integration_dialog.is_note {
             "Insert Note"
         } else if self.integration_dialog.editing_existing {
             "Edit Citation"
         } else {
             "Add Citation"
-        };
-        let subtitle = if is_universal {
-            format!(
-                "Copy citations directly to your clipboard ({} style · Alt+1–5 or Tab to switch format).",
-                if self.integration_dialog.citation_style_label.is_empty() {
-                    "APA"
-                } else {
-                    self.integration_dialog.citation_style_label.as_str()
-                }
-            )
-        } else if self.integration_dialog.citation_style_label.is_empty() {
-            "Search your library and click items to add them to this citation.".to_owned()
-        } else {
-            format!(
-                "Search your library to cite ({} style).",
-                self.integration_dialog.citation_style_label
-            )
         };
 
         let header_el: AnyElement = if is_universal {
@@ -1144,6 +1167,21 @@ impl IntegrationDialogView {
                 theme.secondary_foreground
             };
             let pin_icon_fg = if universal_pinned {
+                theme.primary_deep
+            } else {
+                theme.muted_foreground
+            };
+            let gear_bg = if settings_open {
+                theme.primary_soft
+            } else {
+                theme.card_surface_bg()
+            };
+            let gear_border = if settings_open {
+                theme.primary_line
+            } else {
+                theme.border
+            };
+            let gear_icon_fg = if settings_open {
                 theme.primary_deep
             } else {
                 theme.muted_foreground
@@ -1280,6 +1318,26 @@ impl IntegrationDialogView {
                         )
                         .child(
                             div()
+                                .id("cite-picker-settings-btn")
+                                .debug_selector(|| "cite-picker-settings-btn".into())
+                                .tooltip(cite_settings_tooltip("Citation Manager settings"))
+                                .flex()
+                                .size(px(26.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(theme.radius_md))
+                                .border_1()
+                                .border_color(gear_border)
+                                .bg(gear_bg)
+                                .cursor_pointer()
+                                .when(!settings_open, |d| d.hover(move |s| s.bg(btn_hover)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_settings(cx);
+                                }))
+                                .child(icon("settings", 13., gear_icon_fg)),
+                        )
+                        .child(
+                            div()
                                 .id("cite-picker-close-btn")
                                 .debug_selector(|| "cite-picker-close-btn".into())
                                 .flex()
@@ -1296,6 +1354,88 @@ impl IntegrationDialogView {
                 .into_any_element()
         } else {
             dialog_title(title, theme).into_any_element()
+        };
+
+        if settings_open {
+            let view = cx.entity();
+            let settings_panel = render_standalone_cite_settings(
+                "cite-picker",
+                &self.state,
+                theme,
+                move |_window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.settings_open = false;
+                        this.needs_input_focus = true;
+                        cx.notify();
+                    });
+                },
+                cx,
+            );
+            let mut wrap = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .w_full()
+                .when(self.standalone, |d| d.flex_1().min_h_0())
+                .when(!self.standalone, |d| d.max_h(px(520.)))
+                .child(header_el)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .rounded(px(theme.radius_md))
+                        .border_1()
+                        .border_color(theme.border_soft)
+                        .child(settings_panel),
+                );
+            if !self.standalone {
+                wrap = wrap
+                    .track_focus(&self.focus_handle)
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.handle_escape(cx);
+                            cx.stop_propagation();
+                        }
+                    }));
+            }
+            return wrap.into_any_element();
+        }
+
+        let query = self
+            .integration_dialog
+            .search_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let notes_only = self.integration_dialog.is_note;
+        let matches: Vec<ItemSummary> = {
+            let st = self.state.read(cx);
+            filter_library_items(&st.items, &query, notes_only)
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+
+        let subtitle = if is_universal {
+            format!(
+                "Copy citations directly to your clipboard ({} style · Alt+1–5 or Tab to switch format).",
+                if self.integration_dialog.citation_style_label.is_empty() {
+                    "APA"
+                } else {
+                    self.integration_dialog.citation_style_label.as_str()
+                }
+            )
+        } else if self.integration_dialog.citation_style_label.is_empty() {
+            "Search your library and click items to add them to this citation.".to_owned()
+        } else {
+            format!(
+                "Search your library to cite ({} style).",
+                self.integration_dialog.citation_style_label
+            )
         };
 
         let mut col = div()
@@ -1821,7 +1961,12 @@ impl IntegrationDialogView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let query = self.integration_dialog.search_input.read(cx).text().to_owned();
+        let query = self
+            .integration_dialog
+            .search_input
+            .read(cx)
+            .text()
+            .to_owned();
         let all_styles = available_style_options(
             &self.integration_dialog.extra_styles,
             &self.integration_dialog.selected_style,
@@ -3209,7 +3354,7 @@ mod tests {
     fn universal_cite_picker_window_spec_and_sizes() {
         let (title, w_empty, h_empty) =
             integration_dialog_window_spec(UNIVERSAL_CITE_DIALOG_KIND, false, false);
-        assert_eq!(title, "Zinc — Quick Cite Anywhere");
+        assert_eq!(title, "Zinc — Citation Manager");
         assert_eq!((w_empty, h_empty), (580.0, 390.0));
         assert_eq!(
             integration_dialog_desired_size(UNIVERSAL_CITE_DIALOG_KIND, true, false),
