@@ -23,15 +23,25 @@ Sections are listed in the order they appear in the app.
 
 ## Appearance
 
-Applied live.
+Applied live, with an inline preview showing the item-pane header, a group header, and a sample card.
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
 | Theme | Light, dark, or follow the system. | Light, Dark, **System** |
+| Surface palette | Background and surface palette across panels, lists, cards, and modals. **Rosé Pine** switches automatically between Rosé Pine Dawn (light) and Rosé Pine Main (dark). | **Quiet Paper**, Cool Slate, Warm Sepia, Rosé Pine, True Black |
 | Colour scheme | The accent used for buttons, selection and focus rings, in light and dark. Button text colour is chosen automatically for at least 4.5:1 contrast. Choose Custom to type a `#rrggbb` colour. | **Quiet Paper**, Blue, Teal, Violet, Rose, Amber, Graphite, Custom |
-| Interface font | The font for menus, lists and panels. Item titles keep their serif. Other lets you type the name of any installed font. | Manrope, System font, **Inter**, IBM Plex Sans, Source Sans 3, Other... |
+| Interface font | The font for menus, lists and panels. | **Inter (default)**, Manrope, IBM Plex Sans, Source Sans 3, System font |
+| Heading font | Unified heading font for card titles, group headers, item-pane titles, and reader panels. | **Manrope**, Match UI font, Source Serif 4, Inter, IBM Plex Sans |
 | Text size | Base size of interface text. | 12 px, **13 px**, 14 px, 15 px |
-| Reset appearance (button: **Reset**) | Back to System theme, Quiet Paper, Inter, 13 px. | |
+| Card surface | Resting fill and border treatment for library item cards in both light and dark modes. | **Quiet**, Outlined, Elevated |
+| Group & section headers | Background treatment for collapsible group headers in Card and Classic views and accordion headers in the item pane. | **Neutral**, Tinted |
+| Item pane header | Background treatment for the selected-item header banner on the right. | **Tinted**, Neutral, Plain |
+| Journal highlight | Colour used for journal and venue titles in cards, the item pane, and reader panels. Choose **Custom** to enter a `#rrggbb` hex colour. | **Teal**, Accent, Muted, Custom |
+| Contrast | Border, divider, and muted-text contrast strength across light and dark modes. | **Standard**, High |
+| Corner style | Corner radius across panels, cards, buttons, and inputs. | **Rounded**, Subtle, Sharp |
+| Custom theme JSON | Expand to copy, paste, import (`.json`), export (`.json`), or clear full custom theme overrides with separate `light` and `dark` hex colour maps. | None |
+| Elastic scrolling | Rubber-band overscroll bounce on lists and panes. | **On** |
+| Reset appearance (button: **Reset**) | Resets surface palette, colour scheme, fonts, text size, card/header surfaces, contrast, corners, and custom theme JSON to defaults (keeping Light/Dark/System mode). | |
 
 ### Sidebars
 
