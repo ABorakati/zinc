@@ -902,6 +902,29 @@ pub fn remove_auto_export(db: &dyn SqlBackend, id: i64) -> CoreResult<bool> {
     )? > 0)
 }
 
+/// Toggle two-way `.bib` sync on an existing automatic export. Returns `true` if the export existed.
+pub fn set_auto_export_bidirectional(
+    db: &dyn SqlBackend,
+    id: i64,
+    bidirectional: bool,
+) -> CoreResult<bool> {
+    let rows = db.query_rows(
+        "SELECT options FROM bbt_autoexport WHERE id = ?",
+        &[SqlValue::Integer(id)],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    let mut opts: AutoExportOptions =
+        serde_json::from_str(row.get_str("options").unwrap_or("{}")).unwrap_or_default();
+    opts.bidirectional = bidirectional;
+    let encoded = serde_json::to_string(&opts)?;
+    Ok(db.execute(
+        "UPDATE bbt_autoexport SET options = ? WHERE id = ?",
+        &[SqlValue::Text(encoded), SqlValue::Integer(id)],
+    )? > 0)
+}
+
 fn render_and_write(
     db: &dyn SqlBackend,
     row: &ExportRow,
@@ -917,16 +940,10 @@ fn render_and_write(
         None
     };
     let items = gather_bbt_items(db, None, collection, include_notes, base_dir)?;
-    let text = export_better_format(
-        db,
-        format,
-        &items,
-        &BibOptions {
-            ascii: opts.ascii,
-            include_notes: Some(include_notes),
-        },
-    )?;
-    let hash = fnv1a_b36(&text);
+    let bib_opts = BibOptions {
+        ascii: opts.ascii,
+        include_notes: Some(include_notes),
+    };
     let path = checked_export_path(&row.path)?;
     let exists = disk::exists(&path);
     // A file Zinc never wrote (no recorded hash) is only replaced when it already looks like an export.
@@ -939,6 +956,44 @@ fn render_and_write(
             ));
         }
     }
+    let text = if opts.bidirectional
+        && exists
+        && matches!(
+            format,
+            BbtExportFormat::BetterBibtex | BbtExportFormat::BetterBiblatex
+        )
+        && let Some(existing_raw) = disk::read_all(&path)
+    {
+        let existing_doc = zn_bbt::live_bib::parse_live_bib(&existing_raw);
+        let flavor = match format {
+            BbtExportFormat::BetterBiblatex => zn_bbt::text::TexFlavor::Biblatex,
+            _ => zn_bbt::text::TexFlavor::Bibtex,
+        };
+        let st = get_bbt_settings(db)?;
+        let item_keys: Vec<String> = items
+            .iter()
+            .filter_map(|i| i.data.get("key").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let infos = get_key_infos(db, &item_keys)?;
+        let rendered: Vec<(String, String, bool)> = items
+            .iter()
+            .map(|i| {
+                let ik = i.data.get("key").and_then(Value::as_str).unwrap_or("");
+                let citekey = infos
+                    .get(ik)
+                    .and_then(|o| o.as_ref())
+                    .map(|ki| ki.key.clone())
+                    .unwrap_or_else(|| ik.to_owned());
+                let formatted =
+                    zn_bbt::export_bibtex::bib_entry(i, &citekey, flavor, &st, &bib_opts);
+                (citekey, formatted, false)
+            })
+            .collect();
+        zn_bbt::live_bib::merge_live_bib(&existing_doc, &rendered, true)
+    } else {
+        export_better_format(db, format, &items, &bib_opts)?
+    };
+    let hash = fnv1a_b36(&text);
     if row.hash.as_deref() != Some(hash.as_str())
         || !exists
         || disk::read_all(&path).as_deref() != Some(text.as_str())
@@ -1009,6 +1064,8 @@ pub struct AutoExportScheduler {
     ran_at: HashMap<i64, i64>,
     /// export id -> time (milliseconds) it should run
     due: BTreeMap<i64, u64>,
+    /// export id -> live bidirectional session (populated lazily only for bidirectional exports)
+    live_sessions: HashMap<i64, crate::live_bib_service::LiveBibSession>,
 }
 
 impl AutoExportScheduler {
@@ -1022,6 +1079,99 @@ impl AutoExportScheduler {
         self.known.insert(id);
         self.due.remove(&id);
         self.ran_at.insert(id, read_changes(db));
+        self.live_sessions.remove(&id);
+    }
+
+    /// Polls ONLY auto-exports with `options.bidirectional == true` for external `.bib` edits
+    /// using the ~1 us `stat` fast-path. Disabled and one-way auto-exports incur zero I/O overhead.
+    pub fn poll_bidirectional_imports(
+        &mut self,
+        db: &dyn SqlBackend,
+    ) -> CoreResult<Vec<(i64, crate::live_bib_service::LiveBibSyncOutcome)>> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = db;
+            Ok(Vec::new())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::path::Path;
+
+            use crate::live_bib_service::{
+                LiveBibSyncOutcome, attach_linked_bib, poll_live_bib_disk_only,
+            };
+
+            let rows = db.query_rows(
+                "SELECT id, path, format, scope_type, scope_key, options FROM bbt_autoexport ORDER BY id",
+                &[],
+            )?;
+
+            let mut active_ids = BTreeSet::new();
+            let mut active_rows = Vec::new();
+            for r in &rows {
+                let raw_opts = r.get_str("options").unwrap_or("{}");
+                if !raw_opts.contains("bidirectional") {
+                    continue;
+                }
+                let opts: AutoExportOptions = serde_json::from_str(raw_opts).unwrap_or_default();
+                if !opts.bidirectional {
+                    continue;
+                }
+                let Some(id) = r.get_i64("id") else {
+                    continue;
+                };
+                let format = BbtExportFormat::from_str_name(r.get_str("format").unwrap_or(""))
+                    .unwrap_or(BbtExportFormat::BetterBibtex);
+                if !matches!(
+                    format,
+                    BbtExportFormat::BetterBibtex | BbtExportFormat::BetterBiblatex
+                ) {
+                    continue;
+                }
+                let path = r.get_str("path").unwrap_or("").to_owned();
+                if path.is_empty() {
+                    continue;
+                }
+                let collection_key = if r.get_str("scope_type") == Some("collection") {
+                    r.get_str("scope_key").map(str::to_owned)
+                } else {
+                    None
+                };
+                active_ids.insert(id);
+                active_rows.push((id, path, format, collection_key));
+            }
+
+            self.live_sessions.retain(|id, _| active_ids.contains(id));
+            if active_rows.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let mut outcomes = Vec::new();
+            for (id, path, format, collection_key) in active_rows {
+                let path_ref = Path::new(&path);
+                let needs_attach = self.live_sessions.get(&id).is_none_or(|s| {
+                    s.bib_path.as_path() != path_ref
+                        || s.format != format
+                        || s.collection_key != collection_key
+                });
+                if needs_attach {
+                    let session = attach_linked_bib(db, path_ref, collection_key, format)?;
+                    self.live_sessions.insert(id, session);
+                    continue;
+                }
+
+                if let Some(session) = self.live_sessions.get_mut(&id) {
+                    let outcome = poll_live_bib_disk_only(db, session)?;
+                    if outcome != LiveBibSyncOutcome::Unchanged {
+                        self.known.insert(id);
+                        self.due.remove(&id);
+                        self.ran_at.insert(id, read_changes(db));
+                        outcomes.push((id, outcome));
+                    }
+                }
+            }
+            Ok(outcomes)
+        }
     }
 
     /// Look for changes and run exports that are due at `now_ms`, at most `max_runs` of them.
@@ -1046,6 +1196,7 @@ impl AutoExportScheduler {
         self.known.retain(|id| ids.contains(id));
         self.ran_at.retain(|id, _| ids.contains(id));
         self.due.retain(|id, _| ids.contains(id));
+        self.live_sessions.retain(|id, _| ids.contains(id));
 
         if current != self.seen {
             self.seen = current;
@@ -1109,6 +1260,22 @@ impl AutoExportScheduler {
                 Ok(out) => {
                     if out.status == AutoExportStatus::Done {
                         self.ran_at.insert(id, counter);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if out.options.bidirectional && self.live_sessions.contains_key(&id) {
+                            let collection_key = if out.scope.scope_type == "collection" {
+                                out.scope.key.clone()
+                            } else {
+                                None
+                            };
+                            if let Ok(refreshed) = crate::live_bib_service::attach_linked_bib(
+                                db,
+                                std::path::Path::new(&out.path),
+                                collection_key,
+                                out.format,
+                            ) {
+                                self.live_sessions.insert(id, refreshed);
+                            }
+                        }
                     } else {
                         self.ran_at.remove(&id);
                     }
@@ -1322,7 +1489,8 @@ pub fn handle_bbt_api(db: &dyn SqlBackend, req: &ApiRequest) -> Option<ApiRespon
 #[path = "bbt_service_parity_tests.rs"]
 mod parity_tests;
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
@@ -1397,5 +1565,111 @@ mod tests {
             state.bbt_hints.lock().unwrap().pending_clipboard.as_deref(),
             Some("copied text")
         );
+    }
+
+    #[test]
+    fn bidirectional_auto_export_merges_and_polls_external_imports() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use zn_db::db::items::{CreateItemOptions, create_item};
+
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zn-bbt-bidir-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("linked.bib");
+        let path_str = path.to_string_lossy().into_owned();
+
+        // Backwards-compatible default when `bidirectional` is omitted from JSON.
+        let legacy: AutoExportOptions = serde_json::from_str(r#"{"ascii":true}"#).unwrap();
+        assert!(!legacy.bidirectional);
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let mut item = Map::new();
+        item.insert("itemType".into(), json!("journalArticle"));
+        item.insert("title".into(), json!("Surgical merge test"));
+        item.insert("citationKey".into(), json!("smith2020"));
+        item.insert(
+            "creators".into(),
+            json!([{ "creatorType": "author", "firstName": "Ann", "lastName": "Smith" }]),
+        );
+        item.insert("date".into(), json!("2020"));
+        let _ = create_item(&db, &item, None, CreateItemOptions::default()).unwrap();
+
+        std::fs::write(
+            &path,
+            concat!(
+                "% Keep this header\n\n",
+                "@article{smith2020,\n",
+                "  title = {Old title},\n",
+                "  author = {Smith, Ann},\n",
+                "  year = {2020},\n",
+                "  bdsk-url-1 = {https://example.com/keep}\n",
+                "}\n"
+            ),
+        )
+        .unwrap();
+
+        let ae = add_auto_export(
+            &db,
+            NewAutoExport {
+                path: path_str,
+                format: "betterbibtex".into(),
+                collection_key: None,
+                trigger: None,
+                options: AutoExportOptions {
+                    bidirectional: true,
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(ae.status, AutoExportStatus::Done);
+        assert!(ae.options.bidirectional);
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("% Keep this header"), "{written}");
+        assert!(written.contains("Surgical merge test"), "{written}");
+        assert!(
+            written.contains("bdsk-url-1 = {https://example.com/keep}"),
+            "{written}"
+        );
+
+        let mut sched = AutoExportScheduler::new();
+        // First poll attaches the session cleanly.
+        assert!(sched.poll_bidirectional_imports(&db).unwrap().is_empty());
+        // Idle poll returns empty via ~1 us stat fast-path.
+        assert!(sched.poll_bidirectional_imports(&db).unwrap().is_empty());
+
+        // External disk addition is imported on next poll.
+        let with_ext = format!(
+            "{written}\n@article{{ext2024,\n  title = {{Added from disk}},\n  author = {{Lee, Kai}},\n  year = {{2024}}\n}}\n"
+        );
+        std::fs::write(&path, with_ext).unwrap();
+        let imported = sched.poll_bidirectional_imports(&db).unwrap();
+        assert_eq!(
+            imported,
+            vec![(
+                ae.id,
+                crate::live_bib_service::LiveBibSyncOutcome::ReloadedFromDisk {
+                    added: 1,
+                    updated: 0,
+                    removed: 0,
+                }
+            )]
+        );
+        // Immediate next poll does not loop.
+        assert!(sched.poll_bidirectional_imports(&db).unwrap().is_empty());
+
+        // Toggling off disables polling and cleans up session.
+        assert!(set_auto_export_bidirectional(&db, ae.id, false).unwrap());
+        assert!(!set_auto_export_bidirectional(&db, 999_999, true).unwrap());
+        assert!(sched.poll_bidirectional_imports(&db).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
