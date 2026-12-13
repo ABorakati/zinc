@@ -35,9 +35,16 @@
 			"run_at": "document_idle"
 		},
 		{
-			"matches": ["https://docs.google.com/document/*"],
+			"matches": [
+				"https://docs.google.com/document/*",
+				"https://word.cloud.microsoft/*",
+				"https://onedrive.live.com/edit*",
+				"https://*.sharepoint.com/*",
+				"https://*.officeapps.live.com/we/*"
+			],
 			"js": ["gdocs_cite.js"],
-			"run_at": "document_idle"
+			"run_at": "document_idle",
+			"all_frames": true
 		}
 	],
 	"action": {

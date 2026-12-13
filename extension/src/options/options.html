@@ -200,6 +200,55 @@
             </div>
           </section>
 
+          <section class="card" aria-labelledby="gdocs-heading">
+            <div class="card-head">
+              <h2 id="gdocs-heading" class="card-title">Google Docs &amp; Word for the Web Sidebar</h2>
+              <p class="card-desc">
+                Insert citations and refresh bibliographies inside Google Docs and Word for the Web.
+                Works with Zinc Desktop, the Background Host, or the Web-Only Browser Library.
+              </p>
+            </div>
+
+            <div class="toggle-list toggle-list-flush">
+              <label class="toggle-row" for="gdocs-sidebar-enabled-toggle">
+                <span class="toggle-copy">
+                  <span class="toggle-title">
+                    Show right-edge citation sidebar in Google Docs &amp; Word for the Web
+                  </span>
+                  <span class="toggle-desc">
+                    Display the collapsible right-edge citation handle and sidebar on Google Docs
+                    and Word for the Web tabs.
+                  </span>
+                </span>
+                <span class="switch">
+                  <input
+                    id="gdocs-sidebar-enabled-toggle"
+                    type="checkbox"
+                    name="gdocsSidebarEnabled"
+                    checked
+                  />
+                  <span class="switch-track" aria-hidden="true"></span>
+                </span>
+              </label>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="gdocs-theme-select">Citation sidebar theme</label>
+              <select
+                id="gdocs-theme-select"
+                class="control select"
+                name="gdocsTheme"
+              >
+                <option value="auto" selected>Match Zinc Desktop / System</option>
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+              </select>
+              <span class="field-hint">
+                Matches your active Zinc Desktop theme when open, or your browser appearance when offline.
+              </span>
+            </div>
+          </section>
+
           <section class="card" aria-labelledby="translators-heading">
             <div class="card-head">
               <h2 id="translators-heading" class="card-title">

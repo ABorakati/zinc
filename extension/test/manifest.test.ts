@@ -35,6 +35,12 @@ interface ExtensionManifest {
 		scripts?: string[];
 		type?: string;
 	};
+	content_scripts?: Array<{
+		matches: string[];
+		js: string[];
+		run_at?: string;
+		all_frames?: boolean;
+	}>;
 	action?: {
 		default_popup?: string;
 		default_title?: string;
@@ -168,6 +174,16 @@ describe("manifest.json — MV3 validity, least-privilege permissions, and CSP",
 		expect(manifest.commands?._execute_action?.suggested_key?.mac).toBeTruthy();
 		expect(manifest.browser_specific_settings?.gecko?.id).toContain("@");
 		expect(manifest.browser_specific_settings?.gecko?.strict_min_version).toMatch(/^\d+\.\d+$/);
+
+		// Web editor citation sidebar content script stays strictly scoped to Google Docs + Word Online
+		const citeScript = manifest.content_scripts?.find((cs) => cs.js.includes("gdocs_cite.js"));
+		expect(citeScript?.matches).toEqual([
+			"https://docs.google.com/document/*",
+			"https://word.cloud.microsoft/*",
+			"https://onedrive.live.com/edit*",
+			"https://*.sharepoint.com/*",
+			"https://*.officeapps.live.com/we/*",
+		]);
 	});
 });
 
