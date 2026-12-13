@@ -622,6 +622,7 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 	const backgroundTs = join(EXT_DIR, "src", "background.ts");
 	const contentTs = join(EXT_DIR, "src", "content.ts");
 	const detectTs = join(EXT_DIR, "src", "detect.ts");
+	const gdocsCiteTs = join(EXT_DIR, "src", "gdocs_cite.ts");
 	const popupDir = join(EXT_DIR, "src", "popup");
 	const popupTs = join(popupDir, "popup.ts");
 	const popupHtml = join(popupDir, "popup.html");
@@ -638,6 +639,7 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 	assertExists(backgroundTs, "file", "background entrypoint (src/background.ts)");
 	assertExists(contentTs, "file", "content entrypoint (src/content.ts)");
 	assertExists(detectTs, "file", "page detector entrypoint (src/detect.ts)");
+	assertExists(gdocsCiteTs, "file", "Google Docs citation entrypoint (src/gdocs_cite.ts)");
 	assertExists(popupTs, "file", "popup entrypoint (src/popup/popup.ts)");
 	assertExists(popupHtml, "file", "popup page (src/popup/popup.html)");
 	assertExists(popupCss, "file", "popup stylesheet (src/popup/popup.css)");
@@ -708,6 +710,14 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 		entry: detectTs,
 		outDir: opts.outDir,
 		outFileName: "detect.js",
+		format: "iife",
+		minify: opts.minify,
+	});
+
+	await bundleEntry({
+		entry: gdocsCiteTs,
+		outDir: opts.outDir,
+		outFileName: "gdocs_cite.js",
 		format: "iife",
 		minify: opts.minify,
 	});

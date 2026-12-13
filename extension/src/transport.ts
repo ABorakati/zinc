@@ -3,12 +3,22 @@
 import { FramedPortClient, ProtocolError, decodeUtf8, encodeBase64 } from "./protocol.ts";
 import {
 	DEFAULT_NATIVE_HOST_NAME,
+	DEFAULT_SETTINGS,
 	normalizeNativeHostName,
 	type CapturedPage,
+	type CiteDocumentClusterInput,
+	type CiteDocumentData,
+	type CiteDocumentPayload,
+	type CiteRpcResponse,
+	type CiteSearchData,
+	type CiteSearchItem,
+	type CiteStyleSummary,
+	type CiteStylesData,
 	type CollectionSummary,
 	type ExistingItemMatch,
 	type ExistingPdfAttachment,
 	type ExtensionSettings,
+	type GdocsCiteItem,
 	type PortLike,
 	type SaveResult,
 	type TransportMode,
@@ -591,6 +601,193 @@ export function extractFallbackItemFromHtml(
 	return item;
 }
 
+function normalizeCiteSearchData(raw: unknown, fallbackQuery: string): CiteSearchData {
+	const list = Array.isArray(raw)
+		? raw
+		: raw && typeof raw === "object" && Array.isArray((raw as { items?: unknown }).items)
+			? ((raw as { items: unknown[] }).items)
+			: [];
+	const items: CiteSearchItem[] = [];
+	for (const entry of list) {
+		if (!entry || typeof entry !== "object") continue;
+		const obj = entry as Record<string, unknown>;
+		const key = typeof obj.key === "string" ? obj.key.trim() : "";
+		if (!key) continue;
+		items.push({
+			key,
+			title: typeof obj.title === "string" && obj.title.trim() ? obj.title : key,
+			...(typeof obj.itemType === "string" && obj.itemType ? { itemType: obj.itemType } : {}),
+			...(typeof obj.creators === "string" && obj.creators ? { creators: obj.creators } : {}),
+			...(typeof obj.year === "string" && obj.year ? { year: obj.year } : {}),
+			...(typeof obj.publication === "string" && obj.publication
+				? { publication: obj.publication }
+				: {}),
+			...(typeof obj.citekey === "string" && obj.citekey ? { citekey: obj.citekey } : {}),
+		});
+	}
+	const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+	const query = typeof obj.query === "string" ? obj.query : fallbackQuery;
+	const total = typeof obj.total === "number" && Number.isFinite(obj.total) ? obj.total : items.length;
+	return { query, total, items };
+}
+
+function normalizeCiteStylesData(raw: unknown): CiteStylesData {
+	const list = Array.isArray(raw)
+		? raw
+		: raw && typeof raw === "object" && Array.isArray((raw as { styles?: unknown }).styles)
+			? ((raw as { styles: unknown[] }).styles)
+			: [];
+	const styles: CiteStyleSummary[] = [];
+	for (const entry of list) {
+		if (!entry || typeof entry !== "object") continue;
+		const obj = entry as Record<string, unknown>;
+		const id = typeof obj.id === "string" ? obj.id.trim() : "";
+		if (!id) continue;
+		const title =
+			typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : id;
+		styles.push({
+			id,
+			title,
+			...(typeof obj.category === "string" && obj.category ? { category: obj.category } : {}),
+			...(typeof obj.format === "string" && obj.format ? { format: obj.format } : {}),
+			...(typeof obj.defaultLocale === "string" && obj.defaultLocale
+				? { defaultLocale: obj.defaultLocale }
+				: {}),
+			...(typeof obj.isCustom === "boolean" ? { isCustom: obj.isCustom } : {}),
+		});
+	}
+	return { styles };
+}
+
+function normalizeCiteDocumentRequest(payload: CiteDocumentPayload): {
+	style: string;
+	locale?: string;
+	format: "html" | "text";
+	wantBibliography: boolean;
+	docId?: string;
+	itemKeys: string[];
+	clusters: Array<{
+		id: string;
+		items: Array<Record<string, unknown>>;
+		noteIndex?: number;
+		unsorted?: boolean;
+	}>;
+} {
+	const style =
+		typeof payload.style === "string" && payload.style.trim() ? payload.style.trim() : "apa";
+	const format: "html" | "text" = payload.format === "text" ? "text" : "html";
+	const wantBibliography = payload.wantBibliography !== false;
+	const rawClusters = payload.clusters ?? payload.citations ?? [];
+
+	const keySet = new Set<string>();
+	if (Array.isArray(payload.itemKeys)) {
+		for (const k of payload.itemKeys) {
+			const trimmed = String(k ?? "").trim();
+			if (trimmed) keySet.add(trimmed);
+		}
+	}
+
+	const clusters: Array<{
+		id: string;
+		items: Array<Record<string, unknown>>;
+		noteIndex?: number;
+		unsorted?: boolean;
+	}> = [];
+
+	for (let i = 0; i < rawClusters.length; i++) {
+		const raw = rawClusters[i];
+		const clusterObj: CiteDocumentClusterInput = Array.isArray(raw)
+			? { id: `c${i}`, items: raw }
+			: (raw as CiteDocumentClusterInput);
+		const rawItems: GdocsCiteItem[] = Array.isArray(clusterObj?.items) ? clusterObj.items : [];
+		const items: Array<Record<string, unknown>> = [];
+
+		for (const item of rawItems) {
+			const id = String(item?.key ?? item?.id ?? "").trim();
+			if (!id) continue;
+			keySet.add(id);
+			const entry: Record<string, unknown> = { id };
+			if (typeof item.locator === "string" && item.locator.length > 0) {
+				entry.locator = item.locator;
+			}
+			if (typeof item.label === "string" && item.label.trim().length > 0) {
+				entry.label = item.label.trim();
+			}
+			if (typeof item.prefix === "string" && item.prefix.length > 0) {
+				entry.prefix = item.prefix;
+			}
+			if (typeof item.suffix === "string" && item.suffix.length > 0) {
+				entry.suffix = item.suffix;
+			}
+			if (item.suppressAuthor === true) {
+				entry["suppress-author"] = true;
+			}
+			if (item.authorOnly === true) {
+				entry["author-only"] = true;
+			}
+			items.push(entry);
+		}
+
+		clusters.push({
+			id:
+				typeof clusterObj?.id === "string" && clusterObj.id.trim().length > 0
+					? clusterObj.id.trim()
+					: `c${i}`,
+			items,
+			...(typeof clusterObj?.noteIndex === "number" ? { noteIndex: clusterObj.noteIndex } : {}),
+			...(clusterObj?.unsorted === true ? { unsorted: true } : {}),
+		});
+	}
+
+	return {
+		style,
+		...(typeof payload.locale === "string" && payload.locale.trim()
+			? { locale: payload.locale.trim() }
+			: {}),
+		format,
+		wantBibliography,
+		...(typeof payload.docId === "string" && payload.docId.trim()
+			? { docId: payload.docId.trim() }
+			: {}),
+		itemKeys: Array.from(keySet),
+		clusters,
+	};
+}
+
+function normalizeCiteDocumentData(raw: unknown, style: string): CiteDocumentData {
+	const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+	let citations: string[] = [];
+
+	if (Array.isArray(obj.citations)) {
+		citations = obj.citations.map((c) => (typeof c === "string" ? c : String(c ?? "")));
+	} else if (Array.isArray(obj.changes)) {
+		const changes = obj.changes
+			.filter(
+				(c): c is { index?: unknown; text?: unknown } =>
+					Boolean(c) && typeof c === "object",
+			)
+			.sort((a, b) => Number(a.index ?? 0) - Number(b.index ?? 0));
+		citations = changes.map((c) => (typeof c.text === "string" ? c.text : ""));
+	}
+
+	const bibliography = typeof obj.bibliography === "string" ? obj.bibliography : "";
+	const engine = typeof obj.engine === "string" ? obj.engine : undefined;
+	const citationCount =
+		typeof obj.citationCount === "number" && Number.isFinite(obj.citationCount)
+			? obj.citationCount
+			: citations.length;
+
+	return {
+		citations,
+		bibliography,
+		style,
+		...(engine ? { engine } : {}),
+		citationCount,
+	};
+}
+
+export const FALLBACK_CONNECTOR_PORT = 23119;
+
 async function parseFetchBody(res: Response): Promise<unknown> {
 	const text = await res.text();
 	if (!text) return null;
@@ -1133,6 +1330,176 @@ export class ZincTransport {
 			// fall through to opening the library
 		}
 		return { ok: true, openLibrary: true };
+	}
+
+	/** Search library items for citation insertion (`GET /api/cite/search`). */
+	async citeSearch(
+		settingsOrQuery: ExtensionSettings | string,
+		queryOrLimit?: string | number,
+		limitArg?: number,
+	): Promise<CiteRpcResponse<CiteSearchData>> {
+		const isSettingsFirst = typeof settingsOrQuery !== "string";
+		const settings: ExtensionSettings = isSettingsFirst ? settingsOrQuery : DEFAULT_SETTINGS;
+		const query: string = isSettingsFirst
+			? typeof queryOrLimit === "string"
+				? queryOrLimit
+				: ""
+			: settingsOrQuery;
+		const rawLimit = isSettingsFirst ? limitArg : (queryOrLimit as number | undefined);
+		const limit =
+			typeof rawLimit === "number" && Number.isFinite(rawLimit)
+				? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+				: 20;
+
+		const params = new URLSearchParams();
+		params.set("q", query);
+		params.set("limit", String(limit));
+
+		const res = await this.callCiteApi(settings, "GET", `/api/cite/search?${params.toString()}`);
+		if (!res.ok) return res;
+		return {
+			ok: true,
+			mode: res.mode,
+			data: normalizeCiteSearchData(res.data, query),
+		};
+	}
+
+	/** List installed/bundled CSL citation styles (`GET /api/cite/styles`). */
+	async citeStyles(
+		settings: ExtensionSettings = DEFAULT_SETTINGS,
+	): Promise<CiteRpcResponse<CiteStylesData>> {
+		const res = await this.callCiteApi(settings, "GET", "/api/cite/styles");
+		if (!res.ok) return res;
+		return {
+			ok: true,
+			mode: res.mode,
+			data: normalizeCiteStylesData(res.data),
+		};
+	}
+
+	/** Format citation clusters + bibliography for a document (`POST /api/cite/document`). */
+	async citeDocument(
+		settingsOrPayload: ExtensionSettings | CiteDocumentPayload,
+		payloadArg?: CiteDocumentPayload,
+	): Promise<CiteRpcResponse<CiteDocumentData>> {
+		const isSettingsFirst =
+			payloadArg !== undefined ||
+			(settingsOrPayload &&
+				typeof settingsOrPayload === "object" &&
+				"desktopPort" in settingsOrPayload);
+		const settings: ExtensionSettings = isSettingsFirst
+			? (settingsOrPayload as ExtensionSettings)
+			: DEFAULT_SETTINGS;
+		const payload: CiteDocumentPayload = isSettingsFirst
+			? (payloadArg ?? { style: "apa", citations: [] })
+			: (settingsOrPayload as CiteDocumentPayload);
+
+		const wireBody = normalizeCiteDocumentRequest(payload);
+		const res = await this.callCiteApi(settings, "POST", "/api/cite/document", wireBody);
+		if (!res.ok) return res;
+		return {
+			ok: true,
+			mode: res.mode,
+			data: normalizeCiteDocumentData(res.data, wireBody.style),
+		};
+	}
+
+	private async callCiteApi(
+		settings: ExtensionSettings,
+		method: string,
+		path: string,
+		body?: unknown,
+		_retried = false,
+	): Promise<CiteRpcResponse<unknown>> {
+		const hadDesktopCache = Boolean(this.desktopProbeCache?.ok);
+		const resolved = await this.resolveBackend(settings);
+
+		if (resolved.backend) {
+			const backend = resolved.backend;
+			try {
+				const res = await backend.callApi(method, path, body);
+				if (res.status >= 200 && res.status < 300) {
+					return { ok: true, mode: backend.mode, data: res.data };
+				}
+				// If a non-desktop backend (e.g. browser WASM) lacks `/api/cite/*`, fall back to
+				// Zinc Desktop's Zotero-compatible port 23119 when running in auto mode.
+				if (
+					(res.status === 404 || res.status === 501) &&
+					backend.mode !== "desktop" &&
+					settings.mode === "auto"
+				) {
+					const fallback = await this.callFallbackConnectorHttp(method, path, body);
+					if (fallback.ok) return fallback;
+				}
+				return {
+					ok: false,
+					mode: backend.mode,
+					error: extractErrorMessage(res.data, `Citation request failed (HTTP ${res.status})`),
+				};
+			} catch (err) {
+				if (
+					!_retried &&
+					hadDesktopCache &&
+					backend.mode === "desktop" &&
+					settings.mode === "auto"
+				) {
+					this.desktopProbeCache = null;
+					return this.callCiteApi(settings, method, path, body, true);
+				}
+				return {
+					ok: false,
+					mode: backend.mode,
+					error: err instanceof Error ? err.message : String(err),
+				};
+			}
+		}
+
+		// When the configured port is unreachable in auto mode, also check Zinc Desktop's
+		// local connector port (127.0.0.1:23119) before reporting offline.
+		if (settings.mode === "auto" && settings.desktopPort !== FALLBACK_CONNECTOR_PORT) {
+			const fallback = await this.callFallbackConnectorHttp(method, path, body);
+			if (fallback.ok) return fallback;
+		}
+
+		return {
+			ok: false,
+			mode: "offline",
+			error:
+				resolved.error ||
+				"Zinc Desktop is offline. Open Zinc Desktop to insert or refresh citations.",
+		};
+	}
+
+	private async callFallbackConnectorHttp(
+		method: string,
+		path: string,
+		body?: unknown,
+	): Promise<CiteRpcResponse<unknown>> {
+		const url = `http://127.0.0.1:${FALLBACK_CONNECTOR_PORT}${path}`;
+		const res = await this.fetchWithTimeout(
+			url,
+			{
+				method,
+				headers: {
+					Accept: "application/json",
+					...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+				},
+				...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+			},
+			this.desktopHealthTimeoutMs,
+		);
+		if (!res.ok || !res.response) {
+			return { ok: false, mode: "offline", error: res.error || "unreachable" };
+		}
+		const data = await parseFetchBody(res.response);
+		if (res.response.status < 200 || res.response.status >= 300) {
+			return {
+				ok: false,
+				mode: "desktop",
+				error: extractErrorMessage(data, `HTTP ${res.response.status}`),
+			};
+		}
+		return { ok: true, mode: "desktop", data };
 	}
 
 	/** `"gui"` when the Desktop on this port is the interactive app, not a `--serve` daemon. */

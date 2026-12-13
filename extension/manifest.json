@@ -33,6 +33,11 @@
 			"matches": ["http://*/*", "https://*/*"],
 			"js": ["detect.js"],
 			"run_at": "document_idle"
+		},
+		{
+			"matches": ["https://docs.google.com/document/*"],
+			"js": ["gdocs_cite.js"],
+			"run_at": "document_idle"
 		}
 	],
 	"action": {
