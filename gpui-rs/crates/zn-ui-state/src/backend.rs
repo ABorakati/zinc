@@ -482,6 +482,10 @@ pub struct AppState {
     /// Better BibTeX: key upkeep, automatic export schedule and window hints (`backend/bbt_app.rs`).
     bbt: bbt_app::BbtAppState,
     /// Standalone `.bib` live-sync session and bidirectional auto-export poll (`backend/live_bib_app.rs`).
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(dead_code, reason = "standalone .bib file mode is native-only")
+    )]
     live_bib: live_bib_app::LiveBibAppState,
     /// Syncing with the Zotero desktop app's library on this computer (`backend/zotero_local_sync.rs`).
     #[cfg(not(target_arch = "wasm32"))]

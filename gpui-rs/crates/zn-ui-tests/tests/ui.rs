@@ -38,6 +38,7 @@ mod item_pane_header;
 mod item_pane_sections;
 mod item_section_panels;
 mod list_scrollbar;
+mod live_bib_ui;
 mod menus_extra;
 mod native_notes;
 mod new_features_random_ui;
