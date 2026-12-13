@@ -15,6 +15,7 @@ mod cite_document_api;
 pub mod connector_server;
 pub mod bbt_service;
 pub mod db_watcher;
+pub mod doc_watch_service;
 pub mod duplicates_service;
 pub mod favicon_cache;
 pub mod fulltext_finder;
@@ -57,6 +58,12 @@ pub use connector_server::{
     configured_api_port,
 };
 pub use db_watcher::{DEFAULT_POLL_INTERVAL, DbChangeWatcher};
+#[cfg(not(target_arch = "wasm32"))]
+pub use doc_watch_service::{atomic_write_bytes, has_office_lock_file, stat_and_hash_file};
+pub use doc_watch_service::{
+    DEFAULT_SETTLE_MS, DocFileMeta, DocWatchConfig, DocWatchEntry, DocWatchManager, DocWatchMode,
+    DocWatchPollEvent, default_live_cited_output_path, fnv1a_hash, is_watchable_document_path,
+};
 pub use duplicates_service::{
     DuplicateSetSummary, detect_duplicate_sets, mark_set_not_duplicates, merge_duplicate_set,
 };
