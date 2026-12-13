@@ -3047,7 +3047,7 @@ impl SettingsView {
             id if id.starts_with("read_aloud.") => {
                 crate::read_aloud_section::render_row(&self.read_aloud, meta, last, theme, cx)
             }
-            id if id.starts_with("about.") => self.about.render_row(meta, last, theme, cx),
+            id if id.starts_with("about.") => self.about.render_row(meta, last, theme, state, cx),
             // ======================== APPEARANCE ========================
             "appearance.mode" => {
                 let ctrl = segmented(

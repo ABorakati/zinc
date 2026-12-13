@@ -56,6 +56,7 @@ actions!(
         ExportLibrary,
         OpenDuplicates,
         OpenPluginManager,
+        OpenWhatsNew,
         MinimizeActiveWindow,
         ZoomActiveWindow,
         CloseActiveWindow,
@@ -114,7 +115,10 @@ fn build_app_menus() -> Vec<Menu> {
             MenuItem::action("Minimize", MinimizeActiveWindow),
             MenuItem::action("Zoom", ZoomActiveWindow),
         ]),
-        Menu::new("Help").items(vec![MenuItem::action("Keyboard Shortcuts", OpenShortcutHelp)]),
+        Menu::new("Help").items(vec![
+            MenuItem::action("Keyboard Shortcuts", OpenShortcutHelp),
+            MenuItem::action("What's New…", OpenWhatsNew),
+        ]),
     ]
 }
 
@@ -203,6 +207,14 @@ fn register_library_menu_actions(cx: &mut App, app_state: &gpui::Entity<AppState
         zn_ui_theme::hot_call(|| {
             st.update(cx, |s, cx| {
                 s.run_menu_action(MenuAction::OpenPluginManager, cx);
+            });
+        });
+    });
+    let st = app_state.clone();
+    cx.on_action(move |_: &OpenWhatsNew, cx| {
+        zn_ui_theme::hot_call(|| {
+            st.update(cx, |s, cx| {
+                s.run_menu_action(MenuAction::OpenWhatsNew, cx);
             });
         });
     });
@@ -2020,6 +2032,18 @@ fn main() {
                     });
                 }
                 _ => {}
+            }
+
+            if !launch.demo
+                && !is_automation
+                && !first_run
+                && !launch.cite_picker
+                && !launch.edge_sidebar
+                && !launch.focus_dialog
+            {
+                app_state.update(cx, |st, cx| {
+                    st.check_and_show_whats_new_on_startup(first_run, cx);
+                });
             }
 
             let main_setup = MainWindowSetup {

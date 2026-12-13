@@ -593,6 +593,15 @@ impl TopBarView {
                         false,
                         MenuAction::OpenShortcutHelp,
                     ),
+                    menu_action(
+                        "What's New…",
+                        Some("sparkles"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenWhatsNew,
+                    ),
                 menu_action(
                     "Diagnostic Report…",
                     Some("activity"),

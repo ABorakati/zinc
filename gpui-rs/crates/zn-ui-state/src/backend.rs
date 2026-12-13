@@ -153,6 +153,12 @@ pub mod watched_folders;
 pub use watched_folders::{
     WATCHED_ACTIVITY_LIMIT, WatchedImportActivity, WatchedImportStatus, abbreviate_folder_path,
 };
+pub mod whats_new;
+pub use whats_new::{
+    MAX_RECENT_RELEASES, ReleaseNoteGroup, ReleaseNoteItem, ReleaseNotesEntry,
+    current_installed_release_version, normalize_release_version, parse_changelog_releases,
+    recent_release_notes, should_show_whats_new_after_update,
+};
 
 /// Most PDF thumbnail pre-warms waiting for the item list (the list drains them on its next update).
 const MAX_PENDING_THUMB_PREWARMS: usize = 64;
@@ -526,6 +532,10 @@ pub struct AppState {
     pub watched_folders: zn_services::WatchedFoldersSettings,
     /// In-memory watched-folder import queue and recent activity log.
     watched_folders_rt: watched_folders::WatchedFoldersRuntime,
+    /// Last installed Zinc release version seen by the user (for post-update What's New modal).
+    pub last_seen_version: Option<String>,
+    /// Whether an existing `prefs.json` was loaded when this `AppState` started.
+    pub had_existing_prefs_on_load: bool,
 }
 
 /// Stand-in for opening a file with the operating system's default app (tests only).
@@ -770,7 +780,7 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         maintenance_extra::register_library_styles(&db_path, is_demo);
 
-        let prefs = load_prefs();
+        let (prefs, had_existing_prefs_on_load) = load_prefs();
         let fulltext_settings = prefs.fulltext_settings.unwrap_or_else(|| {
             if is_demo || db_path == ":memory:" {
                 return Default::default();
@@ -1132,6 +1142,8 @@ impl AppState {
             zotero_sync: sync_account::ZoteroSyncAccountState::load(is_demo),
             watched_folders: prefs.watched_folders,
             watched_folders_rt: Default::default(),
+            last_seen_version: prefs.last_seen_version,
+            had_existing_prefs_on_load,
         };
         let initial_theme_json = state.build_theme_tokens().to_extension_theme_json();
         state.services.set_ui_theme(initial_theme_json);
@@ -1417,6 +1429,7 @@ impl AppState {
                 universal_picker_edge_tab_enabled: self.universal_picker_edge_tab_enabled,
                 watched_documents: self.doc_watch.configs(),
                 read_aloud: self.read_aloud.clone(),
+                last_seen_version: self.last_seen_version.clone(),
             };
             if let Some(path) = prefs_file_path() {
                 if let Some(parent) = path.parent() {
@@ -6149,6 +6162,9 @@ impl AppState {
                 self.open_dialog = Some(ActiveDialog::ShortcutHelp);
                 cx.notify();
             }
+            MenuAction::OpenWhatsNew => {
+                self.open_whats_new(cx);
+            }
             MenuAction::OpenDiagnosticReport => {
                 self.open_dialog = Some(ActiveDialog::DiagnosticReport);
                 cx.notify();
@@ -6991,16 +7007,16 @@ pub fn save_read_keys_atomic(path: &Path, keys: &HashSet<String>) -> std::io::Re
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load_prefs() -> PersistedPrefs {
-    PersistedPrefs::default()
+fn load_prefs() -> (PersistedPrefs, bool) {
+    (PersistedPrefs::default(), false)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_prefs() -> PersistedPrefs {
+fn load_prefs() -> (PersistedPrefs, bool) {
     if let Some(path) = prefs_file_path() {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(parsed) = serde_json::from_str(&raw) {
-                return parsed;
+                return (parsed, true);
             }
         }
     }
@@ -7009,11 +7025,11 @@ fn load_prefs() -> PersistedPrefs {
         let legacy_path = legacy_dir.join("prefs.json");
         if let Ok(raw) = std::fs::read_to_string(legacy_path) {
             if let Ok(parsed) = serde_json::from_str(&raw) {
-                return parsed;
+                return (parsed, true);
             }
         }
     }
-    PersistedPrefs::default()
+    (PersistedPrefs::default(), false)
 }
 
 /// Finds an attachment's file inside this library's own `storage/<key>/` folder (next to the

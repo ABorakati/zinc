@@ -730,6 +730,7 @@ pub enum MenuAction {
 
     // Utility & onboarding dialogs
     OpenShortcutHelp,
+    OpenWhatsNew,
     OpenDiagnosticReport,
     OpenFirstRun,
     OpenSyncStatus,
@@ -844,6 +845,7 @@ pub enum ActiveDialog {
         name: String,
     },
     ShortcutHelp,
+    WhatsNew,
     DiagnosticReport,
     FirstRun,
     SyncStatus,
@@ -1079,6 +1081,9 @@ pub struct PersistedPrefs {
     /// Settings > Read Aloud. Older preference files have no such field.
     #[serde(default)]
     pub read_aloud: crate::read_aloud::ReadAloudPrefs,
+    /// Last installed Zinc release version the user has seen (for the post-update What's New modal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_version: Option<String>,
 }
 
 impl Default for PersistedPrefs {
@@ -1165,6 +1170,7 @@ impl Default for PersistedPrefs {
             universal_picker_edge_tab_enabled: false,
             watched_documents: Vec::new(),
             read_aloud: crate::read_aloud::ReadAloudPrefs::default(),
+            last_seen_version: None,
         }
     }
 }

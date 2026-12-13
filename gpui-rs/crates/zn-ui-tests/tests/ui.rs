@@ -79,6 +79,7 @@ mod universal_cite_scanner_ui;
 mod watched_folders_ui;
 mod web_sync;
 mod webview_open_reentrancy;
+mod whats_new_ui;
 mod word_integration_coverage;
 mod zotero_local_sync;
 
