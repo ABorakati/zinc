@@ -52,6 +52,7 @@ actions!(
         AddByIdentifier,
         NewCollection,
         ImportLibrary,
+        OpenBibFile,
         ExportLibrary,
         OpenDuplicates,
         OpenPluginManager,
@@ -82,6 +83,7 @@ fn build_app_menus() -> Vec<Menu> {
             MenuItem::action("New Collection…", NewCollection),
             MenuItem::separator(),
             MenuItem::action("Import…", ImportLibrary),
+            MenuItem::action("Open .bib File…", OpenBibFile),
             MenuItem::action("Export Library…", ExportLibrary),
             MenuItem::separator(),
             MenuItem::action("Sync Now", SyncNow),
@@ -169,6 +171,14 @@ fn register_library_menu_actions(cx: &mut App, app_state: &gpui::Entity<AppState
         zn_ui_theme::hot_call(|| {
             st.update(cx, |s, cx| {
                 s.run_menu_action(MenuAction::OpenImportDialog, cx);
+            });
+        });
+    });
+    let st = app_state.clone();
+    cx.on_action(move |_: &OpenBibFile, cx| {
+        zn_ui_theme::hot_call(|| {
+            st.update(cx, |s, cx| {
+                s.run_menu_action(MenuAction::OpenBibFile, cx);
             });
         });
     });
@@ -287,6 +297,7 @@ const WINDOW_MIN_SIZE: (f32, f32) = (800.0, 540.0);
 #[cfg(not(target_arch = "wasm32"))]
 struct LaunchArgs {
     db_path: Option<String>,
+    initial_bib_path: Option<PathBuf>,
     demo: bool,
     open_reader: bool,
     reading_view: bool,
@@ -309,6 +320,7 @@ where
     let mut args = args.into_iter();
     let mut out = LaunchArgs {
         db_path: None,
+        initial_bib_path: None,
         demo: false,
         open_reader: false,
         reading_view: false,
@@ -325,6 +337,13 @@ where
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => out.db_path = args.next(),
+            "--bib" => {
+                if let Some(p) = args.next()
+                    && !p.trim().is_empty()
+                {
+                    out.initial_bib_path = Some(PathBuf::from(p));
+                }
+            }
             "--demo" => out.demo = true,
             "--open-reader" => out.open_reader = true,
             "--reading-view" => out.reading_view = true,
@@ -358,7 +377,16 @@ where
                     out.height = Some(h);
                 }
             }
-            _ => {}
+            other => {
+                if !other.starts_with('-')
+                    && Path::new(other)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("bib"))
+                {
+                    out.initial_bib_path = Some(PathBuf::from(other));
+                }
+            }
         }
     }
     out
@@ -1158,7 +1186,12 @@ fn main() {
         }
     }
 
-    if !launch.demo && !is_automation && !launch.focus_dialog && !launch.cite_picker {
+    if !launch.demo
+        && launch.initial_bib_path.is_none()
+        && !is_automation
+        && !launch.focus_dialog
+        && !launch.cite_picker
+    {
         let api_port = zn_services::configured_api_port();
         if zn_services::request_daemon_handoff(api_port) {
             telemetry::trace_mark("daemon_handoff", "ok");
@@ -1193,21 +1226,55 @@ fn main() {
             })
             .detach();
 
-            let resolved_db_path = resolve_default_db_path(launch.db_path.clone(), launch.demo);
-            // No library configured (and no --demo): show the first-run page instead of
-            // silently opening the sample library (`zn_ui_state::backend::first_run`).
-            let first_run =
-                zn_ui_state::backend::first_run::needed(resolved_db_path.as_deref(), launch.demo);
-            let app_state = cx.new(|_cx| {
-                let mut st = AppState::open_fast(
-                    if first_run {
-                        Some(":memory:".to_owned())
-                    } else {
-                        resolved_db_path.clone()
-                    },
+            let initial_bib_path = launch.initial_bib_path.clone();
+            let resolved_db_path = if initial_bib_path.is_some() {
+                None
+            } else {
+                resolve_default_db_path(launch.db_path.clone(), launch.demo)
+            };
+            // No library configured (and no --demo / standalone .bib): show the first-run page
+            // instead of silently opening the sample library (`zn_ui_state::backend::first_run`).
+            let first_run = initial_bib_path.is_none()
+                && zn_ui_state::backend::first_run::needed(
+                    resolved_db_path.as_deref(),
                     launch.demo,
-                )
-                .expect("failed to initialize Zinc library state");
+                );
+            let app_state = cx.new(|cx| {
+                let mut bib_open_error: Option<(PathBuf, String)> = None;
+                let mut st = if let Some(ref bib_path) = initial_bib_path {
+                    match AppState::open_bib_file_sync(bib_path) {
+                        Ok(st) => Some(st),
+                        Err(err) => {
+                            eprintln!(
+                                "[zinc-gpui] failed to open .bib file {}: {err:#}",
+                                bib_path.display()
+                            );
+                            bib_open_error = Some((bib_path.clone(), err.to_string()));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    AppState::open_fast(
+                        if first_run || initial_bib_path.is_some() {
+                            Some(":memory:".to_owned())
+                        } else {
+                            resolved_db_path.clone()
+                        },
+                        launch.demo,
+                    )
+                    .expect("failed to initialize Zinc library state")
+                });
+                if let Some((bib_path, err)) = bib_open_error {
+                    st.toast(
+                        "Could not open .bib file",
+                        Some(format!("{}: {err}", bib_path.display())),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
                 if first_run {
                     st.open_dialog = Some(ActiveDialog::FirstRun);
                 }
@@ -1670,20 +1737,28 @@ fn main() {
                 });
             }
 
+            let mode_tag = if launch.initial_bib_path.is_some() {
+                "bib"
+            } else if launch.demo {
+                "demo"
+            } else {
+                "local"
+            };
             telemetry::trace_mark(
                 "window_ready",
-                &format!(
-                    "{}x{} {}",
-                    win_w as i32,
-                    win_h as i32,
-                    if launch.demo { "demo" } else { "local" }
-                ),
+                &format!("{}x{} {mode_tag}", win_w as i32, win_h as i32),
             );
             eprintln!(
                 "[zinc-gpui] Window ready ({}x{}, {})",
                 win_w as i32,
                 win_h as i32,
-                if launch.demo { "demo library" } else { "local library" }
+                if launch.initial_bib_path.is_some() {
+                    "standalone .bib"
+                } else if launch.demo {
+                    "demo library"
+                } else {
+                    "local library"
+                }
             );
         });
 }
@@ -1905,5 +1980,28 @@ mod tests {
         assert!(parsed.focus_dialog);
         assert!(parsed.cite_picker);
         assert_eq!(parsed.db_path.as_deref(), Some("/tmp/zinc.sqlite"));
+    }
+
+    #[test]
+    fn parse_args_recognizes_bib_flag_and_positional_bib_path() {
+        let positional = parse_args_from(["refs.bib"].into_iter().map(str::to_owned));
+        assert_eq!(
+            positional.initial_bib_path.as_deref(),
+            Some(Path::new("refs.bib"))
+        );
+
+        let upper_positional =
+            parse_args_from(["--dark", "./paper/REFS.BIB"].into_iter().map(str::to_owned));
+        assert_eq!(upper_positional.mode, Some(ThemeMode::Dark));
+        assert_eq!(
+            upper_positional.initial_bib_path.as_deref(),
+            Some(Path::new("./paper/REFS.BIB"))
+        );
+
+        let flagged = parse_args_from(["--bib", "/tmp/foo.bib"].into_iter().map(str::to_owned));
+        assert_eq!(
+            flagged.initial_bib_path.as_deref(),
+            Some(Path::new("/tmp/foo.bib"))
+        );
     }
 }

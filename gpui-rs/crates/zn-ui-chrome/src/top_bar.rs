@@ -190,7 +190,7 @@ impl TopBarView {
             "file" => {
                 let add_id_sc = shortcut_hint(&st, "library.add_by_identifier");
                 let sync_sc = shortcut_hint(&st, "app.sync_now");
-                vec![
+                let mut items = vec![
                     menu_action(
                         "New Journal Article…",
                         Some("file-text"),
@@ -247,6 +247,18 @@ impl TopBarView {
                         false,
                         MenuAction::OpenImportDialog,
                     ),
+                ];
+                #[cfg(not(target_arch = "wasm32"))]
+                items.push(menu_action(
+                    "Open .bib File…",
+                    Some("file-text"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::OpenBibFile,
+                ));
+                items.extend([
                     menu_action(
                         "Export Library…",
                         Some("download"),
@@ -284,7 +296,8 @@ impl TopBarView {
                         false,
                         MenuAction::SyncNow,
                     ),
-                ]
+                ]);
+                items
             }
             "edit" => {
                 let selected = st.primary_selected.clone();

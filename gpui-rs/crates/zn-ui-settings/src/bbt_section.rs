@@ -15,7 +15,8 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use zn_services::bbt_service::{
-    AutoExport, AutoExportStatus, BbtSettings, DoiAndUrl, FormulaPreview, quick_copy_name,
+    AutoExport, AutoExportStatus, BbtExportFormat, BbtSettings, DoiAndUrl, FormulaPreview,
+    quick_copy_name,
 };
 use zn_ui_state::{AppState, Collection, ToastKind};
 use zn_ui_theme::{
@@ -105,6 +106,7 @@ pub(crate) struct BbtSettingsUi {
     add_format: &'static str,
     add_scope: Option<String>,
     add_idle: bool,
+    add_bidirectional: bool,
     open_dropdown: Option<&'static str>,
     _subs: Vec<Subscription>,
 }
@@ -253,6 +255,7 @@ impl BbtSettingsUi {
             add_format: "betterbibtex",
             add_scope: None,
             add_idle: false,
+            add_bidirectional: false,
             open_dropdown: None,
             _subs: subs,
         }
@@ -296,8 +299,10 @@ impl BbtSettingsUi {
         let format = self.add_format;
         let scope = self.add_scope.clone();
         let idle = self.add_idle;
+        let bidirectional =
+            matches!(format, "betterbibtex" | "betterbiblatex") && self.add_bidirectional;
         let added = state.update(cx, |s, cx| {
-            s.bbt_add_auto_export(&path, format, scope, idle, cx)
+            s.bbt_add_auto_export_with_bidirectional(&path, format, scope, idle, bidirectional, cx)
         });
         if added.is_ok() {
             self.path_input.update(cx, |inp, cx| inp.set_text("", cx));
@@ -788,9 +793,75 @@ fn auto_exports_row(
     for e in &exports {
         let id = e.id;
         let trigger = if e.trigger == "idle" { "When idle" } else { "On change" };
+        let is_bib = matches!(
+            e.format,
+            BbtExportFormat::BetterBibtex | BbtExportFormat::BetterBiblatex
+        );
+        let bidirectional = is_bib && e.options.bidirectional;
         let st_run = state.clone();
         let st_remove = state.clone();
+        let st_bidir = state.clone();
         let failed = e.status == AutoExportStatus::Error;
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                button(
+                    SharedString::from(format!("settings-bbt-export-{id}")),
+                    "Export now",
+                    None,
+                    ButtonVariant::Outline,
+                    26.,
+                    theme,
+                )
+                .on_click(move |_ev, _window, cx| {
+                    st_run.update(cx, |s, cx| s.bbt_run_auto_export(id, cx));
+                }),
+            )
+            .child(
+                button(
+                    SharedString::from(format!("settings-bbt-remove-{id}")),
+                    "Remove",
+                    None,
+                    ButtonVariant::Outline,
+                    26.,
+                    theme,
+                )
+                .on_click(move |_ev, _window, cx| {
+                    st_remove.update(cx, |s, cx| s.bbt_remove_auto_export(id, cx));
+                }),
+            );
+        if is_bib {
+            actions = actions.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .pl(px(4.))
+                    .child(
+                        toggle_switch(
+                            SharedString::from(format!("settings-bbt-bidir-{id}")),
+                            bidirectional,
+                            theme,
+                        )
+                        .on_click(move |_ev, _window, cx| {
+                            st_bidir.update(cx, |s, cx| {
+                                s.toggle_auto_export_bidirectional(id, !bidirectional, cx);
+                            });
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.foreground)
+                            .child("Two-way sync"),
+                    ),
+            );
+        }
         col = col.child(
             div()
                 .flex()
@@ -809,9 +880,14 @@ fn auto_exports_row(
                 )
                 .child(note_line(
                     format!(
-                        "{} \u{b7} {} \u{b7} {trigger}",
+                        "{} \u{b7} {} \u{b7} {trigger}{}",
                         format_label(e.format.as_str()),
-                        e.scope_name
+                        e.scope_name,
+                        if bidirectional {
+                            " \u{b7} Two-way sync"
+                        } else {
+                            ""
+                        }
                     ),
                     theme.muted_foreground,
                     theme,
@@ -825,38 +901,7 @@ fn auto_exports_row(
                     },
                     theme,
                 ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(8.))
-                        .child(
-                            button(
-                                SharedString::from(format!("settings-bbt-export-{id}")),
-                                "Export now",
-                                None,
-                                ButtonVariant::Outline,
-                                26.,
-                                theme,
-                            )
-                            .on_click(move |_ev, _window, cx| {
-                                st_run.update(cx, |s, cx| s.bbt_run_auto_export(id, cx));
-                            }),
-                        )
-                        .child(
-                            button(
-                                SharedString::from(format!("settings-bbt-remove-{id}")),
-                                "Remove",
-                                None,
-                                ButtonVariant::Outline,
-                                26.,
-                                theme,
-                            )
-                            .on_click(move |_ev, _window, cx| {
-                                st_remove.update(cx, |s, cx| s.bbt_remove_auto_export(id, cx));
-                            }),
-                        ),
-                ),
+                .child(actions),
         );
     }
 
@@ -971,6 +1016,46 @@ fn auto_exports_row(
         .on_click(cx.listener(|this, _ev, _window, cx| this.bbt.add_export(cx))),
     );
 
+    let add_is_bib = matches!(ui.add_format, "betterbibtex" | "betterbiblatex");
+    let mut form_controls = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.))
+        .child(format_dd)
+        .child(scope_dd)
+        .child(trigger_seg);
+    if add_is_bib {
+        let st_add_bidir = cx.entity();
+        form_controls = form_controls.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    toggle_switch(
+                        "settings-bbt-add-bidirectional",
+                        ui.add_bidirectional,
+                        theme,
+                    )
+                    .on_click(move |_ev, _window, cx| {
+                        st_add_bidir.update(cx, |this, cx| {
+                            this.bbt.add_bidirectional = !this.bbt.add_bidirectional;
+                            cx.notify();
+                        });
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.foreground)
+                        .child("Two-way sync"),
+                ),
+        );
+    }
+
     col = col.child(
         div()
             .flex()
@@ -984,17 +1069,7 @@ fn auto_exports_row(
                     .text_color(theme.foreground)
                     .child("Add an automatic export"),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_start()
-                    .gap(px(8.))
-                    .child(format_dd)
-                    .child(scope_dd)
-                    .child(trigger_seg),
-            )
+            .child(form_controls)
             .child(path_row),
     );
     setting_row_block(meta.label, meta.description, last, col.into_any_element(), theme)

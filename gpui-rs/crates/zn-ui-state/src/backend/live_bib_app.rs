@@ -1,0 +1,629 @@
+//! Standalone `.bib` library mode and bidirectional Better BibTeX auto-export sync.
+//!
+//! Keeps an in-memory SQLite library backed by a single `.bib` file on disk (zero changes to
+//! `library.sqlite`), or watches bidirectional linked `.bib` auto-exports in normal SQLite mode.
+//! All work runs inline on the throttled 1 s poll with zero extra threads and zero disk I/O when
+//! neither a standalone `.bib` session nor a bidirectional auto-export is active.
+
+use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
+
+use gpui::Context;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_base::traits::SqlBackend;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::libraries::USER_LIBRARY;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::rusqlite_backend::RusqliteBackend;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_services::bbt_service::{self, AutoExportOptions, AutoExportScheduler};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_services::live_bib_service::{self, LiveBibSession, LiveBibSyncOutcome};
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::demo::seed_demo_library;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::types::{ActiveTab, LibraryView};
+use crate::types::{StandaloneBibStatus, ToastKind};
+
+use super::AppState;
+
+/// Minimum interval between disk checks for live `.bib` sync (never runs on every frame).
+#[cfg(not(target_arch = "wasm32"))]
+const LIVE_BIB_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+struct SavedMainLibrary {
+    db_path: String,
+    attachments_base_dir: Option<String>,
+    is_demo: bool,
+}
+
+/// Live `.bib` session & bidirectional auto-export poll state owned by [`AppState`].
+#[derive(Default)]
+pub struct LiveBibAppState {
+    #[cfg(not(target_arch = "wasm32"))]
+    session: Option<LiveBibSession>,
+    #[cfg(not(target_arch = "wasm32"))]
+    saved_library: Option<SavedMainLibrary>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_status: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    dirty: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_poll: Option<Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    bidirectional_scheduler: AutoExportScheduler,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) pending_open_bib_picker: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LiveBibAppState {
+    pub(crate) fn mark_dirty(&mut self) {
+        if self.session.is_some() {
+            self.dirty = true;
+            self.last_status = "Unsaved changes".to_owned();
+        }
+    }
+
+    fn reset_session_ui(&mut self) {
+        self.last_status.clear();
+        self.dirty = false;
+        self.last_poll = None;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn has_any_bidirectional_auto_export(db: &dyn SqlBackend) -> bool {
+    let Ok(rows) = db.query_rows("SELECT options FROM bbt_autoexport", &[]) else {
+        return false;
+    };
+    rows.iter().any(|row| {
+        row.get_str("options").is_some_and(|raw| {
+            serde_json::from_str::<AutoExportOptions>(raw).is_ok_and(|opts| opts.bidirectional)
+        })
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_name_for_path(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+impl AppState {
+    /// Open a standalone `.bib` file directly into an isolated in-memory library (used by CLI
+    /// startup `zinc-gpui refs.bib` and tests; never touches `library.sqlite`).
+    pub fn open_bib_file_sync(path: &Path) -> anyhow::Result<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (bib_db, session) = live_bib_service::open_standalone_bib(path)
+                .map_err(|e| anyhow::anyhow!("failed to open {}: {e}", path.display()))?;
+            let attachments_base_dir = path.parent().map(|p| p.to_string_lossy().into_owned());
+            let mut state = Self::build_from_backend(
+                Box::new(bib_db),
+                ":memory:".to_owned(),
+                attachments_base_dir,
+                false,
+                false,
+            )?;
+            state.live_bib.session = Some(session);
+            state.live_bib.last_status = "Live two-way sync".to_owned();
+            state.live_bib.dirty = false;
+            state.live_bib.last_poll = Some(Instant::now());
+            Ok(state)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = path;
+            Err(anyhow::anyhow!(
+                "Opening standalone .bib files requires the desktop app"
+            ))
+        }
+    }
+
+    /// Switch the running window into standalone `.bib` mode backed by `path`, remembering the
+    /// current SQLite library so [`Self::close_bib_file`] can return to it cleanly.
+    pub fn open_bib_file(&mut self, path: &Path, cx: &mut Context<Self>) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(mut existing) = self.live_bib.session.take() {
+                let save_res = live_bib_service::save_live_bib_now(&*self.db, &mut existing, true);
+                if let Err(err) = save_res {
+                    self.live_bib.session = Some(existing);
+                    let msg = format!("Could not save current .bib file before switching: {err}");
+                    self.toast(
+                        "Could not save .bib file",
+                        Some(msg.clone()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                    return Err(msg);
+                }
+            }
+
+            let (bib_db, session) = match live_bib_service::open_standalone_bib(path) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.toast(
+                        "Could not open .bib file",
+                        Some(msg.clone()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                    return Err(msg);
+                }
+            };
+
+            if self.live_bib.saved_library.is_none() {
+                self.live_bib.saved_library = Some(SavedMainLibrary {
+                    db_path: self.db_path.clone(),
+                    attachments_base_dir: self.attachments_base_dir.clone(),
+                    is_demo: self.is_demo,
+                });
+            }
+
+            self.db = Box::new(bib_db);
+            self.db_path = ":memory:".to_owned();
+            self.attachments_base_dir = path.parent().map(|p| p.to_string_lossy().into_owned());
+            self.is_demo = false;
+            self.bbt = Default::default();
+            self.reset_view_for_library_swap();
+
+            let file_name = file_name_for_path(&session.bib_path);
+            self.live_bib.session = Some(session);
+            self.live_bib.last_status = "Live two-way sync".to_owned();
+            self.live_bib.dirty = false;
+            self.live_bib.last_poll = Some(Instant::now());
+
+            self.reload_all_sync();
+            self.select_first_item_after_swap();
+            self.sync_services_selection();
+
+            let count = self.items.len();
+            self.toast(
+                format!("Opened {file_name}"),
+                Some(format!(
+                    "Loaded {count} {} with live two-way sync",
+                    if count == 1 { "entry" } else { "entries" }
+                )),
+                ToastKind::Success,
+                cx,
+            );
+            cx.notify();
+            Ok(())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (path, cx);
+            Err("Opening standalone .bib files requires the desktop app".to_owned())
+        }
+    }
+
+    /// Flush any pending `.bib` edits to disk and return to the saved main SQLite library.
+    pub fn close_bib_file(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(mut session) = self.live_bib.session.take() else {
+                return Ok(());
+            };
+            if let Err(err) = live_bib_service::save_live_bib_now(&*self.db, &mut session, true) {
+                self.live_bib.session = Some(session);
+                let msg = format!("Could not save .bib file before returning: {err}");
+                self.toast(
+                    "Could not save .bib file",
+                    Some(msg.clone()),
+                    ToastKind::Error,
+                    cx,
+                );
+                return Err(msg);
+            }
+
+            let reopened = self.reopen_main_library(self.live_bib.saved_library.as_ref());
+            let (db, db_path, attachments_base_dir, is_demo) = match reopened {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.live_bib.session = Some(session);
+                    self.toast(
+                        "Could not return to library",
+                        Some(msg.clone()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                    return Err(msg);
+                }
+            };
+            self.live_bib.saved_library = None;
+
+            self.db = db;
+            self.db_path = db_path;
+            self.attachments_base_dir = attachments_base_dir;
+            self.is_demo = is_demo;
+            self.bbt = Default::default();
+            self.live_bib.reset_session_ui();
+            self.reset_view_for_library_swap();
+
+            if !self.is_demo && !self.db_path.trim().is_empty() && self.db_path != ":memory:" {
+                self.services.start_db_watcher(&self.db_path);
+            }
+            self.reload_all_sync();
+            self.select_first_item_after_swap();
+            self.sync_services_selection();
+
+            self.toast("Returned to library", None, ToastKind::Info, cx);
+            cx.notify();
+            Ok(())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cx;
+            Err("Opening standalone .bib files requires the desktop app".to_owned())
+        }
+    }
+
+    /// Read-only status snapshot for the standalone `.bib` banner, or `None` in normal SQLite mode.
+    pub fn standalone_bib_status(&self) -> Option<StandaloneBibStatus> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let session = self.live_bib.session.as_ref()?;
+            let path = session.bib_path.display().to_string();
+            let file_name = file_name_for_path(&session.bib_path);
+            let last_status = if self.live_bib.last_status.is_empty() {
+                "Live two-way sync".to_owned()
+            } else {
+                self.live_bib.last_status.clone()
+            };
+            Some(StandaloneBibStatus {
+                path,
+                file_name,
+                last_status,
+                dirty: self.live_bib.dirty,
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
+    /// Whether the app is currently viewing a standalone `.bib` file instead of `library.sqlite`.
+    pub fn is_standalone_bib(&self) -> bool {
+        self.standalone_bib_status().is_some()
+    }
+
+    /// Immediately write the active standalone `.bib` session to disk, preserving formatting,
+    /// header comments, `@preamble`, and custom fields.
+    pub fn save_standalone_bib_now(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(mut session) = self.live_bib.session.take() else {
+                return;
+            };
+            let res = live_bib_service::save_live_bib_now(&*self.db, &mut session, true);
+            self.live_bib.session = Some(session);
+            match res {
+                Ok(written) => {
+                    self.live_bib.dirty = false;
+                    self.live_bib.last_status = format!("Saved ({written} entries)");
+                    self.live_bib.last_poll = Some(Instant::now());
+                    self.toast(
+                        "Saved .bib file",
+                        Some(format!("Saved ({written} entries)")),
+                        ToastKind::Success,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.live_bib.last_status = format!("Save failed: {msg}");
+                    self.toast("Could not save .bib file", Some(msg), ToastKind::Error, cx);
+                }
+            }
+            cx.notify();
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cx;
+        }
+    }
+
+    /// Flush standalone `.bib` changes silently during app shutdown so no edits are lost.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn flush_standalone_bib_on_quit(&mut self) {
+        if let Some(mut session) = self.live_bib.session.take() {
+            let _ = live_bib_service::save_live_bib_now(&*self.db, &mut session, true);
+            self.live_bib.session = Some(session);
+            self.live_bib.dirty = false;
+        }
+    }
+
+    /// Consume a pending request from `MenuAction::OpenBibFile` to open the native `.bib` picker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_pending_open_bib_picker(&mut self) -> bool {
+        std::mem::take(&mut self.live_bib.pending_open_bib_picker)
+    }
+
+    /// Enable or disable two-way sync on an existing Better BibTeX automatic export.
+    pub fn toggle_auto_export_bidirectional(
+        &mut self,
+        id: i64,
+        bidirectional: bool,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match bbt_service::set_auto_export_bidirectional(&*self.db, id, bidirectional) {
+                Ok(true) => {
+                    self.services.acknowledge_db_self_write();
+                    self.toast(
+                        if bidirectional {
+                            "Two-way sync enabled"
+                        } else {
+                            "Two-way sync disabled"
+                        },
+                        Some(if bidirectional {
+                            "External edits to this .bib file will sync back into Zinc.".to_owned()
+                        } else {
+                            "Zinc will only export changes out to this .bib file.".to_owned()
+                        }),
+                        ToastKind::Info,
+                        cx,
+                    );
+                    cx.notify();
+                }
+                Ok(false) => {
+                    self.toast("Automatic export not found", None, ToastKind::Error, cx);
+                }
+                Err(err) => {
+                    self.toast(
+                        "Could not update two-way sync",
+                        Some(err.to_string()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (id, bidirectional);
+            self.toast(
+                "Two-way sync requires the desktop app",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+        }
+    }
+
+    /// Add an automatic export and optionally enable two-way sync on it in one step.
+    pub fn bbt_add_auto_export_with_bidirectional(
+        &mut self,
+        path: &str,
+        format: &str,
+        collection_key: Option<String>,
+        on_idle: bool,
+        bidirectional: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.bbt_add_auto_export(path, format, collection_key, on_idle, cx)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if bidirectional {
+            let trimmed = path.trim();
+            if let Some(created) = self
+                .bbt_auto_exports()
+                .into_iter()
+                .rev()
+                .find(|e| e.path == trimmed)
+            {
+                if let Err(err) =
+                    bbt_service::set_auto_export_bidirectional(&*self.db, created.id, true)
+                {
+                    self.toast(
+                        "Could not enable two-way sync",
+                        Some(err.to_string()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                } else {
+                    self.services.acknowledge_db_self_write();
+                    cx.notify();
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = bidirectional;
+        Ok(())
+    }
+
+    /// Run live `.bib` sync (standalone file OR bidirectional auto-exports) if at least 1 s has
+    /// elapsed since the previous check. Returns `true` when UI state changed and needs `cx.notify`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn poll_live_bib_if_due(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        if let Some(last) = self.live_bib.last_poll
+            && now.duration_since(last) < LIVE_BIB_POLL_INTERVAL
+        {
+            return false;
+        }
+        self.live_bib.last_poll = Some(now);
+        self.poll_live_bib_now(cx)
+    }
+
+    /// Immediately run one live `.bib` sync pass (unthrottled; used by tests and by the 1 s poll).
+    pub fn poll_live_bib_now(&mut self, cx: &mut Context<Self>) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let local_sync_busy = {
+                let status = self.zotero_local_view().status;
+                status.busy || status.state == super::zotero_local_sync::ZoteroLocalState::Starting
+            };
+            if self.web_sync.is_running() || local_sync_busy || self.bbt_refreshing_keys() {
+                return false;
+            }
+
+            if let Some(mut session) = self.live_bib.session.take() {
+                let outcome = live_bib_service::poll_live_bib_sync(&*self.db, &mut session, true);
+                self.live_bib.session = Some(session);
+                return match outcome {
+                    Ok(LiveBibSyncOutcome::Unchanged) => false,
+                    Ok(LiveBibSyncOutcome::ReloadedFromDisk {
+                        added,
+                        updated,
+                        removed,
+                    }) => {
+                        self.reload_items_sync();
+                        self.load_selected_detail_sync();
+                        self.live_bib.dirty = false;
+                        self.live_bib.last_status =
+                            format!("Reloaded from disk (+{added} ~{updated} -{removed})");
+                        cx.notify();
+                        true
+                    }
+                    Ok(LiveBibSyncOutcome::SavedToDisk { written }) => {
+                        self.live_bib.dirty = false;
+                        self.live_bib.last_status = format!("Saved ({written} entries)");
+                        cx.notify();
+                        true
+                    }
+                    Err(err) => {
+                        self.live_bib.last_status = format!("Sync error: {err}");
+                        cx.notify();
+                        true
+                    }
+                };
+            }
+
+            // Normal SQLite library mode: fast guard so zero work is done when no bidirectional
+            // auto-exports exist.
+            if !has_any_bidirectional_auto_export(&*self.db) {
+                return false;
+            }
+
+            let mut scheduler = std::mem::take(&mut self.live_bib.bidirectional_scheduler);
+            let results = scheduler.poll_bidirectional_imports(&*self.db);
+            self.live_bib.bidirectional_scheduler = scheduler;
+
+            let Ok(outcomes) = results else {
+                return false;
+            };
+            let mut reloaded_any = false;
+            let mut total_added = 0usize;
+            let mut total_updated = 0usize;
+            let mut total_removed = 0usize;
+            for (_id, outcome) in outcomes {
+                if let LiveBibSyncOutcome::ReloadedFromDisk {
+                    added,
+                    updated,
+                    removed,
+                } = outcome
+                {
+                    reloaded_any = true;
+                    total_added += added;
+                    total_updated += updated;
+                    total_removed += removed;
+                }
+            }
+            if reloaded_any {
+                self.services.acknowledge_db_self_write();
+                self.reload_items_sync();
+                self.load_selected_detail_sync();
+                self.toast(
+                    "Synced linked .bib file",
+                    Some(format!(
+                        "Reloaded from disk (+{total_added} ~{total_updated} -{total_removed})"
+                    )),
+                    ToastKind::Info,
+                    cx,
+                );
+                return true;
+            }
+            false
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cx;
+            false
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reset_view_for_library_swap(&mut self) {
+        self.library_id = USER_LIBRARY;
+        self.view = LibraryView::MyLibrary;
+        self.active_tab = ActiveTab::Library;
+        self.open_dialog = None;
+        self.tag_filter.clear();
+        self.filter_query.clear();
+        self.selected_keys.clear();
+        self.primary_selected = None;
+        self.focus_index = 0;
+        self.selected_detail = None;
+        self.expanded_items.clear();
+        self.item_children.clear();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn select_first_item_after_swap(&mut self) {
+        if let Some(first) = self.items.first().map(|i| i.key.clone()) {
+            self.selected_keys = vec![first.clone()];
+            self.primary_selected = Some(first);
+            self.focus_index = 0;
+            self.load_selected_detail_sync();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reopen_main_library(
+        &self,
+        saved: Option<&SavedMainLibrary>,
+    ) -> Result<(Box<dyn SqlBackend>, String, Option<String>, bool), String> {
+        if let Some(saved) = saved {
+            if saved.is_demo {
+                let db = RusqliteBackend::open_library(":memory:")
+                    .map_err(|e| format!("Could not reopen demo library: {e}"))?;
+                let sample_pdf = super::find_sample_pdf();
+                seed_demo_library(&db, sample_pdf.as_deref());
+                return Ok((Box::new(db), ":memory:".to_owned(), None, true));
+            }
+            if saved.db_path.trim().is_empty() || saved.db_path == ":memory:" {
+                let db = RusqliteBackend::open_library(":memory:")
+                    .map_err(|e| format!("Could not reopen in-memory library: {e}"))?;
+                return Ok((Box::new(db), ":memory:".to_owned(), None, false));
+            }
+            let db = RusqliteBackend::open_library(&saved.db_path)
+                .map_err(|e| format!("Could not reopen {}: {e}", saved.db_path))?;
+            return Ok((
+                Box::new(db),
+                saved.db_path.clone(),
+                saved.attachments_base_dir.clone(),
+                false,
+            ));
+        }
+
+        if let Some(p) = super::default_user_db_path().filter(|p| p.exists()) {
+            let path = p.to_string_lossy().into_owned();
+            let base = p
+                .parent()
+                .map(|d| d.join("attachments").to_string_lossy().into_owned());
+            super::library_backup::backup_once(&path)
+                .map_err(|e| format!("Could not back up library before opening: {e}"))?;
+            let db = RusqliteBackend::open_library(&path)
+                .map_err(|e| format!("Could not open {path}: {e}"))?;
+            Ok((Box::new(db), path, base, false))
+        } else {
+            let db = RusqliteBackend::open_library(":memory:")
+                .map_err(|e| format!("Could not open demo library: {e}"))?;
+            let sample_pdf = super::find_sample_pdf();
+            seed_demo_library(&db, sample_pdf.as_deref());
+            Ok((Box::new(db), ":memory:".to_owned(), None, true))
+        }
+    }
+}

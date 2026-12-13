@@ -19,9 +19,11 @@ use zn_ui_reader::ReaderView;
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, DragSectionPayload, GlobalKey, ItemSection, MenuAction,
-    SectionDestination, ShortcutRegistry, SyncState, ToastKind,
+    SectionDestination, ShortcutRegistry, StandaloneBibStatus, SyncState, ToastKind,
 };
-use zn_ui_theme::{format_number, hot_call, icon, mix_hsla, with_alpha, ThemeTokens};
+use zn_ui_theme::{
+    ButtonVariant, ThemeTokens, button, format_number, hot_call, icon, mix_hsla, with_alpha,
+};
 use zn_ui_webview::{
     is_image_tab_content_type, is_web_tab_content_type, ImageViewerView, WebTabKind, WebTabView,
 };
@@ -435,6 +437,10 @@ impl ZincApp {
                     this.sync_section_state(cx);
                 }
                 crate::sync_native_window_theme(cx.global::<ThemeTokens>());
+                #[cfg(not(target_arch = "wasm32"))]
+                if state.update(cx, |st, _| st.take_pending_open_bib_picker()) {
+                    this.open_bib_file_picker(cx);
+                }
                 let drag = state.update(cx, |st, _| st.pending_drag_out.take());
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some((plain, html)) = drag {
@@ -508,8 +514,10 @@ impl ZincApp {
         #[cfg(not(target_arch = "wasm32"))]
         state.update(cx, |st, cx| st.wire_plugin_lifecycle(cx));
         #[cfg(not(target_arch = "wasm32"))]
-        cx.on_app_quit(|this: &mut Self, _cx| {
+        cx.on_app_quit(|this: &mut Self, cx| {
             hot_call(|| {
+                this.state
+                    .update(cx, |st, _| st.flush_standalone_bib_on_quit());
                 this.stop_global_hotkey();
                 this.stop_tray();
             });
@@ -1059,6 +1067,162 @@ impl ZincApp {
             self.state.update(cx, |s, _cx| s.save_prefs_now());
             cx.notify();
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_bib_file_picker(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select a .bib file to open".into()),
+        });
+        cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    let is_bib = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("bib"));
+                    if !is_bib {
+                        this.state.update(cx, |st, cx| {
+                            st.toast(
+                                "Not a .bib file",
+                                Some(format!(
+                                    "Please select a BibTeX/BibLaTeX (.bib) file instead of {}.",
+                                    path.display()
+                                )),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                        return;
+                    }
+                    this.state.update(cx, |st, cx| {
+                        let _ = st.open_bib_file(&path, cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn render_standalone_bib_banner(
+        &self,
+        status: &StandaloneBibStatus,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let bar_bg = mix_hsla(theme.primary, 0.07, theme.card);
+        let dot_color = if status.dirty {
+            theme.warning
+        } else {
+            theme.success_foreground
+        };
+        let save_variant = if status.dirty {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Outline
+        };
+
+        div()
+            .id("standalone-bib-banner")
+            .flex()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .h(px(34.))
+            .w_full()
+            .px(px(12.))
+            .bg(bar_bg)
+            .border_b_1()
+            .border_color(with_alpha(theme.primary, 0.22))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(with_alpha(theme.primary, 0.28))
+                            .bg(with_alpha(theme.primary, 0.14))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .text_size(px(10.5 * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.primary_deep)
+                            .child(".bib"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12.5 * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(status.file_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .whitespace_nowrap()
+                                    .child(status.last_status.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        button(
+                            "standalone-bib-save-btn",
+                            "Save",
+                            Some("save"),
+                            save_variant,
+                            24.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.state.update(cx, |s, cx| s.save_standalone_bib_now(cx));
+                        })),
+                    )
+                    .child(
+                        button(
+                            "standalone-bib-close-btn",
+                            "Return to Library",
+                            Some("arrow-left"),
+                            ButtonVariant::Outline,
+                            24.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.state.update(cx, |s, cx| {
+                                let _ = s.close_bib_file(cx);
+                            });
+                        })),
+                    ),
+            )
     }
 
     fn render_layout_edit_bar(
@@ -2248,6 +2412,7 @@ impl ZincApp {
             selected_count,
             services_connected,
             sync_status,
+            standalone_bib,
         ) = {
             let st = self.state.read(cx);
             (
@@ -2260,6 +2425,7 @@ impl ZincApp {
                 st.selected_keys.len(),
                 st.service_status.connector_running || st.service_status.mcp_enabled,
                 st.sync_status.clone(),
+                st.standalone_bib_status(),
             )
         };
 
@@ -2610,6 +2776,14 @@ impl ZincApp {
                 )
         };
 
+        let standalone_bib_banner = if is_library {
+            standalone_bib
+                .as_ref()
+                .map(|status| self.render_standalone_bib_banner(status, &theme, cx))
+        } else {
+            None
+        };
+
         let edit_bar = if is_library && edit_mode {
             Some(self.render_layout_edit_bar(left_open, right_open, itempane_w, &theme, cx))
         } else {
@@ -2653,6 +2827,8 @@ impl ZincApp {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_drag_end))
             // Top bar (menubar + tab strip)
             .child(self.top_bar.clone())
+            // Standalone .bib live-sync banner when viewing a .bib file directly
+            .when_some(standalone_bib_banner, |root, bar| root.child(bar))
             // Floating Edit Layout banner when edit_mode is active
             .when_some(edit_bar, |root, bar| root.child(bar))
             // Library multi-column / vertical-split / stacked-tab canvas
