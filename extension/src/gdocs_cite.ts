@@ -287,15 +287,216 @@ function attemptInPagePaste(html: string, plainText: string): boolean {
 	return false;
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+let brandIconSeq = 0;
+
+function createZincBrandIcon(size = 20): SVGSVGElement {
+	const gradId = `zn-edge-bg-${++brandIconSeq}`;
+	const svg = document.createElementNS(SVG_NS, "svg");
+	svg.setAttribute("viewBox", "0 0 256 256");
+	svg.setAttribute("width", String(size));
+	svg.setAttribute("height", String(size));
+	svg.setAttribute("aria-hidden", "true");
+	svg.style.display = "block";
+	svg.style.flexShrink = "0";
+
+	const defs = document.createElementNS(SVG_NS, "defs");
+	const bgGrad = document.createElementNS(SVG_NS, "linearGradient");
+	bgGrad.setAttribute("id", gradId);
+	bgGrad.setAttribute("x1", "0");
+	bgGrad.setAttribute("y1", "0");
+	bgGrad.setAttribute("x2", "1");
+	bgGrad.setAttribute("y2", "1");
+	const s1 = document.createElementNS(SVG_NS, "stop");
+	s1.setAttribute("offset", "0");
+	s1.setAttribute("stop-color", "#E5484D");
+	const s2 = document.createElementNS(SVG_NS, "stop");
+	s2.setAttribute("offset", "1");
+	s2.setAttribute("stop-color", "#B4232C");
+	bgGrad.append(s1, s2);
+	defs.appendChild(bgGrad);
+	svg.appendChild(defs);
+
+	const rect = document.createElementNS(SVG_NS, "rect");
+	rect.setAttribute("x", "8");
+	rect.setAttribute("y", "8");
+	rect.setAttribute("width", "240");
+	rect.setAttribute("height", "240");
+	rect.setAttribute("rx", "56");
+	rect.setAttribute("fill", `url(#${gradId})`);
+	svg.appendChild(rect);
+
+	const g = document.createElementNS(SVG_NS, "g");
+	g.setAttribute("fill", "#FFFFFF");
+	g.setAttribute("transform", "translate(-7 0)");
+	const p1 = document.createElementNS(SVG_NS, "path");
+	p1.setAttribute("d", "M38 66 H152 L70 172 H152 V194 H38 V172 L120 88 H38 Z");
+	const p2 = document.createElementNS(SVG_NS, "path");
+	p2.setAttribute(
+		"d",
+		"M164 194 V126 H184 V136 C190 128 199 124 209 124 C224 124 232 134 232 151 V194 H212 V155 C212 146 207 141 200 141 C191 141 184 148 184 157 V194 Z",
+	);
+	g.append(p1, p2);
+	svg.appendChild(g);
+	return svg;
+}
+
+type LucideName =
+	| "quote"
+	| "refresh-cw"
+	| "chevron-right"
+	| "search"
+	| "pin"
+	| "x"
+	| "copy";
+
+const LUCIDE_SHAPES: Record<
+	LucideName,
+	Array<{ tag: "path" | "circle" | "rect"; attrs: Record<string, string> }>
+> = {
+	quote: [
+		{
+			tag: "path",
+			attrs: {
+				d: "M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z",
+			},
+		},
+		{
+			tag: "path",
+			attrs: {
+				d: "M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z",
+			},
+		},
+	],
+	"refresh-cw": [
+		{ tag: "path", attrs: { d: "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" } },
+		{ tag: "path", attrs: { d: "M21 3v5h-5" } },
+		{ tag: "path", attrs: { d: "M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" } },
+		{ tag: "path", attrs: { d: "M8 16H3v5" } },
+	],
+	"chevron-right": [{ tag: "path", attrs: { d: "m9 18 6-6-6-6" } }],
+	search: [
+		{ tag: "path", attrs: { d: "m21 21-4.34-4.34" } },
+		{ tag: "circle", attrs: { cx: "11", cy: "11", r: "8" } },
+	],
+	pin: [
+		{ tag: "path", attrs: { d: "M12 17v5" } },
+		{
+			tag: "path",
+			attrs: {
+				d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z",
+			},
+		},
+	],
+	x: [
+		{ tag: "path", attrs: { d: "M18 6 6 18" } },
+		{ tag: "path", attrs: { d: "m6 6 12 12" } },
+	],
+	copy: [
+		{ tag: "rect", attrs: { width: "14", height: "14", x: "8", y: "8", rx: "2", ry: "2" } },
+		{ tag: "path", attrs: { d: "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" } },
+	],
+};
+
+function createLucideIcon(name: LucideName, size = 14): SVGSVGElement {
+	const svg = document.createElementNS(SVG_NS, "svg");
+	svg.setAttribute("viewBox", "0 0 24 24");
+	svg.setAttribute("width", String(size));
+	svg.setAttribute("height", String(size));
+	svg.setAttribute("fill", "none");
+	svg.setAttribute("stroke", "currentColor");
+	svg.setAttribute("stroke-width", "2");
+	svg.setAttribute("stroke-linecap", "round");
+	svg.setAttribute("stroke-linejoin", "round");
+	svg.setAttribute("aria-hidden", "true");
+	svg.style.display = "block";
+	svg.style.flexShrink = "0";
+	for (const shape of LUCIDE_SHAPES[name]) {
+		const el = document.createElementNS(SVG_NS, shape.tag);
+		for (const [k, v] of Object.entries(shape.attrs)) {
+			el.setAttribute(k, v);
+		}
+		svg.appendChild(el);
+	}
+	return svg;
+}
+
 function buildStylesheet(): string {
 	return `
 :host {
   all: initial;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, sans-serif;
-  color: #1f2328;
+  --canvas: #f7f6f3;
+  --topbar: #f1efea;
+  --card: #ffffff;
+  --page: #fbfaf8;
+  --muted: #f4f2ee;
+  --ink: #23221f;
+  --ink-2: #4a4740;
+  --ink-3: #6b675f;
+  --border: #e4e1da;
+  --border-soft: #ece9e3;
+  --input: #d2cec5;
+  --secondary: #f1efea;
+  --secondary-hover: #e7e4dc;
+  --secondary-ink: #3b3934;
+  --primary: #2b5fa8;
+  --primary-deep: #1d467f;
+  --on-primary: #ffffff;
+  --primary-soft: #eef3fa;
+  --primary-tint: #e3ecf9;
+  --primary-line: #c9d7ec;
+  --journal: #1f7a62;
+  --rule-top: #c0532e;
+  --success-bg: #1f6b3b;
+  --error-bg: #b32a24;
+  --error-soft: #fbe9e8;
+  --error-ink: #b32a24;
+  --shadow-edge: -4px 4px 20px rgba(35, 34, 31, 0.14);
+  --shadow-sidebar: -8px 0 28px rgba(35, 34, 31, 0.13);
+  --shadow-primary: 0 1px 2px rgba(43, 95, 168, 0.28), 0 3px 8px rgba(43, 95, 168, 0.18);
+  --font-display: "Manrope", "Inter", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, monospace;
+  font-family: var(--font-sans);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
 }
 
-* {
+@media (prefers-color-scheme: dark) {
+  :host {
+    --canvas: #141413;
+    --topbar: #1a1917;
+    --card: #1e1d1b;
+    --page: #1a1917;
+    --muted: #272623;
+    --ink: #edebe6;
+    --ink-2: #cfcbc3;
+    --ink-3: #a29e94;
+    --border: #35332f;
+    --border-soft: #2c2a27;
+    --input: #47443e;
+    --secondary: #2a2926;
+    --secondary-hover: #35332f;
+    --secondary-ink: #e4e1da;
+    --primary: #7ba3e6;
+    --primary-deep: #a9c4f0;
+    --on-primary: #0e121c;
+    --primary-soft: #1d2431;
+    --primary-tint: #243350;
+    --primary-line: #35507e;
+    --journal: #55c2a0;
+    --rule-top: #d9744f;
+    --success-bg: #1b5e3b;
+    --error-bg: #8c231e;
+    --error-soft: #3e1d1b;
+    --error-ink: #f0877e;
+    --shadow-edge: -6px 6px 24px rgba(0, 0, 0, 0.45);
+    --shadow-sidebar: -10px 0 36px rgba(0, 0, 0, 0.5);
+    --shadow-primary: 0 1px 3px rgba(0, 0, 0, 0.45);
+  }
+}
+
+*, *::before, *::after {
   box-sizing: border-box;
 }
 
@@ -309,21 +510,21 @@ function buildStylesheet(): string {
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(10px);
-  border: 1px solid #d0d7de;
+  background: var(--card);
+  border: 1px solid var(--border);
   border-right: none;
-  border-radius: 12px 0 0 12px;
-  padding: 9px 5px;
-  box-shadow: -4px 4px 18px rgba(15, 23, 42, 0.14);
+  border-top: 2px solid var(--rule-top);
+  border-radius: 11px 0 0 11px;
+  padding: 8px 5px;
+  box-shadow: var(--shadow-edge);
+  font-family: var(--font-sans);
   font-size: 11px;
   line-height: 1;
-  transition: padding-right 140ms ease, box-shadow 140ms ease, opacity 140ms ease;
+  transition: padding-right 140ms ease, box-shadow 140ms ease;
 }
 
 .zn-pill-wrap:hover {
   padding-right: 8px;
-  box-shadow: -6px 6px 22px rgba(15, 23, 42, 0.18);
 }
 
 .zn-pill-wrap.sidebar-open {
@@ -334,79 +535,135 @@ function buildStylesheet(): string {
   padding: 8px 4px;
 }
 
+.zn-edge-grip {
+  width: 3px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--border);
+  margin-bottom: 1px;
+}
+
 .zn-brand {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
-  border-radius: 7px;
-  background: #1f5c4a;
-  color: #ffffff;
-  font-weight: 700;
-  font-size: 12px;
+  border-radius: 6px;
+  background: transparent;
   border: none;
   cursor: pointer;
   padding: 0;
   flex-shrink: 0;
+  transition: transform 120ms ease;
 }
 
 .zn-brand:hover {
-  background: #18493b;
+  transform: scale(1.05);
 }
 
 .zn-pill-btn {
   appearance: none;
-  border: 1px solid #d0d7de;
-  background: #f6f8fa;
-  color: #1f2328;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--secondary-ink);
   border-radius: 7px;
-  padding: 6px 8px;
-  font-size: 11.5px;
-  font-weight: 600;
+  padding: 5px 10px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .zn-pill-wrap .zn-pill-btn {
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 4px;
+  border-radius: 7px;
+  min-width: 24px;
+}
+
+.zn-pill-wrap .zn-pill-btn span {
   writing-mode: vertical-rl;
   transform: rotate(180deg);
-  padding: 8px 4px;
-  letter-spacing: 0.03em;
-  border-radius: 6px;
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
 }
 
 .zn-pill-btn:hover {
-  background: #eaeef2;
-  border-color: #afb8c1;
+  background: var(--secondary);
+  border-color: var(--input);
+  color: var(--ink);
 }
 
 .zn-pill-btn.primary {
-  background: #1f5c4a;
-  border-color: #1f5c4a;
-  color: #ffffff;
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+  box-shadow: var(--shadow-primary);
 }
 
 .zn-pill-btn.primary:hover {
-  background: #18493b;
+  background: var(--primary-deep);
+  border-color: var(--primary-deep);
+  color: var(--on-primary);
+}
+
+.zn-pill-btn.pinned {
+  background: var(--primary-soft);
+  border-color: var(--primary-line);
+  color: var(--primary-deep);
 }
 
 .zn-pill-btn:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: default;
+  box-shadow: none;
+}
+
+.zn-icon-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-3);
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  cursor: pointer;
+  padding: 0;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.zn-icon-btn:hover {
+  background: var(--secondary-hover);
+  color: var(--ink);
+}
+
+.zn-icon-btn.pinned {
+  background: var(--primary-soft);
+  border-color: var(--primary-line);
+  color: var(--primary-deep);
 }
 
 .zn-collapse-btn {
   appearance: none;
   border: none;
   background: transparent;
-  color: #57606a;
-  width: 20px;
-  height: 20px;
+  color: var(--ink-3);
+  width: 22px;
+  height: 22px;
   border-radius: 6px;
   cursor: pointer;
-  font-size: 13px;
-  line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -414,8 +671,8 @@ function buildStylesheet(): string {
 }
 
 .zn-collapse-btn:hover {
-  background: #eaeef2;
-  color: #1f2328;
+  background: var(--secondary);
+  color: var(--ink);
 }
 
 .zn-toast {
@@ -424,13 +681,15 @@ function buildStylesheet(): string {
   bottom: 20px;
   z-index: 2147483643;
   max-width: 380px;
-  background: #1f2328;
-  color: #ffffff;
+  background: var(--ink);
+  color: var(--card);
   border-radius: 8px;
   padding: 9px 13px;
+  font-family: var(--font-sans);
   font-size: 12.5px;
+  font-weight: 500;
   line-height: 1.4;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.22);
+  box-shadow: 0 8px 24px rgba(35, 34, 31, 0.24);
   opacity: 0;
   transform: translateY(6px);
   pointer-events: none;
@@ -447,11 +706,13 @@ function buildStylesheet(): string {
 }
 
 .zn-toast.error {
-  background: #9f1239;
+  background: var(--error-bg);
+  color: #ffffff;
 }
 
 .zn-toast.success {
-  background: #16523f;
+  background: var(--success-bg);
+  color: #ffffff;
 }
 
 .zn-backdrop {
@@ -476,60 +737,99 @@ function buildStylesheet(): string {
   max-width: 92vw;
   height: 100vh;
   max-height: 100vh;
-  background: rgba(255, 255, 255, 0.98);
-  backdrop-filter: blur(12px);
+  background: var(--canvas);
   border: none;
-  border-left: 1px solid #d0d7de;
+  border-left: 1px solid var(--border);
+  border-top: 2px solid var(--rule-top);
   border-radius: 0;
-  box-shadow: -10px 0 32px rgba(15, 23, 42, 0.14);
+  box-shadow: var(--shadow-sidebar);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  font-family: var(--font-sans);
+  color: var(--ink);
 }
 
 .zn-modal-header {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 11px 12px;
-  border-bottom: 1px solid #eaeef2;
-  background: #f6f8fa;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--topbar);
+}
+
+.zn-modal-title-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-right: auto;
+  min-width: 0;
 }
 
 .zn-modal-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: #1f2328;
-  margin-right: auto;
+  font-family: var(--font-display);
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.zn-style-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--page);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.zn-style-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-3);
   white-space: nowrap;
 }
 
 .zn-style-select {
-  max-width: 150px;
-  border: 1px solid #d0d7de;
-  border-radius: 6px;
-  padding: 4px 6px;
-  font-size: 11.5px;
-  background: #ffffff;
-  color: #1f2328;
+  flex: 1;
+  max-width: 220px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px 8px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--card);
+  color: var(--ink);
+  outline: none;
+}
+
+.zn-style-select:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-tint);
 }
 
 .zn-close-btn {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: none;
   background: transparent;
-  color: #57606a;
-  font-size: 17px;
-  line-height: 1;
+  color: var(--ink-3);
   width: 26px;
   height: 26px;
-  border-radius: 6px;
+  border-radius: 7px;
   cursor: pointer;
+  padding: 0;
 }
 
 .zn-close-btn:hover {
-  background: #eaeef2;
-  color: #1f2328;
+  background: var(--secondary-hover);
+  color: var(--ink);
 }
 
 .zn-modal-body {
@@ -540,22 +840,43 @@ function buildStylesheet(): string {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  background: var(--canvas);
+}
+
+.zn-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.zn-search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--ink-3);
+  pointer-events: none;
+  display: inline-flex;
 }
 
 .zn-search-input {
   width: 100%;
-  border: 1px solid #d0d7de;
+  border: 1px solid var(--input);
   border-radius: 8px;
-  padding: 8px 11px;
-  font-size: 13px;
-  color: #1f2328;
-  background: #ffffff;
+  padding: 8px 11px 8px 32px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  color: var(--ink);
+  background: var(--card);
   outline: none;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.zn-search-input::placeholder {
+  color: var(--ink-3);
 }
 
 .zn-search-input:focus {
-  border-color: #1f5c4a;
-  box-shadow: 0 0 0 2px rgba(31, 92, 74, 0.16);
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-tint);
 }
 
 .zn-chips {
@@ -569,50 +890,56 @@ function buildStylesheet(): string {
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  padding: 4px 8px;
-  border-radius: 999px;
-  border: 1px solid #cbd5e1;
-  background: #f1f5f9;
-  color: #1f2328;
+  padding: 4px 8px 4px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--ink);
   font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
 }
 
 .zn-chip.active {
-  border-color: #1f5c4a;
-  background: #e6f4ef;
-  color: #143e31;
+  border-color: var(--primary-line);
+  background: var(--primary-soft);
+  color: var(--primary-deep);
 }
 
 .zn-chip-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 220px;
+  max-width: 240px;
 }
 
 .zn-chip-remove {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: none;
   background: transparent;
-  color: #57606a;
-  font-size: 13px;
-  line-height: 1;
-  padding: 0 2px;
+  color: var(--ink-3);
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  padding: 0;
   cursor: pointer;
 }
 
 .zn-chip-remove:hover {
-  color: #b91c1c;
+  background: var(--error-soft);
+  color: var(--error-ink);
 }
 
 .zn-item-opts {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
-  padding: 9px 10px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  padding: 10px;
+  background: var(--card);
+  border: 1px solid var(--border);
   border-radius: 8px;
 }
 
@@ -624,18 +951,26 @@ function buildStylesheet(): string {
 
 .zn-field label {
   font-size: 11px;
-  color: #57606a;
+  color: var(--ink-3);
   font-weight: 500;
 }
 
 .zn-field input,
 .zn-field select {
-  border: 1px solid #d0d7de;
+  border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 5px 7px;
+  padding: 5px 8px;
+  font-family: var(--font-sans);
   font-size: 12px;
-  background: #ffffff;
-  color: #1f2328;
+  background: var(--page);
+  color: var(--ink);
+  outline: none;
+}
+
+.zn-field input:focus,
+.zn-field select:focus {
+  border-color: var(--primary);
+  background: var(--card);
 }
 
 .zn-check-row {
@@ -644,7 +979,8 @@ function buildStylesheet(): string {
   align-items: center;
   gap: 14px;
   font-size: 12px;
-  color: #334155;
+  color: var(--ink-2);
+  padding-top: 2px;
 }
 
 .zn-check-row label {
@@ -654,60 +990,76 @@ function buildStylesheet(): string {
   cursor: pointer;
 }
 
+.zn-check-row input[type="checkbox"] {
+  accent-color: var(--primary);
+}
+
 .zn-status-note {
   font-size: 12px;
-  color: #57606a;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: #f6f8fa;
+  color: var(--ink-3);
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-soft);
+  background: var(--muted);
 }
 
 .zn-status-note.error {
-  color: #9f1239;
-  background: #fff1f2;
+  color: var(--error-ink);
+  border-color: transparent;
+  background: var(--error-soft);
 }
 
 .zn-results {
-  border: 1px solid #eaeef2;
-  border-radius: 8px;
-  max-height: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-height: 120px;
   overflow-y: auto;
-  background: #ffffff;
 }
 
 .zn-result-row {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   width: 100%;
   text-align: left;
-  border: none;
-  border-bottom: 1px solid #f1f5f9;
-  background: #ffffff;
-  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--card);
+  padding: 9px 10px;
   cursor: pointer;
-}
-
-.zn-result-row:last-child {
-  border-bottom: none;
+  transition: background 120ms ease, border-color 120ms ease;
 }
 
 .zn-result-row:hover,
 .zn-result-row.highlighted {
-  background: #f0f9f5;
+  background: var(--primary-soft);
+  border-color: var(--primary-line);
 }
 
 .zn-result-title {
-  font-size: 12.5px;
+  font-family: var(--font-display);
+  font-size: 13px;
   font-weight: 600;
-  color: #1f2328;
-  line-height: 1.3;
+  color: var(--ink);
+  line-height: 1.32;
 }
 
 .zn-result-meta {
+  font-family: var(--font-sans);
   font-size: 11.5px;
-  color: #57606a;
-  line-height: 1.3;
+  color: var(--ink-3);
+  line-height: 1.35;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.zn-result-venue {
+  color: var(--journal);
+  font-weight: 500;
 }
 
 .zn-modal-footer {
@@ -715,20 +1067,21 @@ function buildStylesheet(): string {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 14px;
-  border-top: 1px solid #eaeef2;
-  background: #f8fafc;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--topbar);
 }
 
 .zn-hint {
-  font-size: 11px;
-  color: #64748b;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-3);
 }
 
 .zn-footer-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 `;
 }
@@ -763,6 +1116,7 @@ export function initGdocsCite(): void {
 		// State
 		let collapsed = false;
 		let modalOpen = false;
+		let pinned = false;
 		let stylesLoaded = false;
 		let activeStyle = DEFAULT_STYLE_ID;
 		let availableStyles: CiteStyleSummary[] = [...FALLBACK_STYLES];
@@ -776,38 +1130,47 @@ export function initGdocsCite(): void {
 		let toastTimer: ReturnType<typeof setTimeout> | null = null;
 		let busy = false;
 
-		// Floating pill
+		// Right-edge pull tab (Samsung Edge-Panel style, Quiet Paper theme)
 		const pill = document.createElement("div");
 		pill.className = "zn-pill-wrap";
 		pill.setAttribute("role", "toolbar");
 		pill.setAttribute("aria-label", "Zinc Citations");
 
+		const edgeGrip = document.createElement("div");
+		edgeGrip.className = "zn-edge-grip";
+		edgeGrip.setAttribute("aria-hidden", "true");
+
 		const brandBtn = document.createElement("button");
 		brandBtn.type = "button";
 		brandBtn.className = "zn-brand";
-		brandBtn.textContent = "Z";
+		brandBtn.appendChild(createZincBrandIcon(20));
 		brandBtn.title = "Zinc Citations";
+		brandBtn.setAttribute("aria-label", "Zinc Citations");
 
 		const citeBtn = document.createElement("button");
 		citeBtn.type = "button";
 		citeBtn.className = "zn-pill-btn primary";
-		citeBtn.textContent = "Cite";
+		const citeBtnLabel = document.createElement("span");
+		citeBtnLabel.textContent = "Cite";
+		citeBtn.append(createLucideIcon("quote", 12), citeBtnLabel);
 		citeBtn.title = "Insert Zinc citation (Ctrl+Alt+C / Cmd+Shift+C)";
 
 		const refreshBtn = document.createElement("button");
 		refreshBtn.type = "button";
 		refreshBtn.className = "zn-pill-btn";
-		refreshBtn.textContent = "Refresh";
+		const refreshBtnLabel = document.createElement("span");
+		refreshBtnLabel.textContent = "Refresh";
+		refreshBtn.append(createLucideIcon("refresh-cw", 12), refreshBtnLabel);
 		refreshBtn.title = "Refresh citations and bibliography from clipboard";
 
 		const collapseBtn = document.createElement("button");
 		collapseBtn.type = "button";
 		collapseBtn.className = "zn-collapse-btn";
-		collapseBtn.textContent = "−";
-		collapseBtn.title = "Collapse Zinc toolbar";
-		collapseBtn.setAttribute("aria-label", "Collapse Zinc toolbar");
+		collapseBtn.appendChild(createLucideIcon("chevron-right", 13));
+		collapseBtn.title = "Collapse Zinc tab";
+		collapseBtn.setAttribute("aria-label", "Collapse Zinc tab");
 
-		pill.append(brandBtn, citeBtn, refreshBtn, collapseBtn);
+		pill.append(edgeGrip, brandBtn, citeBtn, refreshBtn, collapseBtn);
 
 		// Status toast
 		const toast = document.createElement("div");
@@ -828,40 +1191,71 @@ export function initGdocsCite(): void {
 		const header = document.createElement("div");
 		header.className = "zn-modal-header";
 
+		const closeBtn = document.createElement("button");
+		closeBtn.type = "button";
+		closeBtn.className = "zn-close-btn";
+		closeBtn.appendChild(createLucideIcon("chevron-right", 15));
+		closeBtn.title = "Collapse to right-edge tab";
+		closeBtn.setAttribute("aria-label", "Close");
+
+		const titleGroup = document.createElement("div");
+		titleGroup.className = "zn-modal-title-group";
 		const modalTitle = document.createElement("div");
 		modalTitle.className = "zn-modal-title";
-		modalTitle.textContent = "Zinc Citation";
-
-		const styleSelect = document.createElement("select");
-		styleSelect.className = "zn-style-select";
-		styleSelect.setAttribute("aria-label", "Citation style");
+		modalTitle.textContent = "Zinc Cite";
+		titleGroup.append(createZincBrandIcon(18), modalTitle);
 
 		const sidebarRefreshBtn = document.createElement("button");
 		sidebarRefreshBtn.type = "button";
 		sidebarRefreshBtn.className = "zn-pill-btn";
-		sidebarRefreshBtn.textContent = "Refresh";
+		const sidebarRefreshLabel = document.createElement("span");
+		sidebarRefreshLabel.textContent = "Refresh";
+		sidebarRefreshBtn.append(createLucideIcon("refresh-cw", 12), sidebarRefreshLabel);
 		sidebarRefreshBtn.title = "Refresh citations and bibliography from clipboard";
 		sidebarRefreshBtn.addEventListener("click", () => {
 			void handleRefreshDocument();
 		});
 
-		const closeBtn = document.createElement("button");
-		closeBtn.type = "button";
-		closeBtn.className = "zn-close-btn";
-		closeBtn.textContent = "›";
-		closeBtn.title = "Collapse to right-edge tab";
-		closeBtn.setAttribute("aria-label", "Close");
+		const pinBtn = document.createElement("button");
+		pinBtn.type = "button";
+		pinBtn.className = "zn-icon-btn";
+		pinBtn.appendChild(createLucideIcon("pin", 14));
+		pinBtn.title = "Pin sidebar open after inserting citations";
+		pinBtn.setAttribute("aria-label", "Pin sidebar");
+		pinBtn.addEventListener("click", () => {
+			pinned = !pinned;
+			pinBtn.classList.toggle("pinned", pinned);
+			pinBtn.title = pinned
+				? "Pinned — sidebar stays open after insert"
+				: "Pin sidebar open after inserting citations";
+		});
 
-		header.append(modalTitle, styleSelect, sidebarRefreshBtn, closeBtn);
+		header.append(closeBtn, titleGroup, sidebarRefreshBtn, pinBtn);
+
+		const styleBar = document.createElement("div");
+		styleBar.className = "zn-style-bar";
+		const styleLabel = document.createElement("span");
+		styleLabel.className = "zn-style-label";
+		styleLabel.textContent = "Citation style";
+		const styleSelect = document.createElement("select");
+		styleSelect.className = "zn-style-select";
+		styleSelect.setAttribute("aria-label", "Citation style");
+		styleBar.append(styleLabel, styleSelect);
 
 		const body = document.createElement("div");
 		body.className = "zn-modal-body";
 
+		const searchWrap = document.createElement("div");
+		searchWrap.className = "zn-search-wrap";
+		const searchIconWrap = document.createElement("span");
+		searchIconWrap.className = "zn-search-icon";
+		searchIconWrap.appendChild(createLucideIcon("search", 14));
 		const searchInput = document.createElement("input");
 		searchInput.type = "search";
 		searchInput.className = "zn-search-input";
-		searchInput.placeholder = "Search your Zinc library by title, author, year, or DOI…";
+		searchInput.placeholder = "Search library by title, author, year, or DOI…";
 		searchInput.setAttribute("aria-label", "Search Zinc library");
+		searchWrap.append(searchIconWrap, searchInput);
 
 		const chipsWrap = document.createElement("div");
 		chipsWrap.className = "zn-chips";
@@ -934,7 +1328,7 @@ export function initGdocsCite(): void {
 		const resultsWrap = document.createElement("div");
 		resultsWrap.className = "zn-results";
 
-		body.append(searchInput, chipsWrap, itemOptsWrap, statusNote, resultsWrap);
+		body.append(searchWrap, chipsWrap, itemOptsWrap, statusNote, resultsWrap);
 
 		const footer = document.createElement("div");
 		footer.className = "zn-modal-footer";
@@ -960,7 +1354,7 @@ export function initGdocsCite(): void {
 		footerActions.append(cancelBtn, insertBtn);
 		footer.append(hint, footerActions);
 
-		modal.append(header, body, footer);
+		modal.append(header, styleBar, body, footer);
 		backdrop.appendChild(modal);
 
 		shadow.append(pill, toast, backdrop);
@@ -1063,7 +1457,7 @@ export function initGdocsCite(): void {
 				const rm = document.createElement("button");
 				rm.type = "button";
 				rm.className = "zn-chip-remove";
-				rm.textContent = "×";
+				rm.appendChild(createLucideIcon("x", 12));
 				rm.setAttribute("aria-label", `Remove ${chip.title}`);
 				rm.addEventListener("click", (e) => {
 					e.stopPropagation();
@@ -1108,7 +1502,28 @@ export function initGdocsCite(): void {
 
 				const metaEl = document.createElement("div");
 				metaEl.className = "zn-result-meta";
-				metaEl.textContent = formatItemMeta(item);
+				const primaryParts: string[] = [];
+				if (item.creators) primaryParts.push(item.creators);
+				if (item.year) primaryParts.push(item.year);
+				if (primaryParts.length > 0) {
+					const lead = document.createElement("span");
+					lead.textContent = primaryParts.join(" · ");
+					metaEl.appendChild(lead);
+				}
+				if (item.publication) {
+					if (primaryParts.length > 0) {
+						const dot = document.createElement("span");
+						dot.textContent = "·";
+						metaEl.appendChild(dot);
+					}
+					const venue = document.createElement("span");
+					venue.className = "zn-result-venue";
+					venue.textContent = item.publication;
+					metaEl.appendChild(venue);
+				}
+				if (!primaryParts.length && !item.publication) {
+					metaEl.textContent = formatItemMeta(item);
+				}
 
 				row.append(titleEl, metaEl);
 				resultsWrap.appendChild(row);
@@ -1255,7 +1670,14 @@ export function initGdocsCite(): void {
 				}
 
 				knownClusters.push(clusterItems);
-				closeModal();
+				if (pinned) {
+					selectedChips = [];
+					activeChipIndex = -1;
+					searchInput.value = "";
+					renderChips();
+				} else {
+					closeModal();
+				}
 
 				const pasted = attemptInPagePaste(anchorHtml, plainText);
 				showToast(
@@ -1273,8 +1695,10 @@ export function initGdocsCite(): void {
 			if (busy) return;
 			busy = true;
 			refreshBtn.disabled = true;
-			const prevLabel = refreshBtn.textContent;
-			refreshBtn.textContent = "Refreshing…";
+			sidebarRefreshBtn.disabled = true;
+			const prevLabel = refreshBtnLabel.textContent;
+			refreshBtnLabel.textContent = "Refreshing…";
+			sidebarRefreshLabel.textContent = "Refreshing…";
 
 			try {
 				const clipboardHtml = await readClipboardHtml();
@@ -1327,7 +1751,9 @@ export function initGdocsCite(): void {
 			} finally {
 				busy = false;
 				refreshBtn.disabled = false;
-				refreshBtn.textContent = prevLabel;
+				sidebarRefreshBtn.disabled = false;
+				refreshBtnLabel.textContent = prevLabel || "Refresh";
+				sidebarRefreshLabel.textContent = "Refresh";
 			}
 		}
 
