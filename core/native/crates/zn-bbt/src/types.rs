@@ -179,6 +179,8 @@ pub struct AutoExportOptions {
     pub include_notes: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ascii: Option<bool>,
+    #[serde(default)]
+    pub bidirectional: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

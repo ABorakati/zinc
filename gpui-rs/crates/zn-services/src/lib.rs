@@ -21,6 +21,7 @@ pub mod fulltext_finder;
 pub mod fulltext_sources;
 pub mod http_client;
 pub mod integrations;
+pub mod live_bib_service;
 pub mod oauth_and_mendeley;
 pub mod proxies;
 pub mod sync_service;
@@ -69,6 +70,12 @@ pub use integrations::{
     WordIntegrationStatus, detect_missing_connectors, detect_missing_connectors_for_host,
     handle_integrations_api, install_browser_connector, install_word_addin, integrations_status,
     integrations_status_for_repo, uninstall_browser_connector, uninstall_word_addin,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use live_bib_service::open_standalone_bib;
+pub use live_bib_service::{
+    LiveBibSession, LiveBibSnapshotMeta, LiveBibSyncOutcome, attach_linked_bib, poll_live_bib_sync,
+    save_live_bib_now,
 };
 pub use oauth_and_mendeley::{
     MendeleyImportReport, OAuthCallbackHandle, OAuthCallbackPayload, ZoteroOAuthConfig,
