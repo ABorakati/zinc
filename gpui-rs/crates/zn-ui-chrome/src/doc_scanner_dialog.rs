@@ -687,6 +687,10 @@ impl Render for DocumentScannerDialog {
                 .entries()
                 .iter()
                 .any(|e| e.source_path == PathBuf::from(&watch_path_str));
+        #[cfg_attr(
+            target_arch = "wasm32",
+            expect(unused_mut, reason = "watch-on-save button is native-only")
+        )]
         let mut actions = div()
             .flex()
             .items_center()
