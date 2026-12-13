@@ -666,9 +666,17 @@ fn open_main_window(
                 let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
                 save_frame_on_close(window, cx);
 
+                let close_auxiliary_windows = |cx: &mut App| {
+                    let _ = app_view.update(cx, |v, cx| {
+                        v.close_edge_cite_windows(cx);
+                        v.close_integration_dialog_window(cx);
+                    });
+                };
+
                 if !allow_background_handoff
                     || quit_flag_close.load(std::sync::atomic::Ordering::SeqCst)
                 {
+                    close_auxiliary_windows(cx);
                     return true;
                 }
 
@@ -688,6 +696,7 @@ fn open_main_window(
 
                 match bg_mode {
                     zn_services::BackgroundServiceMode::HeadlessDaemon => {
+                        close_auxiliary_windows(cx);
                         handoff_to_headless_daemon(&state_close, &db_path, cx);
                         quit_after_background_handoff(cx);
                         true
@@ -697,6 +706,7 @@ fn open_main_window(
                             window.minimize_window();
                             false
                         } else {
+                            close_auxiliary_windows(cx);
                             handoff_to_headless_daemon(&state_close, &db_path, cx);
                             quit_after_background_handoff(cx);
                             true
@@ -707,6 +717,9 @@ fn open_main_window(
                             window.minimize_window();
                             false
                         } else {
+                            if !cfg!(target_os = "macos") {
+                                close_auxiliary_windows(cx);
+                            }
                             true
                         }
                     }
@@ -1338,13 +1351,14 @@ fn main() {
                 let shortcuts = app_state.read(cx).shortcuts.clone();
                 zn_gpui_app::apply_app_shortcuts(cx, &shortcuts);
 
-                let dialog_win = zn_gpui_app::open_integration_dialog_window(
+                let mut dialog_win = zn_gpui_app::open_integration_dialog_window(
                     app_state.clone(),
                     zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND,
                     Some(explicit_quit.clone()),
                     cx,
                 )
                 .expect("failed to open Zinc universal citation picker window");
+                let mut was_pinned = app_state.read(cx).universal_picker_pinned;
                 win_native::apply_window_icon();
                 sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
 
@@ -1357,12 +1371,19 @@ fn main() {
                             .await;
                         let should_exit = cx.update(|cx| {
                             zn_ui_theme::hot_call(|| {
-                                let still_open = matches!(
-                                    state_poll.read(cx).open_dialog,
-                                    Some(ActiveDialog::IntegrationDialog(_))
-                                );
+                                let (still_open, now_pinned) = {
+                                    let st = state_poll.read(cx);
+                                    (
+                                        matches!(
+                                            st.open_dialog,
+                                            Some(ActiveDialog::IntegrationDialog(_))
+                                        ),
+                                        st.universal_picker_pinned,
+                                    )
+                                };
                                 if !still_open {
-                                    let _ = dialog_win.update(cx, |_, win, _| {
+                                    let _ = dialog_win.update(cx, |_, win, cx| {
+                                        win.on_window_should_close(cx, |_, _| true);
                                         win.remove_window();
                                     });
                                     quit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1370,6 +1391,34 @@ fn main() {
                                     cx.quit();
                                     true
                                 } else {
+                                    if now_pinned != was_pinned {
+                                        was_pinned = now_pinned;
+                                        if cfg!(target_os = "windows") {
+                                            win_native::set_window_topmost_by_title(
+                                                "Zinc — ",
+                                                now_pinned,
+                                            );
+                                        } else {
+                                            let existing_view = dialog_win
+                                                .update(cx, |_view, win, cx| {
+                                                    win.on_window_should_close(cx, |_, _| true);
+                                                    win.remove_window();
+                                                    cx.entity()
+                                                })
+                                                .ok();
+                                            if let Ok(reopened) =
+                                                zn_gpui_app::open_integration_dialog_window_with_view(
+                                                    state_poll.clone(),
+                                                    zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND,
+                                                    Some(quit_flag.clone()),
+                                                    existing_view,
+                                                    cx,
+                                                )
+                                            {
+                                                dialog_win = reopened;
+                                            }
+                                        }
+                                    }
                                     false
                                 }
                             })
@@ -1692,6 +1741,30 @@ fn main() {
             let app_entity_poll = window
                 .update(cx, |_view, _window, cx| cx.entity())
                 .expect("ZincApp entity available");
+            // Mount the docked right-edge citation handle on initial startup when enabled.
+            app_entity_poll.update(cx, |view, cx| {
+                view.sync_edge_cite_panel(cx);
+            });
+            // React immediately to pin/edge-sidebar state changes without waiting for the poll tick.
+            let app_entity_obs = app_entity_poll.clone();
+            let panel_sync_scheduled = std::rc::Rc::new(std::cell::Cell::new(false));
+            cx.observe(&app_state, move |_state, cx| {
+                if panel_sync_scheduled.replace(true) {
+                    return;
+                }
+                let app_entity = app_entity_obs.clone();
+                let scheduled = panel_sync_scheduled.clone();
+                cx.defer(move |cx| {
+                    scheduled.set(false);
+                    zn_ui_theme::hot_call(|| {
+                        app_entity.update(cx, |view, cx| {
+                            view.sync_integration_dialog_window(cx);
+                            view.sync_edge_cite_panel(cx);
+                        });
+                    });
+                });
+            })
+            .detach();
             cx.spawn(async move |cx| {
                 loop {
                     let fast = cx.update(|cx| {
@@ -1714,6 +1787,7 @@ fn main() {
                             });
                             app_entity_poll.update(cx, |view, cx| {
                                 view.sync_integration_dialog_window(cx);
+                                view.sync_edge_cite_panel(cx);
                             });
                         });
                     });

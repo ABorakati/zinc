@@ -13,7 +13,10 @@ use gpui::{
     AppContext as _, ClipboardItem, Entity, IntoElement, Modifiers, TestAppContext,
     VisualTestContext, point, px, size,
 };
-use zn_ui_chrome::{IntegrationDialogView, OverlayHostView};
+use zn_ui_chrome::{
+    EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EDGE_CITE_SIDEBAR_W, EdgeCiteHandleView,
+    EdgeCiteSidebarView, IntegrationDialogView, OverlayHostView,
+};
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{
     ActiveDialog, AppState, MenuAction, UNIVERSAL_CITE_DIALOG_KIND, UniversalCiteFormat,
@@ -617,4 +620,264 @@ fn settings_cite_view_renders_and_searches_universal_citation_picker_controls(
             "Settings search for {query:?} must surface Universal Citation Picker controls"
         );
     }
+}
+
+#[gpui::test]
+fn universal_picker_pin_keeps_picker_open_after_copy(cx: &mut TestAppContext) {
+    let (state, fixture, _env) = open_seeded_state(cx, "universal-picker-pin");
+    let st = state.clone();
+    let (picker, vcx) = cx.add_window_view(move |_, cx| IntegrationDialogView::new(st, true, cx));
+
+    state.update(vcx, |s, cx| s.open_universal_cite_picker(cx));
+    draw_view(vcx, &picker, 580., 560.);
+
+    assert!(!vcx.read(|cx| state.read(cx).universal_picker_pinned));
+    assert!(
+        vcx.debug_bounds("cite-picker-pin-btn").is_some(),
+        "expected pin toggle button in universal picker"
+    );
+    assert!(
+        vcx.debug_bounds("cite-picker-edge-sidebar-btn").is_some(),
+        "expected docked edge-sidebar button in universal picker"
+    );
+
+    // Pin the universal citation picker and verify preference persistence.
+    click_selector(vcx, &picker, "cite-picker-pin-btn", 580., 560.);
+    assert!(vcx.read(|cx| state.read(cx).universal_picker_pinned));
+    let reopened = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("reopen temp library");
+    assert!(reopened.universal_picker_pinned);
+
+    // Search for Patel, select Pandoc output, and copy while pinned.
+    let picker_ref = picker.clone();
+    vcx.update(|window, cx| {
+        let fh = picker_ref.read(cx).input_focus_handle(cx);
+        window.focus(&fh, cx);
+    });
+    vcx.simulate_input("patel2026foundation");
+    draw_view(vcx, &picker, 580., 560.);
+    click_selector(vcx, &picker, "integration-result-0", 580., 560.);
+    click_selector(vcx, &picker, "universal-format-pill-3", 580., 560.);
+    click_selector(vcx, &picker, "integration-citation-submit", 580., 560.);
+
+    let copied = vcx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("expected copied citation on clipboard");
+    assert_eq!(copied, "[@patel2026foundation]");
+
+    // Advance well past the normal auto-dismiss flash window: pinned picker stays open.
+    vcx.executor().advance_clock(Duration::from_millis(800));
+    vcx.run_until_parked();
+    draw_view(vcx, &picker, 580., 560.);
+    vcx.read(|cx| match &state.read(cx).open_dialog {
+        Some(ActiveDialog::IntegrationDialog(dlg)) => {
+            assert_eq!(dlg.kind, UNIVERSAL_CITE_DIALOG_KIND);
+        }
+        other => panic!("pinned universal picker must remain open after copy, got {other:?}"),
+    });
+
+    // Unpin, ensure a citation is queued, copy again, and verify auto-dismiss resumes.
+    click_selector(vcx, &picker, "cite-picker-pin-btn", 580., 560.);
+    assert!(!vcx.read(|cx| state.read(cx).universal_picker_pinned));
+    if vcx.read(|cx| picker.read(cx).cluster_len()) == 0 {
+        vcx.update(|window, cx| {
+            let fh = picker_ref.read(cx).input_focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        vcx.simulate_input("smith");
+        draw_view(vcx, &picker, 580., 560.);
+        click_selector(vcx, &picker, "integration-result-0", 580., 560.);
+    }
+    click_selector(vcx, &picker, "integration-citation-submit", 580., 560.);
+    vcx.executor().advance_clock(Duration::from_millis(800));
+    vcx.run_until_parked();
+    assert!(
+        vcx.read(|cx| state.read(cx).open_dialog.is_none()),
+        "unpinned universal picker must auto-dismiss after copy"
+    );
+
+    // Reopen and verify the docked edge-sidebar button enables and expands the edge sidebar.
+    state.update(vcx, |s, cx| s.open_universal_cite_picker(cx));
+    draw_view(vcx, &picker, 580., 560.);
+    click_selector(vcx, &picker, "cite-picker-edge-sidebar-btn", 580., 560.);
+    vcx.read(|cx| {
+        let s = state.read(cx);
+        assert!(s.universal_picker_edge_tab_enabled);
+        assert!(s.edge_cite_sidebar_open);
+    });
+}
+
+#[gpui::test]
+fn edge_cite_handle_expands_sidebar_copies_and_respects_pin(cx: &mut TestAppContext) {
+    assert!(EDGE_CITE_HANDLE_W > 0.0 && EDGE_CITE_HANDLE_H > 0.0 && EDGE_CITE_SIDEBAR_W > 0.0);
+
+    let (state, fixture, _env) = open_seeded_state(cx, "edge-cite-sidebar");
+    state.update(cx, |s, cx| {
+        s.set_universal_picker_default_format(UniversalCiteFormat::Pandoc, cx);
+        s.set_universal_picker_edge_tab_enabled(true, cx);
+    });
+    cx.run_until_parked();
+
+    let reopened_enabled = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("reopen temp library");
+    assert!(reopened_enabled.universal_picker_edge_tab_enabled);
+
+    // Verify Settings > Citations exposes the docked edge-tab control.
+    {
+        let st = state.clone();
+        let (settings, vcx) = cx.add_window_view(move |_, cx| SettingsView::new(st, cx));
+        state.update(vcx, |s, cx| s.open_settings(Some("cite"), cx));
+        draw_view(vcx, &settings, 1280., 2400.);
+        assert!(
+            vcx.debug_bounds("settings-cite-edge-tab").is_some(),
+            "expected Settings > Citations edge-tab toggle to render"
+        );
+    }
+
+    // 1. Clicking the docked right-edge handle expands the sidebar.
+    {
+        let st = state.clone();
+        let (handle_view, vcx) = cx.add_window_view(move |_, cx| EdgeCiteHandleView::new(st, cx));
+        assert!(!vcx.read(|cx| state.read(cx).edge_cite_sidebar_open));
+        draw_view(vcx, &handle_view, EDGE_CITE_HANDLE_W, EDGE_CITE_HANDLE_H);
+        assert!(
+            vcx.debug_bounds("edge-cite-handle-tab").is_some(),
+            "expected edge handle tab element"
+        );
+        click_selector(
+            vcx,
+            &handle_view,
+            "edge-cite-handle-tab",
+            EDGE_CITE_HANDLE_W,
+            EDGE_CITE_HANDLE_H,
+        );
+        assert!(
+            vcx.read(|cx| state.read(cx).edge_cite_sidebar_open),
+            "clicking edge handle must expand the citation sidebar"
+        );
+    }
+
+    // 2. Sidebar searches, copies, respects pin, collapses to handle, and disables cleanly.
+    {
+        let st = state.clone();
+        let (sidebar, vcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st, cx));
+        draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+
+        for sel in [
+            "edge-cite-collapse-btn",
+            "edge-cite-pin-btn",
+            "edge-cite-disable-btn",
+            "edge-cite-copy-btn",
+        ] {
+            assert!(
+                vcx.debug_bounds(sel).is_some(),
+                "expected edge sidebar control `{sel}` to render"
+            );
+        }
+        assert_eq!(
+            vcx.read(|cx| sidebar.read(cx).format_for_test()),
+            UniversalCiteFormat::Pandoc
+        );
+
+        let sidebar_ref = sidebar.clone();
+        vcx.update(|window, cx| {
+            let fh = sidebar_ref.read(cx).input_focus_handle(cx);
+            window.focus(&fh, cx);
+            sidebar_ref.update(cx, |v, cx| {
+                v.set_search_query_for_test("patel2026foundation", window, cx);
+            });
+        });
+        draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+
+        // Pin the sidebar, copy the matched citation, and verify it stays expanded.
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-pin-btn",
+            EDGE_CITE_SIDEBAR_W,
+            720.,
+        );
+        assert!(vcx.read(|cx| state.read(cx).universal_picker_pinned));
+
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-copy-btn",
+            EDGE_CITE_SIDEBAR_W,
+            720.,
+        );
+        let last_copied = vcx
+            .read(|cx| {
+                sidebar
+                    .read(cx)
+                    .last_copied_for_test()
+                    .map(|s| s.to_string())
+            })
+            .expect("expected last_copied_for_test after copy");
+        assert!(
+            last_copied.contains("patel2026foundation") || last_copied.contains("Patel"),
+            "unexpected sidebar last_copied output: {last_copied}"
+        );
+        let clip = vcx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .expect("expected clipboard citation after edge sidebar copy");
+        assert!(
+            clip.contains("patel2026foundation") || clip.contains("Patel"),
+            "unexpected clipboard citation: {clip}"
+        );
+
+        vcx.executor().advance_clock(Duration::from_millis(800));
+        vcx.run_until_parked();
+        assert!(
+            vcx.read(|cx| state.read(cx).edge_cite_sidebar_open),
+            "pinned edge sidebar must remain open after copy"
+        );
+
+        // Collapse returns to the edge handle without disabling the edge tab.
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-collapse-btn",
+            EDGE_CITE_SIDEBAR_W,
+            720.,
+        );
+        vcx.read(|cx| {
+            let s = state.read(cx);
+            assert!(!s.edge_cite_sidebar_open);
+            assert!(s.universal_picker_edge_tab_enabled);
+        });
+
+        // Re-expand via toggle, unpin, and disable the edge panel completely.
+        state.update(vcx, |s, cx| s.toggle_edge_cite_sidebar(cx));
+        draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+        assert!(vcx.read(|cx| state.read(cx).edge_cite_sidebar_open));
+
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-pin-btn",
+            EDGE_CITE_SIDEBAR_W,
+            720.,
+        );
+        assert!(!vcx.read(|cx| state.read(cx).universal_picker_pinned));
+
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-disable-btn",
+            EDGE_CITE_SIDEBAR_W,
+            720.,
+        );
+        vcx.read(|cx| {
+            let s = state.read(cx);
+            assert!(!s.universal_picker_edge_tab_enabled);
+            assert!(!s.edge_cite_sidebar_open);
+        });
+    }
+
+    let reopened_disabled = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("reopen temp library");
+    assert!(!reopened_disabled.universal_picker_edge_tab_enabled);
 }
