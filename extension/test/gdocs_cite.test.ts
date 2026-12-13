@@ -16,6 +16,7 @@ import {
 	encodeZnCiteHref,
 	extractCitationAnchorsFromHtml,
 	formatCitationDocumentLocal,
+	formatCitationPreviewLocal,
 	htmlToPlainText,
 	isGoogleDocsDocumentUrl,
 	isSupportedWebEditorUrl,
@@ -28,12 +29,17 @@ import {
 } from "../src/gdocs_cite_core.ts";
 import {
 	DEFAULT_SETTINGS as OPTIONS_DEFAULT_SETTINGS,
+	extractBibliographyEntries,
+	formatPreviewBadgeInfo,
 	initOptions,
+	mergeCiteStyleCatalog,
+	parseSanitizedCiteHtml,
 	validateSettings,
 } from "../src/options/options.ts";
 import { encodeBase64, encodeUtf8 } from "../src/protocol.ts";
 import { ZincTransport } from "../src/transport.ts";
 import {
+	CITE_ENGINE_CHOICES,
 	DEFAULT_SETTINGS,
 	type ChromeApi,
 	type ChromeMessageSender,
@@ -837,24 +843,42 @@ describe("Google Docs Citation Sidebar settings & Options UI wiring", () => {
 		expect(loaded.gdocsTheme).toBe("dark");
 	});
 
-	test("options.html includes Google Docs & Word for the Web Sidebar card with strict MV3 CSP and initOptions wires controls", async () => {
+	test("options.html includes Citations & Web Sidebar card with strict MV3 CSP and initOptions wires controls and live preview", async () => {
 		const html = readFileSync(resolve(EXT_ROOT, "src/options/options.html"), "utf8");
-		expect(html).toContain("Google Docs &amp; Word for the Web Sidebar");
+		expect(html).toContain("Citations &amp; Web Sidebar");
 		expect(html).toContain("Show right-edge citation sidebar in Google Docs &amp; Word for the Web");
 		expect(html).toContain('id="gdocs-sidebar-enabled-toggle"');
 		expect(html).toContain('id="gdocs-theme-select"');
+		expect(html).toContain('id="cite-engine-select"');
+		expect(html).toContain('id="cite-style-select"');
+		expect(html).toContain('id="cite-style-preview"');
+		expect(html).toContain('id="cite-preview-types"');
+		expect(html).toContain('data-ref-type="journalArticle"');
+		expect(html).toContain('data-ref-type="book"');
+		expect(html).toContain('data-ref-type="bookSection"');
+		expect(html).toContain('data-ref-type="webpage"');
+		expect(html).toContain('data-ref-type="conferencePaper"');
+		expect(html).toContain('data-ref-type="thesis"');
+		expect(html).toContain('data-ref-type="all"');
+		expect(html).toContain("Follow Zinc Desktop");
+		expect(html).toContain("citeproc-rs");
+		expect(html).toContain("citeproc-js");
+		expect(html).toContain("Hayagriva");
 		expect(html).toContain("Match Zinc Desktop / System");
 		expect(html).toContain("Background Host");
 		expect(html).toContain("Web-Only Browser Library");
 		expect(html).not.toMatch(/\son[a-z]+\s*=/i);
 		expect(html).not.toContain("Zotero Next");
 
-		// Verify initOptions reads & persists gdocsSidebarEnabled + gdocsTheme
+		// Verify initOptions reads & persists gdocsSidebarEnabled, gdocsTheme, citeEngine, citeStyle
+		// and renders/updates the live preview when switching APA -> Vancouver
 		const sentMessages: Array<Record<string, unknown>> = [];
 		let savedSettings: ExtensionSettings = {
 			...DEFAULT_SETTINGS,
 			gdocsSidebarEnabled: false,
 			gdocsTheme: "dark",
+			citeEngine: "citeproc-rs",
+			citeStyle: "apa",
 		};
 		globalThis.chrome = {
 			runtime: {
@@ -870,9 +894,335 @@ describe("Google Docs Citation Sidebar settings & Options UI wiring", () => {
 						reply = { ok: true, mode: "desktop", collections: [], recentSaves: [] };
 					} else if (msg.type === "zinc:getTranslatorStatus") {
 						reply = { ok: true, status: { installed: false, availableCount: 0, indexedCount: 0, cachedCount: 0, cacheBytes: 0, stale: false } };
+					} else if (msg.type === "zinc:options:citeStyles") {
+						reply = {
+							ok: true,
+							mode: "desktop",
+							data: {
+								styles: [
+									{ id: "apa", title: "APA 7th edition", category: "author-date" },
+									{ id: "vancouver", title: "Vancouver", category: "numeric" },
+									{ id: "bmj", title: "BMJ", category: "numeric" },
+								],
+							},
+						};
+					} else if (msg.type === "zinc:options:citePreview") {
+						const style = typeof msg.style === "string" ? msg.style : "apa";
+						const refType = typeof msg.refType === "string" ? (msg.refType as never) : undefined;
+						const local = formatCitationPreviewLocal(style, undefined, refType);
+						reply = {
+							ok: true,
+							mode: "desktop",
+							data: {
+								...local,
+								engine: msg.engine === "auto" || !msg.engine ? "citeproc-rs" : String(msg.engine),
+							},
+						};
 					}
 					if (cb) cb(reply);
 					return Promise.resolve(reply);
+				},
+			},
+		} as unknown as ChromeApi;
+
+		const nodes: Record<string, Record<string, any>> = {};
+		const engineRadios: Record<string, Record<string, any>> = {};
+		const makeNode = (id = ""): Record<string, any> => ({
+			id,
+			value: "",
+			checked: false,
+			disabled: false,
+			textContent: "",
+			className: "",
+			title: "",
+			children: [] as Array<Record<string, any>>,
+			listeners: {} as Record<string, (ev?: unknown) => void>,
+			addEventListener(evt: string, fn: (ev?: unknown) => void) {
+				this.listeners[evt] = fn;
+			},
+			querySelector(sel: string) {
+				if (sel.includes('name="mode"')) return nodes["mode-auto"];
+				if (sel.includes('name="citeEngine"')) {
+					const valMatch = /value="([^"]+)"/.exec(sel);
+					if (valMatch) return engineRadios[valMatch[1]!] ?? null;
+					return Object.values(engineRadios).find((r) => r.checked) ?? null;
+				}
+				return null;
+			},
+			replaceChildren() {
+				this.children = [];
+				this.textContent = "";
+			},
+			appendChild(child: Record<string, any>) {
+				this.children.push(child);
+				return child;
+			},
+		});
+		nodes["mode-auto"] = { ...makeNode("mode-auto"), value: "auto", checked: true };
+		for (const choice of CITE_ENGINE_CHOICES) {
+			engineRadios[choice] = {
+				...makeNode(`cite-engine-${choice}`),
+				value: choice,
+				checked: choice === "auto",
+			};
+		}
+		(globalThis as { document?: unknown }).document = {
+			getElementById: (id: string) => (nodes[id] ??= makeNode(id)),
+			createElement: (tag = "div") => ({ ...makeNode(), tagName: tag.toUpperCase() }),
+		};
+
+		await initOptions();
+
+		expect(nodes["gdocs-sidebar-enabled-toggle"]!.checked).toBe(false);
+		expect(nodes["gdocs-theme-select"]!.value).toBe("dark");
+		expect(engineRadios["citeproc-rs"]!.checked).toBe(true);
+		expect(nodes["cite-style-select"]!.value).toBe("apa");
+		// Style select merged remote BMJ with all 7 built-in presets
+		expect(
+			nodes["cite-style-select"]!.children.some((opt: { value?: string }) => opt.value === "bmj"),
+		).toBe(true);
+		expect(nodes["cite-style-select"]!.children.length).toBeGreaterThanOrEqual(8);
+		// Initial live preview rendered APA in-text + 2-entry bibliography + Desktop engine badge
+		expect(nodes["cite-preview-badge"]!.textContent).toBe("citeproc-rs · Live");
+		expect(nodes["cite-preview-intext"]!.textContent).toContain("Smith et al., 2020");
+		expect(nodes["cite-preview-intext"]!.textContent).toContain("Jones, 2021");
+		expect(nodes["cite-preview-bib"]!.children).toHaveLength(2);
+		expect(nodes["cite-preview-bib"]!.textContent).toContain("The Lancet");
+
+		// Switch citation style from APA -> Vancouver and verify preview updates live immediately!
+		nodes["cite-style-select"]!.value = "vancouver";
+		nodes["cite-style-select"]!.listeners.change?.();
+		for (let i = 0; i < 20; i++) await Promise.resolve();
+
+		expect(nodes["cite-preview-intext"]!.textContent).toBe("(1, 2)");
+		expect(nodes["cite-preview-bib"]!.textContent).toContain("1. Smith A, Patel R, Chen L.");
+		expect(nodes["cite-preview-bib"]!.textContent).toContain("2. Jones B.");
+
+		// Switch preview reference type chips (book -> bookSection -> webpage -> all) and verify live DOM updates
+		const clickRefChip = async (refType: string) => {
+			nodes["cite-preview-types"]!.listeners.click?.({
+				target: { dataset: { refType } },
+			});
+			for (let i = 0; i < 20; i++) await Promise.resolve();
+		};
+
+		await clickRefChip("book");
+		expect(nodes["cite-preview-bib"]!.textContent).toContain("Principles of Evidence-Based Medicine");
+		expect(nodes["cite-preview-bib"]!.textContent).toContain("Oxford University Press");
+
+		await clickRefChip("bookSection");
+		expect(nodes["cite-preview-bib"]!.textContent).toContain("Handbook of Clinical Research Methods");
+		expect(nodes["cite-preview-bib"]!.textContent).toContain("In:");
+
+		await clickRefChip("webpage");
+		expect(nodes["cite-preview-bib"]!.textContent).toContain("WHO Clinical Trials Registry");
+		expect(nodes["cite-preview-bib"]!.textContent).toContain("https://www.who.int/clinical-trials/consort-2025");
+
+		await clickRefChip("all");
+		expect(nodes["cite-preview-bib"]!.children).toHaveLength(4);
+		expect(nodes["cite-preview-bib"]!.textContent).toContain("The Lancet");
+		expect(nodes["cite-preview-bib"]!.textContent).toContain("Principles of Evidence-Based Medicine");
+		expect(nodes["cite-preview-bib"]!.textContent).toContain("Handbook of Clinical Research Methods");
+		expect(nodes["cite-preview-bib"]!.textContent).toContain("WHO Clinical Trials Registry");
+
+		// Switch engine radio to citeproc-js, flip sidebar controls, and submit form
+		for (const r of Object.values(engineRadios)) r.checked = false;
+		engineRadios["citeproc-js"]!.checked = true;
+		nodes["cite-engine-select"]!.listeners.change?.();
+		for (let i = 0; i < 20; i++) await Promise.resolve();
+		expect(nodes["cite-preview-badge"]!.textContent).toBe("citeproc-js · Live");
+
+		nodes["gdocs-sidebar-enabled-toggle"]!.checked = true;
+		nodes["gdocs-theme-select"]!.value = "light";
+		nodes["options-form"]!.listeners.submit?.({ preventDefault() {} });
+		for (let i = 0; i < 20; i++) await Promise.resolve();
+
+		const saveCall = sentMessages.find((m) => m.type === "zinc:saveSettings") as
+			| { settings?: ExtensionSettings }
+			| undefined;
+		expect(saveCall?.settings?.gdocsSidebarEnabled).toBe(true);
+		expect(saveCall?.settings?.gdocsTheme).toBe("light");
+		expect(saveCall?.settings?.citeEngine).toBe("citeproc-js");
+		expect(saveCall?.settings?.citeStyle).toBe("vancouver");
+	});
+
+	test("citeEngine and citeStyle defaults, validation, sanitization, and wire passing (auto omits engine; explicit engine sends it)", async () => {
+		expect(CITE_ENGINE_CHOICES).toEqual(["auto", "citeproc-rs", "citeproc-js", "hayagriva"]);
+		expect(DEFAULT_SETTINGS.citeEngine).toBe("auto");
+		expect(DEFAULT_SETTINGS.citeStyle).toBe("apa");
+		expect(OPTIONS_DEFAULT_SETTINGS.citeEngine).toBe("auto");
+		expect(OPTIONS_DEFAULT_SETTINGS.citeStyle).toBe("apa");
+
+		const trimmed = validateSettings({ citeEngine: "citeproc-js", citeStyle: "  ieee  " });
+		expect(trimmed.ok).toBe(true);
+		if (trimmed.ok) {
+			expect(trimmed.settings.citeEngine).toBe("citeproc-js");
+			expect(trimmed.settings.citeStyle).toBe("ieee");
+		}
+		expect(validateSettings({ citeEngine: "bogus-engine" as never }).ok).toBe(false);
+		expect(validateSettings({ citeStyle: "   " }).ok).toBe(false);
+
+		// Persistence round-trip via loadSettings / saveSettings
+		const store: Record<string, unknown> = {};
+		globalThis.chrome = {
+			storage: {
+				local: {
+					get: async () => ({ ...store }),
+					set: async (items) => {
+						Object.assign(store, items);
+					},
+					remove: async () => {},
+				},
+			},
+		} as unknown as ChromeApi;
+		await saveSettings({ citeEngine: "hayagriva", citeStyle: "  vancouver " });
+		const persisted = await loadSettings();
+		expect(persisted.citeEngine).toBe("hayagriva");
+		expect(persisted.citeStyle).toBe("vancouver");
+
+		// Wire passing in ZincTransport.citeDocument & citePreview
+		const postedBodies: Array<Record<string, unknown>> = [];
+		const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith("/api/health")) {
+				return new Response(JSON.stringify({ ok: true, version: "0.6.0" }), { status: 200 });
+			}
+			if (url.endsWith("/api/cite/document")) {
+				const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+				postedBodies.push(parsed);
+				return new Response(
+					JSON.stringify({
+						engine: typeof parsed.engine === "string" ? parsed.engine : "citeproc-rs",
+						citations: [parsed.style === "vancouver" ? "(1, 2)" : "(Smith et al., 2020; Jones, 2021)"],
+						bibliography: '<div class="csl-bib-body"><div class="csl-entry">Entry 1</div><div class="csl-entry">Entry 2</div></div>',
+						citationCount: 1,
+					}),
+					{ status: 200 },
+				);
+			}
+			return new Response("not found", { status: 404 });
+		}) as unknown as typeof fetch;
+
+		const tr = new ZincTransport({ fetch: mockFetch });
+
+		// 1. citeEngine: "auto" -> OMITS "engine" field from JSON body
+		await tr.citeDocument(
+			{ ...DEFAULT_SETTINGS, citeEngine: "auto" },
+			{ style: "apa", citations: [[{ key: "K1" }]] },
+		);
+		expect("engine" in postedBodies[0]!).toBe(false);
+
+		// 2. citeEngine: "citeproc-js" -> SENDS "engine": "citeproc-js"
+		await tr.citeDocument(
+			{ ...DEFAULT_SETTINGS, citeEngine: "citeproc-js" },
+			{ style: "apa", citations: [[{ key: "K1" }]] },
+		);
+		expect(postedBodies[1]!.engine).toBe("citeproc-js");
+
+		// 3. Explicit payload.engine overrides settings.citeEngine
+		await tr.citeDocument(
+			{ ...DEFAULT_SETTINGS, citeEngine: "citeproc-js" },
+			{ style: "apa", engine: "hayagriva", citations: [[{ key: "K1" }]] },
+		);
+		expect(postedBodies[2]!.engine).toBe("hayagriva");
+
+		// 4. citePreview tries Desktop /api/cite/document with 2 inline sample items
+		const desktopPreview = await tr.citePreview(
+			{ ...DEFAULT_SETTINGS, citeEngine: "citeproc-js" },
+			"vancouver",
+		);
+		expect(desktopPreview.ok).toBe(true);
+		expect(desktopPreview.mode).toBe("desktop");
+		if (desktopPreview.ok) {
+			expect(desktopPreview.data.engine).toBe("citeproc-js");
+			expect(desktopPreview.data.citations).toEqual(["(1, 2)"]);
+		}
+		expect(postedBodies[3]!.engine).toBe("citeproc-js");
+		expect(Array.isArray(postedBodies[3]!.items)).toBe(true);
+		expect((postedBodies[3]!.items as unknown[]).length).toBe(2);
+
+		// 5. citePreview in browser/native mode falls back with ZERO Desktop fetches
+		const countBefore = postedBodies.length;
+		const localPreview = await tr.citePreview(
+			{ ...DEFAULT_SETTINGS, mode: "browser" },
+			"vancouver",
+		);
+		expect(postedBodies.length).toBe(countBefore);
+		expect(localPreview.ok).toBe(true);
+		expect(localPreview.mode).toBe("browser");
+		if (localPreview.ok) {
+			expect(localPreview.data.engine).toBe("zinc-local");
+			expect(localPreview.data.citations).toEqual(["(1, 2)"]);
+			expect(localPreview.data.bibliography).toContain("The Lancet");
+			expect(localPreview.data.bibliography).toContain("New England Journal of Medicine");
+		}
+	});
+
+	test("sanitizes citation preview HTML strictly via allowlist (strips script/img/attrs, keeps inline formatting)", () => {
+		const malicious =
+			'<script>alert("xss")</script><img src=x onerror=alert(1)><span onclick="evil()" style="color:red">Smith</span> <i class="x">et al.</i>, <b>2020</b><sup>1</sup><sub>a</sub> <a href="javascript:alert(1)">Link</a>';
+		const nodes = parseSanitizedCiteHtml(malicious);
+
+		const serialized = JSON.stringify(nodes);
+		expect(serialized).not.toContain("alert");
+		expect(serialized).not.toContain("script");
+		expect(serialized).not.toContain("img");
+		expect(serialized).not.toContain("onclick");
+		expect(serialized).not.toContain("javascript:");
+		expect(nodes).toEqual([
+			{ type: "element", tag: "span", children: [{ type: "text", text: "Smith" }] },
+			{ type: "text", text: " " },
+			{ type: "element", tag: "i", children: [{ type: "text", text: "et al." }] },
+			{ type: "text", text: ", " },
+			{ type: "element", tag: "b", children: [{ type: "text", text: "2020" }] },
+			{ type: "element", tag: "sup", children: [{ type: "text", text: "1" }] },
+			{ type: "element", tag: "sub", children: [{ type: "text", text: "a" }] },
+			{ type: "text", text: " " },
+			{ type: "text", text: "Link" },
+		]);
+
+		const entries = extractBibliographyEntries(
+			'<div class="csl-bib-body"><div class="csl-entry">Entry <i>One</i></div><div class="csl-entry">Entry <b>Two</b></div></div>',
+		);
+		expect(entries).toEqual(["Entry <i>One</i>", "Entry <b>Two</b>"]);
+
+		expect(formatPreviewBadgeInfo("desktop", "citeproc-rs").label).toBe("citeproc-rs · Live");
+		expect(formatPreviewBadgeInfo("desktop", "citeproc-js").label).toBe("citeproc-js · Live");
+		expect(formatPreviewBadgeInfo("desktop", "hayagriva").label).toBe("Hayagriva · Live");
+		expect(formatPreviewBadgeInfo("offline", "zinc-local").label).toBe("Built-in preview");
+		expect(mergeCiteStyleCatalog([{ id: "bmj", title: "BMJ" }]).some((s) => s.id === "bmj")).toBe(true);
+	});
+
+	test("sequence-guards stale async citePreview responses so older selections never overwrite newer ones", async () => {
+		const pendingPreviews: Array<{
+			style: string;
+			resolve: (reply: unknown) => void;
+		}> = [];
+
+		globalThis.chrome = {
+			runtime: {
+				sendMessage: (msg: Record<string, unknown>) => {
+					if (msg.type === "zinc:getSettings") {
+						return Promise.resolve({ ok: true, settings: DEFAULT_SETTINGS });
+					}
+					if (msg.type === "zinc:getState") {
+						return Promise.resolve({ ok: true, mode: "desktop", collections: [], recentSaves: [] });
+					}
+					if (msg.type === "zinc:getTranslatorStatus") {
+						return Promise.resolve({
+							ok: true,
+							status: { installed: false, availableCount: 0, indexedCount: 0, cachedCount: 0, cacheBytes: 0, stale: false },
+						});
+					}
+					if (msg.type === "zinc:options:citeStyles") {
+						return Promise.resolve({ ok: true, mode: "desktop", data: { styles: [] } });
+					}
+					if (msg.type === "zinc:options:citePreview") {
+						return new Promise((resolve) => {
+							pendingPreviews.push({ style: String(msg.style ?? "apa"), resolve });
+						});
+					}
+					return Promise.resolve({ ok: true });
 				},
 			},
 		} as unknown as ChromeApi;
@@ -886,39 +1236,147 @@ describe("Google Docs Citation Sidebar settings & Options UI wiring", () => {
 			textContent: "",
 			className: "",
 			title: "",
+			children: [] as Array<Record<string, any>>,
 			listeners: {} as Record<string, (ev?: unknown) => void>,
 			addEventListener(evt: string, fn: (ev?: unknown) => void) {
 				this.listeners[evt] = fn;
 			},
-			querySelector(sel: string) {
-				if (sel.includes('name="mode"')) return nodes["mode-auto"];
+			querySelector() {
 				return null;
 			},
-			replaceChildren() {},
-			appendChild() {},
+			replaceChildren() {
+				this.children = [];
+				this.textContent = "";
+			},
+			appendChild(child: Record<string, any>) {
+				this.children.push(child);
+				return child;
+			},
 		});
-		nodes["mode-auto"] = { ...makeNode("mode-auto"), value: "auto", checked: true };
 		(globalThis as { document?: unknown }).document = {
 			getElementById: (id: string) => (nodes[id] ??= makeNode(id)),
-			createElement: () => makeNode(),
+			createElement: (tag = "div") => ({ ...makeNode(), tagName: tag.toUpperCase() }),
 		};
 
-		await initOptions();
-
-		expect(nodes["gdocs-sidebar-enabled-toggle"]!.checked).toBe(false);
-		expect(nodes["gdocs-theme-select"]!.value).toBe("dark");
-
-		// Flip controls in DOM and submit form
-		nodes["gdocs-sidebar-enabled-toggle"]!.checked = true;
-		nodes["gdocs-theme-select"]!.value = "light";
-		nodes["options-form"]!.listeners.submit?.({ preventDefault() {} });
+		const initPromise = initOptions();
 		for (let i = 0; i < 20; i++) await Promise.resolve();
+		expect(pendingPreviews).toHaveLength(1);
+		expect(pendingPreviews[0]!.style).toBe("apa");
 
-		const saveCall = sentMessages.find((m) => m.type === "zinc:saveSettings") as
-			| { settings?: ExtensionSettings }
-			| undefined;
-		expect(saveCall?.settings?.gdocsSidebarEnabled).toBe(true);
-		expect(saveCall?.settings?.gdocsTheme).toBe("light");
+		// Switch rapidly to vancouver before initial APA preview returns
+		nodes["cite-style-select"]!.value = "vancouver";
+		nodes["cite-style-select"]!.listeners.change?.();
+		for (let i = 0; i < 10; i++) await Promise.resolve();
+		expect(pendingPreviews).toHaveLength(2);
+		expect(pendingPreviews[1]!.style).toBe("vancouver");
+
+		// Resolve the NEWER vancouver preview first
+		pendingPreviews[1]!.resolve({
+			ok: true,
+			mode: "desktop",
+			data: {
+				style: "vancouver",
+				engine: "citeproc-rs",
+				citations: ["(1, 2)"],
+				bibliography: '<div class="csl-entry">1. Smith A.</div>',
+				citationCount: 1,
+			},
+		});
+		for (let i = 0; i < 15; i++) await Promise.resolve();
+		expect(nodes["cite-preview-intext"]!.textContent).toBe("(1, 2)");
+
+		// Now resolve the STALE APA preview — must NOT overwrite Vancouver!
+		pendingPreviews[0]!.resolve({
+			ok: true,
+			mode: "desktop",
+			data: {
+				style: "apa",
+				engine: "citeproc-rs",
+				citations: ["(Smith et al., 2020; Jones, 2021)"],
+				bibliography: '<div class="csl-entry">Smith, A. (2020).</div>',
+				citationCount: 1,
+			},
+		});
+		await initPromise;
+		for (let i = 0; i < 15; i++) await Promise.resolve();
+		expect(nodes["cite-preview-intext"]!.textContent).toBe("(1, 2)");
+	});
+
+	test("formatCitationPreviewLocal & ZincTransport.citePreview render distinct previews per reference type (book, bookSection, webpage, conferencePaper, thesis, all)", async () => {
+		const article = formatCitationPreviewLocal("apa", undefined, "journalArticle");
+		const book = formatCitationPreviewLocal("apa", undefined, "book");
+		const chapter = formatCitationPreviewLocal("apa", undefined, "bookSection");
+		const webpage = formatCitationPreviewLocal("apa", undefined, "webpage");
+		const conf = formatCitationPreviewLocal("apa", undefined, "conferencePaper");
+		const thesis = formatCitationPreviewLocal("apa", undefined, "thesis");
+		const all = formatCitationPreviewLocal("apa", undefined, "all");
+
+		expect(article.citations[0]).toContain("Smith et al., 2020");
+		expect(book.citations[0]).toBe("(Williams &amp; Chen, 2022)");
+		expect(book.bibliography).toContain("<i>Principles of Evidence-Based Medicine</i> (3rd ed.)");
+		expect(book.bibliography).toContain("Oxford University Press");
+
+		expect(chapter.citations[0]).toBe("(Morales, 2023)");
+		expect(chapter.bibliography).toContain("In H. Brooks &amp; T. Reed (Eds.), <i>Handbook of Clinical Research Methods</i> (pp. 145-172).");
+		expect(chapter.bibliography).toContain("Cambridge University Press");
+
+		expect(webpage.citations[0]).toBe("(World Health Organization, 2025)");
+		expect(webpage.bibliography).toContain("<i>WHO Clinical Trials Registry</i>");
+		expect(webpage.bibliography).toContain("Retrieved 2026-03-10, from https://www.who.int/clinical-trials/consort-2025");
+
+		expect(conf.citations[0]).toBe("(Nair &amp; Weber, 2024)");
+		expect(conf.bibliography).toContain("In <i>Proceedings of the ACM Symposium on Document Engineering</i> (pp. 88-97).");
+		expect(conf.bibliography).toContain("San Jose, CA: ACM");
+
+		expect(thesis.citations[0]).toBe("(Henderson, 2024)");
+		expect(thesis.bibliography).toContain("<i>Machine perfusion biomarkers for early allograft viability assessment</i> [PhD thesis, University of Cambridge].");
+
+		expect(extractBibliographyEntries(all.bibliography)).toHaveLength(4);
+		expect(all.bibliography).toContain("The Lancet");
+		expect(all.bibliography).toContain("Principles of Evidence-Based Medicine");
+		expect(all.bibliography).toContain("Handbook of Clinical Research Methods");
+		expect(all.bibliography).toContain("WHO Clinical Trials Registry");
+
+		// Distinct outputs across reference types
+		expect(new Set([article.bibliography, book.bibliography, chapter.bibliography, webpage.bibliography, conf.bibliography, thesis.bibliography, all.bibliography]).size).toBe(7);
+
+		// Verify ZincTransport.citePreview sends the matching itemType inline to Desktop /api/cite/document
+		const seenItems: Array<Array<Record<string, unknown>>> = [];
+		const tr = new ZincTransport({
+			fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input);
+				if (url.endsWith("/api/health")) {
+					return new Response(JSON.stringify({ ok: true, version: "0.6.0" }), { status: 200 });
+				}
+				if (url.endsWith("/api/cite/document")) {
+					const body = JSON.parse(String(init?.body ?? "{}")) as { items?: Array<Record<string, unknown>> };
+					seenItems.push(body.items ?? []);
+					return new Response(
+						JSON.stringify({
+							engine: "citeproc-rs",
+							citations: ["(Williams & Chen, 2022)"],
+							bibliography: '<div class="csl-entry">Book Bib</div>',
+							citationCount: 1,
+						}),
+						{ status: 200 },
+					);
+				}
+				return new Response("not found", { status: 404 });
+			}) as unknown as typeof fetch,
+		});
+
+		const bookRes = await tr.citePreview(DEFAULT_SETTINGS, "apa", "auto", undefined, "book");
+		expect(bookRes.ok).toBe(true);
+		expect(seenItems[0]?.map((i) => i.itemType)).toEqual(["book"]);
+
+		const allRes = await tr.citePreview(DEFAULT_SETTINGS, "apa", "auto", undefined, "all");
+		expect(allRes.ok).toBe(true);
+		expect(seenItems[1]?.map((i) => i.itemType)).toEqual([
+			"journalArticle",
+			"book",
+			"bookSection",
+			"webpage",
+		]);
 	});
 });
 
@@ -1364,6 +1822,8 @@ describe("background.ts — zinc:gdocs:uiTheme routing", () => {
 	let prevChrome: ChromeApi | undefined;
 	let listeners: Listener[] = [];
 	const origUiTheme = transport.uiTheme.bind(transport);
+	const origCitePreview = transport.citePreview.bind(transport);
+	const origCiteStyles = transport.citeStyles.bind(transport);
 
 	beforeEach(() => {
 		prevChrome = globalThis.chrome;
@@ -1408,6 +1868,8 @@ describe("background.ts — zinc:gdocs:uiTheme routing", () => {
 
 	afterEach(() => {
 		transport.uiTheme = origUiTheme;
+		transport.citePreview = origCitePreview;
+		transport.citeStyles = origCiteStyles;
 		globalThis.chrome = prevChrome;
 	});
 
@@ -1426,6 +1888,66 @@ describe("background.ts — zinc:gdocs:uiTheme routing", () => {
 			ok: true,
 			mode: "desktop",
 			data: { available: true, dark: true, canvas: "#191724", card: "#26233a", ink: "#e0def4" },
+		});
+	});
+
+	test("routes zinc:options:citeStyles and zinc:options:citePreview to transport", async () => {
+		const seenPreviewCalls: Array<{ style?: string; engine?: string; refType?: string }> = [];
+		transport.citeStyles = (async () => ({
+			ok: true,
+			mode: "desktop",
+			data: { styles: [{ id: "apa", title: "APA 7th edition" }] },
+		})) as typeof transport.citeStyles;
+		transport.citePreview = (async (_settings, style, engine, _locale, refType) => {
+			seenPreviewCalls.push({ style, engine, refType });
+			return {
+				ok: true,
+				mode: "desktop",
+				data: {
+					style: style ?? "apa",
+					engine: engine === "auto" || !engine ? "citeproc-rs" : engine,
+					citations: ["(1, 2)"],
+					bibliography: '<div class="csl-entry">1. Smith A.</div>',
+					citationCount: 1,
+				},
+			};
+		}) as typeof transport.citePreview;
+
+		const listener = listeners[listeners.length - 1]!;
+		const stylesResp = await new Promise<unknown>((resolvePromise) => {
+			listener({ type: "zinc:options:citeStyles" }, { id: EXT_ID }, resolvePromise);
+		});
+		expect(stylesResp).toEqual({
+			ok: true,
+			mode: "desktop",
+			data: { styles: [{ id: "apa", title: "APA 7th edition" }] },
+		});
+
+		const previewResp = await new Promise<unknown>((resolvePromise) => {
+			listener(
+				{
+					type: "zinc:options:citePreview",
+					style: "vancouver",
+					engine: "citeproc-js",
+					refType: "book",
+				},
+				{ id: EXT_ID },
+				resolvePromise,
+			);
+		});
+		expect(seenPreviewCalls).toEqual([
+			{ style: "vancouver", engine: "citeproc-js", refType: "book" },
+		]);
+		expect(previewResp).toEqual({
+			ok: true,
+			mode: "desktop",
+			data: {
+				style: "vancouver",
+				engine: "citeproc-js",
+				citations: ["(1, 2)"],
+				bibliography: '<div class="csl-entry">1. Smith A.</div>',
+				citationCount: 1,
+			},
 		});
 	});
 });

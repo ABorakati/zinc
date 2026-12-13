@@ -277,6 +277,8 @@ describe("validateSettings", () => {
       autoDownloadTranslators: true,
       gdocsSidebarEnabled: false,
       gdocsTheme: "dark",
+      citeEngine: "citeproc-rs",
+      citeStyle: "  vancouver  ",
     });
     expect(res).toEqual({
       ok: true,
@@ -290,6 +292,8 @@ describe("validateSettings", () => {
         autoDownloadTranslators: true,
         gdocsSidebarEnabled: false,
         gdocsTheme: "dark",
+        citeEngine: "citeproc-rs",
+        citeStyle: "vancouver",
       },
     });
 
@@ -301,6 +305,8 @@ describe("validateSettings", () => {
     expect(DEFAULT_SETTINGS.autoDownloadTranslators).toBe(false);
     expect(DEFAULT_SETTINGS.gdocsSidebarEnabled).toBe(true);
     expect(DEFAULT_SETTINGS.gdocsTheme).toBe("auto");
+    expect(DEFAULT_SETTINGS.citeEngine).toBe("auto");
+    expect(DEFAULT_SETTINGS.citeStyle).toBe("apa");
   });
 
   test("migrates legacy default nativeHostName while preserving custom host names", () => {

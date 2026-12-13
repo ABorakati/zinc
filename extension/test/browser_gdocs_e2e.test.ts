@@ -19,8 +19,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import { buildExtension } from "../build.ts";
-import type { GdocsCiteItem } from "../src/gdocs_cite_core.ts";
-import type { CiteSearchItem, CiteStyleSummary } from "../src/types.ts";
+import {
+	formatCitationPreviewLocal,
+	normalizePreviewRefType,
+	type GdocsCiteItem,
+} from "../src/gdocs_cite_core.ts";
+import { DEFAULT_SETTINGS, type CiteSearchItem, type CiteStyleSummary } from "../src/types.ts";
 
 const EXT_ROOT = resolve(import.meta.dir, "..");
 
@@ -870,6 +874,76 @@ describeChromium("Real Chromium CDP E2E — Google Docs, Rich Browser Editor & N
 						headers: { "Content-Type": "text/html; charset=utf-8" },
 					});
 				}
+				if (path === "/options/options.html") {
+					const rawHtml = readFileSync(join(extOutDir, "options", "options.html"), "utf8");
+					const shim = `<script>
+window.chrome = {
+  runtime: {
+    sendMessage: async (msg) => {
+      if (!msg || typeof msg !== "object") return { ok: false };
+      if (msg.type === "zinc:getSettings") {
+        return { ok: true, settings: window.__zincMockSettings };
+      }
+      if (msg.type === "zinc:saveSettings") {
+        window.__zincMockSettings = { ...window.__zincMockSettings, ...msg.settings };
+        return { ok: true, settings: window.__zincMockSettings };
+      }
+      if (msg.type === "zinc:getState") {
+        return { ok: true, mode: "desktop", desktopVersion: "0.6.0", collections: [], recentSaves: [] };
+      }
+      if (msg.type === "zinc:getTranslatorStatus") {
+        return { ok: true, status: { installed: false, availableCount: 0, indexedCount: 0, cachedCount: 0, cacheBytes: 0, stale: false } };
+      }
+      if (msg.type === "zinc:options:citeStyles") {
+        const res = await fetch("/api/cite/styles");
+        return { ok: true, mode: "desktop", data: { styles: await res.json() } };
+      }
+      if (msg.type === "zinc:options:citePreview") {
+        const res = await fetch("/api/options/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ style: msg.style, engine: msg.engine, refType: msg.refType }),
+        });
+        return { ok: true, mode: "desktop", data: await res.json() };
+      }
+      return { ok: true };
+    },
+  },
+};
+window.__zincMockSettings = ${JSON.stringify({ ...DEFAULT_SETTINGS, citeEngine: "citeproc-rs", citeStyle: "apa" })};
+</script>`;
+					return new Response(rawHtml.replace('<script type="module" src="options.js"></script>', `${shim}\n    <script type="module" src="options.js"></script>`), {
+						status: 200,
+						headers: { "Content-Type": "text/html; charset=utf-8" },
+					});
+				}
+				if (path === "/options/options.css") {
+					return new Response(readFileSync(join(extOutDir, "options", "options.css"), "utf8"), {
+						status: 200,
+						headers: { "Content-Type": "text/css; charset=utf-8" },
+					});
+				}
+				if (path === "/options/options.js") {
+					return new Response(readFileSync(join(extOutDir, "options", "options.js"), "utf8"), {
+						status: 200,
+						headers: { "Content-Type": "application/javascript; charset=utf-8" },
+					});
+				}
+				if (path === "/api/options/preview" && req.method === "POST") {
+					const body = (await req.json()) as {
+						style?: string;
+						engine?: string;
+						refType?: string;
+					};
+					const style = typeof body.style === "string" && body.style.trim() ? body.style.trim() : "apa";
+					const engine =
+						body.engine === "citeproc-js" || body.engine === "hayagriva" || body.engine === "citeproc-rs"
+							? body.engine
+							: "citeproc-rs";
+					const refType = normalizePreviewRefType(body.refType);
+					const preview = formatCitationPreviewLocal(style, undefined, refType);
+					return Response.json({ ...preview, engine });
+				}
 				if (path === "/notepad") {
 					return new Response(buildNotepadHarnessHtml(), {
 						status: 200,
@@ -1356,9 +1430,13 @@ describeChromium("Real Chromium CDP E2E — Google Docs, Rich Browser Editor & N
 			expect(hiddenState.display).toBe("none");
 			expect(hiddenState.theme).toBe("light");
 
-			await cdp.evaluate(`window.__zincEmitStorageChange("zincSettings", { gdocsSidebarEnabled: true, gdocsTheme: "auto" })`);
-			const restoredDisplay = await cdp.evaluate<string>(`document.getElementById("zinc-gdocs-cite-host")?.style.display || ""`);
-			expect(restoredDisplay).toBe("");
+			await cdp.evaluate(`window.__zincEmitStorageChange("zincSettings", { gdocsSidebarEnabled: true, gdocsTheme: "auto", citeEngine: "citeproc-js", citeStyle: "ieee" })`);
+			const restoredState = await cdp.evaluate<{ display: string; citeEngine: string }>(`(() => {
+				const host = document.getElementById("zinc-gdocs-cite-host");
+				return { display: host?.style.display || "", citeEngine: host?.dataset?.citeEngine || "" };
+			})()`);
+			expect(restoredState.display).toBe("");
+			expect(restoredState.citeEngine).toBe("citeproc-js");
 
 			activeDesktopTheme = DESKTOP_LIGHT_THEME;
 			expect(uncaughtErrors).toEqual([]);
@@ -1488,6 +1566,170 @@ describeChromium("Real Chromium CDP E2E — Google Docs, Rich Browser Editor & N
 			expect(notepadValue).toContain("(Smith, 2020)");
 			expect(notepadValue).not.toMatch(/<[a-z][^>]*>/i);
 			expect(notepadValue).not.toContain("#zn-cite:v1:");
+			expect(uncaughtErrors).toEqual([]);
+		} finally {
+			await browser.close();
+		}
+	}, 30_000);
+
+	test("Options UI: renders Citations & Web Sidebar card with live APA -> Vancouver preview in real Chromium (Light & Dark)", async () => {
+		const browser = await launchHeadlessBrowser(CHROMIUM_BIN!);
+		const uncaughtErrors: string[] = [];
+
+		try {
+			const { cdp } = browser;
+			cdp.on("Runtime.exceptionThrown", (params) => {
+				const details = params.exceptionDetails as
+					| { text?: string; exception?: { description?: string } }
+					| undefined;
+				uncaughtErrors.push(details?.exception?.description ?? details?.text ?? "Unknown exception");
+			});
+
+			await cdp.send("Emulation.setDeviceMetricsOverride", {
+				width: 920,
+				height: 980,
+				deviceScaleFactor: 2,
+				mobile: false,
+			});
+			await cdp.send("Emulation.setEmulatedMedia", {
+				features: [{ name: "prefers-color-scheme", value: "light" }],
+			});
+
+			await cdp.send("Page.navigate", { url: `http://127.0.0.1:${serverPort}/options/options.html` });
+			await cdp.waitFor<boolean>(
+				`document.readyState === "complete" && (document.getElementById("cite-preview-intext")?.textContent || "").includes("Smith")`,
+				10_000,
+				"Options live APA preview rendered",
+			);
+
+			const initialState = await cdp.evaluate<{
+				heading: string;
+				badge: string;
+				intext: string;
+				bibEntries: number;
+				hasItalic: boolean;
+				engineChecked: string;
+				styleValue: string;
+			}>(`(() => {
+				const card = document.getElementById("citations-card");
+				const checked = document.querySelector('input[name="citeEngine"]:checked');
+				return {
+					heading: card?.querySelector("#citations-heading")?.textContent?.trim() || "",
+					badge: document.getElementById("cite-preview-badge")?.textContent?.trim() || "",
+					intext: document.getElementById("cite-preview-intext")?.textContent?.trim() || "",
+					bibEntries: document.querySelectorAll("#cite-preview-bib .cite-preview-entry").length,
+					hasItalic: document.querySelectorAll("#cite-preview-bib i").length >= 2,
+					engineChecked: checked ? checked.value : "",
+					styleValue: document.getElementById("cite-style-select")?.value || "",
+				};
+			})()`);
+
+			expect(initialState.heading).toBe("Citations & Web Sidebar");
+			expect(initialState.badge).toBe("citeproc-rs · Live");
+			expect(initialState.intext).toContain("Smith et al., 2020");
+			expect(initialState.intext).toContain("Jones, 2021");
+			expect(initialState.bibEntries).toBe(2);
+			expect(initialState.hasItalic).toBe(true);
+			expect(initialState.engineChecked).toBe("citeproc-rs");
+			expect(initialState.styleValue).toBe("apa");
+
+			// Switch style from APA -> Vancouver and verify live preview updates immediately
+			await cdp.evaluate(`(() => {
+				const sel = document.getElementById("cite-style-select");
+				sel.value = "vancouver";
+				sel.dispatchEvent(new Event("change", { bubbles: true }));
+			})()`);
+			await cdp.waitFor<boolean>(
+				`(document.getElementById("cite-preview-intext")?.textContent || "").trim() === "(1, 2)"`,
+				5_000,
+				"Options live Vancouver preview rendered",
+			);
+			const vancouverBib = await cdp.evaluate<string>(
+				`document.getElementById("cite-preview-bib")?.textContent || ""`,
+			);
+			expect(vancouverBib).toContain("1. Smith A, Patel R, Chen L.");
+			expect(vancouverBib).toContain("2. Jones B.");
+
+			// Switch back to APA and verify Reference Type switcher chips (Book, Webpage, All, then Article)
+			await cdp.evaluate(`(() => {
+				const sel = document.getElementById("cite-style-select");
+				sel.value = "apa";
+				sel.dispatchEvent(new Event("change", { bubbles: true }));
+			})()`);
+			await cdp.waitFor<boolean>(
+				`(document.getElementById("cite-preview-intext")?.textContent || "").includes("Smith et al.")`,
+				5_000,
+				"Options APA preview restored",
+			);
+
+			// Click Book chip
+			await cdp.evaluate(`document.querySelector('.cite-type-chip[data-ref-type="book"]')?.click()`);
+			await cdp.waitFor<boolean>(
+				`(document.getElementById("cite-preview-bib")?.textContent || "").includes("Oxford University Press")`,
+				5_000,
+				"Book preview rendered",
+			);
+			const bookText = await cdp.evaluate<string>(
+				`document.getElementById("cite-preview-intext")?.textContent || ""`,
+			);
+			expect(bookText).toContain("Williams & Chen, 2022");
+
+			// Click Webpage chip
+			await cdp.evaluate(`document.querySelector('.cite-type-chip[data-ref-type="webpage"]')?.click()`);
+			await cdp.waitFor<boolean>(
+				`(document.getElementById("cite-preview-bib")?.textContent || "").includes("WHO Clinical Trials Registry")`,
+				5_000,
+				"Webpage preview rendered",
+			);
+
+			// Click All chip (4 combined entries)
+			await cdp.evaluate(`document.querySelector('.cite-type-chip[data-ref-type="all"]')?.click()`);
+			await cdp.waitFor<boolean>(
+				`document.querySelectorAll("#cite-preview-bib .cite-preview-entry").length === 4`,
+				5_000,
+				"All types 4-entry preview rendered",
+			);
+
+			// Return to Article chip (default) for crisp Light & Dark screenshots showing chips + live preview
+			await cdp.evaluate(`document.querySelector('.cite-type-chip[data-ref-type="journalArticle"]')?.click()`);
+			await cdp.waitFor<boolean>(
+				`document.querySelectorAll("#cite-preview-bib .cite-preview-entry").length === 2 && (document.getElementById("cite-preview-intext")?.textContent || "").includes("Smith et al.")`,
+				5_000,
+				"Article preview restored",
+			);
+
+			const lightShotPath = process.env.ZN_OPTIONS_LIGHT_SCREENSHOT?.trim();
+			const darkShotPath = process.env.ZN_OPTIONS_DARK_SCREENSHOT?.trim();
+			if (lightShotPath || darkShotPath) {
+				await cdp.evaluate(`(() => {
+					const card = document.getElementById("citations-card");
+					card?.scrollIntoView({ block: "center", inline: "center" });
+				})()`);
+				await new Promise((r) => setTimeout(r, 120));
+
+				if (lightShotPath) {
+					const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+					const data = String(shot.data ?? "");
+					expect(data.length).toBeGreaterThan(100);
+					mkdirSync(dirname(lightShotPath), { recursive: true });
+					writeFileSync(lightShotPath, Buffer.from(data, "base64"));
+					expect(existsSync(lightShotPath)).toBe(true);
+				}
+
+				if (darkShotPath) {
+					await cdp.send("Emulation.setEmulatedMedia", {
+						features: [{ name: "prefers-color-scheme", value: "dark" }],
+					});
+					await new Promise((r) => setTimeout(r, 140));
+					const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+					const data = String(shot.data ?? "");
+					expect(data.length).toBeGreaterThan(100);
+					mkdirSync(dirname(darkShotPath), { recursive: true });
+					writeFileSync(darkShotPath, Buffer.from(data, "base64"));
+					expect(existsSync(darkShotPath)).toBe(true);
+				}
+			}
+
 			expect(uncaughtErrors).toEqual([]);
 		} finally {
 			await browser.close();

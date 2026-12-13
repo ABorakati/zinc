@@ -15,6 +15,39 @@ export type SettingsMode = "auto" | "desktop" | "native" | "browser";
 /** User-configured theme preference for the Google Docs citation sidebar. */
 export type GdocsThemeMode = "auto" | "light" | "dark";
 
+/** User-configured citation engine choice for formatting citations and bibliographies. */
+export type CiteEngineChoice = "auto" | "citeproc-rs" | "citeproc-js" | "hayagriva";
+
+/** Explicit citation engine identifier accepted by Zinc Desktop's citation API. */
+export type ConcreteCiteEngine = Exclude<CiteEngineChoice, "auto">;
+
+export const CITE_ENGINE_CHOICES: readonly CiteEngineChoice[] = [
+	"auto",
+	"citeproc-rs",
+	"citeproc-js",
+	"hayagriva",
+] as const;
+
+/** Reference type selector for the live citation & bibliography preview in Options. */
+export type CitePreviewRefType =
+	| "journalArticle"
+	| "book"
+	| "bookSection"
+	| "webpage"
+	| "conferencePaper"
+	| "thesis"
+	| "all";
+
+export const CITE_PREVIEW_REF_TYPES: readonly CitePreviewRefType[] = [
+	"journalArticle",
+	"book",
+	"bookSection",
+	"webpage",
+	"conferencePaper",
+	"thesis",
+	"all",
+] as const;
+
 export interface ExtensionSettings {
 	mode: SettingsMode;
 	desktopPort: number;
@@ -25,6 +58,8 @@ export interface ExtensionSettings {
 	autoDownloadTranslators: boolean;
 	gdocsSidebarEnabled: boolean;
 	gdocsTheme: GdocsThemeMode;
+	citeEngine: CiteEngineChoice;
+	citeStyle: string;
 }
 
 export const DEFAULT_NATIVE_HOST_NAME = "org.zinc.connector_host";
@@ -49,6 +84,8 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
 	autoDownloadTranslators: false,
 	gdocsSidebarEnabled: true,
 	gdocsTheme: "auto",
+	citeEngine: "auto",
+	citeStyle: "apa",
 };
 
 export const STORAGE_KEY_SETTINGS = "zincSettings";
@@ -344,12 +381,14 @@ export interface CiteDocumentClusterInput {
 export interface CiteDocumentPayload {
 	style: string;
 	locale?: string;
+	engine?: ConcreteCiteEngine;
 	format?: "html" | "text";
 	wantBibliography?: boolean;
 	docId?: string;
 	citations?: Array<CiteDocumentClusterInput | GdocsCiteItem[]>;
 	clusters?: Array<CiteDocumentClusterInput | GdocsCiteItem[]>;
 	itemKeys?: string[];
+	items?: Array<Record<string, unknown>>;
 }
 
 export interface CiteDocumentData {
@@ -379,12 +418,26 @@ export interface GdocsCiteDocumentMessage {
 	payload?: CiteDocumentPayload;
 	style?: string;
 	locale?: string;
+	engine?: ConcreteCiteEngine;
 	format?: "html" | "text";
 	wantBibliography?: boolean;
 	docId?: string;
 	citations?: Array<CiteDocumentClusterInput | GdocsCiteItem[]>;
 	clusters?: Array<CiteDocumentClusterInput | GdocsCiteItem[]>;
 	itemKeys?: string[];
+	items?: Array<Record<string, unknown>>;
+}
+
+export interface OptionsCiteStylesMessage {
+	type: "zinc:options:citeStyles";
+}
+
+export interface OptionsCitePreviewMessage {
+	type: "zinc:options:citePreview";
+	style: string;
+	engine?: CiteEngineChoice;
+	locale?: string;
+	refType?: CitePreviewRefType;
 }
 
 export interface DesktopUiThemeData {
@@ -444,7 +497,9 @@ export type ExtensionRpcRequest =
 	| GdocsCiteSearchMessage
 	| GdocsCiteStylesMessage
 	| GdocsCiteDocumentMessage
-	| GdocsUiThemeMessage;
+	| GdocsUiThemeMessage
+	| OptionsCiteStylesMessage
+	| OptionsCitePreviewMessage;
 
 export type GetStateResponse = PopupState | { ok: false; error: string };
 export type SaveCurrentTabResponse = SaveResult;

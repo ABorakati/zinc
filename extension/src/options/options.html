@@ -200,12 +200,13 @@
             </div>
           </section>
 
-          <section class="card" aria-labelledby="gdocs-heading">
+          <section class="card" id="citations-card" aria-labelledby="citations-heading">
             <div class="card-head">
-              <h2 id="gdocs-heading" class="card-title">Google Docs &amp; Word for the Web Sidebar</h2>
+              <h2 id="citations-heading" class="card-title">Citations &amp; Web Sidebar</h2>
               <p class="card-desc">
-                Insert citations and refresh bibliographies inside Google Docs and Word for the Web.
-                Works with Zinc Desktop, the Background Host, or the Web-Only Browser Library.
+                Choose your citation engine and default style, preview formatting live, and control
+                the citation sidebar in Google Docs and Word for the Web. Works with Zinc Desktop,
+                the Background Host, or the Web-Only Browser Library.
               </p>
             </div>
 
@@ -233,7 +234,7 @@
             </div>
 
             <div class="field">
-              <label class="field-label" for="gdocs-theme-select">Citation sidebar theme</label>
+              <label class="field-label" for="gdocs-theme-select">Sidebar theme</label>
               <select
                 id="gdocs-theme-select"
                 class="control select"
@@ -246,6 +247,176 @@
               <span class="field-hint">
                 Matches your active Zinc Desktop theme when open, or your browser appearance when offline.
               </span>
+            </div>
+
+            <fieldset id="cite-engine-select" class="mode-fieldset">
+              <legend class="field-label">Citation engine</legend>
+              <div class="mode-grid">
+                <label class="mode-card">
+                  <input type="radio" name="citeEngine" value="auto" checked />
+                  <span class="mode-card-body">
+                    <span class="mode-card-title">Follow Zinc Desktop</span>
+                    <span class="mode-card-desc">
+                      Uses your Desktop app's configured engine automatically.
+                    </span>
+                  </span>
+                </label>
+
+                <label class="mode-card">
+                  <input type="radio" name="citeEngine" value="citeproc-rs" />
+                  <span class="mode-card-body">
+                    <span class="mode-card-title-row">
+                      <span class="mode-card-title">citeproc-rs</span>
+                      <span class="mode-card-pill mode-card-pill-rec">Recommended</span>
+                    </span>
+                    <span class="mode-card-desc">
+                      Pure-Rust CSL engine built into Zinc.
+                    </span>
+                  </span>
+                </label>
+
+                <label class="mode-card">
+                  <input type="radio" name="citeEngine" value="citeproc-js" />
+                  <span class="mode-card-body">
+                    <span class="mode-card-title">citeproc-js</span>
+                    <span class="mode-card-desc">
+                      Zotero's formatter · Optional JS engine.
+                    </span>
+                  </span>
+                </label>
+
+                <label class="mode-card">
+                  <input type="radio" name="citeEngine" value="hayagriva" />
+                  <span class="mode-card-body">
+                    <span class="mode-card-title">Hayagriva</span>
+                    <span class="mode-card-desc">
+                      Quick preview · Fast native preview.
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
+            <div class="field">
+              <div class="field-label-row">
+                <label class="field-label" for="cite-style-select">Default citation style</label>
+                <input
+                  id="cite-style-filter"
+                  class="style-filter-input hidden"
+                  type="search"
+                  placeholder="Filter styles…"
+                  aria-label="Filter citation styles"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </div>
+              <select
+                id="cite-style-select"
+                class="control select"
+                name="citeStyle"
+              >
+                <option value="apa" selected>APA 7th edition</option>
+                <option value="vancouver">Vancouver</option>
+                <option value="ieee">IEEE</option>
+                <option value="chicago-author-date">Chicago (Author-Date)</option>
+                <option value="harvard-cite-them-right">Harvard</option>
+                <option value="nature">Nature</option>
+                <option value="modern-language-association">MLA 9th edition</option>
+              </select>
+              <span class="field-hint">
+                Default style for Google Docs, Word for the Web, and live previews below.
+              </span>
+            </div>
+
+            <div
+              id="cite-style-preview"
+              class="cite-preview-box"
+              role="region"
+              aria-labelledby="cite-preview-title"
+              aria-live="polite"
+            >
+              <div class="cite-preview-head">
+                <span id="cite-preview-title" class="cite-preview-title">Live preview</span>
+                <span id="cite-preview-badge" class="cite-preview-badge cite-preview-badge-muted">
+                  Built-in preview
+                </span>
+              </div>
+
+              <div
+                id="cite-preview-types"
+                class="cite-preview-types"
+                role="group"
+                aria-label="Preview reference type"
+              >
+                <button
+                  type="button"
+                  class="cite-type-chip active"
+                  data-ref-type="journalArticle"
+                  aria-pressed="true"
+                >
+                  Article
+                </button>
+                <button
+                  type="button"
+                  class="cite-type-chip"
+                  data-ref-type="book"
+                  aria-pressed="false"
+                >
+                  Book
+                </button>
+                <button
+                  type="button"
+                  class="cite-type-chip"
+                  data-ref-type="bookSection"
+                  aria-pressed="false"
+                >
+                  Chapter
+                </button>
+                <button
+                  type="button"
+                  class="cite-type-chip"
+                  data-ref-type="webpage"
+                  aria-pressed="false"
+                >
+                  Webpage
+                </button>
+                <button
+                  type="button"
+                  class="cite-type-chip"
+                  data-ref-type="conferencePaper"
+                  aria-pressed="false"
+                >
+                  Conference
+                </button>
+                <button
+                  type="button"
+                  class="cite-type-chip"
+                  data-ref-type="thesis"
+                  aria-pressed="false"
+                >
+                  Thesis
+                </button>
+                <button
+                  type="button"
+                  class="cite-type-chip"
+                  data-ref-type="all"
+                  aria-pressed="false"
+                >
+                  All
+                </button>
+              </div>
+
+              <div class="cite-preview-section">
+                <div class="cite-preview-label">In-text</div>
+                <div id="cite-preview-intext" class="cite-preview-intext"></div>
+              </div>
+
+              <div class="cite-preview-divider" aria-hidden="true"></div>
+
+              <div class="cite-preview-section">
+                <div class="cite-preview-label">Bibliography</div>
+                <div id="cite-preview-bib" class="cite-preview-bib"></div>
+              </div>
             </div>
           </section>
 

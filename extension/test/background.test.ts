@@ -341,6 +341,8 @@ describe("background.ts — offscreen lifecycle, settings sanitization, and rece
 			autoDownloadTranslators: "always",
 			gdocsSidebarEnabled: "no",
 			gdocsTheme: "neon",
+			citeEngine: "pandoc",
+			citeStyle: "   ",
 		};
 		expect(await loadSettings()).toEqual({
 			mode: DEFAULT_SETTINGS.mode,
@@ -352,6 +354,8 @@ describe("background.ts — offscreen lifecycle, settings sanitization, and rece
 			autoDownloadTranslators: false,
 			gdocsSidebarEnabled: DEFAULT_SETTINGS.gdocsSidebarEnabled,
 			gdocsTheme: DEFAULT_SETTINGS.gdocsTheme,
+			citeEngine: DEFAULT_SETTINGS.citeEngine,
+			citeStyle: DEFAULT_SETTINGS.citeStyle,
 		});
 
 		const updated = await saveSettings({
