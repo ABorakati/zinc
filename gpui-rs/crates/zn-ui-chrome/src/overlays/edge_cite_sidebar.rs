@@ -333,6 +333,16 @@ impl EdgeCiteSidebarView {
         })
     }
 
+    fn copy_cluster_or_top_match(&mut self, cx: &mut Context<Self>) {
+        if !self.cluster.is_empty() {
+            self.copy_cluster(cx);
+            return;
+        }
+        if let Some(first) = self.cached_matches.first().cloned() {
+            self.copy_single_item(&first, cx);
+        }
+    }
+
     fn copy_cluster(&mut self, cx: &mut Context<Self>) {
         if self.cluster.is_empty() {
             return;
@@ -846,20 +856,6 @@ impl Render for EdgeCiteSidebarView {
                                 .text_size(px(11. * theme.scale))
                                 .text_color(theme.muted_foreground)
                                 .child(SharedString::from(count_label)),
-                        )
-                        .child(
-                            button(
-                                "edge-cite-copy-btn",
-                                self.format.copy_button_label(),
-                                Some("copy"),
-                                ButtonVariant::Primary,
-                                28.,
-                                &theme,
-                            )
-                            .debug_selector(|| "edge-cite-copy-btn".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.copy_cluster(cx);
-                            })),
                         ),
                 );
 
@@ -1041,6 +1037,57 @@ impl Render for EdgeCiteSidebarView {
 
             body = body.child(list);
 
+            let has_copy_target = !self.cluster.is_empty() || !self.cached_matches.is_empty();
+            let footer_hint = if !self.cluster.is_empty() {
+                format!("{} selected · Ctrl+Enter", self.cluster.len())
+            } else if let Some(top) = self.cached_matches.first() {
+                format!("Top match: {}", truncate_chars(&top.title, 24))
+            } else {
+                "Type to search library".to_owned()
+            };
+            let footer = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .w_full()
+                .px(px(12.))
+                .py(px(8.))
+                .bg(theme.section_header_bg())
+                .border_t_1()
+                .border_color(theme.section_header_border())
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(SharedString::from(footer_hint)),
+                )
+                .child(
+                    button(
+                        "edge-cite-copy-btn",
+                        self.format.copy_button_label(),
+                        Some("copy"),
+                        if has_copy_target {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Outline
+                        },
+                        28.,
+                        &theme,
+                    )
+                    .debug_selector(|| "edge-cite-copy-btn".into())
+                    .when(!has_copy_target, |d| d.opacity(0.55))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.copy_cluster_or_top_match(cx);
+                    })),
+                );
+
             div()
                 .id("edge-cite-sidebar-root")
                 .debug_selector(|| "edge-cite-sidebar-root".into())
@@ -1116,6 +1163,7 @@ impl Render for EdgeCiteSidebarView {
                 }))
                 .child(header)
                 .child(body)
+                .child(footer)
                 .into_any_element()
         })
     }
