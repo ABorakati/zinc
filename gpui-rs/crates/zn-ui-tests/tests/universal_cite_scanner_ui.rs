@@ -6,6 +6,7 @@
 //! `EnvIsolationGuard` so `data/library.sqlite` and real user prefs are never touched.
 
 use std::fs;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -278,7 +279,7 @@ fn universal_picker_copies_plain_and_rich_html_flashes_and_auto_dismisses(cx: &m
     draw_view(vcx, &picker, 580., 560.);
     click_selector(vcx, &picker, "integration-result-0", 580., 560.);
     click_selector(vcx, &picker, "universal-format-pill-0", 580., 560.);
-    click_selector(vcx, &picker, "integration-citation-submit", 580., 560.);
+    click_selector(vcx, &picker, "cite-picker-copy-btn", 580., 560.);
 
     // Brief confirmation flash appears right after copy.
     assert!(
@@ -293,12 +294,14 @@ fn universal_picker_copies_plain_and_rich_html_flashes_and_auto_dismisses(cx: &m
         plain_copied.contains("Patel") && plain_copied.contains("2026"),
         "unexpected plain formatted citation: {plain_copied}"
     );
-    {
+    let formatted_write_count = {
         let writes = rich_writes.lock().unwrap();
-        assert_eq!(writes.len(), 1);
-        assert!(writes[0].0.contains("Patel"));
-        assert!(!writes[0].1.trim().is_empty());
-    }
+        assert!(!writes.is_empty(), "expected rich HTML clipboard write");
+        let last = writes.last().unwrap();
+        assert!(last.0.contains("Patel"));
+        assert!(!last.1.trim().is_empty());
+        writes.len()
+    };
 
     // After the brief flash window (~320ms), the picker auto-dismisses cleanly.
     vcx.executor().advance_clock(Duration::from_millis(400));
@@ -315,7 +318,7 @@ fn universal_picker_copies_plain_and_rich_html_flashes_and_auto_dismisses(cx: &m
     draw_view(vcx, &picker, 580., 560.);
     click_selector(vcx, &picker, "integration-result-0", 580., 560.);
     click_selector(vcx, &picker, "universal-format-pill-1", 580., 560.);
-    click_selector(vcx, &picker, "integration-citation-submit", 580., 560.);
+    click_selector(vcx, &picker, "cite-picker-copy-btn", 580., 560.);
 
     let bib_plain = vcx
         .read_from_clipboard()
@@ -327,11 +330,12 @@ fn universal_picker_copies_plain_and_rich_html_flashes_and_auto_dismisses(cx: &m
     );
     {
         let writes = rich_writes.lock().unwrap();
-        assert_eq!(writes.len(), 2);
+        assert!(writes.len() > formatted_write_count);
+        let last = writes.last().unwrap();
         assert!(
-            writes[1].1.contains("<i>") || writes[1].1.contains("Lancet"),
+            last.1.contains("<i>") || last.1.contains("Lancet"),
             "expected rich HTML bibliography: {}",
-            writes[1].1
+            last.1
         );
     }
 }
@@ -361,11 +365,11 @@ fn universal_picker_renders_embedded_in_overlay_host_and_copies_pandoc(cx: &mut 
     draw_view(vcx, &overlay, 1024., 760.);
 
     assert!(vcx.debug_bounds("universal-format-pill-3").is_some());
+    click_selector(vcx, &overlay, "universal-format-pill-3", 1024., 760.);
     vcx.simulate_input("patel2026foundation");
     draw_view(vcx, &overlay, 1024., 760.);
     click_selector(vcx, &overlay, "integration-result-0", 1024., 760.);
-    click_selector(vcx, &overlay, "universal-format-pill-3", 1024., 760.);
-    click_selector(vcx, &overlay, "integration-citation-submit", 1024., 760.);
+    click_selector(vcx, &overlay, "cite-picker-copy-btn", 1024., 760.);
 
     let copied = vcx
         .read_from_clipboard()
@@ -662,7 +666,7 @@ fn universal_picker_pin_keeps_picker_open_after_copy(cx: &mut TestAppContext) {
     draw_view(vcx, &picker, 580., 560.);
     click_selector(vcx, &picker, "integration-result-0", 580., 560.);
     click_selector(vcx, &picker, "universal-format-pill-3", 580., 560.);
-    click_selector(vcx, &picker, "integration-citation-submit", 580., 560.);
+    click_selector(vcx, &picker, "cite-picker-copy-btn", 580., 560.);
 
     let copied = vcx
         .read_from_clipboard()
@@ -693,7 +697,7 @@ fn universal_picker_pin_keeps_picker_open_after_copy(cx: &mut TestAppContext) {
         draw_view(vcx, &picker, 580., 560.);
         click_selector(vcx, &picker, "integration-result-0", 580., 560.);
     }
-    click_selector(vcx, &picker, "integration-citation-submit", 580., 560.);
+    click_selector(vcx, &picker, "cite-picker-copy-btn", 580., 560.);
     vcx.executor().advance_clock(Duration::from_millis(800));
     vcx.run_until_parked();
     assert!(
@@ -2234,6 +2238,296 @@ fn standalone_cite_settings_panel_updates_engine_style_sample_and_prefs(cx: &mut
         assert!(
             vcx.read(|cx| state.read(cx).open_dialog.is_none()),
             "second Escape must close the universal citation picker dialog"
+        );
+    }
+}
+
+#[gpui::test]
+fn edge_sidebar_auto_copies_single_and_multi_item_cluster_immediately(cx: &mut TestAppContext) {
+    let (state, _fixture, _env) = open_seeded_state(cx, "edge-autocopy-cluster");
+    state.update(cx, |s, cx| {
+        s.cite_style = "apa".to_owned();
+        s.set_universal_picker_default_format(UniversalCiteFormat::Formatted, cx);
+        s.set_universal_picker_pinned(true, cx);
+        s.set_edge_cite_sidebar_open(true, cx);
+    });
+    cx.run_until_parked();
+
+    let st = state.clone();
+    let (sidebar, vcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st, cx));
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+
+    // 1. Select 1st item (Patel) WITHOUT clicking Copy: clipboard must update immediately.
+    let sidebar_ref = sidebar.clone();
+    vcx.update(|window, cx| {
+        sidebar_ref.update(cx, |v, cx| {
+            v.set_search_query_for_test("patel2026foundation", window, cx);
+        });
+    });
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+    click_selector(vcx, &sidebar, "edge-cite-item-0", EDGE_CITE_SIDEBAR_W, 720.);
+
+    assert!(
+        vcx.debug_bounds("edge-cite-autocopied-badge").is_some(),
+        "expected live auto-copied badge after selecting first item"
+    );
+    let clip_1 = vcx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("clipboard must be populated automatically on first item selection");
+    assert!(
+        clip_1.contains("Patel") && clip_1.contains("2026"),
+        "expected formatted Patel citation on clipboard: {clip_1}"
+    );
+    assert_eq!(
+        vcx.read(|cx| sidebar
+            .read(cx)
+            .live_copied_text_for_test()
+            .map(str::to_owned)),
+        Some(clip_1.clone())
+    );
+
+    // 2. Select 2nd item (Smith) WITHOUT clicking Copy: combined 2-item cluster auto-copies immediately.
+    vcx.update(|window, cx| {
+        sidebar_ref.update(cx, |v, cx| {
+            v.set_search_query_for_test("smith2026enhanced", window, cx);
+        });
+    });
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+    click_selector(vcx, &sidebar, "edge-cite-item-0", EDGE_CITE_SIDEBAR_W, 720.);
+
+    assert!(
+        vcx.debug_bounds("edge-cite-autocopied-badge").is_some(),
+        "expected auto-copied badge after selecting second item"
+    );
+    let clip_2 = vcx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("clipboard must update automatically on second item selection");
+    assert!(
+        clip_2.contains("Patel") && clip_2.contains("Smith"),
+        "expected combined 2-item citation on clipboard without clicking Copy: {clip_2}"
+    );
+    assert_eq!(
+        vcx.read(|cx| sidebar
+            .read(cx)
+            .live_copied_text_for_test()
+            .map(str::to_owned)),
+        Some(clip_2)
+    );
+
+    // 3. Removing 1st chip immediately re-syncs clipboard to the remaining item (Smith only).
+    click_selector(
+        vcx,
+        &sidebar,
+        "edge-cite-chip-remove-0",
+        EDGE_CITE_SIDEBAR_W,
+        720.,
+    );
+    let clip_after_remove = vcx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("clipboard after chip removal");
+    assert!(
+        clip_after_remove.contains("Smith") && !clip_after_remove.contains("Patel"),
+        "removing first chip must re-copy remaining citation immediately: {clip_after_remove}"
+    );
+
+    // 4. Removing the last chip clears `live_copied_text`.
+    click_selector(
+        vcx,
+        &sidebar,
+        "edge-cite-chip-remove-0",
+        EDGE_CITE_SIDEBAR_W,
+        720.,
+    );
+    assert_eq!(
+        vcx.read(|cx| sidebar
+            .read(cx)
+            .live_copied_text_for_test()
+            .map(str::to_owned)),
+        None
+    );
+}
+
+#[gpui::test]
+fn citation_manager_insert_button_copies_and_invokes_system_paste_callback(
+    cx: &mut TestAppContext,
+) {
+    let (state, _fixture, _env) = open_seeded_state(cx, "cite-manager-direct-insert");
+    let paste_calls = Arc::new(AtomicUsize::new(0));
+    let paste_succeeds = Arc::new(AtomicBool::new(true));
+    let paste_calls_cb = Arc::clone(&paste_calls);
+    let paste_succeeds_cb = Arc::clone(&paste_succeeds);
+
+    state.update(cx, |s, cx| {
+        s.cite_style = "apa".to_owned();
+        s.set_universal_picker_default_format(UniversalCiteFormat::Formatted, cx);
+        s.set_universal_picker_pinned(false, cx);
+        s.set_edge_cite_sidebar_open(true, cx);
+        s.set_system_paste_fn(Arc::new(move || {
+            paste_calls_cb.fetch_add(1, Ordering::SeqCst);
+            paste_succeeds_cb.load(Ordering::SeqCst)
+        }));
+    });
+    cx.run_until_parked();
+
+    // 1. EdgeCiteSidebarView Insert button formats/copies, collapses unpinned sidebar, and pastes.
+    {
+        let st = state.clone();
+        let (sidebar, vcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st, cx));
+        draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+
+        assert!(
+            vcx.debug_bounds("edge-cite-insert-btn").is_some(),
+            "expected primary Insert button in edge sidebar footer"
+        );
+        assert!(
+            vcx.debug_bounds("edge-cite-copy-btn").is_some(),
+            "expected secondary Copy button in edge sidebar footer"
+        );
+
+        let sidebar_ref = sidebar.clone();
+        vcx.update(|window, cx| {
+            sidebar_ref.update(cx, |v, cx| {
+                v.set_search_query_for_test("patel2026foundation", window, cx);
+            });
+        });
+        draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+        click_selector(vcx, &sidebar, "edge-cite-item-0", EDGE_CITE_SIDEBAR_W, 720.);
+        click_selector(
+            vcx,
+            &sidebar,
+            "edge-cite-insert-btn",
+            EDGE_CITE_SIDEBAR_W,
+            720.,
+        );
+
+        assert!(
+            !vcx.read(|cx| state.read(cx).edge_cite_sidebar_open),
+            "unpinned edge sidebar should collapse when Insert is clicked"
+        );
+        vcx.executor().advance_clock(Duration::from_millis(150));
+        vcx.run_until_parked();
+
+        assert_eq!(
+            paste_calls.load(Ordering::SeqCst),
+            1,
+            "expected SystemPasteFn to be invoked once after Insert delay"
+        );
+        let clip = vcx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .expect("clipboard populated on Insert");
+        assert!(clip.contains("Patel"), "unexpected clipboard: {clip}");
+    }
+
+    // 2. IntegrationDialogView (Universal mode): Insert invokes SystemPasteFn, and fallback
+    //    toast triggers cleanly when synthetic paste returns `false`.
+    paste_succeeds.store(false, Ordering::SeqCst);
+    {
+        let st = state.clone();
+        let (picker, vcx) =
+            cx.add_window_view(move |_, cx| IntegrationDialogView::new(st, true, cx));
+        state.update(vcx, |s, cx| s.open_universal_cite_picker(cx));
+        draw_view(vcx, &picker, 580., 560.);
+
+        vcx.simulate_input("smith2026enhanced");
+        draw_view(vcx, &picker, 580., 560.);
+        click_selector(vcx, &picker, "integration-result-0", 580., 560.);
+        assert!(
+            vcx.debug_bounds("cite-picker-autocopied-badge").is_some(),
+            "expected auto-copied badge in universal picker"
+        );
+        click_selector(vcx, &picker, "cite-picker-insert-btn", 580., 560.);
+        assert!(
+            vcx.read(|cx| state.read(cx).open_dialog.is_none()),
+            "unpinned universal picker should close on Insert"
+        );
+
+        vcx.executor().advance_clock(Duration::from_millis(150));
+        vcx.run_until_parked();
+
+        assert_eq!(paste_calls.load(Ordering::SeqCst), 2);
+        vcx.read(|cx| {
+            let last_toast = state.read(cx).toasts.last().map(|t| t.title.as_str());
+            assert_eq!(
+                last_toast,
+                Some("Copied — press Ctrl+V to paste"),
+                "fallback toast must appear when OS synthetic paste returns false"
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn citation_manager_style_search_finds_non_popular_styles_and_switches_style(
+    cx: &mut TestAppContext,
+) {
+    let (state, _fixture, _env) = open_seeded_state(cx, "cite-manager-style-search");
+    state.update(cx, |s, cx| {
+        s.cite_style = "apa".to_owned();
+        s.set_universal_picker_default_format(UniversalCiteFormat::Formatted, cx);
+        s.set_universal_picker_pinned(true, cx);
+        s.set_edge_cite_sidebar_open(true, cx);
+    });
+    cx.run_until_parked();
+
+    let st = state.clone();
+    let (sidebar, vcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st, cx));
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 900.);
+
+    // Click the active-style quick chip beside the format pills to jump straight into style search.
+    assert!(
+        vcx.debug_bounds("edge-cite-active-style-btn").is_some(),
+        "expected clickable active-style chip in edge sidebar"
+    );
+    click_selector(
+        vcx,
+        &sidebar,
+        "edge-cite-active-style-btn",
+        EDGE_CITE_SIDEBAR_W,
+        900.,
+    );
+    assert!(
+        vcx.read(|cx| sidebar.read(cx).settings_open_for_test()),
+        "clicking active-style chip must open settings / style picker"
+    );
+    assert!(
+        vcx.debug_bounds("edge-cite-style-search").is_some(),
+        "expected style search box in citation settings"
+    );
+    assert!(
+        vcx.debug_bounds("edge-cite-browse-repo-btn").is_some(),
+        "expected Browse repository button in citation settings"
+    );
+
+    // Search for bundled styles beyond the 7 popular ones (`the-lancet`, `bmj`, `plos-one`).
+    let sidebar_ref = sidebar.clone();
+    for (query, expected_id, selector) in [
+        (
+            "lancet",
+            "the-lancet",
+            "edge-cite-installed-style-the-lancet",
+        ),
+        ("bmj", "bmj", "edge-cite-installed-style-bmj"),
+        ("plos", "plos-one", "edge-cite-installed-style-plos-one"),
+    ] {
+        vcx.update(|window, cx| {
+            sidebar_ref.update(cx, |v, cx| {
+                v.set_style_search_query_for_test(query, window, cx);
+            });
+        });
+        draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 900.);
+        assert!(
+            vcx.debug_bounds(selector).is_some(),
+            "style search for `{query}` must surface `{selector}`"
+        );
+        click_selector(vcx, &sidebar, selector, EDGE_CITE_SIDEBAR_W, 900.);
+        assert_eq!(
+            vcx.read(|cx| state.read(cx).cite_style.clone()),
+            expected_id,
+            "selecting `{selector}` must switch active cite_style to `{expected_id}`"
         );
     }
 }

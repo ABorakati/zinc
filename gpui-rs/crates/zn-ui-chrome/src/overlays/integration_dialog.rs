@@ -19,7 +19,9 @@ use zn_ui_theme::{
     ThemeTokens, WhenExt, ZnTextInput,
 };
 
-use super::edge_cite_sidebar::{cite_settings_tooltip, render_standalone_cite_settings};
+use super::edge_cite_sidebar::{
+    StandaloneStylePickerState, cite_settings_tooltip, render_standalone_cite_settings,
+};
 use super::{MiniJson, dialog_description, dialog_title, parse_mini_json};
 
 /// Preferred native floating window title and initial dimensions `(title, width, height)` for an
@@ -223,6 +225,7 @@ pub(crate) struct BibEntry {
 pub struct IntegrationDialogView {
     pub(crate) state: Entity<AppState>,
     pub(crate) integration_dialog: IntegrationDialogState,
+    style_picker: StandaloneStylePickerState,
     focus_handle: FocusHandle,
     needs_input_focus: bool,
     needs_settings_focus: bool,
@@ -236,6 +239,8 @@ impl IntegrationDialogView {
     pub fn new(state: Entity<AppState>, standalone: bool, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let mut integration_dialog = IntegrationDialogState::new(cx);
+        let style_picker =
+            StandaloneStylePickerState::new(|this: &mut Self, cx| this.handle_escape(cx), cx);
 
         cx.observe(&state, |this, state_entity, cx| {
             zn_ui_theme::hot_call(|| {
@@ -295,6 +300,7 @@ impl IntegrationDialogView {
         Self {
             state,
             integration_dialog,
+            style_picker,
             focus_handle,
             needs_input_focus,
             needs_settings_focus: false,
@@ -335,13 +341,31 @@ impl IntegrationDialogView {
         self.settings_open
     }
 
+    pub fn style_search_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.style_picker.focus_handle(cx)
+    }
+
+    pub fn live_copied_text_for_test(&self) -> Option<&str> {
+        self.integration_dialog.live_copied_text.as_deref()
+    }
+
     fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
         if self.settings_open {
             self.needs_settings_focus = true;
+            self.style_picker
+                .ensure_repo_loaded_if_cached(|this: &mut Self| &mut this.style_picker, cx);
             self.state.update(cx, |st, cx| st.ensure_cite_preview(cx));
         } else {
             self.needs_input_focus = true;
+        }
+        cx.notify();
+    }
+
+    fn on_cite_style_changed(&mut self, cx: &mut Context<Self>) {
+        if self.integration_dialog.is_universal() && !self.integration_dialog.cluster.is_empty() {
+            let state = self.state.clone();
+            self.integration_dialog.sync_universal_cluster(&state, cx);
         }
         cx.notify();
     }
@@ -356,10 +380,17 @@ impl IntegrationDialogView {
         format: UniversalCiteFormat,
         cx: &mut Context<Self>,
     ) {
+        if self.integration_dialog.universal_format == format {
+            return;
+        }
         self.integration_dialog.universal_format = format;
         self.state.update(cx, |st, cx| {
             st.set_universal_picker_last_format(format, cx);
         });
+        if self.integration_dialog.is_universal() && !self.integration_dialog.cluster.is_empty() {
+            let state = self.state.clone();
+            self.integration_dialog.sync_universal_cluster(&state, cx);
+        }
         cx.notify();
     }
 
@@ -639,6 +670,7 @@ pub(crate) struct IntegrationDialogState {
     pub suffix_input: Entity<ZnTextInput>,
     pub universal_format: UniversalCiteFormat,
     pub universal_latex_command: String,
+    pub live_copied_text: Option<String>,
     pub universal_copied_flash: Option<String>,
     pub universal_copied_flash_seq: u64,
 
@@ -714,6 +746,10 @@ impl IntegrationDialogState {
                             };
                             if let Some(item) = next_match {
                                 this.integration_dialog.add_library_item(&item, cx);
+                                if this.integration_dialog.is_universal() {
+                                    let state = this.state.clone();
+                                    this.integration_dialog.sync_universal_cluster(&state, cx);
+                                }
                                 this.integration_dialog
                                     .search_input
                                     .update(cx, |inp, cx| inp.set_text("", cx));
@@ -750,6 +786,10 @@ impl IntegrationDialogState {
                                 }
                             }
                         }
+                        if this.integration_dialog.is_universal() {
+                            let state = this.state.clone();
+                            this.integration_dialog.sync_universal_cluster(&state, cx);
+                        }
                         cx.notify();
                     }
                     TextInputEvent::Cancel => this.handle_escape(cx),
@@ -783,6 +823,7 @@ impl IntegrationDialogState {
             suffix_input,
             universal_format: UniversalCiteFormat::Formatted,
             universal_latex_command: "\\cite".to_owned(),
+            live_copied_text: None,
             universal_copied_flash: None,
             universal_copied_flash_seq: 0,
             selected_style: "apa".to_owned(),
@@ -882,6 +923,7 @@ impl IntegrationDialogState {
                 } else {
                     Some(self.cluster.len() - 1)
                 };
+                self.live_copied_text = None;
                 self.universal_copied_flash = None;
                 if kind == UNIVERSAL_CITE_DIALOG_KIND {
                     let st = state.read(cx);
@@ -986,8 +1028,103 @@ impl IntegrationDialogState {
     pub(crate) fn clear_selection_and_query(&mut self, cx: &mut Context<IntegrationDialogView>) {
         self.cluster.clear();
         self.active_cluster_idx = None;
+        self.live_copied_text = None;
         self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
         self.sync_active_item_inputs(cx);
+    }
+
+    pub(crate) fn sync_universal_cluster(
+        &mut self,
+        state: &Entity<AppState>,
+        cx: &mut Context<IntegrationDialogView>,
+    ) {
+        if !self.is_universal() {
+            return;
+        }
+        if self.cluster.is_empty() {
+            self.live_copied_text = None;
+            return;
+        }
+        let items = self.to_universal_items();
+        let format = self.universal_format;
+        match state.update(cx, |st, cx| {
+            st.sync_universal_cluster_to_clipboard(&items, format, cx)
+        }) {
+            Ok(output) => {
+                self.live_copied_text = Some(output.plain);
+            }
+            Err(_) => {
+                self.live_copied_text = None;
+            }
+        }
+    }
+
+    /// Directly insert the active Universal cluster into the previously focused writing app:
+    /// ensures the cluster is formatted & copied, hides/clears the picker, and dispatches a
+    /// delayed OS paste keystroke via `AppState::trigger_system_paste_async`.
+    pub(crate) fn insert_universal(
+        &mut self,
+        state: &Entity<AppState>,
+        cx: &mut Context<IntegrationDialogView>,
+    ) {
+        if !self.is_universal() || self.cluster.is_empty() {
+            return;
+        }
+        let id = self.dialog_id.clone();
+        let items = self.to_universal_items();
+        let format = self.universal_format;
+        let pinned = state.read(cx).universal_picker_pinned;
+        match state.update(cx, |st, cx| {
+            st.sync_universal_cluster_to_clipboard(&items, format, cx)
+        }) {
+            Ok(output) => {
+                self.universal_copied_flash = Some(truncate_chars(&output.plain, 72));
+                self.universal_copied_flash_seq = self.universal_copied_flash_seq.wrapping_add(1);
+                let flash_seq = self.universal_copied_flash_seq;
+                self.clear_selection_and_query(cx);
+                if pinned {
+                    state.update(cx, |st, cx| {
+                        st.trigger_system_paste_async(120, cx);
+                    });
+                    cx.notify();
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(1600))
+                            .await;
+                        let _ = cx.update(|cx| {
+                            let _ = this.update(cx, |view, cx| {
+                                if view.integration_dialog.universal_copied_flash_seq == flash_seq {
+                                    view.integration_dialog.universal_copied_flash = None;
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    })
+                    .detach();
+                } else {
+                    state.update(cx, |st, cx| {
+                        if !id.is_empty() {
+                            st.answer_integration_dialog(&id, "", None, cx);
+                        } else {
+                            st.open_dialog = None;
+                            cx.notify();
+                        }
+                        st.trigger_system_paste_async(120, cx);
+                    });
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                state.update(cx, |st, cx| {
+                    st.toast(
+                        "Citation insert failed",
+                        Some(err.to_string()),
+                        zn_ui_state::ToastKind::Error,
+                        cx,
+                    );
+                });
+            }
+        }
     }
 
     /// Submit the active integration dialog response to `AppState::answer_integration_dialog`.
@@ -1361,6 +1498,9 @@ impl IntegrationDialogView {
             let settings_panel = render_standalone_cite_settings(
                 "cite-picker",
                 &self.state,
+                &mut self.style_picker,
+                |this: &mut Self| &mut this.style_picker,
+                Self::on_cite_style_changed,
                 theme,
                 move |_window, cx| {
                     view.update(cx, |this, cx| {
@@ -1617,6 +1757,10 @@ impl IntegrationDialogView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.integration_dialog.remove_cluster_item(idx, cx);
+                                    if this.integration_dialog.is_universal() {
+                                        let state = this.state.clone();
+                                        this.integration_dialog.sync_universal_cluster(&state, cx);
+                                    }
                                     cx.notify();
                                 }))
                                 .child(icon("x", 11., theme.muted_foreground)),
@@ -1706,6 +1850,10 @@ impl IntegrationDialogView {
                         .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.integration_dialog.add_library_item(&item_clone, cx);
+                            if this.integration_dialog.is_universal() {
+                                let state = this.state.clone();
+                                this.integration_dialog.sync_universal_cluster(&state, cx);
+                            }
                             cx.notify();
                         }))
                         .child(icon(
@@ -1839,6 +1987,11 @@ impl IntegrationDialogView {
                                                 item.suppress_author = !item.suppress_author;
                                             }
                                         }
+                                        if this.integration_dialog.is_universal() {
+                                            let state = this.state.clone();
+                                            this.integration_dialog
+                                                .sync_universal_cluster(&state, cx);
+                                        }
                                         cx.notify();
                                     })),
                                 ),
@@ -1852,18 +2005,23 @@ impl IntegrationDialogView {
         if is_universal
             && can_submit
             && self.integration_dialog.universal_copied_flash.is_none()
-            && let Some(preview_line) = self.universal_live_preview()
+            && let Some(preview_line) = self
+                .integration_dialog
+                .live_copied_text
+                .clone()
+                .or_else(|| self.universal_live_preview())
         {
             col = col.child(
                 div()
                     .debug_selector(|| "universal-live-preview".into())
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .justify_between()
+                    .gap(px(8.))
                     .w_full()
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(theme.border_soft)
+                    .border_color(theme.primary_line)
                     .bg(theme.muted)
                     .px(px(8.))
                     .py(px(5.))
@@ -1877,24 +2035,125 @@ impl IntegrationDialogView {
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.secondary_foreground)
                             .child(SharedString::from(preview_line)),
+                    )
+                    .child(
+                        div()
+                            .id("cite-picker-autocopied-badge")
+                            .debug_selector(|| "cite-picker-autocopied-badge".into())
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.primary_line)
+                            .bg(theme.primary_soft)
+                            .child(icon("check", 10.5, theme.primary_deep))
+                            .child(
+                                div()
+                                    .text_size(px(10.5 * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.primary_deep)
+                                    .whitespace_nowrap()
+                                    .child("Copied · Ready to paste"),
+                            ),
                     ),
             );
         }
 
-        let primary_label = if is_universal {
-            self.integration_dialog.universal_format.copy_button_label()
-        } else if self.integration_dialog.editing_existing {
+        let primary_label = if self.integration_dialog.editing_existing {
             "Update Citation"
         } else {
             "Insert Citation"
         };
         let status_text = match count {
             0 => "Select at least one item".to_owned(),
-            1 if is_universal => "1 item · Enter to copy".to_owned(),
-            n if is_universal => format!("{n} items · Enter to copy"),
+            1 if is_universal => "1 item · Ready to paste".to_owned(),
+            n if is_universal => format!("{n} items · Ready to paste"),
             1 => "1 item selected".to_owned(),
             n => format!("{n} items selected"),
         };
+
+        let mut action_buttons = div().flex().items_center().gap(px(8.)).child(
+            button(
+                "integration-citation-cancel",
+                "Cancel",
+                None,
+                ButtonVariant::Outline,
+                30.,
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+        );
+
+        if is_universal {
+            action_buttons = action_buttons
+                .child(
+                    button(
+                        "cite-picker-copy-btn",
+                        "Copy",
+                        Some("copy"),
+                        ButtonVariant::Outline,
+                        30.,
+                        theme,
+                    )
+                    .debug_selector(|| "cite-picker-copy-btn".into())
+                    .when(!can_submit, |d| d.opacity(0.55))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.integration_dialog.cluster.is_empty() {
+                            let state = this.state.clone();
+                            this.integration_dialog.submit(&state, cx);
+                        }
+                    })),
+                )
+                .child(
+                    button(
+                        "cite-picker-insert-btn",
+                        "Insert",
+                        Some("check"),
+                        if can_submit {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Outline
+                        },
+                        30.,
+                        theme,
+                    )
+                    .debug_selector(|| "cite-picker-insert-btn".into())
+                    .when(!can_submit, |d| d.opacity(0.55))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.integration_dialog.cluster.is_empty() {
+                            let state = this.state.clone();
+                            this.integration_dialog.insert_universal(&state, cx);
+                        }
+                    })),
+                );
+        } else {
+            action_buttons = action_buttons.child(
+                button(
+                    "integration-citation-submit",
+                    primary_label,
+                    None,
+                    if can_submit {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Outline
+                    },
+                    30.,
+                    theme,
+                )
+                .debug_selector(|| "integration-citation-submit".into())
+                .when(!can_submit, |d| d.opacity(0.55))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.integration_dialog.cluster.is_empty() {
+                        let state = this.state.clone();
+                        this.integration_dialog.submit(&state, cx);
+                    }
+                })),
+            );
+        }
 
         col.child(
             div()
@@ -1913,45 +2172,7 @@ impl IntegrationDialogView {
                         .text_color(theme.muted_foreground)
                         .child(SharedString::from(status_text)),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            button(
-                                "integration-citation-cancel",
-                                "Cancel",
-                                None,
-                                ButtonVariant::Outline,
-                                30.,
-                                theme,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
-                        )
-                        .child(
-                            button(
-                                "integration-citation-submit",
-                                primary_label,
-                                None,
-                                if can_submit {
-                                    ButtonVariant::Primary
-                                } else {
-                                    ButtonVariant::Outline
-                                },
-                                30.,
-                                theme,
-                            )
-                            .debug_selector(|| "integration-citation-submit".into())
-                            .when(!can_submit, |d| d.opacity(0.55))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.integration_dialog.cluster.is_empty() {
-                                    let state = this.state.clone();
-                                    this.integration_dialog.submit(&state, cx);
-                                }
-                            })),
-                        ),
-                ),
+                .child(action_buttons),
         )
         .into_any_element()
     }

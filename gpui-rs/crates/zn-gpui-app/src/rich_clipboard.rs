@@ -139,6 +139,33 @@ pub fn write_plain_and_html(plain: &str, html: &str) -> bool {
     }
 }
 
+/// Dispatch a synthetic paste keystroke (`Ctrl+V` on Windows/Linux, `Cmd+V` on macOS) into the
+/// previously focused writing application. Returns `true` iff the OS paste event was dispatched;
+/// returns `false` cleanly on `wasm32`, headless tests, or Wayland compositors blocking synthetic
+/// input so the UI can show a graceful `"Copied — press Ctrl+V"` hint.
+pub fn paste_into_previous_window() -> bool {
+    #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
+    {
+        windows::paste()
+    }
+    #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+    {
+        macos::paste()
+    }
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    {
+        linux::paste()
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", not(target_arch = "wasm32")),
+        all(target_os = "macos", not(target_arch = "wasm32")),
+        all(target_os = "linux", not(target_arch = "wasm32")),
+    )))]
+    {
+        false
+    }
+}
+
 #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 mod windows {
     use std::ffi::c_void;
@@ -148,6 +175,81 @@ mod windows {
 
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
+    const INPUT_KEYBOARD: u32 = 1;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const VK_CONTROL: u16 = 0x11;
+    const VK_V: u16 = 0x56;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(
+        dead_code,
+        reason = "Win32 INPUT union requires full MOUSEINPUT layout for exact size_of::<Input>()"
+    )]
+    struct MouseInput {
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeybdInput {
+        w_vk: u16,
+        w_scan: u16,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(
+        dead_code,
+        reason = "Win32 INPUT union requires full HARDWAREINPUT variant"
+    )]
+    struct HardwareInput {
+        u_msg: u32,
+        w_param_l: u16,
+        w_param_h: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(
+        dead_code,
+        reason = "Win32 INPUT union requires mi/hi variants so sizeof(INPUT) matches user32 ABI"
+    )]
+    union InputUnion {
+        mi: MouseInput,
+        ki: KeybdInput,
+        hi: HardwareInput,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct Input {
+        kind: u32,
+        u: InputUnion,
+    }
+
+    fn key_input(vk: u16, flags: u32) -> Input {
+        Input {
+            kind: INPUT_KEYBOARD,
+            u: InputUnion {
+                ki: KeybdInput {
+                    w_vk: vk,
+                    w_scan: 0,
+                    dw_flags: flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        }
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -166,6 +268,29 @@ mod windows {
         fn GetClipboardData(format: u32) -> *mut c_void;
         fn CloseClipboard() -> i32;
         fn RegisterClipboardFormatW(name: *const u16) -> u32;
+        fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
+    }
+
+    pub(super) fn paste() -> bool {
+        if std::env::var_os("ZN_AUTOMATION").is_some() || cfg!(test) {
+            return false;
+        }
+        let inputs = [
+            key_input(VK_CONTROL, 0),
+            key_input(VK_V, 0),
+            key_input(VK_V, KEYEVENTF_KEYUP),
+            key_input(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+        // SAFETY: `inputs` is a contiguous initialized array of 4 Win32 `INPUT` structs with
+        // exact `size_of::<Input>() as i32` ABI size.
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<Input>() as i32,
+            )
+        };
+        sent == inputs.len() as u32
     }
 
     fn alloc_hglobal(bytes: &[u8]) -> *mut c_void {
@@ -317,6 +442,22 @@ mod macos {
             (plain, html)
         }
     }
+
+    pub(super) fn paste() -> bool {
+        if std::env::var_os("ZN_AUTOMATION").is_some() || cfg!(test) {
+            return false;
+        }
+        std::process::Command::new("osascript")
+            .args([
+                "-e",
+                r#"tell application "System Events" to keystroke "v" using command down"#,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
 }
 
 #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
@@ -336,6 +477,38 @@ mod linux {
     use super::{LinuxClipboardBackend, select_linux_clipboard_backend, wayland_clipboard_mime};
 
     static OWNER_GEN: AtomicU64 = AtomicU64::new(0);
+
+    fn run_cmd_ok(program: &str, args: &[&str]) -> bool {
+        std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    pub(super) fn paste() -> bool {
+        if std::env::var_os("ZN_AUTOMATION").is_some() || cfg!(test) {
+            return false;
+        }
+        let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
+        let x11_display = std::env::var_os("DISPLAY");
+        if wayland_display.as_deref().is_some_and(|v| !v.is_empty()) {
+            if run_cmd_ok("wtype", &["-M", "ctrl", "-k", "v", "-m", "ctrl"]) {
+                return true;
+            }
+            if run_cmd_ok("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"]) {
+                return true;
+            }
+        }
+        if x11_display.as_deref().is_some_and(|v| !v.is_empty())
+            && run_cmd_ok("xdotool", &["key", "--clearmodifiers", "ctrl+v"])
+        {
+            return true;
+        }
+        false
+    }
 
     pub(super) fn read() -> (Option<String>, Option<String>) {
         if std::env::var_os("ZN_AUTOMATION").is_some() || cfg!(test) {
@@ -714,5 +887,19 @@ mod tests {
             "text/plain;charset=utf-8"
         );
         assert_eq!(wayland_clipboard_mime(""), "text/plain;charset=utf-8");
+    }
+
+    #[test]
+    fn paste_into_previous_window_is_noop_in_tests() {
+        assert!(!super::paste_into_previous_window());
+    }
+
+    #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
+    #[test]
+    fn win32_input_struct_matches_abi_size() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<super::windows::Input>(), 40);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(std::mem::size_of::<super::windows::Input>(), 28);
     }
 }

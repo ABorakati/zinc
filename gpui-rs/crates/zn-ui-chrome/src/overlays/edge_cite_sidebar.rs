@@ -3,14 +3,18 @@
 //!
 //! Both views are pure GPUI + `ThemeTokens` and compile cleanly on desktop and `wasm32`.
 
+use std::collections::HashSet;
+
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, AnyView, App, AppContext, AsyncApp, Context, Entity, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
 };
 use zn_ui_state::{
-    AppState, CiteEngine, CitePreviewSample, ItemSummary, UniversalCiteFormat, UniversalCiteItem,
-    format_latex_cluster, format_pandoc_cluster, format_scannable_cluster,
+    AppState, CiteEngine, CitePreviewSample, ItemSummary, RepoStyleEntry, StyleCatalogEntry,
+    ToastKind, UniversalCiteFormat, UniversalCiteItem, download_and_install_repo_style,
+    fetch_or_load_repo_index, format_latex_cluster, format_pandoc_cluster,
+    format_scannable_cluster, search_repo_styles, search_styles,
 };
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button, icon, item_type_icon,
@@ -128,18 +132,225 @@ pub(super) fn cite_settings_tooltip(
     move |_window, cx| cx.new(|_| CiteSettingsTooltip(text.clone())).into()
 }
 
+/// Short human-readable label for the active CSL style shown on the Citation Manager quick chip.
+pub(super) fn short_style_label(raw_style: &str) -> String {
+    let norm = normalize_style_id(raw_style);
+    if norm.is_empty() {
+        return "APA 7th".to_owned();
+    }
+    if let Some(&(_, label)) = POPULAR_CITE_STYLES
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(&norm))
+    {
+        return label.to_owned();
+    }
+    if let Some(&(_, title, _)) = BUNDLED_STYLES
+        .iter()
+        .find(|(id, _, _)| id.eq_ignore_ascii_case(&norm))
+    {
+        return truncate_chars(title, 18);
+    }
+    truncate_chars(&norm, 18)
+}
+
+/// Loading state of the lazily fetched Zotero Style Repository index (2,867+ styles).
+#[derive(Debug, Clone)]
+pub(super) enum StandaloneRepoState {
+    Idle,
+    Loading,
+    Loaded(Vec<RepoStyleEntry>),
+    Error(String),
+}
+
+/// Shared searchable citation style picker state embedded in both [`EdgeCiteSidebarView`] and
+/// [`super::integration_dialog::IntegrationDialogView`].
+pub(super) struct StandaloneStylePickerState {
+    pub style_search_input: Entity<ZnTextInput>,
+    cached_installed_query: Option<String>,
+    cached_installed_matches: Vec<StyleCatalogEntry>,
+    pub repo_state: StandaloneRepoState,
+    pub browse_repo: bool,
+    pub installing_style_id: Option<String>,
+}
+
+impl StandaloneStylePickerState {
+    pub(super) fn new<V: 'static>(
+        on_cancel: impl Fn(&mut V, &mut Context<V>) + 'static,
+        cx: &mut Context<V>,
+    ) -> Self {
+        let style_search_input = cx.new(|cx| {
+            ZnTextInput::new("Search installed & 2,800+ Zotero styles…", cx)
+                .with_bordered()
+                .with_font_size(12.)
+        });
+        cx.subscribe(
+            &style_search_input,
+            move |this: &mut V, _input, event: &TextInputEvent, cx| {
+                zn_ui_theme::hot_call(|| match event {
+                    TextInputEvent::Changed(_) | TextInputEvent::Submit(_) => cx.notify(),
+                    TextInputEvent::Cancel => on_cancel(this, cx),
+                });
+            },
+        )
+        .detach();
+        Self {
+            style_search_input,
+            cached_installed_query: None,
+            cached_installed_matches: Vec::new(),
+            repo_state: StandaloneRepoState::Idle,
+            browse_repo: false,
+            installing_style_id: None,
+        }
+    }
+
+    pub(super) fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.style_search_input.read(cx).focus_handle(cx)
+    }
+
+    pub(super) fn invalidate_installed(&mut self) {
+        self.cached_installed_query = None;
+    }
+
+    fn refresh_installed_cache(&mut self, query: &str) {
+        if self.cached_installed_query.as_deref() != Some(query) {
+            self.cached_installed_matches = search_styles(query, None);
+            self.cached_installed_query = Some(query.to_owned());
+        }
+    }
+
+    /// Loads the Zotero Style Repository index in the background when a local cache is already
+    /// present (zero network wait in offline/test environments), or on `wasm32`.
+    pub(super) fn ensure_repo_loaded_if_cached<V: 'static>(
+        &mut self,
+        get_picker: fn(&mut V) -> &mut Self,
+        cx: &mut Context<V>,
+    ) {
+        if !matches!(self.repo_state, StandaloneRepoState::Idle) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let should_autoload = zn_ui_state::styles_index_cache_path().is_file();
+        #[cfg(target_arch = "wasm32")]
+        let should_autoload = true;
+        if should_autoload {
+            self.load_repo_index(false, get_picker, cx);
+        }
+    }
+
+    pub(super) fn load_repo_index<V: 'static>(
+        &mut self,
+        force_refresh: bool,
+        get_picker: fn(&mut V) -> &mut Self,
+        cx: &mut Context<V>,
+    ) {
+        if matches!(self.repo_state, StandaloneRepoState::Loading) {
+            return;
+        }
+        self.repo_state = StandaloneRepoState::Loading;
+        cx.notify();
+
+        let bg = cx
+            .background_executor()
+            .spawn(async move { fetch_or_load_repo_index(force_refresh) });
+        cx.spawn(async move |this: WeakEntity<V>, cx: &mut AsyncApp| {
+            let result = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                let picker = get_picker(view);
+                picker.repo_state = match result {
+                    Ok(entries) => StandaloneRepoState::Loaded(entries),
+                    Err(err) => StandaloneRepoState::Error(err),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn install_and_select_repo_style<V: 'static>(
+        &mut self,
+        style_id: String,
+        style_title: String,
+        state: Entity<AppState>,
+        get_picker: fn(&mut V) -> &mut Self,
+        on_style_changed: fn(&mut V, &mut Context<V>),
+        cx: &mut Context<V>,
+    ) {
+        if self.installing_style_id.is_some() {
+            return;
+        }
+        self.installing_style_id = Some(style_id.clone());
+        cx.notify();
+
+        let id_for_bg = style_id.clone();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { download_and_install_repo_style(&id_for_bg) });
+        cx.spawn(async move |this: WeakEntity<V>, cx: &mut AsyncApp| {
+            let result = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                let picker = get_picker(view);
+                picker.installing_style_id = None;
+                match result {
+                    Ok(installed) => {
+                        if let StandaloneRepoState::Loaded(ref mut entries) = picker.repo_state {
+                            for item in entries.iter_mut() {
+                                if item.id.eq_ignore_ascii_case(&style_id)
+                                    || item.id.eq_ignore_ascii_case(&installed.id)
+                                {
+                                    item.installed = true;
+                                }
+                            }
+                        }
+                        picker.invalidate_installed();
+                        let chosen_id = installed.id.clone();
+                        let chosen_title = installed.title.clone();
+                        state.update(cx, |st, cx| {
+                            st.cite_style = chosen_id;
+                            st.refresh_cite_preview(cx);
+                            st.save_prefs_now();
+                            st.toast(
+                                format!("Installed \"{chosen_title}\""),
+                                Some("Now active for citations and previews.".into()),
+                                ToastKind::Success,
+                                cx,
+                            );
+                            cx.notify();
+                        });
+                        on_style_changed(view, cx);
+                    }
+                    Err(err) => {
+                        state.update(cx, |st, cx| {
+                            st.toast(
+                                format!("Could not install \"{style_title}\""),
+                                Some(err),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 /// Shared inline Citation Settings panel rendered inside both [`EdgeCiteSidebarView`] and
 /// [`super::integration_dialog::IntegrationDialogView`] (Universal Citation Picker mode).
 ///
 /// Reads only citation & universal-picker preferences from `AppState` (zero per-frame library
 /// cloning) and runs live citation previews asynchronously via `AppState::ensure_cite_preview` /
 /// `AppState::refresh_cite_preview`.
-pub(super) fn render_standalone_cite_settings(
+pub(super) fn render_standalone_cite_settings<V: 'static>(
     id_prefix: &'static str,
     state: &Entity<AppState>,
+    style_picker: &mut StandaloneStylePickerState,
+    get_picker: fn(&mut V) -> &mut StandaloneStylePickerState,
+    on_style_changed: fn(&mut V, &mut Context<V>),
     theme: &ThemeTokens,
     on_back: impl Fn(&mut Window, &mut App) + 'static,
-    cx: &App,
+    cx: &mut Context<V>,
 ) -> AnyElement {
     let (
         cite_engine,
@@ -305,52 +516,253 @@ pub(super) fn render_standalone_cite_settings(
 
     let engine_section = settings_section("Citation Engine", theme).child(engine_row);
 
-    // 2. Citation Style pills (popular bundled styles + active custom style if not in list)
-    let mut style_items: Vec<(String, String)> = Vec::with_capacity(POPULAR_CITE_STYLES.len() + 1);
-    if !active_style.is_empty()
-        && !POPULAR_CITE_STYLES
-            .iter()
-            .any(|(id, _)| id.eq_ignore_ascii_case(&active_style))
-    {
-        let label = BUNDLED_STYLES
-            .iter()
-            .find(|(id, _, _)| id.eq_ignore_ascii_case(&active_style))
-            .map(|(_, title, _)| truncate_chars(title, 26))
-            .unwrap_or_else(|| active_style.clone());
-        style_items.push((active_style.clone(), label));
-    }
-    for &(id, label) in POPULAR_CITE_STYLES {
-        style_items.push((id.to_owned(), label.to_owned()));
-    }
+    // 2. Full Searchable Citation Style Picker (Installed + Zotero Style Repository)
+    let style_query = style_picker.style_search_input.read(cx).text().to_owned();
+    let query_trimmed = style_query.trim();
+    style_picker.refresh_installed_cache(query_trimmed);
 
-    let mut style_pills = div().flex().flex_wrap().gap(px(5.)).w_full();
-    for (style_id, label) in style_items {
-        let is_active = style_id.eq_ignore_ascii_case(&active_style);
-        let st_click = state.clone();
-        let style_id_click = style_id.clone();
-        let style_id_sel = style_id.clone();
-        let pill_id: SharedString = format!("{id_prefix}-style-{style_id}").into();
-        style_pills = style_pills.child(
+    let browse_repo = style_picker.browse_repo;
+    let browse_btn_id: SharedString = format!("{id_prefix}-browse-repo-btn").into();
+    let browse_btn_label: SharedString = match &style_picker.repo_state {
+        StandaloneRepoState::Loading => "Loading repository…".into(),
+        StandaloneRepoState::Loaded(entries) => {
+            if browse_repo {
+                "Hide repository".into()
+            } else {
+                format!("Browse repository ({})", entries.len()).into()
+            }
+        }
+        StandaloneRepoState::Idle | StandaloneRepoState::Error(_) => {
+            if browse_repo {
+                "Hide repository".into()
+            } else {
+                "Browse repository".into()
+            }
+        }
+    };
+
+    let style_header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .w_full()
+        .child(
             div()
-                .id(pill_id)
-                .debug_selector(move || format!("{id_prefix}-style-{style_id_sel}"))
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child("Citation Style"),
+        )
+        .child(
+            div()
+                .id(browse_btn_id)
+                .debug_selector(move || format!("{id_prefix}-browse-repo-btn"))
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .h(px(26.))
-                .px(px(9.))
+                .h(px(22.))
+                .px(px(7.))
                 .rounded(px(theme.radius_sm))
                 .border_1()
                 .cursor_pointer()
-                .when(is_active, |d| {
+                .when(browse_repo, |d| {
                     d.bg(theme.primary_soft).border_color(theme.primary_line)
                 })
-                .when(!is_active, |d| {
+                .when(!browse_repo, |d| {
                     d.bg(theme.card_surface_bg())
                         .border_color(theme.border)
                         .hover(move |s| s.bg(primary_hover))
                 })
-                .on_click(move |_ev, _window, cx| {
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    let picker = get_picker(this);
+                    picker.browse_repo = !picker.browse_repo;
+                    if picker.browse_repo
+                        && matches!(
+                            picker.repo_state,
+                            StandaloneRepoState::Idle | StandaloneRepoState::Error(_)
+                        )
+                    {
+                        picker.load_repo_index(false, get_picker, cx);
+                    }
+                    cx.notify();
+                }))
+                .child(icon(
+                    "globe",
+                    11.,
+                    if browse_repo {
+                        theme.primary_deep
+                    } else {
+                        theme.muted_foreground
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if browse_repo {
+                            theme.primary_deep
+                        } else {
+                            theme.secondary_foreground
+                        })
+                        .whitespace_nowrap()
+                        .child(browse_btn_label),
+                ),
+        );
+
+    let style_search_id: SharedString = format!("{id_prefix}-style-search").into();
+    let style_search_row = div()
+        .id(style_search_id)
+        .debug_selector(move || format!("{id_prefix}-style-search"))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .w_full()
+        .child(icon("search", 13., theme.muted_foreground))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(style_picker.style_search_input.clone()),
+        );
+
+    let mut style_section = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .w_full()
+        .child(style_header)
+        .child(style_search_row);
+
+    // Quick-pick pills for popular styles when search query is empty (preserves existing pill IDs).
+    if query_trimmed.is_empty() {
+        let mut style_items: Vec<(String, String)> =
+            Vec::with_capacity(POPULAR_CITE_STYLES.len() + 1);
+        if !active_style.is_empty()
+            && !POPULAR_CITE_STYLES
+                .iter()
+                .any(|(id, _)| id.eq_ignore_ascii_case(&active_style))
+        {
+            let label = BUNDLED_STYLES
+                .iter()
+                .find(|(id, _, _)| id.eq_ignore_ascii_case(&active_style))
+                .map(|(_, title, _)| truncate_chars(title, 26))
+                .unwrap_or_else(|| active_style.clone());
+            style_items.push((active_style.clone(), label));
+        }
+        for &(id, label) in POPULAR_CITE_STYLES {
+            style_items.push((id.to_owned(), label.to_owned()));
+        }
+
+        let mut style_pills = div().flex().flex_wrap().gap(px(5.)).w_full();
+        for (style_id, label) in style_items {
+            let is_active = style_id.eq_ignore_ascii_case(&active_style);
+            let st_click = state.clone();
+            let style_id_click = style_id.clone();
+            let style_id_sel = style_id.clone();
+            let pill_id: SharedString = format!("{id_prefix}-style-{style_id}").into();
+            style_pills = style_pills.child(
+                div()
+                    .id(pill_id)
+                    .debug_selector(move || format!("{id_prefix}-style-{style_id_sel}"))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(26.))
+                    .px(px(9.))
+                    .rounded(px(theme.radius_sm))
+                    .border_1()
+                    .cursor_pointer()
+                    .when(is_active, |d| {
+                        d.bg(theme.primary_soft).border_color(theme.primary_line)
+                    })
+                    .when(!is_active, |d| {
+                        d.bg(theme.card_surface_bg())
+                            .border_color(theme.border)
+                            .hover(move |s| s.bg(primary_hover))
+                    })
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        let target = style_id_click.clone();
+                        st_click.update(cx, |st, cx| {
+                            st.cite_style = target;
+                            st.refresh_cite_preview(cx);
+                            st.save_prefs_now();
+                            cx.notify();
+                        });
+                        on_style_changed(this, cx);
+                    }))
+                    .when(is_active, |d| {
+                        d.child(icon("check", 11., theme.primary_deep))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_active {
+                                theme.primary_deep
+                            } else {
+                                theme.secondary_foreground
+                            })
+                            .whitespace_nowrap()
+                            .child(SharedString::from(label)),
+                    ),
+            );
+        }
+        style_section = style_section.child(style_pills);
+    }
+
+    // Compact scrollable list of matching installed styles + Zotero Style Repository matches.
+    let list_max_h = if query_trimmed.is_empty() && !browse_repo {
+        px(110.)
+    } else {
+        px(150.)
+    };
+    let style_list_id: SharedString = format!("{id_prefix}-style-list").into();
+    let mut style_list = div()
+        .id(style_list_id)
+        .debug_selector(move || format!("{id_prefix}-style-list"))
+        .occlude()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .w_full()
+        .max_h(list_max_h)
+        .overflow_y_scroll()
+        .rounded(px(theme.radius_md))
+        .border_1()
+        .border_color(theme.border_soft)
+        .bg(theme.card_surface_bg())
+        .p(px(4.));
+
+    let mut installed_ids: HashSet<String> = HashSet::new();
+    let installed_count = style_picker.cached_installed_matches.len();
+    for (idx, entry) in style_picker.cached_installed_matches.iter().enumerate() {
+        installed_ids.insert(entry.id.to_ascii_lowercase());
+        let is_active = entry.id.eq_ignore_ascii_case(&active_style);
+        let st_click = state.clone();
+        let style_id_click = entry.id.clone();
+        let style_id_sel = entry.id.clone();
+        let row_id: SharedString = format!("{id_prefix}-installed-style-{idx}").into();
+        let meta = format!("{} · {}", entry.id, entry.category_label());
+        style_list = style_list.child(
+            div()
+                .id(row_id)
+                .debug_selector(move || format!("{id_prefix}-installed-style-{style_id_sel}"))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .px(px(7.))
+                .py(px(5.))
+                .rounded(px(theme.radius_sm))
+                .cursor_pointer()
+                .when(is_active, |d| d.bg(theme.primary_soft))
+                .hover(move |s| s.bg(primary_hover))
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
                     let target = style_id_click.clone();
                     st_click.update(cx, |st, cx| {
                         st.cite_style = target;
@@ -358,30 +770,321 @@ pub(super) fn render_standalone_cite_settings(
                         st.save_prefs_now();
                         cx.notify();
                     });
-                })
-                .when(is_active, |d| {
-                    d.child(icon("check", 11., theme.primary_deep))
-                })
+                    on_style_changed(this, cx);
+                }))
                 .child(
                     div()
-                        .text_size(px(11.5 * theme.scale))
-                        .font_weight(if is_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if is_active {
-                            theme.primary_deep
-                        } else {
-                            theme.secondary_foreground
-                        })
-                        .whitespace_nowrap()
-                        .child(SharedString::from(label)),
-                ),
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_active {
+                                    theme.primary_deep
+                                } else {
+                                    theme.foreground
+                                })
+                                .child(SharedString::from(entry.title.clone())),
+                        )
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(10. * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .child(SharedString::from(meta)),
+                        ),
+                )
+                .when(is_active, |d| {
+                    d.child(icon("check", 12., theme.primary_deep))
+                }),
         );
     }
 
-    let style_section = settings_section("Citation Style", theme).child(style_pills);
+    let show_repo_section = !query_trimmed.is_empty() || browse_repo;
+    if show_repo_section {
+        match &style_picker.repo_state {
+            StandaloneRepoState::Idle => {
+                let load_id: SharedString = format!("{id_prefix}-load-repo-btn").into();
+                style_list = style_list.child(
+                    div()
+                        .id(load_id)
+                        .debug_selector(move || format!("{id_prefix}-load-repo-btn"))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .mt(px(2.))
+                        .px(px(7.))
+                        .py(px(6.))
+                        .rounded(px(theme.radius_sm))
+                        .border_1()
+                        .border_color(theme.border_soft)
+                        .bg(theme.background)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(primary_hover))
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            let picker = get_picker(this);
+                            picker.browse_repo = true;
+                            picker.load_repo_index(false, get_picker, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .min_w_0()
+                                .child(icon("globe", 12., theme.primary_deep))
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11. * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.primary_deep)
+                                        .child("Search 2,800+ Zotero Style Repository styles…"),
+                                ),
+                        )
+                        .child(icon("download", 11., theme.primary_deep)),
+                );
+            }
+            StandaloneRepoState::Loading => {
+                style_list = style_list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(7.))
+                        .py(px(6.))
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(icon("loader", 12., theme.muted_foreground))
+                        .child("Loading Zotero Style Repository…"),
+                );
+            }
+            StandaloneRepoState::Error(err_msg) => {
+                let retry_id: SharedString = format!("{id_prefix}-repo-retry-btn").into();
+                let err_short = truncate_chars(err_msg, 64);
+                style_list = style_list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .px(px(7.))
+                        .py(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(10.5 * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .child(SharedString::from(format!(
+                                    "Repository offline: {err_short}"
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .id(retry_id)
+                                .debug_selector(move || format!("{id_prefix}-repo-retry-btn"))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme.radius_sm))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(primary_hover))
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    get_picker(this).load_repo_index(true, get_picker, cx);
+                                }))
+                                .text_size(px(10.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child("Retry"),
+                        ),
+                );
+            }
+            StandaloneRepoState::Loaded(entries) => {
+                let repo_hits: Vec<RepoStyleEntry> =
+                    search_repo_styles(entries, query_trimmed, None, 20)
+                        .into_iter()
+                        .filter(|e| !installed_ids.contains(&e.id.to_ascii_lowercase()))
+                        .collect();
+                if !repo_hits.is_empty() {
+                    style_list = style_list.child(
+                        div()
+                            .px(px(7.))
+                            .pt(px(4.))
+                            .pb(px(2.))
+                            .text_size(px(10. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child("Zotero Style Repository"),
+                    );
+                    for (idx, entry) in repo_hits.into_iter().enumerate() {
+                        let is_installing =
+                            style_picker.installing_style_id.as_deref() == Some(entry.id.as_str());
+                        let is_installed = entry.installed;
+                        let is_active = entry.id.eq_ignore_ascii_case(&active_style);
+                        let st_click = state.clone();
+                        let style_id_click = entry.id.clone();
+                        let style_title_click = entry.title.clone();
+                        let style_id_sel = entry.id.clone();
+                        let row_id: SharedString = format!("{id_prefix}-repo-style-{idx}").into();
+                        let meta = format!("{} · {}", entry.id, entry.format_label());
+
+                        style_list = style_list.child(
+                            div()
+                                .id(row_id)
+                                .debug_selector(move || {
+                                    format!("{id_prefix}-repo-style-{style_id_sel}")
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .px(px(7.))
+                                .py(px(5.))
+                                .rounded(px(theme.radius_sm))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(primary_hover))
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    if is_installed {
+                                        let target = style_id_click.clone();
+                                        st_click.update(cx, |st, cx| {
+                                            st.cite_style = target;
+                                            st.refresh_cite_preview(cx);
+                                            st.save_prefs_now();
+                                            cx.notify();
+                                        });
+                                        on_style_changed(this, cx);
+                                    } else {
+                                        get_picker(this).install_and_select_repo_style(
+                                            style_id_click.clone(),
+                                            style_title_click.clone(),
+                                            st_click.clone(),
+                                            get_picker,
+                                            on_style_changed,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(11.5 * theme.scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .child(SharedString::from(entry.title)),
+                                        )
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(10. * theme.scale))
+                                                .text_color(theme.muted_foreground)
+                                                .child(SharedString::from(meta)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(theme.radius_sm))
+                                        .border_1()
+                                        .border_color(if is_active || is_installed {
+                                            theme.primary_line
+                                        } else {
+                                            theme.border
+                                        })
+                                        .bg(if is_active || is_installed {
+                                            theme.primary_soft
+                                        } else {
+                                            theme.background
+                                        })
+                                        .child(icon(
+                                            if is_installing {
+                                                "loader"
+                                            } else if is_active || is_installed {
+                                                "check"
+                                            } else {
+                                                "download"
+                                            },
+                                            10.5,
+                                            theme.primary_deep,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(10. * theme.scale))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.primary_deep)
+                                                .whitespace_nowrap()
+                                                .child(if is_installing {
+                                                    "Installing…"
+                                                } else if is_active {
+                                                    "Active"
+                                                } else if is_installed {
+                                                    "Use"
+                                                } else {
+                                                    "Install"
+                                                }),
+                                        ),
+                                ),
+                        );
+                    }
+                } else if installed_count == 0 {
+                    style_list = style_list.child(
+                        div()
+                            .px(px(7.))
+                            .py(px(10.))
+                            .text_size(px(11. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child("No matching citation styles found."),
+                    );
+                }
+            }
+        }
+    } else if installed_count == 0 {
+        style_list = style_list.child(
+            div()
+                .px(px(7.))
+                .py(px(10.))
+                .text_size(px(11. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child("No installed styles match your search."),
+        );
+    }
+
+    style_section = style_section.child(style_list);
 
     // 3. Live Preview card with Reference-Type chips + In-text & Bibliography preview
     let mut sample_row = div().flex().flex_wrap().gap(px(4.)).w_full();
@@ -803,13 +1506,16 @@ pub struct EdgeCiteSidebarView {
     state: Entity<AppState>,
     focus_handle: FocusHandle,
     search_input: Entity<ZnTextInput>,
+    style_picker: StandaloneStylePickerState,
     format: UniversalCiteFormat,
     cluster: Vec<ClusterItem>,
+    live_copied_text: Option<String>,
     copied_flash: Option<String>,
     copied_flash_seq: u64,
     last_copied: Option<String>,
     needs_input_focus: bool,
     needs_settings_focus: bool,
+    needs_style_search_focus: bool,
     settings_open: bool,
     was_open: bool,
     cached_query: String,
@@ -826,6 +1532,8 @@ impl EdgeCiteSidebarView {
                 .with_bordered()
                 .with_font_size(12.5)
         });
+        let style_picker =
+            StandaloneStylePickerState::new(|this: &mut Self, cx| this.handle_escape(cx), cx);
 
         let (initial_format, initial_open) = {
             let st = state.read(cx);
@@ -896,13 +1604,16 @@ impl EdgeCiteSidebarView {
             state,
             focus_handle,
             search_input,
+            style_picker,
             format: initial_format,
             cluster: Vec::new(),
+            live_copied_text: None,
             copied_flash: None,
             copied_flash_seq: 0,
             last_copied: None,
             needs_input_focus: initial_open,
             needs_settings_focus: false,
+            needs_style_search_focus: false,
             settings_open: false,
             was_open: initial_open,
             cached_query: String::new(),
@@ -914,6 +1625,10 @@ impl EdgeCiteSidebarView {
 
     pub fn input_focus_handle(&self, cx: &App) -> FocusHandle {
         self.search_input.read(cx).focus_handle(cx)
+    }
+
+    pub fn style_search_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.style_picker.focus_handle(cx)
     }
 
     pub fn set_search_query_for_test(
@@ -928,8 +1643,24 @@ impl EdgeCiteSidebarView {
         cx.notify();
     }
 
+    pub fn set_style_search_query_for_test(
+        &mut self,
+        q: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.style_picker.style_search_input.update(cx, |inp, cx| {
+            inp.set_text(q.to_owned(), cx);
+        });
+        cx.notify();
+    }
+
     pub fn last_copied_for_test(&self) -> Option<&str> {
         self.last_copied.as_deref()
+    }
+
+    pub fn live_copied_text_for_test(&self) -> Option<&str> {
+        self.live_copied_text.as_deref()
     }
 
     pub fn format_for_test(&self) -> UniversalCiteFormat {
@@ -944,18 +1675,45 @@ impl EdgeCiteSidebarView {
         self.settings_open = !self.settings_open;
         if self.settings_open {
             self.needs_settings_focus = true;
+            self.needs_style_search_focus = false;
+            self.style_picker
+                .ensure_repo_loaded_if_cached(|this: &mut Self| &mut this.style_picker, cx);
             self.state.update(cx, |st, cx| st.ensure_cite_preview(cx));
         } else {
             self.needs_input_focus = true;
+            self.needs_style_search_focus = false;
+        }
+        cx.notify();
+    }
+
+    fn open_style_picker(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = true;
+        self.needs_settings_focus = false;
+        self.needs_style_search_focus = true;
+        self.style_picker
+            .ensure_repo_loaded_if_cached(|this: &mut Self| &mut this.style_picker, cx);
+        self.state.update(cx, |st, cx| st.ensure_cite_preview(cx));
+        cx.notify();
+    }
+
+    fn on_cite_style_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.cluster.is_empty() {
+            self.sync_cluster_to_clipboard(cx);
         }
         cx.notify();
     }
 
     fn set_format(&mut self, format: UniversalCiteFormat, cx: &mut Context<Self>) {
+        if self.format == format {
+            return;
+        }
         self.format = format;
         self.state.update(cx, |st, cx| {
             st.set_universal_picker_last_format(format, cx);
         });
+        if !self.cluster.is_empty() {
+            self.sync_cluster_to_clipboard(cx);
+        }
         cx.notify();
     }
 
@@ -963,17 +1721,39 @@ impl EdgeCiteSidebarView {
         if self.settings_open {
             self.settings_open = false;
             self.needs_input_focus = true;
+            self.needs_style_search_focus = false;
             cx.notify();
             return;
         }
         if self.state.read(cx).universal_picker_pinned {
             self.cluster.clear();
+            self.live_copied_text = None;
             self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
             cx.notify();
         } else {
             self.state.update(cx, |st, cx| {
                 st.set_edge_cite_sidebar_open(false, cx);
             });
+        }
+    }
+
+    fn sync_cluster_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.cluster.is_empty() {
+            self.live_copied_text = None;
+            return;
+        }
+        let items = self.cluster_universal_items();
+        let format = self.format;
+        match self.state.update(cx, |st, cx| {
+            st.sync_universal_cluster_to_clipboard(&items, format, cx)
+        }) {
+            Ok(output) => {
+                self.last_copied = Some(output.plain.clone());
+                self.live_copied_text = Some(output.plain);
+            }
+            Err(_) => {
+                self.live_copied_text = None;
+            }
         }
     }
 
@@ -999,12 +1779,18 @@ impl EdgeCiteSidebarView {
             suppress_author: false,
             author_only: false,
         });
+        self.sync_cluster_to_clipboard(cx);
         cx.notify();
     }
 
     fn remove_cluster_item(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.cluster.len() {
             self.cluster.remove(idx);
+            if self.cluster.is_empty() {
+                self.live_copied_text = None;
+            } else {
+                self.sync_cluster_to_clipboard(cx);
+            }
             cx.notify();
         }
     }
@@ -1063,6 +1849,84 @@ impl EdgeCiteSidebarView {
         })
     }
 
+    fn insert_cluster_or_top_match(&mut self, cx: &mut Context<Self>) {
+        if !self.cluster.is_empty() {
+            let items = self.cluster_universal_items();
+            self.insert_items(&items, true, cx);
+            return;
+        }
+        if let Some(first) = self.cached_matches.first().cloned() {
+            self.insert_single_item(&first, cx);
+        }
+    }
+
+    fn insert_single_item(&mut self, item: &ItemSummary, cx: &mut Context<Self>) {
+        let single = [item_to_universal(item)];
+        self.insert_items(&single, false, cx);
+    }
+
+    fn insert_items(
+        &mut self,
+        items: &[UniversalCiteItem],
+        clear_cluster: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let format = self.format;
+        let pinned = self.state.read(cx).universal_picker_pinned;
+        let res = self.state.update(cx, |st, cx| {
+            st.sync_universal_cluster_to_clipboard(items, format, cx)
+        });
+        match res {
+            Ok(output) => {
+                self.last_copied = Some(output.plain.clone());
+                self.copied_flash = Some(truncate_chars(&output.plain, 64));
+                self.copied_flash_seq = self.copied_flash_seq.wrapping_add(1);
+                let flash_seq = self.copied_flash_seq;
+                if clear_cluster {
+                    self.cluster.clear();
+                    self.live_copied_text = None;
+                }
+                self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                self.state.update(cx, |st, cx| {
+                    if !pinned {
+                        st.set_edge_cite_sidebar_open(false, cx);
+                    }
+                    st.trigger_system_paste_async(120, cx);
+                });
+                cx.notify();
+
+                let clear_delay = if pinned { 1600 } else { 320 };
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(clear_delay))
+                        .await;
+                    let _ = cx.update(|cx| {
+                        let _ = this.update(cx, |view, cx| {
+                            if view.copied_flash_seq == flash_seq {
+                                view.copied_flash = None;
+                                cx.notify();
+                            }
+                        });
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.state.update(cx, |st, cx| {
+                    st.toast(
+                        "Citation insert failed",
+                        Some(err.to_string()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                });
+            }
+        }
+    }
+
     fn copy_cluster_or_top_match(&mut self, cx: &mut Context<Self>) {
         if !self.cluster.is_empty() {
             self.copy_cluster(cx);
@@ -1108,6 +1972,7 @@ impl EdgeCiteSidebarView {
                 let flash_seq = self.copied_flash_seq;
                 if clear_cluster {
                     self.cluster.clear();
+                    self.live_copied_text = None;
                 }
                 self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
                 cx.notify();
@@ -1173,7 +2038,11 @@ impl Focusable for EdgeCiteSidebarView {
 impl Render for EdgeCiteSidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         zn_ui_theme::hot_call(|| {
-            if self.settings_open && self.needs_settings_focus {
+            if self.settings_open && self.needs_style_search_focus {
+                self.needs_style_search_focus = false;
+                let fh = self.style_search_focus_handle(cx);
+                window.focus(&fh, cx);
+            } else if self.settings_open && self.needs_settings_focus {
                 self.needs_settings_focus = false;
                 let fh = self.focus_handle.clone();
                 window.focus(&fh, cx);
@@ -1427,11 +2296,15 @@ impl Render for EdgeCiteSidebarView {
                 let settings_body = render_standalone_cite_settings(
                     "edge-cite",
                     &self.state,
+                    &mut self.style_picker,
+                    |this: &mut Self| &mut this.style_picker,
+                    Self::on_cite_style_changed,
                     &theme,
                     move |_window, cx| {
                         view.update(cx, |this, cx| {
                             this.settings_open = false;
                             this.needs_input_focus = true;
+                            this.needs_style_search_focus = false;
                             cx.notify();
                         });
                     },
@@ -1461,15 +2334,15 @@ impl Render for EdgeCiteSidebarView {
                     .into_any_element();
             }
 
-            // Format pills bar
+            // Format pills bar + active style quick-switch chip
             let active_fmt = self.format;
             let mut pills = div()
-                .flex_none()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap(px(3.))
-                .w_full()
                 .rounded(px(theme.radius_md))
                 .border_1()
                 .border_color(theme.border_soft)
@@ -1518,6 +2391,49 @@ impl Render for EdgeCiteSidebarView {
                 );
             }
 
+            let active_style_label = short_style_label(&cite_style);
+            let active_style_btn = div()
+                .id("edge-cite-active-style-btn")
+                .debug_selector(|| "edge-cite-active-style-btn".into())
+                .tooltip(cite_settings_tooltip("Change citation style"))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .h(px(30.))
+                .max_w(px(112.))
+                .px(px(7.))
+                .rounded(px(theme.radius_md))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.card_surface_bg())
+                .cursor_pointer()
+                .hover(move |s| s.bg(primary_hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_style_picker(cx);
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(SharedString::from(active_style_label)),
+                )
+                .child(icon("chevron-down", 11., theme.muted_foreground));
+
+            let format_and_style_row = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .w_full()
+                .child(pills)
+                .child(active_style_btn);
+
             let search_bar = div()
                 .id("edge-cite-search")
                 .debug_selector(|| "edge-cite-search".into())
@@ -1537,7 +2453,7 @@ impl Render for EdgeCiteSidebarView {
                 .w_full()
                 .p(px(10.))
                 .gap(px(8.))
-                .child(pills)
+                .child(format_and_style_row)
                 .child(search_bar);
 
             if let Some(ref copied_preview) = self.copied_flash {
@@ -1622,13 +2538,55 @@ impl Render for EdgeCiteSidebarView {
                     );
                 }
 
-                let preview = self.live_preview(&cite_style, &latex_cmd);
+                let preview = self
+                    .live_copied_text
+                    .clone()
+                    .or_else(|| self.live_preview(&cite_style, &latex_cmd));
                 let count = self.cluster.len();
                 let count_label = if count == 1 {
                     "1 item in cluster".to_owned()
                 } else {
                     format!("{count} items in cluster")
                 };
+
+                let cluster_header = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(10.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child(SharedString::from(count_label)),
+                    )
+                    .child(
+                        div()
+                            .id("edge-cite-autocopied-badge")
+                            .debug_selector(|| "edge-cite-autocopied-badge".into())
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.primary_line)
+                            .bg(theme.primary_soft)
+                            .child(icon("check", 10.5, theme.primary_deep))
+                            .child(
+                                div()
+                                    .text_size(px(10.5 * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.primary_deep)
+                                    .whitespace_nowrap()
+                                    .child(SharedString::from(format!(
+                                        "Copied ({count}) · Ctrl+V"
+                                    ))),
+                            ),
+                    );
 
                 let mut cluster_card = div()
                     .flex_none()
@@ -1641,6 +2599,7 @@ impl Render for EdgeCiteSidebarView {
                     .border_color(theme.primary_line)
                     .bg(theme.section_header_bg())
                     .p(px(8.))
+                    .child(cluster_header)
                     .child(chips);
 
                 if let Some(preview_line) = preview {
@@ -1665,20 +2624,6 @@ impl Render for EdgeCiteSidebarView {
                             ),
                     );
                 }
-
-                cluster_card = cluster_card.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(11. * theme.scale))
-                                .text_color(theme.muted_foreground)
-                                .child(SharedString::from(count_label)),
-                        ),
-                );
 
                 body = body.child(cluster_card);
             }
@@ -1739,6 +2684,7 @@ impl Render for EdgeCiteSidebarView {
                         item.title.clone()
                     };
                     let item_for_add = item.clone();
+                    let item_for_insert = item.clone();
                     let item_for_copy = item.clone();
                     let row_bg = if already_added {
                         theme.primary_soft
@@ -1822,34 +2768,71 @@ impl Render for EdgeCiteSidebarView {
                             )
                             .child(
                                 div()
-                                    .id(("edge-cite-quick-copy", idx))
-                                    .debug_selector(move || format!("edge-cite-quick-copy-{idx}"))
                                     .flex_none()
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
-                                    .h(px(24.))
-                                    .px(px(7.))
-                                    .rounded(px(theme.radius_sm))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .bg(theme.background)
-                                    .cursor_pointer()
-                                    .hover(move |s| {
-                                        s.bg(quick_hover_bg).border_color(quick_hover_border)
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.copy_single_item(&item_for_copy, cx);
-                                    }))
-                                    .child(icon("copy", 12., theme.primary_deep))
                                     .child(
                                         div()
-                                            .text_size(px(11. * theme.scale))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.primary_deep)
-                                            .whitespace_nowrap()
-                                            .child("Copy"),
+                                            .id(("edge-cite-quick-insert", idx))
+                                            .debug_selector(move || {
+                                                format!("edge-cite-quick-insert-{idx}")
+                                            })
+                                            .tooltip(cite_settings_tooltip(
+                                                "Insert directly into active document",
+                                            ))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.))
+                                            .h(px(24.))
+                                            .px(px(7.))
+                                            .rounded(px(theme.radius_sm))
+                                            .border_1()
+                                            .border_color(theme.primary_line)
+                                            .bg(theme.primary_soft)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(primary_hover))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.insert_single_item(&item_for_insert, cx);
+                                            }))
+                                            .child(icon("check", 11.5, theme.primary_deep))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11. * theme.scale))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.primary_deep)
+                                                    .whitespace_nowrap()
+                                                    .child("Insert"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("edge-cite-quick-copy", idx))
+                                            .debug_selector(move || {
+                                                format!("edge-cite-quick-copy-{idx}")
+                                            })
+                                            .tooltip(cite_settings_tooltip("Copy citation"))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(24.))
+                                            .rounded(px(theme.radius_sm))
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .bg(theme.background)
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(quick_hover_bg)
+                                                    .border_color(quick_hover_border)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.copy_single_item(&item_for_copy, cx);
+                                            }))
+                                            .child(icon("copy", 12., theme.primary_deep)),
                                     ),
                             ),
                     );
@@ -1890,23 +2873,45 @@ impl Render for EdgeCiteSidebarView {
                         .child(SharedString::from(footer_hint)),
                 )
                 .child(
-                    button(
-                        "edge-cite-copy-btn",
-                        self.format.copy_button_label(),
-                        Some("copy"),
-                        if has_copy_target {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Outline
-                        },
-                        28.,
-                        &theme,
-                    )
-                    .debug_selector(|| "edge-cite-copy-btn".into())
-                    .when(!has_copy_target, |d| d.opacity(0.55))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.copy_cluster_or_top_match(cx);
-                    })),
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            button(
+                                "edge-cite-copy-btn",
+                                "Copy",
+                                Some("copy"),
+                                ButtonVariant::Outline,
+                                28.,
+                                &theme,
+                            )
+                            .debug_selector(|| "edge-cite-copy-btn".into())
+                            .when(!has_copy_target, |d| d.opacity(0.55))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_cluster_or_top_match(cx);
+                            })),
+                        )
+                        .child(
+                            button(
+                                "edge-cite-insert-btn",
+                                "Insert",
+                                Some("check"),
+                                if has_copy_target {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Outline
+                                },
+                                28.,
+                                &theme,
+                            )
+                            .debug_selector(|| "edge-cite-insert-btn".into())
+                            .when(!has_copy_target, |d| d.opacity(0.55))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.insert_cluster_or_top_match(cx);
+                            })),
+                        ),
                 );
 
             div()

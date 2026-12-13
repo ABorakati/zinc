@@ -785,6 +785,9 @@ impl ZincApp {
             st.set_rich_clipboard_reader(std::sync::Arc::new(
                 crate::rich_clipboard::read_plain_and_html,
             ));
+            st.set_system_paste_fn(std::sync::Arc::new(
+                crate::rich_clipboard::paste_into_previous_window,
+            ));
         });
         // The main window exists now: `main-window-load` for plugins, `app-shutdown` on quit,
         // and the plugin timer pump on the background executor (desktop plugins only).

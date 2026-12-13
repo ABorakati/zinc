@@ -765,6 +765,9 @@ fn launch_standalone_edge_sidebar(
         st.set_rich_clipboard_reader(std::sync::Arc::new(
             zn_gpui_app::rich_clipboard::read_plain_and_html,
         ));
+        st.set_system_paste_fn(std::sync::Arc::new(
+            zn_gpui_app::rich_clipboard::paste_into_previous_window,
+        ));
         st.universal_picker_edge_tab_enabled = true;
     });
     let shortcuts = app_state.read(cx).shortcuts.clone();
@@ -1749,6 +1752,9 @@ fn main() {
                     ));
                     st.set_rich_clipboard_reader(std::sync::Arc::new(
                         zn_gpui_app::rich_clipboard::read_plain_and_html,
+                    ));
+                    st.set_system_paste_fn(std::sync::Arc::new(
+                        zn_gpui_app::rich_clipboard::paste_into_previous_window,
                     ));
                     st.open_universal_cite_picker(cx);
                 });

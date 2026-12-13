@@ -35,6 +35,11 @@ pub type RichClipboardWriter = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 /// Callback signature for reading `(plain_text, rich_html)` from the native OS clipboard.
 pub type RichClipboardReader = Arc<dyn Fn() -> (Option<String>, Option<String>) + Send + Sync>;
 
+/// Callback signature for dispatching a native OS paste keystroke (`Ctrl+V` / `Cmd+V`) into the
+/// previously focused writing application. Returns `true` if the paste event was dispatched, or
+/// `false` when synthetic input is unavailable or blocked.
+pub type SystemPasteFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
 impl AppState {
     /// Register the desktop native rich-HTML clipboard writer (`CF_HTML` on Windows,
     /// `NSPasteboard` on macOS, X11/Wayland on Linux). On `wasm32` or headless tests this
@@ -47,6 +52,36 @@ impl AppState {
     /// can inspect `#zn-cite:` anchors copied from Google Docs, Word, LibreOffice, or email.
     pub fn set_rich_clipboard_reader(&mut self, reader: RichClipboardReader) {
         self.rich_clipboard_reader = Some(reader);
+    }
+
+    /// Register the desktop native synthetic paste callback (`SendInput` on Windows, `osascript`
+    /// on macOS, `wtype`/`ydotool`/`xdotool` on Linux) for direct citation insertion.
+    pub fn set_system_paste_fn(&mut self, f: SystemPasteFn) {
+        self.system_paste_fn = Some(f);
+    }
+
+    /// Wait `delay_ms` so the citation manager hides and returns OS focus to the writing app,
+    /// then invoke the registered [`SystemPasteFn`]. Shows a subtle fallback info toast only if
+    /// synthetic paste is unavailable or returns `false`.
+    pub fn trigger_system_paste_async(&self, delay_ms: u64, cx: &mut Context<Self>) {
+        let paste_fn = self.system_paste_fn.clone();
+        cx.spawn(async move |this, cx| {
+            if delay_ms > 0 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(delay_ms))
+                    .await;
+            }
+            let pasted = match paste_fn {
+                Some(f) => cx.background_executor().spawn(async move { f() }).await,
+                None => false,
+            };
+            if !pasted {
+                let _ = this.update(cx, |st, cx| {
+                    st.toast("Copied — press Ctrl+V to paste", None, ToastKind::Info, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     /// Output format to open the Universal Floating Citation Picker with:
@@ -206,8 +241,31 @@ impl AppState {
         format: UniversalCiteFormat,
         cx: &mut Context<Self>,
     ) -> Result<UniversalCiteOutput> {
-        self.universal_picker_last_format = Some(format);
-        self.save_prefs_now();
+        self.format_and_write_universal_clipboard(cluster, format, true, cx)
+    }
+
+    /// Quietly format and sync the active citation cluster to the clipboard (plain text + rich
+    /// HTML when applicable) on every selection, format, or style change without spamming toasts.
+    pub fn sync_universal_cluster_to_clipboard(
+        &mut self,
+        cluster: &[UniversalCiteItem],
+        format: UniversalCiteFormat,
+        cx: &mut Context<Self>,
+    ) -> Result<UniversalCiteOutput> {
+        self.format_and_write_universal_clipboard(cluster, format, false, cx)
+    }
+
+    fn format_and_write_universal_clipboard(
+        &mut self,
+        cluster: &[UniversalCiteItem],
+        format: UniversalCiteFormat,
+        show_toast: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<UniversalCiteOutput> {
+        if self.universal_picker_last_format != Some(format) {
+            self.universal_picker_last_format = Some(format);
+            self.save_prefs_now();
+        }
 
         let mut items_json = Vec::with_capacity(cluster.len());
         for entry in cluster {
@@ -244,12 +302,14 @@ impl AppState {
             let _ = writer(&output.plain, html);
         }
 
-        self.toast(
-            format!("Copied {}", format.label()),
-            Some(output.plain.clone()),
-            ToastKind::Success,
-            cx,
-        );
+        if show_toast {
+            self.toast(
+                format!("Copied {}", format.label()),
+                Some(output.plain.clone()),
+                ToastKind::Success,
+                cx,
+            );
+        }
         cx.notify();
         Ok(output)
     }

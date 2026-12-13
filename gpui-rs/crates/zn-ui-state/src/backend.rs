@@ -83,7 +83,7 @@ pub use export_full::{ExportFullRequest, ExportFullResult, ExportScope};
 pub mod style_preview;
 pub mod universal_cite;
 pub use universal_cite::{
-    RichClipboardReader, RichClipboardWriter, UNIVERSAL_CITE_DIALOG_KIND,
+    RichClipboardReader, RichClipboardWriter, SystemPasteFn, UNIVERSAL_CITE_DIALOG_KIND,
     UNIVERSAL_CITE_DIALOG_PREFIX,
 };
 pub use cite_jobs::{
@@ -371,6 +371,7 @@ pub struct AppState {
     universal_picker_seq: u64,
     rich_clipboard_writer: Option<RichClipboardWriter>,
     rich_clipboard_reader: Option<RichClipboardReader>,
+    system_paste_fn: Option<SystemPasteFn>,
     pub doc_watch: zn_services::DocWatchManager,
     #[cfg(not(target_arch = "wasm32"))]
     doc_watch_last_poll: Option<std::time::Instant>,
@@ -1014,6 +1015,7 @@ impl AppState {
             universal_picker_seq: 0,
             rich_clipboard_writer: None,
             rich_clipboard_reader: None,
+            system_paste_fn: None,
             doc_watch: {
                 let mut mgr = zn_services::DocWatchManager::new();
                 mgr.restore_configs(prefs.watched_documents);
