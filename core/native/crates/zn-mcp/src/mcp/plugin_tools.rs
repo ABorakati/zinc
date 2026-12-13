@@ -1167,7 +1167,7 @@ mod tests {
             plugin_tools: Some(&bad),
             ..Default::default()
         };
-        assert_eq!(list_all_tools(&opts).len(), 18);
+        assert_eq!(list_all_tools(&opts).len(), 21);
         let r = call_any_tool(&db, "list_collections", &json!({}), &opts);
         assert_ne!(r.is_error, Some(true));
     }

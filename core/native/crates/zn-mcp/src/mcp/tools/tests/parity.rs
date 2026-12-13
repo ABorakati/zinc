@@ -19,6 +19,7 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
     let mut expected: Vec<String> = [
         "add_tags",
         "add_to_collection",
+        "cite_cluster",
         "create_collection",
         "format_bibliography",
         "format_document",
@@ -29,9 +30,11 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
         "list_collections",
         "list_items",
         "list_libraries",
+        "refresh_rich_citations",
         "remove_from_collection",
         "remove_tags",
         "restore_item",
+        "scan_document_citations",
         "search_library",
         "trash_item",
         "update_item",
@@ -56,10 +59,13 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
         "get_annotations",
         "list_collections",
         "get_file_path",
+        "cite_cluster",
+        "refresh_rich_citations",
     ] {
         assert!(by[read].annotations.read_only_hint, "{read}");
         assert!(!by[read].annotations.destructive_hint, "{read}");
     }
+    assert!(!by["scan_document_citations"].annotations.destructive_hint);
 }
 
 #[test]
