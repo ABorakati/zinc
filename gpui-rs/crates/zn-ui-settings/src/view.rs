@@ -4066,29 +4066,51 @@ impl SettingsView {
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(status_badge("Desktop only", BadgeTone::Muted, theme))
+                                .child(status_badge("Desktop Citation Manager", BadgeTone::Primary, theme))
                                 .child(
                                     div()
                                         .text_size(px(12. * theme.scale))
                                         .text_color(theme.muted_foreground)
-                                        .child("Global system-wide hotkeys are available in the Zinc desktop app."),
+                                        .child("Download Zinc Citation Manager (Windows, macOS, Linux) for the system-wide search box and always-on right-edge sidebar over Word, LibreOffice, Google Docs, and any app."),
                                 ),
                         )
                         .child(
-                            button(
-                                "settings-cite-universal-open-now",
-                                "Open Picker Now",
-                                Some("quote"),
-                                ButtonVariant::Outline,
-                                28.,
-                                theme,
-                            )
-                            .debug_selector(|| "settings-cite-universal-open-now".into())
-                            .on_click(move |_ev, _window, cx| {
-                                state_open.update(cx, |s, cx| {
-                                    s.open_universal_cite_picker(cx);
-                                });
-                            }),
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    button(
+                                        "settings-download-citation-manager",
+                                        "Download Citation Manager",
+                                        Some("download"),
+                                        ButtonVariant::Primary,
+                                        28.,
+                                        theme,
+                                    )
+                                    .debug_selector(|| "settings-download-citation-manager".into())
+                                    .on_click(move |_ev, _window, cx| {
+                                        cx.open_url("https://github.com/ABorakati/zinc/releases/latest");
+                                    }),
+                                )
+                                .child(
+                                    button(
+                                        "settings-cite-universal-open-now",
+                                        "Open in Web",
+                                        Some("quote"),
+                                        ButtonVariant::Outline,
+                                        28.,
+                                        theme,
+                                    )
+                                    .debug_selector(|| "settings-cite-universal-open-now".into())
+                                    .on_click(move |_ev, _window, cx| {
+                                        state_open.update(cx, |s, cx| {
+                                            s.open_universal_cite_picker(cx);
+                                        });
+                                    }),
+                                ),
                         )
                         .into_any_element();
                     setting_row_block(meta.label, meta.description, last, ctrl, theme)
@@ -4280,20 +4302,40 @@ impl SettingsView {
                 }
             }
             "cite.edge_sidebar" => {
-                let ctrl = toggle_switch(
-                    "settings-cite-edge-tab",
-                    snap.universal_picker_edge_tab_enabled,
-                    theme,
-                )
-                .debug_selector(|| "settings-cite-edge-tab".into())
-                .on_click(move |_ev, _window, cx| {
-                    state.update(cx, |s, cx| {
-                        let next = !s.universal_picker_edge_tab_enabled;
-                        s.set_universal_picker_edge_tab_enabled(next, cx);
-                    });
-                })
-                .into_any_element();
-                setting_row(meta.label, meta.description, last, ctrl, theme)
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let ctrl = button(
+                        "settings-cite-edge-download",
+                        "Download Citation Manager",
+                        Some("download"),
+                        ButtonVariant::Outline,
+                        28.,
+                        theme,
+                    )
+                    .debug_selector(|| "settings-cite-edge-download".into())
+                    .on_click(move |_ev, _window, cx| {
+                        cx.open_url("https://github.com/ABorakati/zinc/releases/latest");
+                    })
+                    .into_any_element();
+                    setting_row(meta.label, meta.description, last, ctrl, theme)
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let ctrl = toggle_switch(
+                        "settings-cite-edge-tab",
+                        snap.universal_picker_edge_tab_enabled,
+                        theme,
+                    )
+                    .debug_selector(|| "settings-cite-edge-tab".into())
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            let next = !s.universal_picker_edge_tab_enabled;
+                            s.set_universal_picker_edge_tab_enabled(next, cx);
+                        });
+                    })
+                    .into_any_element();
+                    setting_row(meta.label, meta.description, last, ctrl, theme)
+                }
             }
             "cite.universal.default_format" => {
                 let current_fmt = snap.universal_picker_default_format;

@@ -1012,10 +1012,6 @@ fn render_step_connectors(
     } else {
         (SharedString::from(picker_hotkey.clone()), PillTone::Primary)
     };
-    #[cfg_attr(
-        target_arch = "wasm32",
-        expect(unused_mut, reason = "edge sidebar toggle is native-only")
-    )]
     let mut universal_actions = div()
         .flex()
         .flex_wrap()
@@ -1029,9 +1025,9 @@ fn render_step_connectors(
             button(
                 "first-run-toggle-edge-sidebar",
                 if edge_tab_enabled {
-                    "Hide Right-Edge Sidebar"
+                    "Hide Citation Manager Sidebar"
                 } else {
-                    "Enable Right-Edge Sidebar"
+                    "Enable Citation Manager Sidebar"
                 },
                 Some("panel-right"),
                 if edge_tab_enabled {
@@ -1050,6 +1046,23 @@ fn render_step_connectors(
             })),
         );
     }
+    #[cfg(target_arch = "wasm32")]
+    {
+        universal_actions = universal_actions.child(
+            button(
+                "first-run-download-citation-manager",
+                "Download Citation Manager",
+                Some("download"),
+                ButtonVariant::Primary,
+                26.,
+                theme,
+            )
+            .debug_selector(|| "first-run-download-citation-manager".to_owned())
+            .on_click(move |_, _, cx| {
+                cx.open_url(ZINC_RELEASES_URL);
+            }),
+        );
+    }
 
     div()
         .flex()
@@ -1059,21 +1072,21 @@ fn render_step_connectors(
         .child(connector_card(
             "first-run-connector-browser",
             "globe",
-            "Web Browser Connector & Google Docs Sidebar (Chrome, Edge & Firefox)",
+            "Web Browser Connector (Chrome, Edge & Firefox)",
             browser_badge,
             browser_tone,
-            "Save papers and PDFs in one click and cite directly inside Google Docs from a docked right-edge sidebar. Works with Zinc Desktop, Background Host, or Web-only Browser Library.",
+            "Save papers, webpages, and PDFs into your Zinc library in one click. Works with Zinc Desktop, Background Host, or Web-only Browser Library.",
             Some(browser_actions),
             theme,
         ))
         .child(connector_card(
             "first-run-connector-universal",
             "panel-right",
-            "Right-Edge Citation Sidebar & Cite Anywhere",
+            "Zinc Citation Manager (Sidebar & Quick Search)",
             edge_badge,
             edge_tone,
             format!(
-                "Pin a slim pull tab to the right edge of your screen or press {picker_hotkey} anywhere to insert refreshable citations into Word, LibreOffice, Google Docs, Notepad, LaTeX, or Markdown."
+                "Pin the right-edge Citation Manager sidebar or press {picker_hotkey} anywhere to insert and refresh citations in Word, LibreOffice, Google Docs, Word for the Web, Notepad, LaTeX, or Markdown."
             ),
             Some(universal_actions),
             theme,
