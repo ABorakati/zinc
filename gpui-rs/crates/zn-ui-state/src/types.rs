@@ -1073,6 +1073,9 @@ pub struct PersistedPrefs {
     pub universal_picker_pinned: bool,
     #[serde(default)]
     pub universal_picker_edge_tab_enabled: bool,
+    /// Watched `.docx` / `.odt` / `.rtf` / `.md` manuscripts refreshed automatically on save.
+    #[serde(default)]
+    pub watched_documents: Vec<zn_services::DocWatchConfig>,
     /// Settings > Read Aloud. Older preference files have no such field.
     #[serde(default)]
     pub read_aloud: crate::read_aloud::ReadAloudPrefs,
@@ -1160,6 +1163,7 @@ impl Default for PersistedPrefs {
             universal_picker_latex_command: default_universal_picker_latex_command(),
             universal_picker_pinned: false,
             universal_picker_edge_tab_enabled: false,
+            watched_documents: Vec::new(),
             read_aloud: crate::read_aloud::ReadAloudPrefs::default(),
         }
     }

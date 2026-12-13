@@ -50,6 +50,69 @@ pub fn wayland_clipboard_mime(html: &str) -> &'static str {
     }
 }
 
+/// Extract the HTML fragment (or full HTML body) from a Windows `CF_HTML` clipboard payload.
+pub fn extract_cf_html_fragment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut start_frag: Option<usize> = None;
+    let mut end_frag: Option<usize> = None;
+    let mut start_html: Option<usize> = None;
+    let mut end_html: Option<usize> = None;
+
+    for line in raw.lines().take(12) {
+        if let Some((k, v)) = line.split_once(':') {
+            let parsed = v.trim().parse::<usize>().ok();
+            match k.trim() {
+                "StartFragment" => start_frag = parsed,
+                "EndFragment" => end_frag = parsed,
+                "StartHTML" => start_html = parsed,
+                "EndHTML" => end_html = parsed,
+                _ => {}
+            }
+        }
+    }
+
+    if let (Some(s), Some(e)) = (start_frag, end_frag)
+        && s < e
+        && e <= bytes.len()
+        && let Ok(slice) = std::str::from_utf8(&bytes[s..e])
+    {
+        return slice.to_owned();
+    }
+    if let (Some(s), Some(e)) = (start_html, end_html)
+        && s < e
+        && e <= bytes.len()
+        && let Ok(slice) = std::str::from_utf8(&bytes[s..e])
+    {
+        return slice.to_owned();
+    }
+    raw.to_owned()
+}
+
+/// Read `(plain_text, rich_html)` from the native OS clipboard so Clipboard Format & Refresh can
+/// inspect `#zn-cite:` rich-HTML anchors pasted from Google Docs, Word, LibreOffice, or email.
+pub fn read_plain_and_html() -> (Option<String>, Option<String>) {
+    #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
+    {
+        windows::read()
+    }
+    #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+    {
+        macos::read()
+    }
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    {
+        linux::read()
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", not(target_arch = "wasm32")),
+        all(target_os = "macos", not(target_arch = "wasm32")),
+        all(target_os = "linux", not(target_arch = "wasm32")),
+    )))]
+    {
+        (None, None)
+    }
+}
+
 /// Write BOTH `plain` text and `html` fragment to the OS clipboard.
 /// Returns `true` if the native rich clipboard write succeeded.
 pub fn write_plain_and_html(plain: &str, html: &str) -> bool {
@@ -92,6 +155,7 @@ mod windows {
         fn GlobalLock(mem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(mem: *mut c_void) -> i32;
         fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+        fn GlobalSize(mem: *mut c_void) -> usize;
     }
 
     #[link(name = "user32")]
@@ -99,6 +163,7 @@ mod windows {
         fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
         fn EmptyClipboard() -> i32;
         fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+        fn GetClipboardData(format: u32) -> *mut c_void;
         fn CloseClipboard() -> i32;
         fn RegisterClipboardFormatW(name: *const u16) -> u32;
     }
@@ -166,6 +231,56 @@ mod windows {
             ok
         }
     }
+
+    pub(super) fn read() -> (Option<String>, Option<String>) {
+        use super::extract_cf_html_fragment;
+
+        let fmt_name: Vec<u16> = "HTML Format".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: Standard Win32 clipboard read; CloseClipboard always pairs OpenClipboard.
+        unsafe {
+            if OpenClipboard(null_mut()) == 0 {
+                return (None, None);
+            }
+            let mut plain: Option<String> = None;
+            let h_plain = GetClipboardData(CF_UNICODETEXT);
+            if !h_plain.is_null() {
+                let sz = GlobalSize(h_plain);
+                let ptr = GlobalLock(h_plain) as *const u16;
+                if !ptr.is_null() && sz >= 2 {
+                    let units = sz / 2;
+                    let slice = std::slice::from_raw_parts(ptr, units);
+                    let len = slice.iter().position(|&c| c == 0).unwrap_or(units);
+                    let s = String::from_utf16_lossy(&slice[..len]);
+                    if !s.is_empty() {
+                        plain = Some(s);
+                    }
+                    GlobalUnlock(h_plain);
+                }
+            }
+
+            let mut html: Option<String> = None;
+            let cf_html_id = RegisterClipboardFormatW(fmt_name.as_ptr());
+            if cf_html_id != 0 {
+                let h_html = GetClipboardData(cf_html_id);
+                if !h_html.is_null() {
+                    let sz = GlobalSize(h_html);
+                    let ptr = GlobalLock(h_html) as *const u8;
+                    if !ptr.is_null() && sz > 0 {
+                        let slice = std::slice::from_raw_parts(ptr, sz);
+                        let len = slice.iter().position(|&b| b == 0).unwrap_or(sz);
+                        let raw = String::from_utf8_lossy(&slice[..len]);
+                        let frag = extract_cf_html_fragment(&raw);
+                        if !frag.trim().is_empty() {
+                            html = Some(frag);
+                        }
+                        GlobalUnlock(h_html);
+                    }
+                }
+            }
+            CloseClipboard();
+            (plain, html)
+        }
+    }
 }
 
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
@@ -186,6 +301,22 @@ mod macos {
         };
         ok_html || ok_plain
     }
+
+    pub(super) fn read() -> (Option<String>, Option<String>) {
+        let pb = NSPasteboard::generalPasteboard();
+        // SAFETY: NSPasteboardTypeString and NSPasteboardTypeHTML are constant AppKit externs.
+        unsafe {
+            let html = pb
+                .stringForType(NSPasteboardTypeHTML)
+                .map(|s| s.to_string())
+                .filter(|s| !s.trim().is_empty());
+            let plain = pb
+                .stringForType(NSPasteboardTypeString)
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty());
+            (plain, html)
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
@@ -205,6 +336,62 @@ mod linux {
     use super::{LinuxClipboardBackend, select_linux_clipboard_backend, wayland_clipboard_mime};
 
     static OWNER_GEN: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn read() -> (Option<String>, Option<String>) {
+        if std::env::var_os("ZN_AUTOMATION").is_some() || cfg!(test) {
+            return (None, None);
+        }
+        let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
+        let x11_display = std::env::var_os("DISPLAY");
+        match select_linux_clipboard_backend(wayland_display.as_deref(), x11_display.as_deref()) {
+            LinuxClipboardBackend::Wayland => {
+                let html = run_cmd_capture("wl-paste", &["--no-newline", "--type", "text/html"])
+                    .or_else(|| {
+                        run_cmd_capture(
+                            "wl-paste",
+                            &["--no-newline", "--type", "text/html;charset=utf-8"],
+                        )
+                    });
+                let plain = run_cmd_capture(
+                    "wl-paste",
+                    &["--no-newline", "--type", "text/plain;charset=utf-8"],
+                )
+                .or_else(|| run_cmd_capture("wl-paste", &["--no-newline"]));
+                if html.is_some() || plain.is_some() {
+                    return (plain, html);
+                }
+                if x11_display.as_deref().is_some_and(|v| !v.is_empty()) {
+                    return read_x11();
+                }
+                (None, None)
+            }
+            LinuxClipboardBackend::X11 => read_x11(),
+            LinuxClipboardBackend::None => (None, None),
+        }
+    }
+
+    fn run_cmd_capture(program: &str, args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() || out.stdout.is_empty() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if text.is_empty() { None } else { Some(text) }
+    }
+
+    fn read_x11() -> (Option<String>, Option<String>) {
+        let html = run_cmd_capture("xclip", &["-o", "-selection", "clipboard", "-t", "text/html"]);
+        let plain =
+            run_cmd_capture("xclip", &["-o", "-selection", "clipboard", "-t", "UTF8_STRING"])
+                .or_else(|| run_cmd_capture("xclip", &["-o", "-selection", "clipboard"]))
+                .or_else(|| run_cmd_capture("xsel", &["--clipboard", "--output"]));
+        (plain, html)
+    }
 
     pub(super) fn write(plain: &str, html: &str) -> bool {
         if std::env::var_os("ZN_AUTOMATION").is_some() || cfg!(test) {
@@ -448,7 +635,27 @@ mod linux {
 mod tests {
     use std::ffi::OsStr;
 
-    use super::{LinuxClipboardBackend, select_linux_clipboard_backend, wayland_clipboard_mime};
+    use super::{
+        LinuxClipboardBackend, extract_cf_html_fragment, select_linux_clipboard_backend,
+        wayland_clipboard_mime,
+    };
+
+    #[test]
+    fn extract_cf_html_fragment_parses_header_offsets_and_falls_back_cleanly() {
+        let fragment = r#"<a href="#zn-cite:v1:smith2024">(Smith, 2024)</a>"#;
+        let prefix = "Version:0.9\r\nStartHTML:0000000105\r\nEndHTML:0000000222\r\nStartFragment:0000000141\r\nEndFragment:0000000189\r\n<html><body><!--StartFragment-->";
+        let suffix = "<!--EndFragment--></body></html>";
+        let raw = format!("{prefix}{fragment}{suffix}");
+        let start = raw.find(fragment).expect("fragment start");
+        let end = start + fragment.len();
+        let exact = format!(
+            "Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\nStartFragment:{start:010}\r\nEndFragment:{end:010}\r\n"
+        );
+        let pad_len = start.saturating_sub(exact.len());
+        let doc = format!("{exact}{}{fragment}{suffix}", " ".repeat(pad_len));
+        assert_eq!(extract_cf_html_fragment(&doc), fragment);
+        assert_eq!(extract_cf_html_fragment(fragment), fragment);
+    }
 
     #[test]
     fn selects_wayland_before_x11_when_both_displays_are_set() {

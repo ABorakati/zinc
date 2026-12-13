@@ -527,6 +527,37 @@ impl Render for EdgeCiteSidebarView {
                         .gap(px(6.))
                         .child(
                             div()
+                                .id("edge-cite-refresh-clipboard-btn")
+                                .debug_selector(|| "edge-cite-refresh-clipboard-btn".into())
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(px(theme.radius_md))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.card_surface_bg())
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(primary_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let _ = this.state.update(cx, |st, cx| {
+                                        st.refresh_clipboard_citations(None, cx)
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(icon("refresh-cw", 12.5, theme.muted_foreground))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5 * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .whitespace_nowrap()
+                                        .child("Refresh"),
+                                ),
+                        )
+                        .child(
+                            div()
                                 .id("edge-cite-pin-btn")
                                 .debug_selector(|| "edge-cite-pin-btn".into())
                                 .flex()

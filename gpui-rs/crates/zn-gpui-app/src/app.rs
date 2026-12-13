@@ -776,11 +776,14 @@ impl ZincApp {
         };
         app.sync_reader_views(&state, cx);
         app.sync_section_state(cx);
-        // Install desktop native rich-HTML + plain-text clipboard writer for Universal Cite Picker.
+        // Install desktop native rich-HTML + plain-text clipboard writer/reader for Universal Cite Picker.
         #[cfg(not(target_arch = "wasm32"))]
         state.update(cx, |st, _| {
             st.set_rich_clipboard_writer(std::sync::Arc::new(
                 crate::rich_clipboard::write_plain_and_html,
+            ));
+            st.set_rich_clipboard_reader(std::sync::Arc::new(
+                crate::rich_clipboard::read_plain_and_html,
             ));
         });
         // The main window exists now: `main-window-load` for plugins, `app-shutdown` on quit,

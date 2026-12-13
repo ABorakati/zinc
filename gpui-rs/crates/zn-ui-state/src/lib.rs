@@ -52,13 +52,18 @@ pub use backend::zotero_local_sync::{
     locate_zotero_folders_under, zotero_local_dir_in_use,
 };
 pub use backend::universal_cite::{
-    RichClipboardWriter, UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
+    RichClipboardReader, RichClipboardWriter, UNIVERSAL_CITE_DIALOG_KIND,
+    UNIVERSAL_CITE_DIALOG_PREFIX,
+};
+pub use zn_services::{
+    DocWatchConfig, DocWatchEntry, DocWatchManager, DocWatchMode, is_watchable_document_path,
 };
 pub use zn_cite_runtime::{
-    CiteprocJsSource, CiteprocJsStatus, LATEX_CITE_COMMANDS, ScanDocumentKind, ScanDocumentResult,
-    ScanPreviewResult, ScanPreviewRow, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOutput,
-    UnmatchedMarker, default_scanned_output_path, format_latex_cluster, format_pandoc_cluster,
-    format_scannable_cluster, normalize_latex_command,
+    CiteprocJsSource, CiteprocJsStatus, ClipboardRefreshResult, LATEX_CITE_COMMANDS,
+    ScanDocumentKind, ScanDocumentResult, ScanPreviewResult, ScanPreviewRow, UniversalCiteFormat,
+    UniversalCiteItem, UniversalCiteOutput, UnmatchedMarker, default_scanned_output_path,
+    format_latex_cluster, format_pandoc_cluster, format_scannable_cluster,
+    normalize_latex_command,
 };
 pub use backend::{
     AppState, CitationCopy, CitePreviewRequest, CitePreviewResult, ExternalOpenHook,

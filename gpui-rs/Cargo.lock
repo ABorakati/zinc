@@ -11351,6 +11351,7 @@ dependencies = [
  "ureq",
  "v8",
  "wasm-bindgen",
+ "zip",
  "zn-base",
  "zn-bbt",
  "zn-cite",

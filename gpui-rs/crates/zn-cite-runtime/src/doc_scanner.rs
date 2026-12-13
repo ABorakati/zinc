@@ -1615,7 +1615,7 @@ pub fn scan_document_bytes(
     path: Option<&Path>,
     bytes: &[u8],
     library_items: &[Value],
-    runtime: &mut CiteRuntime,
+    runtime: &CiteRuntime,
     options: &ScanDocumentOptions,
 ) -> Result<(Vec<u8>, ScanDocumentResult)> {
     let kind = options
@@ -1654,7 +1654,7 @@ pub fn scan_document_file(
     input: &Path,
     output: &Path,
     library_items: &[Value],
-    runtime: &mut CiteRuntime,
+    runtime: &CiteRuntime,
     options: &ScanDocumentOptions,
 ) -> Result<ScanDocumentResult> {
     let bytes = std::fs::read(input)

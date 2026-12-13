@@ -59,7 +59,7 @@ pub fn refresh_clipboard_citations(
     plain_in: &str,
     html_in: Option<&str>,
     library_items: &[Value],
-    runtime: &mut CiteRuntime,
+    runtime: &CiteRuntime,
     options: &ScanDocumentOptions,
 ) -> Result<ClipboardRefreshResult> {
     if let Some(raw_html) = html_in
@@ -294,7 +294,7 @@ fn refresh_rich_html(
     stripped_html: &str,
     spans: Vec<CitationSpan>,
     library_items: &[Value],
-    runtime: &mut CiteRuntime,
+    runtime: &CiteRuntime,
     options: &ScanDocumentOptions,
 ) -> Result<ClipboardRefreshResult> {
     let citations_found = spans.len();
@@ -365,7 +365,7 @@ fn refresh_rich_html(
 fn refresh_plain_text(
     plain_in: &str,
     library_items: &[Value],
-    runtime: &mut CiteRuntime,
+    runtime: &CiteRuntime,
     options: &ScanDocumentOptions,
 ) -> Result<ClipboardRefreshResult> {
     let stripped_plain = strip_existing_plain_bibliography(plain_in);
@@ -1134,7 +1134,7 @@ mod tests {
 
     #[test]
     fn plain_text_email_formatting_with_multiple_markers_and_bibliography() {
-        let mut rt = CiteRuntime::new();
+        let rt = CiteRuntime::new();
         let lib = sample_library();
         let plain_in = "Hi team,\n\nSee the trial results [@smith2020, p. 102] and methods {Jones, 2021 #jones2021}. Unknown [@missing].";
         let opts = ScanDocumentOptions {
@@ -1144,7 +1144,7 @@ mod tests {
             include_bibliography: true,
         };
 
-        let res = refresh_clipboard_citations(plain_in, None, &lib, &mut rt, &opts)
+        let res = refresh_clipboard_citations(plain_in, None, &lib, &rt, &opts)
             .expect("plain clipboard refresh");
 
         assert_eq!(res.citations_found, 3);
@@ -1202,7 +1202,7 @@ mod tests {
 
     #[test]
     fn rich_html_round_trip_reorder_add_marker_switch_apa_to_vancouver() {
-        let mut rt = CiteRuntime::new();
+        let rt = CiteRuntime::new();
         let lib = sample_library();
 
         // Step 1: Initial format in APA from rich HTML with bold formatting.
@@ -1213,7 +1213,7 @@ mod tests {
             kind: None,
             include_bibliography: true,
         };
-        let apa_res = refresh_clipboard_citations("", Some(initial_html), &lib, &mut rt, &apa_opts)
+        let apa_res = refresh_clipboard_citations("", Some(initial_html), &lib, &rt, &apa_opts)
             .expect("initial APA refresh");
 
         assert_eq!(apa_res.citations_found, 2);
@@ -1255,7 +1255,7 @@ mod tests {
             include_bibliography: true,
         };
         let van_res =
-            refresh_clipboard_citations("", Some(&edited_html), &lib, &mut rt, &vancouver_opts)
+            refresh_clipboard_citations("", Some(&edited_html), &lib, &rt, &vancouver_opts)
                 .expect("vancouver refresh");
 
         assert_eq!(van_res.citations_found, 3);
@@ -1320,7 +1320,7 @@ mod tests {
 
     #[test]
     fn strips_data_zn_bib_div_even_when_html_comments_were_removed_by_editor() {
-        let mut rt = CiteRuntime::new();
+        let rt = CiteRuntime::new();
         let lib = sample_library();
         let html = r#"<p>Claim <a href="https://docs.google.com/doc#zn-cite:v1:smith2020" style="color:inherit;text-decoration:none;">(Smith, 2020)</a>.</p><div data-zn-bib="1"><h3>References</h3><div class="csl-bib-body"><div class="csl-entry">Old entry</div></div></div>"#;
         let opts = ScanDocumentOptions {
@@ -1330,7 +1330,7 @@ mod tests {
             include_bibliography: true,
         };
 
-        let res = refresh_clipboard_citations("", Some(html), &lib, &mut rt, &opts)
+        let res = refresh_clipboard_citations("", Some(html), &lib, &rt, &opts)
             .expect("refresh after comment stripping");
         assert_eq!(res.citations_found, 1);
         assert!(

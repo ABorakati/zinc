@@ -83,7 +83,8 @@ pub use export_full::{ExportFullRequest, ExportFullResult, ExportScope};
 pub mod style_preview;
 pub mod universal_cite;
 pub use universal_cite::{
-    RichClipboardWriter, UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
+    RichClipboardReader, RichClipboardWriter, UNIVERSAL_CITE_DIALOG_KIND,
+    UNIVERSAL_CITE_DIALOG_PREFIX,
 };
 pub use cite_jobs::{
     CitationCopy, CitePreviewRequest, CitePreviewResult, compute_cite_preview, runtime_engine,
@@ -362,6 +363,10 @@ pub struct AppState {
     pub universal_hotkey_status: String,
     universal_picker_seq: u64,
     rich_clipboard_writer: Option<RichClipboardWriter>,
+    rich_clipboard_reader: Option<RichClipboardReader>,
+    pub doc_watch: zn_services::DocWatchManager,
+    #[cfg(not(target_arch = "wasm32"))]
+    doc_watch_last_poll: Option<std::time::Instant>,
     pub reader_default_zoom: String,
     pub reader_appearance: String,
     pub reader_scroll_mode: String,
@@ -993,6 +998,14 @@ impl AppState {
             },
             universal_picker_seq: 0,
             rich_clipboard_writer: None,
+            rich_clipboard_reader: None,
+            doc_watch: {
+                let mut mgr = zn_services::DocWatchManager::new();
+                mgr.restore_configs(prefs.watched_documents);
+                mgr
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            doc_watch_last_poll: None,
             reader_default_zoom: prefs.reader_default_zoom,
             reader_appearance: prefs.reader_appearance,
             reader_scroll_mode: prefs.reader_scroll_mode,
@@ -1391,6 +1404,7 @@ impl AppState {
                 universal_picker_latex_command: self.universal_picker_latex_command.clone(),
                 universal_picker_pinned: self.universal_picker_pinned,
                 universal_picker_edge_tab_enabled: self.universal_picker_edge_tab_enabled,
+                watched_documents: self.doc_watch.configs(),
                 read_aloud: self.read_aloud.clone(),
             };
             if let Some(path) = prefs_file_path() {
@@ -5411,6 +5425,13 @@ impl AppState {
         // (throttled to ~1 s; zero work when neither is active).
         #[cfg(not(target_arch = "wasm32"))]
         if self.poll_live_bib_if_due(cx) {
+            should_notify = true;
+        }
+
+        // 1b4. Watched `.docx` / `.odt` / `.rtf` / `.md` manuscripts auto-formatted on save
+        // (throttled to ~1 s; O(1) zero syscalls when no documents are watched).
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.poll_watched_documents_if_due(cx) {
             should_notify = true;
         }
 

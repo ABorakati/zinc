@@ -1346,6 +1346,9 @@ fn main() {
                     st.set_rich_clipboard_writer(std::sync::Arc::new(
                         zn_gpui_app::rich_clipboard::write_plain_and_html,
                     ));
+                    st.set_rich_clipboard_reader(std::sync::Arc::new(
+                        zn_gpui_app::rich_clipboard::read_plain_and_html,
+                    ));
                     st.open_universal_cite_picker(cx);
                 });
                 let shortcuts = app_state.read(cx).shortcuts.clone();

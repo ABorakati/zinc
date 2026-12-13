@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_cite_runtime::default_scanned_output_path;
 use zn_cite_runtime::{
-    ScanDocumentOptions, ScanDocumentResult, ScanPreviewResult, UniversalCiteFormat,
-    UniversalCiteItem, UniversalCiteOptions, UniversalCiteOutput, normalize_latex_command,
+    ClipboardRefreshResult, ScanDocumentOptions, ScanDocumentResult, ScanPreviewResult,
+    UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions, UniversalCiteOutput,
+    normalize_latex_command, refresh_clipboard_citations as runtime_refresh_clipboard,
 };
 use zn_db::db::items::{ListOptions, get_item_detail, list_items};
 
@@ -31,12 +32,21 @@ pub const UNIVERSAL_CITE_DIALOG_KIND: &str = "universal_citation";
 /// Callback signature for writing both plain text and rich HTML to the native OS clipboard.
 pub type RichClipboardWriter = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
+/// Callback signature for reading `(plain_text, rich_html)` from the native OS clipboard.
+pub type RichClipboardReader = Arc<dyn Fn() -> (Option<String>, Option<String>) + Send + Sync>;
+
 impl AppState {
     /// Register the desktop native rich-HTML clipboard writer (`CF_HTML` on Windows,
     /// `NSPasteboard` on macOS, X11/Wayland on Linux). On `wasm32` or headless tests this
     /// stays `None` and GPUI's built-in plain-text clipboard is used.
     pub fn set_rich_clipboard_writer(&mut self, writer: RichClipboardWriter) {
         self.rich_clipboard_writer = Some(writer);
+    }
+
+    /// Register the desktop native rich-HTML clipboard reader so Clipboard Format & Refresh
+    /// can inspect `#zn-cite:` anchors copied from Google Docs, Word, LibreOffice, or email.
+    pub fn set_rich_clipboard_reader(&mut self, reader: RichClipboardReader) {
+        self.rich_clipboard_reader = Some(reader);
     }
 
     /// Output format to open the Universal Floating Citation Picker with:
@@ -244,6 +254,100 @@ impl AppState {
         Ok(output)
     }
 
+    /// Read the OS clipboard (both rich HTML and plain text), renumber/restyle all `#zn-cite:`
+    /// anchors or inline citation markers (`[@key]`, `{Author, Year}`), update or append the
+    /// bibliography, and write the refreshed rich HTML + plain text back to the clipboard.
+    pub fn refresh_clipboard_citations(
+        &mut self,
+        style_override: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<ClipboardRefreshResult> {
+        let (native_plain, native_html) = self
+            .rich_clipboard_reader
+            .as_ref()
+            .map(|r| r())
+            .unwrap_or((None, None));
+        let gpui_plain = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty());
+        let plain_in = native_plain.or(gpui_plain).unwrap_or_default();
+        let html_in = native_html.as_deref();
+
+        if plain_in.trim().is_empty() && html_in.map(str::trim).unwrap_or("").is_empty() {
+            let empty = ClipboardRefreshResult {
+                plain: String::new(),
+                html: String::new(),
+                citations_found: 0,
+                unique_items: 0,
+                unresolved: Vec::new(),
+                bibliography_updated: false,
+            };
+            self.toast(
+                "Clipboard is empty",
+                Some("Select & copy text with citations (Ctrl+A, Ctrl+C), then click Refresh.".into()),
+                ToastKind::Info,
+                cx,
+            );
+            return Ok(empty);
+        }
+
+        let style_id = style_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.cite_style.as_str())
+            .to_owned();
+        let opts = ScanDocumentOptions {
+            style_id,
+            locale: None,
+            kind: None,
+            include_bibliography: true,
+        };
+        let library_items = self.load_all_library_items_json();
+        let result = runtime_refresh_clipboard(
+            &plain_in,
+            html_in,
+            &library_items,
+            &self.cite_runtime,
+            &opts,
+        )?;
+
+        if result.citations_found == 0 {
+            self.toast(
+                "No citations found in clipboard",
+                Some("Copy text with Zinc citations or [@key] markers (Ctrl+A, Ctrl+C) first.".into()),
+                ToastKind::Info,
+                cx,
+            );
+            return Ok(result);
+        }
+
+        cx.write_to_clipboard(ClipboardItem::new_string(result.plain.clone()));
+        if let Some(ref writer) = self.rich_clipboard_writer {
+            let _ = writer(&result.plain, &result.html);
+        }
+
+        let detail = if result.bibliography_updated {
+            format!(
+                "Updated {} citation(s) + bibliography ({} source(s)) — paste (Ctrl+V) to apply",
+                result.citations_found, result.unique_items
+            )
+        } else {
+            format!(
+                "Updated {} citation(s) — paste (Ctrl+V) to apply",
+                result.citations_found
+            )
+        };
+        self.toast(
+            "Clipboard citations refreshed",
+            Some(detail),
+            ToastKind::Success,
+            cx,
+        );
+        cx.notify();
+        Ok(result)
+    }
+
     /// Load all active library items as CSL-ready JSON objects with their citation keys attached.
     pub fn load_all_library_items_json(&self) -> Vec<Value> {
         let opts = ListOptions {
@@ -310,21 +414,229 @@ impl AppState {
             .scan_and_format_document(content, &library_items, path, &opts)
     }
 
-    /// Read an input Markdown or RTF file, scan & format its citations through `citeproc-rs`,
-    /// and write the formatted output to a new non-destructive file (`<name> (cited).<ext>`).
-    /// An existing cited copy is never overwritten: the export uses `<name> (cited 2).<ext>`,
-    /// `<name> (cited 3).<ext>`, … instead.
+    /// Preview citations detected in a document file on disk (`.docx`, `.odt`, `.rtf`, `.md`, `.txt`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn preview_document_file(&self, input_path: &Path) -> Result<ScanPreviewResult> {
+        let library_items = self.load_all_library_items_json();
+        let opts = ScanDocumentOptions {
+            style_id: self.cite_style.clone(),
+            locale: None,
+            kind: None,
+            include_bibliography: true,
+        };
+        zn_cite_runtime::preview_document_file(input_path, &library_items, &opts)
+    }
+
+    /// Read an input `.docx`, `.odt`, `.rtf`, or Markdown file, scan & format its citations
+    /// through `citeproc-rs`, and write the formatted output to a new non-destructive file
+    /// (`<name> (cited).<ext>`). An existing cited copy is never overwritten: the export uses
+    /// `<name> (cited 2).<ext>`, `<name> (cited 3).<ext>`, … instead.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn scan_document_file_and_export(
         &self,
         input_path: &Path,
         style_id: &str,
     ) -> Result<(PathBuf, ScanDocumentResult)> {
-        let content = std::fs::read_to_string(input_path)
+        let bytes = std::fs::read(input_path)
             .with_context(|| format!("failed to read {}", input_path.display()))?;
-        let result = self.scan_document_citations(&content, Some(input_path), style_id)?;
-        let out_path = write_new_cited_file(input_path, &result.output)?;
+        let library_items = self.load_all_library_items_json();
+        let opts = ScanDocumentOptions {
+            style_id: if style_id.trim().is_empty() {
+                self.cite_style.clone()
+            } else {
+                style_id.trim().to_owned()
+            },
+            locale: None,
+            kind: None,
+            include_bibliography: true,
+        };
+        let (out_bytes, result) = zn_cite_runtime::scan_document_bytes(
+            Some(input_path),
+            &bytes,
+            &library_items,
+            &self.cite_runtime,
+            &opts,
+        )?;
+        let out_path = write_new_cited_bytes(input_path, &out_bytes)?;
         Ok((out_path, result))
+    }
+
+    /// Start (or update) Watch-on-Save auto-formatting for a `.docx`, `.odt`, `.rtf`, or `.md` file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn watch_document_on_save(
+        &mut self,
+        source_path: PathBuf,
+        style_id: String,
+        mode: zn_services::DocWatchMode,
+        scan_now: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let effective_style = if style_id.trim().is_empty() {
+            self.cite_style.clone()
+        } else {
+            style_id.trim().to_owned()
+        };
+        self.doc_watch
+            .watch(source_path.clone(), effective_style, mode);
+        if scan_now {
+            self.doc_watch.trigger_scan_now(&source_path);
+        }
+        self.save_prefs_now();
+        let label = source_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("document")
+            .to_owned();
+        self.toast(
+            format!("Watching {label} on save"),
+            Some("Citations and bibliography will refresh automatically after each save.".into()),
+            ToastKind::Success,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Stop watching a document on save.
+    pub fn unwatch_document(&mut self, source_path: &Path, cx: &mut Context<Self>) {
+        if self.doc_watch.unwatch(source_path) {
+            self.save_prefs_now();
+            cx.notify();
+        }
+    }
+
+    /// Pause or resume Watch-on-Save for a document.
+    pub fn set_watched_document_paused(
+        &mut self,
+        source_path: &Path,
+        paused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc_watch.set_paused(source_path, paused) {
+            self.save_prefs_now();
+            cx.notify();
+        }
+    }
+
+    /// Switch a watched document between `LiveCitedCopy` and `InPlaceWhenUnlocked`.
+    pub fn set_watched_document_mode(
+        &mut self,
+        source_path: &Path,
+        mode: zn_services::DocWatchMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc_watch.set_mode(source_path, mode) {
+            self.save_prefs_now();
+            cx.notify();
+        }
+    }
+
+    /// Throttled (~1 s) Watch-on-Save poll invoked from `poll_service_events`.
+    /// O(1) with zero syscalls when no documents are watched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn poll_watched_documents_if_due(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.doc_watch.is_empty() {
+            return false;
+        }
+        let now_inst = std::time::Instant::now();
+        if let Some(last) = self.doc_watch_last_poll
+            && now_inst.duration_since(last) < std::time::Duration::from_millis(800)
+        {
+            return false;
+        }
+        self.doc_watch_last_poll = Some(now_inst);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.poll_watched_documents_at(now_ms, cx)
+    }
+
+    /// Deterministic Watch-on-Save poll at an explicit millisecond timestamp (also used in tests).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn poll_watched_documents_at(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
+        let events = self.doc_watch.poll(now_ms);
+        if events.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut library_items: Option<Vec<Value>> = None;
+        for ev in events {
+            match ev {
+                zn_services::DocWatchPollEvent::ReadyToScan {
+                    source_path,
+                    output_path,
+                    style_id,
+                    mode: _,
+                    source_meta,
+                } => {
+                    let items =
+                        library_items.get_or_insert_with(|| self.load_all_library_items_json());
+                    let opts = ScanDocumentOptions {
+                        style_id: if style_id.trim().is_empty() {
+                            self.cite_style.clone()
+                        } else {
+                            style_id
+                        },
+                        locale: None,
+                        kind: None,
+                        include_bibliography: true,
+                    };
+                    match std::fs::read(&source_path)
+                        .with_context(|| format!("failed to read {}", source_path.display()))
+                        .and_then(|bytes| {
+                            zn_cite_runtime::scan_document_bytes(
+                                Some(&source_path),
+                                &bytes,
+                                items,
+                                &self.cite_runtime,
+                                &opts,
+                            )
+                        })
+                        .and_then(|(out_bytes, res)| {
+                            let written_hash =
+                                zn_services::atomic_write_bytes(&output_path, &out_bytes)
+                                    .with_context(|| {
+                                        format!("failed to write {}", output_path.display())
+                                    })?;
+                            Ok((written_hash, res))
+                        }) {
+                        Ok((written_hash, res)) => {
+                            self.doc_watch.record_scan_success(
+                                &source_path,
+                                source_meta,
+                                written_hash,
+                                res.matched_clusters,
+                                now_ms,
+                            );
+                            let name = output_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("document");
+                            self.toast(
+                                format!("Auto-formatted {name}"),
+                                Some(format!(
+                                    "{} of {} citation(s) refreshed",
+                                    res.matched_clusters, res.total_clusters
+                                )),
+                                ToastKind::Success,
+                                cx,
+                            );
+                            changed = true;
+                        }
+                        Err(err) => {
+                            self.doc_watch
+                                .record_scan_error(&source_path, format!("{err:#}"));
+                            changed = true;
+                        }
+                    }
+                }
+                zn_services::DocWatchPollEvent::SkippedLocked { .. } => {}
+                zn_services::DocWatchPollEvent::SourceMissing { .. } => {
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -352,12 +664,12 @@ fn numbered_cited_output_path(input: &Path, copy: u32) -> PathBuf {
     first.with_file_name(name)
 }
 
-/// Write `contents` to the first free cited destination of `input` and return its path.
+/// Write `bytes` to the first free cited destination of `input` and return its path.
 ///
 /// The file is created with `create_new`, so an existing file (for example a cited copy the user
 /// edited by hand) is never truncated, even if another process creates it concurrently.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_new_cited_file(input: &Path, contents: &str) -> Result<PathBuf> {
+fn write_new_cited_bytes(input: &Path, bytes: &[u8]) -> Result<PathBuf> {
     use std::io::Write as _;
 
     for copy in 1..=MAX_CITED_COPIES {
@@ -368,7 +680,7 @@ fn write_new_cited_file(input: &Path, contents: &str) -> Result<PathBuf> {
             .open(&path)
         {
             Ok(mut file) => {
-                file.write_all(contents.as_bytes())
+                file.write_all(bytes)
                     .with_context(|| format!("failed to write {}", path.display()))?;
                 return Ok(path);
             }
@@ -382,6 +694,11 @@ fn write_new_cited_file(input: &Path, contents: &str) -> Result<PathBuf> {
         "too many cited copies of {} already exist; remove or rename some first",
         input.display()
     )
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn write_new_cited_file(input: &Path, contents: &str) -> Result<PathBuf> {
+    write_new_cited_bytes(input, contents.as_bytes())
 }
 
 #[cfg(test)]

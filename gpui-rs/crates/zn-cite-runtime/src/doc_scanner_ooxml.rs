@@ -64,7 +64,7 @@ pub fn preview_docx_bytes(bytes: &[u8], library_items: &[Value]) -> Result<ScanP
 pub fn scan_docx_bytes(
     bytes: &[u8],
     library_items: &[Value],
-    runtime: &mut CiteRuntime,
+    runtime: &CiteRuntime,
     options: &ScanDocumentOptions,
 ) -> Result<(Vec<u8>, ScanDocumentResult)> {
     let xml = read_zip_entry_utf8(bytes, DOCX_MAIN_XML)?;
@@ -93,7 +93,7 @@ pub fn preview_odt_bytes(bytes: &[u8], library_items: &[Value]) -> Result<ScanPr
 pub fn scan_odt_bytes(
     bytes: &[u8],
     library_items: &[Value],
-    runtime: &mut CiteRuntime,
+    runtime: &CiteRuntime,
     options: &ScanDocumentOptions,
 ) -> Result<(Vec<u8>, ScanDocumentResult)> {
     let xml = read_zip_entry_utf8(bytes, ODT_CONTENT_XML)?;
@@ -865,7 +865,6 @@ struct DocxRunPiece {
 #[derive(Debug, Clone)]
 struct DocxRunGroup {
     pieces: Vec<DocxRunPiece>,
-    logical_text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1092,8 +1091,8 @@ fn flush_docx_run_group(
         }
         groups.push(DocxRunGroup {
             pieces: std::mem::take(pending_pieces),
-            logical_text: std::mem::take(pending_logical),
         });
+        pending_logical.clear();
     } else {
         pending_pieces.clear();
         pending_logical.clear();
@@ -1638,7 +1637,7 @@ fn emit_docx_gap_runs(group: &DocxRunGroup, gap_start: usize, gap_end: usize, ou
 fn scan_docx_document_xml(
     xml: &str,
     library_items: &[Value],
-    runtime: &mut CiteRuntime,
+    runtime: &CiteRuntime,
     options: &ScanDocumentOptions,
 ) -> Result<(String, ScanDocumentResult)> {
     let (groups, detected, bib_sdt) = parse_docx_clusters(xml);
@@ -1816,7 +1815,6 @@ struct OdtTextPiece {
 #[derive(Debug, Clone)]
 struct OdtRunGroup {
     pieces: Vec<OdtTextPiece>,
-    logical_text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -2039,8 +2037,8 @@ fn flush_odt_run_group(
         }
         groups.push(OdtRunGroup {
             pieces: std::mem::take(pending_pieces),
-            logical_text: std::mem::take(pending_logical),
         });
+        pending_logical.clear();
     } else {
         pending_pieces.clear();
         pending_logical.clear();
@@ -2345,7 +2343,7 @@ fn ensure_odt_automatic_styles(xml: &str) -> String {
 fn scan_odt_content_xml(
     xml: &str,
     library_items: &[Value],
-    runtime: &mut CiteRuntime,
+    runtime: &CiteRuntime,
     options: &ScanDocumentOptions,
 ) -> Result<(String, ScanDocumentResult)> {
     let (_, text_end) = find_odt_office_text_range(xml)?;
@@ -2602,7 +2600,7 @@ mod tests {
 
     #[test]
     fn docx_surgical_scan_ignores_track_changes_coalesces_runs_preserves_parts_and_rescans() {
-        let mut rt = CiteRuntime::new();
+        let rt = CiteRuntime::new();
         let lib = sample_library();
         let comments = r#"<?xml version="1.0" encoding="UTF-8"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="1"><w:p><w:r><w:t>Reviewer note</w:t></w:r></w:p></w:comment></w:comments>"#;
 
@@ -2625,7 +2623,7 @@ mod tests {
 
         // Pass 1: Scan in APA.
         let (out1, res1) =
-            scan_docx_bytes(&docx_bytes, &lib, &mut rt, &apa_opts).expect("docx APA scan");
+            scan_docx_bytes(&docx_bytes, &lib, &rt, &apa_opts).expect("docx APA scan");
         assert_eq!(res1.kind, ScanDocumentKind::Docx);
         assert_eq!(
             res1.total_clusters, 2,
@@ -2690,7 +2688,7 @@ mod tests {
             include_bibliography: true,
         };
 
-        let (out2, res2) = scan_docx_bytes(&reordered_docx, &lib, &mut rt, &van_opts)
+        let (out2, res2) = scan_docx_bytes(&reordered_docx, &lib, &rt, &van_opts)
             .expect("docx Vancouver rescan");
         assert_eq!(res2.total_clusters, 2);
         assert_eq!(res2.matched_clusters, 2);
@@ -2726,7 +2724,7 @@ mod tests {
 
     #[test]
     fn odt_surgical_scan_preserves_mimetype_styles_skips_tracked_changes_and_rescans() {
-        let mut rt = CiteRuntime::new();
+        let rt = CiteRuntime::new();
         let lib = sample_library();
         let styles_xml = r#"<?xml version="1.0" encoding="UTF-8"?><office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"/>"#;
 
@@ -2751,7 +2749,7 @@ mod tests {
 
         // Pass 1: Scan in APA.
         let (out1, res1) =
-            scan_odt_bytes(&odt_bytes, &lib, &mut rt, &apa_opts).expect("odt APA scan");
+            scan_odt_bytes(&odt_bytes, &lib, &rt, &apa_opts).expect("odt APA scan");
         assert_eq!(res1.kind, ScanDocumentKind::Odt);
         assert_eq!(
             res1.total_clusters, 2,
@@ -2813,7 +2811,7 @@ mod tests {
         };
 
         let (out2, res2) =
-            scan_odt_bytes(&reordered_odt, &lib, &mut rt, &van_opts).expect("odt Vancouver rescan");
+            scan_odt_bytes(&reordered_odt, &lib, &rt, &van_opts).expect("odt Vancouver rescan");
         assert_eq!(res2.total_clusters, 2);
         assert_eq!(res2.matched_clusters, 2);
         assert!(
