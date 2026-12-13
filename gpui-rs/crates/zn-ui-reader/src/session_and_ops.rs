@@ -52,6 +52,9 @@ pub struct ReaderSession {
     pub reading_font: String,
     pub reading_font_size: f32,
     pub reading_measure: f32,
+    /// `(page, word)` where Read Aloud last was, to carry on from there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_aloud_at: Option<(usize, usize)>,
 }
 
 impl ReaderSession {
@@ -99,6 +102,7 @@ impl Default for ReaderSession {
             reading_font: "Literata".to_owned(),
             reading_font_size: 17.0,
             reading_measure: 720.0,
+            read_aloud_at: None,
         }
     }
 }
@@ -692,6 +696,7 @@ mod tests {
             reading_font: "Source Serif 4".to_owned(),
             reading_font_size: 19.0,
             reading_measure: 860.0,
+            read_aloud_at: Some((3, 41)),
         };
 
         let json = serde_json::to_string_pretty(&original).expect("serialize ReaderSession");

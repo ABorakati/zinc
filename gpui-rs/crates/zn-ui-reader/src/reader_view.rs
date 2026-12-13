@@ -65,7 +65,9 @@ use crate::sidebar::{SidebarAnnotationsControls, SidebarTab, render_sidebar_with
 mod hover_guard;
 #[path = "reader_view/pdf_virtualize.rs"]
 mod pdf_virtualize;
+mod read_aloud;
 mod reading_hover;
+pub use read_aloud::ReadAloudProbe;
 pub use reading_hover::ReadingViewProbe;
 
 /// Most places Back can walk through.
@@ -917,6 +919,11 @@ pub struct ReaderView {
     last_scroll_y: f32,
     pending_scroll_target: Option<(usize, f32)>,
 
+    /// Read Aloud, while its bar is open.
+    read_aloud: Option<read_aloud::ReadAloud>,
+    /// Where Read Aloud last was in this document (saved with the session).
+    read_aloud_resume: Option<zn_speech::WordRef>,
+
     _subscriptions: Vec<Subscription>,
 }
 
@@ -936,6 +943,11 @@ impl ReaderView {
         .detach();
 
         let saved_session = load_reader_session(&attachment_key);
+        let saved_read_aloud_at = saved_session
+            .as_ref()
+            .and_then(|s| s.read_aloud_at)
+            .map(|(page, word)| zn_speech::WordRef { page, word });
+        let sub_read_aloud_release = Self::release_read_aloud_on_close(cx);
         let (appearance, spread_mode, scroll_mode, zoom_mode, reading_view) = {
             let st = state.read(cx);
             let app = saved_session
@@ -1319,6 +1331,8 @@ impl ReaderView {
             reading_figures_key: (0, 0, 0),
             last_scroll_y: 0.0,
             pending_scroll_target: None,
+            read_aloud: None,
+            read_aloud_resume: saved_read_aloud_at,
             _subscriptions: vec![
                 sub_find,
                 sub_sidebar_find,
@@ -1329,6 +1343,7 @@ impl ReaderView {
                 sub_ann_comment,
                 sub_pdf_password,
                 sub_state,
+                sub_read_aloud_release,
             ],
         };
         view.start_load(None, cx);
@@ -2095,6 +2110,11 @@ impl ReaderView {
             return;
         }
 
+        if self.try_read_aloud_shortcut(&ev.keystroke, cx) {
+            cx.stop_propagation();
+            return;
+        }
+
         if key == "escape" {
             if self.pending_page_op.is_some() {
                 self.pending_page_op = None;
@@ -2119,6 +2139,9 @@ impl ReaderView {
                 cx.stop_propagation();
             } else if self.find_open {
                 self.close_find(window, cx);
+                cx.stop_propagation();
+            } else if self.read_aloud_open() {
+                self.close_read_aloud(cx);
                 cx.stop_propagation();
             }
             return;
@@ -3270,8 +3293,8 @@ impl ReaderView {
         }
 
         let focus = self.point_on_page(page_index, pos).unwrap_or(anchor);
-        let words = self
-            .doc
+        let doc = self.doc.clone();
+        let words = doc
             .as_ref()
             .and_then(|d| d.page_words.get(page_index))
             .map(Vec::as_slice)
@@ -3279,6 +3302,18 @@ impl ReaderView {
 
         let (mut rects, mut text) = compute_word_selection(words, anchor, focus);
         let dist = ((focus.0 - anchor.0).powi(2) + (focus.1 - anchor.1).powi(2)).sqrt();
+
+        // While Read Aloud is open, a click on a line (rather than a drag, which selects as
+        // usual) reads from that line.
+        if dist < 0.006
+            && self.active_tool.is_none()
+            && self.read_aloud_from_click(page_index, focus, cx)
+        {
+            self.selection = None;
+            self.selection_comment_open = false;
+            cx.notify();
+            return;
+        }
 
         // Single-click with Highlight or Underline tool selects the clicked line cleanly.
         if rects.is_empty()
@@ -3472,6 +3507,7 @@ impl ReaderView {
             reading_font: self.reading_options.font_family.clone(),
             reading_font_size: self.reading_options.font_size,
             reading_measure: self.reading_options.max_width,
+            read_aloud_at: self.read_aloud_resume.map(|w| (w.page, w.word)),
         };
         save_reader_session(&self.attachment_key, &session);
     }
@@ -5784,6 +5820,20 @@ impl ReaderView {
             );
         }
 
+        right_group = right_group.child(
+            icon_button(
+                "reader-read-aloud",
+                "speech",
+                if is_narrow { 28. } else { 30. },
+                15.,
+                self.read_aloud_open(),
+                false,
+                theme,
+            )
+            .debug_selector(|| "reader-read-aloud".into())
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx))),
+        );
+
         if self.find_open && !is_narrow {
             right_group = right_group.child(build_find_bar(false, cx));
         } else {
@@ -5903,6 +5953,10 @@ impl ReaderView {
             .w_full()
             .min_w_0()
             .child(primary_row);
+
+        if let Some(bar) = self.render_read_aloud_bar(theme, is_narrow, cx) {
+            wrapper = wrapper.child(bar);
+        }
 
         if is_narrow && self.narrow_tools_open {
             if let Some(extra_tools) = extra_tools_opt.take() {
@@ -6063,6 +6117,33 @@ impl ReaderView {
                         ),
                 )
             })
+            .when(!sel.is_note_pin && !sel.text.trim().is_empty(), |row| {
+                row.child(
+                    div()
+                        .id("reader-float-read-aloud")
+                        .flex()
+                        .flex_none()
+                        .h(px(24.))
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(7.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.read_aloud_from_selection(cx);
+                        }))
+                        .child(icon("speech", 12., theme.foreground))
+                        .child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .text_color(theme.foreground)
+                                .whitespace_nowrap()
+                                .child("Read from here"),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("reader-float-add-comment")
@@ -6181,8 +6262,8 @@ impl ReaderView {
         }
 
         let max_bar_w = (pane_w - 16.0).max(200.0);
-        let est_bar_w = (310.0 + (snippet_chars.min(36) as f32) * 6.0)
-            .clamp(340.0, 480.0)
+        let est_bar_w = (410.0 + (snippet_chars.min(36) as f32) * 6.0)
+            .clamp(440.0, 580.0)
             .min(max_bar_w);
         let est_bar_h = if comment_open { 86.0 } else { 44.0 };
         let placement = place_floating_card(norm_in_pane, pane_w, pane_h, est_bar_w, est_bar_h);
@@ -6506,6 +6587,7 @@ impl ReaderView {
 
         let active_pop_key = self.popover_key.clone();
         let selected_ann_id = self.selected_annotation_id.clone();
+        let read_aloud_marks = self.read_aloud_marks(cx).unwrap_or_default();
 
         for (row_idx, row) in rows.iter().enumerate() {
             let mut row_div = div()
@@ -7188,6 +7270,42 @@ impl ReaderView {
                                 .border_color(sel_overlay_border),
                         );
                     }
+                }
+
+                // Read Aloud: shade the sentence being read and underline the word.
+                for (_, raw_rect) in read_aloud_marks.sentence.iter().filter(|(p, _)| *p == page_idx) {
+                    let Some(safe_rect) = sanitize_overlay_rect(*raw_rect) else {
+                        continue;
+                    };
+                    let r = safe_rect.rotate(rot);
+                    sheet = sheet.child(
+                        div()
+                            .absolute()
+                            .left(px((r.x * disp_w - 2.0).max(0.0)))
+                            .top(px((r.y * disp_h - 1.5).max(0.0)))
+                            .w(px((r.w * disp_w + 4.0).max(6.0)))
+                            .h(px((r.h * disp_h + 3.0).max(8.0)))
+                            .rounded(px(2.))
+                            .bg(with_alpha(theme.primary, 0.13)),
+                    );
+                }
+                for (_, raw_rect) in read_aloud_marks.word.iter().filter(|(p, _)| *p == page_idx) {
+                    let Some(safe_rect) = sanitize_overlay_rect(*raw_rect) else {
+                        continue;
+                    };
+                    let r = safe_rect.rotate(rot);
+                    sheet = sheet.child(
+                        div()
+                            .absolute()
+                            .left(px((r.x * disp_w - 1.0).max(0.0)))
+                            .top(px((r.y * disp_h - 1.0).max(0.0)))
+                            .w(px((r.w * disp_w + 2.0).max(4.0)))
+                            .h(px((r.h * disp_h + 2.5).max(8.0)))
+                            .rounded(px(2.))
+                            .bg(with_alpha(theme.primary, 0.22))
+                            .border_b_2()
+                            .border_color(with_alpha(theme.primary, 0.9)),
+                    );
                 }
 
                 // Bright, unmistakable search match highlight overlays on this page

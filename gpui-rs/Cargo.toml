@@ -11,6 +11,7 @@ members = [
     "crates/zn-ui-list",
     "crates/zn-ui-itempane",
     "crates/zn-ui-richtext",
+    "crates/zn-tts",
     "crates/zn-ui-reader",
     "crates/zn-ui-webview",
     "crates/zn-ui-settings",
@@ -78,6 +79,7 @@ zn-notes = { path = "../core/native/crates/zn-notes" }
 zn-richtext = { path = "../core/native/crates/zn-richtext" }
 zn-pdf = { path = "../core/native/crates/zn-pdf" }
 zn-pdf-annot = { path = "../core/native/crates/zn-pdf-annot" }
+zn-speech = { path = "../core/native/crates/zn-speech" }
 zn-epub = { path = "../core/native/crates/zn-epub" }
 zn-cite = { path = "../core/native/crates/zn-cite" }
 zn-io = { path = "../core/native/crates/zn-io" }

@@ -120,6 +120,23 @@ The reflowed article view of a PDF (the **Reading view** button in the reader's 
 | Reading theme | Background of the reading view. | **Light**, Sepia, Dark (Custom colour, if you set one in the view's panel) |
 | Restore reading view defaults (button: **Restore defaults**) | Resets font, size, spacing, width and theme (the open-by-default choice stays). | |
 
+## Read Aloud
+
+The voice and what is read. See [Read Aloud](read-aloud.md).
+
+| Setting | What it does | Default / options |
+| --- | --- | --- |
+| Voice (menus: provider, language, voice; buttons: **Play sample**, **Ask for voices again**) | The voice that reads to you, from the computer (macOS) and every provider set up below. Choose who provides it, then the language, then the voice. | The computer's voice for your language |
+| Speed | How fast the voice reads. | 0.75×, **1×**, 1.25×, 1.5×, 1.75×, 2× (the reader's bar goes from 0.5× to 3×) |
+| Displayed equations | Equations on a line of their own. | **Read it**, Say "Equation", Skip |
+| Spell chemical formulas | H₂O as "H 2 O". | On |
+| Skip citation markers | Leave out [12], (Smith et al., 2020) and superscript numbers. | On |
+| Stop at the reference list | Do not read the references. | On |
+| Say links as "link" | Instead of reading addresses character by character. | On |
+| Pronunciations | Say a word or phrase differently. | None |
+| Highlight the sentence, Underline the word, Autoscroll | What the reader shows while reading. Voices that cannot say when each word starts get the line marked instead of the word. Autoscroll keeps the line being read in view (also on the reader's Read Aloud bar). | On |
+| OpenAI, Azure Speech, Speechify, Kokoro, OpenAI-compatible server | Switch a provider on, fill in its address, region, model or voices, save its key (kept in the system keychain) and **Test** it. | Off |
+
 ## Sync
 
 How to use these is explained in [Sync](sync.md). Rows for the local Zotero source come first, then those for zotero.org.

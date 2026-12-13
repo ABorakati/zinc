@@ -326,6 +326,11 @@ pub fn unregister_memory_pdf(path: &str) -> Option<Vec<u8>> {
     guard.remove(path)
 }
 
+/// Words are pulled out of this many pages when a PDF opens, so huge books open quickly.
+/// Later pages have none until something asks for them with
+/// [`PdfDocumentData::words_of_pages`].
+pub const OPEN_WORD_PAGES: usize = 120;
+
 /// Parsed, thread-safe PDF document metadata, text layers, outline, and annotations.
 pub struct PdfDocumentData {
     pub bytes: Arc<Vec<u8>>,
@@ -338,6 +343,43 @@ pub struct PdfDocumentData {
 }
 
 impl PdfDocumentData {
+    /// The words of `pages` (page indexes), pulled out of the PDF now: for pages past
+    /// [`OPEN_WORD_PAGES`], which have none in [`Self::page_words`]. Pages that cannot be read
+    /// come back empty; indexes past the end are left out. Slow for many pages: call it off
+    /// the UI thread.
+    pub fn words_of_pages(&self, pages: &[usize]) -> Vec<(usize, Vec<TextWord>)> {
+        if pages.is_empty() || self.bytes.is_empty() {
+            return Vec::new();
+        }
+        let password = resolve_password(&self.bytes, None).map(Cow::into_owned);
+        let parsed = match catch_unwind(AssertUnwindSafe(|| {
+            parse_pdf(Arc::clone(&self.bytes), password.as_deref())
+        })) {
+            Ok(Ok(pdf)) => pdf,
+            _ => return Vec::new(),
+        };
+        let all = parsed.pages();
+        let mut out = Vec::with_capacity(pages.len());
+        let mut cache = InterpreterCache::new();
+        for (idx, page) in all.iter().enumerate() {
+            if !pages.contains(&idx) {
+                continue;
+            }
+            let words = match catch_unwind(AssertUnwindSafe(|| extract_page_words(page, &cache))) {
+                Ok(w) => w,
+                Err(_) => {
+                    cache = InterpreterCache::new();
+                    Vec::new()
+                }
+            };
+            out.push((idx, words));
+            if out.len() == pages.len() {
+                break;
+            }
+        }
+        out
+    }
+
     /// Load a PDF from the in-memory PDF registry or disk bytes, falling back cleanly to a
     /// synthetic multi-page scholarly demo PDF.
     pub fn load(file_path: Option<&str>, title: &str) -> Self {
@@ -488,7 +530,7 @@ impl PdfDocumentData {
         let mut interp_cache = InterpreterCache::new();
         for (idx, page) in pages.iter().enumerate() {
             // Limit deep text extraction on massive books to keep open latency instant.
-            if idx < 120 {
+            if idx < OPEN_WORD_PAGES {
                 let words = match catch_unwind(AssertUnwindSafe(|| {
                     extract_page_words(page, &interp_cache)
                 })) {

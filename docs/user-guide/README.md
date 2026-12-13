@@ -13,6 +13,7 @@ How to install and use Zinc. Zinc runs on Windows, Linux and macOS; where a feat
 - [Layouts](layouts.md): arrange, stack and hide panes; Edit layout mode, presets, undo
 - [Adding items](adding-items.md): drag and paste, add from URL, identifiers, the browser connector
 - [The PDF reader](reader.md): annotations, reading view, cards, print
+- [Read Aloud](read-aloud.md): listen to a paper; voices, mathematics and chemistry
 - [Notes and web tabs](notes-and-web-tabs.md)
 - [Find Full Text](find-full-text.md)
 - [Locate engines](locate-engines.md)

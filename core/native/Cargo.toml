@@ -15,6 +15,7 @@ members = [
     "crates/zn-connector",
     "crates/zn-mcp",
     "crates/zn-pdf-annot",
+    "crates/zn-speech",
     "crates/zn-epub",
     "crates/zn-plugin-sup",
     "crates/zn-notes",

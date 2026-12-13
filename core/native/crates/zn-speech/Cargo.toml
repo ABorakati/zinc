@@ -1,0 +1,18 @@
+[package]
+name = "zn-speech"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust speech text for Zinc's Read Aloud: reading order, sentences, and spoken mathematics and chemistry."
+publish = false
+
+[dependencies]
+serde.workspace = true
+regex = "1"
+zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

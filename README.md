@@ -115,6 +115,7 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 - **Hover an entry in the bibliography** to see where the paper cites it, with the surrounding sentences.
 - **Side panels** for the paper's **References** (the resolved bibliography, with a filter), **Figures & Tables** (thumbnails; click to jump) and **Supplementary** files, next to Outline, Thumbnails and Annotations.
 - **Reading view**: the paper reflowed into one column in under a millisecond, in your own font (Source Serif 4, Literata, the system font, or any font installed on the computer), size, spacing, width and theme. Each font and theme button previews itself. Figures and tables stay in place as cards, and citations and figure mentions are links, with **Back** to return.
+- **Read Aloud**: listen to a paper with the sentence shaded and the word (or line) marked as it is read, a paragraph at a time so it flows, and the pages following along. Choose the voice by provider, then language. Mathematics and chemistry are spelled out (E = mc² as "E equals m c squared", SO₄²⁻ as "S O 4 2 minus"), and running headers, citation markers and the reference list are skipped. Voices from macOS, or from Kokoro or any OpenAI-compatible server on your own computer, or online from OpenAI, Azure Speech and Speechify ([Read Aloud](docs/user-guide/read-aloud.md)).
 - Page tools: delete and rotate pages.
 
 ### Notes and web
@@ -239,7 +240,7 @@ Zinc now needs **194 MB** of memory of its own, a quarter of the 791 MB its earl
 | Tags, tag colours, automatic tags | ✅ | ✅ | |
 | PDF reader and annotations | ✅ | ⚠️ | Highlight, underline, note, ink, image and eraser. Zotero 10 also has a Text annotation tool, which Zinc does not. Printing a PDF from Zinc leaves out the annotations. |
 | Reading view (reflowed article) | ✅ | ✅ | Zotero 10 has a Reading Mode button for PDFs and web snapshots. Zinc reflows PDFs in under a millisecond, with figures and tables as cards and previews for references and citations. |
-| Read Aloud | ✅ | ❌ | Zotero 10: text-to-speech with local voices; its online voices need a Zotero login. |
+| Read Aloud | ✅ | ✅ | Zotero 10: text-to-speech with local voices; its online voices need a Zotero login. Zinc: macOS voices, a local Kokoro or OpenAI-compatible server, or your own OpenAI, Azure Speech or Speechify key; mathematics and chemistry are spelled out. The computer's own voices on Windows and Linux are not used yet. |
 | Notes | ✅ | ✅ | Rich editor, child and standalone notes. |
 | Attachments and notes under items in the list | ✅ | ✅ | A twisty opens child rows, in Cards and in the Classic table. |
 | Snapshots and EPUB | ✅ | ✅ | Pure-Rust EPUB 2/3 and web-snapshot reader (`zn-epub`), shared across Desktop and the browser extension. |

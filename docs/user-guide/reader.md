@@ -19,6 +19,7 @@ Click **Open PDF** on an item, or choose **Open** from its menu, to open the PDF
 | Print (`Ctrl+P`) | Print the document. |
 | **Find in document** | Search the text; use the arrows or `F3` and `Shift+F3` to step through matches, and the match list button to see them all. |
 | Annotation tools | Highlight, underline, note, ink and eraser (see below). |
+| **Read aloud** (`Ctrl+Shift+Space`) | Listen to the document, with the sentence shaded as it is read (see [Read Aloud](read-aloud.md)). |
 | **Reading view** | Switch to the reflowed view (see below). |
 
 ### Navigation and keyboard shortcuts
