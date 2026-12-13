@@ -28,10 +28,11 @@ use zn_ui_state::{
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{BaseDirInfo, BaseDirMode, StoragePatch, StorageView};
 use zn_ui_theme::{
-    ButtonVariant, CardSurfaceStyle, ColorSchemeId, ElasticScroll, FontChoice, ScrollEdges,
-    SectionHeaderStyle, TextInputEvent, ThemeMode, ThemeTokens, TitleFontChoice, WhenExt,
-    ZnTextInput, button, divider, elastic_viewport, format_number, hot_call, icon, icon_button,
-    parse_hex_color, toggle_switch, v_divider, with_alpha,
+    BasePalette, ButtonVariant, CardSurfaceStyle, ColorSchemeId, ContrastLevel, CornerStyle,
+    CustomThemeOverrides, ElasticScroll, FontChoice, ItemHeaderStyle, JournalColorStyle,
+    ScrollEdges, SectionHeaderStyle, TextInputEvent, ThemeMode, ThemeTokens, TitleFontChoice,
+    WhenExt, ZnTextInput, button, divider, elastic_viewport, format_number, hot_call, icon,
+    icon_button, parse_hex_color, toggle_switch, v_divider, with_alpha,
 };
 
 use crate::controls::{
@@ -691,12 +692,19 @@ pub(crate) struct SettingsSnapshot {
     settings_section: SectionId,
     settings_query: String,
     theme_mode: ThemeMode,
+    base_palette: BasePalette,
     color_scheme: ColorSchemeId,
     custom_accent: String,
     font_choice: FontChoice,
     title_font: TitleFontChoice,
     card_surface: CardSurfaceStyle,
     section_header: SectionHeaderStyle,
+    item_header_style: ItemHeaderStyle,
+    journal_color_style: JournalColorStyle,
+    custom_journal: String,
+    contrast_level: ContrastLevel,
+    corner_style: CornerStyle,
+    custom_theme: Option<CustomThemeOverrides>,
     base_font_size: f32,
 
     cite_engine: CiteEngine,
@@ -770,12 +778,19 @@ impl SettingsSnapshot {
             settings_section: SectionId::from_str_or_default(&s.settings_section),
             settings_query: s.settings_query.clone(),
             theme_mode: s.theme_mode,
+            base_palette: s.base_palette,
             color_scheme: s.color_scheme,
             custom_accent: s.custom_accent.clone(),
             font_choice: s.font_choice,
             title_font: s.title_font,
             card_surface: s.card_surface,
             section_header: s.section_header,
+            item_header_style: s.item_header_style,
+            journal_color_style: s.journal_color_style,
+            custom_journal: s.custom_journal.clone(),
+            contrast_level: s.contrast_level,
+            corner_style: s.corner_style,
+            custom_theme: s.custom_theme.clone(),
             base_font_size: s.base_font_size,
             cite_engine: s.cite_engine,
             cite_paper_article_urls: s.cite_paper_article_urls,
@@ -822,6 +837,7 @@ pub struct SettingsView {
     fulltext_settings: crate::fulltext_section::FulltextSettings,
     search_input: Entity<ZnTextInput>,
     accent_input: Entity<ZnTextInput>,
+    journal_input: Entity<ZnTextInput>,
     openurl_input: Entity<ZnTextInput>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     universal_hotkey_input: Entity<ZnTextInput>,
@@ -859,6 +875,8 @@ pub struct SettingsView {
     update_state: UpdateUiState,
     db_verify_status: Option<(bool, String)>,
     open_dropdown: Option<&'static str>,
+    custom_theme_open: bool,
+    custom_theme_status: Option<(String, bool)>,
     confirm_uninstall_plugin: Option<String>,
     /// Command whose new keys we are waiting for ("Press the new keys…").
     shortcut_capture: Option<&'static str>,
@@ -887,11 +905,18 @@ pub struct SettingsView {
 
 impl SettingsView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let (initial_query, initial_accent, initial_openurl, initial_universal_hotkey) = {
+        let (
+            initial_query,
+            initial_accent,
+            initial_journal,
+            initial_openurl,
+            initial_universal_hotkey,
+        ) = {
             let s = state.read(cx);
             (
                 s.settings_query.clone(),
                 s.custom_accent.clone(),
+                s.custom_journal.clone(),
                 s.openurl_resolver.clone(),
                 s.universal_picker_hotkey.clone(),
             )
@@ -906,6 +931,12 @@ impl SettingsView {
         let accent_input = cx.new(|cx| {
             ZnTextInput::new("#rrggbb", cx)
                 .with_value(initial_accent)
+                .with_bordered()
+                .with_font_size(12.5)
+        });
+        let journal_input = cx.new(|cx| {
+            ZnTextInput::new("#rrggbb", cx)
+                .with_value(initial_journal)
                 .with_bordered()
                 .with_font_size(12.5)
         });
@@ -1057,6 +1088,21 @@ impl SettingsView {
                 }),
             );
 
+        let journal_sub = cx.subscribe(&journal_input, |this, _, event: &TextInputEvent, cx| {
+            hot_call(|| match event {
+                TextInputEvent::Changed(_) => cx.notify(),
+                TextInputEvent::Submit(val) => {
+                    this.commit_custom_journal(val.clone(), cx);
+                }
+                TextInputEvent::Cancel => {
+                    let current = this.state.read(cx).custom_journal.clone();
+                    this.journal_input
+                        .update(cx, |inp, cx| inp.set_text(current, cx));
+                    cx.notify();
+                }
+            })
+        });
+
         let openurl_sub =
             cx.subscribe(
                 &openurl_input,
@@ -1188,6 +1234,7 @@ impl SettingsView {
             watched_folders,
             search_input,
             accent_input,
+            journal_input,
             openurl_input,
             universal_hotkey_input,
             csl_search_input,
@@ -1217,6 +1264,8 @@ impl SettingsView {
             update_state: UpdateUiState::Idle,
             db_verify_status: None,
             open_dropdown: None,
+            custom_theme_open: false,
+            custom_theme_status: None,
             confirm_uninstall_plugin: None,
             shortcut_capture: None,
             shortcut_notice: None,
@@ -1225,6 +1274,7 @@ impl SettingsView {
                 state_obs,
                 search_sub,
                 accent_sub,
+                journal_sub,
                 openurl_sub,
                 proxy_sub,
                 csl_search_sub,
@@ -1486,6 +1536,134 @@ impl SettingsView {
         }
     }
 
+    fn commit_custom_journal(&mut self, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        let normalized = if trimmed.starts_with('#') {
+            trimmed.to_ascii_lowercase()
+        } else {
+            format!("#{}", trimmed.to_ascii_lowercase())
+        };
+        if parse_hex_color(&normalized).is_some() {
+            self.journal_input
+                .update(cx, |inp, cx| inp.set_text(normalized.clone(), cx));
+            self.state.update(cx, |s, cx| {
+                s.journal_color_style = JournalColorStyle::Custom;
+                s.custom_journal = normalized;
+                s.apply_theme(cx);
+            });
+            cx.notify();
+        } else {
+            self.state.update(cx, |s, cx| {
+                s.toast(
+                    "Invalid hex colour",
+                    Some("Enter a 6-digit hex colour such as #0e7c7b.".into()),
+                    ToastKind::Error,
+                    cx,
+                );
+            });
+        }
+    }
+
+    fn copy_custom_theme_json(&mut self, cx: &mut Context<Self>) {
+        let json = self.state.read(cx).export_current_theme_json();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(json));
+        self.custom_theme_status =
+            Some(("Copied current theme JSON to clipboard".to_owned(), false));
+        cx.notify();
+    }
+
+    fn paste_custom_theme_json(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            self.custom_theme_open = true;
+            self.custom_theme_status =
+                Some(("Clipboard does not contain theme JSON.".to_owned(), true));
+            cx.notify();
+            return;
+        };
+        if text.trim().is_empty() {
+            self.custom_theme_open = true;
+            self.custom_theme_status =
+                Some(("Clipboard does not contain theme JSON.".to_owned(), true));
+            cx.notify();
+            return;
+        }
+        let res = self
+            .state
+            .update(cx, |s, cx| s.import_custom_theme_json(&text, cx));
+        self.custom_theme_open = true;
+        self.custom_theme_status = Some(match res {
+            Ok(msg) => (msg, false),
+            Err(err) => (err, true),
+        });
+        cx.notify();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn import_custom_theme_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import Zinc theme JSON".into()),
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let raw_res = fs::read_to_string(&path);
+            let _ = this.update(cx, |view, cx| {
+                view.custom_theme_open = true;
+                view.custom_theme_status = Some(match raw_res {
+                    Ok(raw) => match view
+                        .state
+                        .update(cx, |s, cx| s.import_custom_theme_json(&raw, cx))
+                    {
+                        Ok(msg) => (msg, false),
+                        Err(err) => (err, true),
+                    },
+                    Err(err) => (format!("Could not read theme file: {err}"), true),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_custom_theme_file(&mut self, cx: &mut Context<Self>) {
+        let json = self.state.read(cx).export_current_theme_json();
+        let rx = cx.prompt_for_new_path(Path::new("."), Some("zinc-theme.json"));
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let write_res = fs::write(&path, &json);
+            let _ = this.update(cx, |view, cx| {
+                view.custom_theme_status = Some(match write_res {
+                    Ok(()) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("zinc-theme.json");
+                        (format!("Exported theme JSON to {name}"), false)
+                    }
+                    Err(err) => (format!("Could not write theme file: {err}"), true),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_custom_theme(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| s.clear_custom_theme(cx));
+        self.custom_theme_status = Some(("Cleared custom theme overrides.".to_owned(), false));
+        cx.notify();
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn commit_proxy_rule(&mut self, raw: String, cx: &mut Context<Self>) {
         let scheme = raw.trim().to_owned();
@@ -1552,20 +1730,16 @@ impl SettingsView {
 
     fn reset_appearance(&mut self, cx: &mut Context<Self>) {
         self.open_dropdown = None;
-        self.accent_input
-            .update(cx, |inp, cx| inp.set_text("#2f6fdc", cx));
-        self.state.update(cx, |s, cx| {
-            s.theme_mode = ThemeMode::Light;
-            s.color_scheme = ColorSchemeId::Paper;
-            s.custom_accent = "#2f6fdc".into();
-            s.font_choice = FontChoice::Inter;
-            s.title_font = TitleFontChoice::default();
-            s.card_surface = CardSurfaceStyle::default();
-            s.section_header = SectionHeaderStyle::default();
-            s.base_font_size = 13.0;
-            s.apply_theme(cx);
+        self.custom_theme_status = None;
+        let (accent, journal) = self.state.update(cx, |s, cx| {
+            s.reset_appearance_defaults(cx);
             s.toast("Appearance reset to defaults", None, ToastKind::Info, cx);
+            (s.custom_accent.clone(), s.custom_journal.clone())
         });
+        self.accent_input
+            .update(cx, |inp, cx| inp.set_text(accent, cx));
+        self.journal_input
+            .update(cx, |inp, cx| inp.set_text(journal, cx));
         cx.notify();
     }
 
@@ -2889,6 +3063,12 @@ impl SettingsView {
                 .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
+            "appearance.palette" => {
+                let ctrl = self
+                    .render_palette_picker(snap, theme, cx)
+                    .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
             "appearance.scheme" => {
                 let ctrl = self
                     .render_scheme_picker(snap, theme, cx)
@@ -3012,6 +3192,77 @@ impl SettingsView {
                 )
                 .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "appearance.item_header" => {
+                let ctrl = segmented(
+                    "settings-item-header",
+                    snap.item_header_style,
+                    &[
+                        (ItemHeaderStyle::Tinted, "Tinted"),
+                        (ItemHeaderStyle::Neutral, "Neutral"),
+                        (ItemHeaderStyle::Transparent, "Plain"),
+                    ],
+                    theme,
+                    move |style, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.item_header_style = style;
+                            s.apply_theme(cx);
+                        });
+                    },
+                )
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "appearance.journal_color" => {
+                let ctrl = self
+                    .render_journal_color_picker(snap, theme, cx)
+                    .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "appearance.contrast" => {
+                let ctrl = segmented(
+                    "settings-contrast",
+                    snap.contrast_level,
+                    &[
+                        (ContrastLevel::Standard, "Standard"),
+                        (ContrastLevel::High, "High"),
+                    ],
+                    theme,
+                    move |level, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.contrast_level = level;
+                            s.apply_theme(cx);
+                        });
+                    },
+                )
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "appearance.corners" => {
+                let ctrl = segmented(
+                    "settings-corners",
+                    snap.corner_style,
+                    &[
+                        (CornerStyle::Rounded, "Rounded"),
+                        (CornerStyle::Subtle, "Subtle"),
+                        (CornerStyle::Sharp, "Sharp"),
+                    ],
+                    theme,
+                    move |style, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.corner_style = style;
+                            s.apply_theme(cx);
+                        });
+                    },
+                )
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "appearance.custom_theme" => {
+                let ctrl = self
+                    .render_custom_theme_section(snap, theme, cx)
+                    .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
             "appearance.elastic_scrolling" => {
                 let ctrl = toggle_switch(
@@ -5659,6 +5910,337 @@ impl SettingsView {
                 theme,
             ),
         }
+    }
+
+    fn render_palette_picker(
+        &self,
+        snap: &SettingsSnapshot,
+        theme: &ThemeTokens,
+        _cx: &mut Context<Self>,
+    ) -> Div {
+        let state = self.state.clone();
+        let active_palette = snap.base_palette;
+        let hover_bg = with_alpha(theme.accent, 0.7);
+
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.));
+
+        for (idx, &palette) in BasePalette::ALL.iter().enumerate() {
+            let active = active_palette == palette;
+            let (bg_hex, surface_hex) = palette.swatch_hex(theme.dark);
+            let st = state.clone();
+
+            row = row.child(
+                div()
+                    .id(("settings-palette", idx))
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(theme.radius_md))
+                    .border_1()
+                    .border_color(if active {
+                        theme.primary_line
+                    } else {
+                        theme.border
+                    })
+                    .bg(if active {
+                        theme.primary_soft
+                    } else {
+                        theme.card
+                    })
+                    .cursor_pointer()
+                    .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .on_click(move |_ev, _window, cx| {
+                        st.update(cx, |s, cx| {
+                            s.base_palette = palette;
+                            s.apply_theme(cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_none()
+                            .w(px(26.))
+                            .h(px(16.))
+                            .overflow_hidden()
+                            .rounded(px(theme.radius_sm))
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(div().flex_1().h_full().bg(rgb(bg_hex)))
+                            .child(div().flex_1().h_full().bg(rgb(surface_hex))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5 * theme.scale))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .child(palette.label()),
+                    ),
+            );
+        }
+
+        row
+    }
+
+    fn render_journal_color_picker(
+        &self,
+        snap: &SettingsSnapshot,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let state = self.state.clone();
+        let seg = segmented(
+            "settings-journal-color",
+            snap.journal_color_style,
+            &[
+                (JournalColorStyle::Teal, "Teal"),
+                (JournalColorStyle::Accent, "Accent"),
+                (JournalColorStyle::Muted, "Muted"),
+                (JournalColorStyle::Custom, "Custom"),
+            ],
+            theme,
+            move |style, _window, cx| {
+                state.update(cx, |s, cx| {
+                    s.journal_color_style = style;
+                    s.apply_theme(cx);
+                });
+            },
+        );
+
+        let mut col = div().flex().flex_col().items_end().gap(px(8.)).child(seg);
+
+        if snap.journal_color_style == JournalColorStyle::Custom {
+            let draft = self.journal_input.read(cx).text().to_owned();
+            let preview_color = parse_hex_color(draft.trim())
+                .or_else(|| parse_hex_color(&snap.custom_journal))
+                .unwrap_or(theme.journal);
+            let dirty =
+                draft.trim().to_ascii_lowercase() != snap.custom_journal.to_ascii_lowercase();
+            let mut input_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .size(px(22.))
+                        .flex_none()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(preview_color),
+                )
+                .child(div().w(px(140.)).child(self.journal_input.clone()));
+            if dirty {
+                let to_commit = draft;
+                input_row = input_row.child(
+                    button(
+                        "settings-journal-apply",
+                        "Apply",
+                        None,
+                        ButtonVariant::Outline,
+                        28.,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.commit_custom_journal(to_commit.clone(), cx);
+                    })),
+                );
+            }
+            col = col.child(input_row);
+        }
+
+        col
+    }
+
+    fn render_custom_theme_section(
+        &self,
+        snap: &SettingsSnapshot,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let open = self.custom_theme_open || snap.custom_theme.is_some();
+        let hover_bg = with_alpha(theme.accent, 0.55);
+
+        let badge = match &snap.custom_theme {
+            Some(ct) => {
+                let name = ct
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("Custom JSON");
+                let count = ct.override_count();
+                let label = if count == 1 {
+                    format!("{name} · 1 override")
+                } else {
+                    format!("{name} · {count} overrides")
+                };
+                status_badge(label, BadgeTone::Primary, theme)
+            }
+            None => status_badge("No custom overrides active", BadgeTone::Muted, theme),
+        };
+
+        let toggle = div()
+            .id("settings-custom-theme-toggle")
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .w_full()
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(theme.radius_md))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.card)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.custom_theme_open = !this.custom_theme_open;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(icon(
+                        if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        14.,
+                        theme.muted_foreground,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Theme JSON overrides"),
+                    ),
+            )
+            .child(badge);
+
+        let mut col = div().flex().flex_col().gap(px(8.)).w_full().child(toggle);
+
+        if open {
+            let mut actions = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    button(
+                        "settings-custom-theme-copy",
+                        "Copy JSON",
+                        Some("copy"),
+                        ButtonVariant::Outline,
+                        28.,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.copy_custom_theme_json(cx);
+                    })),
+                )
+                .child(
+                    button(
+                        "settings-custom-theme-paste",
+                        "Paste JSON",
+                        Some("clipboard"),
+                        ButtonVariant::Outline,
+                        28.,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.paste_custom_theme_json(cx);
+                    })),
+                );
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                actions = actions
+                    .child(
+                        button(
+                            "settings-custom-theme-import",
+                            "Import file…",
+                            Some("upload"),
+                            ButtonVariant::Outline,
+                            28.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.import_custom_theme_file(cx);
+                        })),
+                    )
+                    .child(
+                        button(
+                            "settings-custom-theme-export",
+                            "Export file…",
+                            Some("download"),
+                            ButtonVariant::Outline,
+                            28.,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.export_custom_theme_file(cx);
+                        })),
+                    );
+            }
+
+            if snap.custom_theme.is_some() {
+                actions = actions.child(
+                    button(
+                        "settings-custom-theme-clear",
+                        "Clear",
+                        Some("x"),
+                        ButtonVariant::Outline,
+                        28.,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.clear_custom_theme(cx);
+                    })),
+                );
+            }
+
+            col = col.child(actions);
+
+            if let Some((msg, is_error)) = &self.custom_theme_status {
+                col = col.child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(if *is_error {
+                            theme.destructive
+                        } else {
+                            theme.primary_deep
+                        })
+                        .child(msg.clone()),
+                );
+            }
+        }
+
+        col
     }
 
     fn render_scheme_picker(
@@ -9539,10 +10121,59 @@ fn render_appearance_preview(theme: &ThemeTokens) -> Div {
         .max_w(px(560.))
         .w_full()
         .overflow_hidden()
-        .rounded(px(8.))
+        .rounded(px(theme.radius_lg))
         .border_1()
         .border_color(theme.border)
         .bg(theme.background)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(6.))
+                .bg(theme.item_header_bg())
+                .border_b_1()
+                .border_color(theme.border_soft)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.5))
+                                .rounded(px(theme.radius_sm))
+                                .bg(theme.primary_soft)
+                                .border_1()
+                                .border_color(theme.primary_line)
+                                .font_family(theme.font_sans.clone())
+                                .text_size(px(10.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.primary_deep)
+                                .child("Journal Article"),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme.font_title.clone())
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("Item pane header"),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(theme.font_sans.clone())
+                        .text_size(px(10.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child("Preview"),
+                ),
+        )
         .child(
             div()
                 .flex()
@@ -9584,7 +10215,7 @@ fn render_appearance_preview(theme: &ThemeTokens) -> Div {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .rounded(px(7.))
+                    .rounded(px(theme.radius_lg))
                     .border_1()
                     .border_color(theme.card_surface_border(false))
                     .bg(theme.card_surface_bg())
@@ -9600,10 +10231,28 @@ fn render_appearance_preview(theme: &ThemeTokens) -> Div {
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
                             .font_family(theme.font_sans.clone())
                             .text_size(px(12. * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child("Patel et al., 2026 · Journal of Open Science — 0123456789"),
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Patel et al., 2026 · "),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.journal)
+                                    .child("Journal of Open Science"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child(" — 0123456789"),
+                            ),
                     ),
             ),
         )

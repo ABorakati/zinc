@@ -85,8 +85,11 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         id: SectionId::Appearance,
         label: "Appearance",
         icon: "palette",
-        description: "Light or dark mode, colour scheme, and the interface font.",
-        keywords: &["theme", "colour", "color", "dark", "light", "font", "size", "accent"],
+        description: "Light or dark mode, surface palette, colour scheme, contrast, corners, and fonts.",
+        keywords: &[
+            "theme", "palette", "colour", "color", "dark", "light", "font", "size", "accent",
+            "contrast", "corners", "json",
+        ],
     },
     SectionMeta {
         id: SectionId::General,
@@ -333,6 +336,25 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["dark mode", "light mode", "system", "night", "day", "colour scheme"],
     },
     SettingMeta {
+        id: "appearance.palette",
+        section: SectionId::Appearance,
+        group: None,
+        label: "Surface palette",
+        description: Some("Background and surface tone for panels, lists, and cards."),
+        keywords: &[
+            "palette",
+            "theme",
+            "paper",
+            "slate",
+            "sepia",
+            "rose pine",
+            "oled",
+            "black",
+            "background",
+            "canvas",
+        ],
+    },
+    SettingMeta {
         id: "appearance.scheme",
         section: SectionId::Appearance,
         group: None,
@@ -412,6 +434,50 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         ],
     },
     SettingMeta {
+        id: "appearance.item_header",
+        section: SectionId::Appearance,
+        group: None,
+        label: "Item pane header",
+        description: Some("Background treatment for the title banner at the top of the item pane."),
+        keywords: &["item pane", "header", "tint", "banner"],
+    },
+    SettingMeta {
+        id: "appearance.journal_color",
+        section: SectionId::Appearance,
+        group: None,
+        label: "Journal highlight",
+        description: Some(
+            "Colour used for journal and publication names in cards and item details.",
+        ),
+        keywords: &["journal", "venue", "teal", "green", "colour", "color"],
+    },
+    SettingMeta {
+        id: "appearance.contrast",
+        section: SectionId::Appearance,
+        group: None,
+        label: "Contrast",
+        description: Some("Strengthen borders and text contrast for clearer visual separation."),
+        keywords: &["contrast", "accessibility", "high contrast", "borders"],
+    },
+    SettingMeta {
+        id: "appearance.corners",
+        section: SectionId::Appearance,
+        group: None,
+        label: "Corner style",
+        description: Some("Roundness of cards, buttons, pills, and panels."),
+        keywords: &["corners", "radius", "rounded", "sharp", "square"],
+    },
+    SettingMeta {
+        id: "appearance.custom_theme",
+        section: SectionId::Appearance,
+        group: None,
+        label: "Custom theme JSON",
+        description: Some("Copy, paste, import, or export a JSON theme override."),
+        keywords: &[
+            "json", "theme", "import", "export", "custom", "palette", "override",
+        ],
+    },
+    SettingMeta {
         id: "appearance.elastic_scrolling",
         section: SectionId::Appearance,
         group: None,
@@ -425,7 +491,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         group: None,
         label: "Reset appearance",
         description: Some(
-            "Back to Light theme, Quiet Paper, Inter, Manrope headings, Quiet cards, Neutral headers, 13 px.",
+            "Back to Light theme, Quiet Paper palette, Inter, Manrope headings, Quiet cards, Neutral headers, Standard contrast, Rounded corners, 13 px.",
         ),
         keywords: &["default", "restore", "reset"],
     },
@@ -1893,12 +1959,25 @@ mod tests {
     #[test]
     fn appearance_customization_settings_are_searchable_under_appearance() {
         for (query, expected_id) in [
+            ("surface palette", "appearance.palette"),
+            ("rose pine", "appearance.palette"),
+            ("oled", "appearance.palette"),
             ("heading font", "appearance.title_font"),
             ("source serif", "appearance.title_font"),
             ("card surface", "appearance.card_surface"),
             ("elevated", "appearance.card_surface"),
             ("section header", "appearance.section_header"),
             ("tinted", "appearance.section_header"),
+            ("item pane header", "appearance.item_header"),
+            ("banner", "appearance.item_header"),
+            ("journal", "appearance.journal_color"),
+            ("venue", "appearance.journal_color"),
+            ("high contrast", "appearance.contrast"),
+            ("accessibility", "appearance.contrast"),
+            ("corner style", "appearance.corners"),
+            ("sharp", "appearance.corners"),
+            ("custom theme json", "appearance.custom_theme"),
+            ("override", "appearance.custom_theme"),
         ] {
             let tokens = query_tokens(query);
             let matches = matching_settings_for_section(SectionId::Appearance, &tokens);

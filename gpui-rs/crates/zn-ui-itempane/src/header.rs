@@ -929,7 +929,7 @@ pub fn render_header(
         .px(px(20.))
         .pt(px(20.))
         .pb(px(16.))
-        .bg(theme.header_tint)
+        .bg(theme.item_header_bg())
         .rounded_t(px(zn_ui_theme::CARD_INNER_RADIUS))
         .border_b_1()
         .border_color(theme.border_soft)
