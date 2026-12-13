@@ -774,12 +774,6 @@
   "repository": "https://github.com/rustwasm/console_error_panic_hook"
  },
  {
-  "name": "const-oid",
-  "version": "0.10.3",
-  "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/formats"
- },
- {
   "name": "const_format",
   "version": "0.2.37",
   "license": "Zlib",
@@ -790,6 +784,12 @@
   "version": "0.2.37",
   "license": "Zlib",
   "repository": "https://github.com/rodrimati1992/const_format_crates/"
+ },
+ {
+  "name": "const-oid",
+  "version": "0.10.3",
+  "license": "Apache-2.0 OR MIT",
+  "repository": "https://github.com/RustCrypto/formats"
  },
  {
   "name": "const-oid",
@@ -3690,6 +3690,12 @@
   "repository": "https://github.com/aldanor/qoi-rust"
  },
  {
+  "name": "quick_cache",
+  "version": "0.6.24",
+  "license": "MIT",
+  "repository": "https://github.com/arthurprs/quick-cache"
+ },
+ {
   "name": "quick-error",
   "version": "1.2.3",
   "license": "MIT/Apache-2.0",
@@ -4104,12 +4110,6 @@
   "repository": "https://github.com/dtolnay/rustversion"
  },
  {
-  "name": "rusty-fork",
-  "version": "0.3.1",
-  "license": "MIT/Apache-2.0",
-  "repository": "https://github.com/altsysrq/rusty-fork"
- },
- {
   "name": "rusty_alloc",
   "version": "2.7.1",
   "license": "MIT",
@@ -4120,6 +4120,12 @@
   "version": "2.7.1",
   "license": "MIT",
   "repository": "https://github.com/remade-with-rust/rusty_alloc"
+ },
+ {
+  "name": "rusty-fork",
+  "version": "0.3.1",
+  "license": "MIT/Apache-2.0",
+  "repository": "https://github.com/altsysrq/rusty-fork"
  },
  {
   "name": "ryu",

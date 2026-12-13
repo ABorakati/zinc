@@ -6628,6 +6628,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick_cache"
+version = "0.6.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9c6658afe513a3b484e3abfdaa0d03ef3c0bbf017542c178dd55f94eb3051f9"
+dependencies = [
+ "ahash 0.8.15",
+ "equivalent",
+ "hashbrown 0.16.1",
+ "parking_lot 0.12.5",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11344,6 +11356,7 @@ dependencies = [
  "instant",
  "js-sys",
  "log",
+ "quick_cache",
  "rquickjs",
  "serde",
  "serde_json",
@@ -11749,6 +11762,7 @@ dependencies = [
  "ed25519-dalek",
  "libc",
  "log",
+ "quick_cache",
  "serde",
  "serde_json",
  "tiny_http",
@@ -11855,6 +11869,7 @@ dependencies = [
  "gpui-unofficial",
  "image",
  "log",
+ "quick_cache",
  "serde_json",
  "smallvec",
  "ureq",
