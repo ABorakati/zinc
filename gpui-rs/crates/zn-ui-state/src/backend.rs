@@ -367,6 +367,8 @@ pub struct AppState {
     pub universal_picker_pinned: bool,
     pub universal_picker_edge_tab_enabled: bool,
     pub edge_cite_sidebar_open: bool,
+    pub edge_cite_sidebar_width: f32,
+    pub edge_cite_sidebar_focus_on_open: bool,
     pub universal_hotkey_status: String,
     universal_picker_seq: u64,
     rich_clipboard_writer: Option<RichClipboardWriter>,
@@ -1007,6 +1009,10 @@ impl AppState {
             universal_picker_pinned: prefs.universal_picker_pinned,
             universal_picker_edge_tab_enabled: prefs.universal_picker_edge_tab_enabled,
             edge_cite_sidebar_open: false,
+            edge_cite_sidebar_width: prefs
+                .edge_cite_sidebar_width
+                .clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W),
+            edge_cite_sidebar_focus_on_open: true,
             universal_hotkey_status: if prefs.universal_picker_hotkey_enabled {
                 "Initializing…".to_owned()
             } else {
@@ -1429,6 +1435,7 @@ impl AppState {
                 universal_picker_latex_command: self.universal_picker_latex_command.clone(),
                 universal_picker_pinned: self.universal_picker_pinned,
                 universal_picker_edge_tab_enabled: self.universal_picker_edge_tab_enabled,
+                edge_cite_sidebar_width: self.edge_cite_sidebar_width,
                 watched_documents: self.doc_watch.configs(),
                 read_aloud: self.read_aloud.clone(),
                 last_seen_version: self.last_seen_version.clone(),
@@ -8701,16 +8708,22 @@ mod tests {
         let parsed: PersistedPrefs = serde_json::from_value(legacy).expect("legacy prefs");
         assert!(!parsed.universal_picker_pinned);
         assert!(!parsed.universal_picker_edge_tab_enabled);
+        assert_eq!(
+            parsed.edge_cite_sidebar_width,
+            default_edge_cite_sidebar_width()
+        );
 
         let custom = PersistedPrefs {
             universal_picker_pinned: true,
             universal_picker_edge_tab_enabled: true,
+            edge_cite_sidebar_width: 480.0,
             ..PersistedPrefs::default()
         };
         let encoded = serde_json::to_string(&custom).expect("serialize prefs");
         let decoded: PersistedPrefs = serde_json::from_str(&encoded).expect("deserialize prefs");
         assert!(decoded.universal_picker_pinned);
         assert!(decoded.universal_picker_edge_tab_enabled);
+        assert_eq!(decoded.edge_cite_sidebar_width, 480.0);
 
         // Verify public AppState method signatures expected by UI and window shell.
         let _: fn(&mut AppState, bool, &mut Context<AppState>) =
@@ -8719,6 +8732,12 @@ mod tests {
             AppState::set_universal_picker_edge_tab_enabled;
         let _: fn(&mut AppState, bool, &mut Context<AppState>) =
             AppState::set_edge_cite_sidebar_open;
+        let _: fn(&mut AppState, bool, bool, &mut Context<AppState>) =
+            AppState::set_edge_cite_sidebar_open_with_focus;
+        let _: fn(&mut AppState, f32, &mut Context<AppState>) =
+            AppState::set_edge_cite_sidebar_width;
         let _: fn(&mut AppState, &mut Context<AppState>) = AppState::toggle_edge_cite_sidebar;
+        let _: fn(&AppState, u64, bool, &mut Context<AppState>) =
+            AppState::trigger_system_paste_and_reopen;
     }
 }

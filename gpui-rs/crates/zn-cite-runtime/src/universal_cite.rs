@@ -70,7 +70,7 @@ impl UniversalCiteFormat {
     /// Concise UI label for segmented pills and settings controls.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Formatted => "Formatted",
+            Self::Formatted => "Citation",
             Self::Bibliography => "Bibliography",
             Self::Latex => "LaTeX",
             Self::Pandoc => "Pandoc",
@@ -1126,6 +1126,8 @@ mod tests {
     #[test]
     fn universal_format_enum_cycles_and_normalizes_commands() {
         assert_eq!(UniversalCiteFormat::ALL.len(), 5);
+        assert_eq!(UniversalCiteFormat::Formatted.label(), "Citation");
+        assert_eq!(UniversalCiteFormat::Formatted.id(), "formatted");
         for (i, fmt) in UniversalCiteFormat::ALL.iter().copied().enumerate() {
             assert_eq!(UniversalCiteFormat::from_index(i), Some(fmt));
             assert_eq!(UniversalCiteFormat::from_id(fmt.id()), Some(fmt));

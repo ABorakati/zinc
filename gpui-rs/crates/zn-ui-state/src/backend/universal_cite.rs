@@ -21,7 +21,10 @@ use zn_cite_runtime::{
 use zn_db::db::items::{ListOptions, get_item_detail, list_items};
 
 use super::AppState;
-use crate::types::{ActiveDialog, ToastKind};
+use crate::types::{
+    ActiveDialog, EDGE_CITE_SIDEBAR_MAX_W, EDGE_CITE_SIDEBAR_MIN_W, ToastKind,
+    default_edge_cite_sidebar_width,
+};
 
 /// Prefix used for Universal Floating Citation Picker synthetic dialog IDs.
 pub const UNIVERSAL_CITE_DIALOG_PREFIX: &str = "universal-cite-";
@@ -61,9 +64,15 @@ impl AppState {
     }
 
     /// Wait `delay_ms` so the citation manager hides and returns OS focus to the writing app,
-    /// then invoke the registered [`SystemPasteFn`]. Shows a subtle fallback info toast only if
-    /// synthetic paste is unavailable or returns `false`.
-    pub fn trigger_system_paste_async(&self, delay_ms: u64, cx: &mut Context<Self>) {
+    /// invoke the registered [`SystemPasteFn`], optionally wait briefly (`80ms`) and reopen a
+    /// pinned sidebar without stealing focus back from the user's editor. Shows a subtle fallback
+    /// info toast if synthetic paste is unavailable or returns `false`.
+    pub fn trigger_system_paste_and_reopen(
+        &self,
+        delay_ms: u64,
+        reopen_sidebar: bool,
+        cx: &mut Context<Self>,
+    ) {
         let paste_fn = self.system_paste_fn.clone();
         cx.spawn(async move |this, cx| {
             if delay_ms > 0 {
@@ -75,13 +84,32 @@ impl AppState {
                 Some(f) => cx.background_executor().spawn(async move { f() }).await,
                 None => false,
             };
-            if !pasted {
-                let _ = this.update(cx, |st, cx| {
-                    st.toast("Copied — press Ctrl+V to paste", None, ToastKind::Info, cx);
-                });
+            if reopen_sidebar {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(80))
+                    .await;
             }
+            let _ = this.update(cx, |st, cx| {
+                if reopen_sidebar {
+                    st.set_edge_cite_sidebar_open_with_focus(true, false, cx);
+                }
+                if !pasted {
+                    #[cfg(target_os = "macos")]
+                    let msg = "Copied — press Cmd+V to paste";
+                    #[cfg(not(target_os = "macos"))]
+                    let msg = "Copied — press Ctrl+V to paste";
+                    st.toast(msg, None, ToastKind::Info, cx);
+                }
+            });
         })
         .detach();
+    }
+
+    /// Wait `delay_ms` so the citation manager hides and returns OS focus to the writing app,
+    /// then invoke the registered [`SystemPasteFn`]. Shows a subtle fallback info toast only if
+    /// synthetic paste is unavailable or returns `false`.
+    pub fn trigger_system_paste_async(&self, delay_ms: u64, cx: &mut Context<Self>) {
+        self.trigger_system_paste_and_reopen(delay_ms, false, cx);
     }
 
     /// Output format to open the Universal Floating Citation Picker with:
@@ -185,11 +213,37 @@ impl AppState {
         cx.notify();
     }
 
-    /// Open or collapse the docked right-edge citation sidebar. Opening ensures the edge tab is enabled.
-    pub fn set_edge_cite_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        let need_enable = open && !self.universal_picker_edge_tab_enabled;
-        if self.edge_cite_sidebar_open == open && !need_enable {
+    /// Persist the preferred width (logical px) of the docked right-edge citation sidebar,
+    /// clamped to `EDGE_CITE_SIDEBAR_MIN_W..=EDGE_CITE_SIDEBAR_MAX_W`.
+    pub fn set_edge_cite_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let clamped = if width.is_finite() {
+            width.clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W)
+        } else {
+            default_edge_cite_sidebar_width()
+        };
+        if (self.edge_cite_sidebar_width - clamped).abs() < 0.01 {
             return;
+        }
+        self.edge_cite_sidebar_width = clamped;
+        self.save_prefs_now();
+        cx.notify();
+    }
+
+    /// Open or collapse the docked right-edge citation sidebar with an explicit focus preference.
+    /// Opening ensures the edge tab is enabled.
+    pub fn set_edge_cite_sidebar_open_with_focus(
+        &mut self,
+        open: bool,
+        focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let need_enable = open && !self.universal_picker_edge_tab_enabled;
+        let focus_changed = open && self.edge_cite_sidebar_focus_on_open != focus;
+        if self.edge_cite_sidebar_open == open && !need_enable && !focus_changed {
+            return;
+        }
+        if open {
+            self.edge_cite_sidebar_focus_on_open = focus;
         }
         self.edge_cite_sidebar_open = open;
         if need_enable {
@@ -197,6 +251,12 @@ impl AppState {
             self.save_prefs_now();
         }
         cx.notify();
+    }
+
+    /// Open or collapse the docked right-edge citation sidebar. Opening ensures the edge tab is
+    /// enabled and requests keyboard focus for the search input.
+    pub fn set_edge_cite_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.set_edge_cite_sidebar_open_with_focus(open, true, cx);
     }
 
     /// Toggle the docked right-edge citation sidebar open or collapsed.

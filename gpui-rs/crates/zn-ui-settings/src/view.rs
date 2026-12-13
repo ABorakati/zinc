@@ -32,7 +32,7 @@ use zn_ui_theme::{
     CustomThemeOverrides, ElasticScroll, FontChoice, ItemHeaderStyle, JournalColorStyle,
     ScrollEdges, SectionHeaderStyle, TextInputEvent, ThemeMode, ThemeTokens, TitleFontChoice,
     WhenExt, ZnTextInput, button, divider, elastic_viewport, format_number, hot_call, icon,
-    icon_button, parse_hex_color, toggle_switch, v_divider, with_alpha,
+    icon_button, parse_hex_color, scroll_thumb_overlay, toggle_switch, v_divider, with_alpha,
 };
 
 use crate::controls::{
@@ -2972,18 +2972,34 @@ impl SettingsView {
             }
         }
 
-        div()
+        let scroll_body = div()
             .id("settings-scroll-body")
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
+            .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.body_scroll)
-            .px(px(if is_narrow { 12. } else { 24. }))
+            .pl(px(if is_narrow { 12. } else { 24. }))
+            .pr(px(if is_narrow { 16. } else { 28. }))
             .pb(px(96.))
             .items_center()
-            .child(container)
+            .child(container);
+
+        let mut wrapper = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(scroll_body);
+        if let Some(thumb) = scroll_thumb_overlay(&self.body_scroll, theme) {
+            wrapper = wrapper.child(thumb);
+        }
+        wrapper
     }
 
     fn render_section_card(
@@ -7151,6 +7167,7 @@ impl SettingsView {
             .border_color(theme.border)
             .bg(theme.background)
             .p(px(4.))
+            .pr(px(10.))
             .gap(px(2.));
 
         let (count_summary, chips_row) = match active_tab {
@@ -7790,10 +7807,14 @@ impl SettingsView {
             }
         };
 
-        let scroll_wrapper = div()
+        let mut scroll_wrapper = div()
+            .relative()
             .w_full()
             .on_scroll(|_ev, _window, cx| cx.stop_propagation())
             .child(list);
+        if let Some(thumb) = scroll_thumb_overlay(&self.csl_list_scroll, theme) {
+            scroll_wrapper = scroll_wrapper.child(thumb);
+        }
 
         div()
             .flex()
