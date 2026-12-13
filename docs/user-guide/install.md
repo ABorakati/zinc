@@ -7,9 +7,9 @@ Zinc runs on Windows, Linux, macOS, and directly in your browser. Each release o
 | Windows 10 or 11, 64-bit | `Zinc-win-Setup.exe` | `Zinc-win-Portable.zip` | Nothing else. No administrator rights. |
 | Linux, 64-bit (x86-64) | `Zinc-linux-x64.AppImage` | `Zinc-<version>-linux-x64.tar.gz` | X11 or Wayland. Optional `libwebkit2gtk-4.1-0` for embedded web tabs. |
 | macOS 13+, Apple Silicon | `Zinc-osx-arm64-Setup.pkg` | `Zinc-osx-arm64-Portable.zip` | Nothing else. Intel Macs are not supported. |
-| Browser / Web (All OS) | `Zinc-Extension-<version>.zip` | `Zinc-Web-v<version>.zip` | Chrome, Edge, or Firefox. Zero local server required for the extension. |
+| Browser / Web (All OS) | `Zinc-Extension-<version>.zip` | `Zinc-Web-v<version>.zip` | Chrome, Edge, Brave, Vivaldi, or Firefox. Zero local server required for the extension. |
 
-On Windows, Linux, and macOS, Zinc works with the **Zinc Browser Extension** (including one-click native-messaging host registration in **Settings > Integrations**), the official Zotero Connector (`:23119`), LibreOffice Writer / WordCraft (`:23116`), Better BibTeX tools, and Zotero 10 Local API tools — including with the window closed when the background daemon or system tray is enabled (see [Existing Zotero plugins & tools](zotero-plugins.md)). The Microsoft Word COM add-in is Windows-only; on macOS and Linux, use LibreOffice/WordCraft, Quick Cite Anywhere (`Cmd+Shift+Y` / `Ctrl+Alt+K`), or the Document Citation Scanner.
+On Windows, Linux, and macOS, Zinc works with the unified **Zinc Web** browser extension (supporting both Desktop connector mode and standalone browser-only WASM mode), the bundled **`zinc-host`** native-messaging host (`org.zinc.connector_host`, kept up to date automatically on Desktop startup), the official Zotero Connector (`:23119`), LibreOffice Writer / WordCraft (`:23116`), Better BibTeX tools, and Zotero 10 Local API tools — including with the window closed when the background daemon or system tray is enabled (see [Existing Zotero plugins & tools](zotero-plugins.md)). The Microsoft Word COM add-in is Windows-only; on macOS and Linux, use LibreOffice/WordCraft, Quick Cite Anywhere (`Cmd+Shift+Y` / `Ctrl+Alt+K`), or the Document Citation Scanner.
 
 ## Windows
 
@@ -47,15 +47,24 @@ Zinc updates itself via Velopack ([Updates](updates.md)). Settings and logs stay
 
 ### Browser Extension (Recommended default)
 
-`Zinc-Extension-<version>.zip` bundles the clean-room MV3 browser connector **and** the full pure-Rust WebAssembly Zinc app (library, PDF reader, reading view, and `citeproc-rs` citations) inside Chrome, Edge, or Firefox with **zero local server**:
+`Zinc-Extension-<version>.zip` ships the unified **Zinc Web** clean-room MV3 browser extension for **Chrome, Edge, Brave, Vivaldi, and Firefox**. It works in two modes:
+
+- **Standalone browser-only WASM mode** (zero desktop install or local server): runs the full pure-Rust WebAssembly Zinc app (library, PDF reader, reading view, Read Aloud, and `citeproc-rs` citations) directly in a browser tab with IndexedDB persistence.
+- **Desktop connector mode**: when Desktop Zinc is installed, saves straight into your Desktop library (over HTTP when open, or through `zinc-host` when closed) and adds **Open in Zinc** and **Open in Web** buttons right in the popup for pages already in your library.
+
+To install the extension:
 
 1. Download `Zinc-Extension-<version>.zip` from the **Releases** page and extract it to a permanent folder (for example `~/Applications/Zinc-Extension` or `%LOCALAPPDATA%\Zinc\extension`). Do not delete this folder after loading it.
 2. Open your browser's extensions page:
-   - Chrome: `chrome://extensions`
+   - Chrome / Brave / Vivaldi: `chrome://extensions`
    - Edge: `edge://extensions`
    - Firefox: `about:debugging#/runtime/this-firefox`
-3. In Chrome/Edge, enable **Developer mode** and click **Load unpacked**, then choose the extracted folder. (In Firefox, click **Load Temporary Add-on** and select `manifest.json`.)
-4. Pin the **Zinc** toolbar button. Click it on any journal article, preprint, or PDF to save; right-click it and choose **Open Zinc library** to open your full offline library in a browser tab. When Desktop Zinc is open (or its native-messaging host is registered in **Settings → Integrations**), saved items go straight into your desktop library.
+3. In Chromium browsers, enable **Developer mode** and click **Load unpacked**, then choose the extracted folder. (In Firefox, click **Load Temporary Add-on** and select `manifest.json`.)
+4. Pin the **Zinc** toolbar button. Click it on any journal article, preprint, or PDF to save (or jump directly to the saved item via **Open in Zinc** / **Open in Web**); right-click it and choose **Open Zinc library** to open your library in a browser tab.
+
+#### Native messaging host (`zinc-host`) auto-update
+
+Every Desktop installer (Linux AppImage, macOS `.app` / `.pkg`, and Windows Setup) bundles **`zinc-host`** (`org.zinc.connector_host`), the native-messaging helper that lets the extension talk to your Desktop library while the app is closed. Register it once from **Settings > Integrations > Install browser connector**. On every Desktop startup afterwards, Zinc automatically keeps the installed host (such as `~/.local/bin/zinc-host` on Linux, outside the AppImage mount) and your browser native-messaging manifests up to date — while preserving any custom or unpacked extension IDs you registered.
 
 ### Self-Hosted Static Web Bundle (`Zinc-Web-v<version>.zip`)
 

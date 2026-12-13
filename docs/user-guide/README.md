@@ -9,11 +9,11 @@ How to install and use Zinc. Zinc runs on Windows, Linux and macOS; where a feat
 
 ## Your library
 
-- [Library basics](library.md): views, grouping, collections, tags, saved searches, duplicates, trash
-- [Layouts](layouts.md): arrange, stack and hide panes; Edit layout mode, presets, undo
-- [Adding items](adding-items.md): drag and paste, add from URL, identifiers, the browser connector
-- [The PDF reader](reader.md): annotations, reading view, cards, print
-- [Read Aloud](read-aloud.md): listen to a paper; voices, mathematics and chemistry
+- [Library basics](library.md): Folio Split cards, thumbnails, Classic table, grouping, collections, tags, saved searches, duplicates, trash
+- [Layouts](layouts.md): arrange, stack and hide panes; Edit layout mode, card layout tiers, presets, undo
+- [Adding items](adding-items.md): drag and paste, add from URL, identifiers, the Zinc Web extension and browser connector
+- [The PDF reader](reader.md): annotations, reading view, Read Aloud, cards, print
+- [Read Aloud](read-aloud.md): listen in PDF view and Reading view; cross-platform system, local and cloud voices; mathematics and chemistry
 - [Notes and web tabs](notes-and-web-tabs.md)
 - [Find Full Text](find-full-text.md)
 - [Locate engines](locate-engines.md)
@@ -22,8 +22,8 @@ How to install and use Zinc. Zinc runs on Windows, Linux and macOS; where a feat
 ## Citing and exchanging
 
 - [Citations and bibliographies](citations.md): styles, the three formatting modes, Quick Copy and dragging citations
-- [Better BibTeX](better-bibtex.md): keys, exports, auto-export
-- [Import and export](import-export.md)
+- [Better BibTeX](better-bibtex.md): keys, exports, automatic and two-way `.bib` sync, direct `.bib` file mode
+- [Import and export](import-export.md): importing libraries and files, exporting, opening `.bib` files directly
 - [The Word add-in](word.md): live citations, formatter and speed, delayed updates, Track Changes
 - [Existing Zotero plugins & tools](zotero-plugins.md): Zotero Connector, LibreOffice, WordCraft, Local Web API v3, background service and system tray
 - [Sync](sync.md): local Zotero and zotero.org
@@ -36,4 +36,4 @@ How to install and use Zinc. Zinc runs on Windows, Linux and macOS; where a feat
 - [Logs and Report a problem](logs-and-reports.md)
 - [Updates](updates.md)
 - [Troubleshooting and FAQ](troubleshooting.md)
-- [Comparison with Zotero 10](comparison.md)
+- [Comparison with other reference managers](comparison.md)

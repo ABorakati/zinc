@@ -47,13 +47,22 @@ At least one part stays shown on each side. The last shown part cannot be hidden
 
 ### Layout
 
-How the library's panes are arranged. See [Layouts](layouts.md).
+How the library's panes and Folio Split item cards are arranged. See [Layouts](layouts.md) and [Library basics](library.md#folio-split-cards-and-thumbnails).
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
 | Default layout | How the library is arranged. Choosing one arranges the library that way now (it can be undone); Reset layout returns to it. | **Standard** (sidebar, item list and item details side by side), Stacked (item details below the list), Triage (a wide list with Tags and Collections beside it) |
 | Customize layout (button: **Customize...**) | Starts edit layout mode: every pane gets a header, so you can drag panes and item pane sections to another place, stack them as tabs or hide them. Press **Done** or Escape to finish. | |
-| Reset layout (button: **Reset**) | Puts every pane back where the default layout has it. | |
+| Card density | Vertical spacing and padding of Folio Split cards in the item list. | **Comfortable**, Compact |
+| Right-side preview | Show a lazy-loaded PDF page-1 thumbnail or frameless website icon on the right of each card (click to open the PDF or webpage). | **PDF & Site** (`PDF + Website`), PDF only, Off |
+| Fetch website favicons (`card_fetch_site_icons`) | Fetch publisher/website favicons in the background for cards without a PDF thumbnail. Fetching icons sends requests to websites in your library; when saving via the Zinc Web extension, the browser tab's favicon is forwarded directly. | On |
+| Show tags on cards | Display coloured tag pills on each item card. | On |
+| Show star button on cards | Display the quick favourite star toggle on each item card. | On |
+| Show item type icons | Display item type and PDF attachment icons in the item list. | On |
+| Show selection checkboxes | Display checkboxes and a Select All toggle on the item list for quick multi-selection. | Off |
+| Reset layout (button: **Reset**) | Puts every pane, card badge and panel width back where the default layout has it. | |
+
+For finer per-card controls — including venue/publication, abstract snippet, DOI, citation key, unread dots, and individual action button toggles (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**) — click **Customise** in the item list toolbar (or choose **Tools > Customize Cards…**).
 
 ## General
 
@@ -122,11 +131,11 @@ The reflowed article view of a PDF (the **Reading view** button in the reader's 
 
 ## Read Aloud
 
-The voice and what is read. See [Read Aloud](read-aloud.md).
+The voice and what is read — works in both **PDF view** and **Reading view**. See [Read Aloud](read-aloud.md).
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
-| Voice (menus: provider, language, voice; buttons: **Play sample**, **Ask for voices again**) | The voice that reads to you, from the computer (macOS) and every provider set up below. Choose who provides it, then the language, then the voice. | The computer's voice for your language |
+| Voice (menus: provider, language, voice; buttons: **Play sample**, **Ask for voices again**) | The voice that reads to you, using free built-in **System voices** across macOS, Linux (`spd-say` / `espeak-ng`), Windows (SAPI) and Zinc Web (`speechSynthesis`), plus every local or cloud provider set up below. Choose who provides it, then the language, then the voice. | The system voice for your language |
 | Speed | How fast the voice reads. | 0.75×, **1×**, 1.25×, 1.5×, 1.75×, 2× (the reader's bar goes from 0.5× to 3×) |
 | Displayed equations | Equations on a line of their own. | **Read it**, Say "Equation", Skip |
 | Spell chemical formulas | H₂O as "H 2 O". | On |
@@ -201,7 +210,7 @@ Citation keys, Better exports and automatic exports. See [Better BibTeX](better-
 | LaTeX cite command | For the LaTeX format: `cite` gives `\cite{key}`. | `cite` |
 | Auto-export delay (seconds) | Wait this long after the last change before an on-change export rewrites its file. | 5 |
 | Auto-export idle time (seconds) | Quiet time before a when-idle export rewrites its file. | 30 |
-| Automatic exports | The list of automatic exports, each with **Export now** and **Remove**, and a form to add one: format, scope (Whole library or a collection), trigger (**On change** or **When idle**), file path, **Choose folder...**, **Add**. | None |
+| Automatic exports | The list of automatic exports, each with **Export now**, **Two-way sync** (for `.bib` exports) and **Remove**, and a form to add one: format, scope (Whole library or a collection), trigger (**On change** or **When idle**), **Two-way sync** toggle, file path, **Choose folder...**, **Add**. With **Two-way sync** enabled, Zinc writes changes using its loss-minimizing round-trip engine and ingests external `.bib` edits back into the linked collection. | None |
 
 ## Export
 
@@ -256,7 +265,7 @@ Zotero port compatibility, background service, word processors, browser connecto
 | When Zinc closes | Choose whether closing the window stops Zinc completely, hands off to a tiny **Background daemon**, or minimizes to the **System tray**. | **Quit completely**, Background daemon, System tray |
 | Start background service at login | Automatically start Zinc in the background when you sign in so Zotero plugins work before you open the window. | Off |
 | Microsoft Word add-in | Windows only. A Zinc sidebar in Word: search, insert citations and a bibliography (Zotero-compatible). Buttons: **Install Microsoft Word add-in**, then **Reinstall** and **Uninstall**. Close Word first. Also displays live LibreOffice & WordCraft port status. See [Word add-in](word.md). | Installed if you kept the installer's Word component |
-| Browser connector (Edge / Chrome) | Windows only for the native-messaging helper (saves pages with the app closed and opens your library in a browser tab). **Install Browser Connector** installs the helper; **Reinstall** / **Uninstall** manage it afterwards. On Windows, Linux and macOS the official Zotero Connector also works over port 23119. See [Adding items](adding-items.md#the-browser-connector). | |
+| Browser connector (Chrome / Edge / Brave / Vivaldi / Firefox) | Cross-platform native-messaging host **`zinc-host`** (`org.zinc.connector_host`) for the unified **Zinc Web** extension (saves pages with the app closed, opens items via **Open in Zinc** / **Open in Web**, and opens your library in a browser tab). **Install Browser Connector** installs the host and browser manifests; **Reinstall** / **Uninstall** manage it afterwards. Bundled in Desktop installers and automatically kept up to date on Desktop startup (preserving custom/unpacked extension IDs). On Windows, Linux and macOS the official Zotero Connector also works over port 23119. See [Adding items](adding-items.md#the-browser-connector). | |
 | Notify on startup if connectors are not installed | Shows a non-blocking startup notification when the Microsoft Word add-in or Browser connector is missing, with one-click install buttons, **Integrations Settings**, and **Never ask again**. Turn this back on here if you previously clicked **Never ask again**. | On |
 | AI Tools (MCP server) | Shows the HTTP (`http://127.0.0.1:23120/mcp`) and stdio (`zinc-gpui --mcp-stdio`) MCP endpoints with one-click setup for Claude Desktop, Claude Code, ChatGPT, Codex, Antigravity and Pi. See [MCP for AI agents](mcp.md). | |
 

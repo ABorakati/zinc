@@ -19,7 +19,7 @@ Click **Open PDF** on an item, or choose **Open** from its menu, to open the PDF
 | Print (`Ctrl+P`) | Print the document. |
 | **Find in document** | Search the text; use the arrows or `F3` and `Shift+F3` to step through matches, and the match list button to see them all. |
 | Annotation tools | Highlight, underline, note, ink and eraser (see below). |
-| **Read aloud** (`Ctrl+Shift+Space`) | Listen to the document, with the sentence shaded as it is read (see [Read Aloud](read-aloud.md)). |
+| **Read aloud** (`Ctrl+Shift+Space`) | Listen to the document in PDF view or Reading view, with live sentence and word/line highlighting (see [Read Aloud](./read-aloud.md)). |
 | **Reading view** | Switch to the reflowed view (see below). |
 
 ### Navigation and keyboard shortcuts
@@ -126,14 +126,27 @@ The **Reading view** button reflows the PDF into a single column of text for com
 In the Reading view you can:
 
 - open **Contents** to jump between headings;
-- select text and highlight, underline or comment, as in the PDF view;
+- select text to highlight, underline, add a comment/note, or click **Read** (**Read from here**) to start Read Aloud from that exact spot;
 - click **Annotations** to show the side panel;
-- follow citations and figure mentions; **Back** returns you afterwards;
+- follow citations and figure mentions (hover popups stay out of the way while you scroll, and **Back** returns you afterwards);
+- switch freely between **PDF** and **Reading view** — including during Read Aloud — without losing your reading position;
 - click **Aa** to change the **Font** (Source Serif 4, Literata, Georgia, Palatino Linotype, Cambria, Inter, System or Verdana, each button shown in its own font; **Custom…** takes any font installed on your computer: type its name or pick it from the matching fonts listed), **Text size**, **Line spacing**, **Text width** and **Theme** (Light, Sepia, Dark, each button painted in that theme's colours). **Reset** restores the defaults.
 
 The same options, and **Open PDFs in the reading view by default**, are in **Settings > Reader** under "Reading view". If no readable text is found (a scanned PDF without OCR, for example) the view says so.
 
 ![Reader settings](../screenshots/settings-reader-dark.png)
+
+## Read Aloud
+
+Press `Ctrl+Shift+Space` or click **Read aloud** in the toolbar to listen to a paper in **either PDF view or Reading view**:
+
+- **Live highlighting & auto-scroll**: shades the current sentence, marks the active word or line, and scrolls along automatically as the voice reads.
+- **Seamless view switching**: toggle between **PDF** and **Reading view** mid-session without losing your place.
+- **Start anywhere**: click a line while the bar is open, or select text and click **Read from here** (shown as **Read** in the Reading view selection toolbar).
+- **Written for scientific papers**: verbalises mathematics, chemical formulas and units naturally, and skips running headers, citation markers and the reference list by default.
+- **Built-in free system voices everywhere**: uses your system's native voices on **macOS**, **Linux** (`spd-say` / `espeak-ng`), **Windows** (SAPI), and **Zinc Web** (`speechSynthesis`), plus local **Kokoro** ONNX / OpenAI-compatible servers and cloud providers (**OpenAI**, **Azure Speech**, **Speechify**).
+
+See [Read Aloud](./read-aloud.md) for controls, voice setup, pronunciation rules and settings.
 
 ## Cards for figures, references and citations
 
