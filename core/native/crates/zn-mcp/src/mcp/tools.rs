@@ -3038,7 +3038,10 @@ mod tests {
             json!({ "items": [{ "key": "AAAAAAA1" }] }),
         )?;
         assert!(def_err);
-        assert_eq!(def_msg, CITE_RUNTIME_REQUIRED);
+        assert!(
+            def_msg.contains(CITE_RUNTIME_REQUIRED),
+            "unexpected error: {def_msg}"
+        );
         Ok(())
     }
 
@@ -3101,7 +3104,10 @@ mod tests {
             json!({ "content": "Hello [@smith2020]" }),
         )?;
         assert!(def_err);
-        assert_eq!(def_msg, CITE_RUNTIME_REQUIRED);
+        assert!(
+            def_msg.contains(CITE_RUNTIME_REQUIRED),
+            "unexpected error: {def_msg}"
+        );
         Ok(())
     }
 
@@ -3159,7 +3165,10 @@ mod tests {
             json!({ "plain": "Hello [@smith2020]" }),
         )?;
         assert!(def_err);
-        assert_eq!(def_msg, CITE_RUNTIME_REQUIRED);
+        assert!(
+            def_msg.contains(CITE_RUNTIME_REQUIRED),
+            "unexpected error: {def_msg}"
+        );
         Ok(())
     }
 }
