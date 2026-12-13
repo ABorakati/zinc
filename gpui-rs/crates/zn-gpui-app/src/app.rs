@@ -3283,6 +3283,12 @@ impl ZincApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn sync_edge_cite_panel(&mut self, cx: &mut Context<Self>) {
+        static AUTOMATION_OR_TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let is_automation_or_test = *AUTOMATION_OR_TEST.get_or_init(|| {
+            cfg!(test)
+                || std::env::var_os("ZN_AUTOMATION").is_some()
+                || std::env::var_os("ZN_TEST_MODE").is_some()
+        });
         let (is_demo, edge_enabled, sidebar_open) = {
             let st = self.state.read(cx);
             (
@@ -3291,13 +3297,7 @@ impl ZincApp {
                 st.edge_cite_sidebar_open,
             )
         };
-        let is_automation = std::env::var_os("ZN_AUTOMATION").is_some();
-        if is_demo
-            || is_automation
-            || cfg!(test)
-            || std::env::var_os("ZN_TEST_MODE").is_some()
-            || !edge_enabled
-        {
+        if is_demo || is_automation_or_test || !edge_enabled {
             self.close_edge_cite_windows(cx);
             return;
         }

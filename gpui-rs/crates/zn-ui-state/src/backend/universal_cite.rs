@@ -348,6 +348,124 @@ impl AppState {
         Ok(result)
     }
 
+    /// Non-blocking async version of [`Self::refresh_clipboard_citations`] used by interactive
+    /// UI buttons (Edge Citation Sidebar & Universal Citation Picker) so native clipboard IPC
+    /// (`wl-paste` / `xclip` / `CF_HTML` / `NSPasteboard`) and `citeproc-rs` formatting run off
+    /// the GPUI UI thread without stalling a single frame.
+    pub fn refresh_clipboard_citations_async(
+        &mut self,
+        style_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let reader = self.rich_clipboard_reader.clone();
+        let writer = self.rich_clipboard_writer.clone();
+        let gpui_plain = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty());
+        let style_id = style_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.cite_style.as_str())
+            .to_owned();
+        let library_items = self.load_all_library_items_json();
+        let runtime = Arc::clone(&self.cite_runtime);
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let (native_plain, native_html) = reader
+                        .as_ref()
+                        .map(|r| r())
+                        .unwrap_or((None, None));
+                    let plain_in = native_plain.or(gpui_plain).unwrap_or_default();
+                    let html_in = native_html.as_deref();
+                    if plain_in.trim().is_empty()
+                        && html_in.map(str::trim).unwrap_or("").is_empty()
+                    {
+                        return Ok(None);
+                    }
+                    let opts = ScanDocumentOptions {
+                        style_id,
+                        locale: None,
+                        kind: None,
+                        include_bibliography: true,
+                    };
+                    let res = runtime_refresh_clipboard(
+                        &plain_in,
+                        html_in,
+                        &library_items,
+                        &runtime,
+                        &opts,
+                    )?;
+                    if res.citations_found > 0
+                        && let Some(ref w) = writer
+                    {
+                        let _ = w(&res.plain, &res.html);
+                    }
+                    Ok::<Option<ClipboardRefreshResult>, anyhow::Error>(Some(res))
+                })
+                .await;
+
+            let _ = this.update(cx, |st, cx| match outcome {
+                Ok(None) => {
+                    st.toast(
+                        "Clipboard is empty",
+                        Some(
+                            "Select & copy text with citations (Ctrl+A, Ctrl+C), then click Refresh."
+                                .into(),
+                        ),
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+                Ok(Some(result)) if result.citations_found == 0 => {
+                    st.toast(
+                        "No citations found in clipboard",
+                        Some(
+                            "Copy text with Zinc citations or [@key] markers (Ctrl+A, Ctrl+C) first."
+                                .into(),
+                        ),
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+                Ok(Some(result)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(result.plain.clone()));
+                    let detail = if result.bibliography_updated {
+                        format!(
+                            "Updated {} citation(s) + bibliography ({} source(s)) — paste (Ctrl+V) to apply",
+                            result.citations_found, result.unique_items
+                        )
+                    } else {
+                        format!(
+                            "Updated {} citation(s) — paste (Ctrl+V) to apply",
+                            result.citations_found
+                        )
+                    };
+                    st.toast(
+                        "Clipboard citations refreshed",
+                        Some(detail),
+                        ToastKind::Success,
+                        cx,
+                    );
+                    cx.notify();
+                }
+                Err(err) => {
+                    st.toast(
+                        "Clipboard refresh failed",
+                        Some(format!("{err:#}")),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Load all active library items as CSL-ready JSON objects with their citation keys attached.
     pub fn load_all_library_items_json(&self) -> Vec<Value> {
         let opts = ListOptions {
@@ -530,8 +648,10 @@ impl AppState {
         }
     }
 
-    /// Throttled (~1 s) Watch-on-Save poll invoked from `poll_service_events`.
-    /// O(1) with zero syscalls when no documents are watched.
+    /// Throttled (~800 ms) Watch-on-Save poll invoked from `poll_service_events`.
+    /// O(1) with zero syscalls when no documents are watched; dispatches actual ZIP/XML/CSL
+    /// formatting onto GPUI's background executor so saving a large `.docx`/`.odt` never stalls
+    /// the UI thread.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn poll_watched_documents_if_due(&mut self, cx: &mut Context<Self>) -> bool {
         if self.doc_watch.is_empty() {
@@ -548,7 +668,110 @@ impl AppState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        self.poll_watched_documents_at(now_ms, cx)
+        let events = self.doc_watch.poll(now_ms);
+        if events.is_empty() {
+            return false;
+        }
+
+        let mut changed = false;
+        let mut library_items: Option<Arc<Vec<Value>>> = None;
+        for ev in events {
+            match ev {
+                zn_services::DocWatchPollEvent::ReadyToScan {
+                    source_path,
+                    output_path,
+                    style_id,
+                    mode: _,
+                    source_meta,
+                } => {
+                    if !self.doc_watch_in_flight.insert(source_path.clone()) {
+                        continue;
+                    }
+                    let items = Arc::clone(
+                        library_items
+                            .get_or_insert_with(|| Arc::new(self.load_all_library_items_json())),
+                    );
+                    let runtime = Arc::clone(&self.cite_runtime);
+                    let effective_style = if style_id.trim().is_empty() {
+                        self.cite_style.clone()
+                    } else {
+                        style_id
+                    };
+                    let src_for_bg = source_path.clone();
+                    let out_for_bg = output_path.clone();
+
+                    cx.spawn(async move |this, cx| {
+                        let bg_res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let opts = ScanDocumentOptions {
+                                    style_id: effective_style,
+                                    locale: None,
+                                    kind: None,
+                                    include_bibliography: true,
+                                };
+                                let bytes = std::fs::read(&src_for_bg).with_context(|| {
+                                    format!("failed to read {}", src_for_bg.display())
+                                })?;
+                                let (out_bytes, res) = zn_cite_runtime::scan_document_bytes(
+                                    Some(&src_for_bg),
+                                    &bytes,
+                                    &items,
+                                    &runtime,
+                                    &opts,
+                                )?;
+                                let written_hash =
+                                    zn_services::atomic_write_bytes(&out_for_bg, &out_bytes)
+                                        .with_context(|| {
+                                            format!("failed to write {}", out_for_bg.display())
+                                        })?;
+                                Ok::<(u64, ScanDocumentResult), anyhow::Error>((written_hash, res))
+                            })
+                            .await;
+
+                        let _ = this.update(cx, |st, cx| {
+                            st.doc_watch_in_flight.remove(&source_path);
+                            match bg_res {
+                                Ok((written_hash, res)) => {
+                                    st.doc_watch.record_scan_success(
+                                        &source_path,
+                                        source_meta,
+                                        written_hash,
+                                        res.matched_clusters,
+                                        now_ms,
+                                    );
+                                    let name = output_path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("document");
+                                    st.toast(
+                                        format!("Auto-formatted {name}"),
+                                        Some(format!(
+                                            "{} of {} citation(s) refreshed",
+                                            res.matched_clusters, res.total_clusters
+                                        )),
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }
+                                Err(err) => {
+                                    st.doc_watch
+                                        .record_scan_error(&source_path, format!("{err:#}"));
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                zn_services::DocWatchPollEvent::SkippedLocked { .. } => {}
+                zn_services::DocWatchPollEvent::SourceMissing { .. } => {
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Deterministic Watch-on-Save poll at an explicit millisecond timestamp (also used in tests).

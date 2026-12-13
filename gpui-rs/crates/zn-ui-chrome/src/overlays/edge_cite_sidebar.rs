@@ -105,6 +105,10 @@ pub struct EdgeCiteSidebarView {
     last_copied: Option<String>,
     needs_input_focus: bool,
     was_open: bool,
+    cached_query: String,
+    cached_items_rev: u64,
+    cached_items_len: usize,
+    cached_matches: Vec<ItemSummary>,
 }
 
 impl EdgeCiteSidebarView {
@@ -192,6 +196,10 @@ impl EdgeCiteSidebarView {
             last_copied: None,
             needs_input_focus: initial_open,
             was_open: initial_open,
+            cached_query: String::new(),
+            cached_items_rev: u64::MAX,
+            cached_items_len: usize::MAX,
+            cached_matches: Vec::new(),
         }
     }
 
@@ -433,17 +441,27 @@ impl Render for EdgeCiteSidebarView {
 
             let theme = cx.global::<ThemeTokens>().clone();
             let query = self.search_input.read(cx).text().to_owned();
-            let (pinned, cite_style, latex_cmd, matches) = {
+            let (pinned, cite_style, latex_cmd) = {
                 let st = self.state.read(cx);
-                let items: Vec<ItemSummary> = filter_library_items(&st.items, &query, false)
-                    .into_iter()
-                    .cloned()
-                    .collect();
+                let items_rev = st.list_rows_revision();
+                let items_len = st.items.len();
+                if self.cached_items_rev != items_rev
+                    || self.cached_items_len != items_len
+                    || self.cached_query != query
+                {
+                    self.cached_matches = filter_library_items(&st.items, &query, false)
+                        .into_iter()
+                        .take(60)
+                        .cloned()
+                        .collect();
+                    self.cached_query.clone_from(&query);
+                    self.cached_items_rev = items_rev;
+                    self.cached_items_len = items_len;
+                }
                 (
                     st.universal_picker_pinned,
                     st.cite_style.clone(),
                     st.universal_picker_latex_command.clone(),
-                    items,
                 )
             };
 
@@ -541,8 +559,8 @@ impl Render for EdgeCiteSidebarView {
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(primary_hover))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = this.state.update(cx, |st, cx| {
-                                        st.refresh_clipboard_citations(None, cx)
+                                    this.state.update(cx, |st, cx| {
+                                        st.refresh_clipboard_citations_async(None, cx);
                                     });
                                     cx.notify();
                                 }))
@@ -860,7 +878,7 @@ impl Render for EdgeCiteSidebarView {
                 .overflow_y_scroll()
                 .pr(px(2.));
 
-            if matches.is_empty() {
+            if self.cached_matches.is_empty() {
                 list = list.child(
                     div()
                         .px(px(10.))
@@ -876,7 +894,7 @@ impl Render for EdgeCiteSidebarView {
             } else {
                 let quick_hover_bg = theme.primary_soft;
                 let quick_hover_border = theme.primary_line;
-                for (idx, item) in matches.iter().enumerate() {
+                for (idx, item) in self.cached_matches.iter().enumerate() {
                     let already_added = self
                         .cluster
                         .iter()

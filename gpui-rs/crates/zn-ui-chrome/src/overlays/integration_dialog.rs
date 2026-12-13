@@ -1183,8 +1183,8 @@ impl IntegrationDialogView {
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(btn_hover))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = this.state.update(cx, |st, cx| {
-                                        st.refresh_clipboard_citations(None, cx)
+                                    this.state.update(cx, |st, cx| {
+                                        st.refresh_clipboard_citations_async(None, cx);
                                     });
                                     cx.notify();
                                 }))

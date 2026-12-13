@@ -345,19 +345,34 @@ mod linux {
         let x11_display = std::env::var_os("DISPLAY");
         match select_linux_clipboard_backend(wayland_display.as_deref(), x11_display.as_deref()) {
             LinuxClipboardBackend::Wayland => {
-                let html = run_cmd_capture("wl-paste", &["--no-newline", "--type", "text/html"])
-                    .or_else(|| {
+                if let Some(types_raw) = run_cmd_capture("wl-paste", &["--list-types"]) {
+                    let has_html = types_raw.lines().any(|l| l.trim().starts_with("text/html"));
+                    let html_mime = types_raw
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| *l == "text/html" || l.starts_with("text/html;"));
+                    let plain_mime = types_raw.lines().map(str::trim).find(|l| {
+                        *l == "text/plain;charset=utf-8"
+                            || *l == "UTF8_STRING"
+                            || *l == "text/plain"
+                    });
+                    let html = if has_html {
                         run_cmd_capture(
                             "wl-paste",
-                            &["--no-newline", "--type", "text/html;charset=utf-8"],
+                            &["--no-newline", "--type", html_mime.unwrap_or("text/html")],
                         )
-                    });
-                let plain = run_cmd_capture(
-                    "wl-paste",
-                    &["--no-newline", "--type", "text/plain;charset=utf-8"],
-                )
-                .or_else(|| run_cmd_capture("wl-paste", &["--no-newline"]));
-                if html.is_some() || plain.is_some() {
+                    } else {
+                        None
+                    };
+                    let plain = plain_mime
+                        .and_then(|m| run_cmd_capture("wl-paste", &["--no-newline", "--type", m]))
+                        .or_else(|| {
+                            if html.is_none() {
+                                run_cmd_capture("wl-paste", &["--no-newline"])
+                            } else {
+                                None
+                            }
+                        });
                     return (plain, html);
                 }
                 if x11_display.as_deref().is_some_and(|v| !v.is_empty()) {
@@ -465,13 +480,18 @@ mod linux {
                 return false;
             }
             // `wl-copy` advertises a single MIME type per selection on the regular clipboard, so
-            // also publish the plain-text fallback to the Wayland primary selection (best-effort)
-            // so terminals and plain-text editors can still paste clean text cleanly.
+            // also publish the plain-text fallback to the Wayland primary selection asynchronously
+            // on a background thread so the UI thread never blocks for a second `wl-copy` spawn.
             if !plain.is_empty() {
-                let _ = run_wl_copy(
-                    &["--primary", "--type", "text/plain;charset=utf-8"],
-                    plain.as_bytes(),
-                );
+                let plain_bytes = plain.as_bytes().to_vec();
+                let _ = std::thread::Builder::new()
+                    .name("zinc-wl-copy-primary".to_owned())
+                    .spawn(move || {
+                        let _ = run_wl_copy(
+                            &["--primary", "--type", "text/plain;charset=utf-8"],
+                            &plain_bytes,
+                        );
+                    });
             }
             true
         } else {
@@ -642,7 +662,7 @@ mod tests {
 
     #[test]
     fn extract_cf_html_fragment_parses_header_offsets_and_falls_back_cleanly() {
-        let fragment = r#"<a href="#zn-cite:v1:smith2024">(Smith, 2024)</a>"#;
+        let fragment = r##"<a href="#zn-cite:v1:smith2024">(Smith, 2024)</a>"##;
         let prefix = "Version:0.9\r\nStartHTML:0000000105\r\nEndHTML:0000000222\r\nStartFragment:0000000141\r\nEndFragment:0000000189\r\n<html><body><!--StartFragment-->";
         let suffix = "<!--EndFragment--></body></html>";
         let raw = format!("{prefix}{fragment}{suffix}");

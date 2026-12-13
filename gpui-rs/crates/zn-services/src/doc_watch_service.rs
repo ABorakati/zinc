@@ -96,7 +96,11 @@ pub enum DocWatchPollEvent {
 
 /// Computes the 64-bit FNV-1a hash of `bytes`.
 pub fn fnv1a_hash(bytes: &[u8]) -> u64 {
-    let mut hash = FNV_OFFSET_BASIS;
+    fnv1a_update(FNV_OFFSET_BASIS, bytes)
+}
+
+#[inline]
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(FNV_PRIME);
@@ -159,16 +163,28 @@ fn metadata_stamp(meta: &std::fs::Metadata) -> (u128, u64) {
     (mtime_nanos, meta.len())
 }
 
-/// Reads file metadata (`mtime_nanos`, `byte_len`) and hashes file contents using [`fnv1a_hash`].
+/// Reads file metadata (`mtime_nanos`, `byte_len`) and streams file contents in fixed 64 KiB
+/// chunks into [`fnv1a_hash`] without allocating the whole document in memory.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn stat_and_hash_file(path: &Path) -> std::io::Result<DocFileMeta> {
-    let meta = std::fs::metadata(path)?;
-    let bytes = std::fs::read(path)?;
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
     let (mtime_nanos, byte_len) = metadata_stamp(&meta);
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash = fnv1a_update(hash, &buf[..n]);
+    }
     Ok(DocFileMeta {
         mtime_nanos,
         byte_len,
-        content_hash: fnv1a_hash(&bytes),
+        content_hash: hash,
     })
 }
 

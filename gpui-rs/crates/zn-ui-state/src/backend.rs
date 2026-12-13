@@ -367,6 +367,8 @@ pub struct AppState {
     pub doc_watch: zn_services::DocWatchManager,
     #[cfg(not(target_arch = "wasm32"))]
     doc_watch_last_poll: Option<std::time::Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    doc_watch_in_flight: std::collections::HashSet<std::path::PathBuf>,
     pub reader_default_zoom: String,
     pub reader_appearance: String,
     pub reader_scroll_mode: String,
@@ -1006,6 +1008,8 @@ impl AppState {
             },
             #[cfg(not(target_arch = "wasm32"))]
             doc_watch_last_poll: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            doc_watch_in_flight: std::collections::HashSet::new(),
             reader_default_zoom: prefs.reader_default_zoom,
             reader_appearance: prefs.reader_appearance,
             reader_scroll_mode: prefs.reader_scroll_mode,
