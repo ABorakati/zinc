@@ -2423,9 +2423,8 @@ fn render_inline_runs(
                     .as_deref()
                     .and_then(parse_css_color)
                     .unwrap_or(theme.amber);
-                let pill_bg = with_alpha(accent, if theme.dark { 0.24 } else { 0.22 });
-                let pill_hover = with_alpha(accent, if theme.dark { 0.36 } else { 0.34 });
-                let pill_border = with_alpha(accent, 0.55);
+                let pill = theme.tinted_pill(accent);
+                let pill_hover = pill.hover_bg;
 
                 let att_key_opt = attachment_key.clone();
                 let parent_key = parent_item_key.to_owned();
@@ -2446,9 +2445,9 @@ fn render_inline_runs(
                         .items_center()
                         .gap(px(5.))
                         .rounded(px(6.))
-                        .bg(pill_bg)
+                        .bg(pill.bg)
                         .border_1()
-                        .border_color(pill_border)
+                        .border_color(pill.border)
                         .px(px(7.))
                         .py(px(2.))
                         .cursor_pointer()

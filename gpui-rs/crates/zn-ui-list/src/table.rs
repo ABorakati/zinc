@@ -1891,7 +1891,7 @@ fn render_table_group_row(
         ))
         .child(
             div()
-                .font_family(theme.font_card_title.clone())
+                .font_family(theme.font_title.clone())
                 .text_size(px(13. * theme.scale))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)

@@ -1959,9 +1959,8 @@ pub fn render_notes_section(
                             .as_deref()
                             .and_then(parse_css_color)
                             .unwrap_or(theme.amber);
-                        let pill_bg = with_alpha(accent, if theme.dark { 0.22 } else { 0.18 });
-                        let pill_hover = with_alpha(accent, if theme.dark { 0.34 } else { 0.30 });
-                        let pill_border = with_alpha(accent, 0.50);
+                        let pill = theme.tinted_pill(accent);
+                        let pill_hover = pill.hover_bg;
                         let snippet_display = safe_truncate_chars(&bl.text, 38);
                         let page_tag = bl
                             .page_label
@@ -1984,9 +1983,9 @@ pub fn render_notes_section(
                                 .items_center()
                                 .gap(px(4.))
                                 .rounded(px(5.))
-                                .bg(pill_bg)
+                                .bg(pill.bg)
                                 .border_1()
-                                .border_color(pill_border)
+                                .border_color(pill.border)
                                 .px(px(6.))
                                 .py(px(2.))
                                 .cursor_pointer()

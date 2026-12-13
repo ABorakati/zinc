@@ -3,10 +3,10 @@ use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::ExternalPaths;
 use gpui::{
-    div, px, relative, rgb, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
-    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Window,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window,
+    div, px, relative,
 };
 use zn_ui_state::{
     build_collection_rows, palette_hex, ActiveDialog, ActiveTab, AppState, Collection,
@@ -15,10 +15,10 @@ use zn_ui_state::{
     LibraryView, MenuAction, PopupMenuItem, SavedSearchInfo, TagColor, TagCount,
 };
 use zn_ui_theme::{
+    ElasticScroll, ScrollEdges, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
     bidi::{auto_bidi, is_rtl},
-    collection_folder_color, count_badge, elastic_viewport, sidebar_glow_layer, hot_call, icon, mix_hsla,
-    parse_hex_color, with_alpha, ElasticScroll, ScrollEdges, TextInputEvent, ThemeTokens, WhenExt,
-    ZnTextInput,
+    collection_folder_color, count_badge, elastic_viewport, hot_call, icon, parse_hex_color,
+    sidebar_glow_layer, with_alpha,
 };
 
 const TAG_LIMIT: usize = 500;
@@ -1075,10 +1075,7 @@ impl SidebarView {
 
         if let Some(ref cid) = hdr.color {
             if let Some(hex) = palette_hex(cid) {
-                let mut dot_col = parse_hex_color(hex).unwrap_or(theme.primary);
-                if theme.dark {
-                    dot_col = mix_hsla(dot_col, 0.25, rgb(0xFFFFFF).into());
-                }
+                let dot_col = theme.adapt_accent(parse_hex_color(hex).unwrap_or(theme.primary));
                 row = row.child(div().size(px(8.)).flex_none().rounded_full().bg(dot_col));
             }
         } else if hdr.id == "pinned" {
@@ -1175,11 +1172,7 @@ impl SidebarView {
         let tint = if let Some(hex) = style.color.as_deref().and_then(palette_hex) {
             let base = parse_hex_color(hex)
                 .unwrap_or_else(|| collection_folder_color(&col.key, theme.dark));
-            if theme.dark {
-                mix_hsla(base, 0.25, rgb(0xFFFFFF).into())
-            } else {
-                base
-            }
+            theme.adapt_accent(base)
         } else if snap.collection_styles.group == CollectionGroupKey::Colour {
             theme.muted_foreground
         } else {

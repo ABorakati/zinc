@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use gpui::{
     AnyElement, AppContext, AsyncApp, ClipboardItem, Context, Entity, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, ParentElement, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px, relative, rgb,
-    rgba,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px, relative, rgba,
 };
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
@@ -17,7 +16,7 @@ use zn_ui_state::{
 };
 use zn_ui_theme::{
     ButtonVariant, PRESS_OFFSET, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
-    collection_folder_color, divider, glow_layer_rounded, hot_call, icon, item_type_icon, mix_hsla,
+    collection_folder_color, divider, glow_layer_rounded, hot_call, icon, item_type_icon,
     parse_hex_color, toggle_switch, with_alpha,
 };
 
@@ -3157,13 +3156,9 @@ impl OverlayHostView {
 
         let preview_icon = style.icon.as_deref().unwrap_or("folder-filled");
         let preview_tint = if let Some(hex) = style.color.as_deref().and_then(palette_hex) {
-            let base = parse_hex_color(hex)
-                .unwrap_or_else(|| collection_folder_color(key, theme.dark));
-            if theme.dark {
-                mix_hsla(base, 0.25, rgb(0xFFFFFF).into())
-            } else {
-                base
-            }
+            let base =
+                parse_hex_color(hex).unwrap_or_else(|| collection_folder_color(key, theme.dark));
+            theme.adapt_accent(base)
         } else {
             collection_folder_color(key, theme.dark)
         };

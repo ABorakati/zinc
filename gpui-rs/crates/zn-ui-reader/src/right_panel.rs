@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    App, Div, Entity, FontWeight, Hsla, InteractiveElement, ObjectFit, ParentElement, RenderImage,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window,
-    div, img, px,
+    App, Div, Entity, FontWeight, HighlightStyle, Hsla, InteractiveElement, ObjectFit,
+    ParentElement, RenderImage, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, StyledImage, StyledText, Window, div, img, px,
 };
 use serde_json::Value;
 use zn_db::db::items::ItemDetail;
@@ -268,22 +268,57 @@ fn reference_matches_query(r: &ExtractedReference, q: &str) -> bool {
     q_lower.split_whitespace().all(|tok| hay.contains(tok))
 }
 
-fn format_ref_meta(authors: &[String], year: Option<&str>, venue: Option<&str>) -> String {
-    let mut parts: Vec<String> = Vec::new();
+fn render_ref_meta(
+    authors: &[String],
+    year: Option<&str>,
+    venue: Option<&str>,
+    theme: &ThemeTokens,
+) -> Option<Div> {
+    let mut lead_parts: Vec<String> = Vec::new();
     if let Some(first) = authors.first() {
         if authors.len() > 1 {
-            parts.push(format!("{first} et al."));
+            lead_parts.push(format!("{first} et al."));
         } else {
-            parts.push(first.clone());
+            lead_parts.push(first.clone());
         }
     }
-    if let Some(y) = year.filter(|s| !s.trim().is_empty()) {
-        parts.push(y.trim().to_owned());
+    if let Some(y) = year.map(str::trim).filter(|s| !s.is_empty()) {
+        lead_parts.push(y.to_owned());
     }
-    if let Some(v) = venue.filter(|s| !s.trim().is_empty()) {
-        parts.push(v.trim().to_owned());
+    let venue_clean = venue.map(str::trim).filter(|s| !s.is_empty());
+    if lead_parts.is_empty() && venue_clean.is_none() {
+        return None;
     }
-    parts.join(" · ")
+
+    let mut text = lead_parts.join(" · ");
+    let mut highlights = Vec::new();
+    if let Some(v) = venue_clean {
+        if !text.is_empty() {
+            text.push_str(" · ");
+        }
+        let start = text.len();
+        text.push_str(v);
+        let end = text.len();
+        highlights.push((
+            start..end,
+            HighlightStyle {
+                color: Some(theme.journal),
+                ..Default::default()
+            },
+        ));
+    }
+
+    let styled = if highlights.is_empty() {
+        StyledText::new(text)
+    } else {
+        StyledText::new(text).with_highlights(highlights)
+    };
+    Some(
+        div()
+            .text_size(px(11. * theme.scale))
+            .text_color(theme.muted_foreground)
+            .child(styled),
+    )
 }
 
 pub(crate) fn render_references_tab(
@@ -535,9 +570,9 @@ fn render_reference_card(
     theme: &ThemeTokens,
     on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
-    let hover_bg = with_alpha(theme.foreground, 0.035);
+    let hover_bg = theme.section_header_hover();
     let idx = r.index;
-    let meta = format_ref_meta(&r.authors, r.year.as_deref(), r.venue.as_deref());
+    let meta = render_ref_meta(&r.authors, r.year.as_deref(), r.venue.as_deref(), theme);
     let cb_expand = on_action.clone();
 
     // Header row (clickable to expand/collapse)
@@ -597,19 +632,13 @@ fn render_reference_card(
                 .gap(px(3.))
                 .child(
                     div()
+                        .font_family(theme.font_title.clone())
                         .text_size(px(12. * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(r.title.clone()),
                 )
-                .when(!meta.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .text_size(px(11. * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child(meta),
-                    )
-                }),
+                .children(meta),
         );
 
     // Compact action strip (sibling to header_row so clicks never collide)
@@ -958,10 +987,11 @@ fn render_cited_by_card(
     theme: &ThemeTokens,
     on_action: impl Fn(RightPanelAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
-    let meta = format_ref_meta(
+    let meta = render_ref_meta(
         &entry.authors,
         entry.year.as_deref(),
         entry.venue.as_deref(),
+        theme,
     );
 
     let mut footer = div()
@@ -1071,19 +1101,13 @@ fn render_cited_by_card(
         .gap(px(5.))
         .child(
             div()
+                .font_family(theme.font_title.clone())
                 .text_size(px(12. * theme.scale))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child(entry.title.clone()),
         )
-        .when(!meta.is_empty(), |d| {
-            d.child(
-                div()
-                    .text_size(px(11. * theme.scale))
-                    .text_color(theme.muted_foreground)
-                    .child(meta),
-            )
-        })
+        .children(meta)
         .child(footer)
 }
 

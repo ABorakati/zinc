@@ -1236,7 +1236,7 @@ fn render_group_header(
                 })
                 .child(
                     div()
-                        .font_family(theme.font_card_title.clone())
+                        .font_family(theme.font_title.clone())
                         .text_size(px(16.7 * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.primary_deep)
@@ -1410,7 +1410,7 @@ fn render_card_row(
         .child(
             div()
                 .min_w_0()
-                .font_family(theme.font_card_title.clone())
+                .font_family(theme.font_title.clone())
                 .text_size(px(m.title_font))
                 .font_weight(FontWeight::SEMIBOLD)
                 .line_height(px(m.title_lh))
@@ -1657,11 +1657,7 @@ fn render_card_row(
         .rounded(px(10.))
         .bg(theme.card_surface_bg())
         .border_1()
-        .border_color(if selected {
-            theme.glass.row_selected_ring
-        } else {
-            with_alpha(theme.glass.row_selected_ring, 0.)
-        })
+        .border_color(theme.card_surface_border(selected))
         .when(!selected, |d| d.hover(move |s| s.bg(hover_card_bg)))
         .on_drag(
             drag_payload,

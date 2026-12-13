@@ -594,8 +594,9 @@ pub fn render_sidebar_with_controls(
         .gap(px(6.))
         .px(px(10.))
         .py(px(6.))
+        .bg(theme.section_header_bg())
         .border_b_1()
-        .border_color(theme.border_soft)
+        .border_color(theme.section_header_border())
         .child(
             div()
                 .text_size(px(11. * theme.scale))

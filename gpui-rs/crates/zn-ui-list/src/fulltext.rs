@@ -290,20 +290,18 @@ pub fn render_fulltext_view(
                 .flex_none()
                 .w_full()
                 .gap(px(4.))
-                .rounded(px(9.))
+                .rounded(px(10.))
                 .px(px(14.))
                 .py(px(10.))
                 .cursor_pointer()
-                .when(selected, |d| {
-                    d.bg(selected_bg)
-                        .border_1()
-                        .border_color(theme.glass.row_selected_ring)
+                .bg(if selected {
+                    selected_bg
+                } else {
+                    theme.card_surface_bg()
                 })
-                .when(!selected, |d| {
-                    d.border_b_1()
-                        .border_color(with_alpha(theme.border, 0.50))
-                        .hover(move |s| s.bg(hover_bg))
-                })
+                .border_1()
+                .border_color(theme.card_surface_border(selected))
+                .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
                 .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
                     let mods = ev.modifiers();
                     let ctrl = mods.control || mods.platform;

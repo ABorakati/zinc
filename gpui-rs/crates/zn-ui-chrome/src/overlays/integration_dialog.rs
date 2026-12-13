@@ -472,7 +472,7 @@ impl Render for IntegrationDialogView {
 
             // Slight frosted translucency over native window blur (`WindowBackgroundAppearance::Blurred`)
             // plus a crisp 1px outer hairline so the floating dialog stays legible on white pages.
-            let surface_alpha = if theme.dark { 0.88 } else { 0.91 };
+            let surface_alpha = theme.floating_surface_alpha();
             div()
                 .id("standalone-integration-dialog-root")
                 .track_focus(&self.focus_handle)

@@ -2485,7 +2485,8 @@ fn render_figure_mention_card(
     } else {
         "Jump to Figure"
     };
-    let teal: gpui::Hsla = rgb(0x0D9488).into();
+    let teal = theme.journal;
+    let pill = theme.tinted_pill(teal);
 
     let close_cb = on_action.clone();
     let header = div()
@@ -2509,9 +2510,9 @@ fn render_figure_mention_card(
                 .px(px(8.))
                 .py(px(2.))
                 .rounded_full()
-                .bg(with_alpha(teal, 0.14))
+                .bg(pill.bg)
                 .border_1()
-                .border_color(with_alpha(teal, 0.35))
+                .border_color(pill.border)
                 .child(icon(badge_icon, 11., teal))
                 .child(
                     div()
@@ -2606,7 +2607,8 @@ fn render_supplementary_card(
     theme: &ThemeTokens,
     on_action: impl Fn(PopoverAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
-    let amber: gpui::Hsla = rgb(0xD97706).into();
+    let amber = theme.warning_foreground;
+    let pill = theme.tinted_pill(theme.amber);
     let close_cb = on_action.clone();
     let header = div()
         .flex()
@@ -2629,9 +2631,9 @@ fn render_supplementary_card(
                 .px(px(8.))
                 .py(px(2.))
                 .rounded_full()
-                .bg(with_alpha(amber, 0.14))
+                .bg(pill.bg)
                 .border_1()
-                .border_color(with_alpha(amber, 0.35))
+                .border_color(pill.border)
                 .child(icon("paperclip", 11., amber))
                 .child(
                     div()
