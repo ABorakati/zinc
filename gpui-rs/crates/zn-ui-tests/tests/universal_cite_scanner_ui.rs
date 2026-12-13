@@ -2455,9 +2455,14 @@ fn citation_manager_insert_button_copies_and_invokes_system_paste_callback(
         assert_eq!(paste_calls.load(Ordering::SeqCst), 2);
         vcx.read(|cx| {
             let last_toast = state.read(cx).toasts.last().map(|t| t.title.as_str());
+            let expected = if cfg!(target_os = "macos") {
+                "Copied — press Cmd+V to paste"
+            } else {
+                "Copied — press Ctrl+V to paste"
+            };
             assert_eq!(
                 last_toast,
-                Some("Copied — press Ctrl+V to paste"),
+                Some(expected),
                 "fallback toast must appear when OS synthetic paste returns false"
             );
         });
