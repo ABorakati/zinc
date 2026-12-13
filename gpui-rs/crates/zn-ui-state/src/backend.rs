@@ -356,6 +356,9 @@ pub struct AppState {
     pub universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
     pub universal_picker_last_format: Option<zn_cite_runtime::UniversalCiteFormat>,
     pub universal_picker_latex_command: String,
+    pub universal_picker_pinned: bool,
+    pub universal_picker_edge_tab_enabled: bool,
+    pub edge_cite_sidebar_open: bool,
     pub universal_hotkey_status: String,
     universal_picker_seq: u64,
     rich_clipboard_writer: Option<RichClipboardWriter>,
@@ -980,6 +983,9 @@ impl AppState {
             universal_picker_default_format: prefs.universal_picker_default_format,
             universal_picker_last_format: prefs.universal_picker_last_format,
             universal_picker_latex_command: prefs.universal_picker_latex_command,
+            universal_picker_pinned: prefs.universal_picker_pinned,
+            universal_picker_edge_tab_enabled: prefs.universal_picker_edge_tab_enabled,
+            edge_cite_sidebar_open: false,
             universal_hotkey_status: if prefs.universal_picker_hotkey_enabled {
                 "Initializing…".to_owned()
             } else {
@@ -1383,6 +1389,8 @@ impl AppState {
                 universal_picker_default_format: self.universal_picker_default_format,
                 universal_picker_last_format: self.universal_picker_last_format,
                 universal_picker_latex_command: self.universal_picker_latex_command.clone(),
+                universal_picker_pinned: self.universal_picker_pinned,
+                universal_picker_edge_tab_enabled: self.universal_picker_edge_tab_enabled,
                 read_aloud: self.read_aloud.clone(),
             };
             if let Some(path) = prefs_file_path() {
@@ -8615,5 +8623,50 @@ mod tests {
         assert_eq!(st.journal_color_style, JournalColorStyle::Teal);
         assert_eq!(st.custom_journal, "#1f7a62");
         assert!(st.custom_theme.is_none());
+    }
+
+    #[test]
+    fn universal_picker_pin_and_edge_tab_prefs_backward_compat_and_round_trip() {
+        let legacy = json!({
+            "theme_mode": "light",
+            "color_scheme": "paper",
+            "custom_accent": "#2f6fdc",
+            "font_choice": "inter",
+            "base_font_size": 13.0,
+            "view_mode": "cards",
+            "group_by": "year",
+            "sort_levels": [{ "key": "year", "dir": "desc" }],
+            "qmode": "titleCreatorYear",
+            "left_open": true,
+            "right_open": true,
+            "sidebar_width": 244.0,
+            "itempane_width": 390.0,
+            "cite_engine": "citeproc-rs",
+            "cite_style": "apa",
+            "card_density": "comfortable",
+            "show_unread_dots": true
+        });
+        let parsed: PersistedPrefs = serde_json::from_value(legacy).expect("legacy prefs");
+        assert!(!parsed.universal_picker_pinned);
+        assert!(!parsed.universal_picker_edge_tab_enabled);
+
+        let custom = PersistedPrefs {
+            universal_picker_pinned: true,
+            universal_picker_edge_tab_enabled: true,
+            ..PersistedPrefs::default()
+        };
+        let encoded = serde_json::to_string(&custom).expect("serialize prefs");
+        let decoded: PersistedPrefs = serde_json::from_str(&encoded).expect("deserialize prefs");
+        assert!(decoded.universal_picker_pinned);
+        assert!(decoded.universal_picker_edge_tab_enabled);
+
+        // Verify public AppState method signatures expected by UI and window shell.
+        let _: fn(&mut AppState, bool, &mut Context<AppState>) =
+            AppState::set_universal_picker_pinned;
+        let _: fn(&mut AppState, bool, &mut Context<AppState>) =
+            AppState::set_universal_picker_edge_tab_enabled;
+        let _: fn(&mut AppState, bool, &mut Context<AppState>) =
+            AppState::set_edge_cite_sidebar_open;
+        let _: fn(&mut AppState, &mut Context<AppState>) = AppState::toggle_edge_cite_sidebar;
     }
 }

@@ -151,7 +151,7 @@ pub(crate) struct ClusterItem {
 }
 
 impl ClusterItem {
-    fn chip_label(&self) -> String {
+    pub(crate) fn chip_label(&self) -> String {
         let base = if !self.creators.trim().is_empty() {
             first_creator_short(&self.creators)
         } else if !self.title.trim().is_empty() {
@@ -297,6 +297,15 @@ impl IntegrationDialogView {
             st.open_dialog = None;
             cx.notify();
         });
+    }
+
+    pub fn handle_escape(&mut self, cx: &mut Context<Self>) {
+        if self.integration_dialog.is_universal() && self.state.read(cx).universal_picker_pinned {
+            self.integration_dialog.clear_selection_and_query(cx);
+            cx.notify();
+        } else {
+            self.close_dialog(cx);
+        }
     }
 
     pub fn submit_dialog(&mut self, cx: &mut Context<Self>) {
@@ -488,7 +497,7 @@ impl Render for IntegrationDialogView {
                 .overflow_hidden()
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                     if ev.keystroke.key == "escape" {
-                        this.close_dialog(cx);
+                        this.handle_escape(cx);
                         return;
                     }
                     if this.integration_dialog.is_universal() {
@@ -582,6 +591,7 @@ pub(crate) struct IntegrationDialogState {
     pub universal_format: UniversalCiteFormat,
     pub universal_latex_command: String,
     pub universal_copied_flash: Option<String>,
+    pub universal_copied_flash_seq: u64,
 
     // Document preferences state
     pub selected_style: String,
@@ -622,7 +632,7 @@ impl IntegrationDialogState {
         cx.subscribe(&search_input, |this, _input, event: &TextInputEvent, cx| {
             zn_ui_theme::hot_call(|| match event {
                 TextInputEvent::Changed(_) => cx.notify(),
-                TextInputEvent::Cancel => this.close_dialog(cx),
+                TextInputEvent::Cancel => this.handle_escape(cx),
                 TextInputEvent::Submit(_) => {
                     if this.integration_dialog.is_citation_kind() {
                         let query = this
@@ -693,7 +703,7 @@ impl IntegrationDialogState {
                         }
                         cx.notify();
                     }
-                    TextInputEvent::Cancel => this.close_dialog(cx),
+                    TextInputEvent::Cancel => this.handle_escape(cx),
                     TextInputEvent::Submit(_) => {
                         if this.integration_dialog.is_citation_kind()
                             && !this.integration_dialog.cluster.is_empty()
@@ -725,6 +735,7 @@ impl IntegrationDialogState {
             universal_format: UniversalCiteFormat::Formatted,
             universal_latex_command: "\\cite".to_owned(),
             universal_copied_flash: None,
+            universal_copied_flash_seq: 0,
             selected_style: "apa".to_owned(),
             selected_locale: "en-US".to_owned(),
             note_type: 1,
@@ -923,6 +934,13 @@ impl IntegrationDialogState {
         self.sync_active_item_inputs(cx);
     }
 
+    pub(crate) fn clear_selection_and_query(&mut self, cx: &mut Context<IntegrationDialogView>) {
+        self.cluster.clear();
+        self.active_cluster_idx = None;
+        self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
+        self.sync_active_item_inputs(cx);
+    }
+
     /// Submit the active integration dialog response to `AppState::answer_integration_dialog`.
     pub(crate) fn submit(
         &mut self,
@@ -941,30 +959,61 @@ impl IntegrationDialogState {
             }
             let items = self.to_universal_items();
             let format = self.universal_format;
+            let pinned = state.read(cx).universal_picker_pinned;
             let res = state.update(cx, |st, cx| {
                 st.format_and_copy_universal_citation(&items, format, cx)
             });
             match res {
                 Ok(output) => {
                     self.universal_copied_flash = Some(truncate_chars(&output.plain, 72));
-                    cx.notify();
-                    let state_close = state.clone();
-                    let close_id = id.clone();
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(320))
-                            .await;
-                        let _ = cx.update(|cx| {
-                            state_close.update(cx, |st, cx| {
-                                st.answer_integration_dialog(&close_id, "", None, cx);
+                    self.universal_copied_flash_seq =
+                        self.universal_copied_flash_seq.wrapping_add(1);
+                    let flash_seq = self.universal_copied_flash_seq;
+                    if pinned {
+                        self.clear_selection_and_query(cx);
+                        cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(1600))
+                                .await;
+                            let _ = cx.update(|cx| {
+                                let _ = this.update(cx, |view, cx| {
+                                    if view.integration_dialog.universal_copied_flash_seq
+                                        == flash_seq
+                                    {
+                                        view.integration_dialog.universal_copied_flash = None;
+                                        cx.notify();
+                                    }
+                                });
                             });
-                            let _ = this.update(cx, |view, cx| {
-                                view.integration_dialog.universal_copied_flash = None;
-                                cx.notify();
+                        })
+                        .detach();
+                    } else {
+                        cx.notify();
+                        let state_close = state.clone();
+                        let close_id = id.clone();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(320))
+                                .await;
+                            let _ = cx.update(|cx| {
+                                if !state_close.read(cx).universal_picker_pinned {
+                                    state_close.update(cx, |st, cx| {
+                                        st.answer_integration_dialog(&close_id, "", None, cx);
+                                    });
+                                }
+                                let _ = this.update(cx, |view, cx| {
+                                    if view.integration_dialog.universal_copied_flash_seq
+                                        == flash_seq
+                                    {
+                                        view.integration_dialog.universal_copied_flash = None;
+                                        cx.notify();
+                                    }
+                                });
                             });
-                        });
-                    })
-                    .detach();
+                        })
+                        .detach();
+                    }
                 }
                 Err(err) => {
                     state.update(cx, |st, cx| {
@@ -1048,6 +1097,7 @@ impl IntegrationDialogView {
         };
 
         let is_universal = self.integration_dialog.is_universal();
+        let universal_pinned = self.state.read(cx).universal_picker_pinned;
         let title = if is_universal {
             "Quick Cite Anywhere"
         } else if self.integration_dialog.is_note {
@@ -1075,13 +1125,155 @@ impl IntegrationDialogView {
             )
         };
 
+        let header_el: AnyElement = if is_universal {
+            let btn_hover = with_alpha(theme.primary, 0.08);
+            let close_hover = with_alpha(theme.foreground, 0.08);
+            let pin_bg = if universal_pinned {
+                theme.primary_soft
+            } else {
+                theme.card_surface_bg()
+            };
+            let pin_border = if universal_pinned {
+                theme.primary_line
+            } else {
+                theme.border
+            };
+            let pin_fg = if universal_pinned {
+                theme.primary_deep
+            } else {
+                theme.secondary_foreground
+            };
+            let pin_icon_fg = if universal_pinned {
+                theme.primary_deep
+            } else {
+                theme.muted_foreground
+            };
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .w_full()
+                .child(
+                    div()
+                        .font_family(theme.font_title.clone())
+                        .text_size(px(15. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.popover_foreground)
+                        .child(SharedString::from(title)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("cite-picker-pin-btn")
+                                .debug_selector(|| "cite-picker-pin-btn".into())
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(px(theme.radius_md))
+                                .border_1()
+                                .border_color(pin_border)
+                                .bg(pin_bg)
+                                .cursor_pointer()
+                                .when(!universal_pinned, |d| d.hover(move |s| s.bg(btn_hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.update(cx, |st, cx| {
+                                        let next = !st.universal_picker_pinned;
+                                        st.set_universal_picker_pinned(next, cx);
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(icon("pin", 13., pin_icon_fg))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5 * theme.scale))
+                                        .font_weight(if universal_pinned {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(pin_fg)
+                                        .whitespace_nowrap()
+                                        .child(if universal_pinned { "Pinned" } else { "Pin" }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("cite-picker-edge-sidebar-btn")
+                                .debug_selector(|| "cite-picker-edge-sidebar-btn".into())
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(px(theme.radius_md))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.card_surface_bg())
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(btn_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |st, cx| {
+                                        st.set_universal_picker_edge_tab_enabled(true, cx);
+                                        st.set_edge_cite_sidebar_open(true, cx);
+                                        if let Some(ActiveDialog::IntegrationDialog(pending)) =
+                                            st.open_dialog.clone()
+                                        {
+                                            st.answer_integration_dialog(
+                                                &pending.id,
+                                                &pending.secret,
+                                                None,
+                                                cx,
+                                            );
+                                        } else {
+                                            st.open_dialog = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }))
+                                .child(icon("panel-right", 13., theme.muted_foreground))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5 * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.secondary_foreground)
+                                        .whitespace_nowrap()
+                                        .child("Dock"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("cite-picker-close-btn")
+                                .debug_selector(|| "cite-picker-close-btn".into())
+                                .flex()
+                                .size(px(26.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(theme.radius_md))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(close_hover))
+                                .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx)))
+                                .child(icon("x", 13., theme.muted_foreground)),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            dialog_title(title, theme).into_any_element()
+        };
+
         let mut col = div()
             .flex()
             .flex_col()
             .gap(px(10.))
             .w_full()
             .when(self.standalone, |d| d.flex_1().min_h_0())
-            .child(dialog_title(title, theme))
+            .child(header_el)
             .child(dialog_description(&subtitle, theme));
 
         // Universal mode: compact segmented output-format pill bar (Alt+1..5 or Tab)
@@ -1158,10 +1350,10 @@ impl IntegrationDialogView {
                         .items_center()
                         .gap(px(8.))
                         .w_full()
-                        .rounded(px(8.))
+                        .rounded(px(theme.radius_md))
                         .border_1()
                         .border_color(theme.primary_line)
-                        .bg(theme.primary_tint)
+                        .bg(theme.primary_soft)
                         .px(px(10.))
                         .py(px(7.))
                         .child(icon("check", 14., theme.primary_deep))
@@ -1175,9 +1367,7 @@ impl IntegrationDialogView {
                                 .text_size(px(12. * theme.scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.primary_deep)
-                                .child(SharedString::from(format!(
-                                    "Copied to clipboard — {copied_preview}"
-                                ))),
+                                .child(SharedString::from(format!("Copied! — {copied_preview}"))),
                         ),
                 );
             }
@@ -2195,7 +2385,7 @@ fn labeled_mini_input(
         .child(input)
 }
 
-fn first_creator_short(creators: &str) -> String {
+pub(crate) fn first_creator_short(creators: &str) -> String {
     let first = creators
         .split([';', ','])
         .next()
@@ -2216,7 +2406,7 @@ fn first_creator_short(creators: &str) -> String {
     truncate_chars(first, 22)
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (idx, ch) in s.chars().enumerate() {
         if idx >= max_chars {

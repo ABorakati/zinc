@@ -115,6 +115,51 @@ impl AppState {
         }
     }
 
+    /// Pin or unpin the floating citation picker and edge citation sidebar so copying keeps it open.
+    pub fn set_universal_picker_pinned(&mut self, pinned: bool, cx: &mut Context<Self>) {
+        if self.universal_picker_pinned == pinned {
+            return;
+        }
+        self.universal_picker_pinned = pinned;
+        self.save_prefs_now();
+        cx.notify();
+    }
+
+    /// Show or hide the slim right-edge citation pull tab. Disabling also collapses the sidebar.
+    pub fn set_universal_picker_edge_tab_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let changed = self.universal_picker_edge_tab_enabled != enabled
+            || (!enabled && self.edge_cite_sidebar_open);
+        if !changed {
+            return;
+        }
+        self.universal_picker_edge_tab_enabled = enabled;
+        if !enabled {
+            self.edge_cite_sidebar_open = false;
+        }
+        self.save_prefs_now();
+        cx.notify();
+    }
+
+    /// Open or collapse the docked right-edge citation sidebar. Opening ensures the edge tab is enabled.
+    pub fn set_edge_cite_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        let need_enable = open && !self.universal_picker_edge_tab_enabled;
+        if self.edge_cite_sidebar_open == open && !need_enable {
+            return;
+        }
+        self.edge_cite_sidebar_open = open;
+        if need_enable {
+            self.universal_picker_edge_tab_enabled = true;
+            self.save_prefs_now();
+        }
+        cx.notify();
+    }
+
+    /// Toggle the docked right-edge citation sidebar open or collapsed.
+    pub fn toggle_edge_cite_sidebar(&mut self, cx: &mut Context<Self>) {
+        let next = !self.edge_cite_sidebar_open;
+        self.set_edge_cite_sidebar_open(next, cx);
+    }
+
     /// Open the floating citation picker in Universal / Anywhere mode (not tied to a word-processor
     /// TCP socket). Never lifts the main Zinc library window when hosted in a standalone window.
     pub fn open_universal_cite_picker(&mut self, cx: &mut Context<Self>) {

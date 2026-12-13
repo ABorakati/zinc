@@ -719,6 +719,7 @@ pub(crate) struct SettingsSnapshot {
     universal_picker_hotkey: String,
     universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
     universal_picker_latex_command: String,
+    universal_picker_edge_tab_enabled: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     universal_hotkey_status: String,
     cite_preview_comparison: Option<ThreeEnginePreview>,
@@ -802,6 +803,7 @@ impl SettingsSnapshot {
             universal_picker_hotkey: s.universal_picker_hotkey.clone(),
             universal_picker_default_format: s.universal_picker_default_format,
             universal_picker_latex_command: s.universal_picker_latex_command.clone(),
+            universal_picker_edge_tab_enabled: s.universal_picker_edge_tab_enabled,
             universal_hotkey_status: s.universal_hotkey_status.clone(),
             cite_preview_comparison: s.cite_preview_comparison.clone(),
             cite_preview_compare_all: s.cite_preview_compare_all,
@@ -4272,6 +4274,22 @@ impl SettingsView {
                         .into_any_element();
                     setting_row_block(meta.label, meta.description, last, ctrl, theme)
                 }
+            }
+            "cite.edge_sidebar" => {
+                let ctrl = toggle_switch(
+                    "settings-cite-edge-tab",
+                    snap.universal_picker_edge_tab_enabled,
+                    theme,
+                )
+                .debug_selector(|| "settings-cite-edge-tab".into())
+                .on_click(move |_ev, _window, cx| {
+                    state.update(cx, |s, cx| {
+                        let next = !s.universal_picker_edge_tab_enabled;
+                        s.set_universal_picker_edge_tab_enabled(next, cx);
+                    });
+                })
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "cite.universal.default_format" => {
                 let current_fmt = snap.universal_picker_default_format;

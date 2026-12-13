@@ -983,6 +983,18 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         ],
     },
     SettingMeta {
+        id: "cite.edge_sidebar",
+        section: SectionId::Cite,
+        group: Some("Universal Citation Picker"),
+        label: "Right-edge citation tab",
+        description: Some(
+            "Keep a slim always-on tab docked to the right edge of your screen to slide out a floating citation sidebar over any app.",
+        ),
+        keywords: &[
+            "edge", "sidebar", "tab", "dock", "pin", "floating", "citation", "bar", "samsung",
+        ],
+    },
+    SettingMeta {
         id: "cite.universal.default_format",
         section: SectionId::Cite,
         group: Some("Universal Citation Picker"),

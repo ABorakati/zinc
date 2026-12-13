@@ -1069,6 +1069,10 @@ pub struct PersistedPrefs {
     pub universal_picker_last_format: Option<zn_cite_runtime::UniversalCiteFormat>,
     #[serde(default = "default_universal_picker_latex_command")]
     pub universal_picker_latex_command: String,
+    #[serde(default)]
+    pub universal_picker_pinned: bool,
+    #[serde(default)]
+    pub universal_picker_edge_tab_enabled: bool,
     /// Settings > Read Aloud. Older preference files have no such field.
     #[serde(default)]
     pub read_aloud: crate::read_aloud::ReadAloudPrefs,
@@ -1154,6 +1158,8 @@ impl Default for PersistedPrefs {
             universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat::Formatted,
             universal_picker_last_format: None,
             universal_picker_latex_command: default_universal_picker_latex_command(),
+            universal_picker_pinned: false,
+            universal_picker_edge_tab_enabled: false,
             read_aloud: crate::read_aloud::ReadAloudPrefs::default(),
         }
     }

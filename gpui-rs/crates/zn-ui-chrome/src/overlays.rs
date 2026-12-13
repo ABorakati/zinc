@@ -23,9 +23,15 @@ use zn_ui_theme::{
 use crate::RemoveTagColorTarget;
 
 mod add_items_dialog;
+pub mod edge_cite_sidebar;
 pub(crate) mod integration_dialog;
 mod reference_update_dialog;
 mod trash_confirm_dialog;
+
+pub use edge_cite_sidebar::{
+    EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EDGE_CITE_SIDEBAR_W, EdgeCiteHandleView,
+    EdgeCiteSidebarView,
+};
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_install;
 #[cfg(not(target_arch = "wasm32"))]
