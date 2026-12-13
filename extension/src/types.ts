@@ -12,6 +12,9 @@ export type TransportMode = "desktop" | "native" | "browser" | "offline";
 /** User-configured transport preference. */
 export type SettingsMode = "auto" | "desktop" | "native" | "browser";
 
+/** User-configured theme preference for the Google Docs citation sidebar. */
+export type GdocsThemeMode = "auto" | "light" | "dark";
+
 export interface ExtensionSettings {
 	mode: SettingsMode;
 	desktopPort: number;
@@ -20,6 +23,8 @@ export interface ExtensionSettings {
 	autoAttachPdf: boolean;
 	showPageToast: boolean;
 	autoDownloadTranslators: boolean;
+	gdocsSidebarEnabled: boolean;
+	gdocsTheme: GdocsThemeMode;
 }
 
 export const DEFAULT_NATIVE_HOST_NAME = "org.zinc.connector_host";
@@ -42,12 +47,15 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
 	autoAttachPdf: true,
 	showPageToast: true,
 	autoDownloadTranslators: false,
+	gdocsSidebarEnabled: true,
+	gdocsTheme: "auto",
 };
 
 export const STORAGE_KEY_SETTINGS = "zincSettings";
 export const STORAGE_KEY_RECENT_SAVES = "zincRecentSaves";
 export const STORAGE_KEY_TRANSLATOR_CACHE = "zincTranslatorCache";
 export const STORAGE_KEY_GDOCS_STYLE = "zincGdocsStyle";
+export const STORAGE_KEY_GDOCS_DESKTOP_THEME = "zincGdocsDesktopTheme";
 export const MAX_RECENT_SAVES = 15;
 
 export interface CollectionSummary {
@@ -379,6 +387,44 @@ export interface GdocsCiteDocumentMessage {
 	itemKeys?: string[];
 }
 
+export interface DesktopUiThemeData {
+	available: boolean;
+	dark: boolean;
+	name?: string;
+	canvas?: string;
+	topbar?: string;
+	card?: string;
+	page?: string;
+	muted?: string;
+	ink?: string;
+	ink2?: string;
+	ink3?: string;
+	border?: string;
+	borderSoft?: string;
+	input?: string;
+	secondary?: string;
+	secondaryHover?: string;
+	secondaryInk?: string;
+	primary?: string;
+	primaryDeep?: string;
+	onPrimary?: string;
+	primarySoft?: string;
+	primaryTint?: string;
+	primaryLine?: string;
+	journal?: string;
+	ruleTop?: string;
+	errorSoft?: string;
+	errorInk?: string;
+	fontSans?: string;
+	fontTitle?: string;
+	fontMono?: string;
+	[key: string]: unknown;
+}
+
+export interface GdocsUiThemeMessage {
+	type: "zinc:gdocs:uiTheme";
+}
+
 export type ExtensionRpcRequest =
 	| GetStateMessage
 	| SaveCurrentTabMessage
@@ -397,7 +443,8 @@ export type ExtensionRpcRequest =
 	| ClearTranslatorCacheMessage
 	| GdocsCiteSearchMessage
 	| GdocsCiteStylesMessage
-	| GdocsCiteDocumentMessage;
+	| GdocsCiteDocumentMessage
+	| GdocsUiThemeMessage;
 
 export type GetStateResponse = PopupState | { ok: false; error: string };
 export type SaveCurrentTabResponse = SaveResult;
@@ -610,6 +657,12 @@ export interface ChromeApi {
 			set(items: Record<string, unknown>): Promise<void>;
 			remove(keys: string | string[]): Promise<void>;
 		};
+		onChanged?: ChromeEvent<
+			(
+				changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+				areaName: string,
+			) => void
+		>;
 	};
 	offscreen?: {
 		hasDocument?: () => Promise<boolean>;

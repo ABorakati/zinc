@@ -8,10 +8,7 @@ import {
   getStatusBadgeInfo,
   type CollectionItem,
   type ConnectionModeState,
-  type ExtensionSettings,
-  type GetSettingsResponse,
   type GetStateResponse,
-  type SettingsMode,
 } from "../popup/popup";
 import {
   formatByteSize,
@@ -20,11 +17,15 @@ import {
 import {
   DEFAULT_NATIVE_HOST_NAME,
   normalizeNativeHostName,
+  type ExtensionSettings,
+  type GdocsThemeMode,
+  type SettingsMode,
+  type SettingsResponse,
   type TranslatorCatalogStatus,
   type TranslatorStatusResponse,
 } from "../types";
 
-export type { ExtensionSettings, SettingsMode, TranslatorCatalogStatus };
+export type { ExtensionSettings, GdocsThemeMode, SettingsMode, TranslatorCatalogStatus };
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   mode: "auto",
@@ -34,6 +35,8 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   autoAttachPdf: true,
   showPageToast: true,
   autoDownloadTranslators: false,
+  gdocsSidebarEnabled: true,
+  gdocsTheme: "auto",
 };
 
 const VALID_MODES: ReadonlySet<SettingsMode> = new Set([
@@ -41,6 +44,12 @@ const VALID_MODES: ReadonlySet<SettingsMode> = new Set([
   "desktop",
   "native",
   "browser",
+]);
+
+const VALID_GDOCS_THEMES: ReadonlySet<GdocsThemeMode> = new Set([
+  "auto",
+  "light",
+  "dark",
 ]);
 
 export type SettingsValidationResult =
@@ -96,6 +105,14 @@ export function validateSettings(
     typeof input.autoDownloadTranslators === "boolean"
       ? input.autoDownloadTranslators
       : DEFAULT_SETTINGS.autoDownloadTranslators;
+  const gdocsSidebarEnabled =
+    typeof input.gdocsSidebarEnabled === "boolean"
+      ? input.gdocsSidebarEnabled
+      : DEFAULT_SETTINGS.gdocsSidebarEnabled;
+  const gdocsTheme = input.gdocsTheme ?? DEFAULT_SETTINGS.gdocsTheme;
+  if (!VALID_GDOCS_THEMES.has(gdocsTheme)) {
+    return { ok: false, error: `Invalid citation sidebar theme: ${String(gdocsTheme)}` };
+  }
 
   return {
     ok: true,
@@ -107,6 +124,8 @@ export function validateSettings(
       autoAttachPdf,
       showPageToast,
       autoDownloadTranslators,
+      gdocsSidebarEnabled,
+      gdocsTheme,
     },
   };
 }
@@ -228,6 +247,12 @@ export async function initOptions(): Promise<void> {
   const autoDownloadTranslatorsToggle = document.getElementById(
     "auto-download-translators-toggle",
   ) as HTMLInputElement | null;
+  const gdocsSidebarEnabledToggle = document.getElementById(
+    "gdocs-sidebar-enabled-toggle",
+  ) as HTMLInputElement | null;
+  const gdocsThemeSelect = document.getElementById(
+    "gdocs-theme-select",
+  ) as HTMLSelectElement | null;
   const translatorStatusSummary = document.getElementById("translator-status-summary");
   const translatorStatusMeta = document.getElementById("translator-status-meta");
   const syncTranslatorsBtn = document.getElementById(
@@ -335,6 +360,12 @@ export async function initOptions(): Promise<void> {
     if (autoDownloadTranslatorsToggle) {
       autoDownloadTranslatorsToggle.checked = settings.autoDownloadTranslators;
     }
+    if (gdocsSidebarEnabledToggle) {
+      gdocsSidebarEnabledToggle.checked = settings.gdocsSidebarEnabled;
+    }
+    if (gdocsThemeSelect) {
+      gdocsThemeSelect.value = settings.gdocsTheme;
+    }
     renderCollections(loadedCollections, settings.defaultCollectionKey);
   };
 
@@ -348,6 +379,10 @@ export async function initOptions(): Promise<void> {
       autoAttachPdf: autoAttachPdfToggle.checked,
       showPageToast: showPageToastToggle.checked,
       autoDownloadTranslators: autoDownloadTranslatorsToggle?.checked ?? false,
+      gdocsSidebarEnabled:
+        gdocsSidebarEnabledToggle?.checked ?? DEFAULT_SETTINGS.gdocsSidebarEnabled,
+      gdocsTheme:
+        (gdocsThemeSelect?.value as GdocsThemeMode) ?? DEFAULT_SETTINGS.gdocsTheme,
     };
   };
 
@@ -392,7 +427,7 @@ export async function initOptions(): Promise<void> {
     }
 
     try {
-      const res = await sendRuntimeMessage<GetSettingsResponse>({
+      const res = await sendRuntimeMessage<SettingsResponse>({
         type: "zinc:saveSettings",
         settings: validated.settings,
       });
@@ -503,7 +538,7 @@ export async function initOptions(): Promise<void> {
   // Load saved settings, translator cache status, and live connection state.
   let initialSettings = DEFAULT_SETTINGS;
   try {
-    const res = await sendRuntimeMessage<GetSettingsResponse>({ type: "zinc:getSettings" });
+    const res = await sendRuntimeMessage<SettingsResponse>({ type: "zinc:getSettings" });
     if (res?.ok && res.settings) {
       const merged = { ...DEFAULT_SETTINGS, ...res.settings };
       initialSettings = {

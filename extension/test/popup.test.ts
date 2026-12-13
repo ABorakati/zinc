@@ -275,6 +275,8 @@ describe("validateSettings", () => {
       autoAttachPdf: false,
       showPageToast: true,
       autoDownloadTranslators: true,
+      gdocsSidebarEnabled: false,
+      gdocsTheme: "dark",
     });
     expect(res).toEqual({
       ok: true,
@@ -286,6 +288,8 @@ describe("validateSettings", () => {
         autoAttachPdf: false,
         showPageToast: true,
         autoDownloadTranslators: true,
+        gdocsSidebarEnabled: false,
+        gdocsTheme: "dark",
       },
     });
 
@@ -295,6 +299,8 @@ describe("validateSettings", () => {
     });
     expect(DEFAULT_SETTINGS.nativeHostName).toBe("org.zinc.connector_host");
     expect(DEFAULT_SETTINGS.autoDownloadTranslators).toBe(false);
+    expect(DEFAULT_SETTINGS.gdocsSidebarEnabled).toBe(true);
+    expect(DEFAULT_SETTINGS.gdocsTheme).toBe("auto");
   });
 
   test("migrates legacy default nativeHostName while preserving custom host names", () => {

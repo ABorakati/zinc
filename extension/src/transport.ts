@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import {
+	BUILTIN_CITE_STYLES,
+	formatCitationDocumentLocal,
+	type LocalCiteItemRecord,
+} from "./gdocs_cite_core.ts";
 import { FramedPortClient, ProtocolError, decodeUtf8, encodeBase64 } from "./protocol.ts";
 import {
 	DEFAULT_NATIVE_HOST_NAME,
@@ -15,6 +20,7 @@ import {
 	type CiteStyleSummary,
 	type CiteStylesData,
 	type CollectionSummary,
+	type DesktopUiThemeData,
 	type ExistingItemMatch,
 	type ExistingPdfAttachment,
 	type ExtensionSettings,
@@ -599,6 +605,153 @@ export function extractFallbackItemFromHtml(
 	if (pubTime) item.date = pubTime;
 	if (description) item.abstractNote = description;
 	return item;
+}
+
+function summarizeLibraryCreators(raw: unknown): string | undefined {
+	if (typeof raw === "string" && raw.trim()) return raw.trim();
+	if (!Array.isArray(raw) || raw.length === 0) return undefined;
+	const names: string[] = [];
+	for (const entry of raw) {
+		if (typeof entry === "string" && entry.trim()) {
+			names.push(entry.trim());
+		} else if (entry && typeof entry === "object") {
+			const c = entry as Record<string, unknown>;
+			if (typeof c.lastName === "string" && c.lastName.trim()) {
+				const first = typeof c.firstName === "string" ? c.firstName.trim() : "";
+				names.push(first ? `${c.lastName.trim()}, ${first[0]}.` : c.lastName.trim());
+			} else if (typeof c.name === "string" && c.name.trim()) {
+				names.push(c.name.trim());
+			}
+		}
+	}
+	return names.length > 0 ? names.join("; ") : undefined;
+}
+
+function extractLibraryYear(obj: Record<string, unknown>): string | undefined {
+	if (typeof obj.year === "number" && Number.isFinite(obj.year) && obj.year > 0) {
+		return String(Math.trunc(obj.year));
+	}
+	if (typeof obj.year === "string" && obj.year.trim()) {
+		return obj.year.trim();
+	}
+	if (typeof obj.date === "string") {
+		const m = /\b(\d{4})\b/.exec(obj.date);
+		if (m) return m[1];
+	}
+	return undefined;
+}
+
+function normalizeLibraryItemsToCiteSearchData(
+	raw: unknown,
+	fallbackQuery: string,
+): CiteSearchData {
+	const list = Array.isArray(raw)
+		? raw
+		: raw && typeof raw === "object" && Array.isArray((raw as { items?: unknown }).items)
+			? ((raw as { items: unknown[] }).items)
+			: [];
+	const items: CiteSearchItem[] = [];
+	for (const entry of list) {
+		if (!entry || typeof entry !== "object") continue;
+		const outer = entry as Record<string, unknown>;
+		const inner =
+			outer.data && typeof outer.data === "object"
+				? { ...outer, ...(outer.data as Record<string, unknown>) }
+				: outer;
+		const key = typeof inner.key === "string" ? inner.key.trim() : "";
+		if (!key) continue;
+		const itemType = typeof inner.itemType === "string" ? inner.itemType.trim() : undefined;
+		if (itemType === "attachment" || itemType === "note" || itemType === "annotation") continue;
+		const title =
+			typeof inner.title === "string" && inner.title.trim() ? inner.title.trim() : key;
+		const creators =
+			(typeof inner.creatorsSummary === "string" && inner.creatorsSummary.trim()
+				? inner.creatorsSummary.trim()
+				: undefined) ?? summarizeLibraryCreators(inner.creators);
+		const year = extractLibraryYear(inner);
+		const publication =
+			(typeof inner.publication === "string" && inner.publication.trim()) ||
+			(typeof inner.publicationTitle === "string" && inner.publicationTitle.trim()) ||
+			(typeof inner.bookTitle === "string" && inner.bookTitle.trim()) ||
+			(typeof inner.websiteTitle === "string" && inner.websiteTitle.trim()) ||
+			undefined;
+		const fieldsObj =
+			inner.fields && typeof inner.fields === "object"
+				? (inner.fields as Record<string, unknown>)
+				: undefined;
+		const citekey =
+			(typeof inner.citekey === "string" && inner.citekey.trim()) ||
+			(typeof inner.citationKey === "string" && inner.citationKey.trim()) ||
+			(typeof fieldsObj?.citationKey === "string" && fieldsObj.citationKey.trim()) ||
+			undefined;
+
+		items.push({
+			key,
+			title,
+			...(itemType ? { itemType } : {}),
+			...(creators ? { creators } : {}),
+			...(year ? { year } : {}),
+			...(publication ? { publication } : {}),
+			...(citekey ? { citekey } : {}),
+		});
+	}
+	const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+	const total =
+		typeof obj.total === "number" && Number.isFinite(obj.total) ? obj.total : items.length;
+	return { query: fallbackQuery, total, items };
+}
+
+function normalizeDesktopUiThemeData(raw: unknown): DesktopUiThemeData | null {
+	if (!raw || typeof raw !== "object") return null;
+	const obj = raw as Record<string, unknown>;
+	const pickStr = (...keys: string[]): string | undefined => {
+		for (const k of keys) {
+			const v = obj[k];
+			if (typeof v === "string" && v.trim().length > 0) return v.trim();
+		}
+		return undefined;
+	};
+	const out: DesktopUiThemeData = {
+		available: obj.available !== false,
+		dark: obj.dark === true,
+	};
+	const tokenPairs: ReadonlyArray<readonly [keyof DesktopUiThemeData, string[]]> = [
+		["name", ["name"]],
+		["canvas", ["canvas"]],
+		["topbar", ["topbar"]],
+		["card", ["card"]],
+		["page", ["page"]],
+		["muted", ["muted"]],
+		["ink", ["ink"]],
+		["ink2", ["ink2", "ink_2", "ink-2"]],
+		["ink3", ["ink3", "ink_3", "ink-3"]],
+		["border", ["border"]],
+		["borderSoft", ["borderSoft", "border_soft", "border-soft"]],
+		["input", ["input"]],
+		["secondary", ["secondary"]],
+		["secondaryHover", ["secondaryHover", "secondary_hover", "secondary-hover"]],
+		["secondaryInk", ["secondaryInk", "secondary_ink", "secondary-ink"]],
+		["primary", ["primary"]],
+		["primaryDeep", ["primaryDeep", "primary_deep", "primary-deep"]],
+		["onPrimary", ["onPrimary", "on_primary", "on-primary"]],
+		["primarySoft", ["primarySoft", "primary_soft", "primary-soft"]],
+		["primaryTint", ["primaryTint", "primary_tint", "primary-tint"]],
+		["primaryLine", ["primaryLine", "primary_line", "primary-line"]],
+		["journal", ["journal"]],
+		["ruleTop", ["ruleTop", "rule_top", "rule-top"]],
+		["errorSoft", ["errorSoft", "error_soft", "error-soft"]],
+		["errorInk", ["errorInk", "error_ink", "error-ink"]],
+		["fontSans", ["fontSans", "font_sans", "font-sans"]],
+		["fontTitle", ["fontTitle", "font_title", "font-title", "fontDisplay", "font_display"]],
+		["fontMono", ["fontMono", "font_mono", "font-mono"]],
+	];
+	for (const [targetKey, sourceKeys] of tokenPairs) {
+		const val = pickStr(...sourceKeys);
+		if (val !== undefined) {
+			out[targetKey] = val;
+		}
+	}
+	return out;
 }
 
 function normalizeCiteSearchData(raw: unknown, fallbackQuery: string): CiteSearchData {
@@ -1332,7 +1485,73 @@ export class ZincTransport {
 		return { ok: true, openLibrary: true };
 	}
 
-	/** Search library items for citation insertion (`GET /api/cite/search`). */
+	/** Fetch active Zinc Desktop UI theme tokens (`GET /api/ui/theme`); never throws. */
+	async uiTheme(
+		settings: ExtensionSettings = DEFAULT_SETTINGS,
+	): Promise<CiteRpcResponse<DesktopUiThemeData>> {
+		try {
+			if (settings.mode === "native" || settings.mode === "browser") {
+				return {
+					ok: false,
+					mode: settings.mode,
+					error: "Desktop UI theme is only available when connected to Zinc Desktop.",
+				};
+			}
+
+			const desktop = await this.tryDesktop(settings.desktopPort);
+			if (desktop.backend) {
+				const res = await desktop.backend.callApi("GET", "/api/ui/theme");
+				if (res.status >= 200 && res.status < 300) {
+					const normalized = normalizeDesktopUiThemeData(res.data);
+					if (normalized) {
+						return { ok: true, mode: "desktop", data: normalized };
+					}
+				}
+				if (
+					(res.status === 404 || res.status === 501) &&
+					settings.mode === "auto" &&
+					settings.desktopPort !== FALLBACK_CONNECTOR_PORT
+				) {
+					const fallback = await this.callFallbackConnectorHttp("GET", "/api/ui/theme");
+					if (fallback.ok) {
+						const normalized = normalizeDesktopUiThemeData(fallback.data);
+						if (normalized) {
+							return { ok: true, mode: "desktop", data: normalized };
+						}
+					}
+				}
+				return {
+					ok: false,
+					mode: "desktop",
+					error: extractErrorMessage(res.data, `Desktop theme unavailable (HTTP ${res.status})`),
+				};
+			}
+
+			if (settings.mode === "auto" && settings.desktopPort !== FALLBACK_CONNECTOR_PORT) {
+				const fallback = await this.callFallbackConnectorHttp("GET", "/api/ui/theme");
+				if (fallback.ok) {
+					const normalized = normalizeDesktopUiThemeData(fallback.data);
+					if (normalized) {
+						return { ok: true, mode: "desktop", data: normalized };
+					}
+				}
+			}
+
+			return {
+				ok: false,
+				mode: "offline",
+				error: desktop.error || "Zinc Desktop is offline.",
+			};
+		} catch (err) {
+			return {
+				ok: false,
+				mode: "offline",
+				error: err instanceof Error ? err.message : String(err),
+			};
+		}
+	}
+
+	/** Search library items for citation insertion (`GET /api/cite/search`, with `/api/items` fallback on native/browser). */
 	async citeSearch(
 		settingsOrQuery: ExtensionSettings | string,
 		queryOrLimit?: string | number,
@@ -1356,28 +1575,68 @@ export class ZincTransport {
 		params.set("limit", String(limit));
 
 		const res = await this.callCiteApi(settings, "GET", `/api/cite/search?${params.toString()}`);
-		if (!res.ok) return res;
-		return {
-			ok: true,
-			mode: res.mode,
-			data: normalizeCiteSearchData(res.data, query),
-		};
+		if (res.kind === "ok") {
+			return {
+				ok: true,
+				mode: res.mode,
+				data: normalizeCiteSearchData(res.data, query),
+			};
+		}
+		if (res.kind === "local_fallback") {
+			const backend = res.backend;
+			try {
+				const itemsRes = await backend.callApi("GET", `/api/items?${params.toString()}`);
+				if (itemsRes.status >= 200 && itemsRes.status < 300) {
+					return {
+						ok: true,
+						mode: backend.mode,
+						data: normalizeLibraryItemsToCiteSearchData(itemsRes.data, query),
+					};
+				}
+				return {
+					ok: false,
+					mode: backend.mode,
+					error: extractErrorMessage(
+						itemsRes.data,
+						`Library search failed (HTTP ${itemsRes.status})`,
+					),
+				};
+			} catch (err) {
+				return {
+					ok: false,
+					mode: backend.mode,
+					error: err instanceof Error ? err.message : String(err),
+				};
+			}
+		}
+		return res.response;
 	}
 
-	/** List installed/bundled CSL citation styles (`GET /api/cite/styles`). */
+	/** List installed/bundled CSL citation styles (`GET /api/cite/styles`, with built-in catalog on native/browser). */
 	async citeStyles(
 		settings: ExtensionSettings = DEFAULT_SETTINGS,
 	): Promise<CiteRpcResponse<CiteStylesData>> {
 		const res = await this.callCiteApi(settings, "GET", "/api/cite/styles");
-		if (!res.ok) return res;
-		return {
-			ok: true,
-			mode: res.mode,
-			data: normalizeCiteStylesData(res.data),
-		};
+		if (res.kind === "ok") {
+			return {
+				ok: true,
+				mode: res.mode,
+				data: normalizeCiteStylesData(res.data),
+			};
+		}
+		if (res.kind === "local_fallback") {
+			return {
+				ok: true,
+				mode: res.backend.mode,
+				data: {
+					styles: BUILTIN_CITE_STYLES.map((s) => ({ ...s })),
+				},
+			};
+		}
+		return res.response;
 	}
 
-	/** Format citation clusters + bibliography for a document (`POST /api/cite/document`). */
+	/** Format citation clusters + bibliography for a document (`POST /api/cite/document`, with local formatter on native/browser). */
 	async citeDocument(
 		settingsOrPayload: ExtensionSettings | CiteDocumentPayload,
 		payloadArg?: CiteDocumentPayload,
@@ -1396,12 +1655,100 @@ export class ZincTransport {
 
 		const wireBody = normalizeCiteDocumentRequest(payload);
 		const res = await this.callCiteApi(settings, "POST", "/api/cite/document", wireBody);
-		if (!res.ok) return res;
-		return {
-			ok: true,
-			mode: res.mode,
-			data: normalizeCiteDocumentData(res.data, wireBody.style),
-		};
+		if (res.kind === "ok") {
+			return {
+				ok: true,
+				mode: res.mode,
+				data: normalizeCiteDocumentData(res.data, wireBody.style),
+			};
+		}
+		if (res.kind === "local_fallback") {
+			const backend = res.backend;
+			try {
+				const itemsByKey = new Map<string, LocalCiteItemRecord>();
+				const missingKeys: string[] = [];
+
+				await Promise.all(
+					wireBody.itemKeys.map(async (key) => {
+						try {
+							const itemRes = await backend.callApi(
+								"GET",
+								`/api/items/${encodeURIComponent(key)}`,
+							);
+							if (
+								itemRes.status >= 200 &&
+								itemRes.status < 300 &&
+								itemRes.data &&
+								typeof itemRes.data === "object"
+							) {
+								itemsByKey.set(key, itemRes.data as LocalCiteItemRecord);
+								return;
+							}
+						} catch {
+							// fall through to list fallback below
+						}
+						missingKeys.push(key);
+					}),
+				);
+
+				if (missingKeys.length > 0) {
+					try {
+						const listRes = await backend.callApi("GET", "/api/items?limit=200");
+						if (listRes.status >= 200 && listRes.status < 300) {
+							const list = Array.isArray(listRes.data)
+								? listRes.data
+								: listRes.data &&
+									  typeof listRes.data === "object" &&
+									  Array.isArray((listRes.data as { items?: unknown }).items)
+									? ((listRes.data as { items: unknown[] }).items)
+									: [];
+							for (const entry of list) {
+								if (!entry || typeof entry !== "object") continue;
+								const rec = entry as LocalCiteItemRecord;
+								const inner =
+									rec.data && typeof rec.data === "object"
+										? (rec.data as Record<string, unknown>)
+										: (rec as Record<string, unknown>);
+								const k = typeof inner.key === "string" ? inner.key.trim() : "";
+								if (k && !itemsByKey.has(k)) {
+									itemsByKey.set(k, rec);
+								}
+								const ck =
+									(typeof inner.citekey === "string" && inner.citekey.trim()) ||
+									(typeof inner.citationKey === "string" && inner.citationKey.trim()) ||
+									"";
+								if (ck && !itemsByKey.has(ck)) {
+									itemsByKey.set(ck, rec);
+								}
+							}
+						}
+					} catch {
+						// proceed with items we already resolved
+					}
+				}
+
+				const formatted = formatCitationDocumentLocal(itemsByKey, {
+					style: wireBody.style,
+					locale: wireBody.locale,
+					format: wireBody.format,
+					wantBibliography: wireBody.wantBibliography,
+					clusters: wireBody.clusters as Array<{ id?: string; items: GdocsCiteItem[] }>,
+					itemKeys: wireBody.itemKeys,
+				});
+				return {
+					ok: true,
+					mode: backend.mode,
+					data: formatted,
+				};
+			} catch (err) {
+				return {
+					ok: false,
+					mode: backend.mode,
+					error: err instanceof Error ? err.message : String(err),
+				};
+			}
+		}
+		return res.response;
 	}
 
 	private async callCiteApi(
@@ -1410,7 +1757,11 @@ export class ZincTransport {
 		path: string,
 		body?: unknown,
 		_retried = false,
-	): Promise<CiteRpcResponse<unknown>> {
+	): Promise<
+		| { kind: "ok"; mode: TransportMode; data: unknown }
+		| { kind: "local_fallback"; backend: ActiveBackend }
+		| { kind: "error"; response: { ok: false; error: string; mode?: TransportMode } }
+	> {
 		const hadDesktopCache = Boolean(this.desktopProbeCache?.ok);
 		const resolved = await this.resolveBackend(settings);
 
@@ -1419,22 +1770,24 @@ export class ZincTransport {
 			try {
 				const res = await backend.callApi(method, path, body);
 				if (res.status >= 200 && res.status < 300) {
-					return { ok: true, mode: backend.mode, data: res.data };
+					return { kind: "ok", mode: backend.mode, data: res.data };
 				}
-				// If a non-desktop backend (e.g. browser WASM) lacks `/api/cite/*`, fall back to
-				// Zinc Desktop's Zotero-compatible port 23119 when running in auto mode.
+				// When the active backend is Native Host (`zinc-host`) or Browser Library (`zn-core-wasm`)
+				// and does not mount `/api/cite/*` (404/501), fall back to `/api/items` + local formatting
+				// on THAT SAME backend so all 3 backends work seamlessly.
 				if (
 					(res.status === 404 || res.status === 501) &&
-					backend.mode !== "desktop" &&
-					settings.mode === "auto"
+					(backend.mode === "native" || backend.mode === "browser")
 				) {
-					const fallback = await this.callFallbackConnectorHttp(method, path, body);
-					if (fallback.ok) return fallback;
+					return { kind: "local_fallback", backend };
 				}
 				return {
-					ok: false,
-					mode: backend.mode,
-					error: extractErrorMessage(res.data, `Citation request failed (HTTP ${res.status})`),
+					kind: "error",
+					response: {
+						ok: false,
+						mode: backend.mode,
+						error: extractErrorMessage(res.data, `Citation request failed (HTTP ${res.status})`),
+					},
 				};
 			} catch (err) {
 				if (
@@ -1447,9 +1800,12 @@ export class ZincTransport {
 					return this.callCiteApi(settings, method, path, body, true);
 				}
 				return {
-					ok: false,
-					mode: backend.mode,
-					error: err instanceof Error ? err.message : String(err),
+					kind: "error",
+					response: {
+						ok: false,
+						mode: backend.mode,
+						error: err instanceof Error ? err.message : String(err),
+					},
 				};
 			}
 		}
@@ -1458,15 +1814,20 @@ export class ZincTransport {
 		// local connector port (127.0.0.1:23119) before reporting offline.
 		if (settings.mode === "auto" && settings.desktopPort !== FALLBACK_CONNECTOR_PORT) {
 			const fallback = await this.callFallbackConnectorHttp(method, path, body);
-			if (fallback.ok) return fallback;
+			if (fallback.ok) {
+				return { kind: "ok", mode: fallback.mode ?? "desktop", data: fallback.data };
+			}
 		}
 
 		return {
-			ok: false,
-			mode: "offline",
-			error:
-				resolved.error ||
-				"Zinc Desktop is offline. Open Zinc Desktop to insert or refresh citations.",
+			kind: "error",
+			response: {
+				ok: false,
+				mode: "offline",
+				error:
+					resolved.error ||
+					"Zinc is offline. Open Zinc Desktop, start the Background Host, or enable the Browser Library.",
+			},
 		};
 	}
 

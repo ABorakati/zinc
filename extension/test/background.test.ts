@@ -339,6 +339,8 @@ describe("background.ts — offscreen lifecycle, settings sanitization, and rece
 			autoAttachPdf: "yes",
 			showPageToast: false,
 			autoDownloadTranslators: "always",
+			gdocsSidebarEnabled: "no",
+			gdocsTheme: "neon",
 		};
 		expect(await loadSettings()).toEqual({
 			mode: DEFAULT_SETTINGS.mode,
@@ -348,6 +350,8 @@ describe("background.ts — offscreen lifecycle, settings sanitization, and rece
 			autoAttachPdf: DEFAULT_SETTINGS.autoAttachPdf,
 			showPageToast: false,
 			autoDownloadTranslators: false,
+			gdocsSidebarEnabled: DEFAULT_SETTINGS.gdocsSidebarEnabled,
+			gdocsTheme: DEFAULT_SETTINGS.gdocsTheme,
 		});
 
 		const updated = await saveSettings({

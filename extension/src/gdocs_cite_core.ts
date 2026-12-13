@@ -491,3 +491,770 @@ export function htmlToPlainText(html: string): string {
 		.replace(/\n{3,}/g, "\n\n")
 		.trim();
 }
+
+// ---------------------------------------------------------------------------
+// Built-in Local Citation Formatter (Native Host & Browser WASM fallback)
+// ---------------------------------------------------------------------------
+
+export interface BuiltinCiteStyle {
+	id: string;
+	title: string;
+	category: "author-date" | "numeric";
+}
+
+export const BUILTIN_CITE_STYLES: readonly BuiltinCiteStyle[] = [
+	{ id: "apa", title: "APA 7th edition", category: "author-date" },
+	{ id: "vancouver", title: "Vancouver", category: "numeric" },
+	{ id: "ieee", title: "IEEE", category: "numeric" },
+	{ id: "chicago-author-date", title: "Chicago (Author-Date)", category: "author-date" },
+	{ id: "harvard-cite-them-right", title: "Harvard", category: "author-date" },
+	{ id: "nature", title: "Nature", category: "numeric" },
+	{ id: "modern-language-association", title: "MLA 9th edition", category: "author-date" },
+];
+
+export interface LocalCiteCreatorInput {
+	creatorType?: string;
+	firstName?: string;
+	lastName?: string;
+	name?: string;
+}
+
+export interface LocalCiteItemRecord {
+	key?: string;
+	itemType?: string;
+	title?: string;
+	creators?: Array<LocalCiteCreatorInput | string> | string;
+	creatorsSummary?: string;
+	date?: string;
+	year?: string | number | null;
+	publicationTitle?: string;
+	publication?: string;
+	bookTitle?: string;
+	websiteTitle?: string;
+	proceedingsTitle?: string;
+	volume?: string | number;
+	issue?: string | number;
+	pages?: string;
+	DOI?: string;
+	doi?: string;
+	publisher?: string;
+	place?: string;
+	url?: string;
+	citekey?: string;
+	data?: Record<string, unknown>;
+	[key: string]: unknown;
+}
+
+export interface LocalCiteClusterInput {
+	id?: string;
+	items: Array<GdocsCiteItem & { "suppress-author"?: boolean; "author-only"?: boolean }>;
+	noteIndex?: number;
+	unsorted?: boolean;
+}
+
+export interface LocalCiteDocumentInput {
+	style: string;
+	locale?: string;
+	format?: "html" | "text";
+	wantBibliography?: boolean;
+	citations?: Array<LocalCiteClusterInput | GdocsCiteItem[]>;
+	clusters?: Array<LocalCiteClusterInput | GdocsCiteItem[]>;
+	itemKeys?: string[];
+}
+
+export interface LocalCiteDocumentResult {
+	citations: string[];
+	bibliography: string;
+	style: string;
+	engine: string;
+	citationCount: number;
+}
+
+type LocalStyleKind = "apa" | "vancouver" | "ieee" | "chicago" | "harvard" | "nature" | "mla";
+
+interface ParsedCreator {
+	family: string;
+	given: string;
+	literal?: string;
+}
+
+interface NormalizedCiteMeta {
+	key: string;
+	itemType: string;
+	title: string;
+	creators: ParsedCreator[];
+	year: string;
+	publication: string;
+	volume: string;
+	issue: string;
+	pages: string;
+	doi: string;
+	publisher: string;
+	url: string;
+}
+
+function escapeHtmlText(value: string): string {
+	return value
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/"/g, "&quot;");
+}
+
+function resolveStyleKind(rawStyle: string): LocalStyleKind {
+	const s = (rawStyle || "apa").trim().toLowerCase();
+	if (s === "vancouver" || s.includes("vancouver")) return "vancouver";
+	if (s === "ieee" || s.includes("ieee")) return "ieee";
+	if (s === "nature" || s.includes("nature")) return "nature";
+	if (s.includes("chicago")) return "chicago";
+	if (s.includes("harvard")) return "harvard";
+	if (s === "mla" || s.includes("modern-language-association") || s.includes("mla")) return "mla";
+	return "apa";
+}
+
+function isNumericStyleKind(kind: LocalStyleKind): boolean {
+	return kind === "vancouver" || kind === "ieee" || kind === "nature";
+}
+
+function parseSingleCreatorString(raw: string): ParsedCreator | null {
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+	if (trimmed.includes(",")) {
+		const [last, ...rest] = trimmed.split(",");
+		const family = (last ?? "").trim();
+		const given = rest.join(",").trim();
+		if (family) return { family, given };
+	}
+	const parts = trimmed.split(/\s+/).filter(Boolean);
+	if (parts.length >= 2) {
+		const family = parts.pop()!;
+		return { family, given: parts.join(" ") };
+	}
+	return { family: trimmed, given: "", literal: trimmed };
+}
+
+function parseCreatorsFromRecord(data: Record<string, unknown>): ParsedCreator[] {
+	const rawCreators = data.creators;
+	if (Array.isArray(rawCreators) && rawCreators.length > 0) {
+		const objs: LocalCiteCreatorInput[] = [];
+		const strings: string[] = [];
+		for (const entry of rawCreators) {
+			if (typeof entry === "string") {
+				if (entry.trim()) strings.push(entry.trim());
+			} else if (entry && typeof entry === "object") {
+				objs.push(entry as LocalCiteCreatorInput);
+			}
+		}
+		if (objs.length > 0) {
+			const authors = objs.filter((c) => !c.creatorType || c.creatorType === "author");
+			const editors = objs.filter((c) => c.creatorType === "editor");
+			const chosen = authors.length > 0 ? authors : editors.length > 0 ? editors : objs;
+			const parsed: ParsedCreator[] = [];
+			for (const c of chosen) {
+				if (typeof c.lastName === "string" && c.lastName.trim()) {
+					parsed.push({
+						family: c.lastName.trim(),
+						given: typeof c.firstName === "string" ? c.firstName.trim() : "",
+					});
+				} else if (typeof c.name === "string" && c.name.trim()) {
+					const single = parseSingleCreatorString(c.name);
+					if (single) parsed.push(single);
+				}
+			}
+			if (parsed.length > 0) return parsed;
+		}
+		if (strings.length > 0) {
+			return strings
+				.map(parseSingleCreatorString)
+				.filter((c): c is ParsedCreator => c !== null);
+		}
+	}
+
+	const summary =
+		typeof rawCreators === "string" && rawCreators.trim()
+			? rawCreators.trim()
+			: typeof data.creatorsSummary === "string" && data.creatorsSummary.trim()
+				? data.creatorsSummary.trim()
+				: "";
+	if (!summary) return [];
+
+	const cleaned = summary.replace(/\s+et\s+al\.?$/i, "").trim();
+	const parts = cleaned.includes(";")
+		? cleaned.split(";")
+		: cleaned.split(/\s+(?:and|&)\s+/i);
+	return parts.map(parseSingleCreatorString).filter((c): c is ParsedCreator => c !== null);
+}
+
+function extractYearString(data: Record<string, unknown>): string {
+	const rawYear = data.year;
+	if (typeof rawYear === "number" && Number.isFinite(rawYear) && rawYear > 0) {
+		return String(Math.trunc(rawYear));
+	}
+	if (typeof rawYear === "string") {
+		const m = /\b(\d{4})\b/.exec(rawYear.trim());
+		if (m) return m[1]!;
+	}
+	if (typeof data.date === "string") {
+		const m = /\b(\d{4})\b/.exec(data.date);
+		if (m) return m[1]!;
+	}
+	return "";
+}
+
+function strField(data: Record<string, unknown>, ...keys: string[]): string {
+	for (const k of keys) {
+		const v = data[k];
+		if (typeof v === "string" && v.trim()) return v.trim();
+		if (typeof v === "number" && Number.isFinite(v)) return String(v);
+	}
+	return "";
+}
+
+function normalizeLocalItem(key: string, record?: LocalCiteItemRecord): NormalizedCiteMeta {
+	const root = record && typeof record === "object" ? record : {};
+	const inner =
+		root.data && typeof root.data === "object"
+			? { ...root, ...(root.data as Record<string, unknown>) }
+			: (root as Record<string, unknown>);
+	const resolvedKey = strField(inner, "key") || key;
+	return {
+		key: resolvedKey,
+		itemType: strField(inner, "itemType") || "document",
+		title: strField(inner, "title") || resolvedKey,
+		creators: parseCreatorsFromRecord(inner),
+		year: extractYearString(inner),
+		publication: strField(
+			inner,
+			"publicationTitle",
+			"publication",
+			"bookTitle",
+			"proceedingsTitle",
+			"websiteTitle",
+		),
+		volume: strField(inner, "volume"),
+		issue: strField(inner, "issue"),
+		pages: strField(inner, "pages"),
+		doi: strField(inner, "DOI", "doi").replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, ""),
+		publisher: strField(inner, "publisher"),
+		url: strField(inner, "url"),
+	};
+}
+
+function givenToInitials(given: string, dotted: boolean, spaced: boolean): string {
+	const tokens = given
+		.replace(/\./g, " ")
+		.split(/[\s-]+/)
+		.filter(Boolean);
+	if (tokens.length === 0) return "";
+	const chars = tokens.map((t) => `${t[0]!.toUpperCase()}${dotted ? "." : ""}`);
+	return chars.join(spaced ? " " : "");
+}
+
+function formatInlineAuthors(
+	meta: NormalizedCiteMeta,
+	kind: LocalStyleKind,
+	isHtml: boolean,
+): string {
+	const esc = (s: string) => (isHtml ? escapeHtmlText(s) : s);
+	if (meta.creators.length === 0) {
+		const shortTitle = meta.title.length > 32 ? `${meta.title.slice(0, 31).trimEnd()}…` : meta.title;
+		return esc(shortTitle);
+	}
+	const c0 = meta.creators[0]!;
+	if (meta.creators.length === 1) {
+		return esc(c0.family);
+	}
+	if (meta.creators.length === 2) {
+		const c1 = meta.creators[1]!;
+		const conj = kind === "apa" ? (isHtml ? " &amp; " : " & ") : " and ";
+		return `${esc(c0.family)}${conj}${esc(c1.family)}`;
+	}
+	const etAl = kind === "harvard" && isHtml ? "<i>et al.</i>" : "et al.";
+	return `${esc(c0.family)} ${etAl}`;
+}
+
+function formatLocatorText(locator: string, label: string | undefined, kind: LocalStyleKind): string {
+	const loc = locator.trim();
+	if (!loc) return "";
+	const normalizedLabel = (label ?? "page").trim().toLowerCase() || "page";
+	if (normalizedLabel === "page") {
+		if (kind === "chicago" || kind === "mla") return loc;
+		const isRange = /[-–—,]/.test(loc);
+		return `${isRange ? "pp." : "p."} ${loc}`;
+	}
+	const abbrMap: Record<string, string> = {
+		chapter: "ch.",
+		section: "sec.",
+		figure: "fig.",
+		table: "table",
+		paragraph: "para.",
+		line: "l.",
+		volume: "vol.",
+		note: "n.",
+	};
+	const prefix = abbrMap[normalizedLabel] ?? normalizedLabel;
+	return `${prefix} ${loc}`;
+}
+
+function applyAffixes(body: string, prefix: string | undefined, suffix: string | undefined, isHtml: boolean): string {
+	const esc = (s: string) => (isHtml ? escapeHtmlText(s) : s);
+	let out = body;
+	if (prefix && prefix.length > 0) {
+		const p = esc(prefix);
+		const needsSpace = !/\s$/.test(prefix) && out.length > 0;
+		out = `${p}${needsSpace ? " " : ""}${out}`;
+	}
+	if (suffix && suffix.length > 0) {
+		const s = esc(suffix);
+		const needsSpace = !/^[\s,.;:!?)]/.test(suffix) && out.length > 0;
+		out = `${out}${needsSpace ? " " : ""}${s}`;
+	}
+	return out;
+}
+
+function compressNumericRanges(nums: number[], rangeSep: string, listSep: string): string {
+	if (nums.length === 0) return "";
+	const uniqueSorted = [...nums];
+	const segments: string[] = [];
+	let i = 0;
+	while (i < uniqueSorted.length) {
+		const start = uniqueSorted[i]!;
+		let end = start;
+		while (i + 1 < uniqueSorted.length && uniqueSorted[i + 1] === end + 1) {
+			end = uniqueSorted[++i]!;
+		}
+		if (end - start >= 2) {
+			segments.push(`${start}${rangeSep}${end}`);
+		} else if (end - start === 1) {
+			segments.push(String(start), String(end));
+		} else {
+			segments.push(String(start));
+		}
+		i++;
+	}
+	return segments.join(listSep);
+}
+
+function formatBibAuthorsApa(creators: ParsedCreator[], isHtml: boolean): string {
+	const esc = (s: string) => (isHtml ? escapeHtmlText(s) : s);
+	if (creators.length === 0) return "";
+	const formatted = creators.map((c) => {
+		if (c.literal && !c.given) return esc(c.literal);
+		const init = givenToInitials(c.given, true, true);
+		return init ? `${esc(c.family)}, ${esc(init)}` : esc(c.family);
+	});
+	if (formatted.length === 1) return formatted[0]!;
+	const amp = isHtml ? "&amp;" : "&";
+	if (formatted.length <= 20) {
+		return `${formatted.slice(0, -1).join(", ")}, ${amp} ${formatted[formatted.length - 1]}`;
+	}
+	return `${formatted.slice(0, 19).join(", ")}, … ${formatted[formatted.length - 1]}`;
+}
+
+function formatBibAuthorsVancouver(creators: ParsedCreator[], isHtml: boolean): string {
+	const esc = (s: string) => (isHtml ? escapeHtmlText(s) : s);
+	if (creators.length === 0) return "";
+	const list = creators.slice(0, 6).map((c) => {
+		if (c.literal && !c.given) return esc(c.literal);
+		const init = givenToInitials(c.given, false, false);
+		return init ? `${esc(c.family)} ${esc(init)}` : esc(c.family);
+	});
+	if (creators.length > 6) list.push("et al.");
+	return list.join(", ");
+}
+
+function formatBibAuthorsIeee(creators: ParsedCreator[], isHtml: boolean): string {
+	const esc = (s: string) => (isHtml ? escapeHtmlText(s) : s);
+	if (creators.length === 0) return "";
+	const list = creators.map((c) => {
+		if (c.literal && !c.given) return esc(c.literal);
+		const init = givenToInitials(c.given, true, true);
+		return init ? `${esc(init)} ${esc(c.family)}` : esc(c.family);
+	});
+	if (list.length === 1) return list[0]!;
+	if (list.length === 2) return `${list[0]} and ${list[1]}`;
+	return `${list.slice(0, -1).join(", ")}, and ${list[list.length - 1]}`;
+}
+
+function formatBibAuthorsFull(creators: ParsedCreator[], isHtml: boolean): string {
+	const esc = (s: string) => (isHtml ? escapeHtmlText(s) : s);
+	if (creators.length === 0) return "";
+	const first = creators[0]!;
+	const firstStr =
+		first.literal && !first.given
+			? esc(first.literal)
+			: first.given
+				? `${esc(first.family)}, ${esc(first.given)}`
+				: esc(first.family);
+	if (creators.length === 1) return firstStr;
+	const rest = creators.slice(1).map((c) => {
+		if (c.literal && !c.given) return esc(c.literal);
+		return c.given ? `${esc(c.given)} ${esc(c.family)}` : esc(c.family);
+	});
+	if (rest.length === 1) return `${firstStr}, and ${rest[0]}`;
+	return `${firstStr}, ${rest.slice(0, -1).join(", ")}, and ${rest[rest.length - 1]}`;
+}
+
+function formatBibEntry(
+	meta: NormalizedCiteMeta,
+	displayYear: string,
+	num: number,
+	kind: LocalStyleKind,
+	isHtml: boolean,
+): string {
+	const esc = (s: string) => (isHtml ? escapeHtmlText(s) : s);
+	const ital = (s: string) => (isHtml ? `<i>${esc(s)}</i>` : s);
+	const bold = (s: string) => (isHtml ? `<b>${esc(s)}</b>` : s);
+	const title = esc(meta.title);
+	const pub = meta.publication;
+	const year = esc(displayYear || "n.d.");
+	const pages = esc(meta.pages);
+	const vol = esc(meta.volume);
+	const issue = esc(meta.issue);
+	const doiUrl = meta.doi ? `https://doi.org/${esc(meta.doi)}` : "";
+
+	if (kind === "vancouver") {
+		const authors = formatBibAuthorsVancouver(meta.creators, isHtml);
+		const parts: string[] = [];
+		if (authors) parts.push(`${authors}.`);
+		parts.push(`${title}.`);
+		if (pub) parts.push(`${esc(pub)}.`);
+		const dateLoc = [
+			displayYear ? `${esc(displayYear)}` : "",
+			vol ? `;${vol}${issue ? `(${issue})` : ""}` : "",
+			pages ? `:${pages}` : "",
+		].join("");
+		if (dateLoc) parts.push(`${dateLoc}.`);
+		if (doiUrl) parts.push(`doi:${esc(meta.doi)}`);
+		return `${num}. ${parts.join(" ")}`;
+	}
+
+	if (kind === "ieee") {
+		const authors = formatBibAuthorsIeee(meta.creators, isHtml);
+		const parts: string[] = [];
+		if (authors) parts.push(`${authors},`);
+		parts.push(`"${title},"`);
+		if (pub) parts.push(`${ital(pub)},`);
+		if (vol) parts.push(`vol. ${vol},`);
+		if (issue) parts.push(`no. ${issue},`);
+		if (pages) parts.push(`pp. ${pages},`);
+		if (displayYear) parts.push(`${esc(displayYear)}.`);
+		else if (parts.length > 0) parts[parts.length - 1] = `${parts[parts.length - 1]!.replace(/,$/, "")}.`;
+		return `[${num}] ${parts.join(" ")}`;
+	}
+
+	if (kind === "nature") {
+		const authors = formatBibAuthorsApa(meta.creators, isHtml);
+		const parts: string[] = [];
+		if (authors) parts.push(authors);
+		parts.push(`${title}.`);
+		if (pub) {
+			const volPart = vol ? ` ${bold(vol)}` : "";
+			const pagesPart = pages ? `, ${pages}` : "";
+			const yrPart = displayYear ? ` (${esc(displayYear)})` : "";
+			parts.push(`${ital(pub)}${volPart}${pagesPart}${yrPart}.`);
+		} else if (displayYear) {
+			parts.push(`(${esc(displayYear)}).`);
+		}
+		return `${num}. ${parts.join(" ")}`;
+	}
+
+	if (kind === "chicago") {
+		const authors = formatBibAuthorsFull(meta.creators, isHtml);
+		const parts: string[] = [];
+		if (authors) parts.push(`${authors}.`);
+		parts.push(`${year}.`);
+		parts.push(`"${title}."`);
+		if (pub) {
+			const loc = [
+				vol ? ` ${vol}` : "",
+				issue ? ` (${issue})` : "",
+				pages ? `: ${pages}` : "",
+			].join("");
+			parts.push(`${ital(pub)}${loc}.`);
+		}
+		if (doiUrl) parts.push(doiUrl);
+		return parts.join(" ");
+	}
+
+	if (kind === "harvard") {
+		const authors = formatBibAuthorsApa(meta.creators, isHtml).replace(
+			isHtml ? ", &amp; " : ", & ",
+			" and ",
+		);
+		const parts: string[] = [];
+		if (authors) parts.push(authors);
+		parts.push(`(${year})`);
+		parts.push(`'${title}',`);
+		if (pub) {
+			const loc = [
+				vol ? `, ${vol}${issue ? `(${issue})` : ""}` : "",
+				pages ? `, pp. ${pages}` : "",
+			].join("");
+			parts.push(`${ital(pub)}${loc}.`);
+		}
+		if (doiUrl) parts.push(`Available at: ${doiUrl}.`);
+		return parts.join(" ");
+	}
+
+	if (kind === "mla") {
+		const authors = formatBibAuthorsFull(meta.creators, isHtml);
+		const parts: string[] = [];
+		if (authors) parts.push(`${authors}.`);
+		parts.push(`"${title}."`);
+		const tail: string[] = [];
+		if (pub) tail.push(ital(pub));
+		if (vol) tail.push(`vol. ${vol}`);
+		if (issue) tail.push(`no. ${issue}`);
+		if (displayYear) tail.push(esc(displayYear));
+		if (pages) tail.push(`pp. ${pages}`);
+		if (tail.length > 0) parts.push(`${tail.join(", ")}.`);
+		return parts.join(" ");
+	}
+
+	// Default: APA 7th edition
+	const authors = formatBibAuthorsApa(meta.creators, isHtml);
+	const parts: string[] = [];
+	if (authors) parts.push(authors);
+	parts.push(`(${year}).`);
+	parts.push(`${title}.`);
+	if (pub) {
+		const volIssue = vol ? `, ${ital(vol)}${issue ? `(${issue})` : ""}` : "";
+		const pagesPart = pages ? `, ${pages}` : "";
+		parts.push(`${ital(pub)}${volIssue}${pagesPart}.`);
+	}
+	if (doiUrl) parts.push(doiUrl);
+	return parts.join(" ");
+}
+
+/**
+ * Deterministic pure-TypeScript local citation & bibliography formatter used when
+ * the active backend is the Background Native Host (`zinc-host`) or Web-Only Browser
+ * Library (`zn-core-wasm`) and does not mount `/api/cite/document`.
+ *
+ * Supports APA 7th, Vancouver, IEEE, Chicago (Author-Date), Harvard, Nature, and MLA 9th,
+ * with numeric renumbering in document order, author-date disambiguation (`2020a`/`2020b`),
+ * locators, prefix/suffix, suppressAuthor, authorOnly, and formatted bibliography output.
+ */
+export function formatCitationDocumentLocal(
+	itemsByKey: Map<string, LocalCiteItemRecord> | Record<string, LocalCiteItemRecord>,
+	payload: LocalCiteDocumentInput,
+): LocalCiteDocumentResult {
+	const style = (payload.style || "apa").trim() || "apa";
+	const kind = resolveStyleKind(style);
+	const isHtml = payload.format !== "text";
+	const wantBibliography = payload.wantBibliography !== false;
+	const rawClusters = payload.clusters ?? payload.citations ?? [];
+
+	const lookupItem = (key: string): LocalCiteItemRecord | undefined => {
+		if (itemsByKey instanceof Map) return itemsByKey.get(key);
+		return itemsByKey[key];
+	};
+
+	interface NormalizedItemRef {
+		key: string;
+		locator?: string;
+		label?: string;
+		prefix?: string;
+		suffix?: string;
+		suppressAuthor: boolean;
+		authorOnly: boolean;
+	}
+
+	const clusters: NormalizedItemRef[][] = rawClusters.map((raw) => {
+		const rawItems = Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : [];
+		const out: NormalizedItemRef[] = [];
+		for (const entry of rawItems) {
+			const e = entry as GdocsCiteItem & {
+				"suppress-author"?: boolean;
+				"author-only"?: boolean;
+			};
+			const key = String(e?.key ?? e?.id ?? "").trim();
+			if (!key) continue;
+			out.push({
+				key,
+				locator: typeof e.locator === "string" && e.locator.trim() ? e.locator.trim() : undefined,
+				label: typeof e.label === "string" && e.label.trim() ? e.label.trim() : undefined,
+				prefix: typeof e.prefix === "string" && e.prefix.length > 0 ? e.prefix : undefined,
+				suffix: typeof e.suffix === "string" && e.suffix.length > 0 ? e.suffix : undefined,
+				suppressAuthor: e.suppressAuthor === true || e["suppress-author"] === true,
+				authorOnly: e.authorOnly === true || e["author-only"] === true,
+			});
+		}
+		return out;
+	});
+
+	// Collect unique items in first-appearance order.
+	const appearanceOrder: string[] = [];
+	const numberByKey = new Map<string, number>();
+	const metaByKey = new Map<string, NormalizedCiteMeta>();
+
+	const registerKey = (key: string) => {
+		if (!metaByKey.has(key)) {
+			metaByKey.set(key, normalizeLocalItem(key, lookupItem(key)));
+		}
+		if (!numberByKey.has(key)) {
+			appearanceOrder.push(key);
+			numberByKey.set(key, appearanceOrder.length);
+		}
+	};
+
+	for (const cluster of clusters) {
+		for (const item of cluster) {
+			registerKey(item.key);
+		}
+	}
+	if (Array.isArray(payload.itemKeys)) {
+		for (const key of payload.itemKeys) {
+			const trimmed = String(key ?? "").trim();
+			if (trimmed) registerKey(trimmed);
+		}
+	}
+
+	// Sort bibliography order for author-date / MLA styles and compute disambiguation suffixes (2020a, 2020b).
+	const authorSortKey = (meta: NormalizedCiteMeta): string => {
+		const firstAuthor = meta.creators[0]?.family ?? meta.title;
+		return `${firstAuthor.toLowerCase()}\u0000${meta.year || "9999"}\u0000${meta.title.toLowerCase()}\u0000${meta.key}`;
+	};
+
+	const sortedAuthorKeys = [...appearanceOrder].sort((a, b) =>
+		authorSortKey(metaByKey.get(a)!).localeCompare(authorSortKey(metaByKey.get(b)!)),
+	);
+
+	const displayYearByKey = new Map<string, string>();
+	for (const key of appearanceOrder) {
+		displayYearByKey.set(key, metaByKey.get(key)!.year);
+	}
+
+	if (!isNumericStyleKind(kind) && kind !== "mla") {
+		const groups = new Map<string, string[]>();
+		for (const key of sortedAuthorKeys) {
+			const meta = metaByKey.get(key)!;
+			if (!meta.year) continue;
+			const authorSig = formatInlineAuthors(meta, kind, false).toLowerCase();
+			const sig = `${authorSig}\u0000${meta.year}`;
+			const list = groups.get(sig) ?? [];
+			list.push(key);
+			groups.set(sig, list);
+		}
+		for (const keys of groups.values()) {
+			if (keys.length > 1) {
+				keys.forEach((k, idx) => {
+					const suffix = String.fromCharCode(97 + (idx % 26));
+					displayYearByKey.set(k, `${metaByKey.get(k)!.year}${suffix}`);
+				});
+			}
+		}
+	}
+
+	// Format each citation cluster.
+	const citations = clusters.map((cluster) => {
+		if (cluster.length === 0) return "";
+
+		if (isNumericStyleKind(kind)) {
+			const hasDecorations = cluster.some(
+				(it) => it.prefix || it.suffix || it.locator || it.suppressAuthor || it.authorOnly,
+			);
+			if (!hasDecorations) {
+				const nums = cluster.map((it) => numberByKey.get(it.key) ?? 0).filter((n) => n > 0);
+				if (kind === "nature") {
+					const inner = compressNumericRanges(nums, "–", ",");
+					return isHtml ? `<sup>${inner}</sup>` : inner;
+				}
+				const inner = compressNumericRanges(nums, "–", ", ");
+				return kind === "ieee" ? `[${inner}]` : `(${inner})`;
+			}
+			const parts = cluster.map((it) => {
+				const meta = metaByKey.get(it.key)!;
+				const num = numberByKey.get(it.key) ?? 0;
+				if (it.authorOnly) {
+					return applyAffixes(formatInlineAuthors(meta, kind, isHtml), it.prefix, it.suffix, isHtml);
+				}
+				const loc = it.locator ? formatLocatorText(it.locator, it.label, kind) : "";
+				const core = loc ? `${num}, ${isHtml ? escapeHtmlText(loc) : loc}` : String(num);
+				return applyAffixes(core, it.prefix, it.suffix, isHtml);
+			});
+			const allAuthorOnly = cluster.every((it) => it.authorOnly);
+			if (allAuthorOnly) return parts.join("; ");
+			const joined = parts.join("; ");
+			if (kind === "nature") return isHtml ? `<sup>${joined}</sup>` : joined;
+			return kind === "ieee" ? `[${joined}]` : `(${joined})`;
+		}
+
+		// Author-date & MLA styles
+		const allAuthorOnly = cluster.every((it) => it.authorOnly);
+		const parts = cluster.map((it) => {
+			const meta = metaByKey.get(it.key)!;
+			const author = formatInlineAuthors(meta, kind, isHtml);
+			const year = displayYearByKey.get(it.key) || "n.d.";
+			const loc = it.locator ? formatLocatorText(it.locator, it.label, kind) : "";
+			const locEsc = isHtml ? escapeHtmlText(loc) : loc;
+
+			if (it.authorOnly) {
+				return applyAffixes(author, it.prefix, it.suffix, isHtml);
+			}
+
+			let core = "";
+			if (kind === "mla") {
+				if (it.suppressAuthor) {
+					core = locEsc || (isHtml ? escapeHtmlText(year) : year);
+				} else if (locEsc) {
+					const isPage = !it.label || it.label.toLowerCase() === "page";
+					core = isPage ? `${author} ${locEsc}` : `${author}, ${locEsc}`;
+				} else {
+					core = author;
+				}
+			} else if (kind === "chicago") {
+				if (it.suppressAuthor) {
+					core = locEsc ? `${year}, ${locEsc}` : year;
+				} else {
+					core = locEsc ? `${author} ${year}, ${locEsc}` : `${author} ${year}`;
+				}
+			} else {
+				// APA & Harvard
+				if (it.suppressAuthor) {
+					core = locEsc ? `${year}, ${locEsc}` : year;
+				} else {
+					core = locEsc ? `${author}, ${year}, ${locEsc}` : `${author}, ${year}`;
+				}
+			}
+
+			return applyAffixes(core, it.prefix, it.suffix, isHtml);
+		});
+
+		if (allAuthorOnly) {
+			return parts.join("; ");
+		}
+		return `(${parts.join("; ")})`;
+	});
+
+	// Format bibliography.
+	let bibliography = "";
+	if (wantBibliography && appearanceOrder.length > 0) {
+		const bibOrder = isNumericStyleKind(kind) ? appearanceOrder : sortedAuthorKeys;
+		const entries = bibOrder.map((key, idx) =>
+			formatBibEntry(
+				metaByKey.get(key)!,
+				displayYearByKey.get(key) ?? "",
+				idx + 1,
+				kind,
+				isHtml,
+			),
+		);
+		if (isHtml) {
+			bibliography = `<div class="csl-bib-body">${entries
+				.map((e) => `<div class="csl-entry">${e}</div>`)
+				.join("")}</div>`;
+		} else {
+			bibliography = entries.join("\n");
+		}
+	}
+
+	return {
+		citations,
+		bibliography,
+		style,
+		engine: "zinc-local",
+		citationCount: citations.length,
+	};
+}

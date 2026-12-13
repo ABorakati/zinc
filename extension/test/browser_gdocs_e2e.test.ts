@@ -595,9 +595,18 @@ function buildGoogleDocsHarnessHtml(): string {
         }
       });
 
-      // 3. Lightweight chrome.runtime.sendMessage + chrome.storage.local bridge -> HTTP /api/cite/*
+      // 3. Lightweight chrome.runtime.sendMessage + chrome.storage.local bridge -> HTTP /api/cite/* & /api/ui/theme
       const storageState = {};
+      const storageListeners = new Set();
       window.__zincRpcCalls = [];
+      window.__zincStorageState = storageState;
+      window.__zincEmitStorageChange = function (key, newValue) {
+        const oldValue = storageState[key];
+        storageState[key] = newValue;
+        for (const cb of storageListeners) {
+          cb({ [key]: { oldValue, newValue } }, "local");
+        }
+      };
 
       window.chrome = {
         storage: {
@@ -609,12 +618,30 @@ function buildGoogleDocsHarnessHtml(): string {
               return { ...storageState };
             },
             async set(items) {
-              Object.assign(storageState, items);
+              const changes = {};
+              for (const [k, v] of Object.entries(items)) {
+                changes[k] = { oldValue: storageState[k], newValue: v };
+                storageState[k] = v;
+              }
+              for (const cb of storageListeners) {
+                cb(changes, "local");
+              }
             },
             async remove(keys) {
               const list = Array.isArray(keys) ? keys : [keys];
-              for (const k of list) delete storageState[k];
+              const changes = {};
+              for (const k of list) {
+                changes[k] = { oldValue: storageState[k], newValue: undefined };
+                delete storageState[k];
+              }
+              for (const cb of storageListeners) {
+                cb(changes, "local");
+              }
             },
+          },
+          onChanged: {
+            addListener(cb) { storageListeners.add(cb); },
+            removeListener(cb) { storageListeners.delete(cb); },
           },
         },
         runtime: {
@@ -624,17 +651,22 @@ function buildGoogleDocsHarnessHtml(): string {
             if (!msg || typeof msg !== "object") {
               return { ok: false, error: "Invalid message" };
             }
+            if (msg.type === "zinc:gdocs:uiTheme") {
+              const resp = await fetch("/api/ui/theme");
+              const data = await resp.json();
+              return { ok: resp.ok, mode: "desktop", data };
+            }
             if (msg.type === "zinc:gdocs:citeStyles") {
               const resp = await fetch("/api/cite/styles");
               const styles = await resp.json();
-              return { ok: resp.ok, data: { styles } };
+              return { ok: resp.ok, mode: "desktop", data: { styles } };
             }
             if (msg.type === "zinc:gdocs:citeSearch") {
               const q = encodeURIComponent(String(msg.query ?? ""));
               const limit = encodeURIComponent(String(msg.limit ?? 20));
               const resp = await fetch("/api/cite/search?q=" + q + "&limit=" + limit);
               const data = await resp.json();
-              return { ok: resp.ok, data };
+              return { ok: resp.ok, mode: "desktop", data };
             }
             if (msg.type === "zinc:gdocs:citeDocument") {
               const resp = await fetch("/api/cite/document", {
@@ -648,7 +680,7 @@ function buildGoogleDocsHarnessHtml(): string {
                 }),
               });
               const data = await resp.json();
-              return { ok: resp.ok, data };
+              return { ok: resp.ok, mode: "desktop", data };
             }
             return { ok: false, error: "Unsupported message type: " + String(msg.type) };
           },
@@ -723,12 +755,73 @@ function buildNotepadHarnessHtml(): string {
 
 const describeChromium = CHROMIUM_BIN ? describe : describe.skip;
 
+const DESKTOP_LIGHT_THEME = {
+	available: true,
+	dark: false,
+	name: "Quiet Paper",
+	canvas: "#f7f6f3",
+	topbar: "#f1efea",
+	card: "#ffffff",
+	page: "#fbfaf8",
+	muted: "#f4f2ee",
+	ink: "#23221f",
+	ink2: "#4a4740",
+	ink3: "#6b675f",
+	border: "#e4e1da",
+	borderSoft: "#ece9e3",
+	input: "#d2cec5",
+	secondary: "#f1efea",
+	secondaryHover: "#e7e4dc",
+	secondaryInk: "#3b3934",
+	primary: "#2b5fa8",
+	primaryDeep: "#1d467f",
+	onPrimary: "#ffffff",
+	primarySoft: "#eef3fa",
+	primaryTint: "#e3ecf9",
+	primaryLine: "#c9d7ec",
+	journal: "#1f7a62",
+	ruleTop: "#c0532e",
+	errorSoft: "#fbe9e8",
+	errorInk: "#b32a24",
+};
+
+const DESKTOP_DARK_THEME = {
+	available: true,
+	dark: true,
+	name: "Rosé Pine",
+	canvas: "#191724",
+	topbar: "#1f1d2e",
+	card: "#26233a",
+	page: "#1f1d2e",
+	muted: "#2a273f",
+	ink: "#e0def4",
+	ink2: "#c4c0dc",
+	ink3: "#908caa",
+	border: "#403d52",
+	borderSoft: "#312e45",
+	input: "#524f67",
+	secondary: "#26233a",
+	secondaryHover: "#312e45",
+	secondaryInk: "#e0def4",
+	primary: "#c4a7e7",
+	primaryDeep: "#d9c2f4",
+	onPrimary: "#191724",
+	primarySoft: "#2d2842",
+	primaryTint: "#393354",
+	primaryLine: "#564d7a",
+	journal: "#9ccfd8",
+	ruleTop: "#eb6f92",
+	errorSoft: "#3d2230",
+	errorInk: "#eb6f92",
+};
+
 describeChromium("Real Chromium CDP E2E — Google Docs, Rich Browser Editor & Notepad", () => {
 	let tmpDir = "";
 	let gdocsBundleJs = "";
 	let coreBundleJs = "";
 	let server: ReturnType<typeof Bun.serve> | null = null;
 	let serverPort = 0;
+	let activeDesktopTheme: Record<string, unknown> = DESKTOP_LIGHT_THEME;
 
 	beforeAll(async () => {
 		tmpDir = mkdtempSync(join(tmpdir(), "zinc-browser-e2e-"));
@@ -782,6 +875,9 @@ describeChromium("Real Chromium CDP E2E — Google Docs, Rich Browser Editor & N
 						status: 200,
 						headers: { "Content-Type": "text/html; charset=utf-8" },
 					});
+				}
+				if (path === "/api/ui/theme") {
+					return Response.json(activeDesktopTheme);
 				}
 				if (path === "/api/cite/styles") {
 					return Response.json(SAMPLE_STYLES);
@@ -1101,7 +1197,29 @@ describeChromium("Real Chromium CDP E2E — Google Docs, Rich Browser Editor & N
 			);
 			expect(uncaughtErrors).toEqual([]);
 
-			// Optional real PNG screenshot capture via CDP `Page.captureScreenshot`.
+			// Verify Zinc Desktop-style non-green popover toast (white card surface + Lucide icon, never solid green)
+			const lightToast = await cdp.evaluate<{
+				visible: boolean;
+				bg: string;
+				hasIcon: boolean;
+				text: string;
+			}>(`(() => {
+				const sr = document.getElementById("zinc-gdocs-cite-host")?.shadowRoot;
+				const toast = sr?.querySelector(".zn-toast");
+				if (!toast) return { visible: false, bg: "", hasIcon: false, text: "" };
+				return {
+					visible: toast.classList.contains("visible"),
+					bg: getComputedStyle(toast).backgroundColor,
+					hasIcon: !!toast.querySelector(".zn-toast-icon svg"),
+					text: (toast.textContent || "").trim(),
+				};
+			})()`);
+			expect(lightToast.visible).toBe(true);
+			expect(lightToast.bg).toBe("rgb(255, 255, 255)");
+			expect(lightToast.hasIcon).toBe(true);
+			expect(lightToast.text).toContain("Refreshed 2 citations");
+
+			// Optional real PNG screenshot capture via CDP `Page.captureScreenshot` (Light closed + non-green toast).
 			const screenshotPath = process.env.ZN_GDOCS_SCREENSHOT?.trim();
 			if (screenshotPath) {
 				const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
@@ -1112,7 +1230,7 @@ describeChromium("Real Chromium CDP E2E — Google Docs, Rich Browser Editor & N
 				expect(existsSync(screenshotPath)).toBe(true);
 			}
 
-			// Optional screenshot with the right-edge Citation Sidebar expanded alongside the doc.
+			// Optional screenshot with the right-edge Citation Sidebar expanded alongside the doc (Light).
 			const openShotPath = process.env.ZN_GDOCS_OPEN_SCREENSHOT?.trim();
 			if (openShotPath) {
 				await cdp.evaluate(`(() => {
@@ -1129,6 +1247,13 @@ describeChromium("Real Chromium CDP E2E — Google Docs, Rich Browser Editor & N
 					4_000,
 					"open sidebar results",
 				);
+				// Verify subtle backend pill displays "Desktop"
+				const pillLabel = await cdp.evaluate<string>(`(() => {
+					const root = document.getElementById("zinc-gdocs-cite-host")?.shadowRoot;
+					return (root?.querySelector(".zn-backend-pill")?.textContent || "").trim();
+				})()`);
+				expect(pillLabel).toBe("Desktop");
+
 				await cdp.evaluate(`(() => {
 					const root = document.getElementById("zinc-gdocs-cite-host")?.shadowRoot;
 					const firstRow = root?.querySelector(".zn-result-row");
@@ -1142,6 +1267,101 @@ describeChromium("Real Chromium CDP E2E — Google Docs, Rich Browser Editor & N
 				writeFileSync(openShotPath, Buffer.from(openData, "base64"));
 				expect(existsSync(openShotPath)).toBe(true);
 			}
+
+			// Live Desktop Dark theme sync via GET /api/ui/theme (Rosé Pine dark tokens) + dark non-green toast
+			activeDesktopTheme = DESKTOP_DARK_THEME;
+			await cdp.evaluate(`(() => {
+				const sr = document.getElementById("zinc-gdocs-cite-host")?.shadowRoot;
+				sr?.querySelector(".zn-close-btn")?.click();
+			})()`);
+			await cdp.evaluate(`(() => {
+				const sr = document.getElementById("zinc-gdocs-cite-host")?.shadowRoot;
+				const citeBtn = sr?.querySelector(".zn-pill-wrap .zn-pill-btn.primary");
+				if (citeBtn) citeBtn.click();
+			})()`);
+			const darkApplied = await cdp.waitFor<{
+				themeAttr: string;
+				canvasVar: string;
+				modalBg: string;
+			}>(
+				`(() => {
+					const host = document.getElementById("zinc-gdocs-cite-host");
+					const sr = host?.shadowRoot;
+					if (!host || !sr) return null;
+					if (host.getAttribute("data-zn-theme") !== "dark") return null;
+					const canvasVar = host.style.getPropertyValue("--canvas").trim();
+					if (canvasVar !== "#191724") return null;
+					const modal = sr.querySelector(".zn-modal");
+					return {
+						themeAttr: host.getAttribute("data-zn-theme"),
+						canvasVar,
+						modalBg: modal ? getComputedStyle(modal).backgroundColor : "",
+					};
+				})()`,
+				5_000,
+				"Desktop dark theme sync via /api/ui/theme",
+			);
+			expect(darkApplied.themeAttr).toBe("dark");
+			expect(darkApplied.canvasVar).toBe("#191724");
+			expect(darkApplied.modalBg).toBe("rgb(25, 23, 36)");
+
+			// Trigger a live refresh toast in dark mode and verify dark popover surface (NOT solid green)
+			await cdp.evaluate(`window.__zincSelectAllAndCopy()`);
+			await cdp.evaluate(`(() => {
+				const sr = document.getElementById("zinc-gdocs-cite-host")?.shadowRoot;
+				const rows = sr?.querySelectorAll(".zn-result-row") ?? [];
+				if (rows[0]) rows[0].click();
+				const refreshBtn = sr?.querySelector(".zn-modal-header .zn-pill-btn");
+				if (refreshBtn) refreshBtn.click();
+			})()`);
+			const darkToast = await cdp.waitFor<{
+				bg: string;
+				hasIcon: boolean;
+				text: string;
+			}>(
+				`(() => {
+					const sr = document.getElementById("zinc-gdocs-cite-host")?.shadowRoot;
+					const toast = sr?.querySelector(".zn-toast.visible.success");
+					if (!toast) return null;
+					return {
+						bg: getComputedStyle(toast).backgroundColor,
+						hasIcon: !!toast.querySelector(".zn-toast-icon svg"),
+						text: (toast.textContent || "").trim(),
+					};
+				})()`,
+				5_000,
+				"Dark mode non-green popover toast",
+			);
+			expect(darkToast.bg).toBe("rgb(38, 35, 58)"); // #26233a (--card in Rosé Pine)
+			expect(darkToast.hasIcon).toBe(true);
+			expect(darkToast.text).toContain("Refreshed");
+
+			const darkShotPath = process.env.ZN_GDOCS_DARK_SCREENSHOT?.trim();
+			if (darkShotPath) {
+				await new Promise((r) => setTimeout(r, 140));
+				const darkShot = await cdp.send("Page.captureScreenshot", { format: "png" });
+				const darkData = String(darkShot.data ?? "");
+				expect(darkData.length).toBeGreaterThan(100);
+				mkdirSync(dirname(darkShotPath), { recursive: true });
+				writeFileSync(darkShotPath, Buffer.from(darkData, "base64"));
+				expect(existsSync(darkShotPath)).toBe(true);
+			}
+
+			// Verify live settings reactivity via chrome.storage.onChanged (hide/show sidebar & explicit light theme)
+			await cdp.evaluate(`window.__zincEmitStorageChange("zincSettings", { gdocsSidebarEnabled: false, gdocsTheme: "light" })`);
+			const hiddenState = await cdp.evaluate<{ display: string; theme: string }>(`(() => {
+				const host = document.getElementById("zinc-gdocs-cite-host");
+				return { display: host?.style.display || "", theme: host?.getAttribute("data-zn-theme") || "" };
+			})()`);
+			expect(hiddenState.display).toBe("none");
+			expect(hiddenState.theme).toBe("light");
+
+			await cdp.evaluate(`window.__zincEmitStorageChange("zincSettings", { gdocsSidebarEnabled: true, gdocsTheme: "auto" })`);
+			const restoredDisplay = await cdp.evaluate<string>(`document.getElementById("zinc-gdocs-cite-host")?.style.display || ""`);
+			expect(restoredDisplay).toBe("");
+
+			activeDesktopTheme = DESKTOP_LIGHT_THEME;
+			expect(uncaughtErrors).toEqual([]);
 		} finally {
 			await browser.close();
 		}

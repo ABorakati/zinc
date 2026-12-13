@@ -9,6 +9,7 @@
  */
 
 import {
+	BUILTIN_CITE_STYLES,
 	extractCitationAnchorsFromHtml,
 	htmlToPlainText,
 	isGoogleDocsDocumentUrl,
@@ -17,13 +18,19 @@ import {
 	type GdocsCiteItem,
 } from "./gdocs_cite_core.ts";
 import {
+	DEFAULT_SETTINGS,
+	STORAGE_KEY_GDOCS_DESKTOP_THEME,
 	STORAGE_KEY_GDOCS_STYLE,
+	STORAGE_KEY_SETTINGS,
 	type CiteDocumentData,
 	type CiteRpcResponse,
 	type CiteSearchData,
 	type CiteSearchItem,
 	type CiteStyleSummary,
 	type CiteStylesData,
+	type DesktopUiThemeData,
+	type GdocsThemeMode,
+	type TransportMode,
 } from "./types.ts";
 
 const HOST_ID = "zinc-gdocs-cite-host";
@@ -31,14 +38,36 @@ const INSTALL_FLAG = "__ZINC_GDOCS_CITE_INSTALLED__";
 const DEFAULT_STYLE_ID = "apa";
 const SEARCH_DEBOUNCE_MS = 180;
 
-const FALLBACK_STYLES: CiteStyleSummary[] = [
-	{ id: "apa", title: "APA 7th edition" },
-	{ id: "vancouver", title: "Vancouver" },
-	{ id: "nature", title: "Nature" },
-	{ id: "ieee", title: "IEEE" },
-	{ id: "chicago-author-date", title: "Chicago (Author-Date)" },
-	{ id: "modern-language-association", title: "MLA 9th edition" },
-	{ id: "harvard-cite-them-right", title: "Harvard" },
+const FALLBACK_STYLES: CiteStyleSummary[] = BUILTIN_CITE_STYLES.map((s) => ({ ...s }));
+
+const DESKTOP_THEME_TOKEN_MAP: ReadonlyArray<readonly [keyof DesktopUiThemeData, string]> = [
+	["canvas", "--canvas"],
+	["topbar", "--topbar"],
+	["card", "--card"],
+	["page", "--page"],
+	["muted", "--muted"],
+	["ink", "--ink"],
+	["ink2", "--ink-2"],
+	["ink3", "--ink-3"],
+	["border", "--border"],
+	["borderSoft", "--border-soft"],
+	["input", "--input"],
+	["secondary", "--secondary"],
+	["secondaryHover", "--secondary-hover"],
+	["secondaryInk", "--secondary-ink"],
+	["primary", "--primary"],
+	["primaryDeep", "--primary-deep"],
+	["onPrimary", "--on-primary"],
+	["primarySoft", "--primary-soft"],
+	["primaryTint", "--primary-tint"],
+	["primaryLine", "--primary-line"],
+	["journal", "--journal"],
+	["ruleTop", "--rule-top"],
+	["errorSoft", "--error-soft"],
+	["errorInk", "--error-ink"],
+	["fontSans", "--font-sans"],
+	["fontTitle", "--font-display"],
+	["fontMono", "--font-mono"],
 ];
 
 const LOCATOR_LABELS: Array<{ value: string; label: string }> = [
@@ -348,7 +377,10 @@ type LucideName =
 	| "search"
 	| "pin"
 	| "x"
-	| "copy";
+	| "copy"
+	| "circle-check"
+	| "info"
+	| "circle-alert";
 
 const LUCIDE_SHAPES: Record<
 	LucideName,
@@ -396,6 +428,20 @@ const LUCIDE_SHAPES: Record<
 		{ tag: "rect", attrs: { width: "14", height: "14", x: "8", y: "8", rx: "2", ry: "2" } },
 		{ tag: "path", attrs: { d: "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" } },
 	],
+	"circle-check": [
+		{ tag: "circle", attrs: { cx: "12", cy: "12", r: "10" } },
+		{ tag: "path", attrs: { d: "m9 12 2 2 4-4" } },
+	],
+	info: [
+		{ tag: "circle", attrs: { cx: "12", cy: "12", r: "10" } },
+		{ tag: "path", attrs: { d: "M12 16v-4" } },
+		{ tag: "path", attrs: { d: "M12 8h.01" } },
+	],
+	"circle-alert": [
+		{ tag: "circle", attrs: { cx: "12", cy: "12", r: "10" } },
+		{ tag: "path", attrs: { d: "M12 8v4" } },
+		{ tag: "path", attrs: { d: "M12 16h.01" } },
+	],
 };
 
 function createLucideIcon(name: LucideName, size = 14): SVGSVGElement {
@@ -421,10 +467,7 @@ function createLucideIcon(name: LucideName, size = 14): SVGSVGElement {
 	return svg;
 }
 
-function buildStylesheet(): string {
-	return `
-:host {
-  all: initial;
+const QUIET_PAPER_LIGHT_VARS = `
   --canvas: #f7f6f3;
   --topbar: #f1efea;
   --card: #ffffff;
@@ -447,13 +490,50 @@ function buildStylesheet(): string {
   --primary-line: #c9d7ec;
   --journal: #1f7a62;
   --rule-top: #c0532e;
-  --success-bg: #1f6b3b;
-  --error-bg: #b32a24;
   --error-soft: #fbe9e8;
   --error-ink: #b32a24;
   --shadow-edge: -4px 4px 20px rgba(35, 34, 31, 0.14);
   --shadow-sidebar: -8px 0 28px rgba(35, 34, 31, 0.13);
   --shadow-primary: 0 1px 2px rgba(43, 95, 168, 0.28), 0 3px 8px rgba(43, 95, 168, 0.18);
+  --shadow-toast: 0 8px 24px rgba(35, 34, 31, 0.16);
+`;
+
+const QUIET_PAPER_DARK_VARS = `
+  --canvas: #141413;
+  --topbar: #1a1917;
+  --card: #1e1d1b;
+  --page: #1a1917;
+  --muted: #272623;
+  --ink: #edebe6;
+  --ink-2: #cfcbc3;
+  --ink-3: #a29e94;
+  --border: #35332f;
+  --border-soft: #2c2a27;
+  --input: #47443e;
+  --secondary: #2a2926;
+  --secondary-hover: #35332f;
+  --secondary-ink: #e4e1da;
+  --primary: #7ba3e6;
+  --primary-deep: #a9c4f0;
+  --on-primary: #0e121c;
+  --primary-soft: #1d2431;
+  --primary-tint: #243350;
+  --primary-line: #35507e;
+  --journal: #55c2a0;
+  --rule-top: #d9744f;
+  --error-soft: #3e1d1b;
+  --error-ink: #f0877e;
+  --shadow-edge: -6px 6px 24px rgba(0, 0, 0, 0.45);
+  --shadow-sidebar: -10px 0 36px rgba(0, 0, 0, 0.5);
+  --shadow-primary: 0 1px 3px rgba(0, 0, 0, 0.45);
+  --shadow-toast: 0 10px 28px rgba(0, 0, 0, 0.48);
+`;
+
+function buildStylesheet(): string {
+	return `
+:host {
+  all: initial;
+${QUIET_PAPER_LIGHT_VARS}
   --font-display: "Manrope", "Inter", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, monospace;
@@ -464,36 +544,16 @@ function buildStylesheet(): string {
 
 @media (prefers-color-scheme: dark) {
   :host {
-    --canvas: #141413;
-    --topbar: #1a1917;
-    --card: #1e1d1b;
-    --page: #1a1917;
-    --muted: #272623;
-    --ink: #edebe6;
-    --ink-2: #cfcbc3;
-    --ink-3: #a29e94;
-    --border: #35332f;
-    --border-soft: #2c2a27;
-    --input: #47443e;
-    --secondary: #2a2926;
-    --secondary-hover: #35332f;
-    --secondary-ink: #e4e1da;
-    --primary: #7ba3e6;
-    --primary-deep: #a9c4f0;
-    --on-primary: #0e121c;
-    --primary-soft: #1d2431;
-    --primary-tint: #243350;
-    --primary-line: #35507e;
-    --journal: #55c2a0;
-    --rule-top: #d9744f;
-    --success-bg: #1b5e3b;
-    --error-bg: #8c231e;
-    --error-soft: #3e1d1b;
-    --error-ink: #f0877e;
-    --shadow-edge: -6px 6px 24px rgba(0, 0, 0, 0.45);
-    --shadow-sidebar: -10px 0 36px rgba(0, 0, 0, 0.5);
-    --shadow-primary: 0 1px 3px rgba(0, 0, 0, 0.45);
+${QUIET_PAPER_DARK_VARS}
   }
+}
+
+:host([data-zn-theme="light"]) {
+${QUIET_PAPER_LIGHT_VARS}
+}
+
+:host([data-zn-theme="dark"]) {
+${QUIET_PAPER_DARK_VARS}
 }
 
 *, *::before, *::after {
@@ -680,16 +740,20 @@ function buildStylesheet(): string {
   right: 48px;
   bottom: 20px;
   z-index: 2147483643;
-  max-width: 380px;
-  background: var(--ink);
-  color: var(--card);
-  border-radius: 8px;
-  padding: 9px 13px;
+  max-width: 390px;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  background: var(--card);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 14px;
   font-family: var(--font-sans);
   font-size: 12.5px;
   font-weight: 500;
   line-height: 1.4;
-  box-shadow: 0 8px 24px rgba(35, 34, 31, 0.24);
+  box-shadow: var(--shadow-toast);
   opacity: 0;
   transform: translateY(6px);
   pointer-events: none;
@@ -706,13 +770,27 @@ function buildStylesheet(): string {
 }
 
 .zn-toast.error {
-  background: var(--error-bg);
-  color: #ffffff;
+  border-color: var(--error-ink);
 }
 
-.zn-toast.success {
-  background: var(--success-bg);
-  color: #ffffff;
+.zn-toast-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--primary);
+}
+
+.zn-toast.success .zn-toast-icon {
+  color: var(--journal);
+}
+
+.zn-toast.error .zn-toast-icon {
+  color: var(--error-ink);
+}
+
+.zn-toast-msg {
+  min-width: 0;
 }
 
 .zn-backdrop {
@@ -774,6 +852,45 @@ function buildStylesheet(): string {
   letter-spacing: -0.01em;
   color: var(--ink);
   white-space: nowrap;
+}
+
+.zn-backend-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--ink-2);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.3;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.zn-backend-pill[hidden] {
+  display: none;
+}
+
+.zn-backend-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--journal);
+  flex-shrink: 0;
+}
+
+.zn-backend-pill[data-mode="native"] .zn-backend-dot,
+.zn-backend-pill[data-mode="browser"] .zn-backend-dot {
+  background: var(--primary);
+}
+
+.zn-backend-pill[data-mode="offline"] .zn-backend-dot {
+  background: var(--ink-3);
 }
 
 .zn-style-bar {
@@ -1094,6 +1211,55 @@ function formatItemMeta(item: CiteSearchItem): string {
 	return parts.join(" · ") || item.citekey || item.key;
 }
 
+function backendPillLabel(mode: TransportMode): { label: string; title: string } {
+	switch (mode) {
+		case "desktop":
+			return { label: "Desktop", title: "Connected to Zinc Desktop" };
+		case "native":
+			return { label: "Host", title: "Connected to Zinc Background Host" };
+		case "browser":
+			return { label: "Web", title: "Connected to Zinc Web-Only Browser Library" };
+		default:
+			return { label: "Offline", title: "No Zinc backend reachable" };
+	}
+}
+
+interface GdocsSidebarPreferences {
+	gdocsSidebarEnabled: boolean;
+	gdocsTheme: GdocsThemeMode;
+}
+
+function parseSidebarPreferences(raw: unknown): GdocsSidebarPreferences {
+	const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+	const gdocsSidebarEnabled =
+		typeof obj.gdocsSidebarEnabled === "boolean"
+			? obj.gdocsSidebarEnabled
+			: DEFAULT_SETTINGS.gdocsSidebarEnabled;
+	const rawTheme = obj.gdocsTheme;
+	const gdocsTheme: GdocsThemeMode =
+		rawTheme === "auto" || rawTheme === "light" || rawTheme === "dark"
+			? rawTheme
+			: DEFAULT_SETTINGS.gdocsTheme;
+	return { gdocsSidebarEnabled, gdocsTheme };
+}
+
+function clearDesktopThemeVars(host: HTMLElement): void {
+	for (const [, cssVar] of DESKTOP_THEME_TOKEN_MAP) {
+		host.style.removeProperty(cssVar);
+	}
+}
+
+function applyDesktopThemeToHost(host: HTMLElement, theme: DesktopUiThemeData): void {
+	clearDesktopThemeVars(host);
+	host.setAttribute("data-zn-theme", theme.dark ? "dark" : "light");
+	for (const [tokenKey, cssVar] of DESKTOP_THEME_TOKEN_MAP) {
+		const val = theme[tokenKey];
+		if (typeof val === "string" && val.trim().length > 0) {
+			host.style.setProperty(cssVar, val.trim());
+		}
+	}
+}
+
 export function initGdocsCite(): void {
 	if (typeof window === "undefined" || typeof document === "undefined") return;
 	if (!isGoogleDocsDocumentUrl(window.location.href)) return;
@@ -1129,6 +1295,9 @@ export function initGdocsCite(): void {
 		let searchSeq = 0;
 		let toastTimer: ReturnType<typeof setTimeout> | null = null;
 		let busy = false;
+		let sidebarEnabled = DEFAULT_SETTINGS.gdocsSidebarEnabled;
+		let themePref: GdocsThemeMode = DEFAULT_SETTINGS.gdocsTheme;
+		let themeSyncSeq = 0;
 
 		// Right-edge pull tab (Samsung Edge-Panel style, Quiet Paper theme)
 		const pill = document.createElement("div");
@@ -1203,7 +1372,16 @@ export function initGdocsCite(): void {
 		const modalTitle = document.createElement("div");
 		modalTitle.className = "zn-modal-title";
 		modalTitle.textContent = "Zinc Cite";
-		titleGroup.append(createZincBrandIcon(18), modalTitle);
+		const backendPill = document.createElement("span");
+		backendPill.className = "zn-backend-pill";
+		backendPill.hidden = true;
+		const backendDot = document.createElement("span");
+		backendDot.className = "zn-backend-dot";
+		backendDot.setAttribute("aria-hidden", "true");
+		const backendText = document.createElement("span");
+		backendText.className = "zn-backend-label";
+		backendPill.append(backendDot, backendText);
+		titleGroup.append(createZincBrandIcon(18), modalTitle, backendPill);
 
 		const sidebarRefreshBtn = document.createElement("button");
 		sidebarRefreshBtn.type = "button";
@@ -1367,10 +1545,94 @@ export function initGdocsCite(): void {
 			});
 		}
 
+		function updateBackendMode(mode?: TransportMode): void {
+			if (!mode) return;
+			const info = backendPillLabel(mode);
+			backendPill.dataset.mode = mode;
+			backendPill.title = info.title;
+			backendText.textContent = info.label;
+			backendPill.hidden = false;
+		}
+
+		function applySidebarEnabled(enabled: boolean): void {
+			sidebarEnabled = enabled;
+			host.style.display = enabled ? "" : "none";
+			if (!enabled && modalOpen) {
+				closeModal();
+			}
+		}
+
+		async function syncThemeFromDesktop(): Promise<void> {
+			const seq = ++themeSyncSeq;
+			if (themePref === "light") {
+				clearDesktopThemeVars(host);
+				host.setAttribute("data-zn-theme", "light");
+				return;
+			}
+			if (themePref === "dark") {
+				clearDesktopThemeVars(host);
+				host.setAttribute("data-zn-theme", "dark");
+				return;
+			}
+
+			// "auto": zero-flash paint from cached Desktop theme, then live refresh via GET /api/ui/theme
+			const storage = globalThis.chrome?.storage?.local;
+			if (storage) {
+				try {
+					const stored = await storage.get(STORAGE_KEY_GDOCS_DESKTOP_THEME);
+					if (seq !== themeSyncSeq || themePref !== "auto") return;
+					const cached = stored?.[STORAGE_KEY_GDOCS_DESKTOP_THEME] as DesktopUiThemeData | undefined;
+					if (cached && typeof cached === "object" && cached.available === true) {
+						applyDesktopThemeToHost(host, cached);
+					}
+				} catch {
+					// ignore cache read errors
+				}
+			}
+
+			const res = await sendRuntimeMessage<DesktopUiThemeData>({ type: "zinc:gdocs:uiTheme" });
+			if (seq !== themeSyncSeq || themePref !== "auto") return;
+
+			if (res.ok && res.data && res.data.available === true) {
+				applyDesktopThemeToHost(host, res.data);
+				if (res.mode) updateBackendMode(res.mode);
+				if (storage) {
+					void storage.set({ [STORAGE_KEY_GDOCS_DESKTOP_THEME]: res.data }).catch(() => {});
+				}
+			} else {
+				clearDesktopThemeVars(host);
+				host.removeAttribute("data-zn-theme");
+			}
+		}
+
+		async function loadAndApplyPreferences(): Promise<void> {
+			const storage = globalThis.chrome?.storage?.local;
+			if (storage) {
+				try {
+					const stored = await storage.get(STORAGE_KEY_SETTINGS);
+					const prefs = parseSidebarPreferences(stored?.[STORAGE_KEY_SETTINGS]);
+					themePref = prefs.gdocsTheme;
+					applySidebarEnabled(prefs.gdocsSidebarEnabled);
+				} catch {
+					applySidebarEnabled(DEFAULT_SETTINGS.gdocsSidebarEnabled);
+				}
+			}
+			await syncThemeFromDesktop();
+		}
+
 		function showToast(message: string, kind: "info" | "success" | "error" = "info", durationMs = 4200): void {
 			if (toastTimer) clearTimeout(toastTimer);
-			toast.textContent = message;
-			toast.className = `zn-toast visible${kind === "info" ? "" : ` ${kind}`}`;
+			toast.textContent = "";
+			const iconName: LucideName =
+				kind === "success" ? "circle-check" : kind === "error" ? "circle-alert" : "info";
+			const iconWrap = document.createElement("span");
+			iconWrap.className = "zn-toast-icon";
+			iconWrap.appendChild(createLucideIcon(iconName, 15));
+			const msgSpan = document.createElement("span");
+			msgSpan.className = "zn-toast-msg";
+			msgSpan.textContent = message;
+			toast.append(iconWrap, msgSpan);
+			toast.className = `zn-toast visible${kind === "info" ? "" : ` ${kind}`}${modalOpen ? " sidebar-open" : ""}`;
 			toastTimer = setTimeout(() => {
 				toast.classList.remove("visible");
 			}, durationMs);
@@ -1560,6 +1822,7 @@ export function initGdocsCite(): void {
 			activeStyle = await loadSavedStyle();
 			renderStyleOptions();
 			const res = await sendRuntimeMessage<CiteStylesData>({ type: "zinc:gdocs:citeStyles" });
+			if (res.mode) updateBackendMode(res.mode);
 			if (res.ok && res.data.styles.length > 0) {
 				availableStyles = res.data.styles;
 				stylesLoaded = true;
@@ -1576,10 +1839,11 @@ export function initGdocsCite(): void {
 				limit: 20,
 			});
 			if (seq !== searchSeq) return;
+			if (res.mode) updateBackendMode(res.mode);
 			if (!res.ok) {
 				searchResults = [];
 				renderResults();
-				setStatusNote(res.error || "Could not reach Zinc Desktop.", true);
+				setStatusNote(res.error || "Could not reach Zinc.", true);
 				return;
 			}
 			searchResults = res.data.items;
@@ -1593,6 +1857,7 @@ export function initGdocsCite(): void {
 		}
 
 		function openModal(): void {
+			if (!sidebarEnabled) return;
 			modalOpen = true;
 			collapsed = false;
 			renderPillState();
@@ -1604,6 +1869,9 @@ export function initGdocsCite(): void {
 			renderChips();
 			backdrop.classList.add("open");
 			searchInput.focus();
+			if (themePref === "auto") {
+				void syncThemeFromDesktop();
+			}
 			void ensureStylesLoaded();
 			void runSearch("");
 		}
@@ -1649,6 +1917,7 @@ export function initGdocsCite(): void {
 					wantBibliography: true,
 					citations: allClusters.map((items, idx) => ({ id: `c${idx}`, items })),
 				});
+				if (res.mode) updateBackendMode(res.mode);
 
 				if (!res.ok) {
 					setStatusNote(res.error || "Could not format citation.", true);
@@ -1718,6 +1987,7 @@ export function initGdocsCite(): void {
 					wantBibliography: true,
 					citations: anchors.map((a, idx) => ({ id: `c${idx}`, items: a.items })),
 				});
+				if (res.mode) updateBackendMode(res.mode);
 
 				if (!res.ok) {
 					showToast(res.error || "Could not refresh citations.", "error", 5200);
@@ -1874,6 +2144,7 @@ export function initGdocsCite(): void {
 					return;
 				}
 				if (isCiteShortcutEvent(e)) {
+					if (!sidebarEnabled) return;
 					e.preventDefault();
 					e.stopPropagation();
 					if (modalOpen) {
@@ -1886,8 +2157,23 @@ export function initGdocsCite(): void {
 			true,
 		);
 
+		globalThis.chrome?.storage?.onChanged?.addListener((changes, areaName) => {
+			if (areaName !== "local") return;
+			const settingsChange = changes[STORAGE_KEY_SETTINGS];
+			if (settingsChange) {
+				const prefs = parseSidebarPreferences(settingsChange.newValue);
+				const themeChanged = prefs.gdocsTheme !== themePref;
+				themePref = prefs.gdocsTheme;
+				applySidebarEnabled(prefs.gdocsSidebarEnabled);
+				if (themeChanged) {
+					void syncThemeFromDesktop();
+				}
+			}
+		});
+
 		renderStyleOptions();
 		renderPillState();
+		void loadAndApplyPreferences();
 	};
 
 	if (document.body) {

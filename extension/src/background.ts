@@ -22,7 +22,9 @@ import {
 	type CiteRpcResponse,
 	type CiteSearchData,
 	type CiteStylesData,
+	type DesktopUiThemeData,
 	type ExtensionSettings,
+	type GdocsThemeMode,
 	type GetSearchResultsResponse,
 	type MatchedTranslatorSummary,
 	type PopupState,
@@ -355,6 +357,17 @@ function sanitizeSettings(raw: unknown): ExtensionSettings {
 			? obj.autoDownloadTranslators
 			: DEFAULT_SETTINGS.autoDownloadTranslators;
 
+	const gdocsSidebarEnabled =
+		typeof obj.gdocsSidebarEnabled === "boolean"
+			? obj.gdocsSidebarEnabled
+			: DEFAULT_SETTINGS.gdocsSidebarEnabled;
+
+	const gdocsThemeRaw = obj.gdocsTheme;
+	const gdocsTheme: GdocsThemeMode =
+		gdocsThemeRaw === "auto" || gdocsThemeRaw === "light" || gdocsThemeRaw === "dark"
+			? gdocsThemeRaw
+			: DEFAULT_SETTINGS.gdocsTheme;
+
 	return {
 		mode,
 		desktopPort,
@@ -363,6 +376,8 @@ function sanitizeSettings(raw: unknown): ExtensionSettings {
 		autoAttachPdf,
 		showPageToast,
 		autoDownloadTranslators,
+		gdocsSidebarEnabled,
+		gdocsTheme,
 	};
 }
 
@@ -1591,6 +1606,15 @@ export async function handleGdocsCiteDocument(
 	}
 }
 
+export async function handleGdocsUiTheme(): Promise<CiteRpcResponse<DesktopUiThemeData>> {
+	try {
+		const settings = await loadSettings();
+		return await transport.uiTheme(settings);
+	} catch (err) {
+		return { ok: false, error: describeError(err) };
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Context Menus
 // ---------------------------------------------------------------------------
@@ -2068,6 +2092,13 @@ export function installBackgroundListeners(): void {
 									: undefined,
 							} satisfies CiteDocumentPayload);
 				handleGdocsCiteDocument(rawPayload).then(
+					(res) => sendResponse(res),
+					(err) => sendResponse({ ok: false, error: describeError(err) }),
+				);
+				return true;
+			}
+			case "zinc:gdocs:uiTheme": {
+				handleGdocsUiTheme().then(
 					(res) => sendResponse(res),
 					(err) => sendResponse({ ok: false, error: describeError(err) }),
 				);
