@@ -1598,8 +1598,9 @@ pub struct EdgeCiteSidebarView {
     style_dropdown_open: bool,
     resizing: bool,
     resize_start_x: f32,
-    resize_start_w: f32,
     resize_last_w: f32,
+    #[cfg(not(target_arch = "wasm32"))]
+    resize_last_commit: Option<std::time::Instant>,
     cluster: Vec<ClusterItem>,
     live_copied_text: Option<String>,
     copied_flash: Option<String>,
@@ -1707,8 +1708,9 @@ impl EdgeCiteSidebarView {
             style_dropdown_open: false,
             resizing: false,
             resize_start_x: 0.0,
-            resize_start_w: initial_width,
             resize_last_w: initial_width,
+            #[cfg(not(target_arch = "wasm32"))]
+            resize_last_commit: None,
             cluster: Vec::new(),
             live_copied_text: None,
             copied_flash: None,
@@ -1834,6 +1836,41 @@ impl EdgeCiteSidebarView {
         self.on_cite_style_changed(cx);
     }
 
+    fn apply_sidebar_width(
+        &mut self,
+        target_w: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = target_w.clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W);
+        self.resize_last_w = clamped;
+        let cur_h = window.bounds().size.height;
+        if f32::from(cur_h) > 0.0 {
+            window.resize(gpui::size(px(clamped), cur_h));
+        }
+        self.state.update(cx, |st, cx| {
+            st.set_edge_cite_sidebar_width(clamped, cx);
+        });
+        cx.notify();
+    }
+
+    fn cycle_sidebar_width(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds_w = f32::from(window.bounds().size.width);
+        let cur_w = if bounds_w > 0.0 {
+            bounds_w
+        } else {
+            self.state.read(cx).edge_cite_sidebar_width
+        };
+        let next_w = if cur_w < 430.0 {
+            480.0
+        } else if cur_w < 560.0 {
+            620.0
+        } else {
+            EDGE_CITE_SIDEBAR_W
+        };
+        self.apply_sidebar_width(next_w, window, cx);
+    }
+
     fn on_resize_mouse_down(
         &mut self,
         ev: &MouseDownEvent,
@@ -1843,28 +1880,30 @@ impl EdgeCiteSidebarView {
         cx.stop_propagation();
         if ev.click_count >= 2 {
             self.resizing = false;
-            self.resize_last_w = EDGE_CITE_SIDEBAR_W;
-            window.resize(gpui::size(
-                px(EDGE_CITE_SIDEBAR_W),
-                window.bounds().size.height,
-            ));
-            self.state.update(cx, |st, cx| {
-                st.set_edge_cite_sidebar_width(EDGE_CITE_SIDEBAR_W, cx);
-            });
-            cx.notify();
+            self.apply_sidebar_width(EDGE_CITE_SIDEBAR_W, window, cx);
             return;
         }
-        let bounds_w = f32::from(window.bounds().size.width);
-        let cur_w = if bounds_w > 0.0 {
-            bounds_w
-        } else {
-            self.state.read(cx).edge_cite_sidebar_width
-        };
-        self.resizing = true;
-        self.resize_start_x = f32::from(ev.position.x);
-        self.resize_start_w = cur_w;
-        self.resize_last_w = cur_w;
-        cx.notify();
+        #[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
+        {
+            window.start_window_resize(gpui::ResizeEdge::Left);
+        }
+        #[cfg(any(target_os = "linux", target_arch = "wasm32"))]
+        {
+            let bounds_w = f32::from(window.bounds().size.width);
+            let cur_w = if bounds_w > 0.0 {
+                bounds_w
+            } else {
+                self.state.read(cx).edge_cite_sidebar_width
+            };
+            self.resizing = true;
+            self.resize_start_x = f32::from(ev.position.x);
+            self.resize_last_w = cur_w;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.resize_last_commit = None;
+            }
+            cx.notify();
+        }
     }
 
     fn on_resize_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1875,16 +1914,32 @@ impl EdgeCiteSidebarView {
             self.finish_resize(cx);
             return;
         }
-        let bounds_w = f32::from(window.bounds().size.width);
-        let cur_w = if bounds_w > 0.0 {
-            bounds_w
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self
+                .resize_last_commit
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(50))
+            {
+                return;
+            }
+        }
+        let x = f32::from(ev.position.x);
+        let base_w = self.resize_last_w;
+        // On Wayland LayerShell right-anchored surfaces, moving left past x=0 leaves the surface
+        // unless we step wider as the pointer pushes against the left edge; dragging right shrinks
+        // proportionally without recreating the Vulkan swapchain on every 1px motion event.
+        let delta_x = if x <= 10.0 && x < self.resize_start_x {
+            (self.resize_start_x - x).max(28.0)
         } else {
-            self.resize_start_w
+            self.resize_start_x - x
         };
-        let delta_x = self.resize_start_x - f32::from(ev.position.x);
-        let new_w = (cur_w + delta_x).clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W);
-        if (new_w - self.resize_last_w).abs() >= 1.0 {
+        let new_w = (base_w + delta_x).clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W);
+        if (new_w - self.resize_last_w).abs() >= 12.0 {
             self.resize_last_w = new_w;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.resize_last_commit = Some(std::time::Instant::now());
+            }
             window.resize(gpui::size(px(new_w), window.bounds().size.height));
             cx.notify();
         }
@@ -2459,6 +2514,27 @@ impl Render for EdgeCiteSidebarView {
                     )
                 });
 
+            let width_btn = div()
+                .id("edge-cite-width-btn")
+                .debug_selector(|| "edge-cite-width-btn".into())
+                .tooltip(cite_settings_tooltip(
+                    "Cycle sidebar width (380 · 480 · 620 px)",
+                ))
+                .flex()
+                .size(px(26.))
+                .items_center()
+                .justify_center()
+                .rounded(px(theme.radius_md))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.card_surface_bg())
+                .cursor_pointer()
+                .hover(move |s| s.bg(primary_hover))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.cycle_sidebar_width(window, cx);
+                }))
+                .child(icon("arrow-left-right", 12.5, theme.muted_foreground));
+
             let header = div()
                 .flex_none()
                 .flex()
@@ -2520,6 +2596,7 @@ impl Render for EdgeCiteSidebarView {
                         .items_center()
                         .gap(px(4.))
                         .child(refresh_btn)
+                        .child(width_btn)
                         .child(pin_btn)
                         .child(
                             div()
