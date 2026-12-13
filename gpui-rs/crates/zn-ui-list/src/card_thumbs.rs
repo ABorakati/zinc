@@ -3,21 +3,23 @@
 //!
 //! * PDF items resolve to [`CardTile::Pdf`] and lazily rasterize page 1 at 2× HiDPI
 //!   resolution on a bounded background pool (`MAX_IN_FLIGHT = 2`, LIFO queue prioritizing
-//!   currently visible cards) with a best-effort PNG disk cache and bounded in-memory LRU.
+//!   currently visible cards) with a best-effort PNG disk cache and byte-bounded in-memory
+//!   S3-FIFO cache.
 //! * Non-PDF items with a webpage URL or DOI resolve to [`CardTile::Site`] in
 //!   [`CardTileMode::PdfOrSite`] mode, showing a crisp curated publisher monogram plate
 //!   immediately and optionally upgrading to a fetched site favicon when enabled.
 //! * On `wasm32`, background rasterization and network favicon fetches are clean no-ops so
 //!   the card view renders crisp document placeholders and publisher plates everywhere.
 
-use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -30,6 +32,7 @@ use gpui::{
 use gpui::{AsyncApp, WeakEntity};
 #[cfg(not(target_arch = "wasm32"))]
 use image::{Frame, ImageFormat, RgbaImage};
+use quick_cache::{Equivalent, Weighter, sync::Cache as QuickCache};
 #[cfg(not(target_arch = "wasm32"))]
 use smallvec::smallvec;
 use zn_ui_state::{AppState, CardTileMode, ItemSummary};
@@ -38,11 +41,15 @@ use zn_ui_theme::{ThemeTokens, with_alpha};
 use crate::ItemsPaneView;
 use crate::groups::field_str;
 
-/// Maximum number of rasterized PDF page-1 thumbnails kept in memory (about 15 MB at 2×), so
-/// scrolling up and down a large library does not render the same pages again.
+/// Estimated number of rasterized PDF page-1 thumbnails kept in memory so scrolling up and down
+/// a large library does not render the same pages again.
 const MAX_PDF_THUMBS: usize = 384;
-/// Maximum number of decoded site favicons kept in memory.
+/// Maximum decoded RGBA pixel byte budget for in-memory PDF page-1 thumbnails (32 MiB).
+const MAX_PDF_THUMB_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+/// Estimated number of decoded site favicons kept in memory.
 const MAX_FAVICONS: usize = 256;
+/// Maximum decoded RGBA pixel byte budget for in-memory decoded site favicons (4 MiB).
+const MAX_FAVICON_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_IN_FLIGHT: usize = 2;
@@ -472,83 +479,54 @@ fn quantize_thumb_w(tile_w: f32) -> u32 {
     (tile_w * 2.0).round().clamp(64.0, 160.0) as u32
 }
 
-/// Bounded in-memory LRU map using a monotonic access tick.
-struct LruMap<K, V> {
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(
-            dead_code,
-            reason = "LRU capacity is enforced on native background renders"
-        )
-    )]
-    capacity: usize,
-    tick: u64,
-    entries: HashMap<K, (u64, V)>,
-}
-
-impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            tick: 0,
-            entries: HashMap::new(),
-        }
-    }
-
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.saturating_add(1);
-        self.tick
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn contains_key(&self, key: &K) -> bool {
-        self.entries.contains_key(key)
-    }
-
-    fn get(&mut self, key: &K) -> Option<&V> {
-        let t = self.next_tick();
-        let entry = self.entries.get_mut(key)?;
-        entry.0 = t;
-        Some(&entry.1)
-    }
-
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(
-            dead_code,
-            reason = "LRU inserts happen on native background renders"
-        )
-    )]
-    fn insert(&mut self, key: K, value: V) {
-        let t = self.next_tick();
-        self.entries.insert(key, (t, value));
-        while self.entries.len() > self.capacity {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (entry_tick, _))| *entry_tick)
-                .map(|(k, _)| k.clone());
-            match oldest {
-                Some(evict_key) => {
-                    self.entries.remove(&evict_key);
-                }
-                None => break,
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.tick = 0;
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
-
 type PdfThumbKey = (String, u32);
+
+/// Borrowed lookup key for [`PdfThumbKey`] so UI-thread cache probes do not allocate.
+#[derive(Hash)]
+struct PdfThumbLookup<'a>(&'a str, u32);
+
+impl Equivalent<PdfThumbKey> for PdfThumbLookup<'_> {
+    fn equivalent(&self, key: &PdfThumbKey) -> bool {
+        self.0 == key.0 && self.1 == key.1
+    }
+}
+
+/// Decoded image paired with its immutable RGBA byte footprint so `quick_cache`'s [`Weighter`]
+/// is an O(1) field read and never mutates in place.
+#[derive(Clone)]
+struct WeightedImage {
+    image: Arc<RenderImage>,
+    bytes: u64,
+}
+
+impl WeightedImage {
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(
+            dead_code,
+            reason = "WeightedImage inserts happen on native background renders and unit tests"
+        )
+    )]
+    fn new(image: Arc<RenderImage>) -> Self {
+        let size = image.size(0);
+        let w = u64::try_from(size.width.0).unwrap_or(0);
+        let h = u64::try_from(size.height.0).unwrap_or(0);
+        let bytes = w.saturating_mul(h).saturating_mul(4).max(1);
+        Self { image, bytes }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ImageByteWeighter;
+
+impl<K> Weighter<K, WeightedImage> for ImageByteWeighter {
+    fn weight(&self, _key: &K, val: &WeightedImage) -> u64 {
+        val.bytes.max(1)
+    }
+}
+
+type PdfThumbCache = QuickCache<PdfThumbKey, WeightedImage, ImageByteWeighter>;
+type FaviconCache = QuickCache<String, WeightedImage, ImageByteWeighter>;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
@@ -568,71 +546,43 @@ fn is_in_memory_db(db_path: &str) -> bool {
     db_path.is_empty() || db_path == ":memory:"
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct CardThumbsInner {
-    pdf_cache: LruMap<PdfThumbKey, Arc<RenderImage>>,
-    favicon_cache: LruMap<String, Arc<RenderImage>>,
-    #[cfg(not(target_arch = "wasm32"))]
     generation: u64,
-    #[cfg(not(target_arch = "wasm32"))]
     pdf_failed: HashSet<PdfThumbKey>,
-    #[cfg(not(target_arch = "wasm32"))]
     pdf_active: HashSet<PdfThumbKey>,
-    #[cfg(not(target_arch = "wasm32"))]
     pending_pdf: VecDeque<PdfThumbJob>,
     /// The keys of `pending_pdf`, so a repeated request is found without scanning the queue.
-    #[cfg(not(target_arch = "wasm32"))]
     pending_pdf_keys: HashSet<PdfThumbKey>,
     /// Attachment files of in-memory libraries, looked up once per attachment.
-    #[cfg(not(target_arch = "wasm32"))]
     att_path_cache: HashMap<String, Option<String>>,
-    #[cfg(not(target_arch = "wasm32"))]
     pdf_in_flight: usize,
-    #[cfg(not(target_arch = "wasm32"))]
     favicon_failed: HashSet<String>,
-    #[cfg(not(target_arch = "wasm32"))]
     favicon_active: HashSet<String>,
-    #[cfg(not(target_arch = "wasm32"))]
     pending_favicons: VecDeque<String>,
     /// The hosts of `pending_favicons`.
-    #[cfg(not(target_arch = "wasm32"))]
     pending_favicon_keys: HashSet<String>,
-    #[cfg(not(target_arch = "wasm32"))]
     favicon_in_flight: usize,
     /// A coalesced re-render of the list is already waiting on its timer.
-    #[cfg(not(target_arch = "wasm32"))]
     notify_scheduled: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CardThumbsInner {
     fn new() -> Self {
         Self {
-            pdf_cache: LruMap::new(MAX_PDF_THUMBS),
-            favicon_cache: LruMap::new(MAX_FAVICONS),
-            #[cfg(not(target_arch = "wasm32"))]
             generation: 1,
-            #[cfg(not(target_arch = "wasm32"))]
             pdf_failed: HashSet::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             pdf_active: HashSet::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             pending_pdf: VecDeque::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             pending_pdf_keys: HashSet::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             att_path_cache: HashMap::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             pdf_in_flight: 0,
-            #[cfg(not(target_arch = "wasm32"))]
             favicon_failed: HashSet::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             favicon_active: HashSet::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             pending_favicons: VecDeque::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             pending_favicon_keys: HashSet::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             favicon_in_flight: 0,
-            #[cfg(not(target_arch = "wasm32"))]
             notify_scheduled: false,
         }
     }
@@ -726,6 +676,9 @@ impl CardThumbsInner {
 
 /// Lazy cache and bounded background scheduler for card PDF thumbnails and site favicons.
 pub(crate) struct CardThumbs {
+    pdf_cache: Arc<PdfThumbCache>,
+    favicon_cache: Arc<FaviconCache>,
+    #[cfg(not(target_arch = "wasm32"))]
     inner: Arc<Mutex<CardThumbsInner>>,
 }
 
@@ -738,25 +691,37 @@ impl Default for CardThumbs {
 impl CardThumbs {
     pub(crate) fn new() -> Self {
         Self {
+            pdf_cache: Arc::new(QuickCache::with_weighter(
+                MAX_PDF_THUMBS,
+                MAX_PDF_THUMB_CACHE_BYTES,
+                ImageByteWeighter,
+            )),
+            favicon_cache: Arc::new(QuickCache::with_weighter(
+                MAX_FAVICONS,
+                MAX_FAVICON_CACHE_BYTES,
+                ImageByteWeighter,
+            )),
+            #[cfg(not(target_arch = "wasm32"))]
             inner: Arc::new(Mutex::new(CardThumbsInner::new())),
         }
     }
 
     pub(crate) fn clear(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Ok(mut guard) = self.inner.lock() {
-            guard.pdf_cache.clear();
-            guard.favicon_cache.clear();
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                guard.generation = guard.generation.wrapping_add(1);
-                guard.pdf_failed.clear();
-                guard.pdf_active.clear();
-                guard.att_path_cache.clear();
-                guard.favicon_failed.clear();
-                guard.favicon_active.clear();
-                guard.clear_pending();
-            }
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.pdf_failed.clear();
+            guard.pdf_active.clear();
+            guard.att_path_cache.clear();
+            guard.favicon_failed.clear();
+            guard.favicon_active.clear();
+            guard.clear_pending();
+            self.pdf_cache.clear();
+            self.favicon_cache.clear();
+            return;
         }
+        self.pdf_cache.clear();
+        self.favicon_cache.clear();
     }
 
     pub(crate) fn request_pdf_thumb(
@@ -774,16 +739,19 @@ impl CardThumbs {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let w_px = quantize_thumb_w(tile_w);
+            // Zero-Mutex UI-thread hot path: already-rendered thumbnails return immediately.
+            if self.pdf_cache.contains_key(&PdfThumbLookup(att_key, w_px)) {
+                return;
+            }
             let cache_key = (att_key.to_owned(), w_px);
 
-            // Cards on screen ask every frame: a known, running or queued request returns here
+            // Cards on screen ask every frame: a failed, running or queued request returns here
             // without reading the app state. A queued one moves to the back so it renders next.
             {
                 let Ok(mut guard) = self.inner.lock() else {
                     return;
                 };
-                if guard.pdf_cache.contains_key(&cache_key)
-                    || guard.pdf_failed.contains(&cache_key)
+                if guard.pdf_failed.contains(&cache_key)
                     || guard.pdf_active.contains(&cache_key)
                     || guard.bump_pending_pdf(&cache_key)
                 {
@@ -850,10 +818,11 @@ impl CardThumbs {
 
             if should_spawn {
                 let inner = Arc::clone(&self.inner);
+                let pdf_cache = Arc::clone(&self.pdf_cache);
                 cx.spawn(
                     async move |this: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
                         loop {
-                            let Some((epoch, job)) = pop_next_pdf_job(&inner) else {
+                            let Some((epoch, job)) = pop_next_pdf_job(&inner, &pdf_cache) else {
                                 break;
                             };
                             let key = job.key.clone();
@@ -861,7 +830,7 @@ impl CardThumbs {
                                 .background_executor()
                                 .spawn(async move { load_or_rasterize_pdf_thumb(&job) })
                                 .await;
-                            let drained = finish_pdf_job(&inner, epoch, key, rendered);
+                            let drained = finish_pdf_job(&inner, &pdf_cache, epoch, key, rendered);
                             if !notify_view(&inner, &this, drained, cx) {
                                 release_pdf_worker(&inner);
                                 break;
@@ -890,7 +859,9 @@ impl CardThumbs {
                 return;
             }
             let host_norm = host.trim().to_ascii_lowercase();
-            if !is_fetchable_host(&host_norm) {
+            // Zero-Mutex UI-thread hot path: already-decoded favicons return immediately.
+            if !is_fetchable_host(&host_norm) || self.favicon_cache.contains_key(host_norm.as_str())
+            {
                 return;
             }
 
@@ -898,8 +869,7 @@ impl CardThumbs {
                 let Ok(mut guard) = self.inner.lock() else {
                     return;
                 };
-                if guard.favicon_cache.contains_key(&host_norm)
-                    || guard.favicon_failed.contains(&host_norm)
+                if guard.favicon_failed.contains(&host_norm)
                     || guard.favicon_active.contains(&host_norm)
                 {
                     return;
@@ -915,10 +885,13 @@ impl CardThumbs {
 
             if should_spawn {
                 let inner = Arc::clone(&self.inner);
+                let favicon_cache = Arc::clone(&self.favicon_cache);
                 cx.spawn(
                     async move |this: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
                         loop {
-                            let Some((epoch, host_job)) = pop_next_favicon_job(&inner) else {
+                            let Some((epoch, host_job)) =
+                                pop_next_favicon_job(&inner, &favicon_cache)
+                            else {
                                 break;
                             };
                             let key = host_job.clone();
@@ -926,7 +899,8 @@ impl CardThumbs {
                                 .background_executor()
                                 .spawn(async move { load_or_fetch_favicon(&host_job) })
                                 .await;
-                            let drained = finish_favicon_job(&inner, epoch, key, fetched);
+                            let drained =
+                                finish_favicon_job(&inner, &favicon_cache, epoch, key, fetched);
                             if !notify_view(&inner, &this, drained, cx) {
                                 release_favicon_worker(&inner);
                                 break;
@@ -940,15 +914,19 @@ impl CardThumbs {
     }
 
     pub(crate) fn cached_pdf_thumb(&self, att_key: &str, tile_w: f32) -> Option<Arc<RenderImage>> {
-        let key = (att_key.to_owned(), quantize_thumb_w(tile_w));
-        let mut guard = self.inner.lock().ok()?;
-        guard.pdf_cache.get(&key).cloned()
+        let lookup = PdfThumbLookup(att_key, quantize_thumb_w(tile_w));
+        self.pdf_cache.get(&lookup).map(|entry| entry.image)
     }
 
     pub(crate) fn cached_site_favicon(&self, host: &str) -> Option<Arc<RenderImage>> {
-        let key = host.trim().to_ascii_lowercase();
-        let mut guard = self.inner.lock().ok()?;
-        guard.favicon_cache.get(&key).cloned()
+        let trimmed = host.trim();
+        if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            return self.favicon_cache.get(trimmed).map(|entry| entry.image);
+        }
+        let key = trimmed.to_ascii_lowercase();
+        self.favicon_cache
+            .get(key.as_str())
+            .map(|entry| entry.image)
     }
 }
 
@@ -993,10 +971,13 @@ fn notify_view(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn pop_next_pdf_job(inner: &Arc<Mutex<CardThumbsInner>>) -> Option<(u64, PdfThumbJob)> {
+fn pop_next_pdf_job(
+    inner: &Arc<Mutex<CardThumbsInner>>,
+    pdf_cache: &PdfThumbCache,
+) -> Option<(u64, PdfThumbJob)> {
     let mut guard = inner.lock().ok()?;
     while let Some(job) = guard.pop_pending_pdf() {
-        if guard.pdf_cache.contains_key(&job.key)
+        if pdf_cache.contains_key(&job.key)
             || guard.pdf_failed.contains(&job.key)
             || guard.pdf_active.contains(&job.key)
         {
@@ -1013,6 +994,7 @@ fn pop_next_pdf_job(inner: &Arc<Mutex<CardThumbsInner>>) -> Option<(u64, PdfThum
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_pdf_job(
     inner: &Arc<Mutex<CardThumbsInner>>,
+    pdf_cache: &PdfThumbCache,
     epoch: u64,
     key: PdfThumbKey,
     result: Option<Arc<RenderImage>>,
@@ -1023,7 +1005,7 @@ fn finish_pdf_job(
     if guard.generation == epoch {
         guard.pdf_active.remove(&key);
         match result {
-            Some(img) => guard.pdf_cache.insert(key, img),
+            Some(img) => pdf_cache.insert(key, WeightedImage::new(img)),
             None => record_failed(&mut guard.pdf_failed, key),
         }
     }
@@ -1038,10 +1020,13 @@ fn release_pdf_worker(inner: &Arc<Mutex<CardThumbsInner>>) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn pop_next_favicon_job(inner: &Arc<Mutex<CardThumbsInner>>) -> Option<(u64, String)> {
+fn pop_next_favicon_job(
+    inner: &Arc<Mutex<CardThumbsInner>>,
+    favicon_cache: &FaviconCache,
+) -> Option<(u64, String)> {
     let mut guard = inner.lock().ok()?;
     while let Some(host) = guard.pop_pending_favicon() {
-        if guard.favicon_cache.contains_key(&host)
+        if favicon_cache.contains_key(host.as_str())
             || guard.favicon_failed.contains(&host)
             || guard.favicon_active.contains(&host)
         {
@@ -1058,6 +1043,7 @@ fn pop_next_favicon_job(inner: &Arc<Mutex<CardThumbsInner>>) -> Option<(u64, Str
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_favicon_job(
     inner: &Arc<Mutex<CardThumbsInner>>,
+    favicon_cache: &FaviconCache,
     epoch: u64,
     host: String,
     result: Option<Arc<RenderImage>>,
@@ -1068,7 +1054,7 @@ fn finish_favicon_job(
     if guard.generation == epoch {
         guard.favicon_active.remove(&host);
         match result {
-            Some(img) => guard.favicon_cache.insert(host, img),
+            Some(img) => favicon_cache.insert(host, WeightedImage::new(img)),
             None => record_failed(&mut guard.favicon_failed, host),
         }
     }
@@ -1699,8 +1685,8 @@ mod tests {
         Some(map)
     }
 
-    fn make_dummy_render_image(seed: u8) -> Arc<RenderImage> {
-        let rgba = TestRgbaImage::from_pixel(1, 1, Rgba([seed, seed, seed, 255]));
+    fn make_sized_render_image(w: u32, h: u32, seed: u8) -> Arc<RenderImage> {
+        let rgba = TestRgbaImage::from_pixel(w, h, Rgba([seed, seed, seed, 255]));
         Arc::new(RenderImage::new(test_smallvec![TestFrame::new(rgba)]))
     }
 
@@ -1995,60 +1981,59 @@ mod tests {
     }
 
     #[test]
-    fn lru_eviction_bounds_card_thumbs() {
+    fn image_byte_weighter_and_byte_bounded_eviction() {
+        // Precomputed RGBA byte weight matches width * height * 4 and is never 0.
+        let img_32x16 = WeightedImage::new(make_sized_render_image(32, 16, 7));
+        assert_eq!(img_32x16.bytes, 32 * 16 * 4);
+        assert_eq!(ImageByteWeighter.weight(&"k", &img_32x16), 32 * 16 * 4);
+
+        let empty_img = WeightedImage::new(Arc::new(RenderImage::new(smallvec::SmallVec::<
+            [TestFrame; 1],
+        >::new())));
+        assert_eq!(empty_img.bytes, 1);
+        assert_eq!(ImageByteWeighter.weight(&"empty", &empty_img), 1);
+
+        // Byte-bounded eviction with quick_cache keeps total pixel bytes within cap.
+        let budget_bytes = 8 * 1024u64; // fits at most two 32x32 RGBA images (4 KiB each)
+        let bounded: PdfThumbCache = QuickCache::with_weighter(8, budget_bytes, ImageByteWeighter);
+        for i in 0..10u8 {
+            let key = (format!("ATT_{i}"), 96u32);
+            bounded.insert(key, WeightedImage::new(make_sized_render_image(32, 32, i)));
+        }
+        assert!(
+            bounded.weight() <= budget_bytes,
+            "cache weight {} exceeded {budget_bytes}",
+            bounded.weight()
+        );
+        assert!(bounded.len() <= 2);
+        assert!(bounded.len() >= 1);
+
+        // Lock-free CardThumbs cache lookups (borrowed PdfThumbLookup + case-insensitive host)
+        // and clear() reset both caches cleanly.
         let mut thumbs = CardThumbs::new();
+        assert!(thumbs.pdf_cache.capacity() >= MAX_PDF_THUMB_CACHE_BYTES);
+        assert!(thumbs.favicon_cache.capacity() >= MAX_FAVICON_CACHE_BYTES);
 
-        {
-            let mut guard = thumbs.inner.lock().expect("lock thumbs");
-            for i in 0..MAX_PDF_THUMBS {
-                let key = (format!("ATT_{i}"), 96u32);
-                guard
-                    .pdf_cache
-                    .insert(key, make_dummy_render_image((i % 255) as u8));
-            }
-            // Touch ATT_0 so ATT_1 becomes the least-recently-used entry.
-            assert!(guard.pdf_cache.get(&("ATT_0".to_owned(), 96)).is_some());
-            guard
-                .pdf_cache
-                .insert(("ATT_NEW".to_owned(), 96), make_dummy_render_image(42));
-            assert_eq!(guard.pdf_cache.len(), MAX_PDF_THUMBS);
-        }
+        thumbs.pdf_cache.insert(
+            ("ATT_0".to_owned(), 96),
+            WeightedImage::new(make_sized_render_image(64, 80, 1)),
+        );
+        thumbs.favicon_cache.insert(
+            "nature.com".to_owned(),
+            WeightedImage::new(make_sized_render_image(32, 32, 2)),
+        );
 
-        // ATT_1 (true LRU) must be evicted while touched ATT_0 and ATT_NEW remain cached.
-        assert!(thumbs.cached_pdf_thumb("ATT_1", 48.0).is_none());
         assert!(thumbs.cached_pdf_thumb("ATT_0", 48.0).is_some());
-        assert!(thumbs.cached_pdf_thumb("ATT_NEW", 48.0).is_some());
-
-        // Insert a burst well past capacity and verify strict upper bound.
-        {
-            let mut guard = thumbs.inner.lock().expect("lock thumbs");
-            for i in 0..25 {
-                let key = (format!("BURST_{i}"), 96u32);
-                guard
-                    .pdf_cache
-                    .insert(key, make_dummy_render_image(i as u8));
-            }
-            assert_eq!(guard.pdf_cache.len(), MAX_PDF_THUMBS);
-        }
-
-        // Verify favicon LRU bound too.
-        {
-            let mut guard = thumbs.inner.lock().expect("lock thumbs");
-            for i in 0..(MAX_FAVICONS + 15) {
-                let host = format!("host-{i}.example.org");
-                guard
-                    .favicon_cache
-                    .insert(host, make_dummy_render_image((i % 255) as u8));
-            }
-            assert_eq!(guard.favicon_cache.len(), MAX_FAVICONS);
-        }
-        assert!(thumbs.cached_site_favicon("host-0.example.org").is_none());
-        let last_host = format!("host-{}.example.org", MAX_FAVICONS + 14);
-        assert!(thumbs.cached_site_favicon(&last_host).is_some());
+        assert!(thumbs.cached_pdf_thumb("ATT_MISSING", 48.0).is_none());
+        assert!(thumbs.cached_site_favicon("nature.com").is_some());
+        assert!(thumbs.cached_site_favicon("  Nature.COM ").is_some());
+        assert!(thumbs.cached_site_favicon("unknown.example.org").is_none());
 
         thumbs.clear();
-        assert!(thumbs.cached_pdf_thumb("BURST_24", 48.0).is_none());
-        assert!(thumbs.cached_site_favicon(&last_host).is_none());
+        assert!(thumbs.pdf_cache.is_empty());
+        assert!(thumbs.favicon_cache.is_empty());
+        assert!(thumbs.cached_pdf_thumb("ATT_0", 48.0).is_none());
+        assert!(thumbs.cached_site_favicon("nature.com").is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
