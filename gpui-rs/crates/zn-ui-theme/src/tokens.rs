@@ -233,13 +233,308 @@ impl SectionHeaderStyle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BasePalette {
+    #[default]
+    Paper,
+    Slate,
+    Sepia,
+    RosePine,
+    Oled,
+}
+
+impl BasePalette {
+    pub const ALL: &'static [BasePalette] = &[
+        BasePalette::Paper,
+        BasePalette::Slate,
+        BasePalette::Sepia,
+        BasePalette::RosePine,
+        BasePalette::Oled,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Paper => "Quiet Paper",
+            Self::Slate => "Cool Slate",
+            Self::Sepia => "Warm Sepia",
+            Self::RosePine => "Rosé Pine",
+            Self::Oled => "True Black",
+        }
+    }
+
+    /// Returns `(bg_hex, accent_or_border_hex)` for palette preview cards in Settings.
+    pub fn swatch_hex(self, dark: bool) -> (u32, u32) {
+        match (self, dark) {
+            (Self::Paper, false) => (0xF7F6F3, 0x2B5FA8),
+            (Self::Paper, true) => (0x141413, 0x7BA3E6),
+            (Self::Slate, false) => (0xEEF2F6, 0x536175),
+            (Self::Slate, true) => (0x0E1117, 0x8B98AC),
+            (Self::Sepia, false) => (0xECE4D5, 0x6B5E4C),
+            (Self::Sepia, true) => (0x14110E, 0xA09382),
+            (Self::RosePine, false) => (0xF2E9E1, 0x907AA9),
+            (Self::RosePine, true) => (0x191724, 0xC4A7E7),
+            (Self::Oled, false) => (0xF0F0F3, 0x55555E),
+            (Self::Oled, true) => (0x000000, 0x92929D),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContrastLevel {
+    #[default]
+    Standard,
+    High,
+}
+
+impl ContrastLevel {
+    pub const ALL: &'static [ContrastLevel] = &[ContrastLevel::Standard, ContrastLevel::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::High => "High",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CornerStyle {
+    #[default]
+    Rounded,
+    Subtle,
+    Sharp,
+}
+
+impl CornerStyle {
+    pub const ALL: &'static [CornerStyle] = &[
+        CornerStyle::Rounded,
+        CornerStyle::Subtle,
+        CornerStyle::Sharp,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rounded => "Rounded",
+            Self::Subtle => "Subtle",
+            Self::Sharp => "Sharp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemHeaderStyle {
+    #[default]
+    Tinted,
+    Neutral,
+    Transparent,
+}
+
+impl ItemHeaderStyle {
+    pub const ALL: &'static [ItemHeaderStyle] = &[
+        ItemHeaderStyle::Tinted,
+        ItemHeaderStyle::Neutral,
+        ItemHeaderStyle::Transparent,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tinted => "Tinted",
+            Self::Neutral => "Neutral",
+            Self::Transparent => "Transparent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalColorStyle {
+    #[default]
+    Teal,
+    Accent,
+    Muted,
+    Custom,
+}
+
+impl JournalColorStyle {
+    pub const ALL: &'static [JournalColorStyle] = &[
+        JournalColorStyle::Teal,
+        JournalColorStyle::Accent,
+        JournalColorStyle::Muted,
+        JournalColorStyle::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Teal => "Teal",
+            Self::Accent => "Accent",
+            Self::Muted => "Muted",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+pub fn default_custom_journal() -> String {
+    "#1f7a62".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct ModeColorOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topbar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted_foreground: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_tint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orange: Option<String>,
+}
+
+impl ModeColorOverrides {
+    fn fields(&self) -> [(&'static str, Option<&str>); 12] {
+        [
+            ("canvas", self.canvas.as_deref()),
+            ("topbar", self.topbar.as_deref()),
+            ("background", self.background.as_deref()),
+            ("card", self.card.as_deref()),
+            ("muted", self.muted.as_deref()),
+            ("foreground", self.foreground.as_deref()),
+            ("muted_foreground", self.muted_foreground.as_deref()),
+            ("border", self.border.as_deref()),
+            ("primary", self.primary.as_deref()),
+            ("journal", self.journal.as_deref()),
+            ("header_tint", self.header_tint.as_deref()),
+            ("orange", self.orange.as_deref()),
+        ]
+    }
+
+    pub fn override_count(&self) -> usize {
+        self.fields()
+            .into_iter()
+            .filter(|(_, value)| value.map(str::trim).is_some_and(|s| !s.is_empty()))
+            .count()
+    }
+
+    fn validate(&self, mode: &str) -> Result<(), String> {
+        for (field, value) in self.fields() {
+            if let Some(raw) = value {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && parse_hex_color(trimmed).is_none() {
+                    return Err(format!(
+                        "Invalid hex color for {mode}.{field}: '{raw}' (expected #RRGGBB or #RGB)"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct CustomThemeOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_palette: Option<BasePalette>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<ContrastLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corners: Option<CornerStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_surface: Option<CardSurfaceStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_header: Option<SectionHeaderStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_header: Option<ItemHeaderStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_color: Option<JournalColorStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_font: Option<TitleFontChoice>,
+    #[serde(default)]
+    pub light: ModeColorOverrides,
+    #[serde(default)]
+    pub dark: ModeColorOverrides,
+}
+
+impl CustomThemeOverrides {
+    pub fn override_count(&self) -> usize {
+        let enum_overrides = usize::from(self.base_palette.is_some())
+            + usize::from(self.contrast.is_some())
+            + usize::from(self.corners.is_some())
+            + usize::from(self.card_surface.is_some())
+            + usize::from(self.section_header.is_some())
+            + usize::from(self.item_header.is_some())
+            + usize::from(self.journal_color.is_some())
+            + usize::from(self.title_font.is_some());
+        enum_overrides + self.light.override_count() + self.dark.override_count()
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        let parsed: Self =
+            serde_json::from_str(raw).map_err(|e| format!("Invalid theme JSON: {e}"))?;
+        parsed.light.validate("light")?;
+        parsed.dark.validate("dark")?;
+        Ok(parsed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ThemeAppearance {
+    #[serde(default)]
+    pub base_palette: BasePalette,
+    #[serde(default)]
+    pub contrast: ContrastLevel,
+    #[serde(default)]
+    pub corners: CornerStyle,
     #[serde(default)]
     pub title_font: TitleFontChoice,
     #[serde(default)]
     pub card_surface: CardSurfaceStyle,
     #[serde(default)]
     pub section_header: SectionHeaderStyle,
+    #[serde(default)]
+    pub item_header: ItemHeaderStyle,
+    #[serde(default)]
+    pub journal_color: JournalColorStyle,
+    #[serde(default = "default_custom_journal")]
+    pub custom_journal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_theme: Option<CustomThemeOverrides>,
+}
+
+impl Default for ThemeAppearance {
+    fn default() -> Self {
+        Self {
+            base_palette: BasePalette::default(),
+            contrast: ContrastLevel::default(),
+            corners: CornerStyle::default(),
+            title_font: TitleFontChoice::default(),
+            card_surface: CardSurfaceStyle::default(),
+            section_header: SectionHeaderStyle::default(),
+            item_header: ItemHeaderStyle::default(),
+            journal_color: JournalColorStyle::default(),
+            custom_journal: default_custom_journal(),
+            custom_theme: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -384,6 +679,11 @@ pub struct ThemeTokens {
     pub orange: Hsla,
     pub amber: Hsla,
 
+    pub radius_sm: f32,
+    pub radius_md: f32,
+    pub radius_lg: f32,
+    pub radius_panel: f32,
+
     /// Colours and numbers of the glass look (translucent list, pointer glow, pressed buttons).
     pub glass: GlassTokens,
 }
@@ -433,8 +733,9 @@ impl ThemeTokens {
         )
     }
 
-    /// Build theme tokens with full appearance customization (heading font, card surface, and
-    /// section header treatment). `system_dark` only matters when `mode` is `System`.
+    /// Build theme tokens with full appearance customization (palette, contrast, corner radius,
+    /// heading font, card surface, header styling, journal color, and custom JSON overrides).
+    /// `system_dark` only matters when `mode` is `System`.
     pub fn build_with_appearance(
         mode: ThemeMode,
         system_dark: bool,
@@ -450,9 +751,53 @@ impl ThemeTokens {
             ThemeMode::System => system_dark,
         };
         let scale = (base_size / 13.0).clamp(0.85, 1.35);
+
+        let ct = appearance.custom_theme.as_ref();
+        let base_palette = ct
+            .and_then(|c| c.base_palette)
+            .unwrap_or(appearance.base_palette);
+        let contrast = ct.and_then(|c| c.contrast).unwrap_or(appearance.contrast);
+        let corners = ct.and_then(|c| c.corners).unwrap_or(appearance.corners);
+        let title_font = ct
+            .and_then(|c| c.title_font)
+            .unwrap_or(appearance.title_font);
+        let card_surface = ct
+            .and_then(|c| c.card_surface)
+            .unwrap_or(appearance.card_surface);
+        let section_header = ct
+            .and_then(|c| c.section_header)
+            .unwrap_or(appearance.section_header);
+        let item_header = ct
+            .and_then(|c| c.item_header)
+            .unwrap_or(appearance.item_header);
+        let journal_color = ct
+            .and_then(|c| c.journal_color)
+            .unwrap_or(appearance.journal_color);
+
+        let resolved_appearance = ThemeAppearance {
+            base_palette,
+            contrast,
+            corners,
+            title_font,
+            card_surface,
+            section_header,
+            item_header,
+            journal_color,
+            custom_journal: appearance.custom_journal,
+            custom_theme: appearance.custom_theme,
+        };
+
+        let (radius_sm, radius_md, radius_lg, radius_panel) = match corners {
+            CornerStyle::Rounded => (4.0, 7.0, 10.0, 14.0),
+            CornerStyle::Subtle => (2.5, 4.0, 6.0, 8.0),
+            CornerStyle::Sharp => (1.0, 1.5, 2.0, 2.0),
+        };
+
         let font_sans = SharedString::from(font_choice.family());
-        let font_title = appearance.title_font.font_family(&font_sans);
+        let font_title = title_font.font_family(&font_sans);
         let font_card_title = font_title.clone();
+        let high_contrast = contrast == ContrastLevel::High;
+        let glass = GlassTokens::for_palette(base_palette, dark, high_contrast);
 
         let mut t = if !dark {
             Self {
@@ -463,7 +808,7 @@ impl ThemeTokens {
                 font_choice,
                 base_size,
                 scale,
-                appearance,
+                appearance: resolved_appearance,
                 font_sans,
                 font_title,
                 font_card_title,
@@ -503,7 +848,11 @@ impl ThemeTokens {
                 error_foreground: rgb(0xB32A24).into(),
                 orange: rgb(0xD9622B).into(),
                 amber: rgb(0xF59E0B).into(),
-                glass: GlassTokens::build(false),
+                radius_sm,
+                radius_md,
+                radius_lg,
+                radius_panel,
+                glass,
             }
         } else {
             Self {
@@ -514,7 +863,7 @@ impl ThemeTokens {
                 font_choice,
                 base_size,
                 scale,
-                appearance,
+                appearance: resolved_appearance,
                 font_sans,
                 font_title,
                 font_card_title,
@@ -554,34 +903,363 @@ impl ThemeTokens {
                 error_foreground: rgb(0xF0877E).into(),
                 orange: rgb(0xD9622B).into(),
                 amber: rgb(0xF59E0B).into(),
-                glass: GlassTokens::build(true),
+                radius_sm,
+                radius_md,
+                radius_lg,
+                radius_panel,
+                glass,
             }
         };
 
+        // 2. Apply BasePalette base surfaces.
+        Self::apply_base_palette(&mut t, base_palette, scheme);
+
+        // 3. Apply ColorSchemeId accent & custom accent.
         if scheme != ColorSchemeId::Paper {
             let p = if scheme == ColorSchemeId::Custom {
                 parse_hex_color(custom_accent).unwrap_or_else(|| rgb(0x2F6FDC).into())
             } else {
                 rgb(scheme.swatch_hex(dark)).into()
             };
-            t.primary = p;
-            t.ring = p;
-            t.header_tint = mix_hsla(p, 0.04, t.background);
-            t.primary_soft = mix_hsla(p, 0.08, t.background);
-            t.primary_tint = mix_hsla(p, 0.15, t.background);
-            t.primary_line = mix_hsla(p, 0.30, t.background);
-            t.primary_deep = mix_hsla(
-                p,
-                if dark { 0.70 } else { 0.80 },
-                if dark {
-                    rgb(0xFFFFFF).into()
-                } else {
-                    rgb(0x000000).into()
-                },
-            );
+            Self::apply_primary_accent(&mut t, p);
+        }
+
+        // 4. Apply JournalColorStyle.
+        match journal_color {
+            JournalColorStyle::Teal => {}
+            JournalColorStyle::Accent => {
+                t.journal = t.primary_deep;
+            }
+            JournalColorStyle::Muted => {
+                t.journal = t.muted_foreground;
+            }
+            JournalColorStyle::Custom => {
+                if let Some(c) = parse_hex_color(&t.appearance.custom_journal) {
+                    t.journal = c;
+                }
+            }
+        }
+
+        // 5. Apply ContrastLevel::High.
+        if high_contrast {
+            t.border = mix_hsla(t.foreground, 0.32, t.border);
+            t.border_soft = mix_hsla(t.foreground, 0.22, t.border_soft);
+            t.input = mix_hsla(t.foreground, 0.30, t.input);
+            t.muted_foreground = mix_hsla(t.muted_foreground, 0.28, t.foreground);
+            t.primary_line = mix_hsla(t.primary, 0.55, t.background);
+            if journal_color == JournalColorStyle::Muted {
+                t.journal = t.muted_foreground;
+            }
+        }
+
+        // 6. Apply CustomThemeOverrides per-mode hex color overrides.
+        let mode_overrides = t.appearance.custom_theme.as_ref().map(|ct| {
+            if dark {
+                ct.dark.clone()
+            } else {
+                ct.light.clone()
+            }
+        });
+        if let Some(ov) = mode_overrides {
+            Self::apply_mode_overrides(&mut t, &ov, high_contrast, journal_color);
         }
 
         t
+    }
+
+    fn apply_base_palette(t: &mut Self, palette: BasePalette, scheme: ColorSchemeId) {
+        match (palette, t.dark) {
+            (BasePalette::Paper, _) => {}
+            (BasePalette::Slate, false) => {
+                t.canvas = rgb(0xEEF2F6).into();
+                t.topbar = rgb(0xF5F8FB).into();
+                t.background = rgb(0xFFFFFF).into();
+                t.card = rgb(0xF8FAFC).into();
+                t.muted = rgb(0xE8EEF5).into();
+                t.popover = rgb(0xFFFFFF).into();
+                t.border = rgb(0xD5DFE9).into();
+                t.border_soft = rgb(0xE5ECF3).into();
+                t.input = rgb(0xC2CEDC).into();
+                t.foreground = rgb(0x141B24).into();
+                t.popover_foreground = t.foreground;
+                t.muted_foreground = rgb(0x536175).into();
+                t.secondary = rgb(0xE8EEF5).into();
+                t.secondary_foreground = rgb(0x283546).into();
+                t.accent = rgb(0xE8EEF5).into();
+                t.accent_foreground = t.foreground;
+            }
+            (BasePalette::Slate, true) => {
+                t.canvas = rgb(0x0E1117).into();
+                t.topbar = rgb(0x13171F).into();
+                t.background = rgb(0x181C24).into();
+                t.card = rgb(0x13171F).into();
+                t.muted = rgb(0x202633).into();
+                t.popover = rgb(0x1E2430).into();
+                t.border = rgb(0x2D3545).into();
+                t.border_soft = rgb(0x222936).into();
+                t.input = rgb(0x3B4559).into();
+                t.foreground = rgb(0xE6EDF6).into();
+                t.popover_foreground = t.foreground;
+                t.muted_foreground = rgb(0x8B98AC).into();
+                t.secondary = rgb(0x232A38).into();
+                t.secondary_foreground = rgb(0xD5DFE9).into();
+                t.accent = rgb(0x232A38).into();
+                t.accent_foreground = t.foreground;
+            }
+            (BasePalette::Sepia, false) => {
+                t.canvas = rgb(0xECE4D5).into();
+                t.topbar = rgb(0xF4EDE0).into();
+                t.background = rgb(0xFAF6EE).into();
+                t.card = rgb(0xF5EFE4).into();
+                t.muted = rgb(0xE9DFCD).into();
+                t.popover = rgb(0xFAF6EE).into();
+                t.border = rgb(0xD6C9B4).into();
+                t.border_soft = rgb(0xE6DCCB).into();
+                t.input = rgb(0xC5B69D).into();
+                t.foreground = rgb(0x2B241B).into();
+                t.popover_foreground = t.foreground;
+                t.muted_foreground = rgb(0x6B5E4C).into();
+                t.secondary = rgb(0xECE3D3).into();
+                t.secondary_foreground = rgb(0x413729).into();
+                t.accent = rgb(0xECE3D3).into();
+                t.accent_foreground = t.foreground;
+            }
+            (BasePalette::Sepia, true) => {
+                t.canvas = rgb(0x14110E).into();
+                t.topbar = rgb(0x1B1713).into();
+                t.background = rgb(0x211D18).into();
+                t.card = rgb(0x1B1713).into();
+                t.muted = rgb(0x2A241E).into();
+                t.popover = rgb(0x26211B).into();
+                t.border = rgb(0x3A322A).into();
+                t.border_soft = rgb(0x2D2721).into();
+                t.input = rgb(0x4A4036).into();
+                t.foreground = rgb(0xEDE6DA).into();
+                t.popover_foreground = t.foreground;
+                t.muted_foreground = rgb(0xA09382).into();
+                t.secondary = rgb(0x2C2620).into();
+                t.secondary_foreground = rgb(0xDFD6C7).into();
+                t.accent = rgb(0x2C2620).into();
+                t.accent_foreground = t.foreground;
+            }
+            (BasePalette::RosePine, false) => {
+                // Authentic Rosé Pine Dawn (Light)
+                t.canvas = rgb(0xF2E9E1).into();
+                t.topbar = rgb(0xFAF4ED).into();
+                t.background = rgb(0xFFFAF3).into();
+                t.card = rgb(0xFAF4ED).into();
+                t.muted = rgb(0xF2E9E1).into();
+                t.popover = rgb(0xFFFAF3).into();
+                t.border = rgb(0xDFDAD9).into();
+                t.border_soft = rgb(0xF4EDE8).into();
+                t.input = rgb(0xCECACD).into();
+                t.foreground = rgb(0x575279).into();
+                t.popover_foreground = t.foreground;
+                t.muted_foreground = rgb(0x797593).into();
+                t.secondary = rgb(0xF2E9E1).into();
+                t.secondary_foreground = t.foreground;
+                t.accent = rgb(0xF4EDE8).into();
+                t.accent_foreground = t.foreground;
+                t.journal = rgb(0x286983).into(); // Pine
+                t.orange = rgb(0xD7827E).into(); // Rose
+                if scheme == ColorSchemeId::Paper {
+                    let iris: Hsla = rgb(0x907AA9).into();
+                    t.primary = iris;
+                    t.ring = iris;
+                    t.primary_deep = rgb(0x796294).into();
+                    t.header_tint = rgb(0xF4EEF7).into();
+                    t.primary_soft = mix_hsla(iris, 0.08, t.background);
+                    t.primary_tint = mix_hsla(iris, 0.15, t.background);
+                    t.primary_line = mix_hsla(iris, 0.30, t.background);
+                }
+            }
+            (BasePalette::RosePine, true) => {
+                // Authentic Rosé Pine Main (Dark)
+                t.canvas = rgb(0x191724).into();
+                t.topbar = rgb(0x1F1D2E).into();
+                t.background = rgb(0x1F1D2E).into();
+                t.card = rgb(0x191724).into();
+                t.muted = rgb(0x26233A).into();
+                t.popover = rgb(0x26233A).into();
+                t.border = rgb(0x403D52).into();
+                t.border_soft = rgb(0x2A273F).into();
+                t.input = rgb(0x524F67).into();
+                t.foreground = rgb(0xE0DEF4).into();
+                t.popover_foreground = t.foreground;
+                t.muted_foreground = rgb(0x908CAA).into();
+                t.secondary = rgb(0x26233A).into();
+                t.secondary_foreground = t.foreground;
+                t.accent = rgb(0x2A273F).into();
+                t.accent_foreground = t.foreground;
+                t.journal = rgb(0x9CCFD8).into(); // Foam
+                t.orange = rgb(0xEBBCBA).into(); // Rose
+                if scheme == ColorSchemeId::Paper {
+                    let iris: Hsla = rgb(0xC4A7E7).into();
+                    t.primary = iris;
+                    t.ring = iris;
+                    t.primary_foreground = rgb(0x191724).into();
+                    t.primary_deep = rgb(0xC4A7E7).into();
+                    t.header_tint = rgb(0x242038).into();
+                    t.primary_soft = mix_hsla(iris, 0.10, t.background);
+                    t.primary_tint = mix_hsla(iris, 0.18, t.background);
+                    t.primary_line = mix_hsla(iris, 0.32, t.background);
+                }
+            }
+            (BasePalette::Oled, false) => {
+                t.canvas = rgb(0xF0F0F3).into();
+                t.topbar = rgb(0xF8F8FA).into();
+                t.background = rgb(0xFFFFFF).into();
+                t.card = rgb(0xF9F9FB).into();
+                t.muted = rgb(0xECECF0).into();
+                t.popover = rgb(0xFFFFFF).into();
+                t.border = rgb(0xD4D4DC).into();
+                t.border_soft = rgb(0xE6E6EC).into();
+                t.input = rgb(0xC2C2CC).into();
+                t.foreground = rgb(0x111114).into();
+                t.popover_foreground = t.foreground;
+                t.muted_foreground = rgb(0x55555E).into();
+                t.secondary = rgb(0xECECF0).into();
+                t.secondary_foreground = rgb(0x2B2B33).into();
+                t.accent = rgb(0xECECF0).into();
+                t.accent_foreground = t.foreground;
+            }
+            (BasePalette::Oled, true) => {
+                t.canvas = rgb(0x000000).into();
+                t.topbar = rgb(0x08080A).into();
+                t.background = rgb(0x0D0D0F).into();
+                t.card = rgb(0x060607).into();
+                t.muted = rgb(0x161619).into();
+                t.popover = rgb(0x121215).into();
+                t.border = rgb(0x28282E).into();
+                t.border_soft = rgb(0x1C1C21).into();
+                t.input = rgb(0x36363E).into();
+                t.foreground = rgb(0xF4F4F6).into();
+                t.popover_foreground = t.foreground;
+                t.muted_foreground = rgb(0x92929D).into();
+                t.secondary = rgb(0x18181C).into();
+                t.secondary_foreground = rgb(0xE2E2E8).into();
+                t.accent = rgb(0x18181C).into();
+                t.accent_foreground = t.foreground;
+            }
+        }
+    }
+
+    fn apply_primary_accent(t: &mut Self, p: Hsla) {
+        t.primary = p;
+        t.ring = p;
+        t.header_tint = mix_hsla(p, 0.04, t.background);
+        t.primary_soft = mix_hsla(p, 0.08, t.background);
+        t.primary_tint = mix_hsla(p, 0.15, t.background);
+        t.primary_line = mix_hsla(p, 0.30, t.background);
+        t.primary_deep = mix_hsla(
+            p,
+            if t.dark { 0.70 } else { 0.80 },
+            if t.dark {
+                rgb(0xFFFFFF).into()
+            } else {
+                rgb(0x000000).into()
+            },
+        );
+    }
+
+    fn apply_mode_overrides(
+        t: &mut Self,
+        ov: &ModeColorOverrides,
+        high_contrast: bool,
+        journal_color: JournalColorStyle,
+    ) {
+        let parse = |opt: &Option<String>| opt.as_deref().and_then(parse_hex_color);
+        if let Some(c) = parse(&ov.canvas) {
+            t.canvas = c;
+        }
+        if let Some(c) = parse(&ov.topbar) {
+            t.topbar = c;
+        }
+        if let Some(c) = parse(&ov.background) {
+            t.background = c;
+        }
+        if let Some(c) = parse(&ov.card) {
+            t.card = c;
+        }
+        if let Some(c) = parse(&ov.muted) {
+            t.muted = c;
+        }
+        if let Some(c) = parse(&ov.foreground) {
+            t.foreground = c;
+            t.popover_foreground = c;
+            t.accent_foreground = c;
+        }
+        if let Some(c) = parse(&ov.muted_foreground) {
+            t.muted_foreground = c;
+            if journal_color == JournalColorStyle::Muted {
+                t.journal = c;
+            }
+        }
+        if let Some(c) = parse(&ov.border) {
+            t.border = c;
+            t.border_soft = mix_hsla(c, 0.65, t.background);
+        }
+        if let Some(c) = parse(&ov.orange) {
+            t.orange = c;
+        }
+        if let Some(p) = parse(&ov.primary) {
+            Self::apply_primary_accent(t, p);
+            if high_contrast {
+                t.primary_line = mix_hsla(p, 0.55, t.background);
+            }
+            if journal_color == JournalColorStyle::Accent {
+                t.journal = t.primary_deep;
+            }
+        }
+        if let Some(c) = parse(&ov.header_tint) {
+            t.header_tint = c;
+        }
+        if let Some(c) = parse(&ov.journal) {
+            t.journal = c;
+        }
+    }
+
+    /// Exports light and dark theme tokens plus active appearance settings as pretty-printed JSON
+    /// compatible with [`CustomThemeOverrides::from_json`].
+    pub fn export_theme_json(
+        light: &ThemeTokens,
+        dark: &ThemeTokens,
+        name: Option<&str>,
+    ) -> String {
+        let mode_colors = |t: &ThemeTokens| ModeColorOverrides {
+            canvas: Some(hsla_to_hex(t.canvas)),
+            topbar: Some(hsla_to_hex(t.topbar)),
+            background: Some(hsla_to_hex(t.background)),
+            card: Some(hsla_to_hex(t.card)),
+            muted: Some(hsla_to_hex(t.muted)),
+            foreground: Some(hsla_to_hex(t.foreground)),
+            muted_foreground: Some(hsla_to_hex(t.muted_foreground)),
+            border: Some(hsla_to_hex(t.border)),
+            primary: Some(hsla_to_hex(t.primary)),
+            journal: Some(hsla_to_hex(t.journal)),
+            header_tint: Some(hsla_to_hex(t.header_tint)),
+            orange: Some(hsla_to_hex(t.orange)),
+        };
+        let app = &light.appearance;
+        let export = CustomThemeOverrides {
+            name: name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| app.custom_theme.as_ref().and_then(|ct| ct.name.clone()))
+                .or_else(|| Some(format!("{} Custom", app.base_palette.label()))),
+            base_palette: Some(app.base_palette),
+            contrast: Some(app.contrast),
+            corners: Some(app.corners),
+            card_surface: Some(app.card_surface),
+            section_header: Some(app.section_header),
+            item_header: Some(app.item_header),
+            journal_color: Some(app.journal_color),
+            title_font: Some(app.title_font),
+            light: mode_colors(light),
+            dark: mode_colors(dark),
+        };
+        serde_json::to_string_pretty(&export).unwrap_or_else(|_| "{}".to_owned())
     }
 
     pub fn sp(&self, v: f32) -> gpui::Pixels {
@@ -674,6 +1352,15 @@ impl ThemeTokens {
     /// Hover surface for collapsible group headers and item-pane accordion headers.
     pub fn section_header_hover(&self) -> Hsla {
         self.glass.row_hover
+    }
+
+    /// Background fill for the item-pane top header band.
+    pub fn item_header_bg(&self) -> Hsla {
+        match self.appearance.item_header {
+            ItemHeaderStyle::Tinted => self.header_tint,
+            ItemHeaderStyle::Neutral => self.section_header_bg(),
+            ItemHeaderStyle::Transparent => gpui::transparent_black(),
+        }
     }
 
     /// Resting fill for item cards in the library list.
@@ -912,6 +1599,14 @@ pub fn parse_hex_color(s: &str) -> Option<Hsla> {
     } else {
         None
     }
+}
+
+fn hsla_to_hex(color: Hsla) -> String {
+    let rgba: gpui::Rgba = color.into();
+    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{r:02x}{g:02x}{b:02x}")
 }
 
 /// Deterministic Quiet Paper folder color (FNV-1a hash matching `sidebar/parts.tsx`).
@@ -1305,5 +2000,411 @@ mod tests {
 
         assert_eq!(light.floating_surface_alpha(), 0.91);
         assert_eq!(dark.floating_surface_alpha(), 0.88);
+    }
+
+    #[test]
+    fn base_palettes_apply_exact_colors_including_rose_pine_and_preserve_paper_glass() {
+        assert_eq!(BasePalette::default(), BasePalette::Paper);
+        assert_eq!(BasePalette::ALL.len(), 5);
+        for &palette in BasePalette::ALL {
+            assert!(!palette.label().is_empty());
+            let (light_bg, light_acc) = palette.swatch_hex(false);
+            let (dark_bg, dark_acc) = palette.swatch_hex(true);
+            assert_ne!(light_bg, dark_bg);
+            assert_ne!(light_bg, light_acc);
+            assert_ne!(dark_bg, dark_acc);
+        }
+
+        // Paper + Standard contrast keeps GlassTokens byte-identical to GlassTokens::build.
+        for dark in [false, true] {
+            assert_eq!(
+                GlassTokens::for_palette(BasePalette::Paper, dark, false),
+                GlassTokens::build(dark)
+            );
+        }
+
+        // Authentic Rosé Pine Dawn (Light) & Rosé Pine Main (Dark)
+        let rp_light = ThemeTokens::build_with_appearance(
+            ThemeMode::Light,
+            false,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                base_palette: BasePalette::RosePine,
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(rp_light.canvas, rgb(0xF2E9E1).into());
+        assert_eq!(rp_light.topbar, rgb(0xFAF4ED).into());
+        assert_eq!(rp_light.background, rgb(0xFFFAF3).into());
+        assert_eq!(rp_light.card, rgb(0xFAF4ED).into());
+        assert_eq!(rp_light.muted, rgb(0xF2E9E1).into());
+        assert_eq!(rp_light.popover, rgb(0xFFFAF3).into());
+        assert_eq!(rp_light.border, rgb(0xDFDAD9).into());
+        assert_eq!(rp_light.border_soft, rgb(0xF4EDE8).into());
+        assert_eq!(rp_light.foreground, rgb(0x575279).into());
+        assert_eq!(rp_light.muted_foreground, rgb(0x797593).into());
+        assert_eq!(rp_light.journal, rgb(0x286983).into());
+        assert_eq!(rp_light.orange, rgb(0xD7827E).into());
+        assert_eq!(rp_light.primary, rgb(0x907AA9).into());
+        assert_eq!(rp_light.primary_deep, rgb(0x796294).into());
+        assert_eq!(rp_light.header_tint, rgb(0xF4EEF7).into());
+
+        let rp_dark = ThemeTokens::build_with_appearance(
+            ThemeMode::Dark,
+            true,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                base_palette: BasePalette::RosePine,
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(rp_dark.canvas, rgb(0x191724).into());
+        assert_eq!(rp_dark.topbar, rgb(0x1F1D2E).into());
+        assert_eq!(rp_dark.background, rgb(0x1F1D2E).into());
+        assert_eq!(rp_dark.card, rgb(0x191724).into());
+        assert_eq!(rp_dark.muted, rgb(0x26233A).into());
+        assert_eq!(rp_dark.popover, rgb(0x26233A).into());
+        assert_eq!(rp_dark.border, rgb(0x403D52).into());
+        assert_eq!(rp_dark.border_soft, rgb(0x2A273F).into());
+        assert_eq!(rp_dark.foreground, rgb(0xE0DEF4).into());
+        assert_eq!(rp_dark.muted_foreground, rgb(0x908CAA).into());
+        assert_eq!(rp_dark.journal, rgb(0x9CCFD8).into());
+        assert_eq!(rp_dark.orange, rgb(0xEBBCBA).into());
+        assert_eq!(rp_dark.primary, rgb(0xC4A7E7).into());
+        assert_eq!(rp_dark.primary_deep, rgb(0xC4A7E7).into());
+        assert_eq!(rp_dark.header_tint, rgb(0x242038).into());
+
+        // Slate, Sepia, and OLED palettes apply their exact surfaces.
+        let slate_light = ThemeTokens::build_with_appearance(
+            ThemeMode::Light,
+            false,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                base_palette: BasePalette::Slate,
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(slate_light.canvas, rgb(0xEEF2F6).into());
+        assert_eq!(slate_light.foreground, rgb(0x141B24).into());
+
+        let sepia_dark = ThemeTokens::build_with_appearance(
+            ThemeMode::Dark,
+            true,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                base_palette: BasePalette::Sepia,
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(sepia_dark.canvas, rgb(0x14110E).into());
+        assert_eq!(sepia_dark.foreground, rgb(0xEDE6DA).into());
+
+        let oled_dark = ThemeTokens::build_with_appearance(
+            ThemeMode::Dark,
+            true,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                base_palette: BasePalette::Oled,
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(oled_dark.canvas, rgb(0x000000).into());
+        assert_eq!(oled_dark.popover, rgb(0x121215).into());
+        assert_eq!(oled_dark.foreground, rgb(0xF4F4F6).into());
+    }
+
+    #[test]
+    fn contrast_corners_item_header_and_journal_color_styles_apply_cleanly() {
+        // High contrast strengthens borders, glass borders, muted text, and primary_line.
+        for (mode, dark) in [(ThemeMode::Light, false), (ThemeMode::Dark, true)] {
+            let std_tok = ThemeTokens::build_with_appearance(
+                mode,
+                dark,
+                ColorSchemeId::Paper,
+                "#2f6fdc",
+                FontChoice::Inter,
+                13.0,
+                ThemeAppearance::default(),
+            );
+            let high_tok = ThemeTokens::build_with_appearance(
+                mode,
+                dark,
+                ColorSchemeId::Paper,
+                "#2f6fdc",
+                FontChoice::Inter,
+                13.0,
+                ThemeAppearance {
+                    contrast: ContrastLevel::High,
+                    ..ThemeAppearance::default()
+                },
+            );
+            assert_eq!(
+                high_tok.muted_foreground,
+                mix_hsla(std_tok.muted_foreground, 0.28, std_tok.foreground)
+            );
+            assert_ne!(high_tok.border, std_tok.border);
+            assert_ne!(high_tok.border_soft, std_tok.border_soft);
+            assert_ne!(high_tok.primary_line, std_tok.primary_line);
+            assert!(high_tok.glass.panel_border.a > std_tok.glass.panel_border.a);
+            assert!(high_tok.glass.row_border.a > std_tok.glass.row_border.a);
+        }
+
+        // Corner styles map to exact radius tokens.
+        for (style, expected) in [
+            (CornerStyle::Rounded, (4.0, 7.0, 10.0, 14.0)),
+            (CornerStyle::Subtle, (2.5, 4.0, 6.0, 8.0)),
+            (CornerStyle::Sharp, (1.0, 1.5, 2.0, 2.0)),
+        ] {
+            let t = ThemeTokens::build_with_appearance(
+                ThemeMode::Light,
+                false,
+                ColorSchemeId::Paper,
+                "#2f6fdc",
+                FontChoice::Inter,
+                13.0,
+                ThemeAppearance {
+                    corners: style,
+                    ..ThemeAppearance::default()
+                },
+            );
+            assert_eq!(
+                (t.radius_sm, t.radius_md, t.radius_lg, t.radius_panel),
+                expected
+            );
+        }
+
+        // Item header styles.
+        let tinted_hdr = ThemeTokens::build_with_appearance(
+            ThemeMode::Light,
+            false,
+            ColorSchemeId::Teal,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                item_header: ItemHeaderStyle::Tinted,
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(tinted_hdr.item_header_bg(), tinted_hdr.header_tint);
+
+        let neutral_hdr = ThemeTokens::build_with_appearance(
+            ThemeMode::Light,
+            false,
+            ColorSchemeId::Teal,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                item_header: ItemHeaderStyle::Neutral,
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(
+            neutral_hdr.item_header_bg(),
+            neutral_hdr.section_header_bg()
+        );
+
+        let transparent_hdr = ThemeTokens::build_with_appearance(
+            ThemeMode::Light,
+            false,
+            ColorSchemeId::Teal,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                item_header: ItemHeaderStyle::Transparent,
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(transparent_hdr.item_header_bg(), gpui::transparent_black());
+
+        // Journal color styles.
+        let j_accent = ThemeTokens::build_with_appearance(
+            ThemeMode::Light,
+            false,
+            ColorSchemeId::Violet,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                journal_color: JournalColorStyle::Accent,
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(j_accent.journal, j_accent.primary_deep);
+
+        let j_muted = ThemeTokens::build_with_appearance(
+            ThemeMode::Light,
+            false,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                journal_color: JournalColorStyle::Muted,
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(j_muted.journal, j_muted.muted_foreground);
+
+        let j_custom = ThemeTokens::build_with_appearance(
+            ThemeMode::Light,
+            false,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                journal_color: JournalColorStyle::Custom,
+                custom_journal: "#9b2c6f".to_owned(),
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(j_custom.journal, rgb(0x9B2C6F).into());
+
+        let j_fallback = ThemeTokens::build_with_appearance(
+            ThemeMode::Light,
+            false,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                journal_color: JournalColorStyle::Custom,
+                custom_journal: "not-a-color".to_owned(),
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(j_fallback.journal, rgb(0x1F7A62).into());
+    }
+
+    #[test]
+    fn custom_theme_json_export_import_round_trip_and_invalid_hex_rejection() {
+        let appearance = ThemeAppearance {
+            base_palette: BasePalette::RosePine,
+            contrast: ContrastLevel::Standard,
+            corners: CornerStyle::Subtle,
+            title_font: TitleFontChoice::SourceSerif4,
+            card_surface: CardSurfaceStyle::Outlined,
+            section_header: SectionHeaderStyle::Tinted,
+            item_header: ItemHeaderStyle::Neutral,
+            journal_color: JournalColorStyle::Teal,
+            custom_journal: default_custom_journal(),
+            custom_theme: None,
+        };
+        let light = ThemeTokens::build_with_appearance(
+            ThemeMode::Light,
+            false,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            appearance.clone(),
+        );
+        let dark = ThemeTokens::build_with_appearance(
+            ThemeMode::Dark,
+            true,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            appearance,
+        );
+
+        let exported = ThemeTokens::export_theme_json(&light, &dark, Some("Scholar Dawn"));
+        let parsed = CustomThemeOverrides::from_json(&exported).expect("valid exported JSON");
+        assert_eq!(parsed.name.as_deref(), Some("Scholar Dawn"));
+        assert_eq!(parsed.base_palette, Some(BasePalette::RosePine));
+        assert_eq!(parsed.corners, Some(CornerStyle::Subtle));
+        assert_eq!(parsed.light.override_count(), 12);
+        assert_eq!(parsed.dark.override_count(), 12);
+        assert_eq!(parsed.override_count(), 8 + 12 + 12);
+
+        let rebuilt_light = ThemeTokens::build_with_appearance(
+            ThemeMode::Light,
+            false,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                custom_theme: Some(parsed.clone()),
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(rebuilt_light.canvas, light.canvas);
+        assert_eq!(rebuilt_light.primary, light.primary);
+        assert_eq!(rebuilt_light.journal, light.journal);
+        assert_eq!(rebuilt_light.header_tint, light.header_tint);
+        assert_eq!(rebuilt_light.radius_panel, 8.0);
+        assert_eq!(rebuilt_light.font_title.as_ref(), "Source Serif 4");
+
+        let rebuilt_dark = ThemeTokens::build_with_appearance(
+            ThemeMode::Dark,
+            true,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                custom_theme: Some(parsed),
+                ..ThemeAppearance::default()
+            },
+        );
+        assert_eq!(rebuilt_dark.canvas, dark.canvas);
+        assert_eq!(rebuilt_dark.primary, dark.primary);
+        assert_eq!(rebuilt_dark.journal, dark.journal);
+
+        // Overriding primary alone automatically recomputes derived primary_* and header_tint.
+        let primary_only = CustomThemeOverrides::from_json(
+            r##"{"name":"Emerald","light":{"primary":"#0f766e"}}"##,
+        )
+        .expect("primary-only custom theme");
+        assert_eq!(primary_only.override_count(), 1);
+        let derived = ThemeTokens::build_with_appearance(
+            ThemeMode::Light,
+            false,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+            ThemeAppearance {
+                custom_theme: Some(primary_only),
+                ..ThemeAppearance::default()
+            },
+        );
+        let p: Hsla = rgb(0x0F766E).into();
+        assert_eq!(derived.primary, p);
+        assert_eq!(derived.primary_soft, mix_hsla(p, 0.08, derived.background));
+        assert_eq!(derived.header_tint, mix_hsla(p, 0.04, derived.background));
+
+        // Invalid hex colors and invalid JSON are rejected with clear errors.
+        let bad_hex =
+            CustomThemeOverrides::from_json(r##"{"dark":{"canvas":"not-hex"}}"##).unwrap_err();
+        assert!(
+            bad_hex.contains("dark.canvas"),
+            "unexpected error: {bad_hex}"
+        );
+        let bad_json = CustomThemeOverrides::from_json("{invalid").unwrap_err();
+        assert!(
+            bad_json.contains("Invalid theme JSON"),
+            "unexpected error: {bad_json}"
+        );
     }
 }

@@ -6,7 +6,9 @@ pub use zn_services::{
     ConflictResolution, FullTextJobProgress, OAuthCallbackPayload, SyncConflict,
 };
 use zn_ui_theme::tokens::{
-    CardSurfaceStyle, ColorSchemeId, FontChoice, SectionHeaderStyle, ThemeMode, TitleFontChoice,
+    BasePalette, CardSurfaceStyle, ColorSchemeId, ContrastLevel, CornerStyle, CustomThemeOverrides,
+    FontChoice, ItemHeaderStyle, JournalColorStyle, SectionHeaderStyle, ThemeMode, TitleFontChoice,
+    default_custom_journal,
 };
 
 use crate::collection_style::{CollectionGroupKey, CollectionSortKey};
@@ -919,6 +921,20 @@ pub struct PersistedPrefs {
     pub card_surface: CardSurfaceStyle,
     #[serde(default)]
     pub section_header: SectionHeaderStyle,
+    #[serde(default)]
+    pub base_palette: BasePalette,
+    #[serde(default)]
+    pub contrast_level: ContrastLevel,
+    #[serde(default)]
+    pub corner_style: CornerStyle,
+    #[serde(default)]
+    pub item_header_style: ItemHeaderStyle,
+    #[serde(default)]
+    pub journal_color_style: JournalColorStyle,
+    #[serde(default = "default_custom_journal")]
+    pub custom_journal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_theme: Option<CustomThemeOverrides>,
     pub view_mode: ViewMode,
     pub group_by: GroupBy,
     pub sort_levels: Vec<SortLevel>,
@@ -1069,6 +1085,13 @@ impl Default for PersistedPrefs {
             title_font: TitleFontChoice::default(),
             card_surface: CardSurfaceStyle::default(),
             section_header: SectionHeaderStyle::default(),
+            base_palette: BasePalette::default(),
+            contrast_level: ContrastLevel::default(),
+            corner_style: CornerStyle::default(),
+            item_header_style: ItemHeaderStyle::default(),
+            journal_color_style: JournalColorStyle::default(),
+            custom_journal: default_custom_journal(),
+            custom_theme: None,
             view_mode: ViewMode::Cards,
             group_by: GroupBy::Year,
             sort_levels: vec![SortLevel {
