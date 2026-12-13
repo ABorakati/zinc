@@ -45,9 +45,9 @@ use crate::sections::{
 };
 use gpui::{FocusHandle, KeyDownEvent};
 use zn_ui_state::{
-    CiteColumns, OnlineStylePreview, OnlineStylePreviewStatus, SPEED_SAMPLE_NOTE,
-    cite_columns_for_pane, cite_preview_column_width, format_duration_ms, settings_pane_width,
-    speed_vs_citeproc_js, timing_sentence,
+    CiteColumns, CitePreviewSample, OnlineStylePreview, OnlineStylePreviewStatus,
+    SPEED_SAMPLE_NOTE, cite_columns_for_pane, cite_preview_column_width, format_duration_ms,
+    settings_pane_width, speed_vs_citeproc_js, timing_sentence,
 };
 
 /// Widest the Citations page gets, so the style list and its preview fit side by side.
@@ -724,6 +724,8 @@ pub(crate) struct SettingsSnapshot {
     universal_hotkey_status: String,
     cite_preview_comparison: Option<ThreeEnginePreview>,
     cite_preview_compare_all: bool,
+    cite_preview_sample: CitePreviewSample,
+    has_selected_item: bool,
     cite_preview_active: Option<EnginePreviewOutput>,
     cite_preview_pending: bool,
 
@@ -807,6 +809,8 @@ impl SettingsSnapshot {
             universal_hotkey_status: s.universal_hotkey_status.clone(),
             cite_preview_comparison: s.cite_preview_comparison.clone(),
             cite_preview_compare_all: s.cite_preview_compare_all,
+            cite_preview_sample: s.cite_preview_sample,
+            has_selected_item: s.selected_detail.is_some(),
             cite_preview_active: s.cite_preview_active.clone(),
             cite_preview_pending: s.cite_preview_pending,
             reader_default_zoom: s.reader_default_zoom.clone(),
@@ -7921,7 +7925,7 @@ impl SettingsView {
         let picker = self.render_csl_style_picker(snap, theme, side_by_side, cx);
         let selected = self.state.read(cx).selected_style_preview().cloned();
         let preview = match &selected {
-            Some(sel) => self.render_selected_style_preview(sel, theme, cx),
+            Some(sel) => self.render_selected_style_preview(sel, snap, theme, cx),
             None => self.render_cite_preview(snap, theme, side_by_side),
         };
 
@@ -7955,11 +7959,127 @@ impl SettingsView {
             )
     }
 
+    /// Compact Zotero Style Editor–style Reference Type selector shared by both the active
+    /// style preview and the side preview when browsing installed or repository styles.
+    fn render_cite_preview_type_bar(&self, snap: &SettingsSnapshot, theme: &ThemeTokens) -> Div {
+        let effective_sample = snap.cite_preview_sample.effective(snap.has_selected_item);
+        let hover_bg = with_alpha(theme.accent, 0.7);
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(11. * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted_foreground)
+                    .mr(px(2.))
+                    .whitespace_nowrap()
+                    .child("Preview as"),
+            );
+
+        let choices = snap
+            .has_selected_item
+            .then_some(CitePreviewSample::Selected)
+            .into_iter()
+            .chain(CitePreviewSample::ALL_FIXED.iter().copied());
+
+        for sample in choices {
+            let active = effective_sample == sample;
+            let state = self.state.clone();
+            let chip_id: SharedString = format!("settings-cite-sample-{}", sample.id_slug()).into();
+            row = row.child(
+                div()
+                    .id(chip_id)
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .h(px(22.))
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(theme.primary_soft).border_color(theme.primary_line)
+                    })
+                    .when(!active, |d| {
+                        d.bg(theme.background)
+                            .border_color(theme.border)
+                            .hover(move |s| s.bg(hover_bg))
+                    })
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| s.set_cite_preview_sample(sample, cx));
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11. * theme.scale))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .whitespace_nowrap()
+                            .child(sample.label()),
+                    ),
+            );
+        }
+
+        row
+    }
+
+    /// Render a single or multi-line bibliography as clean, scannable entry rows.
+    fn render_bibliography_entries(
+        bibliography: &str,
+        empty_placeholder: &'static str,
+        font_size: f32,
+        theme: &ThemeTokens,
+    ) -> Div {
+        let lines: Vec<&str> = bibliography
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.is_empty() {
+            return div()
+                .font_family(theme.font_title.clone())
+                .text_size(px(font_size * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child(empty_placeholder);
+        }
+        if lines.len() == 1 {
+            return div()
+                .font_family(theme.font_title.clone())
+                .text_size(px(font_size * theme.scale))
+                .text_color(theme.foreground)
+                .child(lines[0].to_owned());
+        }
+        let mut col = div().flex().flex_col().gap(px(6.));
+        for line in lines {
+            col = col.child(
+                div()
+                    .font_family(theme.font_title.clone())
+                    .text_size(px(font_size * theme.scale))
+                    .text_color(theme.foreground)
+                    .child(line.to_owned()),
+            );
+        }
+        col
+    }
+
     /// The side preview of a style picked in the list (not the one in use): its sample citation
     /// and reference entry, with Install & Use (or Use this style) repeated here.
     fn render_selected_style_preview(
         &self,
         sel: &OnlineStylePreview,
+        snap: &SettingsSnapshot,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -8076,7 +8196,11 @@ impl SettingsView {
                     div()
                         .text_size(px(11. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(timing_sentence(1, out.elapsed_ms, out.engine)),
+                        .child(timing_sentence(
+                            snap.cite_preview_sample.item_count(),
+                            out.elapsed_ms,
+                            out.engine,
+                        )),
                 ),
         };
 
@@ -8106,6 +8230,7 @@ impl SettingsView {
                     .child(action)
                     .child(back),
             )
+            .child(self.render_cite_preview_type_bar(snap, theme))
             .child(body)
     }
 
@@ -8116,16 +8241,20 @@ impl SettingsView {
         theme: &ThemeTokens,
     ) -> Div {
         let citation_empty = out.citation.trim().is_empty();
-        let bibliography_empty = out.bibliography.trim().is_empty();
+        let bibliography_entry_count = out
+            .bibliography
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
         let citation_text = if citation_empty {
             "This style gave no in-text citation for this item.".to_owned()
         } else {
             out.citation.clone()
         };
-        let bibliography_text = if bibliography_empty {
-            "This style has no bibliography.".to_owned()
+        let bibliography_heading = if bibliography_entry_count > 1 {
+            "Bibliography"
         } else {
-            out.bibliography.clone()
+            "Bibliography entry"
         };
         div()
             .flex()
@@ -8164,19 +8293,14 @@ impl SettingsView {
                             .text_size(px(11. * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Bibliography entry"),
+                            .child(bibliography_heading),
                     )
-                    .child(
-                        div()
-                            .font_family(theme.font_title.clone())
-                            .text_size(px(13. * theme.scale))
-                            .text_color(if bibliography_empty {
-                                theme.muted_foreground
-                            } else {
-                                theme.foreground
-                            })
-                            .child(bibliography_text),
-                    ),
+                    .child(Self::render_bibliography_entries(
+                        &out.bibliography,
+                        "This style has no bibliography.",
+                        13.,
+                        theme,
+                    )),
             )
     }
 
@@ -8450,7 +8574,11 @@ impl SettingsView {
                             div()
                                 .text_size(px(11. * theme.scale))
                                 .text_color(theme.muted_foreground)
-                                .child(timing_sentence(1, out.elapsed_ms, out.engine)),
+                                .child(timing_sentence(
+                                    snap.cite_preview_sample.item_count(),
+                                    out.elapsed_ms,
+                                    out.engine,
+                                )),
                         );
                 }
             }
@@ -8468,6 +8596,7 @@ impl SettingsView {
             .bg(theme.muted)
             .p(px(12.))
             .child(header)
+            .child(self.render_cite_preview_type_bar(snap, theme))
             .child(body)
     }
 
@@ -8619,12 +8748,6 @@ impl SettingsView {
             } else {
                 out.citation.clone()
             };
-            let bib_display = if out.bibliography.trim().is_empty() {
-                "No bibliography for this style.".to_owned()
-            } else {
-                out.bibliography.clone()
-            };
-            let bib_muted = out.bibliography.trim().is_empty();
 
             card = card
                 .child(
@@ -8659,17 +8782,12 @@ impl SettingsView {
                                 .text_color(theme.muted_foreground)
                                 .child("Bibliography"),
                         )
-                        .child(
-                            div()
-                                .font_family(theme.font_title.clone())
-                                .text_size(px(12. * theme.scale))
-                                .text_color(if bib_muted {
-                                    theme.muted_foreground
-                                } else {
-                                    theme.foreground
-                                })
-                                .child(bib_display),
-                        ),
+                        .child(Self::render_bibliography_entries(
+                            &out.bibliography,
+                            "No bibliography for this style.",
+                            12.,
+                            theme,
+                        )),
                 );
         }
 

@@ -34,8 +34,9 @@ pub use backend::style_preview::{
     CITE_PREVIEW_MIN_PX, CITE_PREVIEW_SHARE, CITE_SIDE_BY_SIDE_MIN_PANE_PX, CiteColumns,
     OnlineStylePreview, OnlineStylePreviewStatus, SETTINGS_NAV_WIDTH_PX, SPEED_SAMPLE_NOTE,
     STYLE_PREVIEW_DEBOUNCE, StyleFetcher, StylePreviewState, cite_columns_for_pane,
-    cite_preview_column_width, compute_style_preview, default_style_fetcher, format_duration_ms,
-    settings_pane_width, speed_vs_citeproc_js, timing_sentence,
+    cite_preview_column_width, compute_style_preview, compute_style_preview_items,
+    default_style_fetcher, format_duration_ms, settings_pane_width, speed_vs_citeproc_js,
+    timing_sentence,
 };
 pub use backend::sync_account::{
     MemoryZoteroKeyStore, SyncConflictChoice, SyncFilesMode, ZOTERO_KEYS_URL, ZoteroKeyStore,
@@ -66,11 +67,11 @@ pub use zn_cite_runtime::{
     normalize_latex_command,
 };
 pub use backend::{
-    AppState, CitationCopy, CitePreviewRequest, CitePreviewResult, ExternalOpenHook,
-    FILTER_QUERY_DEBOUNCE,
-    MetadataHttpHook, WebSyncError, WebSyncErrorKind, WebSyncHttpHook, WebSyncPhase,
-    WebSyncProgress, WebSyncTracker, compute_cite_preview, evaluate_saved_search,
-    item_matches_condition, item_matches_saved_search,
+    AppState, CitationCopy, CitePreviewRequest, CitePreviewResult, CitePreviewSample,
+    ExternalOpenHook, FILTER_QUERY_DEBOUNCE, MetadataHttpHook, WebSyncError, WebSyncErrorKind,
+    WebSyncHttpHook, WebSyncPhase, WebSyncProgress, WebSyncTracker, compute_cite_preview,
+    compute_cite_preview_items, evaluate_saved_search, item_matches_condition,
+    item_matches_saved_search, sample_preview_item, sample_preview_items,
 };
 pub use backend::{
     DuplicateMergeField, DuplicateMergeItem, DuplicateMergeSession, DuplicateMergeUnion,

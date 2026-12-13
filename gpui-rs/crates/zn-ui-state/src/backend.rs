@@ -87,7 +87,8 @@ pub use universal_cite::{
     UNIVERSAL_CITE_DIALOG_PREFIX,
 };
 pub use cite_jobs::{
-    CitationCopy, CitePreviewRequest, CitePreviewResult, compute_cite_preview, runtime_engine,
+    CitationCopy, CitePreviewRequest, CitePreviewResult, CitePreviewSample, compute_cite_preview,
+    compute_cite_preview_items, runtime_engine, sample_preview_item, sample_preview_items,
 };
 use cite_jobs::{format_copy_payload, is_cite_section};
 mod add_identifier;
@@ -476,6 +477,8 @@ pub struct AppState {
     pub cite_preview_citation: String,
     pub cite_preview_comparison: Option<ThreeEnginePreview>,
     pub cite_preview_compare_all: bool,
+    /// Reference type (or selected library item) formatted in Settings > Citations previews.
+    pub cite_preview_sample: CitePreviewSample,
     /// Output of the chosen engine for the last finished preview.
     pub cite_preview_active: Option<EnginePreviewOutput>,
     /// A preview is being formatted in the background.
@@ -1104,6 +1107,7 @@ impl AppState {
             cite_preview_citation: String::new(),
             cite_preview_comparison: None,
             cite_preview_compare_all: true,
+            cite_preview_sample: CitePreviewSample::default(),
             cite_preview_active: None,
             cite_preview_pending: false,
             cite_preview_generation: 0,
