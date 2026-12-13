@@ -2168,6 +2168,26 @@ export function installBackgroundListeners(): void {
 				);
 				return true;
 			}
+			case "zinc:gdocs:openOptions": {
+				const rt = chrome.runtime as unknown as {
+					openOptionsPage?: () => Promise<void> | void;
+					getURL?: (path: string) => string;
+				};
+				if (typeof rt?.openOptionsPage === "function") {
+					Promise.resolve(rt.openOptionsPage()).then(
+						() => sendResponse({ ok: true }),
+						(err) => sendResponse({ ok: false, error: describeError(err) }),
+					);
+				} else if (typeof rt?.getURL === "function" && chrome.tabs?.create) {
+					Promise.resolve(chrome.tabs.create({ url: rt.getURL("options/options.html") })).then(
+						() => sendResponse({ ok: true }),
+						(err) => sendResponse({ ok: false, error: describeError(err) }),
+					);
+				} else {
+					sendResponse({ ok: false, error: "Options page unavailable" });
+				}
+				return true;
+			}
 			default:
 				return false;
 		}

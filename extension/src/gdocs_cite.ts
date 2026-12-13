@@ -394,7 +394,8 @@ type LucideName =
 	| "copy"
 	| "circle-check"
 	| "info"
-	| "circle-alert";
+	| "circle-alert"
+	| "settings";
 
 const LUCIDE_SHAPES: Record<
 	LucideName,
@@ -455,6 +456,15 @@ const LUCIDE_SHAPES: Record<
 		{ tag: "circle", attrs: { cx: "12", cy: "12", r: "10" } },
 		{ tag: "path", attrs: { d: "M12 8v4" } },
 		{ tag: "path", attrs: { d: "M12 16h.01" } },
+	],
+	settings: [
+		{
+			tag: "path",
+			attrs: {
+				d: "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z",
+			},
+		},
+		{ tag: "circle", attrs: { cx: "12", cy: "12", r: "3" } },
 	],
 };
 
@@ -1447,7 +1457,17 @@ export function initGdocsCite(): void {
 				: "Pin sidebar open after inserting citations";
 		});
 
-		header.append(closeBtn, titleGroup, sidebarRefreshBtn, pinBtn);
+		const settingsBtn = document.createElement("button");
+		settingsBtn.type = "button";
+		settingsBtn.className = "zn-icon-btn";
+		settingsBtn.appendChild(createLucideIcon("settings", 14));
+		settingsBtn.title = "Citation & sidebar settings";
+		settingsBtn.setAttribute("aria-label", "Citation settings");
+		settingsBtn.addEventListener("click", () => {
+			void sendRuntimeMessage({ type: "zinc:gdocs:openOptions" });
+		});
+
+		header.append(closeBtn, titleGroup, sidebarRefreshBtn, pinBtn, settingsBtn);
 
 		const styleBar = document.createElement("div");
 		styleBar.className = "zn-style-bar";

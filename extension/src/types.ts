@@ -478,6 +478,10 @@ export interface GdocsUiThemeMessage {
 	type: "zinc:gdocs:uiTheme";
 }
 
+export interface GdocsOpenOptionsMessage {
+	type: "zinc:gdocs:openOptions";
+}
+
 export type ExtensionRpcRequest =
 	| GetStateMessage
 	| SaveCurrentTabMessage
@@ -498,6 +502,7 @@ export type ExtensionRpcRequest =
 	| GdocsCiteStylesMessage
 	| GdocsCiteDocumentMessage
 	| GdocsUiThemeMessage
+	| GdocsOpenOptionsMessage
 	| OptionsCiteStylesMessage
 	| OptionsCitePreviewMessage;
 
