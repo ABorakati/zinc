@@ -27,6 +27,10 @@ objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSObject", "NSRange", "NSString"] }
 objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVSpeechSynthesis"] }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+
 # The `say` example reads its text the way Read Aloud does (maths and chemistry spoken as words).
 [dev-dependencies]
 zn-speech.workspace = true

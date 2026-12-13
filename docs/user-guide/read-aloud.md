@@ -2,7 +2,7 @@
 
 Zinc can read a PDF to you, shading the sentence and marking the word (or line) as it goes. It is written for papers: mathematics and chemical formulas are spelled out, and running headers, page numbers, citation markers and the reference list are skipped.
 
-Read Aloud works in the PDF view of the [reader](reader.md). It is not available in the browser edition yet.
+Read Aloud works in both **PDF View** and **Reading View** of the [reader](reader.md), across desktop (macOS, Windows, and Linux) and **Zinc Web** (using your browser's built-in voices).
 
 ## Start and stop
 
@@ -38,14 +38,14 @@ Choose the voice in the bar or in **Settings › Read Aloud › Voice**: first w
 
 | Provider | What you need | Marking | Where the text goes |
 |---|---|---|---|
-| **System voices** (macOS) | Nothing. Add better voices in macOS System Settings › Accessibility › Spoken Content › System voice › Manage voices; the Premium and Enhanced voices sound much better. | word | stays on your Mac |
+| **System voices** (macOS, Windows, Linux, Zinc Web) | **macOS & Windows:** nothing (on macOS, add Premium/Enhanced voices in System Settings › Accessibility › Spoken Content › System voice › Manage voices). **Linux:** Speech Dispatcher (`spd-say`, pre-installed on Ubuntu, Pop!_OS, Fedora, and GNOME) or `espeak-ng`. **Zinc Web:** your browser's built-in voices (`window.speechSynthesis`). | word (macOS & Web) / sentence (Windows & Linux) | stays on your computer (or your browser's voice service) |
 | **Kokoro** | A [Kokoro-FastAPI](https://github.com/remsky/Kokoro-FastAPI) server running on your computer (by default at `http://localhost:8880/v1`). It is free and sounds natural. | line | stays on your computer (or the computer you point it at) |
 | **OpenAI-compatible server** | The address of any server that offers OpenAI's speech API: LM Studio, Chatterbox, Orpheus, a Piper bridge, or a proxy. Add a key only if the server asks for one. | line | the server you name |
 | **OpenAI** | An API key from platform.openai.com. | line | OpenAI |
 | **Azure Speech** | The key and region of an Azure Speech resource. Hundreds of neural voices in many languages. | line | Microsoft |
 | **Speechify** | An API key from Speechify. | word | Speechify |
 
-On Windows and Linux, Zinc cannot use the computer's own voices yet; set up Kokoro or another provider.
+On minimal Linux installations without Speech Dispatcher, install `speech-dispatcher` (`spd-say`) or `espeak-ng` to enable System voices — or set up Kokoro or an online provider on any desktop platform for higher-quality neural voices.
 
 To set up a provider, switch it on in **Settings › Read Aloud**, fill in its address, region or model if it has them, paste the key and click **Save key**, then **Test**. Keys are kept in the system keychain (Windows Credential Manager, macOS Keychain); on Linux in a file only you can read. They are never written to Zinc's settings file. **Voices** lets you type voice names for servers that cannot list their own.
 
@@ -96,6 +96,5 @@ All in **Settings › Read Aloud**:
 ## Limits
 
 - Scanned PDFs without a text layer have nothing to read.
-- Reading view (the reflowed article) does not show the highlights yet; switch back to the PDF view to follow along.
-- Only system voices and Speechify say when each word starts. For the others Zinc works it out from the audio: each sentence starts where the voice paused, and the words in between are guessed by their length. That is close enough for the line but not for single words, so Zinc marks the line being read instead of the word.
+- macOS system voices, browser voices in Zinc Web, and Speechify report exact word positions. Windows and Linux system voices highlight by sentence, while other desktop providers estimate timing from audio pauses and mark the line being read.
 - PDFs keep the letters of a subscript or power but not always whether they were raised or lowered, so "pᵏ" can come out as "p k".

@@ -411,16 +411,23 @@ fn settings_read_aloud_page_switches_a_provider_on(cx: &mut TestAppContext) {
         vcx.run_until_parked();
     };
     draw(vcx);
-    // Who provides the voice, then its language, then the voice.
-    for _ in 0..100 {
-        if vcx.debug_bounds("settings-read-aloud-language").is_some() {
-            break;
+    // Who provides the voice, then its language (when a voice with a language is available),
+    // then the voice. Bare headless CI runners may have no OS TTS binaries installed.
+    let has_system_voices = zn_ui_state::read_aloud::Speaker::has_system_voices()
+        && zn_ui_state::read_aloud::Speaker::system_voices()
+            .iter()
+            .any(|v| !v.language.trim().is_empty());
+    if has_system_voices {
+        for _ in 0..100 {
+            if vcx.debug_bounds("settings-read-aloud-language").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            draw(vcx);
         }
-        std::thread::sleep(Duration::from_millis(10));
-        draw(vcx);
+        assert!(vcx.debug_bounds("settings-read-aloud-language").is_some());
     }
     assert!(vcx.debug_bounds("settings-read-aloud-provider").is_some());
-    assert!(vcx.debug_bounds("settings-read-aloud-language").is_some());
     assert!(vcx.debug_bounds("settings-read-aloud-voice").is_some());
     let toggle = vcx
         .debug_bounds("settings-read-aloud-on-kokoro")

@@ -4,7 +4,7 @@
 //!
 //! | Provider | What it needs | Word timing |
 //! | --- | --- | --- |
-//! | System voices (macOS) | nothing | reported by the voice |
+//! | System voices (macOS, Windows, Linux, browser) | nothing (Linux: `spd-say` or `espeak-ng`) | reported on macOS & browser; sentence on Windows & Linux |
 //! | OpenAI | an API key | estimated |
 //! | Azure Speech | a key and a region | estimated |
 //! | Speechify | an API key | reported by the service |
@@ -21,6 +21,21 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "macos")]
 mod apple;
+#[cfg(any(target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+mod system_linux;
+#[cfg(any(target_arch = "wasm32", test))]
+mod system_web;
+#[cfg(any(target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+mod system_windows;
+
+#[cfg(target_os = "macos")]
+use apple as system_backend;
+#[cfg(target_os = "linux")]
+use system_linux as system_backend;
+#[cfg(target_arch = "wasm32")]
+use system_web as system_backend;
+#[cfg(target_os = "windows")]
+use system_windows as system_backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod keys;
 #[cfg(not(target_arch = "wasm32"))]
@@ -293,10 +308,14 @@ pub fn system_rate(speed: f32) -> f32 {
 /// Reads sentences aloud with any provider's voices.
 pub struct Speaker {
     events: std::sync::mpsc::Receiver<SpeechEvent>,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code, reason = "no voices in the browser yet"))]
     sender: std::sync::mpsc::Sender<SpeechEvent>,
-    #[cfg(target_os = "macos")]
-    system: Option<apple::SystemSpeaker>,
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "windows",
+        target_arch = "wasm32"
+    ))]
+    system: Option<system_backend::SystemSpeaker>,
     #[cfg(not(target_arch = "wasm32"))]
     player: Option<player::Player>,
     active: Option<ProviderKind>,
@@ -314,7 +333,12 @@ impl Speaker {
         Self {
             events,
             sender,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "windows",
+                target_arch = "wasm32"
+            ))]
             system: None,
             #[cfg(not(target_arch = "wasm32"))]
             player: None,
@@ -324,16 +348,50 @@ impl Speaker {
 
     /// Whether this computer has voices of its own that Zinc can use.
     pub fn has_system_voices() -> bool {
-        cfg!(target_os = "macos")
-    }
-
-    /// The computer's own voices (empty where Zinc cannot use them yet).
-    pub fn system_voices() -> Vec<Voice> {
         #[cfg(target_os = "macos")]
         {
-            apple::voices()
+            true
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            system_linux::is_available()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            system_windows::is_available()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            system_web::is_available()
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows",
+            target_arch = "wasm32"
+        )))]
+        {
+            false
+        }
+    }
+
+    /// The computer's own voices (empty where none are installed or supported).
+    pub fn system_voices() -> Vec<Voice> {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows",
+            target_arch = "wasm32"
+        ))]
+        {
+            system_backend::voices()
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows",
+            target_arch = "wasm32"
+        )))]
         {
             Vec::new()
         }
@@ -341,11 +399,21 @@ impl Speaker {
 
     /// The system voice for the person's language, if there is one.
     pub fn default_system_voice() -> Option<Voice> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows",
+            target_arch = "wasm32"
+        ))]
         {
-            apple::default_voice()
+            system_backend::default_voice()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows",
+            target_arch = "wasm32"
+        )))]
         {
             None
         }
@@ -370,16 +438,29 @@ impl Speaker {
         self.active = Some(kind);
         match kind {
             ProviderKind::System => {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "linux",
+                    target_os = "windows",
+                    target_arch = "wasm32"
+                ))]
                 {
+                    if !Self::has_system_voices() {
+                        anyhow::bail!("System voices are not available on this computer.");
+                    }
                     let sender = self.sender.clone();
                     let system = self
                         .system
-                        .get_or_insert_with(|| apple::SystemSpeaker::new(sender));
+                        .get_or_insert_with(|| system_backend::SystemSpeaker::new(sender));
                     system.speak(utterance, text, voice, speed);
                     Ok(())
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(
+                    target_os = "macos",
+                    target_os = "linux",
+                    target_os = "windows",
+                    target_arch = "wasm32"
+                )))]
                 {
                     let _ = (utterance, text, voice, speed);
                     anyhow::bail!("System voices are not available on this computer yet.")
@@ -402,7 +483,7 @@ impl Speaker {
                 #[cfg(target_arch = "wasm32")]
                 {
                     let _ = (utterance, text, voice, speed, providers);
-                    anyhow::bail!("Read Aloud is not available in the browser yet.")
+                    anyhow::bail!("Online and server voices are not available in the browser yet.")
                 }
             }
         }
@@ -434,9 +515,14 @@ impl Speaker {
 
     pub fn pause(&mut self) {
         match self.active {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "windows",
+                target_arch = "wasm32"
+            ))]
             Some(ProviderKind::System) => {
-                if let Some(s) = &self.system {
+                if let Some(s) = self.system.as_mut() {
                     s.pause();
                 }
             }
@@ -452,9 +538,14 @@ impl Speaker {
 
     pub fn resume(&mut self) {
         match self.active {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "windows",
+                target_arch = "wasm32"
+            ))]
             Some(ProviderKind::System) => {
-                if let Some(s) = &self.system {
+                if let Some(s) = self.system.as_mut() {
                     s.resume();
                 }
             }
@@ -470,8 +561,13 @@ impl Speaker {
 
     /// Stop at once. No `Finished` event follows for the stopped sentence.
     pub fn stop(&mut self) {
-        #[cfg(target_os = "macos")]
-        if let Some(s) = &self.system {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows",
+            target_arch = "wasm32"
+        ))]
+        if let Some(s) = self.system.as_mut() {
             s.stop();
         }
         #[cfg(not(target_arch = "wasm32"))]
