@@ -1111,6 +1111,37 @@ describeChromium("Real Chromium CDP E2E — Google Docs, Rich Browser Editor & N
 				writeFileSync(screenshotPath, Buffer.from(data, "base64"));
 				expect(existsSync(screenshotPath)).toBe(true);
 			}
+
+			// Optional screenshot with the right-edge Citation Sidebar expanded alongside the doc.
+			const openShotPath = process.env.ZN_GDOCS_OPEN_SCREENSHOT?.trim();
+			if (openShotPath) {
+				await cdp.evaluate(`(() => {
+					const root = document.getElementById("zinc-gdocs-cite-host")?.shadowRoot;
+					const citeBtn = root?.querySelector(".zn-pill-wrap .zn-pill-btn.primary");
+					if (citeBtn) citeBtn.click();
+				})()`);
+				await cdp.waitFor(
+					`(() => {
+						const root = document.getElementById("zinc-gdocs-cite-host")?.shadowRoot;
+						const rows = root?.querySelectorAll(".zn-result-row") ?? [];
+						return rows.length >= 2 ? rows.length : null;
+					})()`,
+					4_000,
+					"open sidebar results",
+				);
+				await cdp.evaluate(`(() => {
+					const root = document.getElementById("zinc-gdocs-cite-host")?.shadowRoot;
+					const firstRow = root?.querySelector(".zn-result-row");
+					if (firstRow) firstRow.click();
+				})()`);
+				await new Promise((r) => setTimeout(r, 140));
+				const openShot = await cdp.send("Page.captureScreenshot", { format: "png" });
+				const openData = String(openShot.data ?? "");
+				expect(openData.length).toBeGreaterThan(100);
+				mkdirSync(dirname(openShotPath), { recursive: true });
+				writeFileSync(openShotPath, Buffer.from(openData, "base64"));
+				expect(existsSync(openShotPath)).toBe(true);
+			}
 		} finally {
 			await browser.close();
 		}

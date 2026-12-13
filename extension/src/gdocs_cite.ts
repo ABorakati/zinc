@@ -301,23 +301,37 @@ function buildStylesheet(): string {
 
 .zn-pill-wrap {
   position: fixed;
-  right: 20px;
-  bottom: 20px;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
   z-index: 2147483640;
   display: flex;
+  flex-direction: column;
   align-items: center;
   gap: 6px;
-  background: #ffffff;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(10px);
   border: 1px solid #d0d7de;
-  border-radius: 999px;
-  padding: 5px 8px;
-  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.14);
-  font-size: 12px;
+  border-right: none;
+  border-radius: 12px 0 0 12px;
+  padding: 9px 5px;
+  box-shadow: -4px 4px 18px rgba(15, 23, 42, 0.14);
+  font-size: 11px;
   line-height: 1;
+  transition: padding-right 140ms ease, box-shadow 140ms ease, opacity 140ms ease;
+}
+
+.zn-pill-wrap:hover {
+  padding-right: 8px;
+  box-shadow: -6px 6px 22px rgba(15, 23, 42, 0.18);
+}
+
+.zn-pill-wrap.sidebar-open {
+  display: none;
 }
 
 .zn-pill-wrap.collapsed {
-  padding: 4px;
+  padding: 8px 4px;
 }
 
 .zn-brand {
@@ -326,7 +340,7 @@ function buildStylesheet(): string {
   justify-content: center;
   width: 24px;
   height: 24px;
-  border-radius: 999px;
+  border-radius: 7px;
   background: #1f5c4a;
   color: #ffffff;
   font-weight: 700;
@@ -346,12 +360,20 @@ function buildStylesheet(): string {
   border: 1px solid #d0d7de;
   background: #f6f8fa;
   color: #1f2328;
-  border-radius: 999px;
-  padding: 5px 10px;
-  font-size: 12px;
-  font-weight: 500;
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
   cursor: pointer;
   transition: background 120ms ease, border-color 120ms ease;
+}
+
+.zn-pill-wrap .zn-pill-btn {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  padding: 8px 4px;
+  letter-spacing: 0.03em;
+  border-radius: 6px;
 }
 
 .zn-pill-btn:hover {
@@ -381,9 +403,9 @@ function buildStylesheet(): string {
   color: #57606a;
   width: 20px;
   height: 20px;
-  border-radius: 999px;
+  border-radius: 6px;
   cursor: pointer;
-  font-size: 14px;
+  font-size: 13px;
   line-height: 1;
   display: inline-flex;
   align-items: center;
@@ -398,9 +420,9 @@ function buildStylesheet(): string {
 
 .zn-toast {
   position: fixed;
-  right: 20px;
-  bottom: 66px;
-  z-index: 2147483641;
+  right: 48px;
+  bottom: 20px;
+  z-index: 2147483643;
   max-width: 380px;
   background: #1f2328;
   color: #ffffff;
@@ -412,7 +434,11 @@ function buildStylesheet(): string {
   opacity: 0;
   transform: translateY(6px);
   pointer-events: none;
-  transition: opacity 150ms ease, transform 150ms ease;
+  transition: opacity 150ms ease, transform 150ms ease, right 150ms ease;
+}
+
+.zn-toast.sidebar-open {
+  right: 396px;
 }
 
 .zn-toast.visible {
@@ -432,11 +458,12 @@ function buildStylesheet(): string {
   position: fixed;
   inset: 0;
   z-index: 2147483642;
-  background: rgba(15, 23, 42, 0.35);
+  background: transparent;
+  pointer-events: none;
   display: none;
-  align-items: flex-start;
-  justify-content: center;
-  padding: 72px 16px 24px;
+  align-items: stretch;
+  justify-content: flex-end;
+  padding: 0;
 }
 
 .zn-backdrop.open {
@@ -444,13 +471,17 @@ function buildStylesheet(): string {
 }
 
 .zn-modal {
-  width: 100%;
-  max-width: 560px;
-  max-height: calc(100vh - 110px);
-  background: #ffffff;
-  border: 1px solid #d0d7de;
-  border-radius: 12px;
-  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+  pointer-events: auto;
+  width: 380px;
+  max-width: 92vw;
+  height: 100vh;
+  max-height: 100vh;
+  background: rgba(255, 255, 255, 0.98);
+  backdrop-filter: blur(12px);
+  border: none;
+  border-left: 1px solid #d0d7de;
+  border-radius: 0;
+  box-shadow: -10px 0 32px rgba(15, 23, 42, 0.14);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -459,10 +490,10 @@ function buildStylesheet(): string {
 .zn-modal-header {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 12px 14px;
+  gap: 6px;
+  padding: 11px 12px;
   border-bottom: 1px solid #eaeef2;
-  background: #f8fafc;
+  background: #f6f8fa;
 }
 
 .zn-modal-title {
@@ -470,14 +501,15 @@ function buildStylesheet(): string {
   font-weight: 600;
   color: #1f2328;
   margin-right: auto;
+  white-space: nowrap;
 }
 
 .zn-style-select {
-  max-width: 220px;
+  max-width: 150px;
   border: 1px solid #d0d7de;
   border-radius: 6px;
-  padding: 4px 8px;
-  font-size: 12px;
+  padding: 4px 6px;
+  font-size: 11.5px;
   background: #ffffff;
   color: #1f2328;
 }
@@ -487,7 +519,7 @@ function buildStylesheet(): string {
   border: none;
   background: transparent;
   color: #57606a;
-  font-size: 18px;
+  font-size: 17px;
   line-height: 1;
   width: 26px;
   height: 26px;
@@ -501,10 +533,12 @@ function buildStylesheet(): string {
 }
 
 .zn-modal-body {
-  padding: 12px 14px;
+  padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
 }
 
@@ -802,13 +836,23 @@ export function initGdocsCite(): void {
 		styleSelect.className = "zn-style-select";
 		styleSelect.setAttribute("aria-label", "Citation style");
 
+		const sidebarRefreshBtn = document.createElement("button");
+		sidebarRefreshBtn.type = "button";
+		sidebarRefreshBtn.className = "zn-pill-btn";
+		sidebarRefreshBtn.textContent = "Refresh";
+		sidebarRefreshBtn.title = "Refresh citations and bibliography from clipboard";
+		sidebarRefreshBtn.addEventListener("click", () => {
+			void handleRefreshDocument();
+		});
+
 		const closeBtn = document.createElement("button");
 		closeBtn.type = "button";
 		closeBtn.className = "zn-close-btn";
-		closeBtn.textContent = "×";
+		closeBtn.textContent = "›";
+		closeBtn.title = "Collapse to right-edge tab";
 		closeBtn.setAttribute("aria-label", "Close");
 
-		header.append(modalTitle, styleSelect, closeBtn);
+		header.append(modalTitle, styleSelect, sidebarRefreshBtn, closeBtn);
 
 		const body = document.createElement("div");
 		body.className = "zn-modal-body";
@@ -1137,6 +1181,8 @@ export function initGdocsCite(): void {
 			modalOpen = true;
 			collapsed = false;
 			renderPillState();
+			pill.classList.add("sidebar-open");
+			toast.classList.add("sidebar-open");
 			selectedChips = [];
 			activeChipIndex = -1;
 			searchInput.value = "";
@@ -1150,6 +1196,8 @@ export function initGdocsCite(): void {
 		function closeModal(): void {
 			modalOpen = false;
 			backdrop.classList.remove("open");
+			pill.classList.remove("sidebar-open");
+			toast.classList.remove("sidebar-open");
 			if (searchTimer) {
 				clearTimeout(searchTimer);
 				searchTimer = null;
