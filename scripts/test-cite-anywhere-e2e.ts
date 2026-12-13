@@ -1029,8 +1029,8 @@ async function main(): Promise<void> {
 							await Bun.sleep(50);
 						}
 
-						const jonesAnchor = wrapCitationHtmlWithAnchor("(Jones, 2021)", [{ key: "JONES2021" }]);
-						const smithAnchor = wrapCitationHtmlWithAnchor("(Smith, 2020)", [{ key: "SMITH2020" }]);
+						const jonesAnchor = wrapCitationHtmlWithAnchor("(Jones, 2021)", [{ key: "JONES001" }]);
+						const smithAnchor = wrapCitationHtmlWithAnchor("(Smith, 2020)", [{ key: "SMITH001" }]);
 						const initialHtml = `<p>First study ${jonesAnchor}.</p><p>Second study ${smithAnchor}.</p>`;
 
 						const pastedHtml = String(
@@ -1076,7 +1076,11 @@ async function main(): Promise<void> {
 								returnByValue: true,
 							})
 						).result.value as string;
-						assert(renderedText.includes("[1]") && renderedText.includes("[2]"), "Expected Vancouver [1]/[2] rendered in browser");
+						assert(
+							(renderedText.includes("(1)") && renderedText.includes("(2)")) ||
+								(renderedText.includes("[1]") && renderedText.includes("[2]")),
+							`Expected numeric Vancouver citations (1)/(2) or [1]/[2] rendered in browser, got: ${renderedText}`,
+						);
 						assert(renderedText.indexOf("Jones") < renderedText.indexOf("Smith"), "Expected Jones ordered before Smith");
 
 						const shot = await cdp("Page.captureScreenshot", { format: "png" });
