@@ -45,12 +45,14 @@ impl PlacedWord for TextWord {
 }
 
 /// Where reading goes once the pages it needs have been made into sentences.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Target {
     /// This word: from the start of its sentence, or from the word itself when `cut`.
     Word { word: WordRef, cut: bool },
     /// The line at this point, on a page whose words have not been pulled out yet.
     Point { page: usize, x: f32, y: f32 },
+    /// A phrase selected in Reading View on `page`, matched once `page` is built into sentences.
+    Phrase { page: usize, text: String },
     /// The sentence before the one holding this word.
     Before(WordRef),
     /// The paragraph before the one holding this word (or the start of its own paragraph).
@@ -116,6 +118,11 @@ pub(super) struct ReadAloud {
     reached_end: bool,
     error: Option<String>,
     voice_menu: Option<VoiceMenu>,
+    /// Cached Reading View highlight match for the active sentence:
+    /// `((ra_generation, reading_tier_a_gen, sentence_index), Option<(child_index, span_slot, byte_range)>)`.
+    reading_match_cache: RefCell<Option<((u64, u64, usize), Option<(usize, usize, Range<usize>)>)>>,
+    /// Last Reading View `child_index` autoscrolled to, avoiding redundant jumps within one block.
+    last_followed_reading_child: Option<usize>,
     _poll: Task<()>,
 }
 
@@ -312,28 +319,124 @@ struct Made {
     next_page: usize,
 }
 
+fn normalize_speech_alnum(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn speech_prefix_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// Find the sentence in `doc` on `page` (or `page ± 1` for cross-page paragraphs) matching a
+/// Reading View selection `phrase`. Returns `None` if `page` is not built yet (or `page + 1` is
+/// still pending and no match was found on `page`).
+fn resolve_phrase_in_doc(
+    doc: &SpeechDocument,
+    page: usize,
+    phrase: &str,
+    all_ready: bool,
+) -> Option<usize> {
+    if !doc.has_page(page) {
+        return None;
+    }
+    let phrase_norm = normalize_speech_alnum(phrase);
+    if !phrase_norm.is_empty() {
+        let phrase_chars = phrase_norm.chars().count();
+        let prefix_anchor = (phrase_chars >= 12).then(|| speech_prefix_chars(&phrase_norm, 24));
+        let phrase_tokens: Vec<String> = phrase
+            .split(|c: char| !c.is_alphanumeric())
+            .map(normalize_speech_alnum)
+            .filter(|t| t.len() >= 3)
+            .collect();
+
+        // Key: (tier, page_dist, reverse_overlap, sentence_idx)
+        let mut best: Option<((u8, usize, usize, usize), usize)> = None;
+        for (idx, s) in doc.sentences.iter().enumerate() {
+            let page_dist = s
+                .words
+                .iter()
+                .map(|w| w.page.abs_diff(page))
+                .min()
+                .unwrap_or(usize::MAX);
+            if page_dist > 1 {
+                continue;
+            }
+            let s_text = normalize_speech_alnum(&s.text);
+            let s_spoken = normalize_speech_alnum(&s.spoken);
+
+            let candidate = if !s_text.is_empty()
+                && (s_text.contains(&phrase_norm)
+                    || (s_text.len() >= 6 && phrase_norm.starts_with(&s_text)))
+            {
+                Some((0u8, 0usize))
+            } else if (!s_text.is_empty() && s_text.len() >= 6 && phrase_norm.contains(&s_text))
+                || (!s_spoken.is_empty() && s_spoken.contains(&phrase_norm))
+                || prefix_anchor.is_some_and(|anc| s_text.contains(anc))
+            {
+                Some((1u8, 0usize))
+            } else if !phrase_tokens.is_empty() && !s_text.is_empty() {
+                let overlap = phrase_tokens
+                    .iter()
+                    .filter(|tok| s_text.contains(tok.as_str()))
+                    .count();
+                let needed = if phrase_tokens.len() == 1 { 1 } else { 2 };
+                (overlap >= needed).then_some((2u8, usize::MAX - overlap))
+            } else {
+                None
+            };
+
+            if let Some((tier, rev_overlap)) = candidate {
+                let key = (tier, page_dist, rev_overlap, idx);
+                if best.is_none_or(|(b_key, _)| key < b_key) {
+                    best = Some((key, idx));
+                }
+            }
+        }
+        if let Some((_, idx)) = best {
+            return Some(idx);
+        }
+    }
+    if !all_ready && !doc.has_page(page + 1) {
+        return None;
+    }
+    doc.sentence_from(WordRef { page, word: 0 })
+}
+
 /// The sentence (and where in it) a target lands on, if its pages are ready.
-fn resolve(doc: &SpeechDocument, target: Target) -> Option<(usize, Option<(usize, usize)>)> {
+fn resolve(
+    doc: &SpeechDocument,
+    target: &Target,
+    all_ready: bool,
+) -> Option<(usize, Option<(usize, usize)>)> {
     match target {
-        Target::Word { word, cut } => doc.sentence_from(word).map(|i| {
-            let at = if cut {
-                doc.sentences.get(i).and_then(|s| s.cut_at(word))
+        Target::Word { word, cut } => doc.sentence_from(*word).map(|i| {
+            let at = if *cut {
+                doc.sentences.get(i).and_then(|s| s.cut_at(*word))
             } else {
                 None
             };
             (i, at)
         }),
+        Target::Phrase { page, text } => {
+            resolve_phrase_in_doc(doc, *page, text, all_ready).map(|i| (i, None))
+        }
         // From partway through a sentence (the top of a page), back to its start; else the
         // sentence before.
-        Target::Before(w) => doc.sentence_from(w).map(|i| {
-            let at_start = doc.sentences.get(i).and_then(|s| s.words.first()) == Some(&w);
+        Target::Before(w) => doc.sentence_from(*w).map(|i| {
+            let at_start = doc.sentences.get(i).and_then(|s| s.words.first()) == Some(w);
             (if at_start { i.saturating_sub(1) } else { i }, None)
         }),
         Target::ParagraphBefore(w) => doc
-            .sentence_from(w)
+            .sentence_from(*w)
             .map(|i| (doc.previous_paragraph(i).unwrap_or(i), None)),
         Target::ParagraphAfter(w) => doc
-            .sentence_from(w)
+            .sentence_from(*w)
             .and_then(|i| doc.next_paragraph(i))
             .map(|i| (i, None)),
         Target::Point { .. } => None,
@@ -426,6 +529,43 @@ impl ReaderView {
             self.jump_read_aloud_to(target, cx);
         } else {
             self.open_read_aloud(Some(target), cx);
+        }
+    }
+
+    /// Read from the current Reading View text selection: resolve the selected phrase & page
+    /// against `zn_speech`, open the Read Aloud bar if closed, and start playback from that sentence.
+    pub(super) fn read_aloud_from_reading_selection(&mut self, cx: &mut Context<Self>) {
+        let picked = self
+            .selection
+            .as_ref()
+            .filter(|s| !s.is_note_pin && !s.text.trim().is_empty())
+            .map(|s| (s.page_index, s.text.clone()))
+            .or_else(|| {
+                self.reading_selection
+                    .as_ref()
+                    .and_then(|sel| sel.extract_text(&self.reading_text_blocks.borrow()))
+                    .filter(|(_, text)| !text.trim().is_empty())
+            });
+        let Some((page, text)) = picked else {
+            return;
+        };
+        self.clear_selection(cx);
+        let target = Target::Phrase { page, text };
+        if self.read_aloud.is_some() {
+            self.jump_read_aloud_to(target, cx);
+        } else {
+            self.open_read_aloud(Some(target), cx);
+        }
+    }
+
+    /// Re-sync Read Aloud autoscroll after toggling between PDF View and Reading View while the
+    /// Read Aloud bar is open (keeping playback and exact sentence/word position intact).
+    pub(super) fn sync_read_aloud_on_view_switch(&mut self, cx: &mut Context<Self>) {
+        if let Some(ra) = self.read_aloud.as_mut() {
+            ra.last_followed_reading_child = None;
+        }
+        if self.read_aloud.is_some() {
+            self.follow_read_aloud(cx);
         }
     }
 
@@ -544,6 +684,8 @@ impl ReaderView {
             reached_end: false,
             error: None,
             voice_menu: None,
+            reading_match_cache: RefCell::new(None),
+            last_followed_reading_child: None,
             _poll: poll,
         });
         let target = target.or_else(|| self.default_read_aloud_start());
@@ -562,9 +704,9 @@ impl ReaderView {
     /// before a word), and go to `target` once they are ready.
     fn restart_read_aloud_at(&mut self, target: Option<Target>, cx: &mut Context<Self>) {
         let me = cx.entity_id();
-        let raw = match target {
+        let raw = match target.as_ref() {
             Some(Target::Word { word, .. }) => Some(word.page),
-            Some(Target::Point { page, .. }) => Some(page),
+            Some(Target::Point { page, .. } | Target::Phrase { page, .. }) => Some(*page),
             Some(Target::Before(w) | Target::ParagraphBefore(w) | Target::ParagraphAfter(w)) => {
                 Some(w.page)
             }
@@ -598,6 +740,8 @@ impl ReaderView {
         ra.paused_mid_sentence = false;
         ra.reached_end = false;
         ra.error = None;
+        ra.reading_match_cache.borrow_mut().take();
+        ra.last_followed_reading_child = None;
         ra::player(cx).release(me);
         self.prepare_read_aloud_pages(cx);
         cx.notify();
@@ -710,7 +854,11 @@ impl ReaderView {
     /// was waiting for them; make more pages if that is still not enough.
     fn settle_read_aloud(&mut self, cx: &mut Context<Self>) {
         // A clicked point becomes a word once its page's words are known.
-        if let Some(Target::Point { page, x, y }) = self.read_aloud.as_ref().and_then(|r| r.target)
+        if let Some(Target::Point { page, x, y }) = self
+            .read_aloud
+            .as_ref()
+            .and_then(|r| r.target.as_ref())
+            .cloned()
             && let Some(words) = self.read_aloud_words(page)
         {
             let word = WordRef {
@@ -727,8 +875,8 @@ impl ReaderView {
         let Some(doc) = ra.doc.clone() else {
             return;
         };
-        if let Some(target) = ra.target {
-            match resolve(&doc, target) {
+        if let Some(target) = ra.target.clone() {
+            match resolve(&doc, &target, ra.all_ready) {
                 None if !ra.all_ready => {
                     self.prepare_read_aloud_pages(cx);
                     cx.notify();
@@ -921,15 +1069,16 @@ impl ReaderView {
     /// Go to a word (from a selection or a click) and read from there.
     fn jump_read_aloud_to(&mut self, target: Target, cx: &mut Context<Self>) {
         let me = cx.entity_id();
-        let page = match target {
+        let page = match &target {
             Target::Word { word, .. } => word.page,
-            Target::Point { page, .. } => page,
+            Target::Point { page, .. } | Target::Phrase { page, .. } => *page,
             Target::Before(w) | Target::ParagraphBefore(w) | Target::ParagraphAfter(w) => w.page,
         };
         let Some(ra) = self.read_aloud.as_mut() else {
             return;
         };
         ra.playing = true;
+        ra.last_followed_reading_child = None;
         // On a page already made (or about to be): no need to start again.
         let made = ra.doc.as_ref().is_some_and(|d| d.has_page(page));
         if made && !matches!(target, Target::Point { .. }) {
@@ -1227,7 +1376,7 @@ impl ReaderView {
         }
         if ra.options != options {
             ra.options = options;
-            let keep = ra.target.or_else(|| {
+            let keep = ra.target.clone().or_else(|| {
                 ra.start_word().map(|word| Target::Word {
                     word,
                     cut: ra.cut.is_some(),
@@ -1242,10 +1391,90 @@ impl ReaderView {
         }
     }
 
-    /// Autoscroll: keep the line being read in view, about a third of the way down, when the
-    /// person wants that. Scrolls only when the line leaves the middle of the view.
+    /// Cached Reading View match `(child_index, span_slot, byte_range)` for the active spoken
+    /// sentence. Returns in O(1) across scroll/paint frames while the sentence is unchanged.
+    pub(super) fn reading_view_read_aloud_match(&self) -> Option<(usize, usize, Range<usize>)> {
+        let ra = self.read_aloud.as_ref()?;
+        let doc = ra.document()?;
+        let sentence = doc.sentences.get(ra.sentence)?;
+        let tier_a_gen = {
+            let current_gen = self.reading_cache.borrow().tier_a_gen();
+            if current_gen > 0 {
+                current_gen
+            } else {
+                self.reading_cache.borrow_mut().ensure_model(
+                    &self.title,
+                    self.doc.as_deref(),
+                    &self.reading_figures_cache,
+                    self.doc_intel.links_by_page.as_slice(),
+                )
+            }
+        };
+        let key = (ra.generation, tier_a_gen, ra.sentence);
+        if let Some((cached_key, cached_val)) = ra.reading_match_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return cached_val.clone();
+        }
+        let page_index = ra
+            .start_word()
+            .or_else(|| sentence.words.first().copied())
+            .map(|w| w.page)?;
+        let text = if sentence.text.trim().is_empty() {
+            sentence.spoken.as_str()
+        } else {
+            sentence.text.as_str()
+        };
+        let matched = crate::reading_view::find_reading_view_sentence_match(
+            &self.reading_cache.borrow(),
+            page_index,
+            text,
+        );
+        *ra.reading_match_cache.borrow_mut() = Some((key, matched.clone()));
+        matched
+    }
+
+    fn follow_read_aloud_in_reading_view(&mut self) {
+        if self.reading_cache.borrow().tier_a_gen() == 0 {
+            self.ensure_reading_figures();
+        }
+        let matched = self.reading_view_read_aloud_match();
+        let active_page = self
+            .read_aloud
+            .as_ref()
+            .and_then(|ra| ra.start_word())
+            .and_then(|w| self.display_page_for_raw(w.page));
+        if let Some(display_page) = active_page {
+            self.current_page = display_page;
+        }
+        let Some((child_index, _, _)) = matched else {
+            return;
+        };
+        let Some(ra) = self.read_aloud.as_mut() else {
+            return;
+        };
+        if ra.last_followed_reading_child == Some(child_index) {
+            return;
+        }
+        ra.last_followed_reading_child = Some(child_index);
+        if let Some(new_y) = crate::reading_view::request_reading_child_jump(
+            &self.reading_ref_bounds,
+            &self.reading_scroll,
+            child_index,
+            true,
+        ) {
+            self.last_scroll_y = new_y;
+        }
+    }
+
+    /// Autoscroll: keep the line or Reading View block being read in view when the person wants
+    /// that. Scrolls only when the active line/block leaves the comfort zone of the view.
     fn follow_read_aloud(&mut self, cx: &mut Context<Self>) {
-        if self.reading_view || !self.state.read(cx).read_aloud.follow {
+        if !self.state.read(cx).read_aloud.follow {
+            return;
+        }
+        if self.reading_view {
+            self.follow_read_aloud_in_reading_view();
             return;
         }
         let Some(ra) = self.read_aloud.as_ref() else {
@@ -1617,6 +1846,9 @@ impl ReaderView {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state
                     .update(cx, |s, cx| s.update_read_aloud(cx, |r| r.follow = !r.follow));
+                if let Some(ra) = this.read_aloud.as_mut() {
+                    ra.last_followed_reading_child = None;
+                }
                 this.follow_read_aloud(cx);
                 cx.notify();
             }))
@@ -1909,6 +2141,14 @@ impl ReaderView {
     pub fn read_aloud_resume_for_test(&self) -> Option<(usize, usize)> {
         self.read_aloud_resume.map(|w| (w.page, w.word))
     }
+
+    /// Test hook: active Reading View Read Aloud highlight as `(child_index, span_slot, byte_range)`.
+    #[doc(hidden)]
+    pub fn reading_view_read_aloud_highlight_for_test(
+        &self,
+    ) -> Option<(usize, usize, Range<usize>)> {
+        self.reading_view_read_aloud_match()
+    }
 }
 
 /// "1", "1.25", "0.75".
@@ -1984,5 +2224,34 @@ mod tests {
         assert_eq!(doc.sentences.len(), 1);
         assert!(doc.sentences[0].spoken.contains("H 2 O"), "{}", doc.sentences[0].spoken);
         assert_eq!(doc.sentences[0].words.len(), 3);
+    }
+
+    #[test]
+    fn resolve_phrase_matches_selected_sentence_on_page() {
+        let w = |t: &str, x: f32, line: u32| TextWord {
+            text: t.to_owned(),
+            x,
+            y: 0.3 + line as f32 * 0.02,
+            w: 0.06,
+            h: 0.012,
+            line,
+        };
+        let page0 = vec![
+            w("First", 0.10, 0),
+            w("sentence.", 0.18, 0),
+            w("Second", 0.30, 0),
+            w("sentence", 0.38, 0),
+            w("boils", 0.48, 0),
+            w("water.", 0.56, 0),
+        ];
+        let doc = SpeechDocument::build([(0usize, page0.as_slice())], &SpeechOptions::default());
+        assert_eq!(doc.sentences.len(), 2);
+        assert_eq!(resolve_phrase_in_doc(&doc, 0, "boils water", true), Some(1));
+        assert_eq!(
+            resolve_phrase_in_doc(&doc, 0, "FIRST SENTENCE", true),
+            Some(0)
+        );
+        assert_eq!(resolve_phrase_in_doc(&doc, 2, "boils water", false), None);
+        assert_eq!(resolve_phrase_in_doc(&doc, 0, "absent text", true), Some(0));
     }
 }

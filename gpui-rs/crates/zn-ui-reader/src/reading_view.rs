@@ -214,6 +214,8 @@ pub enum ReadingViewAction {
     },
     /// Drop the selection and its floating bar.
     SelectionClear,
+    /// Start Read Aloud from the current Reading View text selection.
+    ReadAloudFromSelection,
 }
 
 /// Enlarged figure shown over the Reading View.
@@ -248,6 +250,8 @@ pub struct ReadingOverlay<'a> {
     pub floating_bar: Option<Div>,
     /// Window position the floating bar opens at.
     pub floating_bar_anchor: Option<(f32, f32)>,
+    /// Active Read Aloud sentence highlight `(span_slot, byte_range)` painted over matching text.
+    pub read_aloud_highlight: Option<(usize, Range<usize>)>,
 }
 
 const ARTICLE_PAD_TOP: f32 = 32.0;
@@ -422,20 +426,34 @@ pub fn match_outline_to_reading_block(
     match_outline_to_reading_anchor(&anchors, outline_title, target_page)
 }
 
+fn reading_scroll_offset_with_margin(
+    child_index: usize,
+    child_top: f32,
+    top_margin: f32,
+    max_scroll_y: Option<f32>,
+) -> f32 {
+    if child_index == 0 || !child_top.is_finite() {
+        return 0.0;
+    }
+    let raw = (child_top - top_margin.max(READING_JUMP_TOP_MARGIN)).max(0.0);
+    match max_scroll_y {
+        Some(max_y) if max_y > 0.0 && max_y.is_finite() => raw.min(max_y),
+        _ => raw,
+    }
+}
+
 /// Compute the Reading View vertical scroll offset (px, >= 0) for a matched `article` child.
 pub fn reading_scroll_offset_for_child(
     child_index: usize,
     child_top: f32,
     max_scroll_y: Option<f32>,
 ) -> f32 {
-    if child_index == 0 || !child_top.is_finite() {
-        return 0.0;
-    }
-    let raw = (child_top - READING_JUMP_TOP_MARGIN).max(0.0);
-    match max_scroll_y {
-        Some(max_y) if max_y > 0.0 && max_y.is_finite() => raw.min(max_y),
-        _ => raw,
-    }
+    reading_scroll_offset_with_margin(
+        child_index,
+        child_top,
+        READING_JUMP_TOP_MARGIN,
+        max_scroll_y,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -454,8 +472,9 @@ struct ReadingNavSlot {
     child_tops: Vec<f32>,
     pending_jump: Option<ReadingOutlineRequest>,
     pending_ref_jump: Option<usize>,
-    /// `(target_item_idx, attempts)` to snap to exact measured bounds after mounting an offscreen jump.
-    pending_refine_item: Option<(usize, u8)>,
+    pending_child_jump: Option<usize>,
+    /// `(target_item_idx, attempts, top_margin)` to snap to exact measured bounds after mounting an offscreen jump.
+    pending_refine_item: Option<(usize, u8, f32)>,
     last_matched: Option<ReadingBlockAnchor>,
 }
 
@@ -482,6 +501,7 @@ fn with_reading_nav_slot<R>(
                 child_tops: Vec::new(),
                 pending_jump: None,
                 pending_ref_jump: None,
+                pending_child_jump: None,
                 pending_refine_item: None,
                 last_matched: None,
             });
@@ -699,7 +719,8 @@ fn apply_reading_nav_request(
                     scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
                     slot.pending_jump = None;
                     slot.pending_ref_jump = None;
-                    slot.pending_refine_item = Some((child_idx, 0));
+                    slot.pending_child_jump = None;
+                    slot.pending_refine_item = Some((child_idx, 0, READING_JUMP_TOP_MARGIN));
                     slot.last_matched = slot
                         .anchors
                         .iter()
@@ -723,6 +744,7 @@ fn apply_reading_nav_request(
                 .and_then(|idx| fallback_anchors.into_iter().find(|a| a.child_index == idx));
         slot.pending_jump = Some(req);
         slot.pending_ref_jump = None;
+        slot.pending_child_jump = None;
         slot.pending_refine_item = None;
         None
     })
@@ -752,11 +774,13 @@ pub(crate) fn request_reading_reference_jump(
                 scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
                 slot.pending_jump = None;
                 slot.pending_ref_jump = None;
-                slot.pending_refine_item = Some((item_idx, 0));
+                slot.pending_child_jump = None;
+                slot.pending_refine_item = Some((item_idx, 0, READING_JUMP_TOP_MARGIN));
                 return Some(target_y);
             }
             slot.pending_jump = None;
             slot.pending_ref_jump = Some(ref_index);
+            slot.pending_child_jump = None;
             slot.pending_refine_item = None;
             return Some(0.0);
         }
@@ -767,10 +791,59 @@ pub(crate) fn request_reading_reference_jump(
             if ref_map.contains_key(&ref_index) {
                 slot.pending_jump = None;
                 slot.pending_ref_jump = Some(ref_index);
+                slot.pending_child_jump = None;
                 slot.pending_refine_item = None;
                 return Some(0.0);
             }
         }
+        None
+    })
+}
+
+/// Scroll Reading View cleanly to a specific `child_index` (reusing cached virtualized heights
+/// when laid out, or queueing for the next Reading View render otherwise). When
+/// `only_if_outside_comfort_zone` is `true`, leaves the viewport untouched if `child_index` is
+/// already comfortably visible.
+pub(crate) fn request_reading_child_jump(
+    owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    scroll_handle: &ScrollHandle,
+    child_index: usize,
+    only_if_outside_comfort_zone: bool,
+) -> Option<f32> {
+    with_reading_nav_slot(owner, |slot| {
+        if let Some(&top) = slot.child_tops.get(child_index) {
+            let cur_scroll_y = (-f32::from(scroll_handle.offset().y)).max(0.0);
+            let viewport_h = f32::from(scroll_handle.bounds().size.height);
+            if only_if_outside_comfort_zone && viewport_h > 1.0 {
+                let rel_top = top - cur_scroll_y;
+                if rel_top >= viewport_h * 0.08 && rel_top <= viewport_h * 0.72 {
+                    return None;
+                }
+            }
+            let max_y = f32::from(scroll_handle.max_offset().y);
+            let top_margin = if viewport_h > 1.0 {
+                (viewport_h * 0.22).clamp(READING_JUMP_TOP_MARGIN, 180.0)
+            } else {
+                READING_JUMP_TOP_MARGIN
+            };
+            let target_y = reading_scroll_offset_with_margin(
+                child_index,
+                top,
+                top_margin,
+                (max_y > 0.0).then_some(max_y),
+            );
+            let off = scroll_handle.offset();
+            scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
+            slot.pending_jump = None;
+            slot.pending_ref_jump = None;
+            slot.pending_child_jump = None;
+            slot.pending_refine_item = Some((child_index, 0, top_margin));
+            return Some(target_y);
+        }
+        slot.pending_jump = None;
+        slot.pending_ref_jump = None;
+        slot.pending_child_jump = Some(child_index);
+        slot.pending_refine_item = None;
         None
     })
 }
@@ -831,6 +904,7 @@ pub(crate) fn clear_pending_reading_jump(owner: &Rc<RefCell<HashMap<usize, Bound
     with_reading_nav_slot(owner, |slot| {
         slot.pending_jump = None;
         slot.pending_ref_jump = None;
+        slot.pending_child_jump = None;
         slot.pending_refine_item = None;
     });
 }
@@ -3475,12 +3549,14 @@ fn resolve_inline_right_click_action(
     }
 }
 
-/// Selection state shared by every selectable text block of one frame.
+/// Selection and Read Aloud highlight state shared by every selectable text block of one frame.
 struct SelectionPaint<'a> {
     /// Where each painted block records its text and layout.
     blocks: &'a ReadingBlockRegistry,
     selection: Option<&'a ReadingSelection>,
     selection_bg: Hsla,
+    read_aloud: Option<(usize, Range<usize>)>,
+    read_aloud_bg: Hsla,
 }
 
 /// Byte offset of the character boundary nearest to a pointer `position` inside a painted block.
@@ -3517,15 +3593,20 @@ fn render_rich_inline_text_from_layout(
     let rtl = layout.rtl;
     let block_idx = span_slot;
     let shared = SharedString::from(text.to_owned());
-    let highlights = match select
+    let mut highlights = layout.highlights.clone();
+    if let Some((ra_slot, ra_range)) = &select.read_aloud
+        && *ra_slot == span_slot
+        && ra_range.start < ra_range.end
+    {
+        highlights =
+            merge_selection_highlight(highlights, ra_range.clone(), select.read_aloud_bg, text);
+    }
+    if let Some(range) = select
         .selection
         .and_then(|s| s.range_for_block(block_idx, text.len()))
     {
-        Some(range) => {
-            merge_selection_highlight(layout.highlights.clone(), range, select.selection_bg, text)
-        }
-        None => layout.highlights.clone(),
-    };
+        highlights = merge_selection_highlight(highlights, range, select.selection_bg, text);
+    }
     let styled = if highlights.is_empty() {
         StyledText::new(shared.clone())
     } else {
@@ -4140,6 +4221,8 @@ struct SpanSourceRef {
 struct ReadingDocModel {
     items: Vec<CachedReadingItem>,
     span_sources: Vec<SpanSourceRef>,
+    /// Span slot indices grouped by 0-based PDF page for O(blocks-on-page) Read Aloud lookup.
+    spans_by_page: HashMap<usize, Vec<usize>>,
     link_candidates: Vec<Vec<ReadingLinkCandidate>>,
     figure_page_lookup: HashMap<String, usize>,
     ref_lookup: Vec<(usize, String)>,
@@ -4208,6 +4291,23 @@ impl Default for ReadingViewCache {
 }
 
 impl ReadingViewCache {
+    /// Monotonic generation of the cached reflowed document model (`0` before first build).
+    pub fn tier_a_gen(&self) -> u64 {
+        self.tier_a_gen
+    }
+
+    /// Ensure the reflowed document model (`Tier A`) is up to date and return its generation.
+    pub(crate) fn ensure_model(
+        &mut self,
+        title: &str,
+        doc: Option<&PdfDocumentData>,
+        figures: &[ReadingFigureAsset],
+        page_links: &[Vec<PdfLinkHit>],
+    ) -> u64 {
+        self.ensure_tier_a(title, doc, figures, page_links);
+        self.tier_a_gen
+    }
+
     /// Every selectable text block (paragraphs, reference entries, figure captions) of the
     /// document in reading order, with block ids equal to the ones painting uses. Layouts are
     /// empty until a block has been painted. Builds the document model if it is not built yet.
@@ -4834,9 +4934,15 @@ fn build_reading_doc_model(
         }
     }
 
+    let mut spans_by_page: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (slot, src) in span_sources.iter().enumerate() {
+        spans_by_page.entry(src.page_index).or_default().push(slot);
+    }
+
     ReadingDocModel {
         items,
         span_sources,
+        spans_by_page,
         link_candidates,
         figure_page_lookup,
         ref_lookup,
@@ -4844,6 +4950,356 @@ fn build_reading_doc_model(
         block_texts,
         ref_index_to_item_idx,
     }
+}
+
+/// Compact Unicode-safe lowercase alphanumeric index for mapping normalized sentence matches
+/// back to exact UTF-8 character-boundary byte offsets in a Reading View block's raw text.
+struct NormalizedSpanMap {
+    norm: String,
+    orig_starts: Vec<usize>,
+    orig_ends: Vec<usize>,
+}
+
+impl NormalizedSpanMap {
+    fn new(text: &str) -> Self {
+        let mut norm = String::with_capacity(text.len());
+        let mut orig_starts = Vec::with_capacity(text.len());
+        let mut orig_ends = Vec::with_capacity(text.len());
+
+        for (orig_start, ch) in text.char_indices() {
+            if !ch.is_alphanumeric() {
+                continue;
+            }
+            let orig_end = orig_start + ch.len_utf8();
+            for lower_ch in ch.to_lowercase() {
+                let mut buf = [0u8; 4];
+                let encoded = lower_ch.encode_utf8(&mut buf);
+                norm.push_str(encoded);
+                for _ in 0..encoded.len() {
+                    orig_starts.push(orig_start);
+                    orig_ends.push(orig_end);
+                }
+            }
+        }
+
+        Self {
+            norm,
+            orig_starts,
+            orig_ends,
+        }
+    }
+
+    fn map_range(
+        &self,
+        orig_text: &str,
+        norm_start: usize,
+        norm_end: usize,
+    ) -> Option<Range<usize>> {
+        if norm_start >= norm_end || norm_end > self.orig_ends.len() {
+            return None;
+        }
+        let o_start = *self.orig_starts.get(norm_start)?;
+        let o_end = *self.orig_ends.get(norm_end - 1)?;
+        if o_start < o_end
+            && o_end <= orig_text.len()
+            && orig_text.is_char_boundary(o_start)
+            && orig_text.is_char_boundary(o_end)
+        {
+            Some(o_start..o_end)
+        } else {
+            None
+        }
+    }
+}
+
+fn normalize_alnum(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn take_prefix_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+fn take_suffix_chars(s: &str, max_chars: usize) -> &str {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s;
+    }
+    match s.char_indices().nth(count - max_chars) {
+        Some((idx, _)) => &s[idx..],
+        None => s,
+    }
+}
+
+fn is_word_start_boundary(text: &str, byte_pos: usize) -> bool {
+    if byte_pos == 0 {
+        return true;
+    }
+    text.get(..byte_pos)
+        .and_then(|prefix| prefix.chars().next_back())
+        .is_none_or(|c| !c.is_alphanumeric())
+}
+
+fn is_word_end_boundary(text: &str, byte_pos: usize) -> bool {
+    if byte_pos >= text.len() {
+        return true;
+    }
+    text.get(byte_pos..)
+        .and_then(|suffix| suffix.chars().next())
+        .is_none_or(|c| !c.is_alphanumeric())
+}
+
+fn extend_punctuation_bounds(
+    orig_text: &str,
+    range: Range<usize>,
+    sentence_text: &str,
+) -> Range<usize> {
+    let mut start = range.start;
+    let mut end = range.end;
+    let trimmed = sentence_text.trim();
+
+    if start > 0
+        && let Some(first_sent_ch) = trimmed.chars().next()
+        && !first_sent_ch.is_alphanumeric()
+        && let Some(prev_ch) = orig_text.get(..start).and_then(|p| p.chars().next_back())
+        && prev_ch == first_sent_ch
+    {
+        start -= prev_ch.len_utf8();
+    }
+
+    let sent_tail: String = match trimmed.rfind(char::is_alphanumeric) {
+        Some(last_idx) => {
+            let after = last_idx + trimmed[last_idx..].chars().next().map_or(0, char::len_utf8);
+            trimmed[after..]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        }
+        None => String::new(),
+    };
+    if !sent_tail.is_empty()
+        && let Some(rest) = orig_text.get(end..)
+    {
+        let mut tail_chars = sent_tail.chars().peekable();
+        let mut consumed = 0usize;
+        for ch in rest.chars() {
+            if ch.is_alphanumeric() || ch.is_whitespace() || consumed >= 4 {
+                break;
+            }
+            if tail_chars.peek().copied() == Some(ch) {
+                tail_chars.next();
+                end += ch.len_utf8();
+                consumed += 1;
+            } else if matches!(
+                ch,
+                '.' | '!'
+                    | '?'
+                    | '\u{2026}'
+                    | '\u{3002}'
+                    | '\u{FF01}'
+                    | '\u{FF1F}'
+                    | '\u{061F}'
+                    | ')'
+                    | ']'
+                    | '"'
+                    | '\''
+                    | '\u{201D}'
+                    | '\u{2019}'
+            ) && tail_chars.peek().is_some()
+            {
+                tail_chars.next();
+                end += ch.len_utf8();
+                consumed += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if start < end
+        && end <= orig_text.len()
+        && orig_text.is_char_boundary(start)
+        && orig_text.is_char_boundary(end)
+    {
+        start..end
+    } else {
+        range
+    }
+}
+
+fn span_source_text<'a>(model: &'a ReadingDocModel, src: &SpanSourceRef) -> &'a str {
+    match (model.items.get(src.item_vec_idx), src.kind) {
+        (Some(CachedReadingItem::Paragraph { text, .. }), SpanSourceKind::Paragraph) => {
+            text.as_str()
+        }
+        (Some(CachedReadingItem::Figure { caption, .. }), SpanSourceKind::FigureCaption) => {
+            caption.as_str()
+        }
+        (Some(CachedReadingItem::ReferenceItem { text, .. }), SpanSourceKind::Reference) => {
+            text.as_str()
+        }
+        _ => "",
+    }
+}
+
+fn find_norm_occurrence(
+    map: &NormalizedSpanMap,
+    block_text: &str,
+    needle: &str,
+    require_word_boundary: bool,
+) -> Option<(u8, usize, usize, Range<usize>)> {
+    let mut best: Option<(u8, usize, usize, Range<usize>)> = None;
+    let mut search_from = 0usize;
+    while search_from < map.norm.len() {
+        let Some(rel) = map.norm[search_from..].find(needle) else {
+            break;
+        };
+        let f_start = search_from + rel;
+        let f_end = f_start + needle.len();
+        if let Some(raw_range) = map.map_range(block_text, f_start, f_end) {
+            let wb_start = is_word_start_boundary(block_text, raw_range.start);
+            let wb_end = is_word_end_boundary(block_text, raw_range.end);
+            let tier = if wb_start && wb_end { 0u8 } else { 1u8 };
+            if (!require_word_boundary || tier == 0)
+                && best.as_ref().is_none_or(|(t, _, _, _)| tier < *t)
+            {
+                best = Some((tier, f_start, f_end, raw_range));
+                if tier == 0 {
+                    break;
+                }
+            }
+        }
+        search_from = f_start + 1;
+        while search_from < map.norm.len() && !map.norm.is_char_boundary(search_from) {
+            search_from += 1;
+        }
+    }
+    best
+}
+
+fn match_sentence_in_block(
+    block_text: &str,
+    sentence_text: &str,
+    sent_norm: &str,
+    sent_char_len: usize,
+) -> Option<(u8, usize, Range<usize>)> {
+    let map = NormalizedSpanMap::new(block_text);
+    if map.norm.is_empty() {
+        return None;
+    }
+
+    // Tier 0 / 1: full normalized sentence match (preferring word boundaries).
+    if let Some((tier, _, _, raw_range)) =
+        find_norm_occurrence(&map, block_text, sent_norm, sent_char_len < 5)
+    {
+        let extended = extend_punctuation_bounds(block_text, raw_range, sentence_text);
+        return Some((tier, sent_norm.len(), extended));
+    }
+
+    // Tier 2: prefix + suffix anchor match for sentences with minor mid-sentence differences
+    // (e.g. inline citation markers or equation tokens normalized differently by reflow).
+    if sent_char_len >= 20 {
+        let prefix = take_prefix_chars(sent_norm, (sent_char_len / 3).clamp(12, 36));
+        let suffix = take_suffix_chars(sent_norm, (sent_char_len / 3).clamp(12, 32));
+        if let Some((_, p_start, _, _)) = find_norm_occurrence(&map, block_text, prefix, false) {
+            let max_span = sent_norm.len().saturating_mul(2).saturating_add(64);
+            let search_end = (p_start + max_span).min(map.norm.len());
+            let mut end_bound = search_end;
+            while end_bound > p_start && !map.norm.is_char_boundary(end_bound) {
+                end_bound -= 1;
+            }
+            if let Some(rel_s) = map.norm[p_start..end_bound].find(suffix) {
+                let s_end = p_start + rel_s + suffix.len();
+                if let Some(raw_range) = map.map_range(block_text, p_start, s_end) {
+                    let extended = extend_punctuation_bounds(block_text, raw_range, sentence_text);
+                    return Some((2, s_end - p_start, extended));
+                }
+            }
+        }
+    }
+
+    // Tier 3: prefix-only or suffix-only anchor match (e.g. sentence split across blocks).
+    if sent_char_len >= 16 {
+        let anchor_chars = (sent_char_len / 2).clamp(14, 48);
+        let prefix = take_prefix_chars(sent_norm, anchor_chars);
+        if let Some((_, _, _, raw_range)) = find_norm_occurrence(&map, block_text, prefix, true) {
+            return Some((3, prefix.len(), raw_range));
+        }
+        let suffix = take_suffix_chars(sent_norm, anchor_chars);
+        if let Some((_, _, _, raw_range)) = find_norm_occurrence(&map, block_text, suffix, true) {
+            let extended = extend_punctuation_bounds(block_text, raw_range, sentence_text);
+            return Some((3, suffix.len(), extended));
+        }
+    }
+
+    None
+}
+
+/// Find the best matching Reading View text span for `sentence_text` on `page_index` (or
+/// adjacent pages `page_index ± 1` when a paragraph spans a page break).
+///
+/// Returns `(child_index, span_slot, byte_range)` where `byte_range` is guaranteed to lie on
+/// valid UTF-8 character boundaries of that span's raw text. Complexity is O(blocks on `page_index ± 1`).
+pub fn find_reading_view_sentence_match(
+    cache: &ReadingViewCache,
+    page_index: usize,
+    sentence_text: &str,
+) -> Option<(usize, usize, Range<usize>)> {
+    let model = cache.tier_a.as_ref()?;
+    let sent_norm = normalize_alnum(sentence_text);
+    let sent_char_len = sent_norm.chars().count();
+    if sent_char_len == 0 {
+        return None;
+    }
+
+    let mut pages_to_check = [None; 3];
+    let mut page_count = 0usize;
+    pages_to_check[page_count] = Some((page_index, 0usize));
+    page_count += 1;
+    if let Some(prev) = page_index.checked_sub(1) {
+        pages_to_check[page_count] = Some((prev, 1usize));
+        page_count += 1;
+    }
+    if let Some(next) = page_index.checked_add(1) {
+        pages_to_check[page_count] = Some((next, 1usize));
+        page_count += 1;
+    }
+
+    let mut best: Option<((u8, usize, usize, usize), (usize, usize, Range<usize>))> = None;
+
+    for &(cand_page, page_dist) in pages_to_check[..page_count].iter().flatten() {
+        let Some(slots) = model.spans_by_page.get(&cand_page) else {
+            continue;
+        };
+        for &span_slot in slots {
+            let Some(src) = model.span_sources.get(span_slot) else {
+                continue;
+            };
+            let raw_text = span_source_text(model, src);
+            if raw_text.is_empty() {
+                continue;
+            }
+            if let Some((tier, matched_len, range)) =
+                match_sentence_in_block(raw_text, sentence_text, &sent_norm, sent_char_len)
+            {
+                let key = (tier, page_dist, usize::MAX - matched_len, span_slot);
+                if best.as_ref().is_none_or(|(b_key, _)| key < *b_key) {
+                    best = Some((key, (src.item_vec_idx, span_slot, range)));
+                }
+            }
+        }
+        if page_dist == 0 && best.as_ref().is_some_and(|(k, _)| k.0 == 0) {
+            break;
+        }
+    }
+
+    best.map(|(_, result)| result)
 }
 
 impl ReadingViewCache {
@@ -5122,6 +5578,7 @@ pub(crate) fn render_reading_view_cached(
         cache.selectable_gen = cache.tier_a_gen;
     }
     let selection_bg = with_alpha(theme.primary, 0.28);
+    let read_aloud_bg = with_alpha(theme.primary, 0.22);
 
     let font_size = options.clamped_font_size();
     let max_width = options.clamped_max_width();
@@ -5190,7 +5647,7 @@ pub(crate) fn render_reading_view_cached(
                     .iter()
                     .find(|a| a.child_index == child_idx)
                     .cloned();
-                slot.pending_refine_item = Some((child_idx, 0));
+                slot.pending_refine_item = Some((child_idx, 0, READING_JUMP_TOP_MARGIN));
             }
         } else if let Some(ref_idx) = slot.pending_ref_jump.take()
             && let Some(&item_idx) = slot.ref_index_to_item_idx.get(&ref_idx)
@@ -5204,7 +5661,26 @@ pub(crate) fn render_reading_view_cached(
             );
             let off = scroll_handle.offset();
             scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
-            slot.pending_refine_item = Some((item_idx, 0));
+            slot.pending_refine_item = Some((item_idx, 0, READING_JUMP_TOP_MARGIN));
+        } else if let Some(child_idx) = slot.pending_child_jump.take()
+            && let Some(&top) = slot.child_tops.get(child_idx)
+        {
+            let max_y = f32::from(scroll_handle.max_offset().y);
+            let viewport_h = f32::from(scroll_handle.bounds().size.height);
+            let top_margin = if viewport_h > 1.0 {
+                (viewport_h * 0.22).clamp(READING_JUMP_TOP_MARGIN, 180.0)
+            } else {
+                READING_JUMP_TOP_MARGIN
+            };
+            let target_y = reading_scroll_offset_with_margin(
+                child_idx,
+                top,
+                top_margin,
+                (max_y > 0.0).then_some(max_y),
+            );
+            let off = scroll_handle.offset();
+            scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
+            slot.pending_refine_item = Some((child_idx, 0, top_margin));
         }
     });
 
@@ -5284,6 +5760,8 @@ pub(crate) fn render_reading_view_cached(
         blocks: &overlay.text_blocks,
         selection: overlay.selection.as_ref(),
         selection_bg,
+        read_aloud: overlay.read_aloud_highlight.clone(),
+        read_aloud_bg,
     };
     let mut mounted_refs: Vec<(usize, usize)> = Vec::new();
     let empty_layout = InlineSpanLayout {
@@ -5807,6 +6285,7 @@ pub(crate) fn render_reading_view_cached(
         text_blocks: _,
         floating_bar,
         floating_bar_anchor,
+        read_aloud_highlight: _,
     } = overlay;
     if let (Some(pop), Some((ax, ay))) = (popover, popover_anchor) {
         let action_dispatch = Rc::clone(&dispatch);
@@ -6098,15 +6577,16 @@ fn attach_virtualized_reading_nav_bounds(
                 slot.child_tops = tops;
             }
 
-            if let Some((target_idx, attempts)) = slot.pending_refine_item.take() {
+            if let Some((target_idx, attempts, top_margin)) = slot.pending_refine_item.take() {
                 let max_y = f32::from(scroll_handle.max_offset().y);
                 if (slice.start..slice.end).contains(&target_idx) {
                     let rel_idx = target_idx - slice.start;
                     if let Some(&b) = bounds.get(item_offset + rel_idx) {
                         let exact_top = (f32::from(b.origin.y) - article_origin_y).max(0.0);
-                        let refined_y = reading_scroll_offset_for_child(
+                        let refined_y = reading_scroll_offset_with_margin(
                             target_idx,
                             exact_top,
+                            top_margin,
                             (max_y > 0.0).then_some(max_y),
                         );
                         if (refined_y - cur_scroll_y).abs() > 2.0 {
@@ -6119,20 +6599,25 @@ fn attach_virtualized_reading_nav_bounds(
                 } else if attempts < 2
                     && let Some(&top) = slot.child_tops.get(target_idx)
                 {
-                    let target_y = reading_scroll_offset_for_child(
+                    let target_y = reading_scroll_offset_with_margin(
                         target_idx,
                         top,
+                        top_margin,
                         (max_y > 0.0).then_some(max_y),
                     );
                     let off = scroll_handle.offset();
                     scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
-                    slot.pending_refine_item = Some((target_idx, attempts + 1));
+                    slot.pending_refine_item = Some((target_idx, attempts + 1, top_margin));
                     return true;
                 }
                 return false;
             }
 
-            if above_viewport_delta.abs() > 1.0 && slot.pending_jump.is_none() && slot.pending_ref_jump.is_none() {
+            if above_viewport_delta.abs() > 1.0
+                && slot.pending_jump.is_none()
+                && slot.pending_ref_jump.is_none()
+                && slot.pending_child_jump.is_none()
+            {
                 let off = scroll_handle.offset();
                 let max_y = f32::from(scroll_handle.max_offset().y).max(0.0);
                 let upper = if max_y > 0.0 {
@@ -8302,5 +8787,172 @@ mod tests {
         );
         assert_eq!(resolve_inline_right_click_action(&citation, 100.0, 200.0), None);
         assert_eq!(resolve_inline_right_click_action(&figure, 100.0, 200.0), None);
+    }
+
+    fn mk_sentence_line(words: &[&str], y: f32, line: u32) -> Vec<TextWord> {
+        let mut x = 0.12f32;
+        words
+            .iter()
+            .map(|&t| {
+                let w = ((t.chars().count() as f32) * 0.011).clamp(0.03, 0.16);
+                let word = mk_word(t, x, y, w, 0.016, line);
+                x += w + 0.014;
+                word
+            })
+            .collect()
+    }
+
+    #[test]
+    fn find_reading_view_sentence_match_exact_same_page_utf8_range() {
+        let mut p0 = mk_sentence_line(
+            &["Clinical", "studies", "evaluate", "neural", "models."],
+            0.20,
+            1,
+        );
+        p0.extend(mk_sentence_line(
+            &["Second", "sentence", "reports", "accurate", "results."],
+            0.222,
+            2,
+        ));
+        let doc = mk_doc(vec![p0]);
+        let mut cache = ReadingViewCache::default();
+        cache.ensure_tier_a("Clinical Paper", Some(&doc), &[], &[]);
+
+        let (child_idx, span_slot, range) = find_reading_view_sentence_match(
+            &cache,
+            0,
+            "Second sentence reports accurate results.",
+        )
+        .expect("exact sentence on page 0 should match");
+
+        let model = cache.tier_a.as_ref().expect("tier_a built");
+        match model.items.get(child_idx) {
+            Some(CachedReadingItem::Paragraph {
+                text,
+                span_slot: slot,
+                ..
+            }) => {
+                assert_eq!(*slot, span_slot);
+                assert!(text.is_char_boundary(range.start));
+                assert!(text.is_char_boundary(range.end));
+                assert_eq!(&text[range], "Second sentence reports accurate results.");
+            }
+            other => panic!("expected Paragraph at child_idx {child_idx}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn find_reading_view_sentence_match_handles_whitespace_hyphenation_and_non_ascii() {
+        let mut p0 = mk_sentence_line(
+            &[
+                "Multi-modal",
+                "clinical",
+                "transformers",
+                "achieve",
+                "state-of-the-art",
+                "accuracy.",
+            ],
+            0.20,
+            1,
+        );
+        p0.extend(mk_sentence_line(
+            &[
+                "Über",
+                "die",
+                "café-Methode",
+                "(Müller,",
+                "2024):",
+                "نتائج",
+                "مهمة.",
+            ],
+            0.222,
+            2,
+        ));
+        let doc = mk_doc(vec![p0]);
+        let mut cache = ReadingViewCache::default();
+        cache.ensure_tier_a("Multilingual Paper", Some(&doc), &[], &[]);
+        let model = cache.tier_a.as_ref().expect("tier_a built");
+
+        let (child_a, _slot_a, range_a) = find_reading_view_sentence_match(
+            &cache,
+            0,
+            "  MULTI-\nMODAL   clinical transformers achieve state of the art accuracy. ",
+        )
+        .expect("hyphenation and whitespace differences should still match");
+        let Some(CachedReadingItem::Paragraph { text: text_a, .. }) = model.items.get(child_a)
+        else {
+            panic!("expected paragraph");
+        };
+        assert!(text_a.is_char_boundary(range_a.start));
+        assert!(text_a.is_char_boundary(range_a.end));
+        assert_eq!(
+            &text_a[range_a],
+            "Multi-modal clinical transformers achieve state-of-the-art accuracy."
+        );
+
+        let (child_b, _slot_b, range_b) = find_reading_view_sentence_match(
+            &cache,
+            0,
+            "Über die café-Methode (Müller, 2024): نتائج مهمة.",
+        )
+        .expect("non-ASCII and RTL sentence should match");
+        let Some(CachedReadingItem::Paragraph { text: text_b, .. }) = model.items.get(child_b)
+        else {
+            panic!("expected paragraph");
+        };
+        assert!(text_b.is_char_boundary(range_b.start));
+        assert!(text_b.is_char_boundary(range_b.end));
+        assert_eq!(
+            &text_b[range_b],
+            "Über die café-Methode (Müller, 2024): نتائج مهمة."
+        );
+    }
+
+    #[test]
+    fn find_reading_view_sentence_match_handles_cross_page_and_absent_sentence() {
+        let empty_cache = ReadingViewCache::default();
+        assert_eq!(
+            find_reading_view_sentence_match(&empty_cache, 0, "Any sentence."),
+            None
+        );
+
+        let p0 = vec![
+            mk_word("This", 0.12, 0.20, 0.05, 0.016, 1),
+            mk_word("paragraph", 0.18, 0.20, 0.10, 0.016, 1),
+            mk_word("conti-", 0.29, 0.20, 0.08, 0.016, 1),
+        ];
+        let p1 = vec![
+            mk_word("nues", 0.12, 0.12, 0.06, 0.016, 1),
+            mk_word("seamlessly", 0.19, 0.12, 0.12, 0.016, 1),
+            mk_word("across", 0.32, 0.12, 0.07, 0.016, 1),
+            mk_word("pages.", 0.40, 0.12, 0.07, 0.016, 1),
+        ];
+        let doc = mk_doc(vec![p0, p1]);
+        let mut cache = ReadingViewCache::default();
+        cache.ensure_tier_a("Cross Page Paper", Some(&doc), &[], &[]);
+
+        // Even when Read Aloud reports page 1 for a paragraph stitched onto page 0, the ±1 page
+        // lookup finds it cleanly.
+        let matched = find_reading_view_sentence_match(
+            &cache,
+            1,
+            "This paragraph continues seamlessly across pages.",
+        );
+        assert!(
+            matched.is_some(),
+            "cross-page stitched paragraph should match"
+        );
+
+        // Absent, empty, and punctuation-only sentences return None without panicking.
+        assert_eq!(
+            find_reading_view_sentence_match(
+                &cache,
+                0,
+                "Completely unrelated sentence absent from this paper."
+            ),
+            None
+        );
+        assert_eq!(find_reading_view_sentence_match(&cache, 0, "   "), None);
+        assert_eq!(find_reading_view_sentence_match(&cache, 0, "—...!?"), None);
     }
 }

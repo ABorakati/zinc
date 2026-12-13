@@ -19,7 +19,7 @@ use crate::reading_view::{
 /// Size of the box the Reading View selection bar is laid out in. The bar sits in its top-left
 /// corner; the box only tells the window how much room to keep free when it snaps the bar inside
 /// the window edges.
-const READING_BAR_BOX_W: f32 = 520.0;
+const READING_BAR_BOX_W: f32 = 620.0;
 const READING_BAR_BOX_H: f32 = 84.0;
 const READING_BAR_BOX_H_WITH_COMMENT: f32 = 140.0;
 
@@ -307,6 +307,9 @@ impl ReaderView {
                 self.reading_selection = None;
                 self.reading_floating_anchor = None;
                 self.clear_selection(cx);
+            }
+            ReadingViewAction::ReadAloudFromSelection => {
+                self.read_aloud_from_reading_selection(cx);
             }
             // Handled by `handle_reading_view_action` itself.
             _ => {}
@@ -695,6 +698,12 @@ impl ReaderView {
             .and_then(|layout| {
                 self.build_internal_link_card(layout, render_scale, link_card_section)
             });
+        let read_aloud_highlight = if self.state.read(cx).read_aloud.highlight_sentence {
+            self.reading_view_read_aloud_match()
+                .map(|(_, span_slot, range)| (span_slot, range))
+        } else {
+            None
+        };
         ReadingOverlay {
             popover,
             popover_anchor: self.reading_popover_anchor,
@@ -708,6 +717,7 @@ impl ReaderView {
             text_blocks: Rc::clone(&self.reading_text_blocks),
             floating_bar: self.reading_floating_bar(theme, cx),
             floating_bar_anchor: self.reading_floating_anchor,
+            read_aloud_highlight,
         }
     }
 

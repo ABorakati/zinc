@@ -1791,6 +1791,7 @@ impl ReaderView {
         if self.reading_view != on {
             self.close_popover(cx);
             self.reading_view = on;
+            self.sync_read_aloud_on_view_switch(cx);
             self.persist_session();
             cx.notify();
         }
@@ -4640,7 +4641,8 @@ impl ReaderView {
             | ReadingViewAction::SelectionStart { .. }
             | ReadingViewAction::SelectionUpdate { .. }
             | ReadingViewAction::SelectionEnd { .. }
-            | ReadingViewAction::SelectionClear) => {
+            | ReadingViewAction::SelectionClear
+            | ReadingViewAction::ReadAloudFromSelection) => {
                 self.handle_reading_overlay_action(hover_or_figure, cx);
             }
             ReadingViewAction::JumpToPdfPage(page) => {
@@ -5881,8 +5883,7 @@ impl ReaderView {
             .when(reading_on, |d| d.bg(theme.accent))
             .hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.reading_view = !this.reading_view;
-                cx.notify();
+                this.set_reading_view(!this.reading_view, cx);
             }))
             .child(icon(
                 "book-open-text",
@@ -6118,31 +6119,63 @@ impl ReaderView {
                 )
             })
             .when(!sel.is_note_pin && !sel.text.trim().is_empty(), |row| {
-                row.child(
-                    div()
-                        .id("reader-float-read-aloud")
-                        .flex()
-                        .flex_none()
-                        .h(px(24.))
-                        .items_center()
-                        .gap(px(4.))
-                        .px(px(7.))
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.read_aloud_from_selection(cx);
-                        }))
-                        .child(icon("speech", 12., theme.foreground))
-                        .child(
-                            div()
-                                .text_size(px(11. * theme.scale))
-                                .text_color(theme.foreground)
-                                .whitespace_nowrap()
-                                .child("Read from here"),
-                        ),
-                )
+                if self.reading_view {
+                    row.child(
+                        div()
+                            .id("reading-selection-read-aloud")
+                            .debug_selector(|| "reading-selection-read-aloud".into())
+                            .flex()
+                            .flex_none()
+                            .h(px(24.))
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(7.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.handle_reading_view_action(
+                                    ReadingViewAction::ReadAloudFromSelection,
+                                    cx,
+                                );
+                            }))
+                            .child(icon("volume", 12., theme.foreground))
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .whitespace_nowrap()
+                                    .child("Read"),
+                            ),
+                    )
+                } else {
+                    row.child(
+                        div()
+                            .id("reader-float-read-aloud")
+                            .flex()
+                            .flex_none()
+                            .h(px(24.))
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(7.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.read_aloud_from_selection(cx);
+                            }))
+                            .child(icon("speech", 12., theme.foreground))
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .whitespace_nowrap()
+                                    .child("Read from here"),
+                            ),
+                    )
+                }
             })
             .child(
                 div()
