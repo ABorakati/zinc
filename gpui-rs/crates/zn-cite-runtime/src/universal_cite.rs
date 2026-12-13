@@ -149,6 +149,15 @@ impl UniversalCiteFormat {
 /// Supported LaTeX citation commands offered as presets in Settings.
 pub const LATEX_CITE_COMMANDS: &[&str] = &["\\cite", "\\parencite", "\\textcite", "\\autocite"];
 
+/// Fragment prefix embedded on rich-HTML citation anchors so formatted citations survive
+/// pasting into Google Docs, Gmail, Outlook, Notion, Word, and LibreOffice and can later be
+/// refreshed or restyled without any plugin.
+pub const ZN_CITE_HREF_PREFIX: &str = "#zn-cite:";
+
+/// Tag prefix (without leading `#`) used in OOXML Content Controls (`<w:tag w:val="..."/>`)
+/// and ODT bookmarks (`<text:bookmark-start text:name="..."/>`).
+pub const ZN_CITE_TAG_PREFIX: &str = "zn-cite:";
+
 /// One item in a citation cluster passed to the universal formatter.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -522,6 +531,239 @@ fn combine_locator_and_suffix(
     }
 }
 
+fn percent_encode_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Encode a citation cluster into a compact, sanitizer-safe `#zn-cite:v1:...` anchor `href`.
+///
+/// Format: `#zn-cite:v1:<item1>;<item2>` where each item encodes its percent-encoded citation key
+/// followed by optional `|id=...`, `|loc=...`, `|lbl=...`, `|pre=...`, `|suf=...`, `|sa=1`,
+/// and `|ao=1` segments. Contains no characters requiring HTML or XML attribute escaping.
+pub fn encode_zn_cite_href(items: &[UniversalCiteItem]) -> String {
+    let mut out = String::from("#zn-cite:v1:");
+    let mut first = true;
+    for item in items {
+        let key = item.effective_citekey();
+        if key.is_empty() {
+            continue;
+        }
+        if !first {
+            out.push(';');
+        }
+        first = false;
+        out.push_str(&percent_encode_component(key));
+
+        let trimmed_id = item.id.trim();
+        if !trimmed_id.is_empty() && trimmed_id != key {
+            out.push_str("|id=");
+            out.push_str(&percent_encode_component(trimmed_id));
+        }
+        if let Some(loc) = non_empty_trimmed(item.locator.as_deref()) {
+            out.push_str("|loc=");
+            out.push_str(&percent_encode_component(&loc));
+            if let Some(lbl) = non_empty_trimmed(item.label.as_deref())
+                && !lbl.eq_ignore_ascii_case("page")
+            {
+                out.push_str("|lbl=");
+                out.push_str(&percent_encode_component(&lbl));
+            }
+        }
+        if let Some(pre) = non_empty_trimmed(item.prefix.as_deref()) {
+            out.push_str("|pre=");
+            out.push_str(&percent_encode_component(&pre));
+        }
+        if let Some(suf) = non_empty_trimmed(item.suffix.as_deref()) {
+            out.push_str("|suf=");
+            out.push_str(&percent_encode_component(&suf));
+        }
+        if item.suppress_author {
+            out.push_str("|sa=1");
+        }
+        if item.author_only {
+            out.push_str("|ao=1");
+        }
+    }
+    out
+}
+
+fn split_encoded_item_fields(segment: &str) -> Vec<&str> {
+    if segment.contains('|') {
+        return segment.split('|').collect();
+    }
+    // Some rich-text sanitizers percent-encode `|` to `%7C` / `%7c` inside URL fragments.
+    // Split on `%7C`/`%7c` only when immediately followed by a known Zinc field prefix so
+    // literal `%7C` inside user prefix/suffix text stays intact.
+    const KNOWN_FIELDS: &[&str] = &["id=", "loc=", "lbl=", "pre=", "suf=", "sa=", "ao="];
+    let bytes = segment.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == b'%'
+            && bytes[i + 1] == b'7'
+            && (bytes[i + 2] == b'C' || bytes[i + 2] == b'c')
+        {
+            let after = &segment[i + 3..];
+            if KNOWN_FIELDS.iter().any(|f| after.starts_with(f)) {
+                parts.push(&segment[start..i]);
+                i += 3;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    parts.push(&segment[start..]);
+    parts
+}
+
+/// Decode a `#zn-cite:` anchor `href` (or `zn-cite:` OOXML/ODT tag value) back into citation items.
+///
+/// Accepts full URLs containing `#zn-cite:v1:...` (e.g. after Google Docs or Notion prepends a
+/// base URL), bare `#zn-cite:v1:...` fragments, OOXML `zn-cite:v1:...` tags, and ODT unique
+/// bookmark names such as `zn-cite:3:v1:...`.
+pub fn decode_zn_cite_href(href: &str) -> Option<Vec<UniversalCiteItem>> {
+    let trimmed = href.trim();
+    let after_prefix = if let Some(idx) = trimmed.find(ZN_CITE_HREF_PREFIX) {
+        &trimmed[idx + ZN_CITE_HREF_PREFIX.len()..]
+    } else if let Some(rest) = trimmed.strip_prefix(ZN_CITE_TAG_PREFIX) {
+        rest
+    } else {
+        return None;
+    };
+
+    // Strip optional unique numeric sequence prefix used by ODT bookmarks (`zn-cite:42:v1:...`).
+    let versioned = if let Some(rest) = after_prefix.strip_prefix("v1:") {
+        rest
+    } else if let Some((seq, rest)) = after_prefix.split_once(':')
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && let Some(v1_rest) = rest.strip_prefix("v1:")
+    {
+        v1_rest
+    } else {
+        return None;
+    };
+
+    let payload = versioned.trim();
+    if payload.is_empty() {
+        return None;
+    }
+
+    let mut items = Vec::new();
+    for raw_seg in payload.split(';') {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let fields = split_encoded_item_fields(seg);
+        let key_raw = fields.first().copied().unwrap_or("");
+        let key = percent_decode_component(key_raw);
+        let key_trimmed = key.trim();
+        if key_trimmed.is_empty() {
+            return None;
+        }
+
+        let mut item = UniversalCiteItem {
+            id: key_trimmed.to_owned(),
+            citekey: key_trimmed.to_owned(),
+            ..Default::default()
+        };
+
+        for &field in fields.iter().skip(1) {
+            let Some((k, v)) = field.split_once('=') else {
+                continue;
+            };
+            match k {
+                "id" => {
+                    let decoded = percent_decode_component(v);
+                    if !decoded.trim().is_empty() {
+                        item.id = decoded.trim().to_owned();
+                    }
+                }
+                "loc" => {
+                    let decoded = percent_decode_component(v);
+                    item.locator = non_empty_trimmed(Some(&decoded));
+                }
+                "lbl" => {
+                    let decoded = percent_decode_component(v);
+                    item.label = non_empty_trimmed(Some(&decoded));
+                }
+                "pre" => {
+                    let decoded = percent_decode_component(v);
+                    item.prefix = non_empty_trimmed(Some(&decoded));
+                }
+                "suf" => {
+                    let decoded = percent_decode_component(v);
+                    item.suffix = non_empty_trimmed(Some(&decoded));
+                }
+                "sa" => {
+                    item.suppress_author = v == "1" || v.eq_ignore_ascii_case("true");
+                }
+                "ao" => {
+                    item.author_only = v == "1" || v.eq_ignore_ascii_case("true");
+                }
+                _ => {}
+            }
+        }
+        items.push(item);
+    }
+
+    if items.is_empty() { None } else { Some(items) }
+}
+
+/// Wrap formatted citation HTML in an invisible-style `#zn-cite:` anchor so pasting into rich-text
+/// editors looks identical to normal citation text while retaining machine-readable metadata for
+/// plugin-free renumbering and style refreshes.
+pub fn wrap_citation_html_with_anchor(formatted_html: &str, items: &[UniversalCiteItem]) -> String {
+    if items.is_empty() || formatted_html.trim().is_empty() {
+        return formatted_html.to_owned();
+    }
+    let href = encode_zn_cite_href(items);
+    format!(r#"<a href="{href}" style="color:inherit;text-decoration:none;">{formatted_html}</a>"#)
+}
+
 impl CiteRuntime {
     /// Format a citation cluster in any [`UniversalCiteFormat`].
     ///
@@ -589,7 +831,7 @@ impl CiteRuntime {
                     &[],
                     false,
                 )?;
-                let html = html_res
+                let raw_html = html_res
                     .citations
                     .as_deref()
                     .and_then(|c| c.first())
@@ -601,8 +843,13 @@ impl CiteRuntime {
                     .and_then(|c| c.first())
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
-                    .or_else(|| html.as_deref().map(|h| html_to_plain_text(h).trim().to_owned()))
+                    .or_else(|| {
+                        raw_html
+                            .as_deref()
+                            .map(|h| html_to_plain_text(h).trim().to_owned())
+                    })
                     .unwrap_or_default();
+                let html = raw_html.map(|h| wrap_citation_html_with_anchor(&h, cluster_items));
                 Ok(UniversalCiteOutput { plain, html })
             }
             UniversalCiteFormat::Bibliography => {
@@ -836,7 +1083,19 @@ mod tests {
             "suppress_author should omit Jones: {}",
             formatted.plain
         );
-        assert!(formatted.html.as_deref().is_some_and(|h| !h.is_empty()));
+        assert!(
+            formatted
+                .html
+                .as_deref()
+                .is_some_and(|h| h.contains("#zn-cite:v1:") && h.contains("smith2023")),
+            "expected rich HTML to embed #zn-cite: anchor: {:?}",
+            formatted.html
+        );
+        assert!(
+            !formatted.plain.contains("#zn-cite:"),
+            "plain text must stay clean without anchor markup: {}",
+            formatted.plain
+        );
 
         let bib = rt
             .format_universal_cluster(
@@ -879,5 +1138,69 @@ mod tests {
         assert_eq!(format_locator_short(Some("page"), "12-15"), "pp. 12-15");
         assert_eq!(format_locator_short(Some("chapter"), "4"), "ch. 4");
         assert_eq!(format_locator_short(Some("page"), "p. 7"), "p. 7");
+    }
+
+    #[test]
+    fn zn_cite_href_round_trips_cluster_metadata_and_handles_url_prefixes() {
+        let items = vec![
+            UniversalCiteItem {
+                id: "ITEM1".into(),
+                citekey: "smith2023".into(),
+                locator: Some("12-15".into()),
+                label: Some("chapter".into()),
+                prefix: Some("see also; e.g.".into()),
+                suffix: Some("with notes | extra".into()),
+                suppress_author: false,
+                author_only: false,
+                ..Default::default()
+            },
+            UniversalCiteItem {
+                id: "ITEM2".into(),
+                citekey: "müller2024".into(),
+                suppress_author: true,
+                author_only: true,
+                ..Default::default()
+            },
+        ];
+
+        let href = encode_zn_cite_href(&items);
+        assert!(href.starts_with("#zn-cite:v1:"));
+        assert!(!href.contains(' '));
+        assert!(!href.contains('&'));
+
+        let decoded = decode_zn_cite_href(&href).expect("decode href");
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].id, "ITEM1");
+        assert_eq!(decoded[0].citekey, "smith2023");
+        assert_eq!(decoded[0].locator.as_deref(), Some("12-15"));
+        assert_eq!(decoded[0].label.as_deref(), Some("chapter"));
+        assert_eq!(decoded[0].prefix.as_deref(), Some("see also; e.g."));
+        assert_eq!(decoded[0].suffix.as_deref(), Some("with notes | extra"));
+        assert!(!decoded[0].suppress_author);
+        assert_eq!(decoded[1].id, "ITEM2");
+        assert_eq!(decoded[1].citekey, "müller2024");
+        assert!(decoded[1].suppress_author);
+        assert!(decoded[1].author_only);
+
+        // Survives base-URL prefixing (Google Docs / Notion / webmail) and %7C encoding of `|`.
+        let gdocs_href = format!(
+            "https://docs.google.com/document/d/abc{}",
+            href.replace('|', "%7C")
+        );
+        let decoded_gdocs = decode_zn_cite_href(&gdocs_href).expect("decode prefixed href");
+        assert_eq!(decoded_gdocs[0].citekey, "smith2023");
+        assert_eq!(decoded_gdocs[0].locator.as_deref(), Some("12-15"));
+        assert!(decoded_gdocs[1].suppress_author);
+
+        // Survives OOXML tag and ODT sequenced bookmark forms.
+        let odt_tag = format!("zn-cite:7:{}", href.trim_start_matches("#zn-cite:"));
+        let decoded_odt = decode_zn_cite_href(&odt_tag).expect("decode odt tag");
+        assert_eq!(decoded_odt.len(), 2);
+        assert_eq!(decoded_odt[0].id, "ITEM1");
+
+        let wrapped = wrap_citation_html_with_anchor("(Smith, 2023)", &items);
+        assert!(wrapped.starts_with("<a href=\"#zn-cite:v1:"));
+        assert!(wrapped.contains("style=\"color:inherit;text-decoration:none;\""));
+        assert!(wrapped.ends_with(">(Smith, 2023)</a>"));
     }
 }
