@@ -18,7 +18,10 @@ import {
 	formatCitationDocumentLocal,
 	htmlToPlainText,
 	isGoogleDocsDocumentUrl,
+	isSupportedWebEditorUrl,
+	isWordOnlineDocumentUrl,
 	refreshHtmlWithFormattedClusters,
+	shouldMountInCurrentFrame,
 	wrapCitationHtmlWithAnchor,
 	type GdocsCiteItem,
 	type LocalCiteItemRecord,
@@ -284,6 +287,110 @@ describe("gdocs_cite_core — isGoogleDocsDocumentUrl & shortcut matching", () =
 		expect(isGoogleDocsDocumentUrl("https://evil.example/https://docs.google.com/document/d/123/edit")).toBe(false);
 		expect(isGoogleDocsDocumentUrl("")).toBe(false);
 		expect(isGoogleDocsDocumentUrl("not a url")).toBe(false);
+	});
+
+	test("isWordOnlineDocumentUrl & isSupportedWebEditorUrl match Word Online / SharePoint Word and reject Excel, PowerPoint, plain SharePoint, and other sites", () => {
+		// Accepted Word for the Web / Office Online URLs
+		expect(isWordOnlineDocumentUrl("https://word.cloud.microsoft/")).toBe(true);
+		expect(isWordOnlineDocumentUrl("https://word.cloud.microsoft/open/onedrive/?docId=abc")).toBe(true);
+		expect(isWordOnlineDocumentUrl("https://onedrive.live.com/edit?id=12345&cid=abc")).toBe(true);
+		expect(isWordOnlineDocumentUrl("https://onedrive.live.com/edit.aspx?resid=123&app=Word")).toBe(true);
+		expect(
+			isWordOnlineDocumentUrl(
+				"https://contoso.sharepoint.com/:w:/r/sites/Research/_layouts/15/Doc.aspx?sourcedoc=%7B123%7D",
+			),
+		).toBe(true);
+		expect(
+			isWordOnlineDocumentUrl(
+				"https://contoso-my.sharepoint.com/:w:/g/personal/alice/Ed12345?e=abc",
+			),
+		).toBe(true);
+		expect(
+			isWordOnlineDocumentUrl(
+				"https://contoso.sharepoint.com/_layouts/15/Doc.aspx?sourcedoc=%7B123%7D&file=Manuscript.docx",
+			),
+		).toBe(true);
+		expect(
+			isWordOnlineDocumentUrl(
+				"https://contoso.sharepoint.com/_layouts/15/WopiFrame.aspx?sourcedoc=%7B123%7D&file=Draft.doc",
+			),
+		).toBe(true);
+		expect(
+			isWordOnlineDocumentUrl(
+				"https://contoso.sharepoint.com/sites/Lab/Shared%20Documents/Paper.docx",
+			),
+		).toBe(true);
+		expect(
+			isWordOnlineDocumentUrl(
+				"https://word-edit.officeapps.live.com/we/wordeditorframe.aspx?ui=en-US",
+			),
+		).toBe(true);
+
+		// Rejected: Excel, PowerPoint, OneNote, plain SharePoint sites/lists, HTTP, and random websites
+		expect(isWordOnlineDocumentUrl("https://excel.cloud.microsoft/")).toBe(false);
+		expect(isWordOnlineDocumentUrl("https://powerpoint.cloud.microsoft/")).toBe(false);
+		expect(isWordOnlineDocumentUrl("https://onedrive.live.com/edit.aspx?resid=1&app=Excel")).toBe(false);
+		expect(isWordOnlineDocumentUrl("https://onedrive.live.com/edit?id=1&file=Budget.xlsx")).toBe(false);
+		expect(isWordOnlineDocumentUrl("https://onedrive.live.com/")).toBe(false);
+		expect(isWordOnlineDocumentUrl("https://contoso.sharepoint.com/")).toBe(false);
+		expect(isWordOnlineDocumentUrl("https://contoso.sharepoint.com/sites/Team/SitePages/Home.aspx")).toBe(false);
+		expect(isWordOnlineDocumentUrl("https://contoso.sharepoint.com/sites/Team/Lists/Tasks/AllItems.aspx")).toBe(false);
+		expect(isWordOnlineDocumentUrl("https://contoso.sharepoint.com/:x:/r/sites/Team/Sheet.xlsx")).toBe(false);
+		expect(isWordOnlineDocumentUrl("https://contoso.sharepoint.com/:p:/r/sites/Team/Deck.pptx")).toBe(false);
+		expect(
+			isWordOnlineDocumentUrl(
+				"https://contoso.sharepoint.com/_layouts/15/Doc.aspx?sourcedoc=%7B123%7D&file=Data.xlsx",
+			),
+		).toBe(false);
+		expect(
+			isWordOnlineDocumentUrl(
+				"https://contoso.sharepoint.com/_layouts/15/WopiFrame.aspx?sourcedoc=%7B123%7D&file=Slides.pptx",
+			),
+		).toBe(false);
+		expect(isWordOnlineDocumentUrl("https://excel.officeapps.live.com/x/_layouts/xlviewerinternal.aspx")).toBe(false);
+		expect(isWordOnlineDocumentUrl("https://powerpoint.officeapps.live.com/p/PowerPointFrame.aspx")).toBe(false);
+		expect(isWordOnlineDocumentUrl("http://word.cloud.microsoft/")).toBe(false);
+		expect(isWordOnlineDocumentUrl("https://example.com/paper.docx")).toBe(false);
+		expect(isWordOnlineDocumentUrl("https://notion.so/my-doc")).toBe(false);
+		expect(isWordOnlineDocumentUrl("")).toBe(false);
+
+		// Combined supported web editor check
+		expect(isSupportedWebEditorUrl("https://docs.google.com/document/d/1AbCdEfGh/edit")).toBe(true);
+		expect(isSupportedWebEditorUrl("https://word.cloud.microsoft/open/onedrive/?docId=1")).toBe(true);
+		expect(isSupportedWebEditorUrl("https://docs.google.com/spreadsheets/d/1AbCdEfGh/edit")).toBe(false);
+		expect(isSupportedWebEditorUrl("https://contoso.sharepoint.com/:x:/r/Sheet.xlsx")).toBe(false);
+		expect(isSupportedWebEditorUrl("https://github.com/ABorakati/zinc")).toBe(false);
+
+		// Frame duplication guard: top frame mounts; wordeditorframe subframe mounts ONLY if top frame didn't match
+		expect(shouldMountInCurrentFrame("https://docs.google.com/document/d/abc/edit", true)).toBe(true);
+		expect(shouldMountInCurrentFrame("https://docs.google.com/document/d/abc/edit", false)).toBe(false);
+		expect(
+			shouldMountInCurrentFrame(
+				"https://word-edit.officeapps.live.com/we/wordeditorframe.aspx?ui=en-US",
+				true,
+			),
+		).toBe(true);
+		expect(
+			shouldMountInCurrentFrame(
+				"https://word-edit.officeapps.live.com/we/wordeditorframe.aspx?ui=en-US",
+				false,
+				"https://word.cloud.microsoft/open/onedrive/?docId=1",
+			),
+		).toBe(false);
+		expect(
+			shouldMountInCurrentFrame(
+				"https://word-edit.officeapps.live.com/we/wordeditorframe.aspx?ui=en-US",
+				false,
+				"https://contoso.sharepoint.com/:w:/r/sites/Lab/Doc.aspx",
+			),
+		).toBe(false);
+		expect(
+			shouldMountInCurrentFrame(
+				"https://word-edit.officeapps.live.com/we/wordeditorframe.aspx?ui=en-US",
+				false,
+				"https://www.microsoft365.com/launch/word",
+			),
+		).toBe(true);
 	});
 
 	test("isCiteShortcutEvent matches Ctrl+Alt+C and Cmd+Shift+C only", () => {
@@ -635,14 +742,26 @@ describe("background.ts — zinc:gdocs:cite* message handlers", () => {
 // ---------------------------------------------------------------------------
 
 describe("manifest.json & build.ts — Google Docs citation content script", () => {
-	test("manifest scopes gdocs_cite.js strictly to https://docs.google.com/document/* at document_idle", () => {
+	test("manifest scopes gdocs_cite.js strictly to Google Docs + Word for the Web at document_idle", () => {
 		const manifest = JSON.parse(readFileSync(resolve(EXT_ROOT, "manifest.json"), "utf8")) as {
-			content_scripts?: Array<{ matches?: string[]; js?: string[]; run_at?: string }>;
+			content_scripts?: Array<{
+				matches?: string[];
+				js?: string[];
+				run_at?: string;
+				all_frames?: boolean;
+			}>;
 		};
 		const gdocsEntry = manifest.content_scripts?.find((cs) => cs.js?.includes("gdocs_cite.js"));
 		expect(gdocsEntry).toBeDefined();
-		expect(gdocsEntry?.matches).toEqual(["https://docs.google.com/document/*"]);
+		expect(gdocsEntry?.matches).toEqual([
+			"https://docs.google.com/document/*",
+			"https://word.cloud.microsoft/*",
+			"https://onedrive.live.com/edit*",
+			"https://*.sharepoint.com/*",
+			"https://*.officeapps.live.com/we/*",
+		]);
 		expect(gdocsEntry?.run_at).toBe("document_idle");
+		expect(gdocsEntry?.all_frames).toBe(true);
 	});
 
 	test("buildExtension bundles gdocs_cite.js for both Chrome and Firefox targets", async () => {
@@ -718,10 +837,10 @@ describe("Google Docs Citation Sidebar settings & Options UI wiring", () => {
 		expect(loaded.gdocsTheme).toBe("dark");
 	});
 
-	test("options.html includes Google Docs Citation Sidebar card with strict MV3 CSP and initOptions wires controls", async () => {
+	test("options.html includes Google Docs & Word for the Web Sidebar card with strict MV3 CSP and initOptions wires controls", async () => {
 		const html = readFileSync(resolve(EXT_ROOT, "src/options/options.html"), "utf8");
-		expect(html).toContain("Google Docs Citation Sidebar");
-		expect(html).toContain("Show right-edge citation sidebar in Google Docs");
+		expect(html).toContain("Google Docs &amp; Word for the Web Sidebar");
+		expect(html).toContain("Show right-edge citation sidebar in Google Docs &amp; Word for the Web");
 		expect(html).toContain('id="gdocs-sidebar-enabled-toggle"');
 		expect(html).toContain('id="gdocs-theme-select"');
 		expect(html).toContain("Match Zinc Desktop / System");

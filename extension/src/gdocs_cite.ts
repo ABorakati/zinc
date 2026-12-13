@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Lightweight Google Docs citation content script for Zinc.
+ * Lightweight Google Docs & Word for the Web citation content script for Zinc.
  *
- * Scoped strictly to `https://docs.google.com/document/*` (`run_at: "document_idle"`).
- * Renders an isolated shadow-DOM floating pill (Cite / Refresh) and inline Citation Picker
- * modal with zero CSS leakage into Google Docs.
+ * Scoped strictly to Google Docs documents and Word for the Web / Office Online
+ * (`run_at: "document_idle"`). Renders an isolated shadow-DOM right-edge pull tab
+ * and Citation Sidebar with zero CSS leakage into the host editor.
  */
 
 import {
@@ -13,10 +13,15 @@ import {
 	extractCitationAnchorsFromHtml,
 	htmlToPlainText,
 	isGoogleDocsDocumentUrl,
+	isSupportedWebEditorUrl,
+	isWordOnlineDocumentUrl,
 	refreshHtmlWithFormattedClusters,
+	shouldMountInCurrentFrame,
 	wrapCitationHtmlWithAnchor,
 	type GdocsCiteItem,
 } from "./gdocs_cite_core.ts";
+
+export { isGoogleDocsDocumentUrl, isSupportedWebEditorUrl, isWordOnlineDocumentUrl };
 import {
 	DEFAULT_SETTINGS,
 	STORAGE_KEY_GDOCS_DESKTOP_THEME,
@@ -1262,7 +1267,15 @@ function applyDesktopThemeToHost(host: HTMLElement, theme: DesktopUiThemeData): 
 
 export function initGdocsCite(): void {
 	if (typeof window === "undefined" || typeof document === "undefined") return;
-	if (!isGoogleDocsDocumentUrl(window.location.href)) return;
+	let isTopFrame = false;
+	try {
+		isTopFrame = window.top === window;
+	} catch {
+		isTopFrame = false;
+	}
+	if (!shouldMountInCurrentFrame(window.location.href, isTopFrame, document.referrer || "")) {
+		return;
+	}
 
 	const win = window as unknown as Record<string, unknown>;
 	if (win[INSTALL_FLAG]) return;

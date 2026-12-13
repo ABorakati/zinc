@@ -477,6 +477,117 @@ export function isGoogleDocsDocumentUrl(url: string): boolean {
 	return /^\/document\/(?:u\/\d+\/)?d\/[^/?#]+/.test(parsed.pathname);
 }
 
+const NON_WORD_OFFICE_EXT_RE = /\.(?:xlsx?|xlsm|xlsb|csv|pptx?|ppsx?|potx?|one|pdf)(?:$|[?#])/i;
+const WORD_DOC_EXT_RE = /\.(?:docx?|docm|dotx?|rtf|odt)(?:$|[?#])/i;
+
+function hasConflictingOfficeParam(parsed: URL): boolean {
+	const app = (parsed.searchParams.get("app") ?? "").trim().toLowerCase();
+	if (app && app !== "word") return true;
+
+	for (const paramName of ["file", "name", "filename", "sourcedoc", "id"]) {
+		const val = (parsed.searchParams.get(paramName) ?? "").trim();
+		if (val && NON_WORD_OFFICE_EXT_RE.test(val)) return true;
+	}
+	return false;
+}
+
+/**
+ * True only for Word for the Web / Office Online document URLs:
+ * - `https://word.cloud.microsoft/*`
+ * - `https://onedrive.live.com/edit*` (Word documents; excludes Excel/PowerPoint)
+ * - `https://*.officeapps.live.com/we/*` (Word Online editor frame)
+ * - `https://*.sharepoint.com/*` Word document routes (`/:w:/`, `Doc.aspx`, `WopiFrame.aspx`, `.docx`/`.doc`)
+ *
+ * Rejects Excel, PowerPoint, OneNote, plain SharePoint sites/lists, and all other hosts.
+ */
+export function isWordOnlineDocumentUrl(url: string): boolean {
+	if (typeof url !== "string" || !url.trim()) return false;
+	let parsed: URL;
+	try {
+		parsed = new URL(url.trim());
+	} catch {
+		return false;
+	}
+	if (parsed.protocol !== "https:") return false;
+
+	const host = parsed.hostname.toLowerCase();
+	const pathname = parsed.pathname;
+	const pathLower = pathname.toLowerCase();
+
+	if (host === "word.cloud.microsoft") {
+		return true;
+	}
+
+	if (host === "onedrive.live.com") {
+		if (!/^\/edit(?:$|[./])/i.test(pathname)) return false;
+		if (hasConflictingOfficeParam(parsed)) return false;
+		return true;
+	}
+
+	if (host.endsWith(".officeapps.live.com") && host.length > ".officeapps.live.com".length) {
+		return pathLower.startsWith("/we/");
+	}
+
+	if (host.endsWith(".sharepoint.com") && host.length > ".sharepoint.com".length) {
+		if (/\/:[xpobvif]:\//i.test(pathname)) return false;
+		if (NON_WORD_OFFICE_EXT_RE.test(pathname)) return false;
+		if (hasConflictingOfficeParam(parsed)) return false;
+
+		if (/\/:w:\//i.test(pathname)) return true;
+		if (WORD_DOC_EXT_RE.test(pathname)) return true;
+		if (/(?:^|\/)(?:doc|wopiframe2?)\.aspx$/i.test(pathname)) {
+			const fileParam = (parsed.searchParams.get("file") ?? "").trim();
+			if (fileParam && !WORD_DOC_EXT_RE.test(fileParam)) return false;
+			return true;
+		}
+		return false;
+	}
+
+	return false;
+}
+
+/**
+ * True for supported web document editors only: Google Docs and Word for the Web / Office Online.
+ */
+export function isSupportedWebEditorUrl(url: string): boolean {
+	return isGoogleDocsDocumentUrl(url) || isWordOnlineDocumentUrl(url);
+}
+
+/**
+ * Guard against duplicate sidebars across frames:
+ * - Always mount in the top frame when `isSupportedWebEditorUrl(url)` is true.
+ * - In subframes, mount ONLY inside `*.officeapps.live.com/we/*wordeditorframe.aspx*`
+ *   when the embedding top frame (`referrer`) did not already match a supported web editor URL.
+ */
+export function shouldMountInCurrentFrame(
+	url: string,
+	isTopFrame: boolean,
+	referrer = "",
+): boolean {
+	if (!isSupportedWebEditorUrl(url)) return false;
+	if (isTopFrame) return true;
+
+	let parsed: URL;
+	try {
+		parsed = new URL(url.trim());
+	} catch {
+		return false;
+	}
+	const host = parsed.hostname.toLowerCase();
+	const pathLower = parsed.pathname.toLowerCase();
+	const isWordEditorFrame =
+		host.endsWith(".officeapps.live.com") &&
+		host.length > ".officeapps.live.com".length &&
+		pathLower.startsWith("/we/") &&
+		pathLower.includes("wordeditorframe.aspx");
+	if (!isWordEditorFrame) return false;
+
+	if (referrer && isSupportedWebEditorUrl(referrer)) {
+		return false;
+	}
+	return true;
+}
+
 /**
  * Convert citation or document HTML into readable plain text for `text/plain` clipboard writes.
  */
