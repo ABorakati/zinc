@@ -3,6 +3,10 @@
 import {
 	BUILTIN_CITE_STYLES,
 	formatCitationDocumentLocal,
+	formatCitationPreviewLocal,
+	getPreviewSampleClusters,
+	getPreviewSampleItems,
+	normalizePreviewRefType,
 	type LocalCiteItemRecord,
 } from "./gdocs_cite_core.ts";
 import { FramedPortClient, ProtocolError, decodeUtf8, encodeBase64 } from "./protocol.ts";
@@ -14,12 +18,15 @@ import {
 	type CiteDocumentClusterInput,
 	type CiteDocumentData,
 	type CiteDocumentPayload,
+	type CiteEngineChoice,
+	type CitePreviewRefType,
 	type CiteRpcResponse,
 	type CiteSearchData,
 	type CiteSearchItem,
 	type CiteStyleSummary,
 	type CiteStylesData,
 	type CollectionSummary,
+	type ConcreteCiteEngine,
 	type DesktopUiThemeData,
 	type ExistingItemMatch,
 	type ExistingPdfAttachment,
@@ -812,13 +819,25 @@ function normalizeCiteStylesData(raw: unknown): CiteStylesData {
 	return { styles };
 }
 
-function normalizeCiteDocumentRequest(payload: CiteDocumentPayload): {
+function normalizeConcreteCiteEngine(raw: unknown): ConcreteCiteEngine | undefined {
+	if (raw === "citeproc-rs" || raw === "citeproc-js" || raw === "hayagriva") {
+		return raw;
+	}
+	return undefined;
+}
+
+function normalizeCiteDocumentRequest(
+	payload: CiteDocumentPayload,
+	defaultEngine?: CiteEngineChoice,
+): {
 	style: string;
 	locale?: string;
+	engine?: ConcreteCiteEngine;
 	format: "html" | "text";
 	wantBibliography: boolean;
 	docId?: string;
 	itemKeys: string[];
+	items?: Array<Record<string, unknown>>;
 	clusters: Array<{
 		id: string;
 		items: Array<Record<string, unknown>>;
@@ -828,15 +847,28 @@ function normalizeCiteDocumentRequest(payload: CiteDocumentPayload): {
 } {
 	const style =
 		typeof payload.style === "string" && payload.style.trim() ? payload.style.trim() : "apa";
+	const engine =
+		normalizeConcreteCiteEngine(payload.engine) ?? normalizeConcreteCiteEngine(defaultEngine);
 	const format: "html" | "text" = payload.format === "text" ? "text" : "html";
 	const wantBibliography = payload.wantBibliography !== false;
 	const rawClusters = payload.clusters ?? payload.citations ?? [];
+
+	const inlineItems =
+		Array.isArray(payload.items) && payload.items.length > 0 ? payload.items : undefined;
+	const inlineKeySet = new Set<string>();
+	if (inlineItems) {
+		for (const item of inlineItems) {
+			if (!item || typeof item !== "object") continue;
+			const k = String(item.key ?? item.id ?? "").trim();
+			if (k) inlineKeySet.add(k);
+		}
+	}
 
 	const keySet = new Set<string>();
 	if (Array.isArray(payload.itemKeys)) {
 		for (const k of payload.itemKeys) {
 			const trimmed = String(k ?? "").trim();
-			if (trimmed) keySet.add(trimmed);
+			if (trimmed && !inlineKeySet.has(trimmed)) keySet.add(trimmed);
 		}
 	}
 
@@ -858,7 +890,9 @@ function normalizeCiteDocumentRequest(payload: CiteDocumentPayload): {
 		for (const item of rawItems) {
 			const id = String(item?.key ?? item?.id ?? "").trim();
 			if (!id) continue;
-			keySet.add(id);
+			if (!inlineKeySet.has(id)) {
+				keySet.add(id);
+			}
 			const entry: Record<string, unknown> = { id };
 			if (typeof item.locator === "string" && item.locator.length > 0) {
 				entry.locator = item.locator;
@@ -897,12 +931,14 @@ function normalizeCiteDocumentRequest(payload: CiteDocumentPayload): {
 		...(typeof payload.locale === "string" && payload.locale.trim()
 			? { locale: payload.locale.trim() }
 			: {}),
+		...(engine ? { engine } : {}),
 		format,
 		wantBibliography,
 		...(typeof payload.docId === "string" && payload.docId.trim()
 			? { docId: payload.docId.trim() }
 			: {}),
 		itemKeys: Array.from(keySet),
+		...(inlineItems ? { items: inlineItems } : {}),
 		clusters,
 	};
 }
@@ -1653,7 +1689,7 @@ export class ZincTransport {
 			? (payloadArg ?? { style: "apa", citations: [] })
 			: (settingsOrPayload as CiteDocumentPayload);
 
-		const wireBody = normalizeCiteDocumentRequest(payload);
+		const wireBody = normalizeCiteDocumentRequest(payload, settings.citeEngine);
 		const res = await this.callCiteApi(settings, "POST", "/api/cite/document", wireBody);
 		if (res.kind === "ok") {
 			return {
@@ -1749,6 +1785,83 @@ export class ZincTransport {
 			}
 		}
 		return res.response;
+	}
+
+	/**
+	 * Render a live citation & bibliography preview using two built-in realistic
+	 * sample academic items. Tries Zinc Desktop's `POST /api/cite/document` first
+	 * for live `citeproc-rs` / `citeproc-js` / `hayagriva` rendering, and falls
+	 * back immediately to `formatCitationDocumentLocal` when Desktop is offline
+	 * or the extension is configured for Native Host / Browser Library mode.
+	 */
+	async citePreview(
+		settings: ExtensionSettings = DEFAULT_SETTINGS,
+		style?: string,
+		engine?: CiteEngineChoice,
+		locale?: string,
+		refType?: CitePreviewRefType,
+	): Promise<CiteRpcResponse<CiteDocumentData>> {
+		const normalizedStyle =
+			typeof style === "string" && style.trim().length > 0
+				? style.trim()
+				: settings.citeStyle?.trim() || DEFAULT_SETTINGS.citeStyle;
+		const effectiveEngine: CiteEngineChoice = engine ?? settings.citeEngine ?? "auto";
+		const concreteEngine = normalizeConcreteCiteEngine(effectiveEngine);
+		const normalizedRefType = normalizePreviewRefType(refType);
+
+		const wireBody = normalizeCiteDocumentRequest(
+			{
+				style: normalizedStyle,
+				...(typeof locale === "string" && locale.trim() ? { locale: locale.trim() } : {}),
+				...(concreteEngine ? { engine: concreteEngine } : {}),
+				format: "html",
+				wantBibliography: true,
+				items: getPreviewSampleItems(normalizedRefType),
+				clusters: getPreviewSampleClusters(normalizedRefType),
+			},
+			effectiveEngine,
+		);
+
+		if (settings.mode !== "native" && settings.mode !== "browser") {
+			try {
+				const desktop = await this.tryDesktop(settings.desktopPort);
+				if (desktop.backend) {
+					const res = await desktop.backend.callApi("POST", "/api/cite/document", wireBody);
+					if (res.status >= 200 && res.status < 300) {
+						const data = normalizeCiteDocumentData(res.data, normalizedStyle);
+						if (data.citations.length > 0 || data.bibliography.length > 0) {
+							return { ok: true, mode: "desktop", data };
+						}
+					}
+				} else if (
+					settings.mode === "auto" &&
+					settings.desktopPort !== FALLBACK_CONNECTOR_PORT
+				) {
+					const fallback = await this.callFallbackConnectorHttp(
+						"POST",
+						"/api/cite/document",
+						wireBody,
+					);
+					if (fallback.ok) {
+						const data = normalizeCiteDocumentData(fallback.data, normalizedStyle);
+						if (data.citations.length > 0 || data.bibliography.length > 0) {
+							return { ok: true, mode: "desktop", data };
+						}
+					}
+				}
+			} catch {
+				// Fall through to zero-latency built-in preview formatter
+			}
+		}
+
+		const localData = formatCitationPreviewLocal(normalizedStyle, locale, normalizedRefType);
+		const fallbackMode: TransportMode =
+			settings.mode === "native" || settings.mode === "browser" ? settings.mode : "offline";
+		return {
+			ok: true,
+			mode: fallbackMode,
+			data: localData,
+		};
 	}
 
 	private async callCiteApi(

@@ -6,6 +6,8 @@ import { MAX_SEARCH_RESULTS, type SearchResultCandidate } from "./multi_extract.
 import { TranslatorManager } from "./translators.ts";
 import { ZincTransport } from "./transport.ts";
 import {
+	CITE_ENGINE_CHOICES,
+	CITE_PREVIEW_REF_TYPES,
 	DEFAULT_SETTINGS,
 	MAX_RECENT_SAVES,
 	STORAGE_KEY_RECENT_SAVES,
@@ -19,9 +21,12 @@ import {
 	type BatchSaveResponse,
 	type CiteDocumentData,
 	type CiteDocumentPayload,
+	type CiteEngineChoice,
+	type CitePreviewRefType,
 	type CiteRpcResponse,
 	type CiteSearchData,
 	type CiteStylesData,
+	type ConcreteCiteEngine,
 	type DesktopUiThemeData,
 	type ExtensionSettings,
 	type GdocsThemeMode,
@@ -368,6 +373,18 @@ function sanitizeSettings(raw: unknown): ExtensionSettings {
 			? gdocsThemeRaw
 			: DEFAULT_SETTINGS.gdocsTheme;
 
+	const citeEngineRaw = obj.citeEngine;
+	const citeEngine: CiteEngineChoice =
+		typeof citeEngineRaw === "string" &&
+		(CITE_ENGINE_CHOICES as readonly string[]).includes(citeEngineRaw)
+			? (citeEngineRaw as CiteEngineChoice)
+			: DEFAULT_SETTINGS.citeEngine;
+
+	const citeStyle =
+		typeof obj.citeStyle === "string" && obj.citeStyle.trim().length > 0
+			? obj.citeStyle.trim()
+			: DEFAULT_SETTINGS.citeStyle;
+
 	return {
 		mode,
 		desktopPort,
@@ -378,6 +395,8 @@ function sanitizeSettings(raw: unknown): ExtensionSettings {
 		autoDownloadTranslators,
 		gdocsSidebarEnabled,
 		gdocsTheme,
+		citeEngine,
+		citeStyle,
 	};
 }
 
@@ -1615,6 +1634,20 @@ export async function handleGdocsUiTheme(): Promise<CiteRpcResponse<DesktopUiThe
 	}
 }
 
+export async function handleOptionsCitePreview(
+	style?: string,
+	engine?: CiteEngineChoice,
+	locale?: string,
+	refType?: CitePreviewRefType,
+): Promise<CiteRpcResponse<CiteDocumentData>> {
+	try {
+		const settings = await loadSettings();
+		return await transport.citePreview(settings, style, engine, locale, refType);
+	} catch (err) {
+		return { ok: false, error: describeError(err) };
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Context Menus
 // ---------------------------------------------------------------------------
@@ -2061,20 +2094,48 @@ export function installBackgroundListeners(): void {
 				);
 				return true;
 			}
-			case "zinc:gdocs:citeStyles": {
+			case "zinc:gdocs:citeStyles":
+			case "zinc:options:citeStyles": {
 				handleGdocsCiteStyles().then(
 					(res) => sendResponse(res),
 					(err) => sendResponse({ ok: false, error: describeError(err) }),
 				);
 				return true;
 			}
+			case "zinc:options:citePreview": {
+				const style = typeof msg.style === "string" ? msg.style : undefined;
+				const engine =
+					typeof msg.engine === "string" &&
+					(CITE_ENGINE_CHOICES as readonly string[]).includes(msg.engine)
+						? (msg.engine as CiteEngineChoice)
+						: undefined;
+				const locale = typeof msg.locale === "string" ? msg.locale : undefined;
+				const refType =
+					typeof msg.refType === "string" &&
+					(CITE_PREVIEW_REF_TYPES as readonly string[]).includes(msg.refType)
+						? (msg.refType as CitePreviewRefType)
+						: undefined;
+				handleOptionsCitePreview(style, engine, locale, refType).then(
+					(res) => sendResponse(res),
+					(err) => sendResponse({ ok: false, error: describeError(err) }),
+				);
+				return true;
+			}
 			case "zinc:gdocs:citeDocument": {
+				const engineRaw = msg.engine;
+				const explicitEngine: ConcreteCiteEngine | undefined =
+					engineRaw === "citeproc-rs" ||
+					engineRaw === "citeproc-js" ||
+					engineRaw === "hayagriva"
+						? engineRaw
+						: undefined;
 				const rawPayload =
 					msg.payload && typeof msg.payload === "object"
 						? (msg.payload as CiteDocumentPayload)
 						: ({
 								style: typeof msg.style === "string" ? msg.style : "apa",
 								locale: typeof msg.locale === "string" ? msg.locale : undefined,
+								...(explicitEngine ? { engine: explicitEngine } : {}),
 								format: msg.format === "text" ? "text" : "html",
 								wantBibliography:
 									typeof msg.wantBibliography === "boolean"
@@ -2089,6 +2150,9 @@ export function installBackgroundListeners(): void {
 									: undefined,
 								itemKeys: Array.isArray(msg.itemKeys)
 									? msg.itemKeys.map((k) => String(k))
+									: undefined,
+								items: Array.isArray(msg.items)
+									? (msg.items as Array<Record<string, unknown>>)
 									: undefined,
 							} satisfies CiteDocumentPayload);
 				handleGdocsCiteDocument(rawPayload).then(

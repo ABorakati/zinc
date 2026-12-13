@@ -23,11 +23,13 @@ import {
 
 export { isGoogleDocsDocumentUrl, isSupportedWebEditorUrl, isWordOnlineDocumentUrl };
 import {
+	CITE_ENGINE_CHOICES,
 	DEFAULT_SETTINGS,
 	STORAGE_KEY_GDOCS_DESKTOP_THEME,
 	STORAGE_KEY_GDOCS_STYLE,
 	STORAGE_KEY_SETTINGS,
 	type CiteDocumentData,
+	type CiteEngineChoice,
 	type CiteRpcResponse,
 	type CiteSearchData,
 	type CiteSearchItem,
@@ -123,7 +125,14 @@ async function loadSavedStyle(): Promise<string> {
 	try {
 		const storage = globalThis.chrome?.storage?.local;
 		if (!storage) return DEFAULT_STYLE_ID;
-		const res = await storage.get(STORAGE_KEY_GDOCS_STYLE);
+		const res = await storage.get([STORAGE_KEY_SETTINGS, STORAGE_KEY_GDOCS_STYLE]);
+		const rawSettings = res?.[STORAGE_KEY_SETTINGS];
+		if (rawSettings && typeof rawSettings === "object") {
+			const settingsStyle = (rawSettings as Record<string, unknown>).citeStyle;
+			if (typeof settingsStyle === "string" && settingsStyle.trim().length > 0) {
+				return settingsStyle.trim();
+			}
+		}
 		const raw = res?.[STORAGE_KEY_GDOCS_STYLE];
 		if (typeof raw === "string" && raw.trim().length > 0) {
 			return raw.trim();
@@ -1232,6 +1241,9 @@ function backendPillLabel(mode: TransportMode): { label: string; title: string }
 interface GdocsSidebarPreferences {
 	gdocsSidebarEnabled: boolean;
 	gdocsTheme: GdocsThemeMode;
+	citeStyle: string;
+	citeEngine: CiteEngineChoice;
+	hasExplicitCiteStyle: boolean;
 }
 
 function parseSidebarPreferences(raw: unknown): GdocsSidebarPreferences {
@@ -1245,7 +1257,18 @@ function parseSidebarPreferences(raw: unknown): GdocsSidebarPreferences {
 		rawTheme === "auto" || rawTheme === "light" || rawTheme === "dark"
 			? rawTheme
 			: DEFAULT_SETTINGS.gdocsTheme;
-	return { gdocsSidebarEnabled, gdocsTheme };
+	const hasExplicitCiteStyle =
+		typeof obj.citeStyle === "string" && obj.citeStyle.trim().length > 0;
+	const citeStyle = hasExplicitCiteStyle
+		? (obj.citeStyle as string).trim()
+		: DEFAULT_SETTINGS.citeStyle;
+	const rawEngine = obj.citeEngine;
+	const citeEngine: CiteEngineChoice =
+		typeof rawEngine === "string" &&
+		(CITE_ENGINE_CHOICES as readonly string[]).includes(rawEngine)
+			? (rawEngine as CiteEngineChoice)
+			: DEFAULT_SETTINGS.citeEngine;
+	return { gdocsSidebarEnabled, gdocsTheme, citeStyle, citeEngine, hasExplicitCiteStyle };
 }
 
 function clearDesktopThemeVars(host: HTMLElement): void {
@@ -1298,6 +1321,9 @@ export function initGdocsCite(): void {
 		let pinned = false;
 		let stylesLoaded = false;
 		let activeStyle = DEFAULT_STYLE_ID;
+		let hasTabStyleOverride = false;
+		let settingsCiteStyle = DEFAULT_SETTINGS.citeStyle;
+		let settingsCiteEngine: CiteEngineChoice = DEFAULT_SETTINGS.citeEngine;
 		let availableStyles: CiteStyleSummary[] = [...FALLBACK_STYLES];
 		let searchResults: CiteSearchItem[] = [];
 		let highlightedIndex = 0;
@@ -1622,9 +1648,25 @@ export function initGdocsCite(): void {
 			const storage = globalThis.chrome?.storage?.local;
 			if (storage) {
 				try {
-					const stored = await storage.get(STORAGE_KEY_SETTINGS);
+					const stored = await storage.get([STORAGE_KEY_SETTINGS, STORAGE_KEY_GDOCS_STYLE]);
 					const prefs = parseSidebarPreferences(stored?.[STORAGE_KEY_SETTINGS]);
 					themePref = prefs.gdocsTheme;
+					settingsCiteStyle = prefs.citeStyle;
+					settingsCiteEngine = prefs.citeEngine;
+					host.dataset.citeEngine = settingsCiteEngine;
+					if (!hasTabStyleOverride) {
+						const legacyStyle = stored?.[STORAGE_KEY_GDOCS_STYLE];
+						const nextStyle = prefs.hasExplicitCiteStyle
+							? prefs.citeStyle
+							: typeof legacyStyle === "string" && legacyStyle.trim().length > 0
+								? legacyStyle.trim()
+								: prefs.citeStyle;
+						if (nextStyle !== activeStyle) {
+							activeStyle = nextStyle;
+							renderStyleOptions();
+						}
+					}
+					host.dataset.citeStyle = activeStyle;
 					applySidebarEnabled(prefs.gdocsSidebarEnabled);
 				} catch {
 					applySidebarEnabled(DEFAULT_SETTINGS.gdocsSidebarEnabled);
@@ -1832,7 +1874,10 @@ export function initGdocsCite(): void {
 
 		async function ensureStylesLoaded(): Promise<void> {
 			if (stylesLoaded) return;
-			activeStyle = await loadSavedStyle();
+			if (!hasTabStyleOverride) {
+				activeStyle = await loadSavedStyle();
+				host.dataset.citeStyle = activeStyle;
+			}
 			renderStyleOptions();
 			const res = await sendRuntimeMessage<CiteStylesData>({ type: "zinc:gdocs:citeStyles" });
 			if (res.mode) updateBackendMode(res.mode);
@@ -1990,7 +2035,11 @@ export function initGdocsCite(): void {
 					return;
 				}
 
-				activeStyle = await loadSavedStyle();
+				if (!hasTabStyleOverride) {
+					activeStyle = await loadSavedStyle();
+					host.dataset.citeStyle = activeStyle;
+					renderStyleOptions();
+				}
 				knownClusters = anchors.map((a) => a.items);
 
 				const res = await sendRuntimeMessage<CiteDocumentData>({
@@ -2067,7 +2116,9 @@ export function initGdocsCite(): void {
 		});
 
 		styleSelect.addEventListener("change", () => {
-			activeStyle = styleSelect.value || DEFAULT_STYLE_ID;
+			hasTabStyleOverride = true;
+			activeStyle = styleSelect.value || settingsCiteStyle || DEFAULT_STYLE_ID;
+			host.dataset.citeStyle = activeStyle;
 			void saveStyle(activeStyle);
 		});
 
@@ -2176,10 +2227,23 @@ export function initGdocsCite(): void {
 			if (settingsChange) {
 				const prefs = parseSidebarPreferences(settingsChange.newValue);
 				const themeChanged = prefs.gdocsTheme !== themePref;
+				const styleChanged = prefs.citeStyle !== settingsCiteStyle;
+				const engineChanged = prefs.citeEngine !== settingsCiteEngine;
 				themePref = prefs.gdocsTheme;
+				settingsCiteStyle = prefs.citeStyle;
+				settingsCiteEngine = prefs.citeEngine;
+				host.dataset.citeEngine = settingsCiteEngine;
 				applySidebarEnabled(prefs.gdocsSidebarEnabled);
 				if (themeChanged) {
 					void syncThemeFromDesktop();
+				}
+				if (styleChanged && !hasTabStyleOverride) {
+					activeStyle = prefs.citeStyle;
+					host.dataset.citeStyle = activeStyle;
+					renderStyleOptions();
+				}
+				if (engineChanged && modalOpen) {
+					host.dataset.citeEngine = settingsCiteEngine;
 				}
 			}
 		});

@@ -623,6 +623,215 @@ export const BUILTIN_CITE_STYLES: readonly BuiltinCiteStyle[] = [
 	{ id: "modern-language-association", title: "MLA 9th edition", category: "author-date" },
 ];
 
+export type CitePreviewRefType =
+	| "journalArticle"
+	| "book"
+	| "bookSection"
+	| "webpage"
+	| "conferencePaper"
+	| "thesis"
+	| "all";
+
+/**
+ * Two realistic sample academic articles used for live citation & bibliography
+ * previews in Extension Options (compatible with both Zinc Desktop's inline
+ * `/api/cite/document` `items` array and `formatCitationDocumentLocal`).
+ */
+export const PREVIEW_SAMPLE_ITEMS: readonly LocalCiteItemRecord[] = [
+	{
+		key: "ZINC_PREVIEW_1",
+		id: "ZINC_PREVIEW_1",
+		itemType: "journalArticle",
+		title: "Normothermic machine perfusion for donor organ preservation: a randomized controlled trial",
+		creators: [
+			{ creatorType: "author", firstName: "Alice", lastName: "Smith" },
+			{ creatorType: "author", firstName: "Rohan", lastName: "Patel" },
+			{ creatorType: "author", firstName: "Lin", lastName: "Chen" },
+		],
+		date: "2020",
+		year: 2020,
+		publicationTitle: "The Lancet",
+		volume: "395",
+		issue: "10224",
+		pages: "412-420",
+		DOI: "10.1016/S0140-6736(20)30123-4",
+	},
+	{
+		key: "ZINC_PREVIEW_2",
+		id: "ZINC_PREVIEW_2",
+		itemType: "journalArticle",
+		title: "Long-term outcomes of adaptive clinical trial designs in acute medicine",
+		creators: [{ creatorType: "author", firstName: "Benjamin", lastName: "Jones" }],
+		date: "2021",
+		year: 2021,
+		publicationTitle: "New England Journal of Medicine",
+		volume: "384",
+		issue: "12",
+		pages: "1105-1114",
+		DOI: "10.1056/NEJMoa2031412",
+	},
+];
+
+const PREVIEW_SAMPLE_BOOK: LocalCiteItemRecord = {
+	key: "ZINC_PREVIEW_BOOK",
+	id: "ZINC_PREVIEW_BOOK",
+	itemType: "book",
+	title: "Principles of Evidence-Based Medicine",
+	creators: [
+		{ creatorType: "author", firstName: "Sarah", lastName: "Williams" },
+		{ creatorType: "author", firstName: "David", lastName: "Chen" },
+	],
+	date: "2022",
+	year: 2022,
+	edition: "3rd ed.",
+	publisher: "Oxford University Press",
+	place: "Oxford",
+	ISBN: "978-0-19-884210-1",
+};
+
+const PREVIEW_SAMPLE_CHAPTER: LocalCiteItemRecord = {
+	key: "ZINC_PREVIEW_CHAPTER",
+	id: "ZINC_PREVIEW_CHAPTER",
+	itemType: "bookSection",
+	title: "Adaptive randomization in multi-center clinical trials",
+	creators: [
+		{ creatorType: "author", firstName: "Elena", lastName: "Morales" },
+		{ creatorType: "editor", firstName: "Hannah", lastName: "Brooks" },
+		{ creatorType: "editor", firstName: "Thomas", lastName: "Reed" },
+	],
+	bookTitle: "Handbook of Clinical Research Methods",
+	date: "2023",
+	year: 2023,
+	publisher: "Cambridge University Press",
+	place: "Cambridge",
+	pages: "145-172",
+};
+
+const PREVIEW_SAMPLE_WEBPAGE: LocalCiteItemRecord = {
+	key: "ZINC_PREVIEW_WEBPAGE",
+	id: "ZINC_PREVIEW_WEBPAGE",
+	itemType: "webpage",
+	title: "CONSORT 2025 statement: updated guidelines for reporting parallel group randomised trials",
+	creators: [{ creatorType: "author", name: "World Health Organization" }],
+	websiteTitle: "WHO Clinical Trials Registry",
+	date: "2025-02-14",
+	year: 2025,
+	url: "https://www.who.int/clinical-trials/consort-2025",
+	accessDate: "2026-03-10",
+};
+
+const PREVIEW_SAMPLE_CONFERENCE: LocalCiteItemRecord = {
+	key: "ZINC_PREVIEW_CONF",
+	id: "ZINC_PREVIEW_CONF",
+	itemType: "conferencePaper",
+	title: "Real-time citation graph indexing in WebAssembly",
+	creators: [
+		{ creatorType: "author", firstName: "Priya", lastName: "Nair" },
+		{ creatorType: "author", firstName: "Lucas", lastName: "Weber" },
+	],
+	proceedingsTitle: "Proceedings of the ACM Symposium on Document Engineering",
+	conferenceName: "DocEng 2024",
+	date: "2024",
+	year: 2024,
+	publisher: "ACM",
+	place: "San Jose, CA",
+	pages: "88-97",
+	DOI: "10.1145/3685650.3685662",
+};
+
+const PREVIEW_SAMPLE_THESIS: LocalCiteItemRecord = {
+	key: "ZINC_PREVIEW_THESIS",
+	id: "ZINC_PREVIEW_THESIS",
+	itemType: "thesis",
+	title: "Machine perfusion biomarkers for early allograft viability assessment",
+	creators: [{ creatorType: "author", firstName: "Claire", lastName: "Henderson" }],
+	thesisType: "PhD thesis",
+	university: "University of Cambridge",
+	place: "Cambridge",
+	date: "2024",
+	year: 2024,
+};
+
+export const PREVIEW_SAMPLE_ITEMS_BY_TYPE: Readonly<
+	Record<CitePreviewRefType, readonly LocalCiteItemRecord[]>
+> = {
+	journalArticle: PREVIEW_SAMPLE_ITEMS,
+	book: [PREVIEW_SAMPLE_BOOK],
+	bookSection: [PREVIEW_SAMPLE_CHAPTER],
+	webpage: [PREVIEW_SAMPLE_WEBPAGE],
+	conferencePaper: [PREVIEW_SAMPLE_CONFERENCE],
+	thesis: [PREVIEW_SAMPLE_THESIS],
+	all: [
+		PREVIEW_SAMPLE_ITEMS[0]!,
+		PREVIEW_SAMPLE_BOOK,
+		PREVIEW_SAMPLE_CHAPTER,
+		PREVIEW_SAMPLE_WEBPAGE,
+	],
+};
+
+export const PREVIEW_SAMPLE_CLUSTERS: readonly LocalCiteClusterInput[] = [
+	{
+		id: "preview0",
+		items: [{ key: "ZINC_PREVIEW_1" }, { key: "ZINC_PREVIEW_2" }],
+	},
+];
+
+export function normalizePreviewRefType(raw?: unknown): CitePreviewRefType {
+	if (
+		raw === "journalArticle" ||
+		raw === "book" ||
+		raw === "bookSection" ||
+		raw === "webpage" ||
+		raw === "conferencePaper" ||
+		raw === "thesis" ||
+		raw === "all"
+	) {
+		return raw;
+	}
+	return "journalArticle";
+}
+
+export function getPreviewSampleItems(refType?: CitePreviewRefType): LocalCiteItemRecord[] {
+	const resolved = normalizePreviewRefType(refType);
+	return PREVIEW_SAMPLE_ITEMS_BY_TYPE[resolved].map((item) => ({ ...item }));
+}
+
+export function getPreviewSampleClusters(refType?: CitePreviewRefType): LocalCiteClusterInput[] {
+	const items = getPreviewSampleItems(refType);
+	return [
+		{
+			id: "preview0",
+			items: items
+				.map((item) => String(item.key ?? item.id ?? "").trim())
+				.filter(Boolean)
+				.map((key) => ({ key })),
+		},
+	];
+}
+
+/**
+ * Zero-latency local citation & bibliography preview rendered with the built-in
+ * sample academic items when Zinc Desktop is offline or running in Host / Web-Only mode.
+ */
+export function formatCitationPreviewLocal(
+	style: string,
+	locale?: string,
+	refType?: CitePreviewRefType,
+): LocalCiteDocumentResult {
+	const sampleItems = getPreviewSampleItems(refType);
+	const itemsByKey = new Map<string, LocalCiteItemRecord>();
+	for (const item of sampleItems) {
+		if (item.key) itemsByKey.set(item.key, item);
+	}
+	return formatCitationDocumentLocal(itemsByKey, {
+		style: (style || "apa").trim() || "apa",
+		...(locale ? { locale } : {}),
+		format: "html",
+		wantBibliography: true,
+		clusters: getPreviewSampleClusters(refType),
+	});
+}
+
 export interface LocalCiteCreatorInput {
 	creatorType?: string;
 	firstName?: string;
@@ -643,6 +852,12 @@ export interface LocalCiteItemRecord {
 	bookTitle?: string;
 	websiteTitle?: string;
 	proceedingsTitle?: string;
+	conferenceName?: string;
+	edition?: string;
+	university?: string;
+	thesisType?: string;
+	accessDate?: string;
+	ISBN?: string;
 	volume?: string | number;
 	issue?: string | number;
 	pages?: string;
@@ -694,13 +909,22 @@ interface NormalizedCiteMeta {
 	itemType: string;
 	title: string;
 	creators: ParsedCreator[];
+	editors: ParsedCreator[];
 	year: string;
 	publication: string;
+	bookTitle: string;
+	proceedingsTitle: string;
+	websiteTitle: string;
+	edition: string;
 	volume: string;
 	issue: string;
 	pages: string;
 	doi: string;
 	publisher: string;
+	place: string;
+	university: string;
+	thesisType: string;
+	accessDate: string;
 	url: string;
 }
 
@@ -744,6 +968,35 @@ function parseSingleCreatorString(raw: string): ParsedCreator | null {
 	return { family: trimmed, given: "", literal: trimmed };
 }
 
+function parseCreatorObjects(objs: readonly LocalCiteCreatorInput[]): ParsedCreator[] {
+	const parsed: ParsedCreator[] = [];
+	for (const c of objs) {
+		if (typeof c.lastName === "string" && c.lastName.trim()) {
+			parsed.push({
+				family: c.lastName.trim(),
+				given: typeof c.firstName === "string" ? c.firstName.trim() : "",
+			});
+		} else if (typeof c.name === "string" && c.name.trim()) {
+			const trimmed = c.name.trim();
+			parsed.push({ family: trimmed, given: "", literal: trimmed });
+		}
+	}
+	return parsed;
+}
+
+function parseEditorsFromRecord(data: Record<string, unknown>): ParsedCreator[] {
+	const rawCreators = data.creators;
+	if (!Array.isArray(rawCreators) || rawCreators.length === 0) return [];
+	const editors: LocalCiteCreatorInput[] = [];
+	for (const entry of rawCreators) {
+		if (entry && typeof entry === "object") {
+			const obj = entry as LocalCiteCreatorInput;
+			if (obj.creatorType === "editor") editors.push(obj);
+		}
+	}
+	return parseCreatorObjects(editors);
+}
+
 function parseCreatorsFromRecord(data: Record<string, unknown>): ParsedCreator[] {
 	const rawCreators = data.creators;
 	if (Array.isArray(rawCreators) && rawCreators.length > 0) {
@@ -760,18 +1013,7 @@ function parseCreatorsFromRecord(data: Record<string, unknown>): ParsedCreator[]
 			const authors = objs.filter((c) => !c.creatorType || c.creatorType === "author");
 			const editors = objs.filter((c) => c.creatorType === "editor");
 			const chosen = authors.length > 0 ? authors : editors.length > 0 ? editors : objs;
-			const parsed: ParsedCreator[] = [];
-			for (const c of chosen) {
-				if (typeof c.lastName === "string" && c.lastName.trim()) {
-					parsed.push({
-						family: c.lastName.trim(),
-						given: typeof c.firstName === "string" ? c.firstName.trim() : "",
-					});
-				} else if (typeof c.name === "string" && c.name.trim()) {
-					const single = parseSingleCreatorString(c.name);
-					if (single) parsed.push(single);
-				}
-			}
+			const parsed = parseCreatorObjects(chosen);
 			if (parsed.length > 0) return parsed;
 		}
 		if (strings.length > 0) {
@@ -833,6 +1075,7 @@ function normalizeLocalItem(key: string, record?: LocalCiteItemRecord): Normaliz
 		itemType: strField(inner, "itemType") || "document",
 		title: strField(inner, "title") || resolvedKey,
 		creators: parseCreatorsFromRecord(inner),
+		editors: parseEditorsFromRecord(inner),
 		year: extractYearString(inner),
 		publication: strField(
 			inner,
@@ -842,11 +1085,19 @@ function normalizeLocalItem(key: string, record?: LocalCiteItemRecord): Normaliz
 			"proceedingsTitle",
 			"websiteTitle",
 		),
+		bookTitle: strField(inner, "bookTitle"),
+		proceedingsTitle: strField(inner, "proceedingsTitle", "conferenceName"),
+		websiteTitle: strField(inner, "websiteTitle"),
+		edition: strField(inner, "edition"),
 		volume: strField(inner, "volume"),
 		issue: strField(inner, "issue"),
 		pages: strField(inner, "pages"),
 		doi: strField(inner, "DOI", "doi").replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, ""),
 		publisher: strField(inner, "publisher"),
+		place: strField(inner, "place"),
+		university: strField(inner, "university", "institution"),
+		thesisType: strField(inner, "thesisType", "type"),
+		accessDate: strField(inner, "accessDate"),
 		url: strField(inner, "url"),
 	};
 }
@@ -1006,6 +1257,24 @@ function formatBibAuthorsFull(creators: ParsedCreator[], isHtml: boolean): strin
 	return `${firstStr}, ${rest.slice(0, -1).join(", ")}, and ${rest[rest.length - 1]}`;
 }
 
+function formatEditorsApa(editors: ParsedCreator[], isHtml: boolean): string {
+	const esc = (s: string) => (isHtml ? escapeHtmlText(s) : s);
+	if (editors.length === 0) return "";
+	const names = editors.map((c) => {
+		if (c.literal && !c.given) return esc(c.literal);
+		const init = givenToInitials(c.given, true, true);
+		return init ? `${esc(init)} ${esc(c.family)}` : esc(c.family);
+	});
+	const amp = isHtml ? "&amp;" : "&";
+	const joined =
+		names.length === 1
+			? names[0]!
+			: names.length === 2
+				? `${names[0]} ${amp} ${names[1]}`
+				: `${names.slice(0, -1).join(", ")}, ${amp} ${names[names.length - 1]}`;
+	return `${joined} (${editors.length === 1 ? "Ed." : "Eds."})`;
+}
+
 function formatBibEntry(
 	meta: NormalizedCiteMeta,
 	displayYear: string,
@@ -1023,6 +1292,174 @@ function formatBibEntry(
 	const vol = esc(meta.volume);
 	const issue = esc(meta.issue);
 	const doiUrl = meta.doi ? `https://doi.org/${esc(meta.doi)}` : "";
+	const itemType = meta.itemType.toLowerCase();
+
+	// Non-journal item types: book, bookSection, webpage, conferencePaper, thesis
+	if (
+		itemType === "book" ||
+		itemType === "booksection" ||
+		itemType === "webpage" ||
+		itemType === "conferencepaper" ||
+		itemType === "thesis"
+	) {
+		const authors =
+			kind === "vancouver"
+				? formatBibAuthorsVancouver(meta.creators, isHtml)
+				: kind === "ieee"
+					? formatBibAuthorsIeee(meta.creators, isHtml)
+					: kind === "chicago" || kind === "mla"
+						? formatBibAuthorsFull(meta.creators, isHtml)
+						: kind === "harvard"
+							? formatBibAuthorsApa(meta.creators, isHtml).replace(
+									isHtml ? ", &amp; " : ", & ",
+									" and ",
+								)
+							: formatBibAuthorsApa(meta.creators, isHtml);
+
+		const prefix =
+			kind === "vancouver" || kind === "nature"
+				? `${num}. `
+				: kind === "ieee"
+					? `[${num}] `
+					: "";
+
+		const placePub = [meta.place ? esc(meta.place) : "", meta.publisher ? esc(meta.publisher) : ""]
+			.filter(Boolean)
+			.join(": ");
+
+		if (itemType === "book") {
+			const ed = meta.edition ? esc(meta.edition) : "";
+			if (kind === "vancouver") {
+				const parts: string[] = [];
+				if (authors) parts.push(`${authors}.`);
+				parts.push(`${title}.${ed ? ` ${ed}.` : ""}`);
+				const pubYear = [placePub, displayYear ? esc(displayYear) : ""].filter(Boolean).join("; ");
+				if (pubYear) parts.push(`${pubYear}.`);
+				return `${prefix}${parts.join(" ")}`;
+			}
+			if (kind === "ieee") {
+				const parts: string[] = [];
+				if (authors) parts.push(`${authors},`);
+				parts.push(`${ital(meta.title)}${ed ? `, ${ed}` : ""}.`);
+				const pubYear = [placePub, displayYear ? esc(displayYear) : ""].filter(Boolean).join(", ");
+				if (pubYear) parts.push(`${pubYear}.`);
+				return `${prefix}${parts.join(" ")}`;
+			}
+			const parts: string[] = [];
+			if (authors) parts.push(kind === "chicago" || kind === "mla" ? `${authors}.` : authors);
+			if (kind === "apa" || kind === "harvard") parts.push(`(${year}).`);
+			else if (kind === "chicago") parts.push(`${year}.`);
+			parts.push(`${ital(meta.title)}${ed ? ` (${ed})` : ""}.`);
+			if (meta.publisher) {
+				parts.push(`${kind === "apa" ? esc(meta.publisher) : placePub || esc(meta.publisher)}.`);
+			}
+			if (kind === "mla" && displayYear) parts.push(`${esc(displayYear)}.`);
+			if (kind === "nature" && displayYear) parts.push(`(${esc(displayYear)}).`);
+			return `${prefix}${parts.join(" ")}`;
+		}
+
+		if (itemType === "booksection") {
+			const bookTitle = meta.bookTitle || meta.publication;
+			if (kind === "vancouver") {
+				const eds = formatBibAuthorsVancouver(meta.editors, isHtml);
+				const parts: string[] = [];
+				if (authors) parts.push(`${authors}.`);
+				parts.push(`${title}.`);
+				const inBook = [
+					eds ? `In: ${eds}, ${meta.editors.length === 1 ? "editor" : "editors"}.` : "In:",
+					bookTitle ? `${esc(bookTitle)}.` : "",
+				]
+					.filter(Boolean)
+					.join(" ");
+				if (inBook) parts.push(inBook);
+				const tail = [placePub, displayYear ? esc(displayYear) : ""].filter(Boolean).join("; ");
+				if (tail) parts.push(`${tail}.${pages ? ` p. ${pages}.` : ""}`);
+				return `${prefix}${parts.join(" ")}`;
+			}
+			const eds = formatEditorsApa(meta.editors, isHtml);
+			const parts: string[] = [];
+			if (authors) parts.push(kind === "chicago" || kind === "mla" ? `${authors}.` : authors);
+			if (kind === "apa" || kind === "harvard") parts.push(`(${year}).`);
+			else if (kind === "chicago") parts.push(`${year}.`);
+			parts.push(kind === "ieee" || kind === "chicago" || kind === "mla" ? `"${title}."` : `${title}.`);
+			const inParts: string[] = ["In"];
+			if (eds) inParts.push(`${eds},`);
+			if (bookTitle) inParts.push(`${ital(bookTitle)}${pages ? ` (pp. ${pages})` : ""}.`);
+			parts.push(inParts.join(" "));
+			if (meta.publisher) {
+				parts.push(`${kind === "apa" ? esc(meta.publisher) : placePub || esc(meta.publisher)}.`);
+			}
+			if ((kind === "ieee" || kind === "mla" || kind === "nature") && displayYear) {
+				parts.push(`${esc(displayYear)}.`);
+			}
+			return `${prefix}${parts.join(" ")}`;
+		}
+
+		if (itemType === "webpage") {
+			const site = meta.websiteTitle || meta.publication;
+			const parts: string[] = [];
+			if (authors) parts.push(kind === "vancouver" || kind === "chicago" || kind === "mla" ? `${authors}.` : authors);
+			if (kind === "apa" || kind === "harvard") parts.push(`(${year}).`);
+			else if (kind === "chicago") parts.push(`${year}.`);
+			parts.push(kind === "apa" ? `${ital(meta.title)}.` : `${title}.`);
+			if (site) parts.push(kind === "vancouver" ? `${esc(site)} [Internet].` : `${ital(site)}.`);
+			if (kind === "vancouver" && displayYear) parts.push(`${esc(displayYear)}`);
+			if (meta.accessDate) {
+				if (kind === "apa") {
+					parts.push(`Retrieved ${esc(meta.accessDate)}, from ${esc(meta.url)}`);
+				} else {
+					parts.push(`Available at: ${esc(meta.url)} (Accessed: ${esc(meta.accessDate)}).`);
+				}
+			} else if (meta.url) {
+				parts.push(esc(meta.url));
+			}
+			return `${prefix}${parts.join(" ")}`;
+		}
+
+		if (itemType === "conferencepaper") {
+			const proc = meta.proceedingsTitle || meta.publication;
+			const parts: string[] = [];
+			if (authors) parts.push(kind === "ieee" ? `${authors},` : kind === "vancouver" || kind === "chicago" || kind === "mla" ? `${authors}.` : authors);
+			if (kind === "apa" || kind === "harvard") parts.push(`(${year}).`);
+			else if (kind === "chicago") parts.push(`${year}.`);
+			parts.push(kind === "ieee" ? `"${title},"` : `${title}.`);
+			if (proc) {
+				parts.push(
+					kind === "vancouver"
+						? `In: ${esc(proc)}.`
+						: `In ${ital(proc)}${pages ? ` (pp. ${pages})` : ""}.`,
+				);
+			}
+			if (placePub) parts.push(`${placePub}${kind === "vancouver" && displayYear ? `; ${esc(displayYear)}` : ""}.`);
+			if (kind === "vancouver" && pages) parts.push(`p. ${pages}.`);
+			if ((kind === "ieee" || kind === "mla" || kind === "nature") && displayYear) {
+				parts.push(`${esc(displayYear)}.`);
+			}
+			if (doiUrl) parts.push(kind === "vancouver" ? `doi:${esc(meta.doi)}` : doiUrl);
+			return `${prefix}${parts.join(" ")}`;
+		}
+
+		// thesis
+		const thesisKind = meta.thesisType || "Thesis";
+		const uni = meta.university || meta.publisher;
+		const parts: string[] = [];
+		if (authors) parts.push(kind === "vancouver" || kind === "chicago" || kind === "mla" ? `${authors}.` : authors);
+		if (kind === "apa" || kind === "harvard") parts.push(`(${year}).`);
+		else if (kind === "chicago") parts.push(`${year}.`);
+		if (kind === "apa") {
+			const bracket = [esc(thesisKind), uni ? esc(uni) : ""].filter(Boolean).join(", ");
+			parts.push(`${ital(meta.title)} [${bracket}].`);
+		} else if (kind === "vancouver") {
+			parts.push(`${title} [${esc(thesisKind)}].`);
+			const loc = [meta.place ? esc(meta.place) : "", uni ? esc(uni) : ""].filter(Boolean).join(": ");
+			if (loc) parts.push(`${loc}; ${esc(year)}.`);
+		} else {
+			parts.push(`${ital(meta.title)}.`);
+			parts.push(`${esc(thesisKind)}${uni ? `, ${esc(uni)}` : ""}${meta.place ? `, ${esc(meta.place)}` : ""}.`);
+			if (kind === "ieee" || kind === "mla" || kind === "nature") parts.push(`${esc(year)}.`);
+		}
+		return `${prefix}${parts.join(" ")}`;
+	}
 
 	if (kind === "vancouver") {
 		const authors = formatBibAuthorsVancouver(meta.creators, isHtml);
