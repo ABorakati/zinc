@@ -146,6 +146,109 @@ impl FontChoice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleFontChoice {
+    #[default]
+    Manrope,
+    MatchUi,
+    SourceSerif4,
+    Inter,
+    Plex,
+}
+
+impl TitleFontChoice {
+    pub const ALL: &'static [TitleFontChoice] = &[
+        TitleFontChoice::Manrope,
+        TitleFontChoice::MatchUi,
+        TitleFontChoice::SourceSerif4,
+        TitleFontChoice::Inter,
+        TitleFontChoice::Plex,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manrope => "Manrope",
+            Self::MatchUi => "Match UI",
+            Self::SourceSerif4 => "Source Serif 4",
+            Self::Inter => "Inter",
+            Self::Plex => "IBM Plex Sans",
+        }
+    }
+
+    pub fn font_family(self, ui_sans: &SharedString) -> SharedString {
+        match self {
+            Self::Manrope => SharedString::from("Manrope"),
+            Self::MatchUi => ui_sans.clone(),
+            Self::SourceSerif4 => SharedString::from("Source Serif 4"),
+            Self::Inter => SharedString::from("Inter"),
+            Self::Plex => SharedString::from("IBM Plex Sans"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardSurfaceStyle {
+    #[default]
+    Quiet,
+    Outlined,
+    Elevated,
+}
+
+impl CardSurfaceStyle {
+    pub const ALL: &'static [CardSurfaceStyle] = &[
+        CardSurfaceStyle::Quiet,
+        CardSurfaceStyle::Outlined,
+        CardSurfaceStyle::Elevated,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quiet => "Quiet",
+            Self::Outlined => "Outlined",
+            Self::Elevated => "Elevated",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionHeaderStyle {
+    #[default]
+    Neutral,
+    Tinted,
+}
+
+impl SectionHeaderStyle {
+    pub const ALL: &'static [SectionHeaderStyle] =
+        &[SectionHeaderStyle::Neutral, SectionHeaderStyle::Tinted];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Neutral => "Neutral",
+            Self::Tinted => "Tinted",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct ThemeAppearance {
+    #[serde(default)]
+    pub title_font: TitleFontChoice,
+    #[serde(default)]
+    pub card_surface: CardSurfaceStyle,
+    #[serde(default)]
+    pub section_header: SectionHeaderStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TintedPillColors {
+    pub bg: Hsla,
+    pub hover_bg: Hsla,
+    pub border: Hsla,
+}
+
 /// Platform-appropriate default monospace font family.
 pub fn default_mono_font() -> &'static str {
     #[cfg(target_arch = "wasm32")]
@@ -237,6 +340,7 @@ pub struct ThemeTokens {
     pub font_choice: FontChoice,
     pub base_size: f32,
     pub scale: f32,
+    pub appearance: ThemeAppearance,
 
     pub font_sans: SharedString,
     pub font_title: SharedString,
@@ -318,12 +422,37 @@ impl ThemeTokens {
         font_choice: FontChoice,
         base_size: f32,
     ) -> Self {
+        Self::build_with_appearance(
+            mode,
+            system_dark,
+            scheme,
+            custom_accent,
+            font_choice,
+            base_size,
+            ThemeAppearance::default(),
+        )
+    }
+
+    /// Build theme tokens with full appearance customization (heading font, card surface, and
+    /// section header treatment). `system_dark` only matters when `mode` is `System`.
+    pub fn build_with_appearance(
+        mode: ThemeMode,
+        system_dark: bool,
+        scheme: ColorSchemeId,
+        custom_accent: &str,
+        font_choice: FontChoice,
+        base_size: f32,
+        appearance: ThemeAppearance,
+    ) -> Self {
         let dark = match mode {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
             ThemeMode::System => system_dark,
         };
         let scale = (base_size / 13.0).clamp(0.85, 1.35);
+        let font_sans = SharedString::from(font_choice.family());
+        let font_title = appearance.title_font.font_family(&font_sans);
+        let font_card_title = font_title.clone();
 
         let mut t = if !dark {
             Self {
@@ -334,9 +463,10 @@ impl ThemeTokens {
                 font_choice,
                 base_size,
                 scale,
-                font_sans: SharedString::from(font_choice.family()),
-                font_title: SharedString::from("Source Serif 4"),
-                font_card_title: SharedString::from("Manrope"),
+                appearance,
+                font_sans,
+                font_title,
+                font_card_title,
                 font_mono: SharedString::from(default_mono_font()),
                 canvas: rgb(0xF7F6F3).into(),
                 topbar: rgb(0xF1EFEA).into(),
@@ -384,9 +514,10 @@ impl ThemeTokens {
                 font_choice,
                 base_size,
                 scale,
-                font_sans: SharedString::from(font_choice.family()),
-                font_title: SharedString::from("Source Serif 4"),
-                font_card_title: SharedString::from("Manrope"),
+                appearance,
+                font_sans,
+                font_title,
+                font_card_title,
                 font_mono: SharedString::from(default_mono_font()),
                 canvas: rgb(0x141413).into(),
                 topbar: rgb(0x1A1917).into(),
@@ -511,22 +642,32 @@ impl ThemeTokens {
     }
 
     /// Surface fill for collapsible group headers and item-pane accordion headers.
-    /// Dark mode uses the neutral elevated glass row (`glass.row`); light mode uses a soft
-    /// warm paper band (`muted` at 55% alpha) so headers stay distinct from white cards.
+    /// `Tinted` uses the scheme accent header tint; `Neutral` uses the elevated glass row in dark
+    /// mode and a soft warm paper band (`muted` at 55% alpha) in light mode.
     pub fn section_header_bg(&self) -> Hsla {
-        if self.dark {
-            self.glass.row
-        } else {
-            with_alpha(self.muted, 0.55)
+        match self.appearance.section_header {
+            SectionHeaderStyle::Tinted => self.header_tint,
+            SectionHeaderStyle::Neutral => {
+                if self.dark {
+                    self.glass.row
+                } else {
+                    with_alpha(self.muted, 0.55)
+                }
+            }
         }
     }
 
     /// Hairline border for collapsible group headers and item-pane accordion headers.
     pub fn section_header_border(&self) -> Hsla {
-        if self.dark {
-            self.glass.row_border
-        } else {
-            with_alpha(self.border, 0.65)
+        match self.appearance.section_header {
+            SectionHeaderStyle::Tinted => with_alpha(self.primary_line, 0.70),
+            SectionHeaderStyle::Neutral => {
+                if self.dark {
+                    self.glass.row_border
+                } else {
+                    with_alpha(self.border, 0.65)
+                }
+            }
         }
     }
 
@@ -535,14 +676,72 @@ impl ThemeTokens {
         self.glass.row_hover
     }
 
-    /// Resting fill for item cards in the library list: blends cleanly into the pane background
-    /// in dark mode (matching light mode's quiet paper look) so section/group headers stand out.
+    /// Resting fill for item cards in the library list.
     pub fn card_surface_bg(&self) -> Hsla {
-        if self.dark {
-            gpui::transparent_black()
-        } else {
-            self.glass.row
+        match self.appearance.card_surface {
+            CardSurfaceStyle::Quiet | CardSurfaceStyle::Outlined => {
+                if self.dark {
+                    gpui::transparent_black()
+                } else {
+                    self.glass.row
+                }
+            }
+            CardSurfaceStyle::Elevated => {
+                if self.dark {
+                    self.glass.row
+                } else {
+                    self.card
+                }
+            }
         }
+    }
+
+    /// Border color for item cards in the library list, accounting for selection and card surface.
+    pub fn card_surface_border(&self, selected: bool) -> Hsla {
+        if selected {
+            self.glass.row_selected_ring
+        } else {
+            match self.appearance.card_surface {
+                CardSurfaceStyle::Quiet => with_alpha(self.glass.row_selected_ring, 0.),
+                CardSurfaceStyle::Outlined => {
+                    if self.dark {
+                        self.glass.row_border
+                    } else {
+                        with_alpha(self.border, 0.70)
+                    }
+                }
+                CardSurfaceStyle::Elevated => {
+                    if self.dark {
+                        with_alpha(self.glass.row_border, 0.85)
+                    } else {
+                        with_alpha(self.border, 0.55)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adapts a user or semantic accent color for dark surfaces by lightening it toward white.
+    pub fn adapt_accent(&self, color: Hsla) -> Hsla {
+        if self.dark {
+            mix_hsla(color, 0.25, rgb(0xFFFFFF).into())
+        } else {
+            color
+        }
+    }
+
+    /// Computes consistent background, hover, and border colors for an accent-tinted pill or chip.
+    pub fn tinted_pill(&self, accent: Hsla) -> TintedPillColors {
+        TintedPillColors {
+            bg: with_alpha(accent, if self.dark { 0.22 } else { 0.18 }),
+            hover_bg: with_alpha(accent, if self.dark { 0.34 } else { 0.30 }),
+            border: with_alpha(accent, 0.50),
+        }
+    }
+
+    /// Alpha for frosted/floating surfaces (popovers, pickers, overlays) in the active theme mode.
+    pub fn floating_surface_alpha(&self) -> f32 {
+        if self.dark { 0.88 } else { 0.91 }
     }
 
     /// Pane card elevation: the soft drop shadows of [`Self::raised_shadow`] without the
@@ -884,5 +1083,227 @@ mod tests {
             "iPhone",
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
         ));
+    }
+
+    #[test]
+    fn title_font_choice_resolves_both_title_and_card_title_tokens() {
+        let ui_sans = SharedString::from(FontChoice::Source.family());
+        assert_eq!(TitleFontChoice::default(), TitleFontChoice::Manrope);
+        assert_eq!(TitleFontChoice::ALL.len(), 5);
+        for &choice in TitleFontChoice::ALL {
+            assert!(!choice.label().is_empty());
+            let expected = match choice {
+                TitleFontChoice::Manrope => "Manrope",
+                TitleFontChoice::MatchUi => ui_sans.as_ref(),
+                TitleFontChoice::SourceSerif4 => "Source Serif 4",
+                TitleFontChoice::Inter => "Inter",
+                TitleFontChoice::Plex => "IBM Plex Sans",
+            };
+            assert_eq!(choice.font_family(&ui_sans).as_ref(), expected);
+
+            let tokens = ThemeTokens::build_with_appearance(
+                ThemeMode::Light,
+                false,
+                ColorSchemeId::Paper,
+                "#2f6fdc",
+                FontChoice::Source,
+                13.0,
+                ThemeAppearance {
+                    title_font: choice,
+                    ..ThemeAppearance::default()
+                },
+            );
+            assert_eq!(tokens.font_title.as_ref(), expected);
+            assert_eq!(tokens.font_card_title, tokens.font_title);
+            assert_eq!(tokens.appearance.title_font, choice);
+        }
+    }
+
+    #[test]
+    fn section_header_tokens_follow_style_in_light_and_dark_modes() {
+        assert_eq!(SectionHeaderStyle::default(), SectionHeaderStyle::Neutral);
+        assert_eq!(SectionHeaderStyle::ALL.len(), 2);
+        for &style in SectionHeaderStyle::ALL {
+            assert!(!style.label().is_empty());
+        }
+
+        for (mode, dark) in [(ThemeMode::Light, false), (ThemeMode::Dark, true)] {
+            let neutral = ThemeTokens::build_with_appearance(
+                mode,
+                dark,
+                ColorSchemeId::Teal,
+                "#2f6fdc",
+                FontChoice::Inter,
+                13.0,
+                ThemeAppearance {
+                    section_header: SectionHeaderStyle::Neutral,
+                    ..ThemeAppearance::default()
+                },
+            );
+            let tinted = ThemeTokens::build_with_appearance(
+                mode,
+                dark,
+                ColorSchemeId::Teal,
+                "#2f6fdc",
+                FontChoice::Inter,
+                13.0,
+                ThemeAppearance {
+                    section_header: SectionHeaderStyle::Tinted,
+                    ..ThemeAppearance::default()
+                },
+            );
+
+            assert_eq!(
+                neutral.section_header_bg(),
+                if dark {
+                    neutral.glass.row
+                } else {
+                    with_alpha(neutral.muted, 0.55)
+                }
+            );
+            assert_eq!(
+                neutral.section_header_border(),
+                if dark {
+                    neutral.glass.row_border
+                } else {
+                    with_alpha(neutral.border, 0.65)
+                }
+            );
+            assert_eq!(tinted.section_header_bg(), tinted.header_tint);
+            assert_eq!(
+                tinted.section_header_border(),
+                with_alpha(tinted.primary_line, 0.70)
+            );
+            assert_ne!(neutral.section_header_bg(), tinted.section_header_bg());
+            assert_eq!(neutral.section_header_hover(), neutral.glass.row_hover);
+            assert_eq!(tinted.section_header_hover(), tinted.glass.row_hover);
+        }
+    }
+
+    #[test]
+    fn card_surface_tokens_follow_style_and_selection_in_light_and_dark_modes() {
+        assert_eq!(CardSurfaceStyle::default(), CardSurfaceStyle::Quiet);
+        assert_eq!(CardSurfaceStyle::ALL.len(), 3);
+        for &style in CardSurfaceStyle::ALL {
+            assert!(!style.label().is_empty());
+        }
+
+        for (mode, dark) in [(ThemeMode::Light, false), (ThemeMode::Dark, true)] {
+            let quiet = ThemeTokens::build_with_appearance(
+                mode,
+                dark,
+                ColorSchemeId::Paper,
+                "#2f6fdc",
+                FontChoice::Inter,
+                13.0,
+                ThemeAppearance {
+                    card_surface: CardSurfaceStyle::Quiet,
+                    ..ThemeAppearance::default()
+                },
+            );
+            let outlined = ThemeTokens::build_with_appearance(
+                mode,
+                dark,
+                ColorSchemeId::Paper,
+                "#2f6fdc",
+                FontChoice::Inter,
+                13.0,
+                ThemeAppearance {
+                    card_surface: CardSurfaceStyle::Outlined,
+                    ..ThemeAppearance::default()
+                },
+            );
+            let elevated = ThemeTokens::build_with_appearance(
+                mode,
+                dark,
+                ColorSchemeId::Paper,
+                "#2f6fdc",
+                FontChoice::Inter,
+                13.0,
+                ThemeAppearance {
+                    card_surface: CardSurfaceStyle::Elevated,
+                    ..ThemeAppearance::default()
+                },
+            );
+
+            // Background invariants
+            if dark {
+                assert_eq!(quiet.card_surface_bg(), gpui::transparent_black());
+                assert_eq!(outlined.card_surface_bg(), gpui::transparent_black());
+                assert_eq!(elevated.card_surface_bg(), elevated.glass.row);
+            } else {
+                assert_eq!(quiet.card_surface_bg(), quiet.glass.row);
+                assert_eq!(outlined.card_surface_bg(), outlined.glass.row);
+                assert_eq!(elevated.card_surface_bg(), elevated.card);
+            }
+
+            // Unselected border invariants
+            assert_eq!(quiet.card_surface_border(false).a, 0.0);
+            assert!(outlined.card_surface_border(false).a > 0.0);
+            assert!(elevated.card_surface_border(false).a > 0.0);
+            assert_eq!(
+                outlined.card_surface_border(false),
+                if dark {
+                    outlined.glass.row_border
+                } else {
+                    with_alpha(outlined.border, 0.70)
+                }
+            );
+            assert_eq!(
+                elevated.card_surface_border(false),
+                if dark {
+                    with_alpha(elevated.glass.row_border, 0.85)
+                } else {
+                    with_alpha(elevated.border, 0.55)
+                }
+            );
+
+            // Selected border always uses the selection ring regardless of surface style
+            for t in [&quiet, &outlined, &elevated] {
+                assert_eq!(t.card_surface_border(true), t.glass.row_selected_ring);
+            }
+        }
+    }
+
+    #[test]
+    fn adapt_accent_tinted_pill_and_floating_alpha_respect_theme_mode() {
+        let light = ThemeTokens::build(
+            ThemeMode::Light,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+        );
+        let dark = ThemeTokens::build(
+            ThemeMode::Dark,
+            ColorSchemeId::Paper,
+            "#2f6fdc",
+            FontChoice::Inter,
+            13.0,
+        );
+        let base: Hsla = rgb(0x2B5FA8).into();
+
+        assert_eq!(light.adapt_accent(base), base);
+        let dark_adapted = dark.adapt_accent(base);
+        assert_eq!(dark_adapted, mix_hsla(base, 0.25, rgb(0xFFFFFF).into()));
+        assert!(
+            dark_adapted.l > base.l,
+            "dark mode should lighten dark accents"
+        );
+
+        let light_pill = light.tinted_pill(base);
+        let dark_pill = dark.tinted_pill(base);
+        assert_eq!(light_pill.bg, with_alpha(base, 0.18));
+        assert_eq!(light_pill.hover_bg, with_alpha(base, 0.30));
+        assert_eq!(light_pill.border, with_alpha(base, 0.50));
+        assert_eq!(dark_pill.bg, with_alpha(base, 0.22));
+        assert_eq!(dark_pill.hover_bg, with_alpha(base, 0.34));
+        assert_eq!(dark_pill.border, with_alpha(base, 0.50));
+        assert!(dark_pill.bg.a > light_pill.bg.a);
+        assert!(dark_pill.hover_bg.a > dark_pill.bg.a);
+        assert!(light_pill.hover_bg.a > light_pill.bg.a);
+
+        assert_eq!(light.floating_surface_alpha(), 0.91);
+        assert_eq!(dark.floating_surface_alpha(), 0.88);
     }
 }

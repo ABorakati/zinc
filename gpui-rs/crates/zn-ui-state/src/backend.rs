@@ -54,7 +54,10 @@ use zn_services::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::telemetry::{TraceSpan, trace_mark};
-use zn_ui_theme::tokens::{ColorSchemeId, FontChoice, ThemeMode, ThemeTokens};
+use zn_ui_theme::tokens::{
+    CardSurfaceStyle, ColorSchemeId, FontChoice, SectionHeaderStyle, ThemeAppearance, ThemeMode,
+    ThemeTokens, TitleFontChoice,
+};
 use zn_wasm_runtime::{
     ContributionKind, PluginHostContext, PluginHostRuntime, PluginUiAction, PluginUiTree,
     TranslatorCatalog,
@@ -330,6 +333,9 @@ pub struct AppState {
     pub custom_accent: String,
     pub font_choice: FontChoice,
     pub base_font_size: f32,
+    pub title_font: TitleFontChoice,
+    pub card_surface: CardSurfaceStyle,
+    pub section_header: SectionHeaderStyle,
     pub cite_engine: CiteEngine,
     /// Zotero's "Include URLs of paper articles in references" (off by default).
     pub cite_paper_article_urls: bool,
@@ -946,6 +952,9 @@ impl AppState {
             custom_accent: prefs.custom_accent,
             font_choice: prefs.font_choice,
             base_font_size: prefs.base_font_size,
+            title_font: prefs.title_font,
+            card_surface: prefs.card_surface,
+            section_header: prefs.section_header,
             cite_engine: prefs.cite_engine,
             cite_paper_article_urls: prefs.cite_paper_article_urls,
             cite_style: prefs.cite_style,
@@ -1158,19 +1167,25 @@ impl AppState {
     }
 
     pub fn build_theme_tokens(&self) -> ThemeTokens {
-        ThemeTokens::build_with_system(
+        ThemeTokens::build_with_appearance(
             self.theme_mode,
             self.system_dark,
             self.color_scheme,
             &self.custom_accent,
             self.font_choice,
             self.base_font_size,
+            ThemeAppearance {
+                title_font: self.title_font,
+                card_surface: self.card_surface,
+                section_header: self.section_header,
+            },
         )
     }
 
     pub fn apply_theme(&mut self, cx: &mut Context<Self>) {
         zn_ui_theme::ensure_font_choice_loaded(cx, self.font_choice);
         let tokens = self.build_theme_tokens();
+        zn_ui_theme::ensure_font_family_loaded(cx, tokens.font_title.as_ref());
         cx.set_global(tokens);
         self.save_prefs_now();
         cx.notify();
@@ -1188,6 +1203,9 @@ impl AppState {
                 custom_accent: self.custom_accent.clone(),
                 font_choice: self.font_choice,
                 base_font_size: self.base_font_size,
+                title_font: self.title_font,
+                card_surface: self.card_surface,
+                section_header: self.section_header,
                 view_mode: self.view_mode,
                 group_by: self.group_by,
                 sort_levels: self.sort_levels.clone(),
@@ -7560,6 +7578,71 @@ mod tests {
         assert!(!ShortcutRegistry::from_overrides(&prefs.shortcut_overrides).any_customised());
         // Files saved before the paper-article URL setting existed load with it off, as in Zotero.
         assert!(!prefs.cite_paper_article_urls);
+        // Files saved before appearance customization fields existed load with defaults.
+        assert_eq!(prefs.title_font, TitleFontChoice::Manrope);
+        assert_eq!(prefs.card_surface, CardSurfaceStyle::Quiet);
+        assert_eq!(prefs.section_header, SectionHeaderStyle::Neutral);
+    }
+
+    #[test]
+    fn appearance_customization_prefs_round_trip_and_deserialize_backward_compat() {
+        let legacy = json!({
+            "theme_mode": "light",
+            "color_scheme": "paper",
+            "custom_accent": "#2f6fdc",
+            "font_choice": "inter",
+            "base_font_size": 13.0,
+            "view_mode": "cards",
+            "group_by": "year",
+            "sort_levels": [{ "key": "year", "dir": "desc" }],
+            "qmode": "titleCreatorYear",
+            "left_open": true,
+            "right_open": true,
+            "sidebar_width": 244.0,
+            "itempane_width": 390.0,
+            "cite_engine": "citeproc-rs",
+            "cite_style": "apa",
+            "card_density": "comfortable",
+            "show_unread_dots": true
+        });
+        let parsed: PersistedPrefs = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.title_font, TitleFontChoice::Manrope);
+        assert_eq!(parsed.card_surface, CardSurfaceStyle::Quiet);
+        assert_eq!(parsed.section_header, SectionHeaderStyle::Neutral);
+
+        for (title_font, title_name) in [
+            (TitleFontChoice::Manrope, "manrope"),
+            (TitleFontChoice::MatchUi, "match_ui"),
+            (TitleFontChoice::SourceSerif4, "source_serif4"),
+            (TitleFontChoice::Inter, "inter"),
+            (TitleFontChoice::Plex, "plex"),
+        ] {
+            for (card_surface, card_name) in [
+                (CardSurfaceStyle::Quiet, "quiet"),
+                (CardSurfaceStyle::Outlined, "outlined"),
+                (CardSurfaceStyle::Elevated, "elevated"),
+            ] {
+                for (section_header, header_name) in [
+                    (SectionHeaderStyle::Neutral, "neutral"),
+                    (SectionHeaderStyle::Tinted, "tinted"),
+                ] {
+                    let prefs = PersistedPrefs {
+                        title_font,
+                        card_surface,
+                        section_header,
+                        ..PersistedPrefs::default()
+                    };
+                    let val = serde_json::to_value(&prefs).unwrap();
+                    assert_eq!(val["title_font"], title_name);
+                    assert_eq!(val["card_surface"], card_name);
+                    assert_eq!(val["section_header"], header_name);
+                    let back: PersistedPrefs = serde_json::from_value(val).unwrap();
+                    assert_eq!(back.title_font, title_font);
+                    assert_eq!(back.card_surface, card_surface);
+                    assert_eq!(back.section_header, section_header);
+                }
+            }
+        }
     }
 
     #[test]

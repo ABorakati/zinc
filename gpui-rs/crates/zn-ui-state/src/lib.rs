@@ -94,6 +94,9 @@ pub use item_sections::{
 pub use backend::menus_extra::{ExtraAction, ExtraState, GlobalKey, LocateFetchHook, MenuNav, UrlOpenHook};
 pub use shortcuts::{COMMANDS, Chord, CommandDef, ShortcutError, ShortcutRegistry};
 pub use types::*;
+pub use zn_ui_theme::tokens::{
+    CardSurfaceStyle, SectionHeaderStyle, ThemeAppearance, TitleFontChoice,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use zn_wasm_runtime::PluginInstallPlan;
 
