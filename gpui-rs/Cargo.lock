@@ -11803,6 +11803,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "js-sys",
  "keyring",
  "log",
  "objc2 0.6.5",
@@ -11812,6 +11813,7 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
+ "wasm-bindgen",
  "zn-gpui-workspace-hack",
  "zn-speech",
 ]

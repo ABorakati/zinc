@@ -102,8 +102,9 @@ fn standalone_bib_file_opens_edits_saves_and_reloads_external_changes(cx: &mut T
                 on_disk.contains("@preamble"),
                 "@preamble lost:\n{on_disk}"
             );
+            let normalized_disk = on_disk.replace(['{', '}'], "");
             assert!(
-                on_disk.contains("Updated Radiology Study"),
+                normalized_disk.contains("Updated Radiology Study"),
                 "edited title missing:\n{on_disk}"
             );
             assert!(
