@@ -594,6 +594,7 @@ fn spawn_edge_sidebar_after_handoff(db_path: &str) {
 struct EdgeSidebarWindows {
     handle: Option<gpui::WindowHandle<zn_ui_chrome::EdgeCiteHandleView>>,
     sidebar: Option<gpui::WindowHandle<zn_ui_chrome::EdgeCiteSidebarView>>,
+    last_sidebar_width: Option<f32>,
     closing: bool,
 }
 
@@ -605,6 +606,7 @@ fn close_standalone_edge_windows(
     let (handle, sidebar) = {
         let mut w = windows.borrow_mut();
         w.closing = true;
+        w.last_sidebar_width = None;
         (w.handle.take(), w.sidebar.take())
     };
     if let Some(h) = handle {
@@ -654,11 +656,12 @@ fn sync_standalone_edge_windows(
     if windows.borrow().closing {
         return true;
     }
-    let (edge_enabled, sidebar_open) = {
+    let (edge_enabled, sidebar_open, sidebar_width) = {
         let st = state.read(cx);
         (
             st.universal_picker_edge_tab_enabled,
             st.edge_cite_sidebar_open,
+            st.edge_cite_sidebar_width,
         )
     };
     if !edge_enabled {
@@ -679,19 +682,37 @@ fn sync_standalone_edge_windows(
                         win.remove_window();
                     });
                 }
+                let mut last_width = windows.borrow().last_sidebar_width;
+                zn_gpui_app::sync_edge_cite_sidebar_window_width(
+                    &s,
+                    sidebar_width,
+                    &mut last_width,
+                    cx,
+                );
+                windows.borrow_mut().last_sidebar_width = last_width;
                 sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
                 return false;
             }
-            windows.borrow_mut().sidebar = None;
+            {
+                let mut w = windows.borrow_mut();
+                w.sidebar = None;
+                w.last_sidebar_width = None;
+            }
             state.update(cx, |st, cx| st.set_edge_cite_sidebar_open(false, cx));
             return false;
         }
 
+        // Open the resizable sidebar (honoring `edge_cite_sidebar_width` and
+        // `edge_cite_sidebar_focus_on_open`) BEFORE closing the handle window so the standalone
+        // `--edge-sidebar` process never drops to zero open windows during a Pinned Insert
+        // `true -> false -> true` focus handoff.
         match zn_gpui_app::open_edge_cite_sidebar_window(state.clone(), cx) {
             Ok(s) => {
                 let old_handle = {
                     let mut w = windows.borrow_mut();
                     w.sidebar = Some(s);
+                    w.last_sidebar_width =
+                        Some(zn_gpui_app::clamp_edge_cite_sidebar_width(sidebar_width));
                     w.handle.take()
                 };
                 attach_edge_window_appearance(&s, state, cx);
@@ -712,7 +733,12 @@ fn sync_standalone_edge_windows(
         let existing_handle = windows.borrow().handle;
         if let Some(h) = existing_handle {
             if h.update(cx, |_, _, _| ()).is_ok() {
-                if let Some(s) = windows.borrow_mut().sidebar.take() {
+                let old_sidebar = {
+                    let mut w = windows.borrow_mut();
+                    w.last_sidebar_width = None;
+                    w.sidebar.take()
+                };
+                if let Some(s) = old_sidebar {
                     let _ = s.update(cx, |_, win, cx| {
                         win.on_window_should_close(cx, |_, _| true);
                         win.remove_window();
@@ -724,11 +750,15 @@ fn sync_standalone_edge_windows(
             windows.borrow_mut().handle = None;
         }
 
+        // Open the focus-free edge handle BEFORE removing the sidebar so `--edge-sidebar` stays
+        // alive across the brief close window while a Pinned Insert hands focus back to the target
+        // writing app and pastes.
         match zn_gpui_app::open_edge_cite_handle_window(state.clone(), cx) {
             Ok(h) => {
                 let old_sidebar = {
                     let mut w = windows.borrow_mut();
                     w.handle = Some(h);
+                    w.last_sidebar_width = None;
                     w.sidebar.take()
                 };
                 attach_edge_window_appearance(&h, state, cx);
@@ -1859,7 +1889,7 @@ fn main() {
             }
 
             // Standalone Right-Edge Citation Tab mode (`--edge-sidebar`):
-            // Keeps the docked right-edge pull tab and 380 px slide-out citation sidebar running
+            // Keeps the docked right-edge pull tab and resizable slide-out citation sidebar running
             // cleanly alongside the headless `--serve` daemon without opening the main library
             // window. Exits automatically when the user hides the edge tab or launches the full
             // Zinc desktop app (which takes over owning the edge tab).

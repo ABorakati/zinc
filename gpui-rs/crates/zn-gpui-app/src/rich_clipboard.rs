@@ -8,7 +8,9 @@
 //! - **Windows**: Pure Win32 `OpenClipboard` + `CF_UNICODETEXT` + `CF_HTML` (`build_cf_html`).
 //! - **macOS**: Native `NSPasteboard` (`public.utf8-plain-text` + `public.html`).
 //! - **Linux Wayland**: `wl-copy` with proper child reaping and plain-text primary-selection
-//!   fallback, checked before `DISPLAY` so Wayland sessions with XWayland use Wayland natively.
+//!   fallback, checked before `DISPLAY` so Wayland sessions with XWayland use Wayland natively,
+//!   plus native XDG Desktop Portal `RemoteDesktop` (`zbus`) synthetic paste when `wtype` is not
+//!   installed (works on COSMIC, GNOME, and KDE without extra binaries).
 //! - **Linux X11**: Native `x11rb` multi-target selection owner serving `UTF8_STRING`,
 //!   `text/plain;charset=utf-8`, and `text/html` simultaneously.
 //! - **wasm32 / headless**: No-op (`false`), leaving GPUI's built-in plain-text clipboard active.
@@ -48,6 +50,43 @@ pub fn wayland_clipboard_mime(html: &str) -> &'static str {
     } else {
         "text/plain;charset=utf-8"
     }
+}
+
+/// Linux evdev keycode for Left Control (`KEY_LEFTCTRL`).
+pub const WAYLAND_EVDEV_KEY_LEFTCTRL: i32 = 29;
+/// Linux evdev keycode for `V` (`KEY_V`).
+pub const WAYLAND_EVDEV_KEY_V: i32 = 47;
+/// XDG `RemoteDesktop` portal key-pressed state.
+pub const WAYLAND_EVDEV_KEY_PRESSED: u32 = 1;
+/// XDG `RemoteDesktop` portal key-released state.
+pub const WAYLAND_EVDEV_KEY_RELEASED: u32 = 0;
+
+/// Ordered Linux evdev `(keycode, state)` sequence for synthetic `Ctrl+V` paste via the XDG
+/// `RemoteDesktop` portal (`NotifyKeyboardKeycode`).
+pub const fn wayland_paste_evdev_sequence() -> [(i32, u32); 4] {
+    [
+        (WAYLAND_EVDEV_KEY_LEFTCTRL, WAYLAND_EVDEV_KEY_PRESSED),
+        (WAYLAND_EVDEV_KEY_V, WAYLAND_EVDEV_KEY_PRESSED),
+        (WAYLAND_EVDEV_KEY_V, WAYLAND_EVDEV_KEY_RELEASED),
+        (WAYLAND_EVDEV_KEY_LEFTCTRL, WAYLAND_EVDEV_KEY_RELEASED),
+    ]
+}
+
+/// Resolve the persisted Wayland XDG `RemoteDesktop` portal restore-token file path alongside
+/// `prefs.json` (`<prefs_dir>/remote-desktop-token`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn remote_desktop_token_path() -> Option<std::path::PathBuf> {
+    remote_desktop_token_path_from_prefs(zn_ui_state::backend::prefs_path().as_deref())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn remote_desktop_token_path_from_prefs(
+    prefs_file: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    prefs_file
+        .and_then(|p| p.parent())
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join("remote-desktop-token"))
 }
 
 /// Extract the HTML fragment (or full HTML body) from a Windows `CF_HTML` clipboard payload.
@@ -462,7 +501,9 @@ mod macos {
 
 #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
 mod linux {
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use x11rb::connection::Connection;
@@ -473,10 +514,27 @@ mod linux {
     };
     use x11rb::rust_connection::RustConnection;
     use x11rb::wrapper::ConnectionExt as _;
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
-    use super::{LinuxClipboardBackend, select_linux_clipboard_backend, wayland_clipboard_mime};
+    use super::{
+        LinuxClipboardBackend, select_linux_clipboard_backend, wayland_clipboard_mime,
+        wayland_paste_evdev_sequence,
+    };
 
     static OWNER_GEN: AtomicU64 = AtomicU64::new(0);
+    static PORTAL_SEQ: AtomicU64 = AtomicU64::new(1);
+    static REMOTE_DESKTOP_SESSION: OnceLock<Mutex<Option<WaylandRemoteDesktopSession>>> =
+        OnceLock::new();
+
+    struct WaylandRemoteDesktopSession {
+        conn: zbus::blocking::Connection,
+        session_path: OwnedObjectPath,
+    }
+
+    enum PortalError {
+        Denied(u32),
+        Other(String),
+    }
 
     fn run_cmd_ok(program: &str, args: &[&str]) -> bool {
         std::process::Command::new(program)
@@ -488,6 +546,300 @@ mod linux {
             .is_ok_and(|s| s.success())
     }
 
+    fn close_portal_session(conn: &zbus::blocking::Connection, session_path: &OwnedObjectPath) {
+        if let Ok(session_proxy) = zbus::blocking::Proxy::new(
+            conn,
+            "org.freedesktop.portal.Desktop",
+            session_path.as_str(),
+            "org.freedesktop.portal.Session",
+        ) {
+            let _ = session_proxy.call::<_, _, ()>("Close", &());
+        }
+    }
+
+    fn load_remote_desktop_restore_token() -> Option<String> {
+        let path = super::remote_desktop_token_path()?;
+        let raw = std::fs::read_to_string(path).ok()?;
+        let token = raw.trim();
+        if token.is_empty() {
+            None
+        } else {
+            Some(token.to_owned())
+        }
+    }
+
+    fn save_remote_desktop_restore_token(token: &str) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(path) = super::remote_desktop_token_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            log::debug!("zinc rich-clipboard: failed to create restore token dir: {err}");
+            return;
+        }
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                    log::debug!(
+                        "zinc rich-clipboard: failed to tighten restore token permissions: {err}"
+                    );
+                }
+                if let Err(err) = file.write_all(trimmed.as_bytes()) {
+                    log::debug!("zinc rich-clipboard: failed to write restore token: {err}");
+                }
+            }
+            Err(err) => {
+                log::debug!("zinc rich-clipboard: failed to open restore token file: {err}");
+            }
+        }
+    }
+
+    fn wait_for_portal_response(
+        mut iter: zbus::blocking::proxy::SignalIterator<'_>,
+    ) -> Result<HashMap<String, OwnedValue>, PortalError> {
+        let Some(msg) = iter.next() else {
+            return Err(PortalError::Other(
+                "Wayland RemoteDesktop portal closed before responding".to_owned(),
+            ));
+        };
+        let (response_code, results) = msg
+            .body()
+            .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+            .map_err(|e| {
+                PortalError::Other(format!("Invalid portal Request::Response payload: {e}"))
+            })?;
+        match response_code {
+            0 => Ok(results),
+            other => Err(PortalError::Denied(other)),
+        }
+    }
+
+    fn call_portal_request<F>(
+        conn: &zbus::blocking::Connection,
+        unique_name: &str,
+        handle_token: &str,
+        invoke: F,
+    ) -> Result<HashMap<String, OwnedValue>, PortalError>
+    where
+        F: FnOnce() -> zbus::Result<OwnedObjectPath>,
+    {
+        let expected_req =
+            format!("/org/freedesktop/portal/desktop/request/{unique_name}/{handle_token}");
+        let req_proxy = zbus::blocking::Proxy::new(
+            conn,
+            "org.freedesktop.portal.Desktop",
+            expected_req.as_str(),
+            "org.freedesktop.portal.Request",
+        )
+        .map_err(|e| PortalError::Other(e.to_string()))?;
+        let resp_iter = req_proxy
+            .receive_signal("Response")
+            .map_err(|e| PortalError::Other(e.to_string()))?;
+
+        let req_path = invoke().map_err(|e| PortalError::Other(e.to_string()))?;
+
+        if req_path.as_str() == expected_req {
+            wait_for_portal_response(resp_iter)
+        } else {
+            drop(resp_iter);
+            let alt_proxy = zbus::blocking::Proxy::new(
+                conn,
+                "org.freedesktop.portal.Desktop",
+                req_path.as_str(),
+                "org.freedesktop.portal.Request",
+            )
+            .map_err(|e| PortalError::Other(e.to_string()))?;
+            let alt_iter = alt_proxy
+                .receive_signal("Response")
+                .map_err(|e| PortalError::Other(e.to_string()))?;
+            wait_for_portal_response(alt_iter)
+        }
+    }
+
+    fn extract_result_string(
+        results: &mut HashMap<String, OwnedValue>,
+        key: &str,
+    ) -> Option<String> {
+        let val = results.remove(key)?;
+        if let Ok(cloned) = val.try_clone()
+            && let Ok(s) = String::try_from(cloned)
+            && !s.is_empty()
+        {
+            return Some(s);
+        }
+        if let Ok(p) = OwnedObjectPath::try_from(val) {
+            let s = p.as_str();
+            if !s.is_empty() {
+                return Some(s.to_owned());
+            }
+        }
+        None
+    }
+
+    fn create_wayland_remote_desktop_session() -> Result<WaylandRemoteDesktopSession, PortalError> {
+        let conn =
+            zbus::blocking::Connection::session().map_err(|e| PortalError::Other(e.to_string()))?;
+        let proxy = zbus::blocking::Proxy::new(
+            &conn,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.RemoteDesktop",
+        )
+        .map_err(|e| PortalError::Other(e.to_string()))?;
+
+        let version: u32 = proxy
+            .get_property("version")
+            .map_err(|e| PortalError::Other(e.to_string()))?;
+
+        let unique_name = conn
+            .unique_name()
+            .ok_or_else(|| PortalError::Other("no D-Bus unique name".to_owned()))?
+            .as_str()
+            .trim_start_matches(':')
+            .replace('.', "_");
+        let seq = PORTAL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = format!("zinc_rd_{}_{}", std::process::id(), seq);
+        let session_token = format!("{base}_sess");
+
+        let create_token = format!("{base}_create");
+        let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        create_opts.insert("handle_token", Value::from(create_token.as_str()));
+        create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
+        let mut create_results = call_portal_request(&conn, &unique_name, &create_token, || {
+            proxy.call("CreateSession", &(create_opts,))
+        })?;
+
+        let fallback_session_path =
+            format!("/org/freedesktop/portal/desktop/session/{unique_name}/{session_token}");
+        let session_path_str = extract_result_string(&mut create_results, "session_handle")
+            .unwrap_or(fallback_session_path);
+        let session_path = OwnedObjectPath::try_from(session_path_str)
+            .map_err(|e| PortalError::Other(e.to_string()))?;
+
+        let select_token = format!("{base}_select");
+        let saved_restore_token = if version >= 2 {
+            load_remote_desktop_restore_token()
+        } else {
+            None
+        };
+        let mut select_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        select_opts.insert("handle_token", Value::from(select_token.as_str()));
+        select_opts.insert("types", Value::U32(1));
+        if version >= 2 {
+            select_opts.insert("persist_mode", Value::U32(2));
+            if let Some(ref token) = saved_restore_token {
+                select_opts.insert("restore_token", Value::from(token.as_str()));
+            }
+        }
+        if let Err(err) = call_portal_request(&conn, &unique_name, &select_token, || {
+            let session_obj = ObjectPath::from(&session_path);
+            proxy.call("SelectDevices", &(session_obj, select_opts))
+        }) {
+            close_portal_session(&conn, &session_path);
+            return Err(err);
+        }
+
+        let start_token = format!("{base}_start");
+        let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        start_opts.insert("handle_token", Value::from(start_token.as_str()));
+        let mut start_results = match call_portal_request(&conn, &unique_name, &start_token, || {
+            let session_obj = ObjectPath::from(&session_path);
+            proxy.call("Start", &(session_obj, "", start_opts))
+        }) {
+            Ok(results) => results,
+            Err(err) => {
+                close_portal_session(&conn, &session_path);
+                return Err(err);
+            }
+        };
+
+        if let Some(new_token) = extract_result_string(&mut start_results, "restore_token") {
+            save_remote_desktop_restore_token(&new_token);
+        }
+
+        Ok(WaylandRemoteDesktopSession { conn, session_path })
+    }
+
+    fn send_ctrl_v_on_session(session: &WaylandRemoteDesktopSession) -> Result<(), String> {
+        let proxy = zbus::blocking::Proxy::new(
+            &session.conn,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.RemoteDesktop",
+        )
+        .map_err(|e| e.to_string())?;
+
+        for (keycode, state) in wayland_paste_evdev_sequence() {
+            let session_obj = ObjectPath::from(&session.session_path);
+            let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
+            proxy
+                .call::<_, _, ()>(
+                    "NotifyKeyboardKeycode",
+                    &(session_obj, empty_opts, keycode, state),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn paste_via_wayland_remote_desktop() -> bool {
+        let cache = REMOTE_DESKTOP_SESSION.get_or_init(|| Mutex::new(None));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+
+        if let Some(session) = guard.as_ref() {
+            match send_ctrl_v_on_session(session) {
+                Ok(()) => return true,
+                Err(err) => {
+                    log::debug!(
+                        "zinc rich-clipboard: cached Wayland RemoteDesktop session failed ({err}); recreating once"
+                    );
+                    if let Some(stale) = guard.take() {
+                        close_portal_session(&stale.conn, &stale.session_path);
+                    }
+                }
+            }
+        }
+
+        match create_wayland_remote_desktop_session() {
+            Ok(session) => match send_ctrl_v_on_session(&session) {
+                Ok(()) => {
+                    *guard = Some(session);
+                    true
+                }
+                Err(err) => {
+                    log::debug!(
+                        "zinc rich-clipboard: Wayland RemoteDesktop NotifyKeyboardKeycode failed: {err}"
+                    );
+                    close_portal_session(&session.conn, &session.session_path);
+                    false
+                }
+            },
+            Err(PortalError::Denied(code)) => {
+                log::debug!(
+                    "zinc rich-clipboard: Wayland RemoteDesktop portal denied or cancelled (code {code})"
+                );
+                false
+            }
+            Err(PortalError::Other(err)) => {
+                log::debug!("zinc rich-clipboard: Wayland RemoteDesktop portal unavailable: {err}");
+                false
+            }
+        }
+    }
+
     pub(super) fn paste() -> bool {
         if std::env::var_os("ZN_AUTOMATION").is_some() || cfg!(test) {
             return false;
@@ -496,6 +848,9 @@ mod linux {
         let x11_display = std::env::var_os("DISPLAY");
         if wayland_display.as_deref().is_some_and(|v| !v.is_empty()) {
             if run_cmd_ok("wtype", &["-M", "ctrl", "-k", "v", "-m", "ctrl"]) {
+                return true;
+            }
+            if paste_via_wayland_remote_desktop() {
                 return true;
             }
             if run_cmd_ok("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"]) {
@@ -892,6 +1247,45 @@ mod tests {
     #[test]
     fn paste_into_previous_window_is_noop_in_tests() {
         assert!(!super::paste_into_previous_window());
+    }
+
+    #[test]
+    fn wayland_paste_evdev_sequence_presses_and_releases_ctrl_v() {
+        assert_eq!(
+            super::wayland_paste_evdev_sequence(),
+            [(29, 1), (47, 1), (47, 0), (29, 0)]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn remote_desktop_token_path_sits_next_to_prefs_json() {
+        use std::path::{Path, PathBuf};
+
+        assert_eq!(
+            super::remote_desktop_token_path_from_prefs(Some(Path::new(
+                "/home/user/.config/zinc/prefs.json"
+            ))),
+            Some(PathBuf::from(
+                "/home/user/.config/zinc/remote-desktop-token"
+            ))
+        );
+        assert_eq!(super::remote_desktop_token_path_from_prefs(None), None);
+        assert_eq!(
+            super::remote_desktop_token_path_from_prefs(Some(Path::new("prefs.json"))),
+            None
+        );
+
+        let prefs = zn_ui_state::backend::prefs_path();
+        let token = super::remote_desktop_token_path();
+        assert_eq!(
+            token,
+            prefs
+                .as_deref()
+                .and_then(|p| p.parent())
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.join("remote-desktop-token"))
+        );
     }
 
     #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]

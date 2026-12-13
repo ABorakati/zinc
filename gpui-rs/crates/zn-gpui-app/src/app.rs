@@ -12,8 +12,8 @@ use gpui::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_chrome::{
-    EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EDGE_CITE_SIDEBAR_W, EdgeCiteHandleView,
-    EdgeCiteSidebarView, IntegrationDialogView, integration_dialog_window_spec,
+    EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EdgeCiteHandleView, EdgeCiteSidebarView,
+    IntegrationDialogView, integration_dialog_window_spec,
 };
 use zn_ui_chrome::{OverlayHostView, SidebarView, TopBarView};
 use zn_ui_itempane::ItemPaneView;
@@ -286,6 +286,9 @@ pub struct ZincApp {
     /// Docked right-edge citation sidebar window (`EdgeCiteSidebarView`).
     #[cfg(not(target_arch = "wasm32"))]
     edge_cite_sidebar_window: Option<gpui::WindowHandle<EdgeCiteSidebarView>>,
+    /// Last synced width (logical px) for the docked right-edge citation sidebar window.
+    #[cfg(not(target_arch = "wasm32"))]
+    edge_cite_sidebar_last_width: Option<f32>,
     /// Active cross-platform global hotkey controller for Universal Quick Cite Anywhere.
     #[cfg(not(target_arch = "wasm32"))]
     global_hotkey: Option<crate::global_hotkey::GlobalHotkeyHandle>,
@@ -313,6 +316,21 @@ const EDGE_CITE_HANDLE_TITLE: &str = "Zinc: Quick Cite Handle";
 const EDGE_CITE_SIDEBAR_TITLE: &str = "Zinc: Quick Cite Sidebar";
 #[cfg(not(target_arch = "wasm32"))]
 const EDGE_CITE_SIDEBAR_MARGIN_Y: f32 = 48.0;
+#[cfg(not(target_arch = "wasm32"))]
+pub const EDGE_CITE_SIDEBAR_MIN_W: f32 = 320.0;
+#[cfg(not(target_arch = "wasm32"))]
+pub const EDGE_CITE_SIDEBAR_MAX_W: f32 = 720.0;
+#[cfg(not(target_arch = "wasm32"))]
+pub const EDGE_CITE_SIDEBAR_DEFAULT_W: f32 = 380.0;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn clamp_edge_cite_sidebar_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W)
+    } else {
+        EDGE_CITE_SIDEBAR_DEFAULT_W
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn primary_display_work_area(cx: &App) -> (gpui::Bounds<gpui::Pixels>, Option<gpui::DisplayId>) {
@@ -349,20 +367,48 @@ fn edge_cite_handle_bounds(work: gpui::Bounds<gpui::Pixels>) -> gpui::Bounds<gpu
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn edge_cite_sidebar_bounds(work: gpui::Bounds<gpui::Pixels>) -> gpui::Bounds<gpui::Pixels> {
+fn edge_cite_sidebar_bounds(
+    work: gpui::Bounds<gpui::Pixels>,
+    width: f32,
+) -> gpui::Bounds<gpui::Pixels> {
     let work_x = f32::from(work.origin.x);
     let work_y = f32::from(work.origin.y);
     let work_w = f32::from(work.size.width);
     let work_h = f32::from(work.size.height);
+    let clamped_w = clamp_edge_cite_sidebar_width(width);
     let height = (work_h - EDGE_CITE_SIDEBAR_MARGIN_Y * 2.0)
         .max(420.0)
         .min(work_h.max(420.0));
-    let x = work_x + (work_w - EDGE_CITE_SIDEBAR_W).max(0.0);
+    let x = work_x + (work_w - clamped_w).max(0.0);
     let y = work_y + ((work_h - height) * 0.5).max(0.0);
     gpui::Bounds::new(
         gpui::point(px(x), px(y)),
-        gpui::size(px(EDGE_CITE_SIDEBAR_W), px(height)),
+        gpui::size(px(clamped_w), px(height)),
     )
+}
+
+/// Resize an already-open `EdgeCiteSidebarView` window when `AppState::edge_cite_sidebar_width`
+/// changes (for example via an in-UI resize handle on Wayland LayerShell or width controls).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sync_edge_cite_sidebar_window_width(
+    handle: &gpui::WindowHandle<EdgeCiteSidebarView>,
+    desired_width: f32,
+    last_synced_width: &mut Option<f32>,
+    cx: &mut App,
+) {
+    let clamped = clamp_edge_cite_sidebar_width(desired_width);
+    if last_synced_width.is_some_and(|prev| (prev - clamped).abs() < 1.0) {
+        return;
+    }
+    *last_synced_width = Some(clamped);
+    let _ = handle.update(cx, |_view, window, _cx| {
+        let cur = window.viewport_size();
+        let cur_w: f32 = cur.width.into();
+        let cur_h: f32 = cur.height.into();
+        if cur_h >= 100.0 && (cur_w - clamped).abs() >= 1.0 {
+            window.resize(gpui::size(px(clamped), cur.height));
+        }
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -567,8 +613,15 @@ pub fn open_edge_cite_sidebar_window(
     state: Entity<AppState>,
     cx: &mut App,
 ) -> anyhow::Result<gpui::WindowHandle<EdgeCiteSidebarView>> {
+    let (sidebar_w, focus_on_open) = {
+        let st = state.read(cx);
+        (
+            st.edge_cite_sidebar_width,
+            st.edge_cite_sidebar_focus_on_open,
+        )
+    };
     let (work, display_id) = primary_display_work_area(cx);
-    let bounds = gpui::WindowBounds::Windowed(edge_cite_sidebar_bounds(work));
+    let bounds = gpui::WindowBounds::Windowed(edge_cite_sidebar_bounds(work, sidebar_w));
     let make_options = |window_kind: gpui::WindowKind| {
         #[cfg(target_os = "windows")]
         let titlebar = Some(gpui::TitlebarOptions {
@@ -583,14 +636,14 @@ pub fn open_edge_cite_sidebar_window(
             display_id,
             titlebar,
             app_id: Some("org.zinc.app".to_owned()),
-            window_min_size: Some(gpui::size(px(EDGE_CITE_SIDEBAR_W), px(360.))),
+            window_min_size: Some(gpui::size(px(EDGE_CITE_SIDEBAR_MIN_W), px(360.))),
             window_decorations: Some(gpui::WindowDecorations::Client),
             window_background: gpui::WindowBackgroundAppearance::Transparent,
             kind: window_kind,
             is_movable: false,
-            is_resizable: false,
+            is_resizable: true,
             is_minimizable: false,
-            focus: true,
+            focus: focus_on_open,
             show: true,
             ..Default::default()
         }
@@ -629,10 +682,27 @@ pub fn open_edge_cite_sidebar_window(
     let handle = open_with_kind(gpui::WindowKind::PopUp, cx)?;
 
     let state_close = state.clone();
+    let state_bounds = state.clone();
     let _ = handle.update(cx, |view, window, cx| {
-        let fh = view.input_focus_handle(cx);
-        window.focus(&fh, cx);
-        window.activate_window();
+        if focus_on_open {
+            let fh = view.input_focus_handle(cx);
+            window.focus(&fh, cx);
+            window.activate_window();
+        }
+        cx.observe_window_bounds(window, move |_, window, cx| {
+            hot_call(|| {
+                let w: f32 = window.viewport_size().width.into();
+                if w.is_finite() && w >= 100.0 {
+                    let clamped = clamp_edge_cite_sidebar_width(w);
+                    state_bounds.update(cx, |st, _| {
+                        if (st.edge_cite_sidebar_width - clamped).abs() >= 1.0 {
+                            st.edge_cite_sidebar_width = clamped;
+                        }
+                    });
+                }
+            });
+        })
+        .detach();
         window.on_window_should_close(cx, move |_window, cx| {
             hot_call(|| {
                 state_close.update(cx, |st, cx| st.set_edge_cite_sidebar_open(false, cx));
@@ -640,6 +710,11 @@ pub fn open_edge_cite_sidebar_window(
             })
         });
     });
+    if !focus_on_open {
+        state.update(cx, |st, _| {
+            st.edge_cite_sidebar_focus_on_open = true;
+        });
+    }
     crate::win_native::set_window_topmost_by_title(EDGE_CITE_SIDEBAR_TITLE, true);
     Ok(handle)
 }
@@ -771,6 +846,8 @@ impl ZincApp {
             edge_cite_handle_window: None,
             #[cfg(not(target_arch = "wasm32"))]
             edge_cite_sidebar_window: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            edge_cite_sidebar_last_width: None,
             #[cfg(not(target_arch = "wasm32"))]
             global_hotkey: None,
         };
@@ -3282,6 +3359,7 @@ impl ZincApp {
                 win.remove_window();
             });
         }
+        self.edge_cite_sidebar_last_width = None;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3292,12 +3370,13 @@ impl ZincApp {
                 || std::env::var_os("ZN_AUTOMATION").is_some()
                 || std::env::var_os("ZN_TEST_MODE").is_some()
         });
-        let (is_demo, edge_enabled, sidebar_open) = {
+        let (is_demo, edge_enabled, sidebar_open, sidebar_width) = {
             let st = self.state.read(cx);
             (
                 st.is_demo,
                 st.universal_picker_edge_tab_enabled,
                 st.edge_cite_sidebar_open,
+                st.edge_cite_sidebar_width,
             )
         };
         if is_demo || is_automation_or_test || !edge_enabled {
@@ -3314,9 +3393,16 @@ impl ZincApp {
             }
             if let Some(handle) = self.edge_cite_sidebar_window {
                 if handle.update(cx, |_, _, _| ()).is_ok() {
+                    sync_edge_cite_sidebar_window_width(
+                        &handle,
+                        sidebar_width,
+                        &mut self.edge_cite_sidebar_last_width,
+                        cx,
+                    );
                     return;
                 }
                 self.edge_cite_sidebar_window = None;
+                self.edge_cite_sidebar_last_width = None;
                 self.state
                     .update(cx, |st, cx| st.set_edge_cite_sidebar_open(false, cx));
                 return;
@@ -3324,6 +3410,8 @@ impl ZincApp {
             match open_edge_cite_sidebar_window(self.state.clone(), cx) {
                 Ok(handle) => {
                     self.edge_cite_sidebar_window = Some(handle);
+                    self.edge_cite_sidebar_last_width =
+                        Some(clamp_edge_cite_sidebar_width(sidebar_width));
                 }
                 Err(err) => {
                     log::warn!("zinc-gpui: failed to open docked edge citation sidebar: {err}");
@@ -3336,6 +3424,7 @@ impl ZincApp {
                     win.remove_window();
                 });
             }
+            self.edge_cite_sidebar_last_width = None;
             if let Some(handle) = self.edge_cite_handle_window {
                 if handle.update(cx, |_, _, _| ()).is_ok() {
                     return;
@@ -3961,5 +4050,29 @@ mod tests {
             next_pane_slot(&only_list, Some(PaneSlot::ItemList), false),
             Some(PaneSlot::ItemList)
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn edge_cite_sidebar_bounds_clamps_width_and_anchors_right() {
+        let work = gpui::Bounds::new(
+            gpui::point(px(100.), px(20.)),
+            gpui::size(px(1600.), px(900.)),
+        );
+
+        let narrow = edge_cite_sidebar_bounds(work, 200.0);
+        assert_eq!(f32::from(narrow.size.width), 320.0);
+        assert_eq!(f32::from(narrow.origin.x), 100.0 + (1600.0 - 320.0));
+
+        let custom = edge_cite_sidebar_bounds(work, 520.0);
+        assert_eq!(f32::from(custom.size.width), 520.0);
+        assert_eq!(f32::from(custom.origin.x), 100.0 + (1600.0 - 520.0));
+
+        let wide = edge_cite_sidebar_bounds(work, 999.0);
+        assert_eq!(f32::from(wide.size.width), 720.0);
+        assert_eq!(f32::from(wide.origin.x), 100.0 + (1600.0 - 720.0));
+
+        let non_finite = edge_cite_sidebar_bounds(work, f32::NAN);
+        assert_eq!(f32::from(non_finite.size.width), 380.0);
     }
 }
