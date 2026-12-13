@@ -101,7 +101,7 @@ fn tools_list_and_tools_call_run_against_the_library_that_was_passed_in() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 18);
+    assert_eq!(names.len(), 21);
     assert!(names.contains(&"list_collections"));
 
     let call = answer(
@@ -175,7 +175,7 @@ fn a_provider_that_changes_between_requests_changes_the_next_tools_list_and_call
         "params": { "name": "mcp-tools__count_tagged", "arguments": { "tag": "x" } }
     });
 
-    assert_eq!(tools_len(&opts), 19);
+    assert_eq!(tools_len(&opts), 22);
     let ok = answer(&db, &opts, call.clone());
     let body: Value =
         serde_json::from_str(ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -183,7 +183,7 @@ fn a_provider_that_changes_between_requests_changes_the_next_tools_list_and_call
 
     // the plugin is switched off: the very next list drops its tool and a call to it fails
     provider.sources.borrow_mut().clear();
-    assert_eq!(tools_len(&opts), 18);
+    assert_eq!(tools_len(&opts), 21);
     let gone = answer(&db, &opts, call);
     assert_eq!(gone["result"]["isError"], true);
 }

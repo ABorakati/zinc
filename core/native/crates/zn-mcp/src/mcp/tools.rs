@@ -131,6 +131,8 @@ pub struct BibliographyRequest {
 
 /// What every host that has no formatter answers (also the default for the optional methods).
 const CITE_NOT_CONFIGURED: &str = "bibliography formatting is not configured in this host";
+/// Default error for universal citation/document/refresh tools when no desktop/stdio runtime is attached.
+const CITE_RUNTIME_REQUIRED: &str = "citation tool requires Zinc desktop/stdio citation runtime";
 
 /// Most clusters one `format_document` call may carry.
 const MAX_DOCUMENT_CLUSTERS: usize = 2000;
@@ -215,8 +217,95 @@ pub struct DocumentFormatted {
     pub bibliography_entries: Option<Vec<DocumentBibliographyEntry>>,
 }
 
-/// Optional host hook for `format_bibliography` and `format_document` (backed by `citeproc-js` /
-/// `citeService` in JS, or `citeproc-rs` in the desktop app).
+/// One item inside a [`CiteClusterRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiteClusterItemInput {
+    /// Zotero item key or Better BibTeX citekey.
+    pub key_or_citekey: String,
+    pub locator: Option<String>,
+    pub label: Option<String>,
+    pub prefix: Option<String>,
+    pub suffix: Option<String>,
+    pub suppress_author: bool,
+    pub author_only: bool,
+}
+
+/// Request for `cite_cluster`: format one citation cluster for any destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiteClusterRequest {
+    pub items: Vec<CiteClusterItemInput>,
+    /// `"formatted" | "pandoc" | "latex" | "scannable" | "bibliography"`
+    pub format: String,
+    pub style: Option<String>,
+    pub locale: Option<String>,
+    pub latex_command: Option<String>,
+}
+
+/// Result of `cite_cluster`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiteClusterFormatted {
+    pub format: String,
+    pub style: String,
+    pub plain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zn_cite_href: Option<String>,
+}
+
+/// Request for `scan_document_citations`: scan and format citations in a file or inline text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanDocumentRequest {
+    pub input_path: Option<String>,
+    pub output_path: Option<String>,
+    pub content: Option<String>,
+    pub kind: Option<String>,
+    pub style: Option<String>,
+    pub locale: Option<String>,
+    pub include_bibliography: bool,
+    pub in_place: bool,
+    pub dry_run: bool,
+}
+
+/// Result of `scan_document_citations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanDocumentToolResult {
+    pub kind: String,
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_text: Option<String>,
+    pub total_clusters: usize,
+    pub matched_clusters: usize,
+    pub partial_clusters: usize,
+    pub unmatched_markers: Vec<String>,
+    pub bibliography_inserted: bool,
+}
+
+/// Request for `refresh_rich_citations`: refresh `#zn-cite:v1:` anchors and inline markers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshRichRequest {
+    pub plain: Option<String>,
+    pub html: Option<String>,
+    pub style: Option<String>,
+    pub locale: Option<String>,
+    pub include_bibliography: bool,
+}
+
+/// Result of `refresh_rich_citations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshRichFormatted {
+    pub plain: String,
+    pub html: String,
+    pub citations_found: usize,
+    pub unique_items: usize,
+    pub unresolved: Vec<String>,
+    pub bibliography_updated: bool,
+}
+
+/// Optional host hook for `format_bibliography`, `format_document`, `cite_cluster`,
+/// `scan_document_citations`, and `refresh_rich_citations`.
 pub trait BibliographyFormatter {
     fn format(&self, db: &dyn SqlBackend, req: &BibliographyRequest) -> CoreResult<String>;
 
@@ -228,6 +317,34 @@ pub trait BibliographyFormatter {
         _req: &DocumentRequest,
     ) -> CoreResult<DocumentFormatted> {
         Err(CoreError::http(501, CITE_NOT_CONFIGURED))
+    }
+
+    /// Format one citation cluster for any destination (`cite_cluster`).
+    fn cite_cluster(
+        &self,
+        _db: &dyn SqlBackend,
+        _req: &CiteClusterRequest,
+    ) -> CoreResult<CiteClusterFormatted> {
+        Err(CoreError::InvalidInput(CITE_RUNTIME_REQUIRED.into()))
+    }
+
+    /// Surgically scan and format citations in a document file or inline text (`scan_document_citations`).
+    fn scan_document(
+        &self,
+        _db: &dyn SqlBackend,
+        _req: &ScanDocumentRequest,
+    ) -> CoreResult<ScanDocumentToolResult> {
+        Err(CoreError::InvalidInput(CITE_RUNTIME_REQUIRED.into()))
+    }
+
+    /// Refresh `#zn-cite:v1:` anchors and inline citation markers in rich HTML or plain text
+    /// (`refresh_rich_citations`).
+    fn refresh_rich_citations(
+        &self,
+        _db: &dyn SqlBackend,
+        _req: &RefreshRichRequest,
+    ) -> CoreResult<RefreshRichFormatted> {
+        Err(CoreError::InvalidInput(CITE_RUNTIME_REQUIRED.into()))
     }
 }
 
@@ -276,7 +393,7 @@ fn write_hints(destructive: bool, idempotent: bool) -> ToolAnnotations {
     }
 }
 
-/// Names of all 18 built-in library tools.
+/// Names of all 21 built-in library tools.
 pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "list_libraries",
     "search_library",
@@ -296,9 +413,12 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "get_file_path",
     "format_bibliography",
     "format_document",
+    "cite_cluster",
+    "scan_document_citations",
+    "refresh_rich_citations",
 ];
 
-/// Return the 18 built-in MCP tool definitions with their exact JSON Schemas and annotations.
+/// Return the 21 built-in MCP tool definitions with their exact JSON Schemas and annotations.
 pub fn builtin_tool_defs() -> Vec<ToolDef> {
     let library_schema = json!({
         "type": "integer",
@@ -745,6 +865,101 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                 open_world_hint: true,
             },
         },
+        ToolDef {
+            name: "cite_cluster".into(),
+            title: Some("Cite cluster".into()),
+            description: concat!(
+                "Format one citation cluster for any destination: rich HTML with embedded #zn-cite:v1: ",
+                "live refresh anchors (for Word, LibreOffice, Google Docs, Notion, email), clean plain text, ",
+                "Pandoc ([@key]), LaTeX (\\cite{key}), Scannable ({Author, Year #key}), or bibliography entry."
+            ).into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_CLUSTER_ITEMS,
+                        "description": "Works in this citation cluster (accepts item keys or Better BibTeX citekeys)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": { "type": "string", "minLength": 1, "description": "Zotero item key or Better BibTeX citekey (aliases: id, citekey)" },
+                                "id": { "type": "string", "minLength": 1, "description": "Alias for key" },
+                                "citekey": { "type": "string", "minLength": 1, "description": "Alias for key" },
+                                "locator": { "type": "string", "description": "Position in the work, such as a page number ('12')" },
+                                "label": { "type": "string", "description": "What the locator counts: 'page' (default), 'chapter', 'section', ..." },
+                                "prefix": { "type": "string", "description": "Text before this item in the citation, such as 'see '" },
+                                "suffix": { "type": "string", "description": "Text after this item in the citation" },
+                                "suppress_author": { "type": "boolean", "description": "Leave the author out of the citation" },
+                                "author_only": { "type": "boolean", "description": "Print only the author" }
+                            }
+                        }
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["formatted", "pandoc", "latex", "scannable", "bibliography"],
+                        "description": "Output destination format (default formatted)"
+                    },
+                    "style": { "type": "string", "description": "CSL style id (default: Quick Copy style)" },
+                    "locale": { "type": "string", "description": "Optional CSL locale such as 'en-US' or 'en-GB'" },
+                    "latex_command": { "type": "string", "description": "LaTeX cite command for latex format (default \\cite)" }
+                },
+                "required": ["items"]
+            }),
+            output_schema: None,
+            annotations: read_only_hints(),
+        },
+        ToolDef {
+            name: "scan_document_citations".into(),
+            title: Some("Scan document citations".into()),
+            description: concat!(
+                "Surgically scan and format citations and bibliography in a local .docx, .odt, .rtf, .md, or .txt file ",
+                "(or inline Markdown/RTF text) using citeproc-rs, preserving Word/LibreOffice Track Changes, tables, ",
+                "figures, and comments while embedding re-scannable native <w:sdt> / ODT bookmarks."
+            ).into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "input_path": { "type": "string", "description": "Path to a local .docx, .odt, .rtf, .md, or .txt file" },
+                    "output_path": { "type": "string", "description": "Optional destination path (defaults to <stem> (cited).<ext>)" },
+                    "content": { "type": "string", "description": "Inline Markdown or RTF text when input_path is omitted" },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["docx", "odt", "rtf", "markdown"],
+                        "description": "Optional explicit document kind override"
+                    },
+                    "style": { "type": "string", "description": "CSL style id (default: Quick Copy style)" },
+                    "locale": { "type": "string", "description": "Optional CSL locale such as 'en-US' or 'en-GB'" },
+                    "include_bibliography": { "type": "boolean", "description": "Insert or update the bibliography (default true)" },
+                    "in_place": { "type": "boolean", "description": "Overwrite input_path atomically if no Word/LibreOffice lock file exists (default false)" },
+                    "dry_run": { "type": "boolean", "description": "Preview citation matches without writing any output file (default false)" }
+                }
+            }),
+            output_schema: None,
+            annotations: write_hints(false, true),
+        },
+        ToolDef {
+            name: "refresh_rich_citations".into(),
+            title: Some("Refresh rich citations".into()),
+            description: concat!(
+                "Refresh, renumber, disambiguate, or restyle #zn-cite:v1: anchors and inline citation markers ",
+                "([@key], {Author, Year}) in rich HTML or plain text (e.g. Google Docs, Word, Notion, Gmail) ",
+                "and update or append the bibliography."
+            ).into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "plain": { "type": "string", "description": "Plain text containing inline citation markers" },
+                    "html": { "type": "string", "description": "Rich HTML containing #zn-cite:v1: anchors or inline markers" },
+                    "style": { "type": "string", "description": "CSL style id (default: Quick Copy style)" },
+                    "locale": { "type": "string", "description": "Optional CSL locale such as 'en-US' or 'en-GB'" },
+                    "include_bibliography": { "type": "boolean", "description": "Update or append the bibliography (default true)" }
+                }
+            }),
+            output_schema: None,
+            annotations: read_only_hints(),
+        },
     ]
 }
 
@@ -806,7 +1021,7 @@ pub fn call_any_tool(
     ToolResult::fail(format!("Tool {name} not found"))
 }
 
-/// Call one of the 18 built-in library tools.
+/// Call one of the 21 built-in library tools.
 pub fn call_builtin_tool(
     db: &dyn SqlBackend,
     name: &str,
@@ -1260,6 +1475,58 @@ fn parse_document_clusters(obj: &Map<String, Value>) -> CoreResult<Vec<DocumentC
         out.push(cluster);
     }
     Ok(out)
+}
+
+fn parse_cite_cluster_item(idx: usize, v: &Value) -> CoreResult<CiteClusterItemInput> {
+    let path = format!("items[{idx}].");
+    let Value::Object(o) = v else {
+        return Err(CoreError::InvalidInput(format!(
+            "items[{idx}] must be an object"
+        )));
+    };
+    let at = |e| at_path(&path, e);
+    let mut key_or_citekey: Option<String> = None;
+    for alias in ["key", "id", "citekey"] {
+        if let Some(found) = opt_str(o, alias)
+            .map_err(&at)?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            key_or_citekey = Some(found.to_owned());
+            break;
+        }
+    }
+    let Some(key_or_citekey) = key_or_citekey else {
+        return Err(CoreError::InvalidInput(format!(
+            "items[{idx}].key must be a non-empty string"
+        )));
+    };
+    Ok(CiteClusterItemInput {
+        key_or_citekey,
+        locator: opt_nonempty_str(o, "locator").map_err(&at)?,
+        label: opt_nonempty_str(o, "label").map_err(&at)?,
+        prefix: opt_nonempty_str(o, "prefix").map_err(&at)?,
+        suffix: opt_nonempty_str(o, "suffix").map_err(&at)?,
+        suppress_author: opt_bool(o, "suppress_author")
+            .map_err(&at)?
+            .unwrap_or(false),
+        author_only: opt_bool(o, "author_only").map_err(&at)?.unwrap_or(false),
+    })
+}
+
+fn parse_cite_cluster_items(obj: &Map<String, Value>) -> CoreResult<Vec<CiteClusterItemInput>> {
+    let Some(Value::Array(raw)) = obj.get("items") else {
+        return Err(CoreError::InvalidInput("items must be an array".into()));
+    };
+    if raw.is_empty() || raw.len() > MAX_CLUSTER_ITEMS {
+        return Err(CoreError::InvalidInput(format!(
+            "items must have between 1 and {MAX_CLUSTER_ITEMS} items"
+        )));
+    }
+    raw.iter()
+        .enumerate()
+        .map(|(idx, v)| parse_cite_cluster_item(idx, v))
+        .collect()
 }
 
 // ---------------------------------------------------------------- tool dispatch
@@ -1743,6 +2010,102 @@ fn dispatch_builtin(
             )?;
             Ok(ToolResult::json_value(&serde_json::to_value(&formatted)?))
         }
+        "cite_cluster" => {
+            let items = parse_cite_cluster_items(obj)?;
+            let format = opt_enum(
+                obj,
+                "format",
+                &["formatted", "pandoc", "latex", "scannable", "bibliography"],
+            )?
+            .unwrap_or("formatted")
+            .to_owned();
+            let style = opt_nonempty_str(obj, "style")?;
+            let locale = opt_nonempty_str(obj, "locale")?;
+            let latex_command = opt_nonempty_str(obj, "latex_command")?;
+            let Some(cite) = opts.cite else {
+                return Ok(ToolResult::fail(CITE_RUNTIME_REQUIRED));
+            };
+            let formatted = cite.cite_cluster(
+                db,
+                &CiteClusterRequest {
+                    items,
+                    format,
+                    style,
+                    locale,
+                    latex_command,
+                },
+            )?;
+            Ok(ToolResult::json_value(&serde_json::to_value(&formatted)?))
+        }
+        "scan_document_citations" => {
+            let input_path = opt_nonempty_str(obj, "input_path")?;
+            let output_path = opt_nonempty_str(obj, "output_path")?;
+            let content = opt_str(obj, "content")?.map(str::to_owned);
+            let kind =
+                opt_enum(obj, "kind", &["docx", "odt", "rtf", "markdown"])?.map(str::to_owned);
+            let style = opt_nonempty_str(obj, "style")?;
+            let locale = opt_nonempty_str(obj, "locale")?;
+            let include_bibliography = opt_bool(obj, "include_bibliography")?.unwrap_or(true);
+            let in_place = opt_bool(obj, "in_place")?.unwrap_or(false);
+            let dry_run = opt_bool(obj, "dry_run")?.unwrap_or(false);
+            let has_content = content.as_deref().is_some_and(|s| !s.trim().is_empty());
+            if input_path.is_none() && !has_content {
+                return Err(CoreError::InvalidInput(
+                    "either input_path or content must be provided".into(),
+                ));
+            }
+            if in_place && input_path.is_none() {
+                return Err(CoreError::InvalidInput(
+                    "in_place requires input_path".into(),
+                ));
+            }
+            let Some(cite) = opts.cite else {
+                return Ok(ToolResult::fail(CITE_RUNTIME_REQUIRED));
+            };
+            let scanned = cite.scan_document(
+                db,
+                &ScanDocumentRequest {
+                    input_path,
+                    output_path,
+                    content,
+                    kind,
+                    style,
+                    locale,
+                    include_bibliography,
+                    in_place,
+                    dry_run,
+                },
+            )?;
+            Ok(ToolResult::json_value(&serde_json::to_value(&scanned)?))
+        }
+        "refresh_rich_citations" => {
+            let plain = opt_str(obj, "plain")?.map(str::to_owned);
+            let html = opt_str(obj, "html")?.map(str::to_owned);
+            let style = opt_nonempty_str(obj, "style")?;
+            let locale = opt_nonempty_str(obj, "locale")?;
+            let include_bibliography = opt_bool(obj, "include_bibliography")?.unwrap_or(true);
+            let has_plain = plain.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let has_html = html.as_deref().is_some_and(|s| !s.trim().is_empty());
+            if !has_plain && !has_html {
+                return Err(CoreError::InvalidInput(
+                    "either plain or html must be provided".into(),
+                ));
+            }
+            let Some(cite) = opts.cite else {
+                return Ok(ToolResult::fail(CITE_RUNTIME_REQUIRED));
+            };
+            let refreshed = cite.refresh_rich_citations(
+                db,
+                &RefreshRichRequest {
+                    plain,
+                    html,
+                    style,
+                    locale,
+                    include_bibliography,
+                },
+            )?;
+            Ok(ToolResult::json_value(&serde_json::to_value(&refreshed)?))
+        }
         _ => Ok(ToolResult::fail(format!("Tool {name} not found"))),
     }
 }
@@ -1966,9 +2329,9 @@ mod tests {
     }
 
     #[test]
-    fn lists_all_18_tools_with_annotations() {
+    fn lists_all_21_tools_with_annotations() {
         let defs = builtin_tool_defs();
-        assert_eq!(defs.len(), 18);
+        assert_eq!(defs.len(), 21);
         let mut names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         let mut expected = BUILTIN_TOOL_NAMES.to_vec();
@@ -2490,5 +2853,313 @@ mod tests {
         assert!(def.annotations.open_world_hint);
         assert_eq!(def.input_schema["required"], json!(["clusters"]));
         assert!(BUILTIN_TOOL_NAMES.contains(&"format_document"));
+    }
+
+    #[derive(Default)]
+    struct FakeUniversalFormatter {
+        seen_cluster: std::cell::RefCell<Option<CiteClusterRequest>>,
+        seen_scan: std::cell::RefCell<Option<ScanDocumentRequest>>,
+        seen_refresh: std::cell::RefCell<Option<RefreshRichRequest>>,
+    }
+
+    impl BibliographyFormatter for FakeUniversalFormatter {
+        fn format(&self, _db: &dyn SqlBackend, _req: &BibliographyRequest) -> CoreResult<String> {
+            Ok(String::new())
+        }
+
+        fn cite_cluster(
+            &self,
+            _db: &dyn SqlBackend,
+            req: &CiteClusterRequest,
+        ) -> CoreResult<CiteClusterFormatted> {
+            *self.seen_cluster.borrow_mut() = Some(req.clone());
+            let joined = req
+                .items
+                .iter()
+                .map(|i| i.key_or_citekey.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            let is_formatted = req.format == "formatted";
+            Ok(CiteClusterFormatted {
+                format: req.format.clone(),
+                style: req.style.clone().unwrap_or_else(|| "apa".into()),
+                plain: format!("({joined})"),
+                html: is_formatted
+                    .then(|| format!("<a href=\"#zn-cite:v1:{joined}\">({joined})</a>")),
+                zn_cite_href: is_formatted.then(|| format!("#zn-cite:v1:{joined}")),
+            })
+        }
+
+        fn scan_document(
+            &self,
+            _db: &dyn SqlBackend,
+            req: &ScanDocumentRequest,
+        ) -> CoreResult<ScanDocumentToolResult> {
+            *self.seen_scan.borrow_mut() = Some(req.clone());
+            Ok(ScanDocumentToolResult {
+                kind: req.kind.clone().unwrap_or_else(|| "markdown".into()),
+                dry_run: req.dry_run,
+                output_path: req.output_path.clone(),
+                output_text: (!req.dry_run && req.input_path.is_none())
+                    .then(|| "formatted text".to_owned()),
+                total_clusters: 2,
+                matched_clusters: 2,
+                partial_clusters: 0,
+                unmatched_markers: vec![],
+                bibliography_inserted: req.include_bibliography && !req.dry_run,
+            })
+        }
+
+        fn refresh_rich_citations(
+            &self,
+            _db: &dyn SqlBackend,
+            req: &RefreshRichRequest,
+        ) -> CoreResult<RefreshRichFormatted> {
+            *self.seen_refresh.borrow_mut() = Some(req.clone());
+            Ok(RefreshRichFormatted {
+                plain: "refreshed plain".into(),
+                html: "<p>refreshed html</p>".into(),
+                citations_found: 2,
+                unique_items: 2,
+                unresolved: vec![],
+                bibliography_updated: req.include_bibliography,
+            })
+        }
+    }
+
+    fn call_with_cite(
+        cite: Option<&dyn BibliographyFormatter>,
+        name: &str,
+        args: Value,
+    ) -> Result<(String, bool), String> {
+        let db = RusqliteBackend::open_library(":memory:").map_err(|e| e.to_string())?;
+        let opts = McpOptions {
+            cite,
+            ..Default::default()
+        };
+        let r = call_builtin_tool(&db, name, &args, &opts);
+        Ok((r.content[0].text.clone(), r.is_error.unwrap_or(false)))
+    }
+
+    #[test]
+    fn universal_citation_tools_registered_with_expected_annotations() {
+        let defs = builtin_tool_defs();
+        let by: HashMap<&str, &ToolDef> = defs.iter().map(|d| (d.name.as_str(), d)).collect();
+
+        let cite = by["cite_cluster"];
+        assert!(cite.annotations.read_only_hint);
+        assert!(cite.annotations.idempotent_hint);
+        assert!(!cite.annotations.destructive_hint);
+        assert_eq!(cite.input_schema["required"], json!(["items"]));
+
+        let scan = by["scan_document_citations"];
+        assert!(!scan.annotations.destructive_hint);
+        assert!(scan.annotations.idempotent_hint);
+
+        let refresh = by["refresh_rich_citations"];
+        assert!(refresh.annotations.read_only_hint);
+        assert!(refresh.annotations.idempotent_hint);
+        assert!(!refresh.annotations.destructive_hint);
+
+        for name in [
+            "cite_cluster",
+            "scan_document_citations",
+            "refresh_rich_citations",
+        ] {
+            assert!(BUILTIN_TOOL_NAMES.contains(&name), "missing {name}");
+        }
+    }
+
+    #[test]
+    fn cite_cluster_dispatches_aliases_and_validates_inputs() -> Result<(), String> {
+        let fake = FakeUniversalFormatter::default();
+        let (text, err) = call_with_cite(
+            Some(&fake),
+            "cite_cluster",
+            json!({
+                "items": [
+                    { "key": "AAAAAAA1", "locator": "12", "label": "page", "prefix": "see " },
+                    { "id": "BBBBBBB2", "suppress_author": true },
+                    { "citekey": "smith2024", "author_only": true }
+                ],
+                "style": "apa",
+                "locale": "en-GB",
+                "latex_command": "\\parencite"
+            }),
+        )?;
+        assert!(!err, "{text}");
+        let seen = fake
+            .seen_cluster
+            .borrow()
+            .clone()
+            .ok_or_else(|| "cite_cluster formatter was not called".to_owned())?;
+        assert_eq!(seen.format, "formatted");
+        assert_eq!(seen.style.as_deref(), Some("apa"));
+        assert_eq!(seen.locale.as_deref(), Some("en-GB"));
+        assert_eq!(seen.latex_command.as_deref(), Some("\\parencite"));
+        assert_eq!(seen.items.len(), 3);
+        assert_eq!(seen.items[0].key_or_citekey, "AAAAAAA1");
+        assert_eq!(seen.items[0].locator.as_deref(), Some("12"));
+        assert_eq!(seen.items[1].key_or_citekey, "BBBBBBB2");
+        assert!(seen.items[1].suppress_author);
+        assert_eq!(seen.items[2].key_or_citekey, "smith2024");
+        assert!(seen.items[2].author_only);
+
+        let out: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        assert_eq!(out["format"], "formatted");
+        assert!(
+            out["zn_cite_href"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("#zn-cite:v1:"))
+        );
+
+        for (bad_args, expected) in [
+            (json!({}), "items must be an array"),
+            (json!({ "items": [] }), "items must have between 1 and"),
+            (
+                json!({ "items": [{}] }),
+                "items[0].key must be a non-empty string",
+            ),
+            (
+                json!({ "items": [{ "key": "A" }], "format": "bibtex" }),
+                "format must be one of:",
+            ),
+        ] {
+            let guard = FakeUniversalFormatter::default();
+            let (msg, is_err) = call_with_cite(Some(&guard), "cite_cluster", bad_args)?;
+            assert!(is_err, "{msg}");
+            assert!(msg.contains(expected), "{msg}");
+            assert!(guard.seen_cluster.borrow().is_none());
+        }
+
+        let (def_msg, def_err) = call_with_cite(
+            Some(&BibliographyOnly),
+            "cite_cluster",
+            json!({ "items": [{ "key": "AAAAAAA1" }] }),
+        )?;
+        assert!(def_err);
+        assert_eq!(def_msg, CITE_RUNTIME_REQUIRED);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_document_citations_dispatches_and_validates_inputs() -> Result<(), String> {
+        let fake = FakeUniversalFormatter::default();
+        let (text, err) = call_with_cite(
+            Some(&fake),
+            "scan_document_citations",
+            json!({
+                "content": "See [@smith2020].",
+                "kind": "markdown",
+                "style": "vancouver",
+                "include_bibliography": true,
+                "dry_run": false
+            }),
+        )?;
+        assert!(!err, "{text}");
+        let seen = fake
+            .seen_scan
+            .borrow()
+            .clone()
+            .ok_or_else(|| "scan_document formatter was not called".to_owned())?;
+        assert_eq!(seen.input_path, None);
+        assert_eq!(seen.content.as_deref(), Some("See [@smith2020]."));
+        assert_eq!(seen.kind.as_deref(), Some("markdown"));
+        assert_eq!(seen.style.as_deref(), Some("vancouver"));
+        assert!(seen.include_bibliography);
+        assert!(!seen.in_place);
+        assert!(!seen.dry_run);
+        let out: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        assert_eq!(out["matched_clusters"], 2);
+        assert_eq!(out["output_text"], "formatted text");
+
+        for (bad_args, expected) in [
+            (json!({}), "either input_path or content must be provided"),
+            (
+                json!({ "content": "   " }),
+                "either input_path or content must be provided",
+            ),
+            (
+                json!({ "content": "hi [@a]", "in_place": true }),
+                "in_place requires input_path",
+            ),
+            (
+                json!({ "content": "hi [@a]", "kind": "pdf" }),
+                "kind must be one of:",
+            ),
+        ] {
+            let guard = FakeUniversalFormatter::default();
+            let (msg, is_err) = call_with_cite(Some(&guard), "scan_document_citations", bad_args)?;
+            assert!(is_err, "{msg}");
+            assert!(msg.contains(expected), "{msg}");
+            assert!(guard.seen_scan.borrow().is_none());
+        }
+
+        let (def_msg, def_err) = call_with_cite(
+            Some(&BibliographyOnly),
+            "scan_document_citations",
+            json!({ "content": "Hello [@smith2020]" }),
+        )?;
+        assert!(def_err);
+        assert_eq!(def_msg, CITE_RUNTIME_REQUIRED);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_rich_citations_dispatches_and_validates_inputs() -> Result<(), String> {
+        let fake = FakeUniversalFormatter::default();
+        let (text, err) = call_with_cite(
+            Some(&fake),
+            "refresh_rich_citations",
+            json!({
+                "html": "<p><a href=\"#zn-cite:v1:smith2020\">(Smith, 2020)</a></p>",
+                "style": "vancouver",
+                "include_bibliography": false
+            }),
+        )?;
+        assert!(!err, "{text}");
+        let seen = fake
+            .seen_refresh
+            .borrow()
+            .clone()
+            .ok_or_else(|| "refresh_rich_citations formatter was not called".to_owned())?;
+        assert_eq!(seen.plain, None);
+        assert!(
+            seen.html
+                .as_deref()
+                .is_some_and(|h| h.contains("#zn-cite:v1:"))
+        );
+        assert_eq!(seen.style.as_deref(), Some("vancouver"));
+        assert!(!seen.include_bibliography);
+        let out: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        assert_eq!(out["citations_found"], 2);
+        assert_eq!(out["bibliography_updated"], false);
+
+        for (bad_args, expected) in [
+            (json!({}), "either plain or html must be provided"),
+            (
+                json!({ "plain": "  ", "html": "" }),
+                "either plain or html must be provided",
+            ),
+            (
+                json!({ "plain": "hi", "include_bibliography": "yes" }),
+                "include_bibliography must be a boolean",
+            ),
+        ] {
+            let guard = FakeUniversalFormatter::default();
+            let (msg, is_err) = call_with_cite(Some(&guard), "refresh_rich_citations", bad_args)?;
+            assert!(is_err, "{msg}");
+            assert!(msg.contains(expected), "{msg}");
+            assert!(guard.seen_refresh.borrow().is_none());
+        }
+
+        let (def_msg, def_err) = call_with_cite(
+            Some(&BibliographyOnly),
+            "refresh_rich_citations",
+            json!({ "plain": "Hello [@smith2020]" }),
+        )?;
+        assert!(def_err);
+        assert_eq!(def_msg, CITE_RUNTIME_REQUIRED);
+        Ok(())
     }
 }
