@@ -527,7 +527,7 @@ pub fn parse_extra(extra: Option<&str>) -> ExtraFields {
 pub fn strip_citation_key_line(extra: &str) -> String {
     let kept: Vec<&str> = extra
         .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .map(|l| l.trim_end_matches('\r'))
         .filter(|l| !is_citation_key_line(l))
         .collect();
     kept.join("\n").trim_matches(is_js_ws).to_owned()
@@ -643,6 +643,15 @@ mod tests {
         // Other lines survive, and only the key line is removed.
         assert_eq!(strip_citation_key_line("DOI: x\nCitation-Key: v\nPMID: 1"), "DOI: x\nPMID: 1");
         assert_eq!(strip_citation_key_line("Citations: 3"), "Citations: 3");
+        // Repeated CR before LF must stay idempotent across passes (nightly fuzz reproducers).
+        for raw in [
+            "<\r\r\nDOI: 10.6825/x\r\n  Citation Key: \u{200e}\r\nDOI: 10.8588/x\r\n  Citation-Key: ",
+            " Citation Key: _\u{feff}\r\n citation key: \u{200f}中文<\r\n\"_0\r\n\r\r\nDOI: 10.1238/x",
+        ] {
+            let once = strip_citation_key_line(raw);
+            assert_eq!(strip_citation_key_line(&once), once, "idempotent for {raw:?}");
+            assert!(parse_extra(Some(&once)).citation_key.is_empty());
+        }
     }
 
     #[test]
