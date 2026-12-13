@@ -17,6 +17,11 @@ import {
 	type ChromeMessageSender,
 	type ChromeTab,
 	type BatchSaveResponse,
+	type CiteDocumentData,
+	type CiteDocumentPayload,
+	type CiteRpcResponse,
+	type CiteSearchData,
+	type CiteStylesData,
 	type ExtensionSettings,
 	type GetSearchResultsResponse,
 	type MatchedTranslatorSummary,
@@ -1551,6 +1556,42 @@ async function handleStorageProxy(
 }
 
 // ---------------------------------------------------------------------------
+// Google Docs Citation RPC Handlers
+// ---------------------------------------------------------------------------
+
+export async function handleGdocsCiteSearch(
+	query: string,
+	limit?: number,
+): Promise<CiteRpcResponse<CiteSearchData>> {
+	try {
+		const settings = await loadSettings();
+		return await transport.citeSearch(settings, query, limit);
+	} catch (err) {
+		return { ok: false, error: describeError(err) };
+	}
+}
+
+export async function handleGdocsCiteStyles(): Promise<CiteRpcResponse<CiteStylesData>> {
+	try {
+		const settings = await loadSettings();
+		return await transport.citeStyles(settings);
+	} catch (err) {
+		return { ok: false, error: describeError(err) };
+	}
+}
+
+export async function handleGdocsCiteDocument(
+	payload: CiteDocumentPayload,
+): Promise<CiteRpcResponse<CiteDocumentData>> {
+	try {
+		const settings = await loadSettings();
+		return await transport.citeDocument(settings, payload);
+	} catch (err) {
+		return { ok: false, error: describeError(err) };
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Context Menus
 // ---------------------------------------------------------------------------
 
@@ -1984,6 +2025,51 @@ export function installBackgroundListeners(): void {
 							ok: false,
 							error: err instanceof Error ? err.message : String(err),
 						}),
+				);
+				return true;
+			}
+			case "zinc:gdocs:citeSearch": {
+				const query = typeof msg.query === "string" ? msg.query : "";
+				const limit = typeof msg.limit === "number" ? msg.limit : undefined;
+				handleGdocsCiteSearch(query, limit).then(
+					(res) => sendResponse(res),
+					(err) => sendResponse({ ok: false, error: describeError(err) }),
+				);
+				return true;
+			}
+			case "zinc:gdocs:citeStyles": {
+				handleGdocsCiteStyles().then(
+					(res) => sendResponse(res),
+					(err) => sendResponse({ ok: false, error: describeError(err) }),
+				);
+				return true;
+			}
+			case "zinc:gdocs:citeDocument": {
+				const rawPayload =
+					msg.payload && typeof msg.payload === "object"
+						? (msg.payload as CiteDocumentPayload)
+						: ({
+								style: typeof msg.style === "string" ? msg.style : "apa",
+								locale: typeof msg.locale === "string" ? msg.locale : undefined,
+								format: msg.format === "text" ? "text" : "html",
+								wantBibliography:
+									typeof msg.wantBibliography === "boolean"
+										? msg.wantBibliography
+										: true,
+								docId: typeof msg.docId === "string" ? msg.docId : undefined,
+								citations: Array.isArray(msg.citations)
+									? (msg.citations as CiteDocumentPayload["citations"])
+									: undefined,
+								clusters: Array.isArray(msg.clusters)
+									? (msg.clusters as CiteDocumentPayload["clusters"])
+									: undefined,
+								itemKeys: Array.isArray(msg.itemKeys)
+									? msg.itemKeys.map((k) => String(k))
+									: undefined,
+							} satisfies CiteDocumentPayload);
+				handleGdocsCiteDocument(rawPayload).then(
+					(res) => sendResponse(res),
+					(err) => sendResponse({ ok: false, error: describeError(err) }),
 				);
 				return true;
 			}

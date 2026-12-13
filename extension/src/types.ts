@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import type { GdocsCiteItem } from "./gdocs_cite_core.ts";
 import type { SearchResultCandidate } from "./multi_extract.ts";
 
+export type { GdocsCiteItem } from "./gdocs_cite_core.ts";
 export type { SearchResultCandidate } from "./multi_extract.ts";
 
 /** Active backend selected by the 3-tier transport waterfall. */
@@ -45,6 +47,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
 export const STORAGE_KEY_SETTINGS = "zincSettings";
 export const STORAGE_KEY_RECENT_SAVES = "zincRecentSaves";
 export const STORAGE_KEY_TRANSLATOR_CACHE = "zincTranslatorCache";
+export const STORAGE_KEY_GDOCS_STYLE = "zincGdocsStyle";
 export const MAX_RECENT_SAVES = 15;
 
 export interface CollectionSummary {
@@ -290,6 +293,92 @@ export interface ClearTranslatorCacheMessage {
 	type: "zinc:clearTranslatorCache";
 }
 
+// ---------------------------------------------------------------------------
+// Google Docs Citation RPC Types
+// ---------------------------------------------------------------------------
+
+export interface CiteSearchItem {
+	key: string;
+	title: string;
+	itemType?: string;
+	creators?: string;
+	year?: string;
+	publication?: string;
+	citekey?: string;
+}
+
+export interface CiteSearchData {
+	query: string;
+	total: number;
+	items: CiteSearchItem[];
+}
+
+export interface CiteStyleSummary {
+	id: string;
+	title: string;
+	category?: string;
+	format?: string;
+	defaultLocale?: string;
+	isCustom?: boolean;
+}
+
+export interface CiteStylesData {
+	styles: CiteStyleSummary[];
+}
+
+export interface CiteDocumentClusterInput {
+	id?: string;
+	items: GdocsCiteItem[];
+	noteIndex?: number;
+	unsorted?: boolean;
+}
+
+export interface CiteDocumentPayload {
+	style: string;
+	locale?: string;
+	format?: "html" | "text";
+	wantBibliography?: boolean;
+	docId?: string;
+	citations?: Array<CiteDocumentClusterInput | GdocsCiteItem[]>;
+	clusters?: Array<CiteDocumentClusterInput | GdocsCiteItem[]>;
+	itemKeys?: string[];
+}
+
+export interface CiteDocumentData {
+	citations: string[];
+	bibliography: string;
+	style: string;
+	engine?: string;
+	citationCount: number;
+}
+
+export type CiteRpcResponse<T> =
+	| { ok: true; data: T; mode?: TransportMode }
+	| { ok: false; error: string; mode?: TransportMode };
+
+export interface GdocsCiteSearchMessage {
+	type: "zinc:gdocs:citeSearch";
+	query: string;
+	limit?: number;
+}
+
+export interface GdocsCiteStylesMessage {
+	type: "zinc:gdocs:citeStyles";
+}
+
+export interface GdocsCiteDocumentMessage {
+	type: "zinc:gdocs:citeDocument";
+	payload?: CiteDocumentPayload;
+	style?: string;
+	locale?: string;
+	format?: "html" | "text";
+	wantBibliography?: boolean;
+	docId?: string;
+	citations?: Array<CiteDocumentClusterInput | GdocsCiteItem[]>;
+	clusters?: Array<CiteDocumentClusterInput | GdocsCiteItem[]>;
+	itemKeys?: string[];
+}
+
 export type ExtensionRpcRequest =
 	| GetStateMessage
 	| SaveCurrentTabMessage
@@ -305,7 +394,10 @@ export type ExtensionRpcRequest =
 	| SaveSettingsMessage
 	| GetTranslatorStatusMessage
 	| SyncTranslatorsMessage
-	| ClearTranslatorCacheMessage;
+	| ClearTranslatorCacheMessage
+	| GdocsCiteSearchMessage
+	| GdocsCiteStylesMessage
+	| GdocsCiteDocumentMessage;
 
 export type GetStateResponse = PopupState | { ok: false; error: string };
 export type SaveCurrentTabResponse = SaveResult;
