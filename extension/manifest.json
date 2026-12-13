@@ -33,18 +33,6 @@
 			"matches": ["http://*/*", "https://*/*"],
 			"js": ["detect.js"],
 			"run_at": "document_idle"
-		},
-		{
-			"matches": [
-				"https://docs.google.com/document/*",
-				"https://word.cloud.microsoft/*",
-				"https://onedrive.live.com/edit*",
-				"https://*.sharepoint.com/*",
-				"https://*.officeapps.live.com/we/*"
-			],
-			"js": ["gdocs_cite.js"],
-			"run_at": "document_idle",
-			"all_frames": true
 		}
 	],
 	"action": {
@@ -59,7 +47,7 @@
 	},
 	"options_ui": {
 		"page": "options/options.html",
-		"open_in_tab": true
+		"open_in_tab": false
 	},
 	"icons": {
 		"16": "assets/icon-16.png",

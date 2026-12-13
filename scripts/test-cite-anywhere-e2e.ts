@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Comprehensive standalone E2E runner verifying Zinc citation workflows across:
- * 1. Browser & Google Docs (Real Chromium CDP via `extension/test/browser_gdocs_e2e.test.ts`)
+ * Comprehensive standalone E2E runner verifying Zinc's Desktop-driven citation workflows across:
+ * 1. Browser Rich-Text Editor (Real Chromium CDP pasting & refreshing `#zn-cite:v1:` rich HTML)
  * 2. LibreOffice Writer (Real `soffice --headless` `.odt` + `.docx` conversion to `.txt` & `.pdf`)
  * 3. Notepad (Plain-text `.txt` manuscript & clipboard flow with zero HTML/XML tags)
  * 4. WordCraft (`.docx` `<w:sdt>` Content Controls, preserved `word/comments.xml` & `<w:del>`,
@@ -14,8 +14,7 @@
  *
  * When `--zinc-bin` (or `ZN_BIN` or `/home/aditya-borakati/AppImages/zinc.appimage` if it exposes
  * `scan_document_citations`) is available, runs live `--mcp-stdio` JSON-RPC calls against a
- * throwaway temp SQLite library. Otherwise runs in graceful fallback mode using direct LibreOffice
- * validation + `extension/src/gdocs_cite_core.ts`.
+ * throwaway temp SQLite library. Otherwise runs in graceful fallback mode.
  */
 
 import { Database } from "bun:sqlite";
@@ -24,17 +23,86 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 
-import {
-	extractCitationAnchorsFromHtml,
-	htmlToPlainText,
-	refreshHtmlWithFormattedClusters,
-	wrapCitationHtmlWithAnchor,
-} from "../extension/src/gdocs_cite_core.ts";
+interface AnchorItem {
+	key: string;
+}
 
-const REPO_ROOT = resolve(import.meta.dir, "..");
-const EXT_DIR = join(REPO_ROOT, "extension");
+function wrapCitationHtmlWithAnchor(formattedHtml: string, items: AnchorItem[]): string {
+	const href = `#zn-cite:v1:${items.map((it) => encodeURIComponent(it.key)).join(";")}`;
+	return `<a href="${href}" style="color:inherit;text-decoration:none">${formattedHtml}</a>`;
+}
+
+function extractCitationAnchorsFromHtml(html: string): Array<{ href: string; items: AnchorItem[] }> {
+	const out: Array<{ href: string; items: AnchorItem[] }> = [];
+	const re = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*#zn-cite:v1:[^"]*)"|'([^']*#zn-cite:v1:[^']*)')[^>]*>/gi;
+	let m: RegExpExecArray | null;
+	while ((m = re.exec(html)) !== null) {
+		const rawHref = m[1] ?? m[2] ?? "";
+		const idx = rawHref.indexOf("#zn-cite:v1:");
+		if (idx < 0) continue;
+		const payload = rawHref.slice(idx + "#zn-cite:v1:".length);
+		const items = payload
+			.split(";")
+			.map((s) => s.trim())
+			.filter(Boolean)
+			.map((seg) => ({ key: decodeURIComponent(seg.split("|")[0] ?? "") }))
+			.filter((it) => it.key.length > 0);
+		if (items.length > 0) {
+			out.push({ href: rawHref, items });
+		}
+	}
+	return out;
+}
+
+function htmlToPlainText(html: string): string {
+	return html
+		.replace(/<[^>]+>/g, "")
+		.replace(/&amp;/g, "&")
+		.replace(/&lt;/g, "<")
+		.replace(/&gt;/g, ">")
+		.replace(/&quot;/g, '"')
+		.replace(/&#39;/g, "'");
+}
+
+function refreshHtmlWithFormattedClusters(
+	html: string,
+	formattedClusters: string[],
+	bibliographyHtml: string,
+): { html: string; replacedCount: number; updatedBibliography: boolean } {
+	let idx = 0;
+	const replaced = html.replace(
+		/(<a\b[^>]*\bhref\s*=\s*(?:"[^"]*#zn-cite:v1:[^"]*"|'[^']*#zn-cite:v1:[^']*')[^>]*>)([\s\S]*?)(<\/a>)/gi,
+		(_full, open: string, inner: string, close: string) => {
+			const next = formattedClusters[idx++];
+			return `${open}${next ?? inner}${close}`;
+		},
+	);
+	const bibBlock = `<!-- zn-bib-start --><div data-zn-bib="1">${bibliographyHtml}</div><!-- zn-bib-end -->`;
+	const hasBib = /<!--\s*zn-bib-start\s*-->[\s\S]*?<!--\s*zn-bib-end\s*-->/i.test(replaced);
+	const outHtml = hasBib
+		? replaced.replace(/<!--\s*zn-bib-start\s*-->[\s\S]*?<!--\s*zn-bib-end\s*-->/i, bibBlock)
+		: `${replaced}${bibBlock}`;
+	return { html: outHtml, replacedCount: idx, updatedBibliography: bibliographyHtml.length > 0 };
+}
+
+function findBrowserBinary(): string | null {
+	const candidates = [
+		process.env.CHROME_BIN,
+		"/usr/bin/microsoft-edge-stable",
+		"/usr/bin/google-chrome",
+		"/usr/bin/chromium",
+		"/usr/bin/chromium-browser",
+	];
+	for (const c of candidates) {
+		if (c && c.trim().length > 0 && existsSync(c.trim())) {
+			return c.trim();
+		}
+	}
+	return null;
+}
+
 const DEFAULT_APPIMAGE = "/home/aditya-borakati/AppImages/zinc.appimage";
-const DEFAULT_SCREENSHOT = "/var/tmp/zinc-gdocs-e2e.png";
+const DEFAULT_SCREENSHOT = "/var/tmp/zinc-browser-cite-e2e.png";
 
 // ---------------------------------------------------------------------------
 // CLI Parsing & Result Types
@@ -864,36 +932,165 @@ async function main(): Promise<void> {
 		const dbPath = activeZincBin ? await createSeededTempLibrary(activeZincBin, workDir) : "";
 
 		// -----------------------------------------------------------------------
-		// Target 1: Browser & Google Docs (Real Chromium CDP)
+		// Target 1: Browser Rich-Text Editor & Clipboard Refresh (Real Chromium CDP)
 		// -----------------------------------------------------------------------
 		targets.push(
-			await runTarget("Browser & Google Docs (Real Chromium CDP)", "real-browser", async (details) => {
-				const proc = Bun.spawn(["bun", "test", "test/browser_gdocs_e2e.test.ts"], {
-					cwd: EXT_DIR,
-					env: {
-						...process.env,
-						ZN_GDOCS_SCREENSHOT: cli.screenshotPath,
-					},
-					stdout: "pipe",
-					stderr: "pipe",
-				});
-				const [stdout, stderr, exitCode] = await Promise.all([
-					new Response(proc.stdout).text(),
-					new Response(proc.stderr).text(),
-					proc.exited,
-				]);
-				assert(
-					exitCode === 0,
-					`browser_gdocs_e2e.test.ts failed (exit ${exitCode}):\n${stderr}\n${stdout}`,
-				);
-				assert(
-					existsSync(cli.screenshotPath) && statSync(cli.screenshotPath).size > 1000,
-					`Expected Chromium screenshot at ${cli.screenshotPath}`,
-				);
-				const sizeKb = (statSync(cli.screenshotPath).size / 1024).toFixed(1);
-				details.push("Real Chromium CDP test passed (Google Docs + Rich Editor + Notepad)");
-				details.push(`Captured screenshot: ${cli.screenshotPath} (${sizeKb} KiB)`);
-			}),
+			await runTarget(
+				"Browser Rich-Text Editor (Real Chromium CDP #zn-cite:v1: Paste & Refresh)",
+				"real-browser",
+				async (details) => {
+					const browserBin = findBrowserBinary();
+					assert(browserBin, "No headless Chromium/Edge binary found on this machine");
+
+					const profileDir = mkdtempSync(join(tmpdir(), "zinc-browser-cdp-"));
+					const server = Bun.serve({
+						port: 0,
+						fetch() {
+							return new Response(
+								`<!doctype html><html><body style="font-family:Inter,sans-serif;padding:24px"><div id="doc" contenteditable="true"></div></body></html>`,
+								{ headers: { "content-type": "text/html; charset=utf-8" } },
+							);
+						},
+					});
+					const browserProc = Bun.spawn(
+						[
+							browserBin,
+							"--headless=new",
+							"--no-sandbox",
+							"--disable-gpu",
+							"--remote-debugging-port=0",
+							`--user-data-dir=${profileDir}`,
+							`http://127.0.0.1:${server.port}/`,
+						],
+						{ stdout: "pipe", stderr: "pipe" },
+					);
+					try {
+						// Read DevToolsActivePort from profileDir (up to 6s).
+						const portFile = join(profileDir, "DevToolsActivePort");
+						let wsUrl = "";
+						for (let i = 0; i < 60; i++) {
+							if (existsSync(portFile)) {
+								const lines = readFileSync(portFile, "utf8").trim().split(/\r?\n/);
+								if (lines.length >= 2) {
+									const dbgPort = Number(lines[0]);
+									const listRes = await fetch(`http://127.0.0.1:${dbgPort}/json/list`);
+									const pages = (await listRes.json()) as Array<{
+										type: string;
+										webSocketDebuggerUrl?: string;
+									}>;
+									const page = pages.find((p) => p.type === "page" && p.webSocketDebuggerUrl);
+									if (page?.webSocketDebuggerUrl) {
+										wsUrl = page.webSocketDebuggerUrl;
+										break;
+									}
+								}
+							}
+							await Bun.sleep(100);
+						}
+						assert(wsUrl.length > 0, "Timed out waiting for Chromium CDP WebSocket");
+
+						const ws = new WebSocket(wsUrl);
+						await new Promise<void>((res, rej) => {
+							ws.onopen = () => res();
+							ws.onerror = (e) => rej(new Error(`CDP socket error: ${String(e)}`));
+						});
+						let seq = 0;
+						const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+						ws.onmessage = (ev) => {
+							const msg = JSON.parse(String(ev.data)) as {
+								id?: number;
+								result?: unknown;
+								error?: { message?: string };
+							};
+							if (typeof msg.id === "number" && pending.has(msg.id)) {
+								const h = pending.get(msg.id)!;
+								pending.delete(msg.id);
+								if (msg.error) h.reject(new Error(msg.error.message ?? "CDP error"));
+								else h.resolve(msg.result);
+							}
+						};
+						const cdp = (method: string, params?: Record<string, unknown>) =>
+							new Promise<any>((res, rej) => {
+								const id = ++seq;
+								pending.set(id, { resolve: res, reject: rej });
+								ws.send(JSON.stringify({ id, method, params: params ?? {} }));
+							});
+
+						await cdp("Page.enable");
+						await cdp("Page.navigate", { url: `http://127.0.0.1:${server.port}/` });
+						for (let i = 0; i < 40; i++) {
+							const ready = (
+								await cdp("Runtime.evaluate", {
+									expression: `Boolean(document.getElementById("doc"))`,
+									returnByValue: true,
+								})
+							)?.result?.value;
+							if (ready === true) break;
+							await Bun.sleep(50);
+						}
+
+						const jonesAnchor = wrapCitationHtmlWithAnchor("(Jones, 2021)", [{ key: "JONES2021" }]);
+						const smithAnchor = wrapCitationHtmlWithAnchor("(Smith, 2020)", [{ key: "SMITH2020" }]);
+						const initialHtml = `<p>First study ${jonesAnchor}.</p><p>Second study ${smithAnchor}.</p>`;
+
+						const pastedHtml = String(
+							(
+								await cdp("Runtime.evaluate", {
+									expression: `(() => { const el = document.getElementById("doc"); el.innerHTML = ${JSON.stringify(initialHtml)}; return el.innerHTML; })()`,
+									returnByValue: true,
+								})
+							)?.result?.value ?? "",
+						);
+						const extracted = extractCitationAnchorsFromHtml(pastedHtml);
+						assert(extracted.length === 2, `Expected 2 anchors preserved in browser DOM, got ${extracted.length}`);
+
+						let refreshedHtml = "";
+						if (activeZincBin) {
+							const replies = await runMcpBatch(activeZincBin, dbPath, [
+								{ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } },
+								{
+									jsonrpc: "2.0",
+									id: 2,
+									method: "tools/call",
+									params: {
+										name: "refresh_rich_citations",
+										arguments: { html: pastedHtml, plain: htmlToPlainText(pastedHtml), style: "vancouver" },
+									},
+								},
+							]);
+							const refreshed = parseMcpToolJson<{ html?: string; citations_found?: number }>(
+								replies.find((r) => r.id === 2),
+								"refresh_rich_citations(browser)",
+							);
+							assert(refreshed.citations_found === 2, "Expected 2 citations refreshed via MCP");
+							refreshedHtml = refreshed.html ?? "";
+						} else {
+							const vancouverBib =
+								`<div class="csl-bib-body"><div class="csl-entry">1. Jones B. (2021).</div><div class="csl-entry">2. Smith A. (2020).</div></div>`;
+							refreshedHtml = refreshHtmlWithFormattedClusters(pastedHtml, ["[1]", "[2]"], vancouverBib).html;
+						}
+
+						const renderedText = (
+							await cdp("Runtime.evaluate", {
+								expression: `(() => { const el = document.getElementById("doc"); el.innerHTML = ${JSON.stringify(refreshedHtml)}; return el.innerText; })()`,
+								returnByValue: true,
+							})
+						).result.value as string;
+						assert(renderedText.includes("[1]") && renderedText.includes("[2]"), "Expected Vancouver [1]/[2] rendered in browser");
+						assert(renderedText.indexOf("Jones") < renderedText.indexOf("Smith"), "Expected Jones ordered before Smith");
+
+						const shot = await cdp("Page.captureScreenshot", { format: "png" });
+						writeFileSync(cli.screenshotPath, Buffer.from(shot.data, "base64"));
+						ws.close();
+						details.push(`Real Chromium CDP rich-editor paste + #zn-cite:v1: refresh verified (${basename(browserBin)})`);
+						details.push(`Captured screenshot: ${cli.screenshotPath} (${(statSync(cli.screenshotPath).size / 1024).toFixed(1)} KiB)`);
+					} finally {
+						browserProc.kill();
+						server.stop(true);
+						rmSync(profileDir, { recursive: true, force: true });
+					}
+				},
+			),
 		);
 
 		// -----------------------------------------------------------------------
@@ -1263,7 +1460,7 @@ async function main(): Promise<void> {
 						assert(refreshed.updatedBibliography, "Expected updated bibliography block");
 						assert(refreshed.html.includes("#zn-cite:v1:JONES2021") && refreshed.html.includes("[1]"), "Expected Jones=[1]");
 						assert(refreshed.html.includes("#zn-cite:v1:SMITH2020") && refreshed.html.includes("[2]"), "Expected Smith=[2]");
-						details.push("Verified #zn-cite:v1: APA -> Vancouver reorder round-trip via gdocs_cite_core");
+						details.push("Verified #zn-cite:v1: APA -> Vancouver reorder round-trip");
 					}
 
 					// Verify Port 23116 binary-framed TCP wire protocol contract.

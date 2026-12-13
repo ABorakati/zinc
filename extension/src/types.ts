@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { GdocsCiteItem } from "./gdocs_cite_core.ts";
 import type { SearchResultCandidate } from "./multi_extract.ts";
 
-export type { GdocsCiteItem } from "./gdocs_cite_core.ts";
 export type { SearchResultCandidate } from "./multi_extract.ts";
 
 /** Active backend selected by the 3-tier transport waterfall. */
@@ -11,42 +9,6 @@ export type TransportMode = "desktop" | "native" | "browser" | "offline";
 
 /** User-configured transport preference. */
 export type SettingsMode = "auto" | "desktop" | "native" | "browser";
-
-/** User-configured theme preference for the Google Docs citation sidebar. */
-export type GdocsThemeMode = "auto" | "light" | "dark";
-
-/** User-configured citation engine choice for formatting citations and bibliographies. */
-export type CiteEngineChoice = "auto" | "citeproc-rs" | "citeproc-js" | "hayagriva";
-
-/** Explicit citation engine identifier accepted by Zinc Desktop's citation API. */
-export type ConcreteCiteEngine = Exclude<CiteEngineChoice, "auto">;
-
-export const CITE_ENGINE_CHOICES: readonly CiteEngineChoice[] = [
-	"auto",
-	"citeproc-rs",
-	"citeproc-js",
-	"hayagriva",
-] as const;
-
-/** Reference type selector for the live citation & bibliography preview in Options. */
-export type CitePreviewRefType =
-	| "journalArticle"
-	| "book"
-	| "bookSection"
-	| "webpage"
-	| "conferencePaper"
-	| "thesis"
-	| "all";
-
-export const CITE_PREVIEW_REF_TYPES: readonly CitePreviewRefType[] = [
-	"journalArticle",
-	"book",
-	"bookSection",
-	"webpage",
-	"conferencePaper",
-	"thesis",
-	"all",
-] as const;
 
 export interface ExtensionSettings {
 	mode: SettingsMode;
@@ -56,10 +18,6 @@ export interface ExtensionSettings {
 	autoAttachPdf: boolean;
 	showPageToast: boolean;
 	autoDownloadTranslators: boolean;
-	gdocsSidebarEnabled: boolean;
-	gdocsTheme: GdocsThemeMode;
-	citeEngine: CiteEngineChoice;
-	citeStyle: string;
 }
 
 export const DEFAULT_NATIVE_HOST_NAME = "org.zinc.connector_host";
@@ -82,17 +40,11 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
 	autoAttachPdf: true,
 	showPageToast: true,
 	autoDownloadTranslators: false,
-	gdocsSidebarEnabled: true,
-	gdocsTheme: "auto",
-	citeEngine: "auto",
-	citeStyle: "apa",
 };
 
 export const STORAGE_KEY_SETTINGS = "zincSettings";
 export const STORAGE_KEY_RECENT_SAVES = "zincRecentSaves";
 export const STORAGE_KEY_TRANSLATOR_CACHE = "zincTranslatorCache";
-export const STORAGE_KEY_GDOCS_STYLE = "zincGdocsStyle";
-export const STORAGE_KEY_GDOCS_DESKTOP_THEME = "zincGdocsDesktopTheme";
 export const MAX_RECENT_SAVES = 15;
 
 export interface CollectionSummary {
@@ -338,150 +290,6 @@ export interface ClearTranslatorCacheMessage {
 	type: "zinc:clearTranslatorCache";
 }
 
-// ---------------------------------------------------------------------------
-// Google Docs Citation RPC Types
-// ---------------------------------------------------------------------------
-
-export interface CiteSearchItem {
-	key: string;
-	title: string;
-	itemType?: string;
-	creators?: string;
-	year?: string;
-	publication?: string;
-	citekey?: string;
-}
-
-export interface CiteSearchData {
-	query: string;
-	total: number;
-	items: CiteSearchItem[];
-}
-
-export interface CiteStyleSummary {
-	id: string;
-	title: string;
-	category?: string;
-	format?: string;
-	defaultLocale?: string;
-	isCustom?: boolean;
-}
-
-export interface CiteStylesData {
-	styles: CiteStyleSummary[];
-}
-
-export interface CiteDocumentClusterInput {
-	id?: string;
-	items: GdocsCiteItem[];
-	noteIndex?: number;
-	unsorted?: boolean;
-}
-
-export interface CiteDocumentPayload {
-	style: string;
-	locale?: string;
-	engine?: ConcreteCiteEngine;
-	format?: "html" | "text";
-	wantBibliography?: boolean;
-	docId?: string;
-	citations?: Array<CiteDocumentClusterInput | GdocsCiteItem[]>;
-	clusters?: Array<CiteDocumentClusterInput | GdocsCiteItem[]>;
-	itemKeys?: string[];
-	items?: Array<Record<string, unknown>>;
-}
-
-export interface CiteDocumentData {
-	citations: string[];
-	bibliography: string;
-	style: string;
-	engine?: string;
-	citationCount: number;
-}
-
-export type CiteRpcResponse<T> =
-	| { ok: true; data: T; mode?: TransportMode }
-	| { ok: false; error: string; mode?: TransportMode };
-
-export interface GdocsCiteSearchMessage {
-	type: "zinc:gdocs:citeSearch";
-	query: string;
-	limit?: number;
-}
-
-export interface GdocsCiteStylesMessage {
-	type: "zinc:gdocs:citeStyles";
-}
-
-export interface GdocsCiteDocumentMessage {
-	type: "zinc:gdocs:citeDocument";
-	payload?: CiteDocumentPayload;
-	style?: string;
-	locale?: string;
-	engine?: ConcreteCiteEngine;
-	format?: "html" | "text";
-	wantBibliography?: boolean;
-	docId?: string;
-	citations?: Array<CiteDocumentClusterInput | GdocsCiteItem[]>;
-	clusters?: Array<CiteDocumentClusterInput | GdocsCiteItem[]>;
-	itemKeys?: string[];
-	items?: Array<Record<string, unknown>>;
-}
-
-export interface OptionsCiteStylesMessage {
-	type: "zinc:options:citeStyles";
-}
-
-export interface OptionsCitePreviewMessage {
-	type: "zinc:options:citePreview";
-	style: string;
-	engine?: CiteEngineChoice;
-	locale?: string;
-	refType?: CitePreviewRefType;
-}
-
-export interface DesktopUiThemeData {
-	available: boolean;
-	dark: boolean;
-	name?: string;
-	canvas?: string;
-	topbar?: string;
-	card?: string;
-	page?: string;
-	muted?: string;
-	ink?: string;
-	ink2?: string;
-	ink3?: string;
-	border?: string;
-	borderSoft?: string;
-	input?: string;
-	secondary?: string;
-	secondaryHover?: string;
-	secondaryInk?: string;
-	primary?: string;
-	primaryDeep?: string;
-	onPrimary?: string;
-	primarySoft?: string;
-	primaryTint?: string;
-	primaryLine?: string;
-	journal?: string;
-	ruleTop?: string;
-	errorSoft?: string;
-	errorInk?: string;
-	fontSans?: string;
-	fontTitle?: string;
-	fontMono?: string;
-	[key: string]: unknown;
-}
-
-export interface GdocsUiThemeMessage {
-	type: "zinc:gdocs:uiTheme";
-}
-
-export interface GdocsOpenOptionsMessage {
-	type: "zinc:gdocs:openOptions";
-}
-
 export type ExtensionRpcRequest =
 	| GetStateMessage
 	| SaveCurrentTabMessage
@@ -497,14 +305,7 @@ export type ExtensionRpcRequest =
 	| SaveSettingsMessage
 	| GetTranslatorStatusMessage
 	| SyncTranslatorsMessage
-	| ClearTranslatorCacheMessage
-	| GdocsCiteSearchMessage
-	| GdocsCiteStylesMessage
-	| GdocsCiteDocumentMessage
-	| GdocsUiThemeMessage
-	| GdocsOpenOptionsMessage
-	| OptionsCiteStylesMessage
-	| OptionsCitePreviewMessage;
+	| ClearTranslatorCacheMessage;
 
 export type GetStateResponse = PopupState | { ok: false; error: string };
 export type SaveCurrentTabResponse = SaveResult;
@@ -717,12 +518,6 @@ export interface ChromeApi {
 			set(items: Record<string, unknown>): Promise<void>;
 			remove(keys: string | string[]): Promise<void>;
 		};
-		onChanged?: ChromeEvent<
-			(
-				changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
-				areaName: string,
-			) => void
-		>;
 	};
 	offscreen?: {
 		hasDocument?: () => Promise<boolean>;
