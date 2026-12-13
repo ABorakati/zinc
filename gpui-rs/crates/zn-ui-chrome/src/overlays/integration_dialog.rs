@@ -34,7 +34,7 @@ pub fn integration_dialog_window_spec(
 ) -> (&'static str, f32, f32) {
     let (w, h) = integration_dialog_desired_size(kind, editing_existing, true);
     let title = match kind {
-        UNIVERSAL_CITE_DIALOG_KIND => "Zinc — Quick Cite Anywhere",
+        UNIVERSAL_CITE_DIALOG_KIND => "Zinc — Citation Manager",
         "citation" => {
             if is_note {
                 "Zinc — Insert Note"
@@ -1139,7 +1139,7 @@ impl IntegrationDialogView {
         let settings_open = is_universal && self.settings_open;
         let universal_pinned = self.state.read(cx).universal_picker_pinned;
         let title = if is_universal {
-            "Quick Cite Anywhere"
+            "Citation Manager"
         } else if self.integration_dialog.is_note {
             "Insert Note"
         } else if self.integration_dialog.editing_existing {
@@ -1320,7 +1320,7 @@ impl IntegrationDialogView {
                             div()
                                 .id("cite-picker-settings-btn")
                                 .debug_selector(|| "cite-picker-settings-btn".into())
-                                .tooltip(cite_settings_tooltip("Citation settings"))
+                                .tooltip(cite_settings_tooltip("Citation Manager settings"))
                                 .flex()
                                 .size(px(26.))
                                 .items_center()
@@ -3354,7 +3354,7 @@ mod tests {
     fn universal_cite_picker_window_spec_and_sizes() {
         let (title, w_empty, h_empty) =
             integration_dialog_window_spec(UNIVERSAL_CITE_DIALOG_KIND, false, false);
-        assert_eq!(title, "Zinc — Quick Cite Anywhere");
+        assert_eq!(title, "Zinc — Citation Manager");
         assert_eq!((w_empty, h_empty), (580.0, 390.0));
         assert_eq!(
             integration_dialog_desired_size(UNIVERSAL_CITE_DIALOG_KIND, true, false),
