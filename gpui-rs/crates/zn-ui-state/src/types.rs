@@ -1075,6 +1075,8 @@ pub struct PersistedPrefs {
     pub universal_picker_pinned: bool,
     #[serde(default)]
     pub universal_picker_edge_tab_enabled: bool,
+    #[serde(default = "default_edge_cite_sidebar_width")]
+    pub edge_cite_sidebar_width: f32,
     /// Watched `.docx` / `.odt` / `.rtf` / `.md` manuscripts refreshed automatically on save.
     #[serde(default)]
     pub watched_documents: Vec<zn_services::DocWatchConfig>,
@@ -1168,6 +1170,7 @@ impl Default for PersistedPrefs {
             universal_picker_latex_command: default_universal_picker_latex_command(),
             universal_picker_pinned: false,
             universal_picker_edge_tab_enabled: false,
+            edge_cite_sidebar_width: default_edge_cite_sidebar_width(),
             watched_documents: Vec::new(),
             read_aloud: crate::read_aloud::ReadAloudPrefs::default(),
             last_seen_version: None,
@@ -1188,6 +1191,17 @@ pub fn default_universal_picker_hotkey() -> String {
 
 pub fn default_universal_picker_latex_command() -> String {
     "\\cite".into()
+}
+
+/// Minimum allowed width (logical px) for the docked right-edge citation sidebar.
+pub const EDGE_CITE_SIDEBAR_MIN_W: f32 = 320.0;
+
+/// Maximum allowed width (logical px) for the docked right-edge citation sidebar.
+pub const EDGE_CITE_SIDEBAR_MAX_W: f32 = 720.0;
+
+/// Default width (logical px) for the docked right-edge citation sidebar.
+pub fn default_edge_cite_sidebar_width() -> f32 {
+    380.0
 }
 
 fn default_reader_zoom() -> String {

@@ -23,8 +23,9 @@ use zn_ui_chrome::{
 };
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{
-    ActiveDialog, AppState, CiteEngine, CitePreviewSample, DocWatchMode, ItemSummary, MenuAction,
-    ScanDocumentKind, UNIVERSAL_CITE_DIALOG_KIND, UniversalCiteFormat, default_scanned_output_path,
+    ActiveDialog, AppState, CiteEngine, CitePreviewSample, DocWatchMode, EDGE_CITE_SIDEBAR_MAX_W,
+    EDGE_CITE_SIDEBAR_MIN_W, ItemSummary, MenuAction, ScanDocumentKind, UNIVERSAL_CITE_DIALOG_KIND,
+    UniversalCiteFormat, default_scanned_output_path,
 };
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::bind_text_input_keys;
@@ -1023,14 +1024,15 @@ fn edge_sidebar_and_picker_refresh_rich_html_for_browser_and_google_docs(cx: &mu
         let (sidebar, vcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st, cx));
         draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
 
-        // Switch to Formatted (rich HTML + plain text) mode.
+        // Switch to Citation (rich HTML + plain text) mode via the Format dropdown.
         click_selector(
             vcx,
             &sidebar,
-            "edge-cite-format-pill-0",
+            "edge-cite-format-dropdown-btn",
             EDGE_CITE_SIDEBAR_W,
             720.,
         );
+        click_selector(vcx, &sidebar, "edge-cite-fmt-0", EDGE_CITE_SIDEBAR_W, 720.);
         assert_eq!(
             vcx.read(|cx| sidebar.read(cx).format_for_test()),
             UniversalCiteFormat::Formatted
@@ -1295,10 +1297,11 @@ fn notepad_plain_text_citation_copy_and_clipboard_refresh(cx: &mut TestAppContex
     click_selector(
         vcx,
         &sidebar,
-        "edge-cite-format-pill-3",
+        "edge-cite-format-dropdown-btn",
         EDGE_CITE_SIDEBAR_W,
         720.,
     );
+    click_selector(vcx, &sidebar, "edge-cite-fmt-3", EDGE_CITE_SIDEBAR_W, 720.);
     assert_eq!(
         vcx.read(|cx| sidebar.read(cx).format_for_test()),
         UniversalCiteFormat::Pandoc
@@ -1329,10 +1332,11 @@ fn notepad_plain_text_citation_copy_and_clipboard_refresh(cx: &mut TestAppContex
     click_selector(
         vcx,
         &sidebar,
-        "edge-cite-format-pill-4",
+        "edge-cite-format-dropdown-btn",
         EDGE_CITE_SIDEBAR_W,
         720.,
     );
+    click_selector(vcx, &sidebar, "edge-cite-fmt-4", EDGE_CITE_SIDEBAR_W, 720.);
     assert_eq!(
         vcx.read(|cx| sidebar.read(cx).format_for_test()),
         UniversalCiteFormat::Scannable
@@ -2477,10 +2481,11 @@ fn citation_manager_style_search_finds_non_popular_styles_and_switches_style(
     let (sidebar, vcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st, cx));
     draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 900.);
 
-    // Click the active-style quick chip beside the format pills to jump straight into style search.
+    // Click the active-style dropdown button beside the Format dropdown to open the inline
+    // searchable style picker directly in the citation search view.
     assert!(
         vcx.debug_bounds("edge-cite-active-style-btn").is_some(),
-        "expected clickable active-style chip in edge sidebar"
+        "expected clickable active-style dropdown button in edge sidebar"
     );
     click_selector(
         vcx,
@@ -2490,16 +2495,16 @@ fn citation_manager_style_search_finds_non_popular_styles_and_switches_style(
         900.,
     );
     assert!(
-        vcx.read(|cx| sidebar.read(cx).settings_open_for_test()),
-        "clicking active-style chip must open settings / style picker"
+        vcx.read(|cx| sidebar.read(cx).style_dropdown_open_for_test()),
+        "clicking active-style dropdown button must open inline searchable style dropdown"
     );
     assert!(
         vcx.debug_bounds("edge-cite-style-search").is_some(),
-        "expected style search box in citation settings"
+        "expected style search box in style dropdown"
     );
     assert!(
         vcx.debug_bounds("edge-cite-browse-repo-btn").is_some(),
-        "expected Browse repository button in citation settings"
+        "expected Browse repository button in style dropdown"
     );
 
     // Search for bundled styles beyond the 7 popular ones (`the-lancet`, `bmj`, `plos-one`).
@@ -2513,6 +2518,15 @@ fn citation_manager_style_search_finds_non_popular_styles_and_switches_style(
         ("bmj", "bmj", "edge-cite-installed-style-bmj"),
         ("plos", "plos-one", "edge-cite-installed-style-plos-one"),
     ] {
+        if !vcx.read(|cx| sidebar.read(cx).style_dropdown_open_for_test()) {
+            click_selector(
+                vcx,
+                &sidebar,
+                "edge-cite-active-style-btn",
+                EDGE_CITE_SIDEBAR_W,
+                900.,
+            );
+        }
         vcx.update(|window, cx| {
             sidebar_ref.update(cx, |v, cx| {
                 v.set_style_search_query_for_test(query, window, cx);
@@ -2529,5 +2543,196 @@ fn citation_manager_style_search_finds_non_popular_styles_and_switches_style(
             expected_id,
             "selecting `{selector}` must switch active cite_style to `{expected_id}`"
         );
+        assert!(
+            !vcx.read(|cx| sidebar.read(cx).style_dropdown_open_for_test()),
+            "selecting a style from the quick dropdown must close the dropdown"
+        );
     }
+}
+
+#[gpui::test]
+fn edge_cite_sidebar_format_dropdown_and_style_dropdown_single_row(cx: &mut TestAppContext) {
+    assert_eq!(UniversalCiteFormat::Formatted.label(), "Citation");
+    assert_eq!(UniversalCiteFormat::Formatted.id(), "formatted");
+
+    let (state, _fixture, _env) = open_seeded_state(cx, "edge-cite-format-dropdown");
+    state.update(cx, |s, cx| {
+        s.cite_style = "vancouver".to_owned();
+        s.set_universal_picker_default_format(UniversalCiteFormat::Formatted, cx);
+        s.set_universal_picker_pinned(true, cx);
+        s.set_edge_cite_sidebar_open(true, cx);
+    });
+    cx.run_until_parked();
+
+    let st = state.clone();
+    let (sidebar, vcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st, cx));
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+
+    // Single-row Format dropdown + Style dropdown + left-edge resize handle all render.
+    let fmt_bounds = vcx
+        .debug_bounds("edge-cite-format-dropdown-btn")
+        .expect("expected Format dropdown button");
+    let style_bounds = vcx
+        .debug_bounds("edge-cite-active-style-btn")
+        .expect("expected Style dropdown button");
+    assert!(
+        vcx.debug_bounds("edge-cite-resize-handle").is_some(),
+        "expected left-edge resize handle"
+    );
+    assert!(
+        (f32::from(fmt_bounds.origin.y) - f32::from(style_bounds.origin.y)).abs() < 2.0,
+        "Format and Style dropdowns must sit on one horizontal row"
+    );
+    assert!(!vcx.read(|cx| sidebar.read(cx).format_dropdown_open_for_test()));
+
+    // Open Format dropdown, verify all 5 options render, select LaTeX, and verify dropdown closes.
+    click_selector(
+        vcx,
+        &sidebar,
+        "edge-cite-format-dropdown-btn",
+        EDGE_CITE_SIDEBAR_W,
+        720.,
+    );
+    assert!(vcx.read(|cx| sidebar.read(cx).format_dropdown_open_for_test()));
+    assert!(vcx.debug_bounds("edge-cite-format-dropdown-menu").is_some());
+    for sel in [
+        "edge-cite-fmt-0",
+        "edge-cite-fmt-1",
+        "edge-cite-fmt-2",
+        "edge-cite-fmt-3",
+        "edge-cite-fmt-4",
+    ] {
+        assert!(
+            vcx.debug_bounds(sel).is_some(),
+            "expected format dropdown option `{sel}`"
+        );
+    }
+
+    click_selector(vcx, &sidebar, "edge-cite-fmt-2", EDGE_CITE_SIDEBAR_W, 720.);
+    assert_eq!(
+        vcx.read(|cx| sidebar.read(cx).format_for_test()),
+        UniversalCiteFormat::Latex
+    );
+    assert!(!vcx.read(|cx| sidebar.read(cx).format_dropdown_open_for_test()));
+
+    // Reflow at narrow (320px) and wide (520px) widths renders header buttons cleanly.
+    for w in [EDGE_CITE_SIDEBAR_MIN_W, 520.0] {
+        draw_view(vcx, &sidebar, w, 720.);
+        assert!(
+            vcx.debug_bounds("edge-cite-refresh-clipboard-btn")
+                .is_some()
+        );
+        assert!(vcx.debug_bounds("edge-cite-pin-btn").is_some());
+        assert!(vcx.debug_bounds("edge-cite-settings-btn").is_some());
+    }
+}
+
+#[gpui::test]
+fn pinned_edge_sidebar_insert_yields_focus_pastes_and_reopens_without_stealing_focus(
+    cx: &mut TestAppContext,
+) {
+    let (state, _fixture, _env) = open_seeded_state(cx, "edge-pinned-insert-reopen");
+    let paste_calls = Arc::new(AtomicUsize::new(0));
+    let paste_calls_cb = Arc::clone(&paste_calls);
+
+    state.update(cx, |s, cx| {
+        s.cite_style = "apa".to_owned();
+        s.set_universal_picker_default_format(UniversalCiteFormat::Formatted, cx);
+        s.set_universal_picker_pinned(true, cx);
+        s.set_edge_cite_sidebar_open(true, cx);
+        s.set_system_paste_fn(Arc::new(move || {
+            paste_calls_cb.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+    });
+    cx.run_until_parked();
+
+    let st = state.clone();
+    let (sidebar, vcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st, cx));
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+
+    let sidebar_ref = sidebar.clone();
+    vcx.update(|window, cx| {
+        sidebar_ref.update(cx, |v, cx| {
+            v.set_search_query_for_test("patel2026foundation", window, cx);
+        });
+    });
+    draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
+    click_selector(vcx, &sidebar, "edge-cite-item-0", EDGE_CITE_SIDEBAR_W, 720.);
+    click_selector(
+        vcx,
+        &sidebar,
+        "edge-cite-insert-btn",
+        EDGE_CITE_SIDEBAR_W,
+        720.,
+    );
+
+    // Immediately after Insert on a pinned sidebar, it hides briefly to yield OS/Wayland focus.
+    assert!(
+        !vcx.read(|cx| state.read(cx).edge_cite_sidebar_open),
+        "pinned sidebar must briefly close on Insert so synthetic paste reaches the editor"
+    );
+
+    // After paste delay (140ms) + settle (80ms), SystemPasteFn fires and sidebar reopens with focus=false.
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+
+    assert_eq!(
+        paste_calls.load(Ordering::SeqCst),
+        1,
+        "expected SystemPasteFn to be called once"
+    );
+    vcx.read(|cx| {
+        let s = state.read(cx);
+        assert!(
+            s.edge_cite_sidebar_open,
+            "pinned sidebar must automatically reopen after Insert paste"
+        );
+        assert!(
+            !s.edge_cite_sidebar_focus_on_open,
+            "reopened pinned sidebar must not steal keyboard focus back from the editor"
+        );
+    });
+
+    // Direct `set_edge_cite_sidebar_open(true, cx)` restores `edge_cite_sidebar_focus_on_open = true`.
+    state.update(vcx, |s, cx| {
+        s.set_edge_cite_sidebar_open(false, cx);
+        s.set_edge_cite_sidebar_open(true, cx);
+    });
+    assert!(vcx.read(|cx| state.read(cx).edge_cite_sidebar_focus_on_open));
+}
+
+#[gpui::test]
+fn edge_cite_sidebar_width_clamps_and_persists_in_prefs(cx: &mut TestAppContext) {
+    let (state, fixture, _env) = open_seeded_state(cx, "edge-sidebar-width-persist");
+
+    assert_eq!(
+        cx.read(|cx| state.read(cx).edge_cite_sidebar_width),
+        EDGE_CITE_SIDEBAR_W
+    );
+
+    state.update(cx, |s, cx| {
+        s.set_edge_cite_sidebar_width(200.0, cx);
+    });
+    assert_eq!(
+        cx.read(|cx| state.read(cx).edge_cite_sidebar_width),
+        EDGE_CITE_SIDEBAR_MIN_W
+    );
+
+    state.update(cx, |s, cx| {
+        s.set_edge_cite_sidebar_width(999.0, cx);
+    });
+    assert_eq!(
+        cx.read(|cx| state.read(cx).edge_cite_sidebar_width),
+        EDGE_CITE_SIDEBAR_MAX_W
+    );
+
+    state.update(cx, |s, cx| {
+        s.set_edge_cite_sidebar_width(512.0, cx);
+    });
+    assert_eq!(cx.read(|cx| state.read(cx).edge_cite_sidebar_width), 512.0);
+
+    let reopened = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("reopen temp library");
+    assert_eq!(reopened.edge_cite_sidebar_width, 512.0);
 }

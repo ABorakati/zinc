@@ -6,17 +6,17 @@
 use std::collections::BTreeMap;
 
 use gpui::{
-    div, px, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use zn_ui_state::{
     ActiveDialog, AppState, ItemSummary, UNIVERSAL_CITE_DIALOG_KIND, UniversalCiteFormat,
     UniversalCiteItem, format_latex_cluster, format_pandoc_cluster, format_scannable_cluster,
 };
 use zn_ui_theme::{
-    button, icon, item_type_icon, toggle_switch, with_alpha, ButtonVariant, TextInputEvent,
-    ThemeTokens, WhenExt, ZnTextInput,
+    ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button, icon, item_type_icon,
+    scroll_thumb_overlay, toggle_switch, with_alpha,
 };
 
 use super::edge_cite_sidebar::{
@@ -226,6 +226,8 @@ pub struct IntegrationDialogView {
     pub(crate) state: Entity<AppState>,
     pub(crate) integration_dialog: IntegrationDialogState,
     style_picker: StandaloneStylePickerState,
+    results_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
     focus_handle: FocusHandle,
     needs_input_focus: bool,
     needs_settings_focus: bool,
@@ -301,6 +303,8 @@ impl IntegrationDialogView {
             state,
             integration_dialog,
             style_picker,
+            results_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
             focus_handle,
             needs_input_focus,
             needs_settings_focus: false,
@@ -1499,6 +1503,7 @@ impl IntegrationDialogView {
                 "cite-picker",
                 &self.state,
                 &mut self.style_picker,
+                &self.settings_scroll,
                 |this: &mut Self| &mut this.style_picker,
                 Self::on_cite_style_changed,
                 theme,
@@ -1787,15 +1792,18 @@ impl IntegrationDialogView {
             .occlude()
             .flex()
             .flex_col()
+            .w_full()
             .gap(px(2.))
             .when(self.standalone, |d| d.flex_1().min_h(px(110.)))
             .when(!self.standalone, |d| d.max_h(px(210.)))
             .overflow_y_scroll()
+            .track_scroll(&self.results_scroll)
             .rounded(px(8.))
             .border_1()
             .border_color(theme.border)
             .bg(with_alpha(theme.background, if self.standalone { 0.78 } else { 1.0 }))
-            .p(px(4.));
+            .p(px(4.))
+            .pr(px(10.));
 
         if matches.is_empty() {
             list = list.child(
@@ -1900,7 +1908,18 @@ impl IntegrationDialogView {
                 );
             }
         }
-        col = col.child(list);
+        let mut list_wrap = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .w_full()
+            .when(self.standalone, |d| d.flex_1().min_h(px(110.)))
+            .overflow_hidden()
+            .child(list);
+        if let Some(thumb) = scroll_thumb_overlay(&self.results_scroll, theme) {
+            list_wrap = list_wrap.child(thumb);
+        }
+        col = col.child(list_wrap);
 
         // Quick fields for the active cluster item
         if let Some(active_idx) = self.integration_dialog.active_cluster_idx {

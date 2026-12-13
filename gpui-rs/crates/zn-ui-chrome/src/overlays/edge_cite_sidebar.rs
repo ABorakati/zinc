@@ -6,9 +6,10 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, AsyncApp, Context, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
+    AnyElement, AnyView, App, AppContext, AsyncApp, Context, CursorStyle, Entity, FocusHandle,
+    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
 };
 use zn_ui_state::{
     AppState, CiteEngine, CitePreviewSample, ItemSummary, RepoStyleEntry, StyleCatalogEntry,
@@ -18,7 +19,7 @@ use zn_ui_state::{
 };
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button, icon, item_type_icon,
-    toggle_switch, with_alpha,
+    scroll_thumb_overlay, toggle_switch, with_alpha,
 };
 
 use super::integration_dialog::{
@@ -32,6 +33,10 @@ pub const EDGE_CITE_HANDLE_W: f32 = 22.0;
 pub const EDGE_CITE_HANDLE_H: f32 = 96.0;
 /// Width (logical px) of the expanded right-edge floating citation sidebar.
 pub const EDGE_CITE_SIDEBAR_W: f32 = 380.0;
+/// Minimum width (logical px) when resizing the right-edge citation sidebar.
+pub const EDGE_CITE_SIDEBAR_MIN_W: f32 = 320.0;
+/// Maximum width (logical px) when resizing the right-edge citation sidebar.
+pub const EDGE_CITE_SIDEBAR_MAX_W: f32 = 720.0;
 
 /// Slim always-on pull tab docked to the right edge of the screen.
 ///
@@ -166,6 +171,7 @@ pub(super) enum StandaloneRepoState {
 /// [`super::integration_dialog::IntegrationDialogView`].
 pub(super) struct StandaloneStylePickerState {
     pub style_search_input: Entity<ZnTextInput>,
+    pub style_list_scroll: ScrollHandle,
     cached_installed_query: Option<String>,
     cached_installed_matches: Vec<StyleCatalogEntry>,
     pub repo_state: StandaloneRepoState,
@@ -195,6 +201,7 @@ impl StandaloneStylePickerState {
         .detach();
         Self {
             style_search_input,
+            style_list_scroll: ScrollHandle::new(),
             cached_installed_query: None,
             cached_installed_matches: Vec::new(),
             repo_state: StandaloneRepoState::Idle,
@@ -336,187 +343,36 @@ impl StandaloneStylePickerState {
     }
 }
 
-/// Shared inline Citation Settings panel rendered inside both [`EdgeCiteSidebarView`] and
-/// [`super::integration_dialog::IntegrationDialogView`] (Universal Citation Picker mode).
-///
-/// Reads only citation & universal-picker preferences from `AppState` (zero per-frame library
-/// cloning) and runs live citation previews asynchronously via `AppState::ensure_cite_preview` /
-/// `AppState::refresh_cite_preview`.
-pub(super) fn render_standalone_cite_settings<V: 'static>(
+/// Compact 1-line description shown inside the Citation Manager format dropdown.
+fn format_dropdown_hint(fmt: UniversalCiteFormat) -> &'static str {
+    match fmt {
+        UniversalCiteFormat::Formatted => "In-text rich HTML + plain",
+        UniversalCiteFormat::Bibliography => "Full reference entry",
+        UniversalCiteFormat::Latex => "\\cite{key}",
+        UniversalCiteFormat::Pandoc => "[@key]",
+        UniversalCiteFormat::Scannable => "{Author, Year}",
+    }
+}
+
+/// Shared searchable citation style picker section (installed + 2,800+ Zotero Style Repository)
+/// rendered both inside [`render_standalone_cite_settings`] and inside the inline quick Style
+/// Dropdown of [`EdgeCiteSidebarView`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared GPUI render helper threads view state, callbacks, and theme tokens"
+)]
+fn render_style_picker_panel<V: 'static>(
     id_prefix: &'static str,
     state: &Entity<AppState>,
     style_picker: &mut StandaloneStylePickerState,
+    active_style: &str,
+    compact_dropdown: bool,
     get_picker: fn(&mut V) -> &mut StandaloneStylePickerState,
     on_style_changed: fn(&mut V, &mut Context<V>),
     theme: &ThemeTokens,
-    on_back: impl Fn(&mut Window, &mut App) + 'static,
     cx: &mut Context<V>,
-) -> AnyElement {
-    let (
-        cite_engine,
-        cite_style_raw,
-        cite_preview_sample,
-        cite_preview_pending,
-        preview_citation,
-        preview_bibliography,
-        preview_error,
-        default_format,
-        hotkey_enabled,
-        hotkey_label,
-        pinned,
-        edge_tab_enabled,
-    ) = {
-        let st = state.read(cx);
-        let (cit, bib, err) = match st.cite_preview_active.as_ref() {
-            Some(out) => (
-                Some(out.citation.clone()),
-                Some(out.bibliography.clone()),
-                out.error.clone(),
-            ),
-            None => (None, None, None),
-        };
-        (
-            st.cite_engine,
-            st.cite_style.clone(),
-            st.cite_preview_sample,
-            st.cite_preview_pending,
-            cit,
-            bib,
-            err,
-            st.universal_picker_default_format,
-            st.universal_picker_hotkey_enabled,
-            st.universal_picker_hotkey.clone(),
-            st.universal_picker_pinned,
-            st.universal_picker_edge_tab_enabled,
-        )
-    };
-
-    let active_style = normalize_style_id(&cite_style_raw);
-    let effective_sample = cite_preview_sample.effective(false);
+) -> gpui::Div {
     let primary_hover = with_alpha(theme.primary, 0.08);
-    let subtle_hover = with_alpha(theme.foreground, 0.08);
-
-    // Sub-header with Back button and section title
-    let back_id: SharedString = format!("{id_prefix}-settings-back-btn").into();
-    let back_bar = div()
-        .flex_none()
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap(px(6.))
-        .w_full()
-        .px(px(10.))
-        .py(px(8.))
-        .border_b_1()
-        .border_color(theme.border_soft)
-        .bg(theme.section_header_bg())
-        .child(
-            div()
-                .id(back_id)
-                .debug_selector(move || format!("{id_prefix}-settings-back-btn"))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .h(px(26.))
-                .px(px(8.))
-                .rounded(px(theme.radius_md))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.card_surface_bg())
-                .cursor_pointer()
-                .hover(move |s| s.bg(subtle_hover))
-                .on_click(move |_ev, window, cx| on_back(window, cx))
-                .child(icon("arrow-left", 13., theme.foreground))
-                .child(
-                    div()
-                        .text_size(px(11.5 * theme.scale))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .whitespace_nowrap()
-                        .child("Back to Citation Manager"),
-                ),
-        )
-        .child(
-            div()
-                .font_family(theme.font_title.clone())
-                .text_size(px(13.5 * theme.scale))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.foreground)
-                .whitespace_nowrap()
-                .child("Citation Manager Settings"),
-        );
-
-    // 1. Citation Engine selector
-    let engines: &[(&'static str, CiteEngine, &'static str, &'static str)] = &[
-        ("rs", CiteEngine::CiteprocRs, "citeproc-rs", "Recommended"),
-        ("js", CiteEngine::Citeproc, "citeproc-js", "Zotero"),
-        ("hayagriva", CiteEngine::Hayagriva, "Hayagriva", "Quick"),
-    ];
-    let mut engine_row = div().flex().flex_row().gap(px(6.)).w_full();
-    for &(slug, engine, title, sub) in engines {
-        let is_active = cite_engine == engine;
-        let st_click = state.clone();
-        let btn_id: SharedString = format!("{id_prefix}-engine-{slug}").into();
-        engine_row = engine_row.child(
-            div()
-                .id(btn_id)
-                .debug_selector(move || format!("{id_prefix}-engine-{slug}"))
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .rounded(px(theme.radius_md))
-                .border_1()
-                .px(px(8.))
-                .py(px(6.))
-                .cursor_pointer()
-                .when(is_active, |d| {
-                    d.bg(theme.primary_soft).border_color(theme.primary_line)
-                })
-                .when(!is_active, |d| {
-                    d.bg(theme.card_surface_bg())
-                        .border_color(theme.border)
-                        .hover(move |s| s.bg(primary_hover))
-                })
-                .on_click(move |_ev, _window, cx| {
-                    st_click.update(cx, |st, cx| {
-                        st.set_cite_engine(engine, cx);
-                    });
-                })
-                .child(
-                    div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(11.5 * theme.scale))
-                        .font_weight(if is_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if is_active {
-                            theme.primary_deep
-                        } else {
-                            theme.foreground
-                        })
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(10. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .child(sub),
-                ),
-        );
-    }
-
-    let engine_section = settings_section("Citation Engine", theme).child(engine_row);
-
-    // 2. Full Searchable Citation Style Picker (Installed + Zotero Style Repository)
     let style_query = style_picker.style_search_input.read(cx).text().to_owned();
     let query_trimmed = style_query.trim();
     style_picker.refresh_installed_cache(query_trimmed);
@@ -641,14 +497,14 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
         if !active_style.is_empty()
             && !POPULAR_CITE_STYLES
                 .iter()
-                .any(|(id, _)| id.eq_ignore_ascii_case(&active_style))
+                .any(|(id, _)| id.eq_ignore_ascii_case(active_style))
         {
             let label = BUNDLED_STYLES
                 .iter()
-                .find(|(id, _, _)| id.eq_ignore_ascii_case(&active_style))
+                .find(|(id, _, _)| id.eq_ignore_ascii_case(active_style))
                 .map(|(_, title, _)| truncate_chars(title, 26))
-                .unwrap_or_else(|| active_style.clone());
-            style_items.push((active_style.clone(), label));
+                .unwrap_or_else(|| active_style.to_owned());
+            style_items.push((active_style.to_owned(), label));
         }
         for &(id, label) in POPULAR_CITE_STYLES {
             style_items.push((id.to_owned(), label.to_owned()));
@@ -656,7 +512,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
 
         let mut style_pills = div().flex().flex_wrap().gap(px(5.)).w_full();
         for (style_id, label) in style_items {
-            let is_active = style_id.eq_ignore_ascii_case(&active_style);
+            let is_active = style_id.eq_ignore_ascii_case(active_style);
             let st_click = state.clone();
             let style_id_click = style_id.clone();
             let style_id_sel = style_id.clone();
@@ -716,10 +572,16 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
     }
 
     // Compact scrollable list of matching installed styles + Zotero Style Repository matches.
-    let list_max_h = if query_trimmed.is_empty() && !browse_repo {
-        px(110.)
+    let list_max_h = if compact_dropdown {
+        if query_trimmed.is_empty() && !browse_repo {
+            px(150.)
+        } else {
+            px(210.)
+        }
+    } else if query_trimmed.is_empty() && !browse_repo {
+        px(120.)
     } else {
-        px(150.)
+        px(160.)
     };
     let style_list_id: SharedString = format!("{id_prefix}-style-list").into();
     let mut style_list = div()
@@ -732,17 +594,19 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
         .w_full()
         .max_h(list_max_h)
         .overflow_y_scroll()
+        .track_scroll(&style_picker.style_list_scroll)
         .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.border_soft)
         .bg(theme.card_surface_bg())
-        .p(px(4.));
+        .p(px(4.))
+        .pr(px(10.));
 
     let mut installed_ids: HashSet<String> = HashSet::new();
     let installed_count = style_picker.cached_installed_matches.len();
     for (idx, entry) in style_picker.cached_installed_matches.iter().enumerate() {
         installed_ids.insert(entry.id.to_ascii_lowercase());
-        let is_active = entry.id.eq_ignore_ascii_case(&active_style);
+        let is_active = entry.id.eq_ignore_ascii_case(active_style);
         let st_click = state.clone();
         let style_id_click = entry.id.clone();
         let style_id_sel = entry.id.clone();
@@ -941,7 +805,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
                         let is_installing =
                             style_picker.installing_style_id.as_deref() == Some(entry.id.as_str());
                         let is_installed = entry.installed;
-                        let is_active = entry.id.eq_ignore_ascii_case(&active_style);
+                        let is_active = entry.id.eq_ignore_ascii_case(active_style);
                         let st_click = state.clone();
                         let style_id_click = entry.id.clone();
                         let style_title_click = entry.title.clone();
@@ -1084,7 +948,211 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
         );
     }
 
-    style_section = style_section.child(style_list);
+    let mut style_list_wrap = div().relative().w_full().child(style_list);
+    if let Some(thumb) = scroll_thumb_overlay(&style_picker.style_list_scroll, theme) {
+        style_list_wrap = style_list_wrap.child(thumb);
+    }
+
+    style_section.child(style_list_wrap)
+}
+
+/// Shared inline Citation Settings panel rendered inside both [`EdgeCiteSidebarView`] and
+/// [`super::integration_dialog::IntegrationDialogView`] (Universal Citation Picker mode).
+///
+/// Reads only citation & universal-picker preferences from `AppState` (zero per-frame library
+/// cloning) and runs live citation previews asynchronously via `AppState::ensure_cite_preview` /
+/// `AppState::refresh_cite_preview`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared GPUI settings renderer threads view state, scroll handle, callbacks, and theme tokens"
+)]
+pub(super) fn render_standalone_cite_settings<V: 'static>(
+    id_prefix: &'static str,
+    state: &Entity<AppState>,
+    style_picker: &mut StandaloneStylePickerState,
+    settings_scroll: &ScrollHandle,
+    get_picker: fn(&mut V) -> &mut StandaloneStylePickerState,
+    on_style_changed: fn(&mut V, &mut Context<V>),
+    theme: &ThemeTokens,
+    on_back: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let (
+        cite_engine,
+        cite_style_raw,
+        cite_preview_sample,
+        cite_preview_pending,
+        preview_citation,
+        preview_bibliography,
+        preview_error,
+        default_format,
+        hotkey_enabled,
+        hotkey_label,
+        pinned,
+        edge_tab_enabled,
+    ) = {
+        let st = state.read(cx);
+        let (cit, bib, err) = match st.cite_preview_active.as_ref() {
+            Some(out) => (
+                Some(out.citation.clone()),
+                Some(out.bibliography.clone()),
+                out.error.clone(),
+            ),
+            None => (None, None, None),
+        };
+        (
+            st.cite_engine,
+            st.cite_style.clone(),
+            st.cite_preview_sample,
+            st.cite_preview_pending,
+            cit,
+            bib,
+            err,
+            st.universal_picker_default_format,
+            st.universal_picker_hotkey_enabled,
+            st.universal_picker_hotkey.clone(),
+            st.universal_picker_pinned,
+            st.universal_picker_edge_tab_enabled,
+        )
+    };
+
+    let active_style = normalize_style_id(&cite_style_raw);
+    let effective_sample = cite_preview_sample.effective(false);
+    let primary_hover = with_alpha(theme.primary, 0.08);
+    let subtle_hover = with_alpha(theme.foreground, 0.08);
+
+    // Sub-header with Back button and section title
+    let back_id: SharedString = format!("{id_prefix}-settings-back-btn").into();
+    let back_bar = div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(6.))
+        .w_full()
+        .px(px(10.))
+        .py(px(8.))
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .bg(theme.section_header_bg())
+        .child(
+            div()
+                .id(back_id)
+                .debug_selector(move || format!("{id_prefix}-settings-back-btn"))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(theme.radius_md))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.card_surface_bg())
+                .cursor_pointer()
+                .hover(move |s| s.bg(subtle_hover))
+                .on_click(move |_ev, window, cx| on_back(window, cx))
+                .child(icon("arrow-left", 13., theme.foreground))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .whitespace_nowrap()
+                        .child("Back to Citation Manager"),
+                ),
+        )
+        .child(
+            div()
+                .font_family(theme.font_title.clone())
+                .text_size(px(13.5 * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .whitespace_nowrap()
+                .child("Citation Manager Settings"),
+        );
+
+    // 1. Citation Engine selector
+    let engines: &[(&'static str, CiteEngine, &'static str, &'static str)] = &[
+        ("rs", CiteEngine::CiteprocRs, "citeproc-rs", "Recommended"),
+        ("js", CiteEngine::Citeproc, "citeproc-js", "Zotero"),
+        ("hayagriva", CiteEngine::Hayagriva, "Hayagriva", "Quick"),
+    ];
+    let mut engine_row = div().flex().flex_row().gap(px(6.)).w_full();
+    for &(slug, engine, title, sub) in engines {
+        let is_active = cite_engine == engine;
+        let st_click = state.clone();
+        let btn_id: SharedString = format!("{id_prefix}-engine-{slug}").into();
+        engine_row = engine_row.child(
+            div()
+                .id(btn_id)
+                .debug_selector(move || format!("{id_prefix}-engine-{slug}"))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .rounded(px(theme.radius_md))
+                .border_1()
+                .px(px(8.))
+                .py(px(6.))
+                .cursor_pointer()
+                .when(is_active, |d| {
+                    d.bg(theme.primary_soft).border_color(theme.primary_line)
+                })
+                .when(!is_active, |d| {
+                    d.bg(theme.card_surface_bg())
+                        .border_color(theme.border)
+                        .hover(move |s| s.bg(primary_hover))
+                })
+                .on_click(move |_ev, _window, cx| {
+                    st_click.update(cx, |st, cx| {
+                        st.set_cite_engine(engine, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_active {
+                            theme.primary_deep
+                        } else {
+                            theme.foreground
+                        })
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(10. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(sub),
+                ),
+        );
+    }
+
+    let engine_section = settings_section("Citation Engine", theme).child(engine_row);
+
+    // 2. Full Searchable Citation Style Picker (Installed + Zotero Style Repository)
+    let style_section = render_style_picker_panel(
+        id_prefix,
+        state,
+        style_picker,
+        &active_style,
+        false,
+        get_picker,
+        on_style_changed,
+        theme,
+        cx,
+    );
 
     // 3. Live Preview card with Reference-Type chips + In-text & Bibliography preview
     let mut sample_row = div().flex().flex_wrap().gap(px(4.)).w_full();
@@ -1426,13 +1494,29 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
         .min_h_0()
         .w_full()
         .overflow_y_scroll()
-        .p(px(10.))
+        .track_scroll(settings_scroll)
+        .pl(px(10.))
+        .pr(px(12.))
+        .py(px(10.))
         .gap(px(12.))
         .child(engine_section)
         .child(style_section)
         .child(preview_section)
         .child(format_section)
         .child(behavior_section);
+
+    let mut scroll_wrap = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
+        .child(scroll_body);
+    if let Some(thumb) = scroll_thumb_overlay(settings_scroll, theme) {
+        scroll_wrap = scroll_wrap.child(thumb);
+    }
 
     div()
         .flex()
@@ -1441,7 +1525,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
         .min_h_0()
         .w_full()
         .child(back_bar)
-        .child(scroll_body)
+        .child(scroll_wrap)
         .into_any_element()
 }
 
@@ -1507,7 +1591,15 @@ pub struct EdgeCiteSidebarView {
     focus_handle: FocusHandle,
     search_input: Entity<ZnTextInput>,
     style_picker: StandaloneStylePickerState,
+    results_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
     format: UniversalCiteFormat,
+    format_dropdown_open: bool,
+    style_dropdown_open: bool,
+    resizing: bool,
+    resize_start_x: f32,
+    resize_start_w: f32,
+    resize_last_w: f32,
     cluster: Vec<ClusterItem>,
     live_copied_text: Option<String>,
     copied_flash: Option<String>,
@@ -1535,28 +1627,31 @@ impl EdgeCiteSidebarView {
         let style_picker =
             StandaloneStylePickerState::new(|this: &mut Self, cx| this.handle_escape(cx), cx);
 
-        let (initial_format, initial_open) = {
+        let (initial_format, initial_open, initial_focus_on_open, initial_width) = {
             let st = state.read(cx);
             (
                 st.effective_universal_picker_format(),
                 st.edge_cite_sidebar_open,
+                st.edge_cite_sidebar_focus_on_open,
+                st.edge_cite_sidebar_width,
             )
         };
 
         cx.observe(&state, |this, state_entity, cx| {
             zn_ui_theme::hot_call(|| {
-                let (effective_fmt, is_open) = {
+                let (effective_fmt, is_open, focus_on_open) = {
                     let st = state_entity.read(cx);
                     (
                         st.effective_universal_picker_format(),
                         st.edge_cite_sidebar_open,
+                        st.edge_cite_sidebar_focus_on_open,
                     )
                 };
                 if this.format != effective_fmt {
                     this.format = effective_fmt;
                 }
                 if is_open && !this.was_open {
-                    this.needs_input_focus = true;
+                    this.needs_input_focus = focus_on_open;
                     this.copied_flash = None;
                 }
                 this.was_open = is_open;
@@ -1605,13 +1700,21 @@ impl EdgeCiteSidebarView {
             focus_handle,
             search_input,
             style_picker,
+            results_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
             format: initial_format,
+            format_dropdown_open: false,
+            style_dropdown_open: false,
+            resizing: false,
+            resize_start_x: 0.0,
+            resize_start_w: initial_width,
+            resize_last_w: initial_width,
             cluster: Vec::new(),
             live_copied_text: None,
             copied_flash: None,
             copied_flash_seq: 0,
             last_copied: None,
-            needs_input_focus: initial_open,
+            needs_input_focus: initial_open && initial_focus_on_open,
             needs_settings_focus: false,
             needs_style_search_focus: false,
             settings_open: false,
@@ -1671,8 +1774,18 @@ impl EdgeCiteSidebarView {
         self.settings_open
     }
 
+    pub fn format_dropdown_open_for_test(&self) -> bool {
+        self.format_dropdown_open
+    }
+
+    pub fn style_dropdown_open_for_test(&self) -> bool {
+        self.style_dropdown_open
+    }
+
     fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
+        self.format_dropdown_open = false;
+        self.style_dropdown_open = false;
         if self.settings_open {
             self.needs_settings_focus = true;
             self.needs_style_search_focus = false;
@@ -1686,13 +1799,24 @@ impl EdgeCiteSidebarView {
         cx.notify();
     }
 
-    fn open_style_picker(&mut self, cx: &mut Context<Self>) {
-        self.settings_open = true;
-        self.needs_settings_focus = false;
-        self.needs_style_search_focus = true;
-        self.style_picker
-            .ensure_repo_loaded_if_cached(|this: &mut Self| &mut this.style_picker, cx);
-        self.state.update(cx, |st, cx| st.ensure_cite_preview(cx));
+    fn toggle_format_dropdown(&mut self, cx: &mut Context<Self>) {
+        self.format_dropdown_open = !self.format_dropdown_open;
+        self.style_dropdown_open = false;
+        cx.notify();
+    }
+
+    fn toggle_style_dropdown(&mut self, cx: &mut Context<Self>) {
+        self.style_dropdown_open = !self.style_dropdown_open;
+        self.format_dropdown_open = false;
+        if self.style_dropdown_open {
+            self.needs_style_search_focus = true;
+            self.style_picker
+                .ensure_repo_loaded_if_cached(|this: &mut Self| &mut this.style_picker, cx);
+            self.state.update(cx, |st, cx| st.ensure_cite_preview(cx));
+        } else {
+            self.needs_input_focus = true;
+            self.needs_style_search_focus = false;
+        }
         cx.notify();
     }
 
@@ -1700,6 +1824,86 @@ impl EdgeCiteSidebarView {
         if !self.cluster.is_empty() {
             self.sync_cluster_to_clipboard(cx);
         }
+        cx.notify();
+    }
+
+    fn on_quick_style_selected(&mut self, cx: &mut Context<Self>) {
+        self.style_dropdown_open = false;
+        self.needs_input_focus = true;
+        self.needs_style_search_focus = false;
+        self.on_cite_style_changed(cx);
+    }
+
+    fn on_resize_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        if ev.click_count >= 2 {
+            self.resizing = false;
+            self.resize_last_w = EDGE_CITE_SIDEBAR_W;
+            window.resize(gpui::size(
+                px(EDGE_CITE_SIDEBAR_W),
+                window.bounds().size.height,
+            ));
+            self.state.update(cx, |st, cx| {
+                st.set_edge_cite_sidebar_width(EDGE_CITE_SIDEBAR_W, cx);
+            });
+            cx.notify();
+            return;
+        }
+        let bounds_w = f32::from(window.bounds().size.width);
+        let cur_w = if bounds_w > 0.0 {
+            bounds_w
+        } else {
+            self.state.read(cx).edge_cite_sidebar_width
+        };
+        self.resizing = true;
+        self.resize_start_x = f32::from(ev.position.x);
+        self.resize_start_w = cur_w;
+        self.resize_last_w = cur_w;
+        cx.notify();
+    }
+
+    fn on_resize_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.resizing {
+            return;
+        }
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.finish_resize(cx);
+            return;
+        }
+        let bounds_w = f32::from(window.bounds().size.width);
+        let cur_w = if bounds_w > 0.0 {
+            bounds_w
+        } else {
+            self.resize_start_w
+        };
+        let delta_x = self.resize_start_x - f32::from(ev.position.x);
+        let new_w = (cur_w + delta_x).clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W);
+        if (new_w - self.resize_last_w).abs() >= 1.0 {
+            self.resize_last_w = new_w;
+            window.resize(gpui::size(px(new_w), window.bounds().size.height));
+            cx.notify();
+        }
+    }
+
+    fn on_resize_end(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.resizing {
+            self.finish_resize(cx);
+        }
+    }
+
+    fn finish_resize(&mut self, cx: &mut Context<Self>) {
+        self.resizing = false;
+        let final_w = self
+            .resize_last_w
+            .clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W);
+        self.state.update(cx, |st, cx| {
+            st.set_edge_cite_sidebar_width(final_w, cx);
+        });
         cx.notify();
     }
 
@@ -1718,6 +1922,14 @@ impl EdgeCiteSidebarView {
     }
 
     fn handle_escape(&mut self, cx: &mut Context<Self>) {
+        if self.format_dropdown_open || self.style_dropdown_open {
+            self.format_dropdown_open = false;
+            self.style_dropdown_open = false;
+            self.needs_input_focus = true;
+            self.needs_style_search_focus = false;
+            cx.notify();
+            return;
+        }
         if self.settings_open {
             self.settings_open = false;
             self.needs_input_focus = true;
@@ -1875,7 +2087,7 @@ impl EdgeCiteSidebarView {
             return;
         }
         let format = self.format;
-        let pinned = self.state.read(cx).universal_picker_pinned;
+        let was_pinned = self.state.read(cx).universal_picker_pinned;
         let res = self.state.update(cx, |st, cx| {
             st.sync_universal_cluster_to_clipboard(items, format, cx)
         });
@@ -1891,14 +2103,15 @@ impl EdgeCiteSidebarView {
                 }
                 self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
                 self.state.update(cx, |st, cx| {
-                    if !pinned {
-                        st.set_edge_cite_sidebar_open(false, cx);
-                    }
-                    st.trigger_system_paste_async(120, cx);
+                    // Always yield OS/Wayland focus briefly so the paste lands in the underlying
+                    // editor; when pinned, `trigger_system_paste_and_reopen` reopens the sidebar
+                    // with `focus: false` so it stays docked without stealing keyboard focus.
+                    st.set_edge_cite_sidebar_open(false, cx);
+                    st.trigger_system_paste_and_reopen(140, was_pinned, cx);
                 });
                 cx.notify();
 
-                let clear_delay = if pinned { 1600 } else { 320 };
+                let clear_delay = if was_pinned { 1600 } else { 320 };
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(clear_delay))
@@ -2038,7 +2251,7 @@ impl Focusable for EdgeCiteSidebarView {
 impl Render for EdgeCiteSidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         zn_ui_theme::hot_call(|| {
-            if self.settings_open && self.needs_style_search_focus {
+            if (self.settings_open || self.style_dropdown_open) && self.needs_style_search_focus {
                 self.needs_style_search_focus = false;
                 let fh = self.style_search_focus_handle(cx);
                 window.focus(&fh, cx);
@@ -2046,7 +2259,7 @@ impl Render for EdgeCiteSidebarView {
                 self.needs_settings_focus = false;
                 let fh = self.focus_handle.clone();
                 window.focus(&fh, cx);
-            } else if !self.settings_open && self.needs_input_focus {
+            } else if !self.settings_open && !self.style_dropdown_open && self.needs_input_focus {
                 self.needs_input_focus = false;
                 let fh = self.input_focus_handle(cx);
                 window.focus(&fh, cx);
@@ -2054,12 +2267,19 @@ impl Render for EdgeCiteSidebarView {
 
             let theme = cx.global::<ThemeTokens>().clone();
             let settings_open = self.settings_open;
-            let (pinned, cite_style, latex_cmd, query) = if settings_open {
-                let pinned = self.state.read(cx).universal_picker_pinned;
-                (pinned, String::new(), String::new(), String::new())
+            let bounds_w = f32::from(window.bounds().size.width);
+            let (pinned, cite_style, latex_cmd, query, saved_sidebar_w) = if settings_open {
+                let st = self.state.read(cx);
+                (
+                    st.universal_picker_pinned,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    st.edge_cite_sidebar_width,
+                )
             } else {
                 let query = self.search_input.read(cx).text().to_owned();
-                let (pinned, cite_style, latex_cmd) = {
+                let (pinned, cite_style, latex_cmd, saved_w) = {
                     let st = self.state.read(cx);
                     let items_rev = st.list_rows_revision();
                     let items_len = st.items.len();
@@ -2080,15 +2300,52 @@ impl Render for EdgeCiteSidebarView {
                         st.universal_picker_pinned,
                         st.cite_style.clone(),
                         st.universal_picker_latex_command.clone(),
+                        st.edge_cite_sidebar_width,
                     )
                 };
-                (pinned, cite_style, latex_cmd, query)
+                (pinned, cite_style, latex_cmd, query, saved_w)
             };
+
+            let sidebar_w = if bounds_w > 0.0 {
+                bounds_w
+            } else {
+                saved_sidebar_w
+            };
+            let compact_header = sidebar_w < 460.0;
 
             let surface_alpha = theme.floating_surface_alpha();
             let subtle_hover = with_alpha(theme.foreground, 0.08);
             let primary_hover = with_alpha(theme.primary, 0.08);
             let danger_hover = with_alpha(theme.destructive, 0.12);
+            let resize_accent = theme.primary_line;
+            let is_resizing = self.resizing;
+
+            let make_resize_handle = |cx: &mut Context<Self>| {
+                div()
+                    .id("edge-cite-resize-handle")
+                    .debug_selector(|| "edge-cite-resize-handle".into())
+                    .tooltip(cite_settings_tooltip(
+                        "Drag to resize · Double-click to reset width",
+                    ))
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(6.))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .when(is_resizing, |d| d.bg(with_alpha(resize_accent, 0.35)))
+                    .hover(move |s| s.bg(with_alpha(resize_accent, 0.35)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_resize_mouse_down))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w(px(2.))
+                            .when(is_resizing, |d| d.bg(resize_accent)),
+                    )
+            };
 
             let pin_bg = if pinned {
                 theme.primary_soft
@@ -2126,6 +2383,82 @@ impl Render for EdgeCiteSidebarView {
                 theme.muted_foreground
             };
 
+            let refresh_btn = div()
+                .id("edge-cite-refresh-clipboard-btn")
+                .debug_selector(|| "edge-cite-refresh-clipboard-btn".into())
+                .tooltip(cite_settings_tooltip("Refresh citations from clipboard"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(compact_header, |d| d.size(px(26.)))
+                .when(!compact_header, |d| d.gap(px(4.)).h(px(26.)).px(px(6.)))
+                .rounded(px(theme.radius_md))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.card_surface_bg())
+                .cursor_pointer()
+                .hover(move |s| s.bg(primary_hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.refresh_clipboard_citations_async(None, cx);
+                    });
+                    cx.notify();
+                }))
+                .child(icon("refresh-cw", 12.5, theme.muted_foreground))
+                .when(!compact_header, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .child("Refresh"),
+                    )
+                });
+
+            let pin_tooltip = if pinned {
+                "Pinned — click to unpin"
+            } else {
+                "Pin sidebar open"
+            };
+            let pin_btn = div()
+                .id("edge-cite-pin-btn")
+                .debug_selector(|| "edge-cite-pin-btn".into())
+                .tooltip(cite_settings_tooltip(pin_tooltip))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(compact_header, |d| d.size(px(26.)))
+                .when(!compact_header, |d| d.gap(px(4.)).h(px(26.)).px(px(6.)))
+                .rounded(px(theme.radius_md))
+                .border_1()
+                .border_color(pin_border)
+                .bg(pin_bg)
+                .cursor_pointer()
+                .when(!pinned, |d| d.hover(move |s| s.bg(primary_hover)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        let next = !st.universal_picker_pinned;
+                        st.set_universal_picker_pinned(next, cx);
+                    });
+                    cx.notify();
+                }))
+                .child(icon("pin", 13., pin_icon_fg))
+                .when(!compact_header, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(if pinned {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(pin_fg)
+                            .whitespace_nowrap()
+                            .child(if pinned { "Pinned" } else { "Pin" }),
+                    )
+                });
+
             let header = div()
                 .flex_none()
                 .flex()
@@ -2133,7 +2466,8 @@ impl Render for EdgeCiteSidebarView {
                 .justify_between()
                 .gap(px(6.))
                 .w_full()
-                .px(px(10.))
+                .pl(px(12.))
+                .pr(px(10.))
                 .py(px(10.))
                 .bg(theme.section_header_bg())
                 .border_b_1()
@@ -2143,12 +2477,13 @@ impl Render for EdgeCiteSidebarView {
                         .flex()
                         .flex_1()
                         .items_center()
-                        .gap(px(5.))
+                        .gap(px(4.))
                         .min_w_0()
                         .child(
                             div()
                                 .id("edge-cite-collapse-btn")
                                 .debug_selector(|| "edge-cite-collapse-btn".into())
+                                .tooltip(cite_settings_tooltip("Collapse to edge tab"))
                                 .flex_none()
                                 .flex()
                                 .size(px(26.))
@@ -2184,73 +2519,8 @@ impl Render for EdgeCiteSidebarView {
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .child(
-                            div()
-                                .id("edge-cite-refresh-clipboard-btn")
-                                .debug_selector(|| "edge-cite-refresh-clipboard-btn".into())
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .h(px(26.))
-                                .px(px(6.))
-                                .rounded(px(theme.radius_md))
-                                .border_1()
-                                .border_color(theme.border)
-                                .bg(theme.card_surface_bg())
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(primary_hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |st, cx| {
-                                        st.refresh_clipboard_citations_async(None, cx);
-                                    });
-                                    cx.notify();
-                                }))
-                                .child(icon("refresh-cw", 12.5, theme.muted_foreground))
-                                .child(
-                                    div()
-                                        .text_size(px(11.5 * theme.scale))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.foreground)
-                                        .whitespace_nowrap()
-                                        .child("Refresh"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("edge-cite-pin-btn")
-                                .debug_selector(|| "edge-cite-pin-btn".into())
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .h(px(26.))
-                                .px(px(6.))
-                                .rounded(px(theme.radius_md))
-                                .border_1()
-                                .border_color(pin_border)
-                                .bg(pin_bg)
-                                .cursor_pointer()
-                                .when(!pinned, |d| d.hover(move |s| s.bg(primary_hover)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |st, cx| {
-                                        let next = !st.universal_picker_pinned;
-                                        st.set_universal_picker_pinned(next, cx);
-                                    });
-                                    cx.notify();
-                                }))
-                                .child(icon("pin", 13., pin_icon_fg))
-                                .child(
-                                    div()
-                                        .text_size(px(11.5 * theme.scale))
-                                        .font_weight(if pinned {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(pin_fg)
-                                        .whitespace_nowrap()
-                                        .child(if pinned { "Pinned" } else { "Pin" }),
-                                ),
-                        )
+                        .child(refresh_btn)
+                        .child(pin_btn)
                         .child(
                             div()
                                 .id("edge-cite-settings-btn")
@@ -2275,6 +2545,7 @@ impl Render for EdgeCiteSidebarView {
                             div()
                                 .id("edge-cite-disable-btn")
                                 .debug_selector(|| "edge-cite-disable-btn".into())
+                                .tooltip(cite_settings_tooltip("Hide citation manager"))
                                 .flex()
                                 .size(px(26.))
                                 .items_center()
@@ -2297,6 +2568,7 @@ impl Render for EdgeCiteSidebarView {
                     "edge-cite",
                     &self.state,
                     &mut self.style_picker,
+                    &self.settings_scroll,
                     |this: &mut Self| &mut this.style_picker,
                     Self::on_cite_style_changed,
                     &theme,
@@ -2310,10 +2582,12 @@ impl Render for EdgeCiteSidebarView {
                     },
                     cx,
                 );
+                let resize_handle = make_resize_handle(cx);
                 return div()
                     .id("edge-cite-sidebar-root")
                     .debug_selector(|| "edge-cite-sidebar-root".into())
                     .track_focus(&self.focus_handle)
+                    .relative()
                     .size_full()
                     .flex()
                     .flex_col()
@@ -2323,6 +2597,9 @@ impl Render for EdgeCiteSidebarView {
                     .bg(with_alpha(theme.popover, surface_alpha))
                     .text_color(theme.popover_foreground)
                     .font_family(theme.font_sans.clone())
+                    .on_mouse_move(cx.listener(Self::on_resize_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_resize_end))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_resize_end))
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                         if ev.keystroke.key == "escape" {
                             this.handle_escape(cx);
@@ -2331,107 +2608,140 @@ impl Render for EdgeCiteSidebarView {
                     }))
                     .child(header)
                     .child(settings_body)
+                    .child(resize_handle)
                     .into_any_element();
             }
 
-            // Format pills bar + active style quick-switch chip
+            // Single crisp control row: Format dropdown (left) + Style dropdown (right)
             let active_fmt = self.format;
-            let mut pills = div()
+            let fmt_open = self.format_dropdown_open;
+            let style_open = self.style_dropdown_open;
+
+            let format_dropdown_btn = div()
+                .id("edge-cite-format-dropdown-btn")
+                .debug_selector(|| "edge-cite-format-dropdown-btn".into())
+                .tooltip(cite_settings_tooltip(
+                    "Output format (Alt+1–5 or Tab to cycle)",
+                ))
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .flex_wrap()
                 .items_center()
-                .gap(px(3.))
+                .justify_between()
+                .gap(px(4.))
+                .h(px(30.))
+                .px(px(8.))
                 .rounded(px(theme.radius_md))
                 .border_1()
-                .border_color(theme.border_soft)
-                .bg(theme.muted)
-                .p(px(3.));
-
-            for (idx, fmt) in UniversalCiteFormat::ALL.iter().copied().enumerate() {
-                let is_sel = fmt == active_fmt;
-                pills = pills.child(
+                .when(fmt_open, |d| {
+                    d.bg(theme.primary_soft).border_color(theme.primary_line)
+                })
+                .when(!fmt_open, |d| {
+                    d.bg(theme.card_surface_bg())
+                        .border_color(theme.border)
+                        .hover(move |s| s.bg(primary_hover))
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_format_dropdown(cx);
+                }))
+                .child(
                     div()
-                        .id(("edge-cite-format-pill", idx))
-                        .debug_selector(move || format!("edge-cite-format-pill-{idx}"))
-                        .flex()
+                        .min_w_0()
                         .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .h(px(24.))
-                        .px(px(6.))
-                        .rounded(px(theme.radius_sm))
-                        .cursor_pointer()
-                        .when(is_sel, |d| {
-                            d.bg(theme.primary_soft)
-                                .border_1()
-                                .border_color(theme.primary_line)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if fmt_open {
+                            theme.primary_deep
+                        } else {
+                            theme.foreground
                         })
-                        .when(!is_sel, |d| d.hover(move |s| s.bg(primary_hover)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_format(fmt, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(11. * theme.scale))
-                                .font_weight(if is_sel {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if is_sel {
-                                    theme.primary_deep
-                                } else {
-                                    theme.secondary_foreground
-                                })
-                                .whitespace_nowrap()
-                                .child(fmt.label()),
-                        ),
-                );
-            }
+                        .child(active_fmt.label()),
+                )
+                .child(icon(
+                    if fmt_open {
+                        "chevron-up"
+                    } else {
+                        "chevron-down"
+                    },
+                    11.5,
+                    if fmt_open {
+                        theme.primary_deep
+                    } else {
+                        theme.muted_foreground
+                    },
+                ));
 
             let active_style_label = short_style_label(&cite_style);
             let active_style_btn = div()
                 .id("edge-cite-active-style-btn")
                 .debug_selector(|| "edge-cite-active-style-btn".into())
-                .tooltip(cite_settings_tooltip("Change citation style"))
-                .flex_none()
+                .tooltip(cite_settings_tooltip(
+                    "Switch citation style (installed & 2,800+ Zotero styles)",
+                ))
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(3.))
+                .justify_between()
+                .gap(px(4.))
                 .h(px(30.))
-                .max_w(px(112.))
-                .px(px(7.))
+                .px(px(8.))
                 .rounded(px(theme.radius_md))
                 .border_1()
-                .border_color(theme.border)
-                .bg(theme.card_surface_bg())
+                .when(style_open, |d| {
+                    d.bg(theme.primary_soft).border_color(theme.primary_line)
+                })
+                .when(!style_open, |d| {
+                    d.bg(theme.card_surface_bg())
+                        .border_color(theme.border)
+                        .hover(move |s| s.bg(primary_hover))
+                })
                 .cursor_pointer()
-                .hover(move |s| s.bg(primary_hover))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_style_picker(cx);
+                    this.toggle_style_dropdown(cx);
                 }))
                 .child(
                     div()
                         .min_w_0()
+                        .flex_1()
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_size(px(11. * theme.scale))
+                        .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
+                        .text_color(if style_open {
+                            theme.primary_deep
+                        } else {
+                            theme.foreground
+                        })
                         .child(SharedString::from(active_style_label)),
                 )
-                .child(icon("chevron-down", 11., theme.muted_foreground));
+                .child(icon(
+                    if style_open {
+                        "chevron-up"
+                    } else {
+                        "chevron-down"
+                    },
+                    11.5,
+                    if style_open {
+                        theme.primary_deep
+                    } else {
+                        theme.muted_foreground
+                    },
+                ));
 
             let format_and_style_row = div()
                 .flex_none()
                 .flex()
+                .flex_row()
                 .items_center()
                 .gap(px(6.))
                 .w_full()
-                .child(pills)
+                .child(format_dropdown_btn)
                 .child(active_style_btn);
 
             let search_bar = div()
@@ -2451,10 +2761,136 @@ impl Render for EdgeCiteSidebarView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .p(px(10.))
+                .pl(px(12.))
+                .pr(px(10.))
+                .py(px(10.))
                 .gap(px(8.))
-                .child(format_and_style_row)
-                .child(search_bar);
+                .child(format_and_style_row);
+
+            if fmt_open {
+                let mut menu = div()
+                    .id("edge-cite-format-dropdown-menu")
+                    .debug_selector(|| "edge-cite-format-dropdown-menu".into())
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .w_full()
+                    .rounded(px(theme.radius_md))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .shadow(theme.card_shadow())
+                    .p(px(4.));
+                for (idx, fmt) in UniversalCiteFormat::ALL.iter().copied().enumerate() {
+                    let is_sel = fmt == active_fmt;
+                    menu = menu.child(
+                        div()
+                            .id(("edge-cite-fmt", idx))
+                            .debug_selector(move || format!("edge-cite-fmt-{idx}"))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(theme.radius_sm))
+                            .cursor_pointer()
+                            .when(is_sel, |d| d.bg(theme.primary_soft))
+                            .when(!is_sel, |d| d.hover(move |s| s.bg(primary_hover)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_format(fmt, cx);
+                                this.format_dropdown_open = false;
+                                this.needs_input_focus = true;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5 * theme.scale))
+                                            .font_weight(if is_sel {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if is_sel {
+                                                theme.primary_deep
+                                            } else {
+                                                theme.foreground
+                                            })
+                                            .child(fmt.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(10. * theme.scale))
+                                            .text_color(theme.muted_foreground)
+                                            .child(format_dropdown_hint(fmt)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(10. * theme.scale))
+                                            .text_color(theme.muted_foreground)
+                                            .whitespace_nowrap()
+                                            .child(SharedString::from(format!(
+                                                "Alt+{}",
+                                                fmt.shortcut_digit()
+                                            ))),
+                                    )
+                                    .when(is_sel, |d| {
+                                        d.child(icon("check", 12., theme.primary_deep))
+                                    }),
+                            ),
+                    );
+                }
+                body = body.child(menu);
+            } else if style_open {
+                let active_style_norm = normalize_style_id(&cite_style);
+                let style_panel = render_style_picker_panel(
+                    "edge-cite",
+                    &self.state,
+                    &mut self.style_picker,
+                    &active_style_norm,
+                    true,
+                    |this: &mut Self| &mut this.style_picker,
+                    Self::on_quick_style_selected,
+                    &theme,
+                    cx,
+                );
+                body = body.child(
+                    div()
+                        .id("edge-cite-style-dropdown-menu")
+                        .debug_selector(|| "edge-cite-style-dropdown-menu".into())
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .rounded(px(theme.radius_md))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .shadow(theme.card_shadow())
+                        .p(px(8.))
+                        .child(style_panel),
+                );
+            }
+
+            body = body.child(search_bar);
 
             if let Some(ref copied_preview) = self.copied_flash {
                 body = body.child(
@@ -2628,7 +3064,7 @@ impl Render for EdgeCiteSidebarView {
                 body = body.child(cluster_card);
             }
 
-            // Scrollable item list
+            // Scrollable item list with visible right-edge scrollbar thumb
             let mut list = div()
                 .id("edge-cite-results")
                 .occlude()
@@ -2636,9 +3072,11 @@ impl Render for EdgeCiteSidebarView {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
+                .w_full()
                 .gap(px(4.))
                 .overflow_y_scroll()
-                .pr(px(2.));
+                .track_scroll(&self.results_scroll)
+                .pr(px(8.));
 
             if self.cached_matches.is_empty() {
                 list = list.child(
@@ -2839,7 +3277,19 @@ impl Render for EdgeCiteSidebarView {
                 }
             }
 
-            body = body.child(list);
+            let mut list_wrap = div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(list);
+            if let Some(thumb) = scroll_thumb_overlay(&self.results_scroll, &theme) {
+                list_wrap = list_wrap.child(thumb);
+            }
+            body = body.child(list_wrap);
 
             let has_copy_target = !self.cluster.is_empty() || !self.cached_matches.is_empty();
             let footer_hint = if !self.cluster.is_empty() {
@@ -2914,10 +3364,13 @@ impl Render for EdgeCiteSidebarView {
                         ),
                 );
 
+            let resize_handle = make_resize_handle(cx);
+
             div()
                 .id("edge-cite-sidebar-root")
                 .debug_selector(|| "edge-cite-sidebar-root".into())
                 .track_focus(&self.focus_handle)
+                .relative()
                 .size_full()
                 .flex()
                 .flex_col()
@@ -2927,6 +3380,9 @@ impl Render for EdgeCiteSidebarView {
                 .bg(with_alpha(theme.popover, surface_alpha))
                 .text_color(theme.popover_foreground)
                 .font_family(theme.font_sans.clone())
+                .on_mouse_move(cx.listener(Self::on_resize_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_resize_end))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_resize_end))
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                     if ev.keystroke.key == "escape" {
                         this.handle_escape(cx);
@@ -2990,6 +3446,7 @@ impl Render for EdgeCiteSidebarView {
                 .child(header)
                 .child(body)
                 .child(footer)
+                .child(resize_handle)
                 .into_any_element()
         })
     }
@@ -3026,6 +3483,8 @@ mod tests {
         assert_eq!(EDGE_CITE_HANDLE_W, 22.0);
         assert_eq!(EDGE_CITE_HANDLE_H, 96.0);
         assert_eq!(EDGE_CITE_SIDEBAR_W, 380.0);
+        assert_eq!(EDGE_CITE_SIDEBAR_MIN_W, 320.0);
+        assert_eq!(EDGE_CITE_SIDEBAR_MAX_W, 720.0);
     }
 
     #[test]
