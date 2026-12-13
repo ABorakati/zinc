@@ -993,12 +993,63 @@ fn render_step_connectors(
         ZoteroPortState::Offline => (SharedString::from("Ready on :23116"), PillTone::Primary),
     };
 
-    // 4. Universal Floating Citation Picker (LaTeX, Markdown, Obsidian, RTF)
-    let picker_hotkey = if zn_ui_theme::tokens::is_macos_platform() {
-        "Cmd+Shift+Y"
-    } else {
-        "Ctrl+Alt+K"
+    // 4. Right-Edge Citation Sidebar & Universal Citation Picker (Word, LibreOffice, Google Docs, LaTeX, Markdown, Notepad)
+    let (picker_hotkey, edge_tab_enabled) = {
+        let st = host.state.read(cx);
+        let hk = if st.universal_picker_hotkey.trim().is_empty() {
+            if zn_ui_theme::tokens::is_macos_platform() {
+                "Cmd+Shift+Y".to_owned()
+            } else {
+                "Ctrl+Alt+K".to_owned()
+            }
+        } else {
+            st.universal_picker_hotkey.clone()
+        };
+        (hk, st.universal_picker_edge_tab_enabled)
     };
+    let (edge_badge, edge_tone): (SharedString, PillTone) = if edge_tab_enabled {
+        (SharedString::from("Sidebar Enabled"), PillTone::Success)
+    } else {
+        (SharedString::from(picker_hotkey.clone()), PillTone::Primary)
+    };
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(unused_mut, reason = "edge sidebar toggle is native-only")
+    )]
+    let mut universal_actions = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.))
+        .pl(px(44.));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let next_enabled = !edge_tab_enabled;
+        universal_actions = universal_actions.child(
+            button(
+                "first-run-toggle-edge-sidebar",
+                if edge_tab_enabled {
+                    "Hide Right-Edge Sidebar"
+                } else {
+                    "Enable Right-Edge Sidebar"
+                },
+                Some("panel-right"),
+                if edge_tab_enabled {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Primary
+                },
+                26.,
+                theme,
+            )
+            .debug_selector(|| "first-run-toggle-edge-sidebar".to_owned())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.update(cx, |st, cx| {
+                    st.set_universal_picker_edge_tab_enabled(next_enabled, cx);
+                });
+            })),
+        );
+    }
 
     div()
         .flex()
@@ -1008,11 +1059,23 @@ fn render_step_connectors(
         .child(connector_card(
             "first-run-connector-browser",
             "globe",
-            "Web Browser Connector (Chrome, Edge & Firefox)",
+            "Web Browser Connector & Google Docs Sidebar (Chrome, Edge & Firefox)",
             browser_badge,
             browser_tone,
-            "Save articles, DOIs, and PDFs in one click. Works with the Zinc Browser Extension (even while Zinc is closed) and the official Zotero Connector over localhost:23119.",
+            "Save papers and PDFs in one click and cite directly inside Google Docs from a docked right-edge sidebar. Works with Zinc Desktop, Background Host, or Web-only Browser Library.",
             Some(browser_actions),
+            theme,
+        ))
+        .child(connector_card(
+            "first-run-connector-universal",
+            "panel-right",
+            "Right-Edge Citation Sidebar & Cite Anywhere",
+            edge_badge,
+            edge_tone,
+            format!(
+                "Pin a slim pull tab to the right edge of your screen or press {picker_hotkey} anywhere to insert refreshable citations into Word, LibreOffice, Google Docs, Notepad, LaTeX, or Markdown."
+            ),
+            Some(universal_actions),
             theme,
         ))
         .child(connector_card(
@@ -1031,17 +1094,7 @@ fn render_step_connectors(
             "LibreOffice Writer & WordCraft",
             lo_badge,
             lo_tone,
-            "Connects automatically over port 23116 with the official Zotero LibreOffice plugin and WordCraft — no extra setup needed.",
-            None,
-            theme,
-        ))
-        .child(connector_card(
-            "first-run-connector-universal",
-            "quote",
-            "LaTeX, Markdown, Obsidian & RTF",
-            picker_hotkey,
-            PillTone::Primary,
-            "Press the Floating Citation Picker hotkey anywhere to insert formatted citations, Pandoc/LaTeX keys, or scannable RTF/Markdown markers.",
+            "Connects automatically over port 23116 with the official Zotero LibreOffice plugin and WordCraft — or scan .docx/.odt files directly with Watch-on-Save.",
             None,
             theme,
         ))

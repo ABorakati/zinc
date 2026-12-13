@@ -1214,6 +1214,8 @@ pub struct UiSelectionState {
     connector_state: ConnectorState,
     plugin_mcp_bridge: Mutex<Option<Arc<dyn PluginMcpBridge>>>,
     translator_status: Mutex<TranslatorStatusSnapshot>,
+    /// Live resolved Desktop theme JSON exposed via `GET /api/ui/theme` so browser UIs match.
+    ui_theme: Mutex<Option<Value>>,
     /// Better BibTeX selection, style and clipboard hints from the window.
     pub(crate) bbt_hints: Mutex<crate::bbt_service::BbtUiHints>,
     /// Whether Zotero 10 Local API endpoints (`/api/users/...`, `/api/groups/...`) are enabled.
@@ -1262,6 +1264,7 @@ impl Default for UiSelectionState {
             connector_state: ConnectorState::default(),
             plugin_mcp_bridge: Mutex::new(None),
             translator_status: Mutex::new(TranslatorStatusSnapshot::default()),
+            ui_theme: Mutex::new(None),
             bbt_hints: Mutex::new(crate::bbt_service::BbtUiHints::default()),
             zotero_local_api_enabled: AtomicBool::new(true),
             is_daemon: AtomicBool::new(false),
@@ -1278,6 +1281,20 @@ impl Default for UiSelectionState {
 impl UiSelectionState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Updates Desktop's live resolved theme JSON served by `GET /api/ui/theme`.
+    pub fn set_ui_theme(&self, theme: Value) {
+        let mut guard = self.ui_theme.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(theme);
+    }
+
+    /// Returns Desktop's live resolved theme JSON, if published.
+    pub fn ui_theme(&self) -> Option<Value> {
+        self.ui_theme
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Registers or clears the decoupled plugin MCP bridge served via `POST /mcp`.
@@ -1781,6 +1798,11 @@ impl ConnectorServerHandle {
         self.ui_selection.set_plugin_mcp_bridge(bridge);
     }
 
+    /// Update Desktop's live theme snapshot served by `GET /api/ui/theme`.
+    pub fn set_ui_theme(&self, theme: Value) {
+        self.ui_selection.set_ui_theme(theme);
+    }
+
     /// Update the live optional Zotero translators status served by `GET /api/translators/status`.
     pub fn set_translator_status(&self, status: TranslatorStatusSnapshot) {
         self.ui_selection.set_translator_status(status);
@@ -1899,6 +1921,10 @@ impl ConnectorServerHandle {
         self.ui_selection.set_plugin_mcp_bridge(bridge);
     }
 
+    pub fn set_ui_theme(&self, theme: Value) {
+        self.ui_selection.set_ui_theme(theme);
+    }
+
     pub fn set_translator_status(&self, status: TranslatorStatusSnapshot) {
         self.ui_selection.set_translator_status(status);
     }
@@ -1957,6 +1983,11 @@ impl crate::ServicesManager {
     /// Returns the currently registered [`PluginMcpBridge`], if any.
     pub fn plugin_mcp_bridge(&self) -> Option<Arc<dyn PluginMcpBridge>> {
         self.ui_selection.plugin_mcp_bridge()
+    }
+
+    /// Updates Desktop's live theme snapshot exposed via `GET /api/ui/theme`.
+    pub fn set_ui_theme(&self, theme: Value) {
+        self.ui_selection.set_ui_theme(theme);
     }
 
     /// Updates Desktop's live optional Zotero translators status snapshot exposed via
@@ -2042,6 +2073,7 @@ fn classify_lane(method: &str, raw_url: &str) -> Lane {
 
     if method.eq_ignore_ascii_case("OPTIONS")
         || path == "/connector/ping"
+        || path == "/api/ui/theme"
         || path.starts_with("/api/internal/")
         || path.starts_with("/api/translators/")
     {
@@ -2760,6 +2792,16 @@ fn route_request(
         if let Some(res) = handle_bbt_request(db, &NativeFs, &mut host, req, raw_query) {
             return res;
         }
+    }
+
+    if path == "/api/ui/theme" {
+        if method == "GET" {
+            let payload = ui_selection
+                .ui_theme()
+                .unwrap_or_else(|| json!({ "available": false }));
+            return json_resp(200, &payload);
+        }
+        return json_resp(405, &json!({ "error": "method not allowed" }));
     }
 
     // 8. UI Selection & Reveal (`GET/POST /api/ui/selection`, `POST /api/ui/reveal`)

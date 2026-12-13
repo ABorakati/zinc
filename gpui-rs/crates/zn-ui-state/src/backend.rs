@@ -1129,6 +1129,8 @@ impl AppState {
             watched_folders: prefs.watched_folders,
             watched_folders_rt: Default::default(),
         };
+        let initial_theme_json = state.build_theme_tokens().to_extension_theme_json();
+        state.services.set_ui_theme(initial_theme_json);
 
         #[cfg(not(target_arch = "wasm32"))]
         if fast_boot && !is_demo {
@@ -1235,6 +1237,7 @@ impl AppState {
         zn_ui_theme::ensure_font_choice_loaded(cx, self.font_choice);
         let tokens = self.build_theme_tokens();
         zn_ui_theme::ensure_font_family_loaded(cx, tokens.font_title.as_ref());
+        self.services.set_ui_theme(tokens.to_extension_theme_json());
         cx.set_global(tokens);
         self.save_prefs_now();
         cx.notify();
@@ -2540,6 +2543,7 @@ impl AppState {
         let is_demo = self.is_demo;
         let attachments_base_dir = self.attachments_base_dir.clone();
         let cite_runtime = Arc::clone(&self.cite_runtime);
+        let initial_theme_json = self.build_theme_tokens().to_extension_theme_json();
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("zn-bg-services".into())
@@ -2559,6 +2563,7 @@ impl AppState {
                 services
                     .set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&plugin_host))));
                 services.set_cite_runtime(Arc::clone(&cite_runtime));
+                services.set_ui_theme(initial_theme_json);
                 let connector_db = if is_demo { None } else { Some(db_path.clone()) };
                 let _ = services.start_default(connector_db);
                 if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
