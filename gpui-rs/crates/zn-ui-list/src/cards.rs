@@ -328,12 +328,15 @@ fn url_host(url: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
-/// Whether the card draws its source line (venue, item type, DOI, citekey).
+/// Whether the card draws its source line (venue and item type).
 fn has_source_line(item: &ItemSummary, cfg: &CardViewConfig) -> bool {
     !item_type_label(&item.item_type).trim().is_empty()
         || (cfg.show_venue && venue_of(item).is_some())
-        || (cfg.show_doi && clean_doi(item).is_some())
-        || (cfg.show_citekey && item_citekey(item).is_some())
+}
+
+/// Whether the card draws its optional full-width identifier pill row (DOI and/or citekey).
+fn has_ident_row(item: &ItemSummary, cfg: &CardViewConfig) -> bool {
+    (cfg.show_doi && clean_doi(item).is_some()) || (cfg.show_citekey && item_citekey(item).is_some())
 }
 
 /// Attachments the mark row's paperclip chip counts: the ones besides the primary attachment, or
@@ -349,11 +352,21 @@ fn mark_attachment_count(item: &ItemSummary) -> i64 {
     }
 }
 
-/// Whether the card draws its mark row: count chips, the star and the year.
+/// Whether the item shows a notes count button on the card's bottom row.
+fn has_notes_button(item: &ItemSummary, cfg: &CardViewConfig) -> bool {
+    cfg.show_icons && item.note_count > 0
+}
+
+/// Whether the card draws its bottom tags/notes row (always in rail tiers when notes exist, or
+/// whenever visible tags are shown).
+fn has_tags_or_bottom_notes(item: &ItemSummary, cfg: &CardViewConfig, tier: CardTier) -> bool {
+    (cfg.show_tags && has_visible_tags(item))
+        || (tier.actions_in_rail() && has_notes_button(item, cfg))
+}
+
+/// Whether the card draws its mark row: extra attachment chip, the star and the year.
 fn has_mark(item: &ItemSummary, cfg: &CardViewConfig) -> bool {
-    item.year.is_some()
-        || cfg.show_star
-        || (cfg.show_icons && (item.note_count > 0 || mark_attachment_count(item) > 0))
+    item.year.is_some() || cfg.show_star || (cfg.show_icons && mark_attachment_count(item) > 0)
 }
 
 /// One button of a card's action strip.
@@ -425,23 +438,29 @@ pub(crate) fn card_item_height(
     let tile_h = if tile_present { m.tile_h } else { 0.0 };
     let band_h = head_h.max(rail_h).max(tile_h);
 
+    let ident_h = if has_ident_row(item, cfg) {
+        m.abs_mt + m.pill_h
+    } else {
+        0.0
+    };
     let abstract_h = if cfg.show_abstract && has_abstract(item) {
         m.abs_mt + m.abs_h
     } else {
         0.0
     };
-    let tags_h = if cfg.show_tags && has_visible_tags(item) {
+    let tags_h = if has_tags_or_bottom_notes(item, cfg, tier) {
         m.tags_mt + m.tag_pill_h
     } else {
         0.0
     };
-    let footer_h = if tier == CardTier::Narrow && (has_any_action || mark) {
-        m.foot_mt + m.footer_h(mark, has_any_action)
+    let footer_notes = tier == CardTier::Narrow && has_notes_button(item, cfg);
+    let footer_h = if tier == CardTier::Narrow && (has_any_action || mark || footer_notes) {
+        m.foot_mt + m.footer_h(mark || footer_notes, has_any_action)
     } else {
         0.0
     };
 
-    let main_h = band_h + abstract_h + tags_h + footer_h;
+    let main_h = band_h + ident_h + abstract_h + tags_h + footer_h;
     let body_h = main_h.max(m.lead_h(cfg, card_has_children(item)));
     (CARD_OUTER_PAD_Y + CARD_BORDER_Y + m.pad_t + m.pad_b + body_h + CARD_SLACK_Y).ceil()
 }
@@ -1176,7 +1195,7 @@ fn render_group_header(
 ) -> impl IntoElement + use<> {
     let state_c = state.clone();
     let gkey = group_key.to_owned();
-    let hover_bg = theme.glass.row_hover;
+    let hover_bg = theme.section_header_hover();
     let (pad_top, pad_bottom) = group_header_padding(theme.scale);
 
     // Natural height (padding + content): a fixed, bottom-anchored box used to clip the top
@@ -1197,8 +1216,8 @@ fn render_group_header(
                 .gap(px(8.))
                 .border_t_1()
                 .border_b_1()
-                .border_color(with_alpha(theme.border, 0.60))
-                .bg(with_alpha(theme.muted, 0.55))
+                .border_color(theme.section_header_border())
+                .bg(theme.section_header_bg())
                 .px(px(20.))
                 .pt(px(pad_top))
                 .pb(px(pad_bottom))
@@ -1217,7 +1236,7 @@ fn render_group_header(
                 })
                 .child(
                     div()
-                        .font_family(theme.font_title.clone())
+                        .font_family(theme.font_card_title.clone())
                         .text_size(px(16.7 * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.primary_deep)
@@ -1433,6 +1452,7 @@ fn render_card_row(
     }
 
     // Labels follow the tier. The narrow footer also fits whole buttons beside the mark row.
+    let footer_notes = !tier.actions_in_rail() && has_notes_button(item, cfg);
     let (primary_labeled, secondary_labeled, visible_actions) = if tier.actions_in_rail() {
         (
             tier.primary_labeled(),
@@ -1445,8 +1465,19 @@ fn render_card_row(
         };
         let planned: Vec<f32> = actions.iter().map(|&a| width(a, a.is_primary())).collect();
         let icons: Vec<f32> = actions.iter().map(|&a| width(a, false)).collect();
-        let mark_w = if mark {
-            mark_row_width(item, cfg, &m) + CARD_FOOTER_GAP
+        let notes_w = if footer_notes {
+            card_count_chip_width(&item.note_count.to_string(), true, m.compact, m.scale)
+                + if mark { MARK_GAP } else { 0.0 }
+        } else {
+            0.0
+        };
+        let mark_w = if mark || footer_notes {
+            (if mark {
+                mark_row_width(item, cfg, &m)
+            } else {
+                0.0
+            }) + notes_w
+                + CARD_FOOTER_GAP
         } else {
             0.0
         };
@@ -1510,6 +1541,12 @@ fn render_card_row(
         .overflow_hidden()
         .child(band);
 
+    // Optional full-width DOI & citekey pill row under the top band so long identifiers never
+    // crowd the venue or clip at the right edge of the title column.
+    if has_ident_row(item, cfg) {
+        main = main.child(render_ident_row(item, cfg, &m, theme));
+    }
+
     // Optional muted 2-line abstract snippet, under the whole band.
     if cfg.show_abstract
         && let Some(snippet) = abstract_snippet(item)
@@ -1534,23 +1571,31 @@ fn render_card_row(
         );
     }
 
-    // Colored tag pills row: whole pills only, the rest counted by a "+N" chip.
-    if cfg.show_tags && has_visible_tags(item) {
-        main = main.child(render_tags_row(
+    // Bottom tags + notes row: colored tag pills on the left, notes button flush-right in rail
+    // tiers so the title and action strip keep their full width.
+    let bottom_notes = tier.actions_in_rail() && has_notes_button(item, cfg);
+    if has_tags_or_bottom_notes(item, cfg, tier) {
+        main = main.child(render_tags_and_notes_row(
             state,
             st,
             item,
+            index,
             row_idx,
             main_w,
+            cfg.show_tags && has_visible_tags(item),
+            bottom_notes,
             item_lang_opt,
             &m,
             theme,
         ));
     }
 
-    // Narrow footer: actions on the left, the mark row flush with the card's right edge.
-    if footer_strip.is_some() || footer_mark.is_some() {
+    // Narrow footer: actions on the left, notes button + mark row flush with the card's right edge.
+    if footer_strip.is_some() || footer_mark.is_some() || footer_notes {
         let has_strip = footer_strip.is_some();
+        let notes_chip = footer_notes.then(|| {
+            render_notes_button(state, item, index, row_idx, false, m.mark_h, &m, theme)
+        });
         main = main.child(
             div()
                 .flex()
@@ -1559,15 +1604,19 @@ fn render_card_row(
                 .mt(px(m.foot_mt))
                 .children(footer_strip)
                 .child(div().flex_1().min_w_0())
-                .children(footer_mark.map(|mark_row| {
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .ml(px(CARD_FOOTER_GAP))
-                        .when(has_strip, |d| d.h(px(m.btn_h)))
-                        .child(mark_row)
-                })),
+                .when(notes_chip.is_some() || footer_mark.is_some(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(MARK_GAP))
+                            .ml(px(CARD_FOOTER_GAP))
+                            .when(has_strip, |d| d.h(px(m.btn_h)))
+                            .children(notes_chip)
+                            .children(footer_mark),
+                    )
+                }),
         );
     }
 
@@ -1606,7 +1655,7 @@ fn render_card_row(
         // would let it show through as a grey fill. The border is always there (transparent
         // when not selected) so selecting a card does not shift its content by a pixel.
         .rounded(px(10.))
-        .bg(theme.glass.row)
+        .bg(theme.card_surface_bg())
         .border_1()
         .border_color(if selected {
             theme.glass.row_selected_ring
@@ -1768,7 +1817,7 @@ fn render_source_line(
                 .text_ellipsis()
                 .text_size(meta_size)
                 .line_height(px(m.meta_lh))
-                .text_color(with_alpha(theme.primary, 0.90))
+                .text_color(theme.journal)
                 .whitespace_nowrap()
                 .when(venue_dir == Dir::Rtl, |d| d.text_right())
                 .child(venue_display),
@@ -1793,17 +1842,6 @@ fn render_source_line(
         had_prev = true;
     }
 
-    if cfg.show_doi
-        && let Some(doi) = clean_doi(item)
-    {
-        row = row.child(meta_pill(&format!("doi:{doi}"), 180., false, m, theme));
-    }
-    if cfg.show_citekey
-        && let Some(ck) = item_citekey(item)
-    {
-        row = row.child(meta_pill(&format!("@{ck}"), 150., true, m, theme));
-    }
-
     if had_prev
         && tier.host_cue()
         && item.primary_attachment.is_none()
@@ -1822,7 +1860,37 @@ fn render_source_line(
     row
 }
 
-/// A small monospace pill in the source line (DOI, citekey).
+/// Optional full-width identifier row for DOI and citekey pills.
+fn render_ident_row(
+    item: &ItemSummary,
+    cfg: &CardViewConfig,
+    m: &CardMetrics,
+    theme: &ThemeTokens,
+) -> Div {
+    let mut row = div()
+        .mt(px(m.abs_mt))
+        .h(px(m.pill_h))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_x(px(6.))
+        .overflow_hidden();
+
+    if cfg.show_doi
+        && let Some(doi) = clean_doi(item)
+    {
+        row = row.child(meta_pill(&format!("doi:{doi}"), 260., false, m, theme));
+    }
+    if cfg.show_citekey
+        && let Some(ck) = item_citekey(item)
+    {
+        row = row.child(meta_pill(&format!("@{ck}"), 200., true, m, theme));
+    }
+    row
+}
+
+/// A small monospace pill in the identifier row (DOI, citekey).
 fn meta_pill(text: &str, max_w: f32, accent: bool, m: &CardMetrics, theme: &ThemeTokens) -> Div {
     let (border, bg, fg) = if accent {
         (
@@ -1838,9 +1906,9 @@ fn meta_pill(text: &str, max_w: f32, accent: bool, m: &CardMetrics, theme: &Them
         )
     };
     div()
-        .ml(px(2.))
         .flex()
-        .flex_none()
+        .min_w_0()
+        .overflow_hidden()
         .h(px(m.pill_h))
         .max_w(px(max_w))
         .items_center()
@@ -2048,7 +2116,7 @@ fn mark_year_width(year: i64, m: &CardMetrics) -> f32 {
     (year.to_string().chars().count() as f32 * m.mark_font * 0.62).ceil()
 }
 
-/// Estimated width of the mark row: count chips, the star and the year.
+/// Estimated width of the mark row: extra attachment chip, the star and the year.
 fn mark_row_width(item: &ItemSummary, cfg: &CardViewConfig, m: &CardMetrics) -> f32 {
     let mut width = 0.0;
     let mut parts = 0usize;
@@ -2056,14 +2124,6 @@ fn mark_row_width(item: &ItemSummary, cfg: &CardViewConfig, m: &CardMetrics) -> 
         width += w;
         parts += 1;
     };
-    if cfg.show_icons && item.note_count > 0 {
-        add(card_count_chip_width(
-            &item.note_count.to_string(),
-            true,
-            m.compact,
-            m.scale,
-        ));
-    }
     let atts = mark_attachment_count(item);
     if cfg.show_icons && atts > 0 {
         add(card_count_chip_width(
@@ -2082,12 +2142,12 @@ fn mark_row_width(item: &ItemSummary, cfg: &CardViewConfig, m: &CardMetrics) -> 
     width + MARK_GAP * parts.saturating_sub(1) as f32
 }
 
-/// The mark row: note and attachment count chips, the star and the year, always visible.
+/// The mark row: extra attachment chip, the star and the year, always visible.
 fn render_mark_row(
     state: &Entity<AppState>,
     item: &ItemSummary,
     cfg: &CardViewConfig,
-    index: usize,
+    _index: usize,
     row_idx: usize,
     m: &CardMetrics,
     theme: &ThemeTokens,
@@ -2099,24 +2159,6 @@ fn render_mark_row(
         .gap(px(MARK_GAP))
         .h(px(m.mark_h));
 
-    if cfg.show_icons && item.note_count > 0 {
-        let state_notes = state.clone();
-        let key_notes = item.key.clone();
-        row = row.child(count_chip(
-            ("card-notes", row_idx),
-            "sticky-note",
-            item.note_count.to_string(),
-            true,
-            m,
-            theme,
-            move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                cx.stop_propagation();
-                state_notes.update(cx, |st, cx| {
-                    st.open_item_notes_in_pane(key_notes.clone(), index, cx);
-                });
-            },
-        ));
-    }
     let atts = mark_attachment_count(item);
     if cfg.show_icons && atts > 0 {
         let state_atts = state.clone();
@@ -2184,40 +2226,108 @@ fn render_mark_row(
 }
 
 /// Colored tag pills, whole pills only, the rest counted by a "+N" chip.
+/// Notes pill button placed on the card's bottom row (beside tags in rail tiers, or in the
+/// narrow footer).
 #[allow(
     clippy::too_many_arguments,
-    reason = "the pills need the item, tag colors and the frame's layout"
+    reason = "needs item state, layout metrics and click handler target"
 )]
-fn render_tags_row(
+fn render_notes_button(
+    state: &Entity<AppState>,
+    item: &ItemSummary,
+    index: usize,
+    row_idx: usize,
+    verbose_label: bool,
+    height: f32,
+    m: &CardMetrics,
+    theme: &ThemeTokens,
+) -> impl IntoElement + use<> {
+    let state_notes = state.clone();
+    let key_notes = item.key.clone();
+    let count = item.note_count;
+    let tip = if count == 1 {
+        "1 note".to_owned()
+    } else {
+        format!("{count} notes")
+    };
+    let label = if verbose_label {
+        tip.clone()
+    } else {
+        count.to_string()
+    };
+    let fg = with_alpha(theme.foreground, 0.85);
+    let pad_x = if m.compact { 6. } else { 8. };
+    let icon_sz = if m.compact { 12. } else { 13. };
+    let font_sz = if verbose_label {
+        m.tag_font
+    } else {
+        m.mark_font
+    };
+    let chip = div()
+        .id(("card-notes", row_idx))
+        .flex()
+        .flex_none()
+        .h(px(height))
+        .items_center()
+        .gap(px(5.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.card)
+        .px(px(pad_x))
+        .cursor_pointer()
+        .tooltip(tag_tooltip(tip))
+        .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            state_notes.update(cx, |st, cx| {
+                st.open_item_notes_in_pane(key_notes.clone(), index, cx);
+            });
+        })
+        .child(icon("sticky-note", icon_sz, fg))
+        .child(
+            div()
+                .text_size(px(font_sz))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(label),
+        );
+    pressable(chip, theme, theme.accent, true)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the bottom row combines tag pills and the flush-right notes button"
+)]
+fn render_tags_and_notes_row(
     state: &Entity<AppState>,
     st: &AppState,
     item: &ItemSummary,
+    index: usize,
     row_idx: usize,
     main_w: f32,
+    show_tags: bool,
+    show_notes: bool,
     lang: Option<&str>,
     m: &CardMetrics,
     theme: &ThemeTokens,
 ) -> Div {
-    let mut badge_list: Vec<(String, Option<Hsla>, usize)> = Vec::new();
-    for t in item.tags.iter().flatten() {
-        if t.tag == STAR_TAG {
-            continue;
-        }
-        if let Some(tc) = st.tag_colors.get(&t.tag) {
-            badge_list.push((t.tag.clone(), parse_hex_color(&tc.color), tc.position));
-        } else {
-            badge_list.push((t.tag.clone(), None, usize::MAX));
-        }
-    }
-    badge_list.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let notes_label = if item.note_count == 1 {
+        "1 note".to_owned()
+    } else {
+        format!("{} notes", item.note_count)
+    };
+    let notes_reserve = if show_notes {
+        card_count_chip_width(&notes_label, true, m.compact, m.scale) + 8.0
+    } else {
+        0.0
+    };
+    let tags_budget = if main_w > 0.0 {
+        (main_w - notes_reserve).max(0.0)
+    } else {
+        0.0
+    };
 
-    let pill_pad = if m.compact { 6. } else { 8. };
-    let pill_widths: Vec<f32> = badge_list
-        .iter()
-        .map(|(name, _, _)| tag_pill_width(name, m.tag_font, pill_pad))
-        .collect();
-    let chip_width = tag_overflow_chip_width(badge_list.len(), 10.5 * m.scale);
-    let fit = fit_tag_pills(&pill_widths, main_w, TAG_PILL_GAP, chip_width);
     let mut tags_row = div()
         .flex()
         .items_center()
@@ -2228,70 +2338,108 @@ fn render_tags_row(
         .min_w_0()
         .overflow_hidden();
 
-    for (t_idx, (tag_name, color_opt, _)) in badge_list.into_iter().take(fit.shown).enumerate() {
-        let (bg, border, text_c) = if let Some(c) = color_opt {
-            (
-                with_alpha(c, 0.16),
-                with_alpha(c, 0.38),
-                mix_hsla(c, 0.62, theme.foreground),
-            )
-        } else {
-            (theme.muted, theme.border, theme.muted_foreground)
-        };
-        let state_tag = state.clone();
-        let tag_c = tag_name.clone();
-        let tag_tip = tag_name.clone();
-        let tag_dir = field_direction("tags", None, lang).resolve(&tag_name);
-        let tag_display = if tag_dir == Dir::Rtl {
-            bidi_isolate(&tag_name, Dir::Rtl)
-        } else {
-            tag_name
-        };
-        // One pill wider than the whole row shrinks with an ellipsis instead of being cut.
-        let shrink = fit.truncate_first && t_idx == 0;
-        let tag_id: SharedString = format!("card-tag-{row_idx}-{t_idx}").into();
-        tags_row = tags_row.child(
-            div()
-                .id(tag_id)
-                .flex()
-                .h(px(m.tag_pill_h))
-                .items_center()
-                .rounded_full()
-                .border_1()
-                .border_color(border)
-                .bg(bg)
-                .px(px(pill_pad))
-                .cursor_pointer()
-                .tooltip(tag_tooltip(tag_tip))
-                .when(shrink, |d| d.flex_1().min_w_0().overflow_hidden())
-                .when(!shrink, |d| d.flex_none().max_w(px(164.)))
-                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    cx.stop_propagation();
-                    state_tag.update(cx, |st, cx| st.toggle_tag_filter(&tag_c, cx));
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_size(px(m.tag_font))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(text_c)
-                        .truncate()
-                        .when(tag_dir == Dir::Rtl, |d| d.text_right())
-                        .child(tag_display),
-                ),
-        );
+    if show_tags {
+        let mut badge_list: Vec<(String, Option<Hsla>, usize)> = Vec::new();
+        for t in item.tags.iter().flatten() {
+            if t.tag == STAR_TAG {
+                continue;
+            }
+            if let Some(tc) = st.tag_colors.get(&t.tag) {
+                badge_list.push((t.tag.clone(), parse_hex_color(&tc.color), tc.position));
+            } else {
+                badge_list.push((t.tag.clone(), None, usize::MAX));
+            }
+        }
+        badge_list.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+        let pill_pad = if m.compact { 6. } else { 8. };
+        let pill_widths: Vec<f32> = badge_list
+            .iter()
+            .map(|(name, _, _)| tag_pill_width(name, m.tag_font, pill_pad))
+            .collect();
+        let chip_width = tag_overflow_chip_width(badge_list.len(), 10.5 * m.scale);
+        let fit = fit_tag_pills(&pill_widths, tags_budget, TAG_PILL_GAP, chip_width);
+
+        for (t_idx, (tag_name, color_opt, _)) in badge_list.into_iter().take(fit.shown).enumerate() {
+            let (bg, border, text_c) = if let Some(c) = color_opt {
+                (
+                    with_alpha(c, 0.16),
+                    with_alpha(c, 0.38),
+                    mix_hsla(c, 0.62, theme.foreground),
+                )
+            } else {
+                (theme.muted, theme.border, theme.muted_foreground)
+            };
+            let state_tag = state.clone();
+            let tag_c = tag_name.clone();
+            let tag_tip = tag_name.clone();
+            let tag_dir = field_direction("tags", None, lang).resolve(&tag_name);
+            let tag_display = if tag_dir == Dir::Rtl {
+                bidi_isolate(&tag_name, Dir::Rtl)
+            } else {
+                tag_name
+            };
+            // One pill wider than the whole row shrinks with an ellipsis instead of being cut.
+            let shrink = fit.truncate_first && t_idx == 0;
+            let tag_id: SharedString = format!("card-tag-{row_idx}-{t_idx}").into();
+            tags_row = tags_row.child(
+                div()
+                    .id(tag_id)
+                    .flex()
+                    .h(px(m.tag_pill_h))
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg)
+                    .px(px(pill_pad))
+                    .cursor_pointer()
+                    .tooltip(tag_tooltip(tag_tip))
+                    .when(shrink, |d| d.flex_1().min_w_0().overflow_hidden())
+                    .when(!shrink, |d| d.flex_none().max_w(px(164.)))
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_tag.update(cx, |st, cx| st.toggle_tag_filter(&tag_c, cx));
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_size(px(m.tag_font))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_c)
+                            .truncate()
+                            .when(tag_dir == Dir::Rtl, |d| d.text_right())
+                            .child(tag_display),
+                    ),
+            );
+        }
+
+        if fit.hidden > 0 && !fit.truncate_first {
+            tags_row = tags_row.child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(px(10.5 * m.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(format!("+{}", fit.hidden)),
+            );
+        }
     }
 
-    if fit.hidden > 0 && !fit.truncate_first {
-        tags_row = tags_row.child(
-            div()
-                .flex_none()
-                .whitespace_nowrap()
-                .text_size(px(10.5 * m.scale))
-                .text_color(theme.muted_foreground)
-                .child(format!("+{}", fit.hidden)),
-        );
+    if show_notes {
+        tags_row = tags_row
+            .child(div().flex_1().min_w_0())
+            .child(render_notes_button(
+                state,
+                item,
+                index,
+                row_idx,
+                true,
+                m.tag_pill_h,
+                m,
+                theme,
+            ));
     }
     tags_row
 }
@@ -2317,7 +2465,7 @@ fn render_card_child_row(
     let label = child_label(child);
     let ann_count = child.annotation_count;
     let is_attachment = child.item_type == "attachment";
-    let hover_bg = theme.glass.row_hover;
+    let hover_bg = theme.section_header_hover();
     let open_hover = mix_hsla(theme.orange, 0.17, theme.card);
 
     let state_c = state.clone();
@@ -2540,8 +2688,8 @@ enum ActionTint {
 fn card_action_btn(
     id: impl Into<gpui::ElementId>,
     icon_name: &'static str,
-    label: &'static str,
-    tip: &'static str,
+    label: impl Into<SharedString>,
+    tip: impl Into<SharedString>,
     tint: ActionTint,
     strong: bool,
     show_label: bool,
@@ -2601,7 +2749,7 @@ fn card_action_btn(
                 })
                 .text_color(fg)
                 .whitespace_nowrap()
-                .child(label),
+                .child(label.into()),
         );
     }
 
@@ -3066,6 +3214,20 @@ mod tests {
         cfg.show_actions = false;
         assert_eq!(card_actions(&item, &cfg, true).count(), 0);
         assert_eq!(action_label(CardAction::FindPdf, &item), "Find PDF");
+
+        // Notes sit on the bottom tags/footer row (never in the top mark row or action strip).
+        let mut noted = sample_item("N1", "Noted Paper", None, 0, 2);
+        let mut no_star = config(CardDensity::Comfortable);
+        no_star.show_star = false;
+        assert!(!has_mark(&noted, &no_star));
+        assert!(has_notes_button(&noted, &no_star));
+        assert!(has_tags_or_bottom_notes(&noted, &no_star, CardTier::Wide));
+        assert!(!has_tags_or_bottom_notes(&noted, &no_star, CardTier::Narrow));
+        no_star.show_actions = false;
+        assert_eq!(card_actions(&noted, &no_star, false).count(), 0);
+        noted.note_count = 0;
+        assert!(!has_notes_button(&noted, &no_star));
+        assert!(!has_tags_or_bottom_notes(&noted, &no_star, CardTier::Wide));
     }
 
     #[test]

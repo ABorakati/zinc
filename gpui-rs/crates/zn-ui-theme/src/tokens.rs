@@ -510,6 +510,41 @@ impl ThemeTokens {
         }
     }
 
+    /// Surface fill for collapsible group headers and item-pane accordion headers.
+    /// Dark mode uses the neutral elevated glass row (`glass.row`); light mode uses a soft
+    /// warm paper band (`muted` at 55% alpha) so headers stay distinct from white cards.
+    pub fn section_header_bg(&self) -> Hsla {
+        if self.dark {
+            self.glass.row
+        } else {
+            with_alpha(self.muted, 0.55)
+        }
+    }
+
+    /// Hairline border for collapsible group headers and item-pane accordion headers.
+    pub fn section_header_border(&self) -> Hsla {
+        if self.dark {
+            self.glass.row_border
+        } else {
+            with_alpha(self.border, 0.65)
+        }
+    }
+
+    /// Hover surface for collapsible group headers and item-pane accordion headers.
+    pub fn section_header_hover(&self) -> Hsla {
+        self.glass.row_hover
+    }
+
+    /// Resting fill for item cards in the library list: blends cleanly into the pane background
+    /// in dark mode (matching light mode's quiet paper look) so section/group headers stand out.
+    pub fn card_surface_bg(&self) -> Hsla {
+        if self.dark {
+            gpui::transparent_black()
+        } else {
+            self.glass.row
+        }
+    }
+
     /// Pane card elevation: the soft drop shadows of [`Self::raised_shadow`] without the
     /// 1px spread ring. Cards draw a real 1px border, and GPUI grows a spread shadow's
     /// bounds without growing its corner radius, so the ring would draw a second,

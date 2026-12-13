@@ -1852,6 +1852,7 @@ fn render_table_group_row(
 ) -> impl IntoElement + use<> {
     let state_c = state.clone();
     let gkey = group_key.to_owned();
+    let hover_bg = theme.section_header_hover();
 
     div()
         .id(("table-group-row", row_idx))
@@ -1863,8 +1864,9 @@ fn render_table_group_row(
         .items_center()
         .gap(px(8.))
         .border_b_1()
-        .border_color(with_alpha(theme.border, 0.60))
-        .bg(with_alpha(theme.muted, 0.60))
+        .border_color(theme.section_header_border())
+        .bg(theme.section_header_bg())
+        .hover(move |s| s.bg(hover_bg))
         .px(px(12.))
         .cursor_pointer()
         .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
@@ -1889,6 +1891,7 @@ fn render_table_group_row(
         ))
         .child(
             div()
+                .font_family(theme.font_card_title.clone())
                 .text_size(px(13. * theme.scale))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)

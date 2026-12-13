@@ -1363,7 +1363,7 @@ pub fn render_note_pane(
                     let title_display = auto_bidi(&title);
                     div()
                         .pl(px(6.))
-                        .font_family(theme.font_title.clone())
+                        .font_family(theme.font_card_title.clone())
                         .text_size(px(21. * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .line_height(px(27. * theme.scale))

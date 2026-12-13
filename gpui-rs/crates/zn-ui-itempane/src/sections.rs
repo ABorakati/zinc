@@ -64,8 +64,9 @@ fn render_section_frame(
     } else {
         "chevron-down"
     };
-    let head_bg = theme.glass.row;
-    let head_hover = theme.glass.row_hover;
+    let head_bg = theme.section_header_bg();
+    let head_hover = theme.section_header_hover();
+    let head_border = theme.section_header_border();
     let glass = theme.glass;
 
     // The glow and the hover fill cover the whole header row, edge to edge.
@@ -82,7 +83,7 @@ fn render_section_frame(
         .bg(head_bg)
         .hover(move |s| s.bg(head_hover))
         .border_b_1()
-        .border_color(glass.row_border)
+        .border_color(head_border)
         .child(glow_layer_rounded(theme, 0.))
         .when_some(edit_sec, |row, sec| {
             row.child(section_drag_handle(view, sec, theme))
