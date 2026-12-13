@@ -1,6 +1,6 @@
 # Better BibTeX
 
-Zinc has Better BibTeX (BBT) built in. It gives every item a stable citation key, adds Better BibTeX and Better BibLaTeX export formats, keeps `.bib` files up to date automatically, and answers the local HTTP endpoints that Pandoc filters and editor plug-ins already know how to talk to. There is nothing to install.
+Zinc has Better BibTeX (BBT) and direct `.bib` file support built in. It gives every item a stable citation key, adds Better BibTeX and Better BibLaTeX export formats, opens standalone `.bib` files directly without touching your main library, supports two-way linked `.bib` collections with a loss-minimizing round-trip engine, keeps automatic exports up to date, and answers the local HTTP endpoints that Pandoc filters and editor plug-ins already know how to talk to. There is nothing to install.
 
 **Credit and scope.** This is a re-implementation of the behaviour of [Better BibTeX for Zotero](https://github.com/retorquere/zotero-better-bibtex) by Emiliano Heyns (MIT licence), written from its documented behaviour. No BBT source was copied; the attribution is in `core/src/bbt/NOTICE`. Some things are not ported: eta templates, Juris-M fields, jieba/kuromoji/pinyin transliteration, TeXstudio push, the BBT JSON (jzon) debug format and group libraries. The Unicode-to-LaTeX tables are a small hand-written subset, so unusual characters may be exported differently from the original plug-in.
 
@@ -49,7 +49,20 @@ Four Better formats are available wherever you export (see [Import and export](i
 
 Export items from the item right-click menu (**Export Item...**), a collection from its menu (**Export Collection...**), or the whole library, and pick one of the Better formats in the dialog.
 
-## Automatic exports
+## Direct `.bib` file mode (Standalone `.bib` library)
+
+You can open any `.bib` file directly in Zinc — like a dedicated BibTeX editor — without importing it into or modifying your main `library.sqlite`:
+
+- **From the app**: choose **File > Open .bib File…** and pick any `.bib` file.
+- **From the command line**: run `zinc-gpui refs.bib` or `zinc-gpui --bib refs.bib`.
+
+Zinc loads the file into an isolated in-memory workspace and shows a live `.bib` sync banner across the top of the library with the file name, sync status, **Save**, and **Return to Library**:
+
+- **Live external reload**: edits made outside Zinc (for example in VS Code, Neovim, JabRef, or an Overleaf/git pull) are detected automatically and reloaded into the view.
+- **Save and flush on exit**: click **Save** to write immediately, or let Zinc flush your edits back to the `.bib` file automatically when you click **Return to Library** or quit.
+- **Your main library stays untouched**: nothing in your regular `library.sqlite` is read or altered while you work in a standalone `.bib` file.
+
+## Automatic exports and two-way linked `.bib` collections
 
 An automatic export keeps a file on disk in step with the library. It is rewritten whenever relevant items change, and only when the text actually differs. The file is written atomically (to a temporary file in the same folder, then renamed), so a tool reading it never sees a half-written file.
 
@@ -58,12 +71,23 @@ To add one, go to **Settings > Better BibTeX > Automatic exports**:
 1. Choose the format (Better BibTeX, Better BibLaTeX, Better CSL JSON or Better CSL YAML).
 2. Choose the scope: **Whole library**, or one collection (its sub-collections are included).
 3. Choose the trigger: **On change** or **When idle**.
-4. Type the full path of the file to write, or click **Choose folder...** to pick a folder and get a suggested file name.
-5. Click **Add**. The export runs once immediately.
+4. For Better BibTeX and Better BibLaTeX exports, optionally turn on **Two-way sync** to turn the export into a two-way linked `.bib` collection (you can also toggle **Two-way sync** on any existing `.bib` automatic export row).
+5. Type the full path of the file to write, or click **Choose folder...** to pick a folder and get a suggested file name.
+6. Click **Add**. The export runs once immediately.
 
 Each entry in the list shows its path, format, scope, trigger, status ("Up to date", "Waiting to export", "Exporting..." or an error), when it last ran and how many items it wrote. **Export now** runs it at once; **Remove** deletes the entry (the file on disk is left alone).
 
-On change waits for the **Auto-export delay (seconds)** after the last edit; When idle waits for **Auto-export idle time (seconds)** of quiet. Auto-exports are run by the app, so they only update while Zinc is running.
+With **Two-way sync** enabled on a `.bib` automatic export, Zinc both writes your Zinc changes out to the `.bib` file and polls for external edits made to that `.bib` file (from LaTeX editors, git pulls, or collaborators), ingesting additions, edits and updates back into the linked collection.
+
+On change waits for the **Auto-export delay (seconds)** after the last edit; When idle waits for **Auto-export idle time (seconds)** of quiet. Auto-exports and two-way polling run while Desktop Zinc is running.
+
+### Loss-minimizing round-trip engine
+
+Both standalone `.bib` mode and two-way linked `.bib` collections use Zinc's loss-minimizing BibTeX round-trip engine when writing changes back to disk:
+
+- **Preserves file structure**: `@preamble` directives, `@string` macro definitions, and `%` comments stay intact.
+- **Byte-identical untouched entries**: entries you did not modify in Zinc are kept byte-for-byte identical, keeping git diffs minimal.
+- **Preserves unknown and custom fields**: tool-specific and custom BibTeX fields that Zinc does not map natively (such as `bdsk-url-1`, `file`, `groups`, or custom LaTeX/JabRef/BibDesk fields) are preserved when you edit other fields on an entry.
 
 ## HTTP endpoints
 
@@ -103,6 +127,6 @@ The **Better BibTeX** page in [Settings](settings.md#better-bibtex) holds:
 - Citation key formula, Refresh all citation keys, Transliterate keys to ASCII, Keys differing only in case are duplicates, Skip words, Duplicate postfix, Characters removed from keys;
 - export options: Better BibTeX: ASCII output, Better BibLaTeX: ASCII output, Protect capitalisation in titles, DOI and URL, Export child notes, Export Extra as note;
 - Copy citation key format and LaTeX cite command;
-- the auto-export timings and the Automatic exports list.
+- the auto-export timings and the Automatic exports list (including the **Two-way sync** toggle on `.bib` exports).
 
 Better BibTeX settings are stored in the library database on this machine only; they are not synced.

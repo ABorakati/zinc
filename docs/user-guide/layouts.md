@@ -98,6 +98,14 @@ Undo covers moves, drops, Hide, opening a section in its own pane or returning i
 - Tools > **Reset pane sizes**, or the same row in Settings > System: only the sizes.
 - Settings > System > **Reset the interface** resets every window and interface choice, the layout among them.
 
+## Card layout and display options
+
+In the Cards (**List**) view, Zinc uses the **Folio Split** layout so cards stay readable across every pane preset (**Standard**, **Stacked**, **Triage**) and window size:
+
+- **Variable per-item heights**: cards collapse empty rows automatically whenever optional fields such as abstracts, DOIs or tags are absent.
+- **4-tier responsive reflow**: based on the item list pane's width (before UI scale), cards switch smoothly between **Narrow** (<540 px, footer action bar), **Medium** (540–719 px, right rail with icon-only actions), **Wide** (720–879 px, right rail with labelled primary action) and **Spacious** (≥880 px, right rail with every action labelled). Controls stay visible at rest, publication years align in tabular figures, and the right action rail sizes itself to the enabled buttons.
+- **Thumbnails, site icons and density**: under **Settings > Layout** (or the **Customise** button in the item list toolbar), pick **Comfortable** or **Compact** density, choose **Right-side preview** (**PDF & Site**, **PDF only**, or **Off**), toggle **Fetch website favicons** (`card_fetch_site_icons`), and toggle individual fields, selection checkboxes and action buttons (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**). See [Library basics](library.md#folio-split-cards-and-thumbnails) and [Settings > Layout](settings.md#layout).
+
 ## Where the layout is kept
 
 The layout is saved as you change it, in `ui-state.json` in the settings folder (see [Folders](first-run.md#folders)), and Zinc opens with it next time. There is one library layout per settings folder: a customised layout is not saved as a named preset, and choosing a default layout replaces it.

@@ -12,22 +12,35 @@ The toolbar above the list has a search box, a view switch (**List** and **Class
 
 | View | What it shows |
 |---|---|
-| **List** | One card per item: title, coloured tag badges, creators, publication, year and item type, and a row of buttons (for example **Open PDF**, **Open webpage**, **Cite**, **Find full text**, a note count, and a paperclip count). The paperclip count is the number of attachments beyond the one the open button uses. Click it to list them. |
+| **List** | One **Folio Split** card per item with variable per-item height (no blank rows when abstracts, DOIs or tags are absent): title, coloured tag badges, creators, venue/publication, aligned tabular publication year, an optional PDF page-1 thumbnail or website icon, and always-visible action buttons (**Open PDF** or **Find PDF**, **Open webpage**, **Cite**, **Quick Copy**, note count, and paperclip count). The paperclip count is the number of attachments beyond the one the open button uses; click it to list them. |
 | **Classic** | A table, one row per item, with sortable columns. |
 
 Choose the view the library opens in under **Settings > General > Default view** (the setting calls the two views "Cards" and "Table").
 
 ![The Classic table view](../screenshots/classic-table-dark.png)
 
-**Customising cards.** In the List view, click **Customise** at the right of the sort bar. The dialog lets you choose:
+### Folio Split cards and thumbnails
 
-- the title line: a star toggle, coloured tag badges, and optionally uncoloured tags too;
-- the authors line: full list, "3 + et al.", summary, or hidden;
-- the details line: which fields appear, in what order (use **Add field…**, the arrows and the remove button);
-- the icons line: notes, PDF and attachments;
-- density: **Comfortable** or **Compact**.
+In the **List** (Cards) view, every card uses the **Folio Split** layout:
 
-**Reset** restores the defaults.
+- **Variable per-item heights**: each card measures only the rows it actually renders, so items without abstracts, DOIs or tags never leave empty gaps.
+- **Responsive 4-tier reflow**: cards adapt cleanly to the width of the item list pane (before UI scaling):
+  - **Narrow** (<540 px): title and metadata sit beside the preview tile; the publication year, status chips and action buttons move into a clean footer row below the card body.
+  - **Medium** (540–719 px): the mark row (chips, star, tabular year) and icon-only action buttons sit in a variable-width right action rail.
+  - **Wide** (720–879 px): right rail with the primary action (**Open PDF** / **Find PDF**) labelled.
+  - **Spacious** (≥880 px): right rail with every enabled action button labelled.
+- **Always-visible controls & tabular years**: enabled buttons and marks stay visible at rest (no hover-only surprises), and publication years use aligned tabular figures so columns of dates line up cleanly down the list.
+- **Card thumbnails & frameless website icons**: on the right of each card, Zinc shows a lazy-loaded **PDF page-1 thumbnail** when the item has a PDF (click the thumbnail to open the PDF directly), or a **frameless website/publisher favicon** when the item has a web URL (click it to open the webpage). Thumbnails and favicons are pre-warmed in the background when items are added — including browser tab favicons forwarded automatically when you save a page with the Zinc Web extension.
+
+**Customising cards.** In the List view, click **Customise** at the right of the sort bar (or choose **Tools > Customize Cards…**). The **Customise Cards** dialog (and matching options in **Settings > Layout**) lets you choose:
+
+- **Card density**: **Comfortable** or **Compact**.
+- **Right-side preview** (tile mode): **PDF & Site** (`PDF + Website`), **PDF only**, or **Off**.
+- **Fetch website favicons** (`card_fetch_site_icons`): on by default; turn off if you do not want Zinc to fetch favicons from websites in your library.
+- **Fields**: toggle the star button, tag badges, venue/publication, abstract snippet, DOI, citation key, item type & attachment icons, unread dots, and selection checkboxes.
+- **Action buttons**: turn the action bar on or off, and toggle individual actions (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**).
+
+**Reset Defaults** restores the defaults.
 
 **Customising columns.** In the Classic view the column picker follows Zotero's list: Title, Creator, Item Type, Date, Year, Publisher, Publication, Journal Abbr, Language, Accessed, Library Catalog, Call Number, Rights, Date Added, Date Modified, Archive, Loc. in Archive, Place, Volume, Edition, Number, Pages, Issue, Series, Section, Short Title, Extra, Citation Key, Attachments, Notes and DOI, plus any other field the item schema defines. The default columns are Title, Creator, Year, Publication, Date Added and Attachments.
 

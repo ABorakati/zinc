@@ -72,7 +72,7 @@ This is on by default. You can run it yourself on a standalone PDF with **Retrie
 
 ## The browser connector
 
-To save from a web page with the browser's own button, install a connector extension. On Windows there are two routes, and they can be used side by side. On Linux and macOS only the first route is available.
+To save from a web page with the browser's own button, install a connector extension. Two routes work across Windows, Linux and macOS, and they can be used side by side.
 
 ### Route 1: the Zotero port (23119)
 
@@ -86,60 +86,63 @@ How this route behaves:
 
 The Zinc Word add-in on Windows does not use port 23119 — it talks to Zinc on port 23120 (see [Word](word.md)). LibreOffice and WordCraft use Zotero's word-processor port 23116. All of these format citations with the formatter chosen in **Settings > Cite** (see [Formatting mode](citations.md#formatting-mode)).
 
-### Route 2: Zinc's MV3 browser extension (works with or without the app open)
+### Route 2: Zinc Web browser extension (Desktop connector + standalone WASM mode)
 
-Zinc ships its own clean-room Manifest V3 browser extension (`extension/`, `Apache-2.0`) for Chrome, Edge, and Firefox. It connects through a three-tier waterfall — **Desktop HTTP** (when Zinc is open) → **Native Messaging Host** (`zinc-host`, or `zinc-host.exe` on Windows, works with the app closed) → **Embedded Browser WASM Library** (your library compiled to WebAssembly inside the extension, with a clean-room EPUB and web-snapshot reader).
+Zinc ships its own unified, clean-room Manifest V3 browser extension (**Zinc Web**, `extension/`, `Apache-2.0`) for **Chrome, Edge, Brave, Vivaldi and Firefox** on Windows, Linux and macOS. It supports both **Desktop connector mode** and **standalone browser-only WASM mode** through a three-tier waterfall:
 
-To set up the unpacked extension on Windows, open **Settings > Integrations** and use **Browser connector (Edge / Chrome)**:
+1. **Desktop HTTP** (when Desktop Zinc is open);
+2. **Native Messaging Host** (`zinc-host`, host ID `org.zinc.connector_host`, works with Desktop Zinc closed);
+3. **Standalone browser-only WASM library** (your full Zinc library compiled to WebAssembly inside the extension with IndexedDB storage and a clean-room EPUB and web-snapshot reader — works offline with zero local server or desktop install).
 
-1. Click **Install browser connector**. This installs the helper for the current user for Edge and Chrome.
-2. Click **Add to Edge…** or **Add to Chrome…**. The app opens the browser's extensions page and the folder holding the extension. In the browser turn on Developer mode, click **Load unpacked**, and choose that folder. The browser asks you to add the extension yourself; the app cannot do that step for you.
-3. **Uninstall** removes the helper. Remove the extension in the browser as well.
+**Bundled `zinc-host` and automatic updates.** The native-messaging host **`zinc-host`** (`org.zinc.connector_host`) is bundled inside every Desktop installer (Linux AppImage, macOS `.app`, and Windows installer). On Desktop startup, Zinc automatically keeps the installed host (such as `~/.local/bin/zinc-host` on Linux) and browser native-messaging manifests up to date across Chrome, Chromium, Edge, Brave, Vivaldi and Firefox, while preserving any custom or unpacked extension IDs you have registered.
 
-#### Saving with the popup
+To register the native-messaging host or load an unpacked copy of the extension, open **Settings > Integrations** and use **Browser connector**:
 
-Click the Zinc button in the browser's toolbar. The save starts at once, and a popup opens directly under the button, in the app's light or dark look:
+1. Click **Install browser connector** (one click on Windows, Linux or macOS). This installs `zinc-host` and writes the native-messaging manifests for your browsers.
+2. Load the unpacked `Zinc-Extension-<version>.zip` folder in Chrome/Edge/Brave/Vivaldi (`chrome://extensions` / `edge://extensions` → Developer mode → **Load unpacked**) or Firefox (`about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** → `manifest.json`). See [Install](install.md#browser-extension-recommended-default).
+3. **Uninstall** removes the native-messaging host and manifests. Remove the extension in the browser as well.
+
+#### Saving with the popup, Open in Zinc, and Open in Web
+
+Click the Zinc button in the browser's toolbar. The extension detects bibliographic metadata (and forwards the browser tab's favicon so Zinc can pre-warm the card's frameless website icon immediately) and opens a popup under the button in the app's light or dark theme:
 
 ![The save popup: the saved article and its PDF, the collection, and Open PDF, Open in Zinc and Open library](../screenshots/connector-popup-light.png)
 
-- **While saving**: the item and its PDF or snapshot, each with a tick when done. **Cancel** stops the save; anything already saved goes to the Trash.
-- **Collection**: where the item went. Click it to search your collections by name, pick one of your recent collections, or browse the tree. Choosing one moves the item you just saved.
-- **Open PDF** (or **Open snapshot**) opens the saved file in the app's reader. **Open in Zinc** selects the item in the app, starting the app if it is closed. **Open library** opens your library in a browser tab (below), with the item selected.
-- **Remove** moves the item you just saved to the Trash, where you can restore it. It only touches items created by that save.
-
-A save started from the right-click menu opens the same popup where the browser allows it; otherwise the older progress window appears in the page. Tags and a note can't be added in the popup yet: add them in the app.
+- **When a page is already in your library**: an *In your library* banner shows immediately with quick actions:
+  - **Open PDF** (when a PDF is attached) or **Attach PDF** (when the current page is a PDF or offers one);
+  - **Open in Zinc**: raises the Desktop app (starting it if closed), expands any collapsed groups, scrolls to and focuses the item in both **Table** and **Cards** views, and opens the PDF when present;
+  - **Open in Web**: opens or focuses the item directly in **Zinc Web** (via `?item=` / `#item=` deep links) without reloading the WebAssembly app when a Zinc Web tab is already open.
+- **While saving**: pick a **Collection**, add **Tags**, choose whether to attach a PDF, or select multiple results on search pages. **Cancel** stops the save; **Remove** moves items created by that save to the Trash.
 
 #### Your library in the browser
 
 ![Your library in a browser tab: collections, the item list and an item's details](../screenshots/web-library-item-dark.png)
 
-Right-click the Zinc button and choose **Open Zinc library**, or click **Open library** in the popup. Your library opens in a browser tab: the same interface as the app, built for the browser, reading and writing the same library file through the helper, so it works with the app closed. Changes made in the app show up within about two seconds.
+Right-click the Zinc button and choose **Open Zinc library**, or click **Open in Web** in the popup. Your library opens in a browser tab running the same pure-Rust GPUI interface compiled to WebAssembly:
 
-Browsing, searching and item details work, and so do edits: you can change items, collections, tags and notes in the tab, and they are saved to the app's library.
+- **With Desktop Zinc installed**: the tab reads and writes your Desktop library through Desktop HTTP or `zinc-host`, so it works even with Desktop Zinc closed. Changes made in the Desktop app appear automatically.
+- **Standalone browser-only mode (no Desktop app)**: the extension runs a complete local-first Zinc library inside the browser's IndexedDB with zero local server, including search, collections, tags, notes, PDF reading, annotations, Read Aloud (`speechSynthesis`) and `citeproc-rs` citations.
+- **One library per computer**: if you start in standalone browser mode and install Desktop Zinc later, the library tab offers **Move your browser library into Zinc** to copy items, collections, notes, annotations, tags and files into the Desktop library without duplicates.
 
-The helper limits what the tab can do. It refuses account routes (sync, web sync and integrations), routes that act on the computer (open a URL, reveal a file, open an external program, raw files and Mendeley import), and any request that names a local path or a linked file. Use the app for those.
+When connected to Desktop Zinc through `zinc-host`, the helper limits what the browser tab can do: it refuses account routes (sync and integrations), routes that act on the computer (reveal a file, launch external programs, Mendeley import), and requests naming raw local paths. Use the Desktop app for those.
 
-**One library per computer.** When the app is installed, the connector always uses the app's library, so there is no second library to keep in step. If the browser holds a library of its own from before the app was installed, the library tab offers **Move your browser library into Zinc**. It copies items, collections, notes, annotations, tags and files into the app's library, skips anything the app already has, and then empties the browser library.
+The standalone static web bundle (`Zinc-Web-v<version>.zip`) also runs full offline IndexedDB libraries when self-hosted over HTTP/HTTPS (see [Install](install.md#self-hosted-static-web-bundle-zinc-web-vversionzip)).
 
-The plain web page without the extension (the browser edition on the download page) is a read-only demo only.
+**PDFs, EPUBs and snapshots in the browser tab.** Double-click a PDF attachment to read and annotate it (highlights, underlines, notes, ink, zoom, rotate, search, outline, thumbnails, and Read Aloud via browser `speechSynthesis`). Annotations save back to your library and sync like those made on Desktop. EPUBs and saved web snapshots open in Zinc's clean-room reader inside the extension.
 
-**PDFs open in the tab.** Double-click a PDF attachment to read it, as in the app: zoom, rotate, find in the document, the outline and thumbnails. Annotations work too. Highlights, underlines, notes and ink you add or change in the tab are saved to your library and synced like those made in the app. A 10 MB PDF takes about one to three seconds to open, because the file passes through the helper. Pages render in the background, so scrolling stays smooth; on long, image-heavy PDFs, pages may take a moment to appear.
+Desktop-only features not available in the browser tab:
 
-Not available in the browser tab:
-
-- **Reading view**, which needs layout analysis. It shows "Open the PDF in the Zinc app to read it in the reading view", and the toolbar shows **Layout analysis unavailable**. Figure and citation previews still work from the page text, but can miss figures without a caption.
-- **Add Note from Annotations**: use the app.
-- Printing and page editing (rotate or delete pages in the file).
-- EPUBs and web snapshots: they open in a new browser tab, in Zotero's reader. You can highlight and annotate there. Reading view is not available; use the app for that.
+- **Add Note from Annotations**, native system printing, and modifying pages inside a PDF file (rotate/delete pages).
+- Local-disk features such as direct `.bib` file editing, two-way `.bib` auto-export sync, and ZotMoov local folder moves.
 
 Things to know:
 
 - The collection offered as the target is the one selected in the app when it is running; otherwise it is the one last chosen in the popup; otherwise **My Library**.
-- Word, LibreOffice and Google Docs integration is not available through this extension (the Word add-in has its own route; see [Word](word.md)). Proxy support is not provided.
-- The extension and the official Zotero Connector can both be installed, but on sites where you do not want two save buttons, install only one.
-- Saved PDFs are stored straight away; their text may be indexed later, when the app next runs its indexer.
+- Word, LibreOffice and Google Docs integration are handled separately from this extension (see [Word](word.md) and [Existing Zotero plugins & tools](zotero-plugins.md)).
+- The Zinc Web extension and the official Zotero Connector can both be installed side by side, though keeping just one avoids duplicate save buttons.
+- Saved PDFs are stored straight away; their text may be indexed when Desktop Zinc next runs its indexer.
 
-The helper's design, protocol and test setup are described in the repository at `connector-host/README.md`. For developers, see [Architecture](../developer-guide/architecture.md).
+The native host's design, protocol and test setup are described in the repository at `connector-host/README.md`. For developers, see [Architecture](../developer-guide/architecture.md).
 
 ### Updates
 

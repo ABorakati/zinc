@@ -4,6 +4,8 @@ Zinc reads and writes the common reference formats itself, and can use Zotero's 
 
 Importing your existing Zotero library when you first start the app is a separate, one-off step; see [First run](first-run.md). To keep a library in step with Zotero continuously, see [Sync](sync.md).
 
+> **Working directly with a `.bib` file?** You do not have to import a `.bib` file just to browse or edit it. Use **File > Open .bib File…** (or run `zinc-gpui refs.bib` / `zinc-gpui --bib refs.bib`) to open any `.bib` file in an isolated in-memory workspace without touching your main `library.sqlite`, with automatic reload on external editor changes, a **Save** / **Return to Library** banner, and loss-minimizing round-trip writes (`@preamble`, `@string`, `%` comments, untouched entries byte-for-byte, and custom fields like `bdsk-url-1`, `file` and `groups`). To link a collection inside your main library two-way with a `.bib` file on disk, turn on **Two-way sync** on a Better BibTeX automatic export. See [Better BibTeX](better-bibtex.md#direct-bib-file-mode-standalone-bib-library).
+
 ## Import
 
 Open the **Tools** menu (the wrench button in the toolbar) and choose:
