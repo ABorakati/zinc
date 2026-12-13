@@ -124,7 +124,8 @@ fn rewrite_docx_zip(bytes: &[u8], new_document_xml: &str) -> Result<Vec<u8>> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::with_capacity(bytes.len() + 4096)));
 
     for idx in 0..archive.len() {
-        let is_main = archive.name_for_index(idx) == Some(DOCX_MAIN_XML);
+        let is_main =
+            archive.name_for_index(idx).and_then(Result::ok).as_deref() == Some(DOCX_MAIN_XML);
         if is_main {
             let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
             writer
@@ -157,7 +158,7 @@ fn rewrite_odt_zip(bytes: &[u8], new_content_xml: &str) -> Result<Vec<u8>> {
     // ODF specification requires `mimetype` to be the first entry, stored uncompressed.
     let mut mimetype_idx: Option<usize> = None;
     for idx in 0..archive.len() {
-        if archive.name_for_index(idx) == Some(ODT_MIMETYPE_ENTRY) {
+        if archive.name_for_index(idx).and_then(Result::ok).as_deref() == Some(ODT_MIMETYPE_ENTRY) {
             mimetype_idx = Some(idx);
             break;
         }
@@ -199,7 +200,8 @@ fn rewrite_odt_zip(bytes: &[u8], new_content_xml: &str) -> Result<Vec<u8>> {
         if Some(idx) == mimetype_idx {
             continue;
         }
-        let is_content = archive.name_for_index(idx) == Some(ODT_CONTENT_XML);
+        let is_content =
+            archive.name_for_index(idx).and_then(Result::ok).as_deref() == Some(ODT_CONTENT_XML);
         if is_content {
             let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
             writer
@@ -2761,7 +2763,10 @@ mod tests {
         // Verify `mimetype` is entry 0 and Stored uncompressed, and `styles.xml` is untouched.
         {
             let mut archive = ZipArchive::new(Cursor::new(&out1)).expect("reopen odt");
-            assert_eq!(archive.name_for_index(0), Some(ODT_MIMETYPE_ENTRY));
+            assert_eq!(
+                archive.name_for_index(0).and_then(Result::ok).as_deref(),
+                Some(ODT_MIMETYPE_ENTRY)
+            );
             let m = archive.by_index_raw(0).expect("mimetype raw");
             assert_eq!(m.compression(), CompressionMethod::Stored);
         }

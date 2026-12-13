@@ -62,10 +62,10 @@ v8 = { version = "150.4.0", default-features = false, features = ["use_custom_li
 wasmtime = { version = "50.0.2", default-features = false, features = ["runtime", "component-model", "cranelift", "parallel-compilation"] }
 tiny_http = "0.12"
 ureq = "3"
-wry = "0.53"
+wry = "0.58"
 raw-window-handle = "0.6"
 # Velopack desktop installer & auto-updater (trial, behind the `velopack` feature).
-velopack = "1.2"
+velopack = "1.3.39-g8d2844f"
 # `access(2)` for the macOS updater's "can this user replace Zinc.app" check.
 libc = "0.2"
 # Pure-Rust mimalloc-style global allocator for desktop binaries.

@@ -1,4 +1,4 @@
-//! Cross-platform embedded native webview host built on `wry 0.53`.
+//! Cross-platform embedded native webview host built on `wry 0.58`.
 //!
 //! Creates a native child webview attached to a GPUI `Window` via `raw_window_handle::HasWindowHandle`
 //! (Windows HWND -> WebView2, macOS NSView -> WKWebView, Linux X11 -> WebKitGTK), persists cookies
