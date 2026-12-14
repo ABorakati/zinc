@@ -1539,6 +1539,30 @@ fn main() {
         app.run();
     }
 
+    // One-shot AOT compiler fast-path: compiles `translator_guest.wasm.gz` to a native `.cwasm`
+    // artifact and exits immediately so Cranelift's peak compilation RSS is returned to the OS
+    // instead of lingering in the desktop app process.
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("--compile-translator-aot") {
+            let (Some(in_wasm_gz), Some(out_cwasm), None) = (args.next(), args.next(), args.next())
+            else {
+                eprintln!("usage: zinc-gpui --compile-translator-aot <in_wasm_gz> <out_cwasm>");
+                std::process::exit(2);
+            };
+            match zn_wasm_runtime::translator_wasm::compile_translator_aot_file(
+                Path::new(&in_wasm_gz),
+                Path::new(&out_cwasm),
+            ) {
+                Ok(()) => std::process::exit(0),
+                Err(err) => {
+                    eprintln!("compile-translator-aot failed: {err:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
     // Packaging mode: precompile every shipped JavaScript file (citeproc-js, Zotero translators)
     // to QuickJS bytecode (plus a V8 startup snapshot of citeproc-js when built with V8) and
     // exit. Runs before logging, windowing and any library access.

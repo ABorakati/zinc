@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "zn-translator-guest"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+name = "translator_guest"
+crate-type = ["cdylib"]
+
+[dependencies]
+lumen = { git = "https://github.com/lucid-softworks/lumen", rev = "cea8b8ce2de35d0d1349483ace09671e5e9f7ca2", default-features = false, features = ["embed"] }
+
+[build-dependencies]
+lumen = { git = "https://github.com/lucid-softworks/lumen", rev = "cea8b8ce2de35d0d1349483ace09671e5e9f7ca2", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "warn"

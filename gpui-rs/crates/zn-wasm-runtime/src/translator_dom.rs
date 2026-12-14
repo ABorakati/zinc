@@ -1,11 +1,12 @@
 //! Native HTML parsing for the translator sandbox's DOM (`translator_js`).
 //!
 //! The sandbox DOM is a small JavaScript shim. Its own character-by-character HTML parser needs
-//! seconds in interpreted QuickJS on a multi-megabyte article page. This module parses the page
-//! with `html5ever` (the HTML5 algorithm Gecko and parse5 follow, with the full named-entity
-//! table) in a few milliseconds and hands the tree directly to QuickJS as `[Int32Array, string[]]`,
-//! avoiding JSON serialization and `JSON.parse()`. The prelude replays the opcode stream into its
-//! own `Element` / `Node` objects:
+//! seconds in interpreted JS on a multi-megabyte article page. This module parses the page with
+//! `html5ever` (the HTML5 algorithm Gecko and parse5 follow, with the full named-entity table)
+//! in a few milliseconds and transfers the tree across the Wasmtime host boundary as a compact
+//! binary `[ops, strings]` payload, avoiding JSON serialization and `JSON.parse()`. The guest
+//! decodes it directly into `[Int32Array, string[]]` and replays the opcode stream into its own
+//! `Element` / `Node` objects:
 //!
 //! ```text
 //! 1, tag_idx, <n>, k1_idx, v1_idx, ... kN_idx, vN_idx   open an element
@@ -443,28 +444,107 @@ pub(crate) fn parse_html_to_ir(html: &str) -> Option<DomOpsIr> {
     .flatten()
 }
 
-/// Parses `html` with `html5ever` and transfers the resulting DOM IR directly into QuickJS as
-/// `[Int32Array, string[]]`, avoiding JSON serialization and `JSON.parse()`.
-///
-/// Returns JS `null` when the native parser cannot serve the call so the sandbox falls back to its
-/// JavaScript parser.
-pub(crate) fn parse_html_to_js<'js>(
-    ctx: rquickjs::Ctx<'js>,
-    html: String,
-) -> rquickjs::Result<rquickjs::Value<'js>> {
-    let Some(ir) = parse_html_to_ir(&html) else {
-        return Ok(rquickjs::Value::new_null(ctx));
-    };
-    drop(html);
-    let ops_arr = rquickjs::TypedArray::<i32>::new(ctx.clone(), ir.ops)?;
-    let str_arr = rquickjs::Array::new(ctx.clone())?;
-    for (i, s) in ir.strings.iter().enumerate() {
-        str_arr.set(i, s.as_str())?;
+/// Minimum HTML byte length eligible for the single-entry host IR cache.
+const NATIVE_CACHE_MIN_BYTES: usize = 4096;
+/// Maximum HTML byte length eligible for the single-entry host IR cache.
+const NATIVE_CACHE_MAX_BYTES: usize = 2_000_000;
+
+thread_local! {
+    /// Single-entry host cache of `(html, binary_ir)` so consecutive candidate translators running
+    /// in fresh Wasmtime stores against the same page skip re-running `html5ever`.
+    static LAST_NATIVE_DOM_IR: RefCell<Option<(String, Vec<u8>)>> = const { RefCell::new(None) };
+}
+
+/// Encodes [`DomOpsIr`] into the compact little-endian binary wire format read by
+/// `zn-translator-guest`:
+/// `[ops_len: u32][ops: i32 * ops_len][strings_len: u32]([len: u32][utf8_bytes])*`.
+pub(crate) fn encode_ir_binary(ir: &DomOpsIr) -> Option<Vec<u8>> {
+    let ops_len = u32::try_from(ir.ops.len()).ok()?;
+    let strings_len = u32::try_from(ir.strings.len()).ok()?;
+    let string_bytes_total: usize = ir.strings.iter().map(|s| s.len().saturating_add(4)).sum();
+    let total_cap = 8usize
+        .saturating_add(ir.ops.len().saturating_mul(4))
+        .saturating_add(string_bytes_total);
+    let mut out = Vec::with_capacity(total_cap);
+    out.extend_from_slice(&ops_len.to_le_bytes());
+    for &op in &ir.ops {
+        out.extend_from_slice(&op.to_le_bytes());
     }
-    let pair = rquickjs::Array::new(ctx)?;
-    pair.set(0, ops_arr)?;
-    pair.set(1, str_arr)?;
-    Ok(pair.into_value())
+    out.extend_from_slice(&strings_len.to_le_bytes());
+    for s in &ir.strings {
+        let len = u32::try_from(s.len()).ok()?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    Some(out)
+}
+
+/// Decodes a binary [`DomOpsIr`] produced by [`encode_ir_binary`].
+#[cfg(test)]
+pub(crate) fn decode_ir_binary(bytes: &[u8]) -> Option<DomOpsIr> {
+    fn read_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+        let end = pos.checked_add(4)?;
+        let arr: [u8; 4] = bytes.get(*pos..end)?.try_into().ok()?;
+        *pos = end;
+        Some(u32::from_le_bytes(arr))
+    }
+
+    let mut pos = 0usize;
+    let ops_len = read_u32(bytes, &mut pos)? as usize;
+    let mut ops = Vec::with_capacity(ops_len);
+    for _ in 0..ops_len {
+        let raw = read_u32(bytes, &mut pos)?;
+        ops.push(i32::from_le_bytes(raw.to_le_bytes()));
+    }
+    let strings_len = read_u32(bytes, &mut pos)? as usize;
+    let mut strings = Vec::with_capacity(strings_len);
+    for _ in 0..strings_len {
+        let s_len = read_u32(bytes, &mut pos)? as usize;
+        let end = pos.checked_add(s_len)?;
+        let s_bytes = bytes.get(pos..end)?;
+        pos = end;
+        let s = std::str::from_utf8(s_bytes).ok()?.to_owned();
+        strings.push(s);
+    }
+    if pos != bytes.len() {
+        return None;
+    }
+    Some(DomOpsIr { ops, strings })
+}
+
+/// Parses `html` with `html5ever` (reusing the last cached large-page binary IR across candidate
+/// translator runs) and returns the compact binary opcode stream for the WASM guest.
+///
+/// Returns `None` when the native parser is disabled or cannot serve the call so the sandbox
+/// falls back to its JavaScript parser.
+pub(crate) fn parse_html_to_binary_cached(html: &str) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    if DISABLE_NATIVE_DOM.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+
+    let cacheable = html.len() >= NATIVE_CACHE_MIN_BYTES && html.len() <= NATIVE_CACHE_MAX_BYTES;
+    if cacheable {
+        let hit = LAST_NATIVE_DOM_IR.with(|cell| {
+            let guard = cell.borrow();
+            guard
+                .as_ref()
+                .filter(|(cached_html, _)| cached_html == html)
+                .map(|(_, bytes)| bytes.clone())
+        });
+        if let Some(bytes) = hit {
+            return Some(bytes);
+        }
+    }
+
+    let ir = parse_html_to_ir(html)?;
+    let encoded = encode_ir_binary(&ir)?;
+    if cacheable {
+        LAST_NATIVE_DOM_IR.with(|cell| {
+            *cell.borrow_mut() = Some((html.to_owned(), encoded.clone()));
+        });
+    }
+    Some(encoded)
 }
 
 #[cfg(test)]
@@ -667,40 +747,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_html_to_js_transfers_typed_array_and_string_pool() {
-        let rt = rquickjs::Runtime::new().unwrap();
-        let ctx = rquickjs::Context::full(&rt).unwrap();
-        ctx.with(|ctx| {
-            let f = rquickjs::Function::new(ctx.clone(), parse_html_to_js).unwrap();
-            ctx.globals().set("__zn_parse_html_native", f).unwrap();
+    fn encode_ir_binary_round_trips_ops_and_string_pool() {
+        let html =
+            "<div class=\"k\"><span class=\"k\">Caf\u{00e9}\n\"q\"\\s</span><!--note--></div>";
+        let expected = ir(html);
+        let encoded = encode_ir_binary(&expected).expect("binary encoding should succeed");
+        let decoded = decode_ir_binary(&encoded).expect("binary decoding should succeed");
+        assert_eq!(decoded, expected);
 
-            let html =
-                "<div class=\"k\"><span class=\"k\">Caf\u{00e9}\n\"q\"\\s</span><!--note--></div>";
-            let expected = ir(html);
-            ctx.globals().set("__html", html).unwrap();
-
-            let ok: bool = ctx
-                .eval(
-                    r#"
-                    (() => {
-                        const res = __zn_parse_html_native(__html);
-                        if (!Array.isArray(res) || res.length !== 2) return false;
-                        const [ops, strings] = res;
-                        if (!(ops instanceof Int32Array)) return false;
-                        if (!Array.isArray(strings)) return false;
-                        globalThis.__ops = Array.from(ops);
-                        globalThis.__strings = strings;
-                        return true;
-                    })()
-                    "#,
-                )
-                .unwrap();
-            assert!(ok, "expected [Int32Array, string[]] from parse_html_to_js");
-
-            let js_ops: Vec<i32> = ctx.globals().get("__ops").unwrap();
-            let js_strings: Vec<String> = ctx.globals().get("__strings").unwrap();
-            assert_eq!(js_ops, expected.ops);
-            assert_eq!(js_strings, expected.strings);
-        });
+        // Truncated or trailing-garbage payloads must fail cleanly.
+        assert_eq!(decode_ir_binary(&encoded[..encoded.len() - 1]), None);
+        let mut extra = encoded;
+        extra.push(0);
+        assert_eq!(decode_ir_binary(&extra), None);
     }
 }

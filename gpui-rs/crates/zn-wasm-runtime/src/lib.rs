@@ -4,9 +4,9 @@
 //! 1. **Zotero Translator Index (`TranslatorCatalog`)** — pure-Rust metadata indexer over
 //!    all 752 Zotero translators in `core/vendor/zotero/translators/*.js` with priority-sorted
 //!    URL regex/substring matching.
-//! 2. **Wasmtime 50.0.3 Sandbox Engine (`WasmSandboxEngine`)** — fuel-metered, epoch-interruptible,
-//!    memory-limited (`StoreLimitsBuilder`) sandbox with `.cwasm` AOT precompilation disk cache
-//!    and Wizer-preinitialized QuickJS translator execution.
+//! 2. **Wasmtime 50 Sandbox Engine (`WasmSandboxEngine` + `translator_wasm`)** — fuel-metered,
+//!    epoch-interruptible, memory-limited (`StoreLimitsBuilder`) sandbox with `.cwasm` AOT
+//!    precompilation disk cache and Lumen `.wasm` translator execution.
 //! 3. **Fast-Path Pure-Rust Bibliographic I/O & Online Identifier Resolution** — auto-detecting
 //!    BibTeX / RIS / CSL-JSON / EndNote / PubMed / MODS / RDF / CSV import & export via `zn-io`,
 //!    plus DOI / arXiv / PMID / PMCID / ISBN resolution via `zn-connector::additems` + `ureq`.
@@ -51,6 +51,8 @@ pub mod translator_metadata;
 pub mod translator_sync;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod translator_vendor;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod translator_wasm;
 pub mod translators;
 pub mod web_extractor;
 
