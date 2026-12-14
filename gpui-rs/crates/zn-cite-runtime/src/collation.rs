@@ -1,24 +1,32 @@
-//! Unicode collation for the desktop QuickJS engine.
+//! Unicode collation for the desktop `citeproc-js` engines (Brimstone and V8).
 //!
-//! QuickJS has no ICU: its `String.prototype.localeCompare` compares UTF-16 code units and it has
-//! no `Intl.Collator`, so citeproc-js bibliographies sorted differently from Zotero (which runs
-//! citeproc-js on Firefox's ICU): "Author10" before "Author2", "Ångström" after "Zoe", and so on.
-//! This module exposes an ICU4X collator (CLDR data compiled in) to QuickJS as two native
-//! functions; `js/quickjs_intl_shim.js` builds `localeCompare` and a minimal `Intl.Collator` on
-//! top of them. The browser edition keeps the page's own `Intl`.
+//! Neither Brimstone (no `Intl.Collator` object, default-options `localeCompare` only) nor V8
+//! (built without ICU data here) exposes full ECMA-402 `Intl.Collator` options, so without this
+//! bridge `citeproc-js` bibliographies would sort differently from Zotero (which runs on Firefox's
+//! ICU): "Author10" before "Author2", "Ångström" after "Zoe", and so on. This module exposes an
+//! ICU4X collator (CLDR data compiled in) as two native functions; `js/quickjs_intl_shim.js`
+//! builds `localeCompare` and a minimal `Intl.Collator` on top of them. The browser edition keeps
+//! the page's own `Intl`.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use anyhow::{Result, anyhow};
+use brimstone_core::runtime::abstract_operations::define_property_or_throw;
+use brimstone_core::runtime::builtin_function::BuiltinFunction;
+use brimstone_core::runtime::error::type_error;
+use brimstone_core::runtime::gc::HandleScopeGuard;
+use brimstone_core::runtime::intrinsics::rust_runtime::RuntimeFunctionPtr;
+use brimstone_core::runtime::{
+    Arguments, Context, EvalResult, Handle, PropertyDescriptor, PropertyKey, Value, to_string,
+};
 use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, Strength};
 use icu_collator::preferences::{CollationCaseFirst, CollationNumericOrdering};
 use icu_collator::{CollatorBorrowed, CollatorPreferences};
 use icu_locale_core::Locale;
-use rquickjs::{Ctx, Function};
 
-/// Installs `localeCompare` / `Intl.Collator` on top of the native collator (QuickJS, and V8,
+/// Installs `localeCompare` / `Intl.Collator` on top of the native collator (Brimstone, and V8,
 /// which is built without ICU data).
 pub(crate) const QUICKJS_INTL_SHIM_JS: &str = include_str!("../js/quickjs_intl_shim.js");
 
@@ -166,36 +174,84 @@ pub(crate) fn compare(id: i32, a: &str, b: &str) -> i32 {
     })
 }
 
-/// Define `__znCollatorNew` / `__znCollatorCompare` and run the shim, which captures and removes
-/// them. Must run before citeproc-js is loaded.
-pub(crate) fn install(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-    let globals = ctx.globals();
-    globals.set(
-        "__znCollatorNew",
-        Function::new(
-            ctx.clone(),
-            |locale: String,
-             sensitivity: String,
-             numeric: String,
-             ignore_punctuation: bool,
-             case_first: String| {
-                collator_id(&Spec {
-                    locale: &locale,
-                    sensitivity: &sensitivity,
-                    numeric: &numeric,
-                    ignore_punctuation,
-                    case_first: &case_first,
-                })
-            },
-        )?,
-    )?;
-    globals.set(
-        "__znCollatorCompare",
-        Function::new(ctx.clone(), |id: i32, a: String, b: String| {
-            compare(id, &a, &b)
-        })?,
-    )?;
-    ctx.eval::<(), _>(QUICKJS_INTL_SHIM_JS)
+fn zn_collator_new(
+    cx: Context,
+    _this_value: Handle<Value>,
+    arguments: Arguments,
+) -> EvalResult<Handle<Value>> {
+    let locale = to_string(cx, arguments.get(cx, 0))?.format()?;
+    let sensitivity = to_string(cx, arguments.get(cx, 1))?.format()?;
+    let numeric = to_string(cx, arguments.get(cx, 2))?.format()?;
+    let ignore_arg = arguments.get(cx, 3);
+    let ignore_punctuation = if ignore_arg.is_bool() {
+        ignore_arg.as_bool()
+    } else {
+        !ignore_arg.is_nullish() && !ignore_arg.is_false()
+    };
+    let case_first = to_string(cx, arguments.get(cx, 4))?.format()?;
+
+    let id = collator_id(&Spec {
+        locale: &locale,
+        sensitivity: &sensitivity,
+        numeric: &numeric,
+        ignore_punctuation,
+        case_first: &case_first,
+    });
+    Ok(cx.smi(id))
+}
+
+fn zn_collator_compare(
+    cx: Context,
+    _this_value: Handle<Value>,
+    arguments: Arguments,
+) -> EvalResult<Handle<Value>> {
+    let id_arg = arguments.get(cx, 0);
+    let id = if id_arg.is_smi() {
+        id_arg.as_smi()
+    } else if id_arg.is_number() {
+        id_arg.as_number() as i32
+    } else {
+        -1
+    };
+    let a = to_string(cx, arguments.get(cx, 1))?.format()?;
+    let b = to_string(cx, arguments.get(cx, 2))?.format()?;
+    Ok(cx.smi(compare(id, &a, &b)))
+}
+
+fn install_global_fn(
+    mut cx: Context,
+    name: &'static str,
+    function_ptr: RuntimeFunctionPtr,
+    length: u32,
+) -> EvalResult<()> {
+    let Some(function_id) = cx.rust_runtime_functions.register(function_ptr) else {
+        return type_error(cx, "Brimstone runtime function registry is full");
+    };
+    let realm = cx.initial_realm();
+    let global = realm.global_object().as_object();
+    let name_str = cx.alloc_static_string(name)?;
+    let name_key = PropertyKey::string_handle(cx, name_str)?;
+    let func = BuiltinFunction::create_custom(cx, function_id, length, name_key, realm, None)?;
+    let desc = PropertyDescriptor::non_enumerable_data(func.as_value());
+    define_property_or_throw(cx, global, name_key, desc)?;
+    Ok(())
+}
+
+/// Define `__znCollatorNew` / `__znCollatorCompare` on Brimstone's global object and run the shim,
+/// which captures and removes them. Must run before `citeproc-js` is loaded.
+pub(crate) fn install(mut cx: Context) -> Result<()> {
+    {
+        let _scope = HandleScopeGuard::new(cx);
+        let res = cx.with_initial_realm_stack_frame(cx.initial_realm_ptr(), |cx| {
+            install_global_fn(cx, "__znCollatorNew", zn_collator_new, 5)?;
+            install_global_fn(cx, "__znCollatorCompare", zn_collator_compare, 3)?;
+            Ok(())
+        });
+        if let Err(err) = res {
+            return Err(crate::quickjs_worker::format_eval_error(cx, err));
+        }
+    }
+    crate::quickjs_worker::eval_script(cx, "quickjs_intl_shim.js", QUICKJS_INTL_SHIM_JS)
 }
 
 #[cfg(test)]

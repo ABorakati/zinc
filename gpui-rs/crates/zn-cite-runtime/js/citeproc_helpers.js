@@ -1,5 +1,5 @@
 // Shared citeproc-js glue: installed as globalThis.__znFormatItems / __znFormatDocument.
-// Used verbatim by the desktop QuickJS worker (rquickjs) and the browser edition, so both
+// Used verbatim by the desktop JS workers (Brimstone / V8) and the browser edition, so both
 // editions format identically. Requires globalThis.CSL (see citeproc_wrap_head.js).
 (function() {
     "use strict";

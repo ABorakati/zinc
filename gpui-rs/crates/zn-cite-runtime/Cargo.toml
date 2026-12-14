@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-# Run citeproc-js on V8 on desktop (QuickJS stays available and is the fallback).
+# Run citeproc-js on V8 on desktop (Brimstone stays available and is the fallback).
 v8 = ["dep:v8"]
 
 [dependencies]
@@ -29,8 +29,8 @@ flate2 = "1"
 hmac = "0.12"
 sha2 = "0.10"
 getrandom = "0.3"
-# `allocator`: the citeproc worker counts its heap bytes (cheap memory checks).
-rquickjs = { workspace = true, features = ["allocator"] }
+# Pure-Rust JS engine hosting optional citeproc-js on desktop.
+brimstone_core.workspace = true
 icu_collator.workspace = true
 icu_locale_core.workspace = true
 v8 = { workspace = true, optional = true }

@@ -1,13 +1,12 @@
 //! Liveness, per-request time limit and failure reporting shared by the desktop citeproc-js
-//! workers (`quickjs_worker`, `v8_worker`).
+//! workers (`quickjs_worker` on Brimstone, `v8_worker` on V8).
 //!
 //! Each worker runs one request at a time. [`WorkerHealth`] records when the current request
-//! started; past the time limit the engine is told to stop it (QuickJS: interrupt handler, V8:
-//! `terminate_execution` from a watchdog thread) and the request fails with
-//! [`FailureKind::TimedOut`]. Callers never block forever: they wait in short slices and give up
-//! when the worker thread is gone or a request has run far past the limit without the engine
-//! stopping it ([`FailureKind::Wedged`]), in which case the worker is marked dead and the runtime
-//! starts a new one.
+//! started; past the time limit V8 stops it in-place (`terminate_execution` from a watchdog
+//! thread, failing with [`FailureKind::TimedOut`]). Callers never block forever: they wait in
+//! short slices and give up when the worker thread is gone or a request has run past the limit
+//! without returning ([`FailureKind::Wedged`]), in which case the worker is marked dead and the
+//! runtime starts a new one.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +23,7 @@ pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const REPLY_POLL: Duration = Duration::from_millis(200);
 /// After a request was stopped, the worker may run a little clean-up script; if that runs
 /// past this too, it is stopped again (and so on).
+#[cfg(any(feature = "v8", test))]
 const STOP_AGAIN_AFTER: Duration = Duration::from_secs(2);
 /// How long a caller whose reply channel closed waits for a stopping worker thread to finish
 /// exiting, to tell a clean exit ([`FailureKind::Stopped`]) from a crashed request.
@@ -51,6 +51,7 @@ pub(crate) enum FailureKind {
     /// The request panicked on the worker thread; the worker itself carries on.
     Crashed,
     /// The request ran past the time limit and was stopped; the worker carries on.
+    #[cfg_attr(not(any(feature = "v8", test)), allow(dead_code))]
     TimedOut,
     /// A request ran far past the time limit and the engine did not stop it: the worker is
     /// abandoned (marked dead) so a new one is started.
@@ -78,6 +79,7 @@ impl EngineFailure {
         )
     }
 
+    #[cfg_attr(not(any(feature = "v8", test)), allow(dead_code))]
     pub fn timed_out(limit: Duration) -> anyhow::Error {
         Self::new(
             FailureKind::TimedOut,
@@ -104,9 +106,11 @@ pub(crate) fn engine_failure(err: &anyhow::Error) -> Option<FailureKind> {
         .map(|f| f.kind)
 }
 
-/// The engine hit its heap limit (both engines report "out of memory").
+/// The engine hit its heap limit (V8 reports "out of memory"; Brimstone reports "Ran out of heap
+/// memory" and our error formatter also prefixes "out of memory").
 pub(crate) fn is_out_of_memory(err: &anyhow::Error) -> bool {
-    format!("{err:#}").contains("out of memory")
+    let msg = format!("{err:#}");
+    msg.contains("out of memory") || msg.contains("out of heap memory")
 }
 
 /// Message of a caught panic payload.
@@ -136,6 +140,7 @@ struct Slot {
 
 impl Slot {
     /// When the running request is (next) due to be stopped.
+    #[cfg(any(feature = "v8", test))]
     fn due(&self) -> Option<Instant> {
         self.started
             .map(|t| t + self.timeout + STOP_AGAIN_AFTER * self.fires)
@@ -222,6 +227,7 @@ impl WorkerHealth {
 
     /// Worker side, during a request: `true` once, after the time limit first fired, so the
     /// request reports [`FailureKind::TimedOut`] exactly once.
+    #[cfg_attr(not(any(feature = "v8", test)), allow(dead_code))]
     pub fn take_timeout(&self) -> bool {
         let mut s = self.lock();
         if s.fires > 0 && !s.reported {
@@ -237,20 +243,6 @@ impl WorkerHealth {
     #[cfg(any(feature = "v8", test))]
     pub fn take_stop(&self) -> bool {
         std::mem::take(&mut self.lock().pending)
-    }
-
-    /// QuickJS interrupt handler: `true` when the running request passes its limit, and again
-    /// after each [`STOP_AGAIN_AFTER`] (an interrupt cannot be caught by JS, so one unwinds the
-    /// script; the next one stops clean-up code that runs too long).
-    pub fn check_deadline(&self) -> bool {
-        let mut s = self.lock();
-        match s.due() {
-            Some(due) if Instant::now() >= due => {
-                s.fires += 1;
-                true
-            }
-            _ => false,
-        }
     }
 
     /// The running request is far past its limit: the engine failed to stop it.
@@ -421,7 +413,11 @@ mod tests {
             assert!(health.take_timeout());
             assert!(!health.take_timeout(), "reported once");
             assert!(health.end());
-            assert_eq!(fired.load(Ordering::SeqCst), round, "one stop within the grace");
+            assert_eq!(
+                fired.load(Ordering::SeqCst),
+                round,
+                "one stop within the grace"
+            );
         }
         // A quick request is not stopped.
         health.begin();

@@ -4,7 +4,7 @@
 // output changed (renumbering, ibid./subsequent, disambiguation included).
 //
 // Installed as globalThis.__znSession(op, argsJson) -> resultJson. Used verbatim by the desktop
-// QuickJS worker (rquickjs) and the browser edition, after citeproc_helpers.js. Requires
+// desktop JS workers (Brimstone / V8) and the browser edition, after citeproc_helpers.js. Requires
 // globalThis.CSL. Every error message starts with a code the host matches on:
 //   ZN_SESSION_MISSING  no session under that key (evicted, closed, or never opened)
 //   ZN_SESSION_STALE    the request names citations the session does not know (out of sync)
