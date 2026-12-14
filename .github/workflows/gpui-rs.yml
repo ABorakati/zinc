@@ -118,7 +118,7 @@ jobs:
               echo "FORGE_STORE_S3_ACCESS_KEY_ID=$S3_ACCESS_KEY_ID"
               echo "FORGE_STORE_S3_SECRET_ACCESS_KEY=$S3_SECRET_ACCESS_KEY"
               echo "FORGE_STORE_S3_PATH_STYLE=true"
-              echo "FORGE_STORE_S3_PREFIX=forge/$GITHUB_JOB"
+              echo "FORGE_STORE_S3_PREFIX=forge/shared"
               if [ "$S3_WRITE" = true ]; then echo "FORGE_STORE_S3_READ_ONLY=false"; else echo "FORGE_STORE_S3_READ_ONLY=true"; fi
             fi
           } >> "$GITHUB_ENV"
@@ -162,7 +162,7 @@ jobs:
               "FORGE_STORE_S3_ACCESS_KEY_ID=$env:S3_ACCESS_KEY_ID"
               "FORGE_STORE_S3_SECRET_ACCESS_KEY=$env:S3_SECRET_ACCESS_KEY"
               "FORGE_STORE_S3_PATH_STYLE=true"
-              "FORGE_STORE_S3_PREFIX=forge/$env:GITHUB_JOB"
+              "FORGE_STORE_S3_PREFIX=forge/shared"
               "FORGE_STORE_S3_READ_ONLY=$ro"
             ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           }
@@ -203,6 +203,34 @@ jobs:
           curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C gpui-rs/target/citeproc --strip-components=1 package/citeproc_commonjs.js
           echo "ZN_CITEPROC_JS=$GITHUB_WORKSPACE/gpui-rs/target/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
 
+      - name: Decide whether to run slow citeproc-js parity/session suite
+        id: cite-scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Always run the full citation suite on main, release tags, and manual dispatches.
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$PR_BASE_SHA" ]; then
+            echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # On PRs, run zn-cite-runtime (incl. 5-7 min citeproc-js parity/session fuzzing) only when
+          # citation code, workspace manifests/lockfile, or this workflow changed; fail-open to true.
+          if git fetch --no-tags --depth=1 origin "$PR_BASE_SHA" 2>/dev/null \
+            && CHANGED=$(git diff --name-only "$PR_BASE_SHA" HEAD 2>/dev/null); then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-runtime/|core/native/crates/zn-cite/|gpui-rs/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+              echo "Citation/workspace files changed — running full zn-cite-runtime suite."
+              echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "No citation/workspace files changed on PR — skipping slow zn-cite-runtime parity/session suite."
+              echo "run_cite_runtime=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Could not compute PR diff — defaulting to full suite."
+            echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run gpui-rs workspace tests (including zn-ui-tests)
         id: workspace-tests
         shell: bash
@@ -210,14 +238,19 @@ jobs:
         # app's 30 s per-request limit; give the tests room so they test output, not speed.
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
-        # On Linux and macOS, `forge test --fast` does what nextest's `ci` profile does (each test in its own process, in
-        # parallel, every test run, slow tests reported after 60 s); `forge nextest` would skip the Forge backend.
+          RUN_CITE_RUNTIME: ${{ steps.cite-scope.outputs.run_cite_runtime }}
+        # On Linux, macOS, and Windows, `forge test --fast` does what nextest's `ci` profile does (each test in its own
+        # process, in parallel, every test run, slow tests reported after 60 s); `forge nextest` would skip Forge.
         run: |
           TARGET_DIR="${ZN_TARGET_DIR:-gpui-rs/target}"
+          EXTRA_ARGS=()
+          if [ "${RUN_CITE_RUNTIME:-true}" = "false" ]; then
+            EXTRA_ARGS+=(--exclude zn-cite-runtime)
+          fi
           if [ "${ZN_CARGO:-}" = forge ]; then
-            forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --workspace --locked --target-dir "$TARGET_DIR"
+            forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --workspace "${EXTRA_ARGS[@]}" --locked --target-dir "$TARGET_DIR"
           else
-            cargo nextest run --manifest-path gpui-rs/Cargo.toml --workspace --locked --profile ci --target-dir "$TARGET_DIR"
+            cargo nextest run --manifest-path gpui-rs/Cargo.toml --workspace "${EXTRA_ARGS[@]}" --locked --profile ci --target-dir "$TARGET_DIR"
           fi
 
       - name: Run gpui-rs doctests
