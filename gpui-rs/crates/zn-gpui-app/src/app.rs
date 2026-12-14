@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,7 +26,8 @@ use zn_ui_state::{
     SectionDestination, ShortcutRegistry, StandaloneBibStatus, SyncState, ToastKind,
 };
 use zn_ui_theme::{
-    ButtonVariant, ThemeTokens, button, format_number, hot_call, icon, mix_hsla, with_alpha,
+    ButtonVariant, CloseWindow, ThemeTokens, button, format_number, hot_call, icon, mix_hsla,
+    window_frame, with_alpha,
 };
 use zn_ui_webview::{
     is_image_tab_content_type, is_web_tab_content_type, ImageViewerView, WebTabKind, WebTabView,
@@ -218,6 +220,9 @@ fn is_epub_attachment(content_type: &str, file_path: Option<&str>) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("epub"))
 }
 
+/// A window's should-close checks: `true` lets the window close.
+pub type CloseRequest = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+
 pub struct ZincApp {
     state: Entity<AppState>,
     top_bar: Entity<TopBarView>,
@@ -263,6 +268,9 @@ pub struct ZincApp {
     /// Shared flag set when the user explicitly chooses Quit (keyboard shortcut, menu, or tray).
     #[cfg(not(target_arch = "wasm32"))]
     explicit_quit: Option<Arc<AtomicBool>>,
+    /// The checks the desktop's close button runs (`Window::on_window_should_close`), run by the
+    /// close button Zinc draws when the desktop draws no title bar. `None` closes straight away.
+    close_request: Option<CloseRequest>,
     /// Standalone floating OS window hosting the active word-processor dialog (`Add Citation`,
     /// `Document Preferences`, `Edit Bibliography`) so the main library window stays hidden/behind.
     #[cfg(not(target_arch = "wasm32"))]
@@ -832,6 +840,7 @@ impl ZincApp {
             last_background_mode: None,
             #[cfg(not(target_arch = "wasm32"))]
             explicit_quit: None,
+            close_request: None,
             #[cfg(not(target_arch = "wasm32"))]
             integration_dialog_window: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -3159,7 +3168,8 @@ impl ZincApp {
             cx,
         );
 
-        div()
+        let close_request = self.close_request.clone();
+        let root = div()
             .id("zinc-root")
             .relative()
             .flex()
@@ -3181,6 +3191,16 @@ impl ZincApp {
             .on_action(cx.listener(Self::on_sync_now))
             .on_action(cx.listener(Self::on_open_sync_status))
             .on_action(cx.listener(Self::on_dismiss_overlay))
+            // The window's own close button (see `window_frame`). Not a `cx.listener`: the
+            // should-close checks read this view.
+            .on_action(move |_: &CloseWindow, window, cx| {
+                if close_request
+                    .as_ref()
+                    .is_none_or(|should_close| should_close(window, cx))
+                {
+                    window.remove_window();
+                }
+            })
             .on_mouse_move(cx.listener(Self::on_drag_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_drag_end))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_drag_end))
@@ -3257,7 +3277,18 @@ impl ZincApp {
                 )
             })
             // Global overlays: popup menus, modal dialogs, toasts
-            .child(self.overlay_host.clone())
+            .child(self.overlay_host.clone());
+
+        // Where the desktop draws no window frame (GNOME on Wayland): a border and resize edges.
+        window_frame(root, true, window, &theme)
+    }
+}
+
+impl ZincApp {
+    /// Make the close button Zinc draws (when the desktop draws no title bar) run the same checks
+    /// as the desktop's close button.
+    pub fn set_close_request(&mut self, close_request: CloseRequest) {
+        self.close_request = Some(close_request);
     }
 }
 

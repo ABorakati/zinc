@@ -4,16 +4,25 @@ use gpui::{
     Window,
 };
 use zn_ui_state::{ActiveTab, AppState, MenuAction, PopupMenuItem, ReaderTabInfo, ViewMode};
-use zn_ui_theme::{hot_call, icon, icon_button, with_alpha, ThemeMode, ThemeTokens, WhenExt};
+use zn_ui_theme::{
+    client_decorations, hot_call, icon, icon_button, window_control_buttons, window_drag_area,
+    with_alpha, ThemeMode, ThemeTokens, WhenExt, WindowDragState,
+};
 
 pub struct TopBarView {
     state: Entity<AppState>,
+    /// Where the desktop does not draw a title bar (GNOME on Wayland), the empty parts of the top
+    /// bar stand in for one.
+    window_drag: WindowDragState,
 }
 
 impl TopBarView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
-        Self { state }
+        Self {
+            state,
+            window_drag: WindowDragState::default(),
+        }
     }
 
     fn render_inner(
@@ -29,6 +38,9 @@ impl TopBarView {
             1280.0
         };
         let is_narrow = eff_w < 500.0;
+        // The desktop draws no title bar, so the top bar carries the window buttons and its empty
+        // space moves the window.
+        let draws_title_bar = client_decorations(window).is_some();
 
         let (show_menubar, active_tab, reader_tabs, settings_open, left_open, right_open) = {
             let st = self.state.read(cx);
@@ -53,7 +65,7 @@ impl TopBarView {
             .font_family(theme.font_sans.clone());
 
         if show_menubar {
-            root = root.child(self.render_menubar(&theme, cx));
+            root = root.child(self.render_menubar(&theme, draws_title_bar, cx));
         }
 
         root.child(
@@ -107,6 +119,7 @@ impl TopBarView {
                     &reader_tabs,
                     settings_open,
                     eff_w,
+                    draws_title_bar,
                     &theme,
                     cx,
                 ))
@@ -118,11 +131,19 @@ impl TopBarView {
                     is_narrow,
                     &theme,
                     cx,
-                )),
+                ))
+                .when(draws_title_bar, |row| {
+                    row.child(window_control_buttons(window, &theme))
+                }),
         )
     }
 
-    fn render_menubar(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_menubar(
+        &self,
+        theme: &ThemeTokens,
+        draws_title_bar: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         const MENUS: &[(&str, &str)] = &[
             ("file", "File"),
             ("edit", "Edit"),
@@ -178,6 +199,14 @@ impl TopBarView {
                             .whitespace_nowrap()
                             .child(label),
                     ),
+            );
+        }
+
+        if draws_title_bar {
+            row = row.child(
+                window_drag_area("menubar-drag-area", &self.window_drag)
+                    .flex_1()
+                    .h(px(24.)),
             );
         }
 
@@ -673,12 +702,14 @@ impl TopBarView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_tab_strip(
         &self,
         active_tab: &ActiveTab,
         reader_tabs: &[ReaderTabInfo],
         settings_open: bool,
         eff_w: f32,
+        draws_title_bar: bool,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -948,6 +979,17 @@ impl TopBarView {
                             }))
                             .child(icon("x", 12., theme.muted_foreground)),
                     ),
+            );
+        }
+
+        // The space after the tabs moves the window, as a browser's tab strip does. It keeps a
+        // little room for that even when the tabs are squeezed.
+        if draws_title_bar {
+            strip = strip.child(
+                window_drag_area("topbar-drag-area", &self.window_drag)
+                    .flex_1()
+                    .min_w(px(24.))
+                    .h(px(32.)),
             );
         }
 

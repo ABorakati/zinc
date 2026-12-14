@@ -8,6 +8,7 @@ pub mod primitives;
 pub mod telemetry;
 pub mod text_input;
 pub mod tokens;
+pub mod window_chrome;
 
 pub use assets::{
     ZincAssets, ensure_font_choice_loaded, ensure_font_family_loaded, icon,
@@ -37,6 +38,10 @@ pub use tokens::{
     ThemeAppearance, ThemeMode, ThemeTokens, TintedPillColors, TitleFontChoice, attachment_icon,
     collection_folder_color, default_custom_journal, item_type_icon, item_type_label, mix_hsla,
     parse_hex_color, with_alpha,
+};
+pub use window_chrome::{
+    CloseWindow, WindowDragState, client_decorations, window_control_buttons, window_drag_area,
+    window_frame,
 };
 
 #[cfg(all(feature = "hot-reload", not(target_arch = "wasm32")))]
