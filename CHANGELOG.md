@@ -19,6 +19,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Fixed
 - **Restart to Update on macOS:** a Zinc.app installed from the `.pkg` now asks for an administrator password once and updates, instead of starting the old version again with no message.
 - **Reopening Zinc from the Dock on macOS:** after the red close button, clicking Zinc's Dock icon brings the library window back as you left it. On Windows and Linux, closing the window still quits Zinc. With **Background daemon** (or **System tray** without a tray icon), closing on macOS now quits Zinc after the handoff, as on Windows and Linux.
+- **Zooming in the PDF reader keeps your place:** the zoom buttons, `Ctrl+=` / `Ctrl+-`, Fit Width and Fit Page now zoom the page you are reading instead of jumping somewhere else in the document, and the view also stays put when Fit Width changes size because the window or the sidebar did. `Ctrl` + mouse wheel (`Cmd` + wheel on macOS) zooms around the pointer without scrolling the page, and turning the wheel away from you now zooms in, as in the image viewer. On a touchpad it zooms by how far your fingers move.
+- **Page thumbnails follow the pages:** as you scroll through a PDF, the thumbnail list keeps the current page's thumbnail in view, and the highlighted thumbnail and the page number in the toolbar no longer lag a page behind. The list can still be scrolled by hand to look at other pages.
 
 ## [0.4.11] - 2026-12-11
 
