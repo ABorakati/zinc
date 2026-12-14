@@ -368,18 +368,21 @@ mod tests {
             "embedded CHANGELOG.md must yield at least one release"
         );
         assert!(releases.len() <= MAX_RECENT_RELEASES);
-        assert_eq!(releases[0].version, "Unreleased");
-        let added = releases[0]
+        let v050 = releases
+            .iter()
+            .find(|r| r.version == "0.5.0")
+            .expect("embedded CHANGELOG.md must include 0.5.0");
+        let added = v050
             .groups
             .iter()
             .find(|g| g.heading == "Added")
-            .expect("Unreleased must include an Added group");
+            .expect("0.5.0 must include an Added group");
         assert!(
             added
                 .items
                 .iter()
                 .any(|item| item.title.contains("What's New")),
-            "Unreleased Added highlights should include What's New"
+            "0.5.0 Added highlights should include What's New"
         );
         assert!(
             releases.iter().any(|r| r.version == "0.4.11"),

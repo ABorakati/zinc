@@ -598,7 +598,7 @@ fn settings_cite_view_renders_and_searches_universal_citation_picker_controls(
         "settings-cite-universal-open-now",
         "settings-cite-universal-hk-preset-0",
         "settings-cite-universal-fmt-0",
-        "settings-cite-universal-fmt-3",
+        "settings-cite-universal-fmt-4",
         "settings-cite-universal-latex-0",
         "settings-cite-universal-latex-1",
     ] {
@@ -618,7 +618,7 @@ fn settings_cite_view_renders_and_searches_universal_citation_picker_controls(
 
     // Mutate settings through real UI clicks: default format -> Pandoc, LaTeX -> \parencite,
     // toggle global hotkey off.
-    click_selector(vcx, &settings, "settings-cite-universal-fmt-3", 1024., 760.);
+    click_selector(vcx, &settings, "settings-cite-universal-fmt-4", 1024., 760.);
     click_selector(
         vcx,
         &settings,

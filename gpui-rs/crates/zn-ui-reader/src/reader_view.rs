@@ -960,8 +960,8 @@ pub struct ReaderView {
     popover_hide_gen: u64,
     /// Suppresses hover cards while scrolling and delays them until the cursor rests.
     hover_guard: hover_guard::HoverScrollGuard,
-    /// Ensures at most one background scroll-cooldown timer runs during an active scroll gesture.
-    scroll_cooldown_task_active: bool,
+    /// Single active scroll-cooldown timer task; replacing it cancels any prior timer immediately.
+    scroll_cooldown_task: Option<gpui::Task<()>>,
     /// Navigation history (like Zotero's reader): places the reader jumped away from.
     nav_back: Vec<NavLocation>,
     /// Places Back came from, so Forward can return to them. Cleared by any new jump.
@@ -1405,7 +1405,7 @@ impl ReaderView {
             popover_card_hovered: false,
             popover_hide_gen: 0,
             hover_guard: hover_guard::HoverScrollGuard::new(),
-            scroll_cooldown_task_active: false,
+            scroll_cooldown_task: None,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             jump_highlight: None,
@@ -2650,36 +2650,18 @@ impl ReaderView {
             self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
             cx.notify();
         }
-        // Coalesce: keep at most one active cooldown timer task across an entire scroll gesture
-        // instead of spawning a fresh async task on every wheel/kinetic scroll tick.
-        if self.scroll_cooldown_task_active {
-            return;
-        }
-        self.scroll_cooldown_task_active = true;
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let mut target_gen = scroll_gen;
-            loop {
+        // Replacing the stored Task cancels the previous cooldown timer immediately, keeping at
+        // most one live timer while still expiring at the exact last_scroll + SCROLL_COOLDOWN.
+        self.scroll_cooldown_task = Some(cx.spawn(
+            async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 cx.background_executor()
                     .timer(hover_guard::SCROLL_COOLDOWN)
                     .await;
-                let next_gen = this
-                    .update(cx, |view, _| {
-                        if view.hover_guard.finish_scroll(target_gen) {
-                            view.scroll_cooldown_task_active = false;
-                            None
-                        } else {
-                            Some(view.hover_guard.current_scroll_gen())
-                        }
-                    })
-                    .ok()
-                    .flatten();
-                match next_gen {
-                    Some(g) => target_gen = g,
-                    None => break,
-                }
-            }
-        })
-        .detach();
+                let _ = this.update(cx, |view, _| {
+                    view.hover_guard.finish_scroll(scroll_gen);
+                });
+            },
+        ));
     }
 
     /// Open the hover card for `key` once the cursor has rested on its target for the dwell.

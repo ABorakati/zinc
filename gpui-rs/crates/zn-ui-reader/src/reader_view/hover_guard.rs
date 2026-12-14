@@ -37,19 +37,11 @@ impl HoverScrollGuard {
         self.scroll_suppress_gen
     }
 
-    /// End the cooldown started by `begin_scroll`. Returns `true` if the cooldown cleared, or
-    /// `false` when a newer scroll event superseded `generation`.
-    pub(super) fn finish_scroll(&mut self, generation: u64) -> bool {
+    /// End the cooldown started by `begin_scroll`. A newer scroll event keeps it running.
+    pub(super) fn finish_scroll(&mut self, generation: u64) {
         if self.scroll_suppress_gen == generation {
             self.scroll_suppressed = false;
-            true
-        } else {
-            false
         }
-    }
-
-    pub(super) fn current_scroll_gen(&self) -> u64 {
-        self.scroll_suppress_gen
     }
 
     pub(super) fn is_scroll_suppressed(&self) -> bool {
