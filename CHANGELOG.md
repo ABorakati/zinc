@@ -6,8 +6,18 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-14
+
 ### Added
-- **Document-format plugins in the reader:** installed `document-format` WebAssembly plugins (such as the community [DjVu Reader](https://github.com/ashutoshjangle/zinc-djvu-reader) plugin) open additional file types directly in a reader tab like PDFs, on Windows, macOS and Linux: zoom, rotation, page colours, thumbnails, find, the outline, links, text selection, highlights, underlines, notes, Reading View and Read Aloud (text features use the file's text layer). Highlights and notes are saved in your library; actions that change the file itself stay PDF-only, and the reader says so. Plugin authors can add support for new file types through the `plugin-format` world (see *Plugins that open a file format in the reader* in the developer guide).
+- **Document-Format Plugin API in the Reader (#29):** installed `document-format` WebAssembly plugins (such as the community [DjVu Reader](https://github.com/ashutoshjangle/zinc-djvu-reader) plugin by `@ashutoshjangle`) can open additional file types directly in a reader tab like PDFs across Windows, macOS, and Linux — complete with zoom, rotation, page colours, thumbnails, find, outline, links, text selection, highlights, underlines, notes, Reading View, and Read Aloud. Hardened with a 1 GiB per-document Wasmtime memory cap, 512 MiB file size cap, immediate tab-close memory reclamation, and a 1024-byte `%PDF-` guard.
+- **JS Plugin SDK Web Shims & Updated Agent Skills:** added zero-dependency `URL`, `URLSearchParams`, and `structuredClone` shims to `@zinc/plugin-sdk`, synced `zinc-plugin-create` and `zinc-plugin-port` skills with `plugin-extractor` and `plugin-format`, and fixed downloadable skill zip packaging on the website.
+
+### Changed
+- **Pure-Rust JavaScript Stack (Zero `rquickjs` & Zero `tikv-jemalloc-sys`):** replaced QuickJS C bindings across Zinc with a **Wasmtime 50 + Lumen `.wasm`** translator sandbox (per-run isolated stores, 64 MiB memory cap, deterministic 50 ms epoch interruption, and subprocess `.cwasm` AOT caching) plus a native pure-Rust **Brimstone** engine (with cross-platform `mmap`/`VirtualAlloc` heap allocation) for optional `citeproc-js` evaluation.
+- **Forge `v0.2.1` Across All Release Platforms:** upgraded Linux, macOS Apple Silicon, and Windows MSVC CI/release builds to Forge `v0.2.1`.
+
+### Fixed
+- **Reader Toolbar Responsive Overflow:** replaced fixed 640 px / 980 px toolbar breakpoints with a budget-aware multi-tier layout (compact icon labels, second-row Find strip when space tightens, and a wrapping `...` overflow tray) so `Print` and annotation tools no longer overlap or clip at medium widths or with Find open.
 
 ## [0.5.0] - 2026-12-14
 
@@ -758,7 +768,10 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.4.10...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/ABorakati/zinc/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/ABorakati/zinc/compare/v0.4.11...v0.5.0
+[0.4.11]: https://github.com/ABorakati/zinc/compare/v0.4.10...v0.4.11
 [0.4.10]: https://github.com/ABorakati/zinc/compare/v0.4.9...v0.4.10
 [0.4.9]: https://github.com/ABorakati/zinc/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/ABorakati/zinc/compare/v0.4.7...v0.4.8
