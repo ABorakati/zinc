@@ -327,6 +327,8 @@ impl PluginHostRuntime {
                 r.summary.enabled
                     && r.component.is_none()
                     && r.summary.wasm_path.as_ref().is_some_and(|p| p.is_file())
+                    // A plugin that only opens a file type never runs a component of its own.
+                    && !is_document_format_only(r)
             })
             .map(|r| r.summary.id.clone())
             .collect()

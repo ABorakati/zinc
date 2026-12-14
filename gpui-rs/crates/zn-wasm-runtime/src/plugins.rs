@@ -3057,7 +3057,12 @@ fn load_plugin_record(
         .unwrap_or("plugin.wasm");
     let candidate_wasm = plugin_dir.join(wasm_rel);
     let wasm_path = candidate_wasm.is_file().then_some(candidate_wasm);
-    let cwasm_candidate = cwasm_path_for(cache_dir, &manifest.id);
+    // A plugin that only opens a file type is compiled by the reader's own engine, into its own file.
+    let cwasm_candidate = if world == "plugin-format" {
+        format_cwasm_path(cache_dir, &manifest.id)
+    } else {
+        cwasm_path_for(cache_dir, &manifest.id)
+    };
     let aot_cached = cwasm_candidate.is_file();
     let cwasm_path = aot_cached.then_some(cwasm_candidate);
 
@@ -4607,6 +4612,20 @@ mod tests {
         assert!(started.is_empty(), "{started:?}");
         assert!(!host.is_sandbox_initialized());
         assert!(matches!(host.start_plugin("djvu@zinc.test"), Ok(WireResult::Ok(_))));
+        // Never running is normal for it, not a failed start.
+        assert!(host.failed_start_plugin_ids().is_empty());
+        assert!(!host.get_plugin("djvu@zinc.test").unwrap().aot_cached);
+
+        // "Verified" once the reader has compiled it (its own `.format.cwasm`), after the next start.
+        fs::create_dir_all(tmp.join("cache")).unwrap();
+        fs::write(&formats[0].cwasm_path, b"compiled").unwrap();
+        let host_again = PluginHostRuntime::discover_with_options(
+            &[(tmp.clone(), false)],
+            tmp.join("cache"),
+            Some(tmp.join("state.json")),
+        )
+        .expect("discover again");
+        assert!(host_again.get_plugin("djvu@zinc.test").unwrap().aot_cached);
 
         host.set_enabled("djvu@zinc.test", false).unwrap();
         assert!(host.list_document_formats().is_empty());
