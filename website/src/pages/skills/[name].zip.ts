@@ -1,4 +1,4 @@
-// /skills/<name>.zip: an agent skill for plugin authors, zipped from .claude/skills/<name> at build time (lib/skills.ts).
+// /skills/<name>.zip: an agent skill for plugin authors, zipped from .agents/skills/<name> at build time (lib/skills.ts).
 import type { APIRoute, GetStaticPaths } from "astro";
 import { skillNames, skillZip } from "../../lib/skills";
 

@@ -4,7 +4,7 @@ Contents: worlds; permissions; manifest; locale files; default prefs; ids.
 
 ## Worlds (what each adds)
 
-`plugin-core` < `plugin-library` < `plugin-extend` < `plugin-ui`; `plugin-reader` and `plugin-dialogs` also build on `plugin-extend`; `plugin-mcp` builds on `plugin-library` only; `plugin` is everything. Source: `plugin-api/wit/world.wit`.
+`plugin-core` < `plugin-library` < `plugin-extend` < `plugin-ui`; `plugin-reader` and `plugin-dialogs` also build on `plugin-extend`; `plugin-mcp` builds on `plugin-library` only; `plugin-extractor` builds on `plugin-core` only; `plugin-format` (Zinc 0.5.1+) is a standalone document-format world; `plugin` is everything (except `document-format`). Source: `plugin-api/wit/world.wit`.
 
 | World | Imports | Exports (callbacks) |
 |---|---|---|
@@ -15,7 +15,9 @@ Contents: worlds; permissions; manifest; locale files; default prefs; ids.
 | `plugin-ui` | + ui | + ui-events (mount, on-event, ...) |
 | `plugin-reader` | + annotations, reader, note-editor | + reader-events, note-events |
 | `plugin-mcp` | `plugin-library` + mcp (`register-tool`, `unregister-tool`) | + mcp-handler (`on-mcp-call`) |
-| `plugin` | + net, fs, clipboard, shell, secrets, util, permissions, plugins, mcp | + net-events, mcp-handler |
+| `plugin-extractor` | `plugin-core` | + web-extractor (`detect`, `extract`) |
+| `plugin-format` *(Zinc 0.5.1+)* | minimal (no library/UI/net imports) | document-format (`open`, `render-page`, `page-words`, `outline`, `page-links`) |
+| `plugin` | + net, fs, clipboard, shell, secrets, util, permissions, plugins, mcp | + net-events, mcp-handler, web-extractor |
 
 Consequences that bite:
 
@@ -23,13 +25,15 @@ Consequences that bite:
 - A **dialog** reports its answer as a `close` event on `ui-events.on-event`. With only `plugin-dialogs` (Rust feature `dialogs`) the dialog opens but the answer never reaches the plugin. Dialogs with an outcome need `plugin-ui` (feature `ui`). Toasts alone are fine with `plugin-dialogs`.
 - **net, fs, clipboard, shell, secrets** exist only in `plugin`. Reader plus any UI also means `plugin` (Rust: features `reader` + `ui` select it, or use `full`).
 - **MCP tools** alone (with library access) fit `plugin-mcp`. Tools plus menus, columns, sections, dialogs or the reader need `plugin` (Rust: features `full` + `mcp`; `mcp` with `extend`, `ui` or `reader` but without `full` is a compile error).
+- **Web extractors** (`plugin-extractor`, Rust feature `extractor`) are data-only and require zero permissions: the host passes URL + HTML and handles saving items and fetching PDFs. If an extractor also needs outbound `net` calls or library/UI APIs, target `plugin`.
+- **Document formats** (`plugin-format`, Zinc 0.5.1+) run in an isolated per-open-document Wasmtime instance (1 GiB memory, 60 s open / 20 s per-call timeout), dropped immediately when the reader tab closes, with zero permissions. `%PDF-` in the first 1024 bytes is always reserved for Zinc's native PDF reader. Recommend Rust for binary format decoding; see community example [zinc-djvu-reader](https://github.com/ashutoshjangle/zinc-djvu-reader).
 - Calling an import the world lacks is a build error (Rust) or an import error at load (JS). Not a runtime permission error.
 
 ## Permissions
 
 Declared in `manifest.json` `permissions.capabilities`; enforced per call. A call without the grant fails with `permission-denied(<id>)` (JS: throws, Rust: `Err`). The user grants at install; `optional_permissions` can be requested later. The schema in `plugin-api/manifest.schema.json` (`$defs.capability`, with `x-risk` tiers) is the authority; the host rejects unknown ids.
 
-No permission needed: registering menus, columns, sections, panes, shortcuts, toolbar buttons; dialogs, toasts, prompts; own prefs; l10n; log; timers; util; `fs` roots `data`, `bundled`, `temp` and files the user picked or dropped.
+No permission needed: registering menus, columns, sections, panes, shortcuts, toolbar buttons; dialogs, toasts, prompts; own prefs; l10n; log; timers; util; `fs` roots `data`, `bundled`, `temp` and files the user picked or dropped; data-only `web-extractor` (`plugin-extractor`); custom `document-format` readers (`plugin-format`).
 
 | Need | Id (tier) |
 |---|---|
@@ -77,9 +81,29 @@ Schema: `plugin-api/manifest.schema.json`; the installer validates against it (a
 - `version`: semver; decides install, upgrade or downgrade.
 - `main.wasm` is always `plugin.wasm`: the build writes it, and adds `main.sha256` to the built manifest. Never write the hash by hand.
 - `main.startup_timeout_ms`: budget for install, startup, shutdown (default 10000, max 60000).
-- `activation_events`: keep `["onStartup"]`. Lazy activation needs a `contributes` block; skip it for a first version.
+- `activation_events`: keep `["onStartup"]` for regular plugins; use `["onWebExtract"]` for pure `plugin-extractor` plugins and `["onDocumentOpen"]` for `plugin-format` plugins (Zinc 0.5.1+). Lazy activation for UI extension points needs a `contributes` block; skip it for a first version.
 - `icons`, `homepage_url`, `author`, `update_url` (https, needs a hash) are optional.
 - `mcp`: `{ "tools": [{ "name", "description", "input_schema", "output_schema"?, "annotations": { "read_only", "destructive", "idempotent" } }] }`, the tools for AI agents declared statically (Settings > Plugins counts them before the plugin runs). Schemas are JSON objects here (the WIT takes JSON text). Valid only with `mcp.expose` in `permissions.capabilities`. JS `mcpManifest(tools)` and Rust `mcp::manifest(&tools)` print the block; `scaffold.ts --with mcp` writes one.
+- `web_extractor`: optional metadata for `web-extractor` plugins (`plugin-extractor` or `plugin`):
+  ```json
+  "web_extractor": {
+    "label": "My Site Extractor",
+    "url_patterns": ["^https?://(www\\.)?example\\.com/article/"],
+    "priority": 100
+  }
+  ```
+  `url_patterns` are host-evaluated regex pre-filters (checked before calling `detect`); lower `priority` runs first (100 = standard site-specific, 300+ = generic fallback).
+- `document_format` *(Zinc 0.5.1+, world `plugin-format`)*: declares which non-PDF files the plugin opens:
+  ```json
+  "document_format": {
+    "label": "DjVu Document",
+    "extensions": ["djvu", "djv"],
+    "mime_types": ["image/vnd.djvu", "image/x-djvu"],
+    "signatures": [{ "offset": 0, "hex": "41542654464f524d" }],
+    "max_file_mb": 512
+  }
+  ```
+  `signatures` match magic bytes (`offset` in bytes, lowercase/uppercase `hex`); `max_file_mb` defaults to and caps at `512` MiB. `%PDF-` anywhere in the first 1024 bytes is always reserved for Zinc's native PDF reader. Requires zero `permissions.capabilities`.
 
 ## Locale files
 

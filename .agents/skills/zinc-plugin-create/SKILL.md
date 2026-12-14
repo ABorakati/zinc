@@ -16,7 +16,7 @@ Paths below are relative to the Zinc checkout (the folder holding `plugin-api/`)
    ```bash
    bun .agents/skills/zinc-plugin-create/scripts/scaffold.ts <dir> --id my-plugin@example.com --name "My Plugin" --lang js --with menu,section
    ```
-   `--with` takes: `menu column section prefs dialog notifier library reader net toast mcp` (`mcp`: a read-only tool for AI agents, declared in the manifest). The script writes `manifest.json`, `locale/en-US/plugin.ftl`, the entry file (`src/main.js` or `Cargo.toml` + `src/lib.rs`), picks the smallest world and the fewest permissions the parts need, and prints both. Put the plugin outside the Zinc tree (a scratch dir or its own repo); the script writes relative or absolute SDK paths as needed.
+   `--with` takes: `menu column section prefs dialog notifier library reader net toast mcp extractor` (`mcp`: a read-only tool for AI agents; `extractor`: a sandboxed, data-only web metadata extractor). The script writes `manifest.json`, `locale/en-US/plugin.ftl`, the entry file (`src/main.js` or `Cargo.toml` + `src/lib.rs`), picks the smallest world and the fewest permissions the parts need, and prints both. Put the plugin outside the Zinc tree (a scratch dir or its own repo); the script writes relative or absolute SDK paths as needed.
 3. **Write the logic** with the recipes: `references/recipes-js.md` or `references/recipes-rust.md`. Every snippet there was built and run.
 4. **Build**: `bun plugin-api/sdk/js/scripts/build.ts <dir> --out <out>` (JS, ~6 s) or `bun tools/plugin-kit/scripts/build-plugin.ts <dir> --out <out>` (Rust, ~40 s cold, ~15 s warm). The JS build needs `bun install` once in `tools/plugin-kit` (it installs `componentize-qjs`).
 5. **Test** in Zinc's own plugin runtime (the Rust crate `zn-wasm-runtime`, the Wasmtime host the app uses) with stub imports: `bun .agents/skills/zinc-plugin-create/scripts/smoke.ts <out>` shows what startup registered; add `--call iface.fn '<json args>'` to drive callbacks, or copy `assets/plugin.test.ts` for assertions. UI trees are checked with the rules the app applies. Build the runner once, in the debug profile: `cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime --example plugin_run` (or set `ZN_PLUGIN_RUN` to the built binary; without either, the first run does a `cargo run`). Details: `references/build-test-install.md`.
@@ -26,7 +26,7 @@ If a build or test step fails for reasons outside the plugin (a missing `tools/p
 
 ## Decide
 
-**JS or Rust.** JS runs in QuickJS inside the component: the plugin's JS is interpreted, not JIT-compiled. That is fine for glue: register things, call imports, build small UI trees, react to events. It is slow for loops over thousands of items, text processing, parsing or hashing; call-time budgets (5 s per callback) count that time. Pick Rust when the plugin computes (full-text analysis, big lists, parsing) or needs the type checking. Pick JS for everything else: it builds in seconds, has no toolchain needs beyond Bun, and the SDK fills in record defaults for you. Both can use every world.
+**JS or Rust.** JS runs in QuickJS inside the component: the plugin's JS is interpreted, not JIT-compiled. That is fine for glue: register things, call imports, build small UI trees, react to events. It is slow for loops over thousands of items, text processing, parsing, binary decoding or hashing; call-time budgets (5 s per callback) count that time. Pick Rust when the plugin computes (full-text analysis, big lists, parsing, custom document-format decoders) or needs the type checking. Pick JS for everything else: it builds in seconds, has no toolchain needs beyond Bun, and the SDK fills in record defaults for you. Both can use standard worlds (`plugin-format` strongly favors Rust for binary decoding speed).
 
 **World = the smallest that has what you use.** Each world is a subset of the next; a smaller world means fewer imports to link and, in Rust, a much faster compile.
 
@@ -39,7 +39,9 @@ If a build or test step fails for reasons outside the plugin (a missing `tools/p
 | item pane sections, dialogs (their close events arrive in `ui-events`), windows | `plugin-ui` | `ui` |
 | reader listeners, annotations, note editor | `plugin-reader` | `reader` |
 | tools for AI agents (MCP), with library access | `plugin-mcp` | `mcp` |
-| reader plus UI, or net, fs, clipboard, shell, secrets; or MCP tools plus menus, views or reader | `plugin` | `full` (add `mcp` for the `mcp::Tool` helpers) |
+| sandboxed, data-only web metadata extractor (`web-extractor`) | `plugin-extractor` | `extractor` |
+| custom non-PDF document format reader (`document-format`, Zinc 0.5.1+) | `plugin-format` | direct `wit-bindgen` (see `references/recipes-rust.md`) |
+| reader plus UI, or net, fs, clipboard, shell, secrets; or MCP tools / web extractor plus menus, views or reader | `plugin` | `full` (add `mcp` for the `mcp::Tool` helpers) |
 
 Put the world in `manifest.json` `main.world` (JS: it is the componentize input; Rust: informational, but keep it true).
 
@@ -56,13 +58,29 @@ World `plugin-mcp` (= `plugin-library` + mcp; Rust feature `mcp`). It has no men
 - Rules: tool name 1 to 48 of `[A-Za-z0-9_.-]` (agents see `<plugin>__<name>`), at most 64 tools, schemas are objects up to 64 KiB, results over 100000 characters are cut. Say `destructive: false` for add-only tools (MCP's default is destructive). Arguments are validated against `input` before your code runs. A call is a normal plugin call: queued with the others, time-limited, with the plugin's own permissions.
 - Test with the `mcp-tools` section of `plugin-api/samples/test.ts`: it registers the run-time tool, calls both tools through `mcp-handler.on-mcp-call` against a stubbed library and checks the not-found error. The consent switch, tool listing and grant revocation belong to the runtime (`cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime`).
 
+## Recipe: sandboxed web extractors (`plugin-extractor`)
+
+World `plugin-extractor` (= `plugin-core` + `web-extractor`; Rust feature `extractor`). A data-only web metadata scraper that receives a page URL, HTML text, and optional `Content-Type` over `zinc:plugin/web-extractor@0.1.0` (`detect`, `extract`) and returns Zotero Web API item JSON, candidate PDF URLs, and an optional snapshot title. Working sample: `plugin-api/samples/youtube-extractor` (Rust); start with `scaffold.ts --with extractor`.
+
+- Manifest: `main.world: "plugin-extractor"`, `activation_events: ["onWebExtract"]`, **zero permissions required** (`permissions.capabilities: []`), plus a `web_extractor` block (`label`, `url_patterns` regex pre-filters evaluated by the host before calling `detect`, and `priority` where lower numbers run first — 100 is standard site-specific, 300+ generic fallback).
+- The host validates the returned item JSON, handles saving/attachments/snapshots, and fetches candidate `pdf_urls` through its own network/SSRF guardrails. If the extractor also needs outbound `net` calls or UI/library APIs, target the full `plugin` world instead.
+- Recipes: `references/recipes-rust.md` and `references/recipes-js.md`, "Web metadata extractor (`plugin-extractor`)".
+
+## Recipe: custom document formats (`plugin-format`, Zinc 0.5.1+)
+
+World `plugin-format` (`zinc:plugin/document-format@0.1.0`). Adds read/render support for a non-PDF document format (such as DjVu or CBZ/XPS) inside Zinc's built-in reader. Recommend **Rust** for binary format decoding and rasterization speed. Community example: [zinc-djvu-reader](https://github.com/ashutoshjangle/zinc-djvu-reader).
+
+- Interface `zinc:plugin/document-format@0.1.0`: exports `open(bytes: list<u8>) -> result<document-info, error>`, `render-page(page: u32, width: u32, height: u32) -> result<page-image, error>`, `page-words(pages: list<u32>) -> result<list<page-text>, error>`, `outline() -> result<list<outline-entry>, error>`, and `page-links(pages: list<u32>) -> result<list<link>, error>`.
+- Manifest: `main.world: "plugin-format"`, `activation_events: ["onDocumentOpen"]`, **zero permissions required** (`permissions.capabilities: []`), and a `document_format` block (`label`, `extensions`, `mime_types`, `signatures` with `{ offset, hex }`, `max_file_mb` default/max `512` MiB).
+- Host lifecycle & guardrails: Zinc spawns **one dedicated Wasmtime instance per open document** (1 GiB memory limit, 60 s `open` timeout, 20 s per-call timeout) and drops the instance immediately when the reader tab closes. `%PDF-` in the first 1024 bytes is always reserved for Zinc's native PDF reader and cannot be claimed by a plugin. See `references/choose-and-manifest.md` and `references/recipes-rust.md`.
+
 ## Rules that save a debugging round
 
 - Everything is registered in `lifecycle.startup`; Zinc removes it when the plugin stops. Rust state lives in `thread_local!`; JS state in module variables.
 - A callback is one call into the plugin: one at a time per plugin, a time budget each. Do not block waiting for the user; open a dialog and continue in its close handler.
 - JS: build records with the SDK helpers (`ext.*`, `ui.*`, `fill`). A record with a missing required field traps the plugin.
 - Names in JS are camelCase, enums are strings, variants are `{ tag, val }`, `u64` is `BigInt`. In Rust the names are snake_case in `zinc_plugin::host::<interface>`.
-- The full list of traps (u32 above 2^31, no `TextDecoder` in QuickJS, re-entrancy, time limits, dialog features) is in `references/pitfalls.md`. Read it before shipping.
+- The full list of traps (u32 above 2^31, what QuickJS prelude polyfills vs omits, re-entrancy, time limits, dialog features) is in `references/pitfalls.md`. Read it before shipping.
 
 ## References
 

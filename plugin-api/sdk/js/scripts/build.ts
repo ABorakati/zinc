@@ -30,7 +30,7 @@ export async function buildJsPlugin(o: { dir: string; out?: string; entry?: stri
 		const r = await Bun.build({ entrypoints: [entry], outdir: scratch, naming: "plugin.js", format: "esm", target: "browser", external: ["zinc:*"], minify: false });
 		if (!r.success) throw new Error("bundle failed:\n" + r.logs.map(String).join("\n"));
 		const bundledPath = join(scratch, "plugin.js");
-		// Globals QuickJS lacks (Date.now()/new Date()/performance.now() trap without a clock; no console, setTimeout, TextEncoder): see src/prelude.js.
+		// Globals QuickJS lacks (Date.now()/new Date()/performance.now() trap without a clock; no console, setTimeout, TextEncoder, URL, URLSearchParams, structuredClone): see src/prelude.js.
 		const prelude = (await Bun.file(join(sdk, "src", "prelude.js")).text()).replace(/^export /gm, "");
 		const bundledCode = await Bun.file(bundledPath).text();
 		await Bun.write(bundledPath, `import __zp_timers from "zinc:plugin/timers@0.1.0";\nimport __zp_log from "zinc:plugin/log@0.1.0";\n${prelude}\ninstallPrelude(globalThis, { timers: __zp_timers, log: __zp_log });\n${bundledCode}`);

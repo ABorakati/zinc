@@ -1,6 +1,6 @@
 # Recipes, JavaScript (QuickJS)
 
-All snippets were built with `plugin-api/sdk/js/scripts/build.ts` and run in the plugin runtime (stub imports) unless marked "built only". Contents: skeleton; menus and commands; columns; item pane sections; dialogs; preferences; notifier; library; reader; network; tools for AI agents (MCP); l10n; timers.
+All snippets were built with `plugin-api/sdk/js/scripts/build.ts` and run in the plugin runtime (stub imports) unless marked "built only". Contents: skeleton; menus and commands; columns; item pane sections; dialogs; preferences; notifier; library; reader; network; tools for AI agents (MCP); web metadata extractor (`plugin-extractor`); l10n; timers.
 
 ## Skeleton
 
@@ -23,7 +23,7 @@ const plugin = definePlugin({
 });
 // Keep this line: the QuickJS guest looks its exports up by these names. If a newer WIT adds an exported interface
 // (check sdk/js/types/exports.d.ts after `bun plugin-api/sdk/js/scripts/gen-types.ts`), add its camelCase name here.
-export const { lifecycle, events, netEvents, notifierHandler, uiEvents, extendHandlers, readerEvents, noteEvents, mcpHandler } = plugin;
+export const { lifecycle, events, netEvents, notifierHandler, uiEvents, extendHandlers, readerEvents, noteEvents, mcpHandler, webExtractor } = plugin;
 ```
 
 `definePlugin` supplies a safe default for every export you leave out. Failing a `result<_, error>` callback: `fail("invalid-argument", "msg")` (throws). A failing import throws an object; its `.payload` is the `error` variant: `{ tag: "permission-denied", val: "library.write" }`. Imports that are `u64` return `BigInt` (`library.countItems`): use `Number(x)` before arithmetic, and never `JSON.stringify` a BigInt (it throws).
@@ -207,13 +207,14 @@ function getJson(url) {
 	try {
 		const res = net.send(fill("net/HttpRequest", { method: "GET", url, headers: [{ name: "Accept", value: "application/json" }],
 			redirect: "follow", cookies: { tag: "none" }, bypassCache: false, timeoutMs: 15000 }));
-		return JSON.parse(utf8(res.body));       // res: { status, statusText, url, headers, body: Uint8Array }; non-2xx is an error unless successCodes lists it
+		return JSON.parse(new TextDecoder().decode(res.body));       // res: { status, statusText, url, headers, body: Uint8Array }; non-2xx is an error unless successCodes lists it
 	} catch (e) {
 		fail("unavailable", "request failed: " + JSON.stringify(e.payload ?? String(e)));   // payload: net-error variant { tag: "offline" | "timeout" | "dns" | ... }
 	}
 }
-function utf8(bytes) { let s = ""; for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]); try { return decodeURIComponent(escape(s)); } catch { return s; } }   // QuickJS has no TextDecoder
 ```
+
+(`prelude.js` in `@zinc/plugin-sdk` polyfills `TextDecoder`/`TextEncoder` (UTF-8), `URL`/`URLSearchParams`, `structuredClone`, `Date`, `performance.now`, `console.*`, and `setTimeout`/`setInterval`.)
 
 (built only; the stub run did not answer `net.send`.) Request body: `body: Uint8Array`. The host owns `Host`, `Content-Length`, `Cookie`; default timeout 30 s; max response 64 MiB unless `maxResponseBytes`; redirects are re-checked against the host list; `net.sendMany(reqs)` runs up to 16 in parallel; `net.download(req, destPathRef, options)` streams to a file. While `net.send` waits, the plugin cannot be called into (see pitfalls). Only send data to hosts the user knows about.
 
@@ -256,6 +257,36 @@ export const { lifecycle, events, mcpHandler } = plugin;   // mcpHandler must be
 
 From `plugin-api/samples/mcp-tools` (run in the plugin runtime by `plugin-api/samples/test.ts`) and `scaffold.ts --with mcp` (run with `smoke.ts --call mcp-handler.on-mcp-call '["count_tagged", "{\"tag\":\"x\"}"]'`). Arguments arrive already checked against `input`. `fill()` does not default variant fields: pass `scope: { tag: "all" }`. `mcpManifest([countTagged])` prints the manifest block. Hand-over note for the user: the tools stay hidden until they turn on "Offer <plugin>'s tools to AI agents" in Settings > Plugins, and agents reach them only on the running app's HTTP MCP endpoint.
 
+## Web metadata extractor (`plugin-extractor`)
+
+World `plugin-extractor` (`zinc:plugin/web-extractor@0.1.0`), `activation_events: ["onWebExtract"]`, **zero permissions required**, plus `web_extractor` (`label`, `url_patterns`, `priority`) in `manifest.json`. `URL` and `URLSearchParams` are available via `@zinc/plugin-sdk`'s prelude.
+
+```js
+import { definePlugin } from "<zinc>/plugin-api/sdk/js/src/index.ts";
+
+const plugin = definePlugin({
+	webExtractor: {
+		detect(input) {
+			const u = new URL(input.url);
+			if (u.hostname !== "example.com" || !u.pathname.startsWith("/article/")) return undefined;
+			return { itemType: "journalArticle", label: "Example Extractor", priority: 100, multiItem: false };
+		},
+		extract(input) {
+			const titleMatch = input.html.match(/<title>([^<]+)<\/title>/i);
+			const title = titleMatch ? titleMatch[1].trim() : "Untitled";
+			return [{
+				itemJson: JSON.stringify({ itemType: "journalArticle", title, url: input.url }),
+				pdfUrls: [],
+				snapshotTitle: title,
+			}];
+		},
+	},
+});
+export const { lifecycle, events, webExtractor } = plugin;
+```
+
+For large HTML pages or heavy regex/DOM parsing, prefer Rust (`plugin-api/samples/youtube-extractor`) since QuickJS is interpreted.
+
 ## l10n
 
 ```js
@@ -273,4 +304,4 @@ const id = timers.setTimeout(500);                      // or setInterval(ms); r
 onTimer(timer, kind) { /* kind: "timeout" | "interval" | "idle" */ if (shownInstance !== undefined) zui.push(shownInstance, ui.render(...)); },
 ```
 
-There is no `setTimeout` global in QuickJS. `timers.sleep(ms)` blocks inside an import; avoid it (the plugin cannot be called while it sleeps).
+`@zinc/plugin-sdk` (`prelude.js`) also polyfills `setTimeout`, `setInterval`, `clearTimeout`, and `clearInterval` over `timers.*` and routes them through `definePlugin`'s `events.onTimer` (ids you create with `timers.setTimeout` directly still reach your own `onTimer`). `timers.sleep(ms)` blocks inside an import; avoid it (the plugin cannot be called while it sleeps).
