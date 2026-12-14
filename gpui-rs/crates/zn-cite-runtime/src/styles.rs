@@ -769,54 +769,91 @@ pub fn install_csl_xml_to_dir(
 #[cfg(not(target_arch = "wasm32"))]
 const REPO_STYLE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// Most downloaded `.csl` files kept in memory at once.
+/// Estimated number of downloaded `.csl` files kept in memory at once.
 #[cfg(not(target_arch = "wasm32"))]
-const REPO_STYLE_CACHE_MAX: usize = 24;
+const REPO_STYLE_CACHE_ESTIMATED_ITEMS: usize = 64;
 
-/// `(lowercase style id, when it was downloaded, CSL XML)`, oldest first.
+/// Maximum byte weight of downloaded `.csl` files kept in memory (4 MiB).
 #[cfg(not(target_arch = "wasm32"))]
-static REPO_STYLE_CACHE: std::sync::Mutex<Vec<(String, std::time::Instant, String)>> =
-    std::sync::Mutex::new(Vec::new());
+const REPO_STYLE_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn cached_repo_style_xml(key: &str) -> Option<String> {
-    let cache = REPO_STYLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache
-        .iter()
-        .find(|(id, at, _)| id == key && at.elapsed() < REPO_STYLE_CACHE_TTL)
-        .map(|(_, _, xml)| xml.clone())
+#[derive(Clone)]
+struct CachedRepoStyle {
+    fetched_at: std::time::Instant,
+    xml: String,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn store_repo_style_xml(key: String, xml: &str) {
-    let mut cache = REPO_STYLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|(id, at, _)| *id != key && at.elapsed() < REPO_STYLE_CACHE_TTL);
-    if cache.len() >= REPO_STYLE_CACHE_MAX {
-        cache.remove(0);
+#[derive(Clone, Default)]
+struct RepoStyleWeighter;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl quick_cache::Weighter<String, CachedRepoStyle> for RepoStyleWeighter {
+    fn weight(&self, key: &String, val: &CachedRepoStyle) -> u64 {
+        key.len().saturating_add(val.xml.len()).max(1) as u64
     }
-    cache.push((key, std::time::Instant::now(), xml.to_owned()));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type RepoStyleCache = quick_cache::sync::Cache<String, CachedRepoStyle, RepoStyleWeighter>;
+
+/// Byte-bounded S3-FIFO cache of downloaded repository `.csl` XML payloads with singleflight
+/// deduplication across concurrent preview and install requests.
+#[cfg(not(target_arch = "wasm32"))]
+static REPO_STYLE_CACHE: std::sync::LazyLock<RepoStyleCache> = std::sync::LazyLock::new(|| {
+    quick_cache::sync::Cache::with_weighter(
+        REPO_STYLE_CACHE_ESTIMATED_ITEMS,
+        REPO_STYLE_CACHE_MAX_BYTES,
+        RepoStyleWeighter,
+    )
+});
+
+#[cfg(not(target_arch = "wasm32"))]
+fn repo_style_xml_in_cache<F>(
+    cache: &RepoStyleCache,
+    ttl: Duration,
+    id: &str,
+    download: F,
+) -> std::result::Result<String, String>
+where
+    F: FnOnce() -> std::result::Result<String, String>,
+{
+    let key = id.to_ascii_lowercase();
+    if let Some(entry) = cache.get(key.as_str()) {
+        if entry.fetched_at.elapsed() < ttl {
+            return Ok(entry.xml);
+        }
+        cache.remove_if(key.as_str(), |v| v.fetched_at.elapsed() >= ttl);
+    }
+    let entry = cache.get_or_insert_with(
+        key.as_str(),
+        || -> std::result::Result<CachedRepoStyle, String> {
+            let xml = download()?;
+            validate_csl_xml(&xml)?;
+            Ok(CachedRepoStyle {
+                fetched_at: std::time::Instant::now(),
+                xml,
+            })
+        },
+    )?;
+    Ok(entry.xml)
 }
 
 /// The CSL XML of repository style `id`: from the in-memory cache when it was downloaded a
 /// moment ago (by a preview), else downloaded from zotero.org and cached.
 #[cfg(not(target_arch = "wasm32"))]
 fn repo_style_xml(agent: &ureq::Agent, id: &str) -> std::result::Result<String, String> {
-    let key = id.to_ascii_lowercase();
-    if let Some(xml) = cached_repo_style_xml(&key) {
-        return Ok(xml);
-    }
-    let url = format!("{ZOTERO_STYLE_DOWNLOAD_BASE}{id}");
-    let mut resp = agent
-        .get(&url)
-        .call()
-        .map_err(|e| format!("Could not download style '{id}' from zotero.org: {e}"))?;
-    let xml = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("Failed to read style '{id}' response: {e}"))?;
-    validate_csl_xml(&xml)?;
-    store_repo_style_xml(key, &xml);
-    Ok(xml)
+    repo_style_xml_in_cache(&REPO_STYLE_CACHE, REPO_STYLE_CACHE_TTL, id, || {
+        let url = format!("{ZOTERO_STYLE_DOWNLOAD_BASE}{id}");
+        let mut resp = agent
+            .get(&url)
+            .call()
+            .map_err(|e| format!("Could not download style '{id}' from zotero.org: {e}"))?;
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|e| format!("Failed to read style '{id}' response: {e}"))
+    })
 }
 
 /// CSL XML that can format a citation, for previewing repository style `id` without installing
@@ -2399,5 +2436,108 @@ mod tests {
     fn user_styles_dir_ends_with_styles() {
         let dir = user_styles_dir();
         assert_eq!(dir.file_name().and_then(|s| s.to_str()), Some("styles"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn repo_style_cache_enforces_byte_budget_and_singleflight() {
+        use quick_cache::Weighter as _;
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sample_csl = |idx: usize| -> String {
+            let pad = "x".repeat(300);
+            format!(
+                "<style xmlns=\"http://purl.org/net/xbiblio/csl\"><info><title>Style {idx}</title></info><!-- {pad} --></style>"
+            )
+        };
+
+        // Weighter invariant: never returns 0 even for empty strings.
+        let empty_entry = CachedRepoStyle {
+            fetched_at: std::time::Instant::now(),
+            xml: String::new(),
+        };
+        assert_eq!(RepoStyleWeighter.weight(&String::new(), &empty_entry), 1);
+
+        // Byte-weighted eviction keeps total weight within budget.
+        let budget = 1_024u64;
+        let cache = quick_cache::sync::Cache::with_weighter(4, budget, RepoStyleWeighter);
+        for i in 0..6 {
+            let xml = sample_csl(i);
+            let res = repo_style_xml_in_cache(
+                &cache,
+                REPO_STYLE_CACHE_TTL,
+                &format!("style-{i}"),
+                || Ok(xml.clone()),
+            );
+            assert_eq!(res.as_deref(), Ok(xml.as_str()));
+        }
+        assert!(
+            cache.weight() <= budget,
+            "weight {} exceeded {budget}",
+            cache.weight()
+        );
+        assert!(cache.len() < 6, "expected eviction under 1 KiB budget");
+
+        // Invalid XML is rejected and never cached.
+        let bad = repo_style_xml_in_cache(&cache, REPO_STYLE_CACHE_TTL, "bad-style", || {
+            Ok("not valid csl".to_owned())
+        });
+        assert!(bad.is_err());
+        assert!(cache.get("bad-style").is_none());
+
+        // Singleflight: concurrent threads requesting the same style coalesce into one download.
+        let sf_cache = quick_cache::sync::Cache::with_weighter(8, 64 * 1024, RepoStyleWeighter);
+        let downloads = AtomicUsize::new(0);
+        let expected_xml = sample_csl(99);
+        let threads = 8;
+        let barrier = Barrier::new(threads);
+
+        let sf_cache_ref = &sf_cache;
+        let downloads_ref = &downloads;
+        let expected_xml_ref = &expected_xml;
+        let barrier_ref = &barrier;
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let id = if t % 2 == 0 { "Nature" } else { "nature" };
+                handles.push(s.spawn(move || {
+                    barrier_ref.wait();
+                    repo_style_xml_in_cache(sf_cache_ref, REPO_STYLE_CACHE_TTL, id, || {
+                        downloads_ref.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(25));
+                        Ok(expected_xml_ref.clone())
+                    })
+                }));
+            }
+            for h in handles {
+                let got = h.join().expect("worker thread").expect("csl xml");
+                assert_eq!(got, expected_xml);
+            }
+        });
+        assert_eq!(
+            downloads.load(Ordering::SeqCst),
+            1,
+            "concurrent preview/install requests must share one download"
+        );
+
+        // Subsequent fresh lookup hits cache without downloading again.
+        let cached = repo_style_xml_in_cache(&sf_cache, REPO_STYLE_CACHE_TTL, "NATURE", || {
+            downloads.fetch_add(1, Ordering::SeqCst);
+            Ok(expected_xml.clone())
+        })
+        .expect("cached hit");
+        assert_eq!(cached, expected_xml);
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+
+        // Expired entry (Duration::ZERO TTL) is evicted and re-fetched once.
+        let refreshed = repo_style_xml_in_cache(&sf_cache, Duration::ZERO, "nature", || {
+            downloads.fetch_add(1, Ordering::SeqCst);
+            Ok(expected_xml.clone())
+        })
+        .expect("refreshed hit");
+        assert_eq!(refreshed, expected_xml);
+        assert_eq!(downloads.load(Ordering::SeqCst), 2);
     }
 }

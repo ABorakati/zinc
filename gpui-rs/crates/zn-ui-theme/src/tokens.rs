@@ -1221,6 +1221,51 @@ impl ThemeTokens {
 
     /// Exports light and dark theme tokens plus active appearance settings as pretty-printed JSON
     /// compatible with [`CustomThemeOverrides::from_json`].
+    /// Export the live resolved theme tokens as a compact JSON object for the browser extension
+    /// (Google Docs right-edge tab & sidebar) so it matches Zinc Desktop's exact Light/Dark mode,
+    /// surface palette, accent, journal color, corner radii, and fonts.
+    pub fn to_extension_theme_json(&self) -> serde_json::Value {
+        let secondary_hover = if self.dark {
+            mix_hsla(self.secondary, 0.14, rgb(0xFFFFFF).into())
+        } else {
+            mix_hsla(self.secondary, 0.08, rgb(0x000000).into())
+        };
+        serde_json::json!({
+            "available": true,
+            "dark": self.dark,
+            "canvas": hsla_to_hex(self.canvas),
+            "topbar": hsla_to_hex(self.topbar),
+            "card": hsla_to_hex(self.popover),
+            "page": hsla_to_hex(self.card),
+            "muted": hsla_to_hex(self.muted),
+            "ink": hsla_to_hex(self.foreground),
+            "ink2": hsla_to_hex(self.secondary_foreground),
+            "ink3": hsla_to_hex(self.muted_foreground),
+            "border": hsla_to_hex(self.border),
+            "borderSoft": hsla_to_hex(self.border_soft),
+            "input": hsla_to_hex(self.input),
+            "secondary": hsla_to_hex(self.secondary),
+            "secondaryHover": hsla_to_hex(secondary_hover),
+            "secondaryInk": hsla_to_hex(self.secondary_foreground),
+            "primary": hsla_to_hex(self.primary),
+            "primaryDeep": hsla_to_hex(self.primary_deep),
+            "onPrimary": hsla_to_hex(self.primary_foreground),
+            "primarySoft": hsla_to_hex(self.primary_soft),
+            "primaryTint": hsla_to_hex(self.primary_tint),
+            "primaryLine": hsla_to_hex(self.primary_line),
+            "journal": hsla_to_hex(self.journal),
+            "destructive": hsla_to_hex(self.destructive),
+            "errorSoft": hsla_to_hex(self.error),
+            "errorInk": hsla_to_hex(self.error_foreground),
+            "successInk": hsla_to_hex(self.success_foreground),
+            "fontSans": self.font_sans.as_ref(),
+            "fontTitle": self.font_title.as_ref(),
+            "radiusSm": self.radius_sm,
+            "radiusMd": self.radius_md,
+            "radiusLg": self.radius_lg,
+        })
+    }
+
     pub fn export_theme_json(
         light: &ThemeTokens,
         dark: &ThemeTokens,

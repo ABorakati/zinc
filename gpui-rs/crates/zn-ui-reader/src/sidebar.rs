@@ -91,6 +91,39 @@ pub(crate) fn visible_fixed_window(
     (start_idx, end_idx, top_spacer_px, bottom_spacer_px)
 }
 
+/// Scroll offset that brings the row spanning `row_top..row_top + row_h` into a viewport
+/// `viewport_h` px tall now scrolled to `scroll_y` (all in content px), or `None` when the row is
+/// already fully in view. A row partly in view is moved just inside the nearer edge, `margin` px
+/// in, so following steady scrolling moves the list smoothly; a row out of view is centred.
+pub(crate) fn follow_row_scroll(
+    row_top: f32,
+    row_h: f32,
+    scroll_y: f32,
+    viewport_h: f32,
+    margin: f32,
+) -> Option<f32> {
+    if ![row_top, row_h, scroll_y, viewport_h, margin]
+        .iter()
+        .all(|v| v.is_finite())
+        || viewport_h <= 0.0
+    {
+        return None;
+    }
+    let row_bottom = row_top + row_h.max(0.0);
+    let view_bottom = scroll_y + viewport_h;
+    if row_top >= scroll_y && row_bottom <= view_bottom {
+        return None;
+    }
+    let target = if row_bottom <= scroll_y || row_top >= view_bottom {
+        row_top + row_h / 2.0 - viewport_h / 2.0
+    } else if row_top < scroll_y || row_h + 2.0 * margin > viewport_h {
+        row_top - margin
+    } else {
+        row_bottom + margin - viewport_h
+    };
+    Some(target.max(0.0))
+}
+
 /// Adjusts a stride-based spacer height (`skipped * (item_h + gap)`) for a flex-col container
 /// with `.gap(px(gap_px))`, compensating for the flex gap inserted next to the spacer.
 pub(crate) fn gap_adjusted_spacer(raw_spacer_px: f32, gap_px: f32) -> f32 {
@@ -714,6 +747,27 @@ fn render_thumbnails_body(
     let base_thumb_h = (thumb_w * (base_ph / base_pw)).clamp(64.0, 210.0);
     // Card height = py(6.)*2 + frame(base_thumb_h) + gap(4.) + label(label_h); stride adds list gap.
     let row_stride = base_thumb_h + 16.0 + label_h + gap_px;
+
+    // Keep the current page's thumbnail in view while the pages scroll. Only when the page
+    // changes, so the list can still be scrolled by hand to look at other pages.
+    if view.thumbs_followed_page != Some(current_page) {
+        view.thumbs_followed_page = Some(current_page);
+        let laid_out_h = f32::from(scroll_handle.bounds().size.height);
+        let viewport_h = if laid_out_h > 1.0 {
+            laid_out_h
+        } else {
+            SIDEBAR_FALLBACK_VIEWPORT_H
+        };
+        let row_top = pad_y + current_page.min(page_count - 1) as f32 * row_stride;
+        let scroll_now = (-f32::from(scroll_handle.offset().y)).max(0.0);
+        if let Some(target) =
+            follow_row_scroll(row_top, row_stride - gap_px, scroll_now, viewport_h, gap_px)
+        {
+            let content_h = pad_y * 2.0 + page_count as f32 * row_stride - gap_px;
+            let target = target.min((content_h - viewport_h).max(0.0));
+            scroll_handle.set_offset(gpui::point(px(0.), px(-target)));
+        }
+    }
 
     let (scroll_y, viewport_h) = scroll_metrics(scroll_handle, pad_y);
     let (start_idx, end_idx, raw_top, raw_bottom) = visible_fixed_window(
@@ -2032,6 +2086,28 @@ fn annotation_type_label(ty: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::follow_row_scroll;
+
+    #[test]
+    fn thumbnail_follow_leaves_visible_rows_and_scrolls_to_hidden_ones() {
+        let (h, view, margin) = (100.0, 500.0, 10.0);
+        // Fully visible: no scroll.
+        assert_eq!(follow_row_scroll(200.0, h, 0.0, view, margin), None);
+        assert_eq!(follow_row_scroll(400.0, h, 0.0, view, margin), None);
+        // Partly below the bottom edge: just enough to show it, plus the margin.
+        assert_eq!(follow_row_scroll(450.0, h, 0.0, view, margin), Some(60.0));
+        // Partly above the top edge: line it up under the top, less the margin.
+        assert_eq!(follow_row_scroll(950.0, h, 1000.0, view, margin), Some(940.0));
+        // Out of view (a jump): centred.
+        assert_eq!(follow_row_scroll(3000.0, h, 0.0, view, margin), Some(2800.0));
+        assert_eq!(follow_row_scroll(100.0, h, 2000.0, view, margin), Some(0.0));
+        // Taller than the view: its top shows.
+        assert_eq!(follow_row_scroll(450.0, 600.0, 0.0, view, margin), Some(440.0));
+        // Nonsense input does nothing.
+        assert_eq!(follow_row_scroll(f32::NAN, h, 0.0, view, margin), None);
+        assert_eq!(follow_row_scroll(0.0, h, 0.0, 0.0, margin), None);
+    }
+
     use super::{
         SIDEBAR_FALLBACK_VIEWPORT_H, WindowSegment, build_window_segments, gap_adjusted_spacer,
         visible_fixed_window,

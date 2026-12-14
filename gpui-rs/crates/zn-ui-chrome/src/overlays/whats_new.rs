@@ -1,0 +1,406 @@
+//! Quiet Paper "What's New" modal dialog showing recent release highlights from `CHANGELOG.md`.
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
+};
+use zn_ui_state::{
+    ReleaseNoteGroup, ReleaseNoteItem, ReleaseNotesEntry, current_installed_release_version,
+    normalize_release_version, recent_release_notes,
+};
+use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon, icon_button, with_alpha};
+
+use super::{OverlayHostView, open_browser_url};
+
+const ZINC_RELEASES_URL: &str = "https://github.com/ABorakati/zinc/releases";
+const MAX_VERSION_PILLS: usize = 4;
+
+fn release_version_label(
+    entry: &ReleaseNotesEntry,
+    installed: Option<&str>,
+    installed_matches_named_release: bool,
+) -> String {
+    if entry.version.eq_ignore_ascii_case("unreleased") {
+        if !installed_matches_named_release && let Some(ver) = installed {
+            return format!("v{ver}");
+        }
+        return "Upcoming".to_owned();
+    }
+    if entry.version.starts_with(['v', 'V']) {
+        entry.version.clone()
+    } else {
+        format!("v{}", entry.version)
+    }
+}
+
+fn group_badge_colors(heading: &str, theme: &ThemeTokens) -> (Hsla, Hsla, Hsla, Hsla) {
+    if heading.eq_ignore_ascii_case("added") {
+        (
+            with_alpha(theme.success, 0.14),
+            with_alpha(theme.success, 0.35),
+            theme.success,
+            theme.success,
+        )
+    } else if heading.eq_ignore_ascii_case("changed")
+        || heading.eq_ignore_ascii_case("improved")
+        || heading.eq_ignore_ascii_case("performance")
+    {
+        (
+            theme.primary_soft,
+            theme.primary_line,
+            theme.primary_deep,
+            theme.primary,
+        )
+    } else {
+        (
+            theme.muted,
+            theme.border,
+            theme.muted_foreground,
+            theme.muted_foreground,
+        )
+    }
+}
+
+fn render_note_item(item: &ReleaseNoteItem, dot_color: Hsla, theme: &ThemeTokens) -> AnyElement {
+    let mut text_col = div().flex().flex_col().gap(px(2.)).flex_1().min_w_0();
+
+    if !item.title.is_empty() {
+        text_col = text_col.child(
+            div()
+                .text_size(px(12.5 * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(SharedString::from(item.title.clone())),
+        );
+    }
+
+    if !item.body.is_empty() {
+        text_col = text_col.child(
+            div()
+                .text_size(px(12. * theme.scale))
+                .text_color(if item.title.is_empty() {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .child(SharedString::from(item.body.clone())),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_start()
+        .gap(px(9.))
+        .w_full()
+        .rounded(px(theme.radius_md))
+        .border_1()
+        .border_color(theme.border_soft)
+        .bg(theme.card_surface_bg())
+        .px(px(11.))
+        .py(px(9.))
+        .child(
+            div()
+                .flex_none()
+                .w(px(6.))
+                .h(px(6.))
+                .mt(px(6.))
+                .rounded(px(999.))
+                .bg(dot_color),
+        )
+        .child(text_col)
+        .into_any_element()
+}
+
+fn render_note_group(group: &ReleaseNoteGroup, theme: &ThemeTokens) -> AnyElement {
+    let (badge_bg, badge_border, badge_fg, dot_color) = group_badge_colors(&group.heading, theme);
+
+    let mut items_col = div().flex().flex_col().gap(px(7.)).w_full();
+    for item in &group.items {
+        items_col = items_col.child(render_note_item(item, dot_color, theme));
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap(px(8.))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(999.))
+                        .border_1()
+                        .border_color(badge_border)
+                        .bg(badge_bg)
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(badge_fg)
+                        .child(SharedString::from(group.heading.clone())),
+                )
+                .child(div().flex_1().h(px(1.)).bg(theme.border_soft)),
+        )
+        .child(items_col)
+        .into_any_element()
+}
+
+impl OverlayHostView {
+    pub(crate) fn render_whats_new_modal(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let all_releases = recent_release_notes();
+        let visible_releases = &all_releases[..all_releases.len().min(MAX_VERSION_PILLS)];
+        let selected_idx = self
+            .whats_new_selected_idx
+            .min(visible_releases.len().saturating_sub(1));
+        let active_release = visible_releases.get(selected_idx);
+
+        let installed = current_installed_release_version();
+        let installed_matches_named = installed.as_deref().is_some_and(|cur| {
+            visible_releases.iter().any(|entry| {
+                !entry.version.eq_ignore_ascii_case("unreleased")
+                    && normalize_release_version(&entry.version) == cur
+            })
+        });
+
+        let active_badge = active_release.map(|entry| {
+            release_version_label(entry, installed.as_deref(), installed_matches_named)
+        });
+        let active_date = active_release.and_then(|entry| entry.date.clone());
+
+        // Header: icon + title + active version badge + release date + close button.
+        let mut meta_row = div().flex().flex_row().items_center().gap(px(6.));
+        if let Some(badge) = active_badge {
+            meta_row = meta_row.child(
+                div()
+                    .flex_none()
+                    .px(px(7.))
+                    .py(px(1.))
+                    .rounded(px(999.))
+                    .border_1()
+                    .border_color(theme.primary_line)
+                    .bg(theme.primary_soft)
+                    .text_size(px(11. * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.primary_deep)
+                    .child(SharedString::from(badge)),
+            );
+        }
+        if let Some(date) = active_date {
+            meta_row = meta_row.child(
+                div()
+                    .text_size(px(11.5 * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(SharedString::from(date)),
+            );
+        }
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_start()
+            .justify_between()
+            .gap(px(12.))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(32.))
+                            .h(px(32.))
+                            .rounded(px(theme.radius_md))
+                            .border_1()
+                            .border_color(theme.primary_line)
+                            .bg(theme.primary_soft)
+                            .child(icon("sparkles", 16., theme.primary)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_family(theme.font_title.clone())
+                                    .text_size(px(16. * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.popover_foreground)
+                                    .child("What's New in Zinc"),
+                            )
+                            .child(meta_row),
+                    ),
+            )
+            .child(
+                icon_button("whats-new-close-btn", "x", 28., 15., false, false, theme)
+                    .debug_selector(|| "whats-new-close-btn".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+            );
+
+        let mut root = div()
+            .debug_selector(|| "whats-new-modal".into())
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .max_h(px(540.))
+            .child(header);
+
+        // Version switcher pills when more than one release is available.
+        if visible_releases.len() > 1 {
+            let mut pills = div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .w_full();
+
+            for (idx, entry) in visible_releases.iter().enumerate() {
+                let is_selected = idx == selected_idx;
+                let pill_label =
+                    release_version_label(entry, installed.as_deref(), installed_matches_named);
+                let pill_bg = if is_selected {
+                    theme.primary_soft
+                } else {
+                    theme.card_surface_bg()
+                };
+                let pill_border = if is_selected {
+                    theme.primary_line
+                } else {
+                    theme.border_soft
+                };
+                let pill_fg = if is_selected {
+                    theme.primary_deep
+                } else {
+                    theme.muted_foreground
+                };
+                let hover_bg = theme.muted;
+                let hover_fg = theme.foreground;
+
+                pills = pills.child(
+                    div()
+                        .id(("whats-new-ver", idx))
+                        .debug_selector(move || format!("whats-new-ver-{idx}"))
+                        .flex_none()
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(999.))
+                        .border_1()
+                        .border_color(pill_border)
+                        .bg(pill_bg)
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(if is_selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(pill_fg)
+                        .cursor_pointer()
+                        .when(!is_selected, |d| {
+                            d.hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.whats_new_selected_idx = idx;
+                            cx.notify();
+                        }))
+                        .child(SharedString::from(pill_label)),
+                );
+            }
+
+            root = root.child(pills);
+        }
+
+        // Scrollable release highlights body.
+        let mut body_content = div().flex().flex_col().gap(px(14.)).w_full();
+        if let Some(release) = active_release {
+            for group in &release.groups {
+                body_content = body_content.child(render_note_group(group, theme));
+            }
+        } else {
+            body_content = body_content.child(
+                div()
+                    .py(px(20.))
+                    .text_size(px(12.5 * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child("Release notes are available on the Zinc Releases page."),
+            );
+        }
+
+        let scroll_body = div()
+            .id("whats-new-body")
+            .occlude()
+            .flex_1()
+            .min_h(px(140.))
+            .max_h(px(360.))
+            .overflow_y_scroll()
+            .pr(px(4.))
+            .child(body_content);
+
+        // Footer: All Releases link + Got it primary button.
+        let footer = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .pt(px(2.))
+            .w_full()
+            .child(
+                button(
+                    "whats-new-releases-btn",
+                    "All Releases",
+                    Some("external-link"),
+                    ButtonVariant::Outline,
+                    30.,
+                    theme,
+                )
+                .debug_selector(|| "whats-new-releases-btn".into())
+                .on_click(|_, _, cx| {
+                    let _ = open_browser_url(ZINC_RELEASES_URL, cx);
+                }),
+            )
+            .child(
+                button(
+                    "whats-new-got-it-btn",
+                    "Got it",
+                    None,
+                    ButtonVariant::Primary,
+                    30.,
+                    theme,
+                )
+                .debug_selector(|| "whats-new-got-it-btn".into())
+                .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+            );
+
+        root.child(scroll_body)
+            .child(divider(theme))
+            .child(footer)
+            .into_any_element()
+    }
+}

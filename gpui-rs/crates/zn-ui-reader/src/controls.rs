@@ -461,6 +461,17 @@ pub struct CanvasGeometryKey {
 }
 
 impl CanvasGeometryKey {
+    /// Whether `other` lays out the same pages in the same modes and differs only in scale (the
+    /// zoom, or the width wrapped rows fill), so a spot in one maps onto the other.
+    pub fn same_pages_rescaled(&self, other: &Self) -> bool {
+        self != other
+            && self.page_order_len == other.page_order_len
+            && self.page_dims_hash == other.page_dims_hash
+            && self.rotations_hash == other.rotations_hash
+            && self.spread_mode == other.spread_mode
+            && self.scroll_mode == other.scroll_mode
+    }
+
     /// Build a cache key from precomputed dimension and rotation fingerprints.
     pub fn from_hashes(
         page_order_len: usize,
@@ -596,6 +607,109 @@ impl CachedCanvasGeometry {
             .filter(|row| row.contains(&disp_page))
             .map(|_| idx)
     }
+
+    /// The spot in the document at main-axis coordinate `content_main` (the scroll offset plus
+    /// the distance into the viewport), in a form that survives a zoom change.
+    pub fn anchor_at(&self, content_main: f32) -> Option<CanvasAnchor> {
+        let n = self
+            .rows
+            .len()
+            .min(self.row_tops.len())
+            .min(self.row_heights.len());
+        if n == 0 || !content_main.is_finite() {
+            return None;
+        }
+        // The last row starting at or before the spot; row 0 for the leading padding.
+        let idx = self.row_tops[..n]
+            .partition_point(|&top| top <= content_main)
+            .saturating_sub(1);
+        let top = self.row_tops[idx];
+        let extent = self.row_heights[idx].max(1.0);
+        let frac = ((content_main - top) / extent).clamp(0.0, 1.0);
+        Some(CanvasAnchor {
+            disp_page: *self.rows[idx].first()?,
+            frac,
+            extra_px: content_main - (top + frac * extent),
+        })
+    }
+
+    /// Main-axis coordinate of `anchor` in this geometry: the inverse of [`Self::anchor_at`].
+    pub fn main_for_anchor(&self, anchor: CanvasAnchor) -> Option<f32> {
+        let idx = self.row_of_display_page(anchor.disp_page)?;
+        let top = *self.row_tops.get(idx)?;
+        let extent = self.row_heights.get(idx)?.max(1.0);
+        Some(top + anchor.frac * extent + anchor.extra_px)
+    }
+
+    /// Scroll offset that puts `anchor` `viewport_offset` px from the viewport's leading edge,
+    /// kept within the scrollable range for a viewport `viewport_main` px long.
+    pub fn scroll_for_anchor(
+        &self,
+        anchor: CanvasAnchor,
+        viewport_offset: f32,
+        viewport_main: f32,
+    ) -> Option<f32> {
+        let main = self.main_for_anchor(anchor)?;
+        let max_scroll = (self.total_extent - viewport_main.max(0.0)).max(0.0);
+        let scroll = main - viewport_offset;
+        scroll.is_finite().then(|| scroll.clamp(0.0, max_scroll))
+    }
+}
+
+/// Zoom step for one notch of Ctrl + wheel (Cmd + wheel on macOS).
+pub const WHEEL_ZOOM_STEP: f32 = 1.1;
+/// Touchpad travel (px) that zooms as much as one wheel notch.
+pub const WHEEL_ZOOM_PX_PER_NOTCH: f32 = 40.0;
+
+/// Zoom factor for a Ctrl/Cmd + wheel step, or `None` when it does not move vertically.
+///
+/// `dy` is the event's vertical delta: wheel notches (`lines`) or touchpad pixels. Positive is
+/// the wheel turned away from you, which zooms in, as in the image viewer and most apps. A
+/// touchpad sends many small steps, so it zooms by distance rather than per step.
+pub fn wheel_zoom_factor(dy: f32, lines: bool) -> Option<f32> {
+    if !dy.is_finite() || dy == 0.0 {
+        return None;
+    }
+    let notches = if lines {
+        dy
+    } else {
+        dy / WHEEL_ZOOM_PX_PER_NOTCH
+    };
+    Some(WHEEL_ZOOM_STEP.powf(notches.clamp(-3.0, 3.0)))
+}
+
+/// Maximum single-event trackpad pinch delta clamped before exponentiation.
+pub const PINCH_ZOOM_MAX_DELTA: f32 = 0.6;
+
+/// Zoom factor for a trackpad pinch gesture delta, or `None` when the delta is zero or non-finite.
+///
+/// Maps `delta` via `delta.clamp(-0.6, 0.6).exp()`: for small trackpad increments `exp(d) ≈ 1 + d`,
+/// opposite pinches cancel cleanly (`f(d) * f(-d) == 1.0`), and extreme negative bursts stay
+/// strictly positive.
+pub fn pinch_zoom_factor(delta: f32) -> Option<f32> {
+    if !delta.is_finite() || delta == 0.0 {
+        return None;
+    }
+    Some(
+        delta
+            .clamp(-PINCH_ZOOM_MAX_DELTA, PINCH_ZOOM_MAX_DELTA)
+            .exp(),
+    )
+}
+
+/// A spot in the PDF canvas that stays put on screen while the zoom changes.
+///
+/// It is tied to a page rather than a pixel offset, so the same text stays under the viewport
+/// centre (or the pointer) when every page grows or shrinks, and when wrapped rows regroup.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasAnchor {
+    /// First display page of the row (column, when horizontal) holding the spot.
+    pub disp_page: usize,
+    /// How far along that row the spot is, as a fraction of its main-axis extent (`0..=1`).
+    pub frac: f32,
+    /// Pixels beyond `frac` of the row: non-zero only in the outer padding or the gap after a
+    /// row, which keep their size at every zoom.
+    pub extra_px: f32,
 }
 
 /// Per-reader cache for [`CachedCanvasGeometry`], keyed by [`CanvasGeometryKey`].
@@ -816,8 +930,12 @@ pub fn reader_key(key: &str, ctrl: bool, shift: bool, alt: bool) -> Option<Reade
     let k = key.to_ascii_lowercase();
     if ctrl {
         return match k.as_str() {
-            "=" | "+" | "plus" | "equals" => Some(ReaderKey::ZoomIn),
-            "-" | "minus" | "_" => Some(ReaderKey::ZoomOut),
+            "=" | "+" | "plus" | "equal" | "equals" | "add" | "kp_add" | "numpad_add" => {
+                Some(ReaderKey::ZoomIn)
+            }
+            "-" | "minus" | "_" | "subtract" | "kp_subtract" | "numpad_subtract" => {
+                Some(ReaderKey::ZoomOut)
+            }
             "0" => Some(ReaderKey::FitWidth),
             "]" => Some(if shift {
                 ReaderKey::RotatePage(90)
@@ -847,8 +965,12 @@ pub fn reader_key(key: &str, ctrl: bool, shift: bool, alt: bool) -> Option<Reade
         };
     }
     match k.as_str() {
-        "+" | "=" | "plus" | "equals" => Some(ReaderKey::ZoomIn),
-        "-" | "minus" | "_" => Some(ReaderKey::ZoomOut),
+        "+" | "=" | "plus" | "equal" | "equals" | "add" | "kp_add" | "numpad_add" => {
+            Some(ReaderKey::ZoomIn)
+        }
+        "-" | "minus" | "_" | "subtract" | "kp_subtract" | "numpad_subtract" => {
+            Some(ReaderKey::ZoomOut)
+        }
         "space" => Some(ReaderKey::ScrollPages(if shift { -1 } else { 1 })),
         "pagedown" => Some(ReaderKey::ScrollPages(1)),
         "pageup" => Some(ReaderKey::ScrollPages(-1)),
@@ -1681,6 +1803,46 @@ mod tests {
         );
         assert_eq!(reader_key("=", true, false, false), Some(ReaderKey::ZoomIn));
         assert_eq!(reader_key("+", true, false, false), Some(ReaderKey::ZoomIn));
+        for k in [
+            "+",
+            "=",
+            "plus",
+            "equal",
+            "equals",
+            "add",
+            "kp_add",
+            "numpad_add",
+        ] {
+            assert_eq!(
+                reader_key(k, true, false, false),
+                Some(ReaderKey::ZoomIn),
+                "Ctrl+{k} should zoom in"
+            );
+            assert_eq!(
+                reader_key(k, false, false, false),
+                Some(ReaderKey::ZoomIn),
+                "bare {k} should zoom in"
+            );
+        }
+        for k in [
+            "-",
+            "minus",
+            "_",
+            "subtract",
+            "kp_subtract",
+            "numpad_subtract",
+        ] {
+            assert_eq!(
+                reader_key(k, true, false, false),
+                Some(ReaderKey::ZoomOut),
+                "Ctrl+{k} should zoom out"
+            );
+            assert_eq!(
+                reader_key(k, false, false, false),
+                Some(ReaderKey::ZoomOut),
+                "bare {k} should zoom out"
+            );
+        }
         assert_eq!(
             reader_key("-", true, false, false),
             Some(ReaderKey::ZoomOut)
@@ -2048,5 +2210,153 @@ mod tests {
             let got_rows: Vec<usize> = geom.visible_row_range(lo, hi).collect();
             assert_eq!(got_rows, expected_rows, "window=[{lo}, {hi}]");
         }
+    }
+
+    fn letter_geometry(
+        pages: usize,
+        zoom: f32,
+        scroll_mode: ScrollMode,
+        view_w: f32,
+    ) -> (CanvasGeometryKey, CachedCanvasGeometry) {
+        let params = CanvasLayoutParams {
+            spread_mode: SpreadMode::None,
+            scroll_mode,
+            zoom,
+            view_w,
+            spacing: CanvasSpacing::READER_DEFAULT,
+        };
+        let mut cache = PdfCanvasLayoutCache::new();
+        let geom = cache
+            .get_or_compute(pages, params, |d| d, |_| 0, |_, _| (612.0, 792.0))
+            .clone();
+        (cache.key().expect("key after compute"), geom)
+    }
+
+    #[test]
+    fn zoom_anchor_keeps_the_same_spot_under_the_viewport_centre() {
+        let viewport = 800.0;
+        let (key_a, at_100) = letter_geometry(20, 1.0, ScrollMode::Vertical, 1100.0);
+        let (key_b, at_150) = letter_geometry(20, 1.5, ScrollMode::Vertical, 1100.0);
+        assert!(key_a.same_pages_rescaled(&key_b), "only the zoom differs");
+        assert!(!key_a.same_pages_rescaled(&key_a), "an unchanged layout needs no anchoring");
+
+        // Halfway down page 5 (display index 4) sits at the viewport centre.
+        let row = at_100.row_of_display_page(4).unwrap();
+        let spot = at_100.row_tops[row] + at_100.row_heights[row] * 0.5;
+        let scroll = spot - viewport / 2.0;
+        let anchor = at_100.anchor_at(scroll + viewport / 2.0).unwrap();
+        assert_eq!(anchor.disp_page, 4);
+        assert!((anchor.frac - 0.5).abs() < 1e-4);
+        assert!(anchor.extra_px.abs() < 1e-3);
+
+        // After zooming, the same spot is again at the centre, not wherever the old offset lands.
+        let new_scroll = at_150
+            .scroll_for_anchor(anchor, viewport / 2.0, viewport)
+            .unwrap();
+        let row = at_150.row_of_display_page(4).unwrap();
+        let expected = at_150.row_tops[row] + at_150.row_heights[row] * 0.5 - viewport / 2.0;
+        assert!((new_scroll - expected).abs() < 1e-3, "{new_scroll} vs {expected}");
+        assert!(
+            (new_scroll - scroll).abs() > 100.0,
+            "keeping the old pixel offset would show another place"
+        );
+        let back = at_150.anchor_at(new_scroll + viewport / 2.0).unwrap();
+        assert_eq!(back.disp_page, 4);
+        assert!((back.frac - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn zoom_anchor_follows_the_pointer_and_keeps_gaps_and_edges() {
+        let viewport = 700.0;
+        let (_, small) = letter_geometry(6, 0.8, ScrollMode::Vertical, 1100.0);
+        let (_, big) = letter_geometry(6, 2.0, ScrollMode::Vertical, 1100.0);
+
+        // A pointer 100 px into the viewport, over the gap after page 2: the gap does not scale.
+        let gap_spot = small.row_tops[1] + small.row_heights[1] + 5.0;
+        let anchor = small.anchor_at(gap_spot).unwrap();
+        assert_eq!(anchor.disp_page, 1);
+        assert_eq!(anchor.frac, 1.0);
+        assert!((anchor.extra_px - 5.0).abs() < 1e-3);
+        let new_main = big.main_for_anchor(anchor).unwrap();
+        assert!((new_main - (big.row_tops[1] + big.row_heights[1] + 5.0)).abs() < 1e-3);
+        let scroll = big.scroll_for_anchor(anchor, 100.0, viewport).unwrap();
+        assert!((scroll - (new_main - 100.0)).abs() < 1e-3);
+
+        // The top padding stays at the top: zooming at the very start never scrolls past it.
+        let top = small.anchor_at(0.0).unwrap();
+        assert_eq!(top.disp_page, 0);
+        assert_eq!(big.scroll_for_anchor(top, 0.0, viewport), Some(0.0));
+
+        // The result never runs past the end of the document.
+        let last = small.anchor_at(small.total_extent).unwrap();
+        let end = small.scroll_for_anchor(last, 0.0, viewport).unwrap();
+        assert!((end - (small.total_extent - viewport)).abs() < 1e-3);
+
+        assert!(small.anchor_at(f32::NAN).is_none());
+        assert!(CachedCanvasGeometry::default().anchor_at(10.0).is_none());
+    }
+
+    #[test]
+    fn wheel_zoom_turns_away_to_zoom_in_and_follows_touchpad_distance() {
+        assert_eq!(wheel_zoom_factor(1.0, true), Some(WHEEL_ZOOM_STEP));
+        assert_eq!(wheel_zoom_factor(-1.0, true), Some(1.0 / WHEEL_ZOOM_STEP));
+        assert_eq!(wheel_zoom_factor(0.0, true), None);
+        assert_eq!(wheel_zoom_factor(f32::NAN, false), None);
+        // Ten 4 px touchpad steps zoom as much as one notch.
+        let step = wheel_zoom_factor(WHEEL_ZOOM_PX_PER_NOTCH / 10.0, false).unwrap();
+        assert!((step.powi(10) - WHEEL_ZOOM_STEP).abs() < 1e-4);
+        // A burst (fast wheel, flung touchpad) is capped.
+        assert_eq!(wheel_zoom_factor(50.0, true), wheel_zoom_factor(3.0, true));
+    }
+
+    #[test]
+    fn pinch_zoom_factor_scales_cancels_and_clamps() {
+        let zoom_in = pinch_zoom_factor(0.25).expect("positive delta zooms in");
+        let zoom_out = pinch_zoom_factor(-0.25).expect("negative delta zooms out");
+        assert!(zoom_in > 1.0);
+        assert!(zoom_out > 0.0 && zoom_out < 1.0);
+        assert!((zoom_in * zoom_out - 1.0).abs() < 1e-6);
+
+        assert_eq!(pinch_zoom_factor(0.0), None);
+        assert_eq!(pinch_zoom_factor(-0.0), None);
+        assert_eq!(pinch_zoom_factor(f32::NAN), None);
+        assert_eq!(pinch_zoom_factor(f32::INFINITY), None);
+        assert_eq!(pinch_zoom_factor(f32::NEG_INFINITY), None);
+
+        assert_eq!(
+            pinch_zoom_factor(5.0),
+            pinch_zoom_factor(PINCH_ZOOM_MAX_DELTA)
+        );
+        let clamped_out = pinch_zoom_factor(-5.0).unwrap();
+        assert_eq!(
+            clamped_out,
+            pinch_zoom_factor(-PINCH_ZOOM_MAX_DELTA).unwrap()
+        );
+        assert!(clamped_out > 0.0);
+    }
+
+    #[test]
+    fn zoom_anchor_survives_wrapped_rows_regrouping() {
+        let viewport = 900.0;
+        let (key_a, wide) = letter_geometry(24, 0.5, ScrollMode::Wrapped, 1400.0);
+        let (key_b, tall) = letter_geometry(24, 1.2, ScrollMode::Wrapped, 1400.0);
+        assert!(key_a.same_pages_rescaled(&key_b));
+        assert!(
+            wide.rows[0].len() > tall.rows[0].len(),
+            "zooming in fits fewer pages on a row"
+        );
+
+        let row = wide.row_of_display_page(12).unwrap();
+        let first = wide.rows[row][0];
+        let spot = wide.row_tops[row] + wide.row_heights[row] * 0.25;
+        let anchor = wide.anchor_at(spot).unwrap();
+        assert_eq!(anchor.disp_page, first);
+        let new_main = tall.main_for_anchor(anchor).unwrap();
+        let new_row = tall.row_of_display_page(first).unwrap();
+        assert!(tall.rows[new_row].contains(&first));
+        assert!(
+            (new_main - (tall.row_tops[new_row] + tall.row_heights[new_row] * 0.25)).abs() < 1e-3
+        );
+        assert!(tall.scroll_for_anchor(anchor, viewport / 2.0, viewport).is_some());
     }
 }

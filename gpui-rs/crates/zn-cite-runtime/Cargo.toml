@@ -11,6 +11,7 @@ v8 = ["dep:v8"]
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
+quick_cache.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zn-base.workspace = true
@@ -18,6 +19,7 @@ zn-cite.workspace = true
 zn-bbt.workspace = true
 citeproc.workspace = true
 citeproc-locales.workspace = true
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

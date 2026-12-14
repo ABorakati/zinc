@@ -12,7 +12,7 @@ use gpui::{AppContext as _, Entity, TestAppContext};
 use zn_cite_runtime::{resolve_repo_preview_xml, resolve_style_xml, CiteRuntimeEngine};
 use zn_ui_state::{
     cite_columns_for_pane, cite_preview_column_width, format_duration_ms, settings_pane_width,
-    speed_vs_citeproc_js, timing_sentence, AppState, CiteColumns, CiteEngine,
+    speed_vs_citeproc_js, timing_sentence, AppState, CiteColumns, CiteEngine, CitePreviewSample,
     OnlineStylePreviewStatus, StyleFetcher, CITE_PREVIEW_MIN_PX, CITE_SIDE_BY_SIDE_MIN_PANE_PX,
     SETTINGS_NAV_WIDTH_PX, SPEED_SAMPLE_NOTE,
 };
@@ -265,6 +265,166 @@ fn an_installed_style_is_previewed_without_any_download(cx: &mut TestAppContext)
         r.calls().is_empty(),
         "a cleared selection must not download: {:?}",
         r.calls()
+    );
+}
+
+#[gpui::test]
+fn switching_reference_type_sample_updates_both_active_and_side_preview(cx: &mut TestAppContext) {
+    let r = rig(cx);
+    // Open a side preview alongside the active APA preview.
+    r.select(cx, "ieee", true);
+    r.settle(cx);
+
+    let active_out = |cx: &mut TestAppContext| -> zn_cite_runtime::EnginePreviewOutput {
+        cx.read(|cx| {
+            r.state
+                .read(cx)
+                .cite_preview_active
+                .clone()
+                .expect("active preview")
+        })
+    };
+    let side_out = |cx: &mut TestAppContext| -> zn_cite_runtime::EnginePreviewOutput {
+        let (_, status) = r.status(cx).expect("side preview selected");
+        let OnlineStylePreviewStatus::Ready(out) = status else {
+            panic!("expected ready side preview, got {status:?}");
+        };
+        out
+    };
+
+    // JournalArticle
+    r.state.update(cx, |s, cx| {
+        s.set_cite_preview_sample(CitePreviewSample::JournalArticle, cx)
+    });
+    r.settle(cx);
+    let act_article = active_out(cx);
+    let side_article = side_out(cx);
+    assert!(act_article.error.is_none(), "{:?}", act_article.error);
+    assert!(side_article.error.is_none(), "{:?}", side_article.error);
+    assert!(
+        act_article.bibliography.contains("Smith")
+            && act_article
+                .bibliography
+                .contains("New England Journal of Medicine"),
+        "{}",
+        act_article.bibliography
+    );
+    assert!(
+        side_article.bibliography.contains("Smith")
+            && side_article
+                .bibliography
+                .contains("New England Journal of Medicine"),
+        "{}",
+        side_article.bibliography
+    );
+
+    // Book
+    r.state.update(cx, |s, cx| {
+        s.set_cite_preview_sample(CitePreviewSample::Book, cx)
+    });
+    r.settle(cx);
+    let act_book = active_out(cx);
+    let side_book = side_out(cx);
+    assert!(act_book.error.is_none(), "{:?}", act_book.error);
+    assert!(side_book.error.is_none(), "{:?}", side_book.error);
+    assert!(
+        act_book.bibliography.contains("Henderson") && act_book.bibliography.contains("Oxford"),
+        "{}",
+        act_book.bibliography
+    );
+    assert!(
+        side_book.bibliography.contains("Henderson") && side_book.bibliography.contains("Oxford"),
+        "{}",
+        side_book.bibliography
+    );
+    assert_ne!(act_book.bibliography, act_article.bibliography);
+    assert_ne!(side_book.bibliography, side_article.bibliography);
+
+    // Webpage
+    r.state.update(cx, |s, cx| {
+        s.set_cite_preview_sample(CitePreviewSample::Webpage, cx)
+    });
+    r.settle(cx);
+    let act_web = active_out(cx);
+    let side_web = side_out(cx);
+    assert!(act_web.error.is_none(), "{:?}", act_web.error);
+    assert!(side_web.error.is_none(), "{:?}", side_web.error);
+    assert!(
+        act_web.bibliography.contains("World Health Organization")
+            || act_web.bibliography.contains("who.int"),
+        "{}",
+        act_web.bibliography
+    );
+    assert!(
+        side_web.bibliography.contains("World Health Organization")
+            || side_web.bibliography.contains("who.int"),
+        "{}",
+        side_web.bibliography
+    );
+    assert_ne!(act_web.bibliography, act_book.bibliography);
+    assert_ne!(side_web.bibliography, side_book.bibliography);
+
+    // BookSection
+    r.state.update(cx, |s, cx| {
+        s.set_cite_preview_sample(CitePreviewSample::BookSection, cx)
+    });
+    r.settle(cx);
+    let act_chapter = active_out(cx);
+    let side_chapter = side_out(cx);
+    assert!(act_chapter.error.is_none(), "{:?}", act_chapter.error);
+    assert!(side_chapter.error.is_none(), "{:?}", side_chapter.error);
+    assert!(
+        act_chapter.bibliography.contains("Patel") && act_chapter.bibliography.contains("Handbook"),
+        "{}",
+        act_chapter.bibliography
+    );
+    assert!(
+        side_chapter.bibliography.contains("Patel")
+            && side_chapter.bibliography.contains("Handbook"),
+        "{}",
+        side_chapter.bibliography
+    );
+    assert_ne!(act_chapter.bibliography, act_web.bibliography);
+    assert_ne!(side_chapter.bibliography, side_web.bibliography);
+
+    // AllTypes (4 distinct reference types formatted together)
+    r.state.update(cx, |s, cx| {
+        s.set_cite_preview_sample(CitePreviewSample::AllTypes, cx)
+    });
+    r.settle(cx);
+    let act_all = active_out(cx);
+    let side_all = side_out(cx);
+    assert!(act_all.error.is_none(), "{:?}", act_all.error);
+    assert!(side_all.error.is_none(), "{:?}", side_all.error);
+    let act_lines = act_all
+        .bibliography
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    let side_lines = side_all
+        .bibliography
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(act_lines, 4, "APA AllTypes:\n{}", act_all.bibliography);
+    assert_eq!(side_lines, 4, "IEEE AllTypes:\n{}", side_all.bibliography);
+    assert!(
+        act_all.bibliography.contains("Smith")
+            && act_all.bibliography.contains("Henderson")
+            && act_all.bibliography.contains("Patel")
+            && (act_all.bibliography.contains("World Health Organization")
+                || act_all.bibliography.contains("who.int")),
+        "{}",
+        act_all.bibliography
+    );
+    assert!(
+        side_all.bibliography.contains("Smith")
+            && side_all.bibliography.contains("Henderson")
+            && side_all.bibliography.contains("Patel")
+            && (side_all.bibliography.contains("World Health Organization")
+                || side_all.bibliography.contains("who.int")),
+        "{}",
+        side_all.bibliography
     );
 }
 

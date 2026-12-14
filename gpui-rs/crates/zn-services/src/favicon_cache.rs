@@ -68,8 +68,32 @@ mod native {
     /// Longest base64 payload accepted in a forwarded `data:` favicon URL.
     const MAX_DATA_URL_B64: usize = 96 * 1024;
     const MAX_ATTEMPTED_HOSTS: usize = 512;
+    const PREWARM_CACHE_ESTIMATED_HOSTS: usize = 512;
+    const PREWARM_CACHE_MAX_BYTES: u64 = 256 * 1024;
     const QUEUE_CAPACITY: usize = 64;
     const WORKERS: usize = 2;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FaviconPrewarmState {
+        /// Cached on disk (already existed or fetched and saved).
+        Warmed,
+        /// Fetch attempted and no valid PNG favicon could be saved.
+        Unavailable,
+    }
+
+    #[derive(Clone, Default)]
+    struct FaviconHostWeighter;
+
+    impl quick_cache::Weighter<String, FaviconPrewarmState> for FaviconHostWeighter {
+        fn weight(&self, key: &String, _val: &FaviconPrewarmState) -> u64 {
+            key.len()
+                .saturating_add(std::mem::size_of::<FaviconPrewarmState>())
+                .max(1) as u64
+        }
+    }
+
+    type HostPrewarmCache =
+        quick_cache::sync::Cache<String, FaviconPrewarmState, FaviconHostWeighter>;
 
     struct Job {
         host: String,
@@ -80,10 +104,19 @@ mod native {
         let Some(host) = resolve_host(page_url, doi) else {
             return;
         };
-        if !is_fetchable_host(&host) || !mark_attempted(&host) {
+        if !is_fetchable_host(&host) {
+            return;
+        }
+        // Fast path: skip filesystem `stat()` and queue locks for already checked/warmed hosts.
+        if PREWARM_CACHE.contains_key(host.as_str()) {
+            return;
+        }
+        if !mark_attempted(&host) {
             return;
         }
         if favicon_cache_path(&host).exists() {
+            PREWARM_CACHE.insert(host.clone(), FaviconPrewarmState::Warmed);
+            forget_attempt(&host);
             return;
         }
         let favicon_url = favicon_url
@@ -103,6 +136,15 @@ mod native {
         }
     }
 
+    /// Byte-bounded S3-FIFO cache of recently checked/warmed hosts (256 KiB budget) avoiding
+    /// repeated `stat()` syscalls and providing singleflight deduplication across workers.
+    static PREWARM_CACHE: LazyLock<HostPrewarmCache> = LazyLock::new(|| {
+        quick_cache::sync::Cache::with_weighter(
+            PREWARM_CACHE_ESTIMATED_HOSTS,
+            PREWARM_CACHE_MAX_BYTES,
+            FaviconHostWeighter,
+        )
+    });
     /// Hosts queued (or fetched) in this process; capped at [`MAX_ATTEMPTED_HOSTS`].
     static ATTEMPTED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
     /// Two workers draining a bounded queue; `None` when no worker thread could start.
@@ -160,14 +202,33 @@ mod native {
         }
     }
 
-    fn run_job(job: &Job) {
+    /// Execute `fetch_and_store` at most once across concurrent calls for the same `host`,
+    /// coalescing waiters via `quick_cache::sync::Cache::get_or_insert_with`.
+    fn prewarm_host_singleflight<F>(
+        cache: &HostPrewarmCache,
+        host: &str,
+        fetch_and_store: F,
+    ) -> FaviconPrewarmState
+    where
+        F: FnOnce() -> FaviconPrewarmState,
+    {
+        match cache.get_or_insert_with(
+            host,
+            || -> Result<FaviconPrewarmState, std::convert::Infallible> { Ok(fetch_and_store()) },
+        ) {
+            Ok(state) => state,
+            Err(never) => match never {},
+        }
+    }
+
+    fn fetch_and_save_favicon(job: &Job) -> FaviconPrewarmState {
         let path = favicon_cache_path(&job.host);
         if path.exists() {
-            return;
+            return FaviconPrewarmState::Warmed;
         }
         if let Some(png) = job.favicon_url.as_deref().and_then(fetch_forwarded_favicon) {
             save_bytes_atomic(&path, &png);
-            return;
+            return FaviconPrewarmState::Warmed;
         }
         let agent = http_agent(true);
         let host = &job.host;
@@ -180,9 +241,15 @@ mod native {
         for url in candidates {
             if let Some(png) = fetch_png(&agent, &url) {
                 save_bytes_atomic(&path, &png);
-                return;
+                return FaviconPrewarmState::Warmed;
             }
         }
+        FaviconPrewarmState::Unavailable
+    }
+
+    fn run_job(job: &Job) {
+        prewarm_host_singleflight(&PREWARM_CACHE, &job.host, || fetch_and_save_favicon(job));
+        forget_attempt(&job.host);
     }
 
     fn http_agent(follow_redirects: bool) -> ureq::Agent {
@@ -768,6 +835,66 @@ mod native {
             forget_attempt(host);
             assert!(mark_attempted(host));
             forget_attempt(host);
+        }
+
+        #[test]
+        fn concurrent_prewarm_singleflight_deduplicates_same_host() {
+            use quick_cache::Weighter as _;
+            use std::sync::Barrier;
+            use std::sync::atomic::AtomicUsize;
+
+            assert!(FaviconHostWeighter.weight(&String::new(), &FaviconPrewarmState::Warmed) >= 1);
+
+            let cache = quick_cache::sync::Cache::with_weighter(64, 64 * 1024, FaviconHostWeighter);
+            let fetches = AtomicUsize::new(0);
+            let threads = 8;
+            let barrier = Barrier::new(threads);
+
+            let cache_ref = &cache;
+            let fetches_ref = &fetches;
+            let barrier_ref = &barrier;
+
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(threads);
+                for _ in 0..threads {
+                    handles.push(s.spawn(move || {
+                        barrier_ref.wait();
+                        prewarm_host_singleflight(cache_ref, "pubmed.ncbi.nlm.nih.gov", || {
+                            fetches_ref.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(25));
+                            FaviconPrewarmState::Warmed
+                        })
+                    }));
+                }
+                for h in handles {
+                    assert_eq!(
+                        h.join().expect("worker thread"),
+                        FaviconPrewarmState::Warmed
+                    );
+                }
+            });
+            assert_eq!(
+                fetches.load(Ordering::SeqCst),
+                1,
+                "concurrent pre-warms for the same host must coalesce into one fetch"
+            );
+
+            // Subsequent lookup hits cache without re-running the loader.
+            let again = prewarm_host_singleflight(&cache, "pubmed.ncbi.nlm.nih.gov", || {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                FaviconPrewarmState::Unavailable
+            });
+            assert_eq!(again, FaviconPrewarmState::Warmed);
+            assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+            // A distinct host fetches independently and caches Unavailable.
+            let other = prewarm_host_singleflight(&cache, "nature.com", || {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                FaviconPrewarmState::Unavailable
+            });
+            assert_eq!(other, FaviconPrewarmState::Unavailable);
+            assert_eq!(fetches.load(Ordering::SeqCst), 2);
+            assert!(cache.contains_key("nature.com"));
         }
     }
 }

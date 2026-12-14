@@ -7,6 +7,7 @@
 //!   so users can drag Quick Copy citations directly into Word, Google Docs, or any editor.
 //! - `build_cf_html`: Byte-exact Microsoft `CF_HTML` 0.9 envelope builder.
 //! - `force_show_and_lift`: Lifts the Zinc HWND above console launchers on startup.
+//! - `set_window_topmost_by_title`: Pins or unpins a titled Zinc HWND in Win32 `HWND_TOPMOST`.
 //!
 //! On macOS and Linux, all platform hooks compile to warning-free no-op stubs.
 
@@ -95,6 +96,7 @@ mod imp {
     const HWND_NOTOPMOST: *mut c_void = (-2isize) as *mut c_void;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_SHOWWINDOW: u32 = 0x0040;
 
     // COM / OLE drag-and-drop constants (ported from gpui-ui/native/pdf/src/drag.rs)
@@ -909,6 +911,31 @@ mod imp {
             lift_hwnd(hwnd, log_status);
         }
     }
+
+    pub fn set_window_topmost_by_title(title_prefix: &str, topmost: bool) {
+        // SAFETY: Called on the GUI thread; `hwnd` is checked non-null before passing to
+        // `SetWindowPos`, and `HWND_TOPMOST`/`HWND_NOTOPMOST` are standard Win32 sentinel values.
+        unsafe {
+            let hwnd = find_hwnd_by_title_prefix(title_prefix);
+            if hwnd.is_null() {
+                return;
+            }
+            let insert_after = if topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -933,6 +960,8 @@ mod imp {
     pub fn force_show_and_lift(_log_status: bool) {}
 
     pub fn force_show_and_lift_title(_title_prefix: &str, _log_status: bool) {}
+
+    pub fn set_window_topmost_by_title(_title_prefix: &str, _topmost: bool) {}
 }
 
 /// Apply Windows 10/11 DWM dark title bar and custom caption/text/border colors (`0xRRGGBB`).
@@ -959,6 +988,12 @@ pub fn force_show_and_lift(log_status: bool) {
 /// standalone floating citation/preferences dialogs), leaving the main window untouched.
 pub fn force_show_and_lift_title(title_prefix: &str, log_status: bool) {
     imp::force_show_and_lift_title(title_prefix, log_status);
+}
+
+/// Pin or unpin a Zinc window whose Win32 title begins with `title_prefix` in the Win32
+/// always-on-top (`HWND_TOPMOST` / `HWND_NOTOPMOST`) Z-order band without stealing focus.
+pub fn set_window_topmost_by_title(title_prefix: &str, topmost: bool) {
+    imp::set_window_topmost_by_title(title_prefix, topmost);
 }
 
 #[cfg(test)]

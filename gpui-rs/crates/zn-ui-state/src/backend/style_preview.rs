@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use super::cite_jobs::{preview_one_engine, sample_preview_item};
+use super::cite_jobs::{preview_one_engine, sample_preview_items};
 use super::*;
 
 /// How long a selection must stay put before its style is downloaded.
@@ -61,15 +61,15 @@ impl Default for StylePreviewState {
     }
 }
 
-/// Fetch (unless `installed`) and format `id` for the preview. Blocking; call it off the UI
-/// thread.
-pub fn compute_style_preview(
+/// Fetch (unless `installed`) and format `id` for `items` in the preview. Blocking; call it off
+/// the UI thread.
+pub fn compute_style_preview_items(
     runtime: &CiteRuntime,
     fetcher: &StyleFetcher,
     id: &str,
     installed: bool,
     engine: CiteRuntimeEngine,
-    item: &Value,
+    items: &[Value],
 ) -> OnlineStylePreviewStatus {
     let downloaded;
     let style: &str = if installed {
@@ -83,13 +83,33 @@ pub fn compute_style_preview(
             Err(err) => return OnlineStylePreviewStatus::Failed(err),
         }
     };
-    let out = preview_one_engine(runtime, engine, style, item);
+    let out = preview_one_engine(runtime, engine, style, items);
     match &out.error {
         Some(err) => {
             OnlineStylePreviewStatus::Failed(format!("This style could not be previewed: {err}"))
         }
         None => OnlineStylePreviewStatus::Ready(out),
     }
+}
+
+/// Fetch (unless `installed`) and format `id` for the preview. Blocking; call it off the UI
+/// thread.
+pub fn compute_style_preview(
+    runtime: &CiteRuntime,
+    fetcher: &StyleFetcher,
+    id: &str,
+    installed: bool,
+    engine: CiteRuntimeEngine,
+    item: &Value,
+) -> OnlineStylePreviewStatus {
+    compute_style_preview_items(
+        runtime,
+        fetcher,
+        id,
+        installed,
+        engine,
+        std::slice::from_ref(item),
+    )
 }
 
 impl AppState {
@@ -170,11 +190,7 @@ impl AppState {
         let runtime = Arc::clone(&self.cite_runtime);
         let fetcher = Arc::clone(&self.style_preview.fetcher);
         let engine = runtime_engine(self.cite_engine);
-        let item = self
-            .selected_detail
-            .as_ref()
-            .map(|d| Value::Object(d.data.clone()))
-            .unwrap_or_else(sample_preview_item);
+        let items = sample_preview_items(self.cite_preview_sample, self.selected_detail.as_ref());
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             cx.background_executor().timer(STYLE_PREVIEW_DEBOUNCE).await;
@@ -187,7 +203,7 @@ impl AppState {
             let status = cx
                 .background_executor()
                 .spawn(async move {
-                    compute_style_preview(&runtime, &fetcher, &id, installed, engine, &item)
+                    compute_style_preview_items(&runtime, &fetcher, &id, installed, engine, &items)
                 })
                 .await;
             let _ = this.update(cx, |st, cx| {

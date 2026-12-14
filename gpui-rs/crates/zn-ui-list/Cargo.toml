@@ -8,6 +8,7 @@ license.workspace = true
 gpui.workspace = true
 image.workspace = true
 log.workspace = true
+quick_cache.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }

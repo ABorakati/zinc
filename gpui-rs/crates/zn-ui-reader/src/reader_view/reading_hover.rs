@@ -198,6 +198,8 @@ impl ReaderView {
             }
             ReadingViewAction::CloseFigure => {
                 if self.reading_lightbox.take().is_some() {
+                    self.reading_lightbox_scroll
+                        .set_offset(point(px(0.), px(0.)));
                     cx.notify();
                 }
             }
@@ -617,15 +619,21 @@ impl ReaderView {
                 label: id,
                 caption,
                 page_index: page,
+                table: None,
+                zoom: None,
             },
             None => ReadingLightbox {
                 label: label.to_owned(),
                 caption: String::new(),
                 page_index,
                 image: None,
+                table: None,
+                zoom: None,
             },
         };
         self.close_popover(cx);
+        self.reading_lightbox_scroll
+            .set_offset(point(px(0.), px(0.)));
         self.reading_lightbox = Some(lightbox);
         cx.notify();
     }
@@ -642,6 +650,8 @@ impl ReaderView {
         }
         self.reading_floating_anchor = None;
         self.reading_lightbox = None;
+        self.reading_lightbox_scroll
+            .set_offset(point(px(0.), px(0.)));
         self.reading_popover_anchor = None;
         if self
             .popover_key
@@ -659,6 +669,8 @@ impl ReaderView {
     /// Escape closes the enlarged figure first. Returns true if it did.
     pub(super) fn close_reading_lightbox(&mut self, cx: &mut Context<Self>) -> bool {
         if self.reading_lightbox.take().is_some() {
+            self.reading_lightbox_scroll
+                .set_offset(point(px(0.), px(0.)));
             cx.notify();
             true
         } else {
@@ -712,6 +724,7 @@ impl ReaderView {
             popover_thumb,
             link_card,
             lightbox: self.reading_lightbox.clone(),
+            lightbox_scroll: &self.reading_lightbox_scroll,
             ref_bounds: Rc::clone(&self.reading_ref_bounds),
             selection: self.reading_selection.clone(),
             text_blocks: Rc::clone(&self.reading_text_blocks),

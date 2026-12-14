@@ -32,8 +32,10 @@ use zn_base::util::netguard::ParsedUrl;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_cite_runtime::{
     CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine,
-    CiteSessionKey, StyleDownloadError, csl_locale_xml, generate_bbt_citekey, resolve_style_xml,
-    search_styles,
+    CiteSessionKey, ScanDocumentKind, ScanDocumentOptions, StyleDownloadError,
+    UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions, UnmatchedMarker, csl_locale_xml,
+    encode_zn_cite_href, generate_bbt_citekey, normalize_latex_command, preview_document_bytes,
+    refresh_clipboard_citations, resolve_style_xml, scan_document_bytes, search_styles,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_connector::connector::handlers::{ConnectorCtx, DisabledHttpBackend, route_connector_api};
@@ -68,8 +70,9 @@ use zn_mcp::mcp::plugin_tools::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_mcp::mcp::tools::{
-    BibliographyFormatter, BibliographyRequest, DocumentBibliographyEntry, DocumentCitation,
-    DocumentFormatted, DocumentRequest, McpOptions,
+    BibliographyFormatter, BibliographyRequest, CiteClusterFormatted, CiteClusterRequest,
+    DocumentBibliographyEntry, DocumentCitation, DocumentFormatted, DocumentRequest, McpOptions,
+    RefreshRichFormatted, RefreshRichRequest, ScanDocumentRequest, ScanDocumentToolResult,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_search::searches::eval::{compile_search_now, normalize_search};
@@ -77,6 +80,10 @@ use zn_search::searches::eval::{compile_search_now, normalize_search};
 use zn_zport::bbt_rpc::{handle_bbt_request, handle_rpc, rpc_parse_error};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::bbt_service::{handle_bbt_api, AppBbtHost};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::doc_watch_service::{
+    atomic_write_bytes, default_live_cited_output_path, has_office_lock_file,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http_client::{UreqHttpBackend, percent_encode};
@@ -460,6 +467,226 @@ fn resolve_mcp_document_items(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn mcp_extract_short_author(item: &Value) -> String {
+    let Some(creators) = item.get("creators").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let collect_names = |authors_only: bool| -> Vec<String> {
+        creators
+            .iter()
+            .filter(|c| {
+                !authors_only
+                    || c.get("creatorType")
+                        .and_then(Value::as_str)
+                        .is_none_or(|t| t == "author")
+            })
+            .filter_map(|c| {
+                c.get("lastName")
+                    .or_else(|| c.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect()
+    };
+    let mut names = collect_names(true);
+    if names.is_empty() {
+        names = collect_names(false);
+    }
+    match names.as_slice() {
+        [] => String::new(),
+        [a] => a.clone(),
+        [a, b] => format!("{a} & {b}"),
+        [a, ..] => format!("{a} et al."),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mcp_extract_year_str(item: &Value) -> String {
+    let Some(date) = item.get("date").and_then(Value::as_str) else {
+        return String::new();
+    };
+    let bytes = date.as_bytes();
+    if bytes.len() < 4 {
+        return String::new();
+    }
+    for i in 0..=(bytes.len() - 4) {
+        let slice = &bytes[i..i + 4];
+        if slice.iter().all(u8::is_ascii_digit) && (slice[0] == b'1' || slice[0] == b'2') {
+            let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_digit = i + 4 < bytes.len() && bytes[i + 4].is_ascii_digit();
+            if !prev_digit && !next_digit {
+                return String::from_utf8_lossy(slice).into_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mcp_ensure_item_citekey(item: &mut Value) -> String {
+    if let Some(existing) = item
+        .get("citationKey")
+        .or_else(|| item.get("citation_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return existing.to_owned();
+    }
+    let generated = generate_bbt_citekey(item, None);
+    if !generated.trim().is_empty()
+        && let Some(obj) = item.as_object_mut()
+    {
+        obj.insert("citationKey".to_owned(), Value::String(generated.clone()));
+    }
+    generated
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mcp_normalize_citekey_lookup(raw: &str) -> String {
+    raw.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_all_mcp_citable_items(db: &dyn SqlBackend) -> CoreResult<Vec<Value>> {
+    let rows = db.query_rows(
+        "SELECT key, data FROM items \
+         WHERE deleted = 0 \
+           AND (parent_key IS NULL OR parent_key = '') \
+           AND item_type NOT IN ('attachment', 'note', 'annotation') \
+         ORDER BY date_added, key",
+        &[],
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Some(key) = r.get_str("key") else {
+            continue;
+        };
+        let Some(raw) = r.get_str("data") else {
+            continue;
+        };
+        let Ok(mut map) = serde_json::from_str::<Map<String, Value>>(raw) else {
+            continue;
+        };
+        map.insert("key".to_owned(), Value::String(key.to_owned()));
+        let mut val = Value::Object(map);
+        let _ = mcp_ensure_item_citekey(&mut val);
+        out.push(val);
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_mcp_cite_cluster_item(
+    db: &dyn SqlBackend,
+    raw_query: &str,
+    library_cache: &mut Option<Vec<Value>>,
+) -> CoreResult<Option<Value>> {
+    let q = raw_query.trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    if let Some(row) = resolve_mcp_top_level_row(db, q)? {
+        let mut val = mcp_row_to_item(row)?;
+        let _ = mcp_ensure_item_citekey(&mut val);
+        return Ok(Some(val));
+    }
+    if library_cache.is_none() {
+        *library_cache = Some(load_all_mcp_citable_items(db)?);
+    }
+    let items = library_cache.as_deref().unwrap_or(&[]);
+    let q_lower = q.to_ascii_lowercase();
+    for item in items {
+        for field in ["key", "citationKey", "citation_key", "id"] {
+            if item
+                .get(field)
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(&q_lower))
+            {
+                return Ok(Some(item.clone()));
+            }
+        }
+    }
+    let q_norm = mcp_normalize_citekey_lookup(&q_lower);
+    if !q_norm.is_empty() {
+        for item in items {
+            for field in ["citationKey", "citation_key", "key"] {
+                if item
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| mcp_normalize_citekey_lookup(s) == q_norm)
+                {
+                    return Ok(Some(item.clone()));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mcp_parse_scan_kind(raw: Option<&str>) -> CoreResult<Option<ScanDocumentKind>> {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None => Ok(None),
+        Some("docx") => Ok(Some(ScanDocumentKind::Docx)),
+        Some("odt") => Ok(Some(ScanDocumentKind::Odt)),
+        Some("rtf") => Ok(Some(ScanDocumentKind::Rtf)),
+        Some("markdown" | "md" | "txt" | "text") => Ok(Some(ScanDocumentKind::Markdown)),
+        Some(other) => Err(CoreError::InvalidInput(format!(
+            "unsupported document kind '{other}'; use docx, odt, rtf, or markdown"
+        ))),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mcp_scan_kind_name(kind: ScanDocumentKind) -> &'static str {
+    match kind {
+        ScanDocumentKind::Markdown => "markdown",
+        ScanDocumentKind::Rtf => "rtf",
+        ScanDocumentKind::Docx => "docx",
+        ScanDocumentKind::Odt => "odt",
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mcp_resolve_scan_output_path(
+    input_path: Option<&Path>,
+    explicit_output: Option<&str>,
+    in_place: bool,
+) -> Option<PathBuf> {
+    if let Some(out) = explicit_output.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(out));
+    }
+    let input = input_path?;
+    if in_place {
+        Some(input.to_path_buf())
+    } else {
+        Some(default_live_cited_output_path(input))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mcp_format_unmatched_marker(m: UnmatchedMarker) -> String {
+    if m.raw_marker.trim().is_empty() {
+        m.query
+    } else if m.query.trim().is_empty() || m.raw_marker.contains(&m.query) {
+        m.raw_marker
+    } else {
+        format!("{} ({})", m.query, m.raw_marker)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl BibliographyFormatter for CiteBibliographyFormatter {
     fn format(&self, db: &dyn SqlBackend, req: &BibliographyRequest) -> CoreResult<String> {
         let items = load_mcp_items_for_citation(db, &req.keys)?;
@@ -658,6 +885,306 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
             bibliography_entries,
         })
     }
+
+    fn cite_cluster(
+        &self,
+        db: &dyn SqlBackend,
+        req: &CiteClusterRequest,
+    ) -> CoreResult<CiteClusterFormatted> {
+        if req.items.is_empty() {
+            return Err(CoreError::InvalidInput("items must not be empty".into()));
+        }
+        let format = UniversalCiteFormat::from_id(&req.format).ok_or_else(|| {
+            CoreError::InvalidInput(format!(
+                "unsupported cite_cluster format '{}'; use formatted, pandoc, latex, scannable, or bibliography",
+                req.format
+            ))
+        })?;
+        let style = req
+            .style
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.default_style.clone());
+
+        let mut library_cache: Option<Vec<Value>> = None;
+        let mut items_json: Vec<Value> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut cluster_items: Vec<UniversalCiteItem> = Vec::with_capacity(req.items.len());
+        let mut missing: Vec<String> = Vec::new();
+
+        for input in &req.items {
+            let query = input.key_or_citekey.trim();
+            match resolve_mcp_cite_cluster_item(db, query, &mut library_cache)? {
+                None => {
+                    if !missing.iter().any(|m| m == query) {
+                        missing.push(query.to_owned());
+                    }
+                }
+                Some(mut item_val) => {
+                    let item_key = item_val
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or(query)
+                        .to_owned();
+                    let citekey = mcp_ensure_item_citekey(&mut item_val);
+                    let author = mcp_extract_short_author(&item_val);
+                    let year = mcp_extract_year_str(&item_val);
+                    if seen_keys.insert(item_key.clone()) {
+                        items_json.push(item_val);
+                    }
+                    cluster_items.push(UniversalCiteItem {
+                        id: item_key,
+                        citekey,
+                        author,
+                        year,
+                        locator: input.locator.clone(),
+                        label: input.label.clone(),
+                        prefix: input.prefix.clone(),
+                        suffix: input.suffix.clone(),
+                        suppress_author: input.suppress_author,
+                        author_only: input.author_only,
+                    });
+                }
+            }
+        }
+        if !missing.is_empty() {
+            return Err(CoreError::http(
+                404,
+                format!(
+                    "these keys or citekeys do not exist, are notes, or are in the trash: {}",
+                    missing.join(", ")
+                ),
+            ));
+        }
+
+        if matches!(
+            format,
+            UniversalCiteFormat::PlainText
+                | UniversalCiteFormat::Formatted
+                | UniversalCiteFormat::Bibliography
+        ) {
+            self.ensure_style(&style)?;
+        }
+
+        let opts = UniversalCiteOptions {
+            format,
+            style_id: style.clone(),
+            locale: req
+                .locale
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            latex_command: req
+                .latex_command
+                .as_deref()
+                .map(normalize_latex_command)
+                .unwrap_or_else(|| "\\cite".to_owned()),
+        };
+        let rendered = self
+            .runtime
+            .format_universal_cluster(&items_json, &cluster_items, &opts)
+            .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
+        let zn_cite_href =
+            (format == UniversalCiteFormat::Formatted).then(|| encode_zn_cite_href(&cluster_items));
+
+        Ok(CiteClusterFormatted {
+            format: format.id().to_owned(),
+            style,
+            plain: rendered.plain,
+            html: rendered.html,
+            zn_cite_href,
+        })
+    }
+
+    fn scan_document(
+        &self,
+        db: &dyn SqlBackend,
+        req: &ScanDocumentRequest,
+    ) -> CoreResult<ScanDocumentToolResult> {
+        let input_path = req
+            .input_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let inline_content = req.content.as_deref().filter(|s| !s.trim().is_empty());
+        if input_path.is_none() && inline_content.is_none() {
+            return Err(CoreError::InvalidInput(
+                "either input_path or content must be provided".into(),
+            ));
+        }
+        if req.in_place && input_path.is_none() {
+            return Err(CoreError::InvalidInput(
+                "in_place requires input_path".into(),
+            ));
+        }
+
+        let explicit_kind = mcp_parse_scan_kind(req.kind.as_deref())?;
+        let style = req
+            .style
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.default_style.clone());
+        let locale = req
+            .locale
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let dest_path = mcp_resolve_scan_output_path(
+            input_path.as_deref(),
+            req.output_path.as_deref(),
+            req.in_place,
+        );
+
+        if !req.dry_run
+            && let Some(ref dest) = dest_path
+            && let Some(lock_path) = has_office_lock_file(dest)
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "document is currently open/locked by Word or LibreOffice ({}); \
+                 close it or omit in_place to write a live cited copy",
+                lock_path.display()
+            )));
+        }
+
+        let bytes = if let Some(ref path) = input_path {
+            std::fs::read(path)
+                .map_err(|e| CoreError::Io(format!("failed to read {}: {e}", path.display())))?
+        } else {
+            if matches!(
+                explicit_kind,
+                Some(ScanDocumentKind::Docx | ScanDocumentKind::Odt)
+            ) {
+                return Err(CoreError::InvalidInput(
+                    "docx and odt scanning requires input_path".into(),
+                ));
+            }
+            inline_content.unwrap_or("").as_bytes().to_vec()
+        };
+
+        let library_items = load_all_mcp_citable_items(db)?;
+        let options = ScanDocumentOptions {
+            style_id: style.clone(),
+            locale,
+            kind: explicit_kind,
+            include_bibliography: req.include_bibliography,
+        };
+
+        if req.dry_run {
+            let preview =
+                preview_document_bytes(input_path.as_deref(), &bytes, &library_items, &options)
+                    .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
+            return Ok(ScanDocumentToolResult {
+                kind: mcp_scan_kind_name(preview.kind).to_owned(),
+                dry_run: true,
+                output_path: dest_path.map(|p| p.to_string_lossy().into_owned()),
+                output_text: None,
+                total_clusters: preview.total_clusters,
+                matched_clusters: preview.matched_clusters,
+                partial_clusters: preview.partial_clusters,
+                unmatched_markers: preview
+                    .unmatched_markers
+                    .into_iter()
+                    .map(mcp_format_unmatched_marker)
+                    .collect(),
+                bibliography_inserted: false,
+            });
+        }
+
+        self.ensure_style(&style)?;
+        let (out_bytes, scanned) = scan_document_bytes(
+            input_path.as_deref(),
+            &bytes,
+            &library_items,
+            &self.runtime,
+            &options,
+        )
+        .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
+
+        let written_path = if let Some(ref dest) = dest_path {
+            atomic_write_bytes(dest, &out_bytes)
+                .map_err(|e| CoreError::Io(format!("failed to write {}: {e}", dest.display())))?;
+            Some(dest.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let output_text = if input_path.is_none() {
+            Some(scanned.output)
+        } else {
+            None
+        };
+
+        Ok(ScanDocumentToolResult {
+            kind: mcp_scan_kind_name(scanned.kind).to_owned(),
+            dry_run: false,
+            output_path: written_path,
+            output_text,
+            total_clusters: scanned.total_clusters,
+            matched_clusters: scanned.matched_clusters,
+            partial_clusters: scanned.partial_clusters,
+            unmatched_markers: scanned
+                .unmatched_markers
+                .into_iter()
+                .map(mcp_format_unmatched_marker)
+                .collect(),
+            bibliography_inserted: scanned.bibliography_inserted,
+        })
+    }
+
+    fn refresh_rich_citations(
+        &self,
+        db: &dyn SqlBackend,
+        req: &RefreshRichRequest,
+    ) -> CoreResult<RefreshRichFormatted> {
+        let plain_in = req.plain.as_deref().unwrap_or("");
+        let html_in = req.html.as_deref().filter(|s| !s.trim().is_empty());
+        if plain_in.trim().is_empty() && html_in.is_none() {
+            return Err(CoreError::InvalidInput(
+                "either plain or html must be provided".into(),
+            ));
+        }
+
+        let style = req
+            .style
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.default_style.clone());
+        let locale = req
+            .locale
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        self.ensure_style(&style)?;
+        let library_items = load_all_mcp_citable_items(db)?;
+        let options = ScanDocumentOptions {
+            style_id: style,
+            locale,
+            kind: None,
+            include_bibliography: req.include_bibliography,
+        };
+        let refreshed =
+            refresh_clipboard_citations(plain_in, html_in, &library_items, &self.runtime, &options)
+                .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
+
+        Ok(RefreshRichFormatted {
+            plain: refreshed.plain,
+            html: refreshed.html,
+            citations_found: refreshed.citations_found,
+            unique_items: refreshed.unique_items,
+            unresolved: refreshed.unresolved,
+            bibliography_updated: refreshed.bibliography_updated,
+        })
+    }
 }
 
 /// Snapshot of Desktop's optional Zotero translators state, served by
@@ -689,6 +1216,8 @@ pub struct UiSelectionState {
     connector_state: ConnectorState,
     plugin_mcp_bridge: Mutex<Option<Arc<dyn PluginMcpBridge>>>,
     translator_status: Mutex<TranslatorStatusSnapshot>,
+    /// Live resolved Desktop theme JSON exposed via `GET /api/ui/theme` so browser UIs match.
+    ui_theme: Mutex<Option<Value>>,
     /// Better BibTeX selection, style and clipboard hints from the window.
     pub(crate) bbt_hints: Mutex<crate::bbt_service::BbtUiHints>,
     /// Whether Zotero 10 Local API endpoints (`/api/users/...`, `/api/groups/...`) are enabled.
@@ -737,6 +1266,7 @@ impl Default for UiSelectionState {
             connector_state: ConnectorState::default(),
             plugin_mcp_bridge: Mutex::new(None),
             translator_status: Mutex::new(TranslatorStatusSnapshot::default()),
+            ui_theme: Mutex::new(None),
             bbt_hints: Mutex::new(crate::bbt_service::BbtUiHints::default()),
             zotero_local_api_enabled: AtomicBool::new(true),
             is_daemon: AtomicBool::new(false),
@@ -753,6 +1283,20 @@ impl Default for UiSelectionState {
 impl UiSelectionState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Updates Desktop's live resolved theme JSON served by `GET /api/ui/theme`.
+    pub fn set_ui_theme(&self, theme: Value) {
+        let mut guard = self.ui_theme.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(theme);
+    }
+
+    /// Returns Desktop's live resolved theme JSON, if published.
+    pub fn ui_theme(&self) -> Option<Value> {
+        self.ui_theme
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Registers or clears the decoupled plugin MCP bridge served via `POST /mcp`.
@@ -1256,6 +1800,11 @@ impl ConnectorServerHandle {
         self.ui_selection.set_plugin_mcp_bridge(bridge);
     }
 
+    /// Update Desktop's live theme snapshot served by `GET /api/ui/theme`.
+    pub fn set_ui_theme(&self, theme: Value) {
+        self.ui_selection.set_ui_theme(theme);
+    }
+
     /// Update the live optional Zotero translators status served by `GET /api/translators/status`.
     pub fn set_translator_status(&self, status: TranslatorStatusSnapshot) {
         self.ui_selection.set_translator_status(status);
@@ -1374,6 +1923,10 @@ impl ConnectorServerHandle {
         self.ui_selection.set_plugin_mcp_bridge(bridge);
     }
 
+    pub fn set_ui_theme(&self, theme: Value) {
+        self.ui_selection.set_ui_theme(theme);
+    }
+
     pub fn set_translator_status(&self, status: TranslatorStatusSnapshot) {
         self.ui_selection.set_translator_status(status);
     }
@@ -1432,6 +1985,11 @@ impl crate::ServicesManager {
     /// Returns the currently registered [`PluginMcpBridge`], if any.
     pub fn plugin_mcp_bridge(&self) -> Option<Arc<dyn PluginMcpBridge>> {
         self.ui_selection.plugin_mcp_bridge()
+    }
+
+    /// Updates Desktop's live theme snapshot exposed via `GET /api/ui/theme`.
+    pub fn set_ui_theme(&self, theme: Value) {
+        self.ui_selection.set_ui_theme(theme);
     }
 
     /// Updates Desktop's live optional Zotero translators status snapshot exposed via
@@ -1517,6 +2075,7 @@ fn classify_lane(method: &str, raw_url: &str) -> Lane {
 
     if method.eq_ignore_ascii_case("OPTIONS")
         || path == "/connector/ping"
+        || path == "/api/ui/theme"
         || path.starts_with("/api/internal/")
         || path.starts_with("/api/translators/")
     {
@@ -2235,6 +2794,16 @@ fn route_request(
         if let Some(res) = handle_bbt_request(db, &NativeFs, &mut host, req, raw_query) {
             return res;
         }
+    }
+
+    if path == "/api/ui/theme" {
+        if method == "GET" {
+            let payload = ui_selection
+                .ui_theme()
+                .unwrap_or_else(|| json!({ "available": false }));
+            return json_resp(200, &payload);
+        }
+        return json_resp(405, &json!({ "error": "method not allowed" }));
     }
 
     // 8. UI Selection & Reveal (`GET/POST /api/ui/selection`, `POST /api/ui/reveal`)
@@ -5951,6 +6520,16 @@ mod reader_tests {
             tools.iter().any(|t| t["name"] == "format_document"),
             "expected format_document in HTTP /mcp tools/list"
         );
+        for tool_name in [
+            "cite_cluster",
+            "scan_document_citations",
+            "refresh_rich_citations",
+        ] {
+            assert!(
+                tools.iter().any(|t| t["name"] == tool_name),
+                "expected {tool_name} in HTTP /mcp tools/list"
+            );
+        }
 
         // 2. tools/call format_bibliography formats using ui_selection.cite_runtime()
         let bib_req = json!({
@@ -6031,6 +6610,134 @@ mod reader_tests {
                 .as_str()
                 .is_some_and(|s| s.contains("Smith")),
             "expected bibliography in format_document result: {parsed_doc}"
+        );
+
+        // 4. tools/call cite_cluster returns formatted plain + #zn-cite:v1: HTML anchor
+        let cluster_req = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "cite_cluster",
+                "arguments": {
+                    "items": [{ "key": &item_key, "locator": "12", "label": "page" }],
+                    "format": "formatted",
+                    "style": "apa"
+                }
+            }
+        });
+        let cluster_body = ureq::post(&format!("{base}/mcp"))
+            .header("Content-Type", "application/json")
+            .send(cluster_req.to_string())
+            .expect("POST /mcp cite_cluster")
+            .body_mut()
+            .read_to_string()
+            .expect("cluster body");
+        let cluster_json: Value = serde_json::from_str(&cluster_body).expect("cluster json");
+        assert!(
+            cluster_json["result"]["isError"].is_null(),
+            "unexpected MCP error on cite_cluster: {cluster_json}"
+        );
+        let parsed_cluster: Value = serde_json::from_str(
+            cluster_json["result"]["content"][0]["text"]
+                .as_str()
+                .expect("cluster text"),
+        )
+        .expect("parsed cite_cluster");
+        assert!(
+            parsed_cluster["html"]
+                .as_str()
+                .is_some_and(|h| h.contains("#zn-cite:v1:")),
+            "expected #zn-cite:v1: anchor in cite_cluster HTML: {parsed_cluster}"
+        );
+        assert!(
+            parsed_cluster["zn_cite_href"]
+                .as_str()
+                .is_some_and(|h| h.starts_with("#zn-cite:v1:")),
+            "expected zn_cite_href in cite_cluster result: {parsed_cluster}"
+        );
+
+        // 5. tools/call scan_document_citations formats inline Markdown
+        let scan_req = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "scan_document_citations",
+                "arguments": {
+                    "content": format!("Results confirmed [@{item_key}]."),
+                    "kind": "markdown",
+                    "style": "apa",
+                    "include_bibliography": true
+                }
+            }
+        });
+        let scan_body = ureq::post(&format!("{base}/mcp"))
+            .header("Content-Type", "application/json")
+            .send(scan_req.to_string())
+            .expect("POST /mcp scan_document_citations")
+            .body_mut()
+            .read_to_string()
+            .expect("scan body");
+        let scan_json: Value = serde_json::from_str(&scan_body).expect("scan json");
+        assert!(
+            scan_json["result"]["isError"].is_null(),
+            "unexpected MCP error on scan_document_citations: {scan_json}"
+        );
+        let parsed_scan: Value = serde_json::from_str(
+            scan_json["result"]["content"][0]["text"]
+                .as_str()
+                .expect("scan text"),
+        )
+        .expect("parsed scan_document_citations");
+        assert_eq!(parsed_scan["matched_clusters"], 1);
+        assert!(
+            parsed_scan["output_text"]
+                .as_str()
+                .is_some_and(|s| s.contains("Smith") && s.contains("2020")),
+            "expected formatted markdown output: {parsed_scan}"
+        );
+
+        // 6. tools/call refresh_rich_citations restyles #zn-cite:v1: anchor APA -> Vancouver
+        let initial_html = parsed_cluster["html"].as_str().expect("cluster html");
+        let refresh_req = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "refresh_rich_citations",
+                "arguments": {
+                    "html": format!("<p>Evidence {initial_html}.</p>"),
+                    "style": "vancouver",
+                    "include_bibliography": true
+                }
+            }
+        });
+        let refresh_body = ureq::post(&format!("{base}/mcp"))
+            .header("Content-Type", "application/json")
+            .send(refresh_req.to_string())
+            .expect("POST /mcp refresh_rich_citations")
+            .body_mut()
+            .read_to_string()
+            .expect("refresh body");
+        let refresh_json: Value = serde_json::from_str(&refresh_body).expect("refresh json");
+        assert!(
+            refresh_json["result"]["isError"].is_null(),
+            "unexpected MCP error on refresh_rich_citations: {refresh_json}"
+        );
+        let parsed_refresh: Value = serde_json::from_str(
+            refresh_json["result"]["content"][0]["text"]
+                .as_str()
+                .expect("refresh text"),
+        )
+        .expect("parsed refresh_rich_citations");
+        assert_eq!(parsed_refresh["citations_found"], 1);
+        assert_eq!(parsed_refresh["bibliography_updated"], true);
+        assert!(
+            parsed_refresh["plain"]
+                .as_str()
+                .is_some_and(|s| s.contains("(1") && s.contains("Smith")),
+            "expected Vancouver numbering and bibliography: {parsed_refresh}"
         );
 
         server.stop();

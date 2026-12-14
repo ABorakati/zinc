@@ -11,6 +11,7 @@ use gpui::{
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use serde::Deserialize;
+use zn_ui_state::AppState;
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button, divider,
     format_number, hot_call, icon, icon_button, with_alpha,
@@ -217,10 +218,11 @@ impl AboutSection {
         meta: &'static SettingMeta,
         last: bool,
         theme: &ThemeTokens,
+        state: Entity<AppState>,
         cx: &mut Context<SettingsView>,
     ) -> Div {
         match meta.id {
-            "about.zinc" => self.render_zinc_row(meta, last, theme),
+            "about.zinc" => self.render_zinc_row(meta, last, theme, state),
             "about.bundled" => self.render_bundled_row(meta, last, theme),
             "about.crates" => self.render_crates_row(meta, last, theme, cx),
             _ => setting_row(
@@ -238,6 +240,7 @@ impl AboutSection {
         meta: &'static SettingMeta,
         last: bool,
         theme: &ThemeTokens,
+        state: Entity<AppState>,
     ) -> Div {
         let ctrl = div()
             .flex()
@@ -252,6 +255,20 @@ impl AboutSection {
                 theme,
             ))
             .child(status_badge("Apache-2.0", BadgeTone::Muted, theme))
+            .child(
+                button(
+                    "settings-about-whats-new",
+                    "What's New",
+                    Some("sparkles"),
+                    ButtonVariant::Outline,
+                    28.,
+                    theme,
+                )
+                .debug_selector(|| "settings-about-whats-new".into())
+                .on_click(move |_ev, _window, cx| {
+                    state.update(cx, |s, cx| s.open_whats_new(cx));
+                }),
+            )
             .child(
                 button(
                     "settings-about-github",

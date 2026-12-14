@@ -23,9 +23,16 @@ use zn_ui_theme::{
 use crate::RemoveTagColorTarget;
 
 mod add_items_dialog;
+pub mod edge_cite_sidebar;
 pub(crate) mod integration_dialog;
 mod reference_update_dialog;
 mod trash_confirm_dialog;
+mod whats_new;
+
+pub use edge_cite_sidebar::{
+    EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EDGE_CITE_SIDEBAR_W, EdgeCiteHandleView,
+    EdgeCiteSidebarView,
+};
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_install;
 #[cfg(not(target_arch = "wasm32"))]
@@ -142,6 +149,8 @@ pub struct OverlayHostView {
     pub(crate) first_run_step: crate::first_run::FirstRunStep,
     /// Summary of the library opened or created in step 1 (e.g. file path).
     pub(crate) first_run_library_summary: Option<String>,
+    /// Selected release index inside the What's New modal.
+    pub(crate) whats_new_selected_idx: usize,
     /// The merge pane view, created the first time the dialog draws it.
     duplicates_pane: RefCell<Option<Entity<DuplicatesMergePane>>>,
     pub(crate) zotero_oauth_started: bool,
@@ -395,6 +404,10 @@ impl OverlayHostView {
                             });
                             this.needs_input_focus = false;
                         }
+                        Some(ActiveDialog::WhatsNew) => {
+                            this.whats_new_selected_idx = 0;
+                            this.needs_input_focus = false;
+                        }
                         Some(ActiveDialog::IntegrationDialog(pending_dlg)) => {
                             if !this.suppress_integration_dialog {
                                 this.needs_input_focus =
@@ -526,6 +539,7 @@ impl OverlayHostView {
             selected_dup_master: None,
             first_run_step: crate::first_run::FirstRunStep::Library,
             first_run_library_summary: None,
+            whats_new_selected_idx: 0,
             duplicates_pane: RefCell::new(None),
             zotero_oauth_started: false,
             sync_conflict_policy: "ask".into(),
@@ -1690,7 +1704,9 @@ impl OverlayHostView {
                 _ => 520.,
             },
             ActiveDialog::DocumentScanner => 560.,
-            ActiveDialog::SavedSearchBuilder | ActiveDialog::EditSavedSearch { .. } => 600.,
+            ActiveDialog::SavedSearchBuilder
+            | ActiveDialog::EditSavedSearch { .. }
+            | ActiveDialog::WhatsNew => 600.,
             ActiveDialog::ReferenceUpdates => 640.,
             _ => 400.,
         };
@@ -1864,6 +1880,7 @@ impl OverlayHostView {
             ActiveDialog::ShortcutHelp => self
                 .render_shortcut_help_dialog(theme, cx)
                 .into_any_element(),
+            ActiveDialog::WhatsNew => self.render_whats_new_modal(theme, cx),
             ActiveDialog::DiagnosticReport => self
                 .render_diagnostic_report_dialog(theme, cx)
                 .into_any_element(),
@@ -7717,6 +7734,7 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         } => format!("new-col-sec:{assign_collection_key:?}"),
         ActiveDialog::RenameCollectionSection { name } => format!("rename-col-sec:{name}"),
         ActiveDialog::ShortcutHelp => "shortcut-help".into(),
+        ActiveDialog::WhatsNew => "whats-new".into(),
         ActiveDialog::DiagnosticReport => "diagnostic-report".into(),
         ActiveDialog::FirstRun => "first-run".into(),
         ActiveDialog::SyncStatus => "sync-status".into(),

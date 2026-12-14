@@ -1015,8 +1015,10 @@ pub(crate) fn render_cards_view(
     let edge_state = this.card_list_state.clone();
     let wheel = elastic_listener(&this.elastic, move || card_list_edges(&edge_state));
     let entity = cx.entity().clone();
+    let row_theme = std::rc::Rc::new(theme.clone());
     let vlist = list(list_state, move |row_idx, _window, cx| {
-        entity.update(cx, |this, cx| render_card_list_row(this, row_idx, cx))
+        let row_theme = row_theme.clone();
+        entity.update(cx, |this, cx| render_card_list_row(this, row_idx, &row_theme, cx))
     })
     .size_full();
     let scrollbar = crate::scrollbar::render_scrollbar(this, ViewMode::Cards, theme, cx);
@@ -1053,9 +1055,9 @@ pub(crate) fn render_cards_view(
 fn render_card_list_row(
     this: &mut ItemsPaneView,
     row_idx: usize,
+    theme: &ThemeTokens,
     cx: &mut Context<ItemsPaneView>,
 ) -> AnyElement {
-    let theme = cx.global::<ThemeTokens>().clone();
     let item_row = match this.card_rows.get(row_idx) {
         Some(CardListRow::Item {
             item_index,
@@ -1065,7 +1067,7 @@ fn render_card_list_row(
         None => return div().into_any_element(),
     };
     if let Some((item_index, expanded)) = item_row {
-        return render_card_item_row(this, row_idx, item_index, expanded, &theme, cx);
+        return render_card_item_row(this, row_idx, item_index, expanded, theme, cx);
     }
 
     let compact = this.state.read(cx).card_view_config().density == CardDensity::Compact;
@@ -1082,7 +1084,7 @@ fn render_card_list_row(
             *count,
             group_key,
             *collapsed,
-            &theme,
+            theme,
         )
         .into_any_element(),
         Some(CardListRow::Child {
@@ -1102,7 +1104,7 @@ fn render_card_list_row(
             compact,
             crate::scrollbar::card_child_height(compact, theme.scale),
             &this.focus_handle,
-            &theme,
+            theme,
         )
         .into_any_element(),
         Some(CardListRow::Item { .. }) | None => div().into_any_element(),

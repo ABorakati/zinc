@@ -13,7 +13,7 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use zn_ui_state::ToastKind;
+use zn_ui_state::{DocWatchMode, ToastKind};
 use zn_ui_state::{AppState, ScanPreviewResult, default_scanned_output_path};
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput, button, icon, with_alpha,
@@ -45,7 +45,7 @@ impl DocumentScannerDialog {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let initial_style = state.read(cx).cite_style.clone();
         let path_input = cx.new(|cx| {
-            ZnTextInput::new("Path to a .md, .txt, or .rtf manuscript…", cx)
+            ZnTextInput::new("Path to a .docx, .odt, .rtf, or .md manuscript…", cx)
                 .with_bordered()
                 .with_font_size(12.5)
         });
@@ -91,7 +91,7 @@ impl DocumentScannerDialog {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select Markdown or RTF document to scan".into()),
+            prompt: Some("Select Word (.docx), LibreOffice (.odt), RTF, or Markdown document to scan".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -112,19 +112,16 @@ impl DocumentScannerDialog {
         let raw_path = self.path_input.read(cx).text().trim().to_owned();
         if raw_path.is_empty() {
             self.preview = None;
-            self.preview_error = Some("Choose a Markdown (.md) or RTF (.rtf) file first.".into());
+            self.preview_error =
+                Some("Choose a .docx, .odt, .rtf, or .md file first.".into());
             cx.notify();
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let path = PathBuf::from(&raw_path);
-            match std::fs::read_to_string(&path) {
-                Ok(content) => {
-                    let preview = self
-                        .state
-                        .read(cx)
-                        .preview_document_scan(&content, Some(&path));
+            match self.state.read(cx).preview_document_file(&path) {
+                Ok(preview) => {
                     self.preview = Some(preview);
                     self.preview_error = None;
                 }
@@ -147,7 +144,8 @@ impl DocumentScannerDialog {
     pub fn export_formatted(&mut self, cx: &mut Context<Self>) {
         let raw_path = self.path_input.read(cx).text().trim().to_owned();
         if raw_path.is_empty() {
-            self.preview_error = Some("Choose a Markdown (.md) or RTF (.rtf) file first.".into());
+            self.preview_error =
+                Some("Choose a .docx, .odt, .rtf, or .md file first.".into());
             cx.notify();
             return;
         }
@@ -282,13 +280,13 @@ impl Render for DocumentScannerDialog {
                     .text_size(px(15. * theme.scale))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.popover_foreground)
-                    .child("Scan Document Citations (RTF / Markdown)"),
+                    .child("Scan Document Citations (.docx / .odt / .rtf / .md)"),
             )
             .child(
                 div()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Resolves [@citekey] and {Author, Year #key} markers against your library, formats citations and bibliography with citeproc-rs, and saves a new copy."),
+                    .child("Resolves [@citekey], {Author, Year #key}, and existing Zinc citations with citeproc-rs while preserving Word/LibreOffice Track Changes, tables, and figures."),
             );
 
         // Input file picker row
@@ -340,7 +338,7 @@ impl Render for DocumentScannerDialog {
                         .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child("Source manuscript (.md, .txt, .rtf)"),
+                        .child("Source manuscript (.docx, .odt, .rtf, .md, .txt)"),
                 )
                 .child(file_row),
         );
@@ -516,42 +514,259 @@ impl Render for DocumentScannerDialog {
             );
         }
 
+        // Watched documents list (auto-refresh on save)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let watched = self.state.read(cx).doc_watch.entries().to_vec();
+            if !watched.is_empty() {
+                let mut watch_list = div()
+                    .id("doc-scan-watched-list")
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .p(px(6.));
+                for (idx, entry) in watched.into_iter().enumerate() {
+                    let src = entry.source_path.clone();
+                    let src_pause = src.clone();
+                    let src_mode = src.clone();
+                    let src_remove = src.clone();
+                    let paused = entry.paused;
+                    let mode = entry.mode;
+                    let file_name = entry
+                        .source_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("document")
+                        .to_owned();
+                    let mode_label = match mode {
+                        DocWatchMode::LiveCitedCopy => "Safe Copy",
+                        DocWatchMode::InPlaceWhenUnlocked => "In-Place",
+                    };
+                    let status_text = if let Some(ref err) = entry.last_error {
+                        format!("Error: {err}")
+                    } else if paused {
+                        "Paused".to_owned()
+                    } else if entry.last_scan_ms.is_some() {
+                        format!("{} · {} citation(s) synced", entry.style_id, entry.last_scan_citations)
+                    } else {
+                        format!("{} · watching on save", entry.style_id)
+                    };
+                    watch_list = watch_list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .bg(theme.muted)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5 * theme.scale))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.popover_foreground)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(SharedString::from(file_name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5 * theme.scale))
+                                            .text_color(theme.muted_foreground)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(SharedString::from(status_text)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        button(
+                                            ("doc-watch-mode", idx),
+                                            mode_label,
+                                            None,
+                                            ButtonVariant::Outline,
+                                            22.,
+                                            &theme,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let next = match mode {
+                                                DocWatchMode::LiveCitedCopy => {
+                                                    DocWatchMode::InPlaceWhenUnlocked
+                                                }
+                                                DocWatchMode::InPlaceWhenUnlocked => {
+                                                    DocWatchMode::LiveCitedCopy
+                                                }
+                                            };
+                                            this.state.update(cx, |st, cx| {
+                                                st.set_watched_document_mode(&src_mode, next, cx);
+                                            });
+                                        })),
+                                    )
+                                    .child(
+                                        button(
+                                            ("doc-watch-pause", idx),
+                                            if paused { "Resume" } else { "Pause" },
+                                            None,
+                                            ButtonVariant::Outline,
+                                            22.,
+                                            &theme,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.update(cx, |st, cx| {
+                                                st.set_watched_document_paused(
+                                                    &src_pause,
+                                                    !paused,
+                                                    cx,
+                                                );
+                                            });
+                                        })),
+                                    )
+                                    .child(
+                                        button(
+                                            ("doc-watch-remove", idx),
+                                            "Remove",
+                                            None,
+                                            ButtonVariant::Ghost,
+                                            22.,
+                                            &theme,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.update(cx, |st, cx| {
+                                                st.unwatch_document(&src_remove, cx);
+                                            });
+                                        })),
+                                    ),
+                            ),
+                    );
+                }
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child("Watched manuscripts (auto-refresh on save)"),
+                        )
+                        .child(watch_list),
+                );
+            }
+        }
+
         let can_export = !raw_path.is_empty();
-        col.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(8.))
-                .pt(px(4.))
-                .child(
-                    button(
-                        "doc-scan-cancel",
-                        "Cancel",
-                        None,
-                        ButtonVariant::Outline,
-                        30.,
-                        &theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+        #[cfg(not(target_arch = "wasm32"))]
+        let watch_path_str = raw_path.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let watch_style = self.selected_style.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let already_watched = !watch_path_str.is_empty()
+            && self
+                .state
+                .read(cx)
+                .doc_watch
+                .entries()
+                .iter()
+                .any(|e| e.source_path == PathBuf::from(&watch_path_str));
+        #[cfg_attr(
+            target_arch = "wasm32",
+            expect(unused_mut, reason = "watch-on-save button is native-only")
+        )]
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .pt(px(4.))
+            .child(
+                button(
+                    "doc-scan-cancel",
+                    "Cancel",
+                    None,
+                    ButtonVariant::Outline,
+                    30.,
+                    &theme,
                 )
-                .child(
-                    button(
-                        "doc-scan-export",
-                        "Export Formatted Document",
-                        Some("file-check"),
-                        if can_export {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Outline
-                        },
-                        30.,
-                        &theme,
-                    )
-                    .debug_selector(|| "doc-scan-export".into())
-                    .when(!can_export, |d| d.opacity(0.55))
-                    .on_click(cx.listener(|this, _, _, cx| this.export_formatted(cx))),
-                ),
+                .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+            );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let watch_label = if already_watched {
+                "Stop Watching"
+            } else {
+                "Watch on Save"
+            };
+            actions = actions.child(
+                button(
+                    "doc-scan-watch-btn",
+                    watch_label,
+                    Some("eye"),
+                    ButtonVariant::Outline,
+                    30.,
+                    &theme,
+                )
+                .debug_selector(|| "doc-scan-watch-btn".into())
+                .when(!can_export, |d| d.opacity(0.55))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if watch_path_str.is_empty() {
+                        return;
+                    }
+                    let path = PathBuf::from(&watch_path_str);
+                    if already_watched {
+                        this.state.update(cx, |st, cx| {
+                            st.unwatch_document(&path, cx);
+                        });
+                    } else {
+                        this.state.update(cx, |st, cx| {
+                            st.watch_document_on_save(
+                                path.clone(),
+                                watch_style.clone(),
+                                DocWatchMode::LiveCitedCopy,
+                                true,
+                                cx,
+                            );
+                        });
+                    }
+                })),
+            );
+        }
+        col.child(
+            actions.child(
+                button(
+                    "doc-scan-export",
+                    "Export Formatted Document",
+                    Some("file-check"),
+                    if can_export {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Outline
+                    },
+                    30.,
+                    &theme,
+                )
+                .debug_selector(|| "doc-scan-export".into())
+                .when(!can_export, |d| d.opacity(0.55))
+                .on_click(cx.listener(|this, _, _, cx| this.export_formatted(cx))),
+            ),
         )
     }
 }

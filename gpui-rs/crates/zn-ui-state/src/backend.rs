@@ -83,10 +83,12 @@ pub use export_full::{ExportFullRequest, ExportFullResult, ExportScope};
 pub mod style_preview;
 pub mod universal_cite;
 pub use universal_cite::{
-    RichClipboardWriter, UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
+    RichClipboardReader, RichClipboardWriter, SystemPasteFn, UNIVERSAL_CITE_DIALOG_KIND,
+    UNIVERSAL_CITE_DIALOG_PREFIX,
 };
 pub use cite_jobs::{
-    CitationCopy, CitePreviewRequest, CitePreviewResult, compute_cite_preview, runtime_engine,
+    CitationCopy, CitePreviewRequest, CitePreviewResult, CitePreviewSample, compute_cite_preview,
+    compute_cite_preview_items, runtime_engine, sample_preview_item, sample_preview_items,
 };
 use cite_jobs::{format_copy_payload, is_cite_section};
 mod add_identifier;
@@ -150,6 +152,12 @@ pub mod first_run;
 pub mod watched_folders;
 pub use watched_folders::{
     WATCHED_ACTIVITY_LIMIT, WatchedImportActivity, WatchedImportStatus, abbreviate_folder_path,
+};
+pub mod whats_new;
+pub use whats_new::{
+    MAX_RECENT_RELEASES, ReleaseNoteGroup, ReleaseNoteItem, ReleaseNotesEntry,
+    current_installed_release_version, normalize_release_version, parse_changelog_releases,
+    recent_release_notes, should_show_whats_new_after_update,
 };
 
 /// Most PDF thumbnail pre-warms waiting for the item list (the list drains them on its next update).
@@ -356,9 +364,21 @@ pub struct AppState {
     pub universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
     pub universal_picker_last_format: Option<zn_cite_runtime::UniversalCiteFormat>,
     pub universal_picker_latex_command: String,
+    pub universal_picker_pinned: bool,
+    pub universal_picker_edge_tab_enabled: bool,
+    pub edge_cite_sidebar_open: bool,
+    pub edge_cite_sidebar_width: f32,
+    pub edge_cite_sidebar_focus_on_open: bool,
     pub universal_hotkey_status: String,
     universal_picker_seq: u64,
     rich_clipboard_writer: Option<RichClipboardWriter>,
+    rich_clipboard_reader: Option<RichClipboardReader>,
+    system_paste_fn: Option<SystemPasteFn>,
+    pub doc_watch: zn_services::DocWatchManager,
+    #[cfg(not(target_arch = "wasm32"))]
+    doc_watch_last_poll: Option<std::time::Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    doc_watch_in_flight: std::collections::HashSet<std::path::PathBuf>,
     pub reader_default_zoom: String,
     pub reader_appearance: String,
     pub reader_scroll_mode: String,
@@ -466,6 +486,8 @@ pub struct AppState {
     pub cite_preview_citation: String,
     pub cite_preview_comparison: Option<ThreeEnginePreview>,
     pub cite_preview_compare_all: bool,
+    /// Reference type (or selected library item) formatted in Settings > Citations previews.
+    pub cite_preview_sample: CitePreviewSample,
     /// Output of the chosen engine for the last finished preview.
     pub cite_preview_active: Option<EnginePreviewOutput>,
     /// A preview is being formatted in the background.
@@ -513,6 +535,10 @@ pub struct AppState {
     pub watched_folders: zn_services::WatchedFoldersSettings,
     /// In-memory watched-folder import queue and recent activity log.
     watched_folders_rt: watched_folders::WatchedFoldersRuntime,
+    /// Last installed Zinc release version seen by the user (for post-update What's New modal).
+    pub last_seen_version: Option<String>,
+    /// Whether an existing `prefs.json` was loaded when this `AppState` started.
+    pub had_existing_prefs_on_load: bool,
 }
 
 /// Stand-in for opening a file with the operating system's default app (tests only).
@@ -760,7 +786,7 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         maintenance_extra::register_library_styles(&db_path, is_demo);
 
-        let prefs = load_prefs();
+        let (prefs, had_existing_prefs_on_load) = load_prefs();
         let fulltext_settings = prefs.fulltext_settings.unwrap_or_else(|| {
             if is_demo || db_path == ":memory:" {
                 return Default::default();
@@ -985,6 +1011,13 @@ impl AppState {
             universal_picker_default_format: prefs.universal_picker_default_format,
             universal_picker_last_format: prefs.universal_picker_last_format,
             universal_picker_latex_command: prefs.universal_picker_latex_command,
+            universal_picker_pinned: prefs.universal_picker_pinned,
+            universal_picker_edge_tab_enabled: prefs.universal_picker_edge_tab_enabled,
+            edge_cite_sidebar_open: false,
+            edge_cite_sidebar_width: prefs
+                .edge_cite_sidebar_width
+                .clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W),
+            edge_cite_sidebar_focus_on_open: true,
             universal_hotkey_status: if prefs.universal_picker_hotkey_enabled {
                 "Initializing…".to_owned()
             } else {
@@ -992,6 +1025,17 @@ impl AppState {
             },
             universal_picker_seq: 0,
             rich_clipboard_writer: None,
+            rich_clipboard_reader: None,
+            system_paste_fn: None,
+            doc_watch: {
+                let mut mgr = zn_services::DocWatchManager::new();
+                mgr.restore_configs(prefs.watched_documents);
+                mgr
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            doc_watch_last_poll: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            doc_watch_in_flight: std::collections::HashSet::new(),
             reader_default_zoom: prefs.reader_default_zoom,
             reader_appearance: prefs.reader_appearance,
             reader_scroll_mode: prefs.reader_scroll_mode,
@@ -1086,6 +1130,7 @@ impl AppState {
             cite_preview_citation: String::new(),
             cite_preview_comparison: None,
             cite_preview_compare_all: true,
+            cite_preview_sample: CitePreviewSample::default(),
             cite_preview_active: None,
             cite_preview_pending: false,
             cite_preview_generation: 0,
@@ -1110,7 +1155,11 @@ impl AppState {
             zotero_sync: sync_account::ZoteroSyncAccountState::load(is_demo),
             watched_folders: prefs.watched_folders,
             watched_folders_rt: Default::default(),
+            last_seen_version: prefs.last_seen_version,
+            had_existing_prefs_on_load,
         };
+        let initial_theme_json = state.build_theme_tokens().to_extension_theme_json();
+        state.services.set_ui_theme(initial_theme_json);
 
         #[cfg(not(target_arch = "wasm32"))]
         if fast_boot && !is_demo {
@@ -1217,6 +1266,7 @@ impl AppState {
         zn_ui_theme::ensure_font_choice_loaded(cx, self.font_choice);
         let tokens = self.build_theme_tokens();
         zn_ui_theme::ensure_font_family_loaded(cx, tokens.font_title.as_ref());
+        self.services.set_ui_theme(tokens.to_extension_theme_json());
         cx.set_global(tokens);
         self.save_prefs_now();
         cx.notify();
@@ -1388,7 +1438,12 @@ impl AppState {
                 universal_picker_default_format: self.universal_picker_default_format,
                 universal_picker_last_format: self.universal_picker_last_format,
                 universal_picker_latex_command: self.universal_picker_latex_command.clone(),
+                universal_picker_pinned: self.universal_picker_pinned,
+                universal_picker_edge_tab_enabled: self.universal_picker_edge_tab_enabled,
+                edge_cite_sidebar_width: self.edge_cite_sidebar_width,
+                watched_documents: self.doc_watch.configs(),
                 read_aloud: self.read_aloud.clone(),
+                last_seen_version: self.last_seen_version.clone(),
             };
             if let Some(path) = prefs_file_path() {
                 if let Some(parent) = path.parent() {
@@ -2519,6 +2574,7 @@ impl AppState {
         let is_demo = self.is_demo;
         let attachments_base_dir = self.attachments_base_dir.clone();
         let cite_runtime = Arc::clone(&self.cite_runtime);
+        let initial_theme_json = self.build_theme_tokens().to_extension_theme_json();
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("zn-bg-services".into())
@@ -2540,6 +2596,7 @@ impl AppState {
                 services
                     .set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&plugin_host))));
                 services.set_cite_runtime(Arc::clone(&cite_runtime));
+                services.set_ui_theme(initial_theme_json);
                 let connector_db = if is_demo { None } else { Some(db_path.clone()) };
                 let _ = services.start_default(connector_db);
                 if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
@@ -5413,6 +5470,13 @@ impl AppState {
             should_notify = true;
         }
 
+        // 1b4. Watched `.docx` / `.odt` / `.rtf` / `.md` manuscripts auto-formatted on save
+        // (throttled to ~1 s; O(1) zero syscalls when no documents are watched).
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.poll_watched_documents_if_due(cx) {
+            should_notify = true;
+        }
+
         // 2. Check outside-DB-change file watcher.
         if !self.is_standalone_bib() && self.services.external_db_changed() {
             #[cfg(not(target_arch = "wasm32"))]
@@ -6113,6 +6177,9 @@ impl AppState {
             MenuAction::OpenShortcutHelp => {
                 self.open_dialog = Some(ActiveDialog::ShortcutHelp);
                 cx.notify();
+            }
+            MenuAction::OpenWhatsNew => {
+                self.open_whats_new(cx);
             }
             MenuAction::OpenDiagnosticReport => {
                 self.open_dialog = Some(ActiveDialog::DiagnosticReport);
@@ -6956,16 +7023,16 @@ pub fn save_read_keys_atomic(path: &Path, keys: &HashSet<String>) -> std::io::Re
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load_prefs() -> PersistedPrefs {
-    PersistedPrefs::default()
+fn load_prefs() -> (PersistedPrefs, bool) {
+    (PersistedPrefs::default(), false)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_prefs() -> PersistedPrefs {
+fn load_prefs() -> (PersistedPrefs, bool) {
     if let Some(path) = prefs_file_path() {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(parsed) = serde_json::from_str(&raw) {
-                return parsed;
+                return (parsed, true);
             }
         }
     }
@@ -6974,11 +7041,11 @@ fn load_prefs() -> PersistedPrefs {
         let legacy_path = legacy_dir.join("prefs.json");
         if let Ok(raw) = std::fs::read_to_string(legacy_path) {
             if let Ok(parsed) = serde_json::from_str(&raw) {
-                return parsed;
+                return (parsed, true);
             }
         }
     }
-    PersistedPrefs::default()
+    (PersistedPrefs::default(), false)
 }
 
 /// Finds an attachment's file inside this library's own `storage/<key>/` folder (next to the
@@ -8622,5 +8689,62 @@ mod tests {
         assert_eq!(st.journal_color_style, JournalColorStyle::Teal);
         assert_eq!(st.custom_journal, "#1f7a62");
         assert!(st.custom_theme.is_none());
+    }
+
+    #[test]
+    fn universal_picker_pin_and_edge_tab_prefs_backward_compat_and_round_trip() {
+        let legacy = json!({
+            "theme_mode": "light",
+            "color_scheme": "paper",
+            "custom_accent": "#2f6fdc",
+            "font_choice": "inter",
+            "base_font_size": 13.0,
+            "view_mode": "cards",
+            "group_by": "year",
+            "sort_levels": [{ "key": "year", "dir": "desc" }],
+            "qmode": "titleCreatorYear",
+            "left_open": true,
+            "right_open": true,
+            "sidebar_width": 244.0,
+            "itempane_width": 390.0,
+            "cite_engine": "citeproc-rs",
+            "cite_style": "apa",
+            "card_density": "comfortable",
+            "show_unread_dots": true
+        });
+        let parsed: PersistedPrefs = serde_json::from_value(legacy).expect("legacy prefs");
+        assert!(!parsed.universal_picker_pinned);
+        assert!(!parsed.universal_picker_edge_tab_enabled);
+        assert_eq!(
+            parsed.edge_cite_sidebar_width,
+            default_edge_cite_sidebar_width()
+        );
+
+        let custom = PersistedPrefs {
+            universal_picker_pinned: true,
+            universal_picker_edge_tab_enabled: true,
+            edge_cite_sidebar_width: 480.0,
+            ..PersistedPrefs::default()
+        };
+        let encoded = serde_json::to_string(&custom).expect("serialize prefs");
+        let decoded: PersistedPrefs = serde_json::from_str(&encoded).expect("deserialize prefs");
+        assert!(decoded.universal_picker_pinned);
+        assert!(decoded.universal_picker_edge_tab_enabled);
+        assert_eq!(decoded.edge_cite_sidebar_width, 480.0);
+
+        // Verify public AppState method signatures expected by UI and window shell.
+        let _: fn(&mut AppState, bool, &mut Context<AppState>) =
+            AppState::set_universal_picker_pinned;
+        let _: fn(&mut AppState, bool, &mut Context<AppState>) =
+            AppState::set_universal_picker_edge_tab_enabled;
+        let _: fn(&mut AppState, bool, &mut Context<AppState>) =
+            AppState::set_edge_cite_sidebar_open;
+        let _: fn(&mut AppState, bool, bool, &mut Context<AppState>) =
+            AppState::set_edge_cite_sidebar_open_with_focus;
+        let _: fn(&mut AppState, f32, &mut Context<AppState>) =
+            AppState::set_edge_cite_sidebar_width;
+        let _: fn(&mut AppState, &mut Context<AppState>) = AppState::toggle_edge_cite_sidebar;
+        let _: fn(&AppState, u64, bool, &mut Context<AppState>) =
+            AppState::trigger_system_paste_and_reopen;
     }
 }

@@ -175,9 +175,8 @@ impl WaylandSurfaceState {
                 surface.id(),
             );
 
-            let width = f32::from(params.bounds.size.width);
-            let height = f32::from(params.bounds.size.height);
-            layer_surface.set_size(width as u32, height as u32);
+            let requested = layer_request_size(options.anchor, params.bounds.size);
+            layer_surface.set_size(requested.width, requested.height);
 
             layer_surface.set_anchor(super::layer_shell::wayland_anchor(options.anchor));
             layer_surface.set_keyboard_interactivity(
@@ -204,6 +203,7 @@ impl WaylandSurfaceState {
             return Ok(WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState {
                 layer_surface,
                 anchor: options.anchor,
+                requested,
             }));
         }
 
@@ -314,6 +314,60 @@ pub struct WaylandXdgSurfaceState {
 pub struct WaylandLayerSurfaceState {
     layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
     anchor: Anchor,
+    requested: Size<u32>,
+}
+
+// GPUI's opposite anchors mean stretch. Only those axes may be left to the compositor.
+fn layer_request_size(anchor: Anchor, bounds: Size<Pixels>) -> Size<u32> {
+    let mut request = bounds.map(|v| (f32::from(v).round() as u32).max(1));
+    if anchor.contains(Anchor::LEFT | Anchor::RIGHT) {
+        request.width = 0;
+    }
+    if anchor.contains(Anchor::TOP | Anchor::BOTTOM) {
+        request.height = 0;
+    }
+    request
+}
+
+// A zero configure dimension leaves just that axis up to the client.
+fn layer_dimension(configured: u32, requested: u32, current: Pixels) -> Pixels {
+    if configured != 0 {
+        px(configured as f32)
+    } else if requested != 0 {
+        px(requested as f32)
+    } else {
+        current
+    }
+}
+
+#[cfg(test)]
+mod layer_size_tests {
+    use super::*;
+
+    #[test]
+    fn opposite_anchors_keep_the_stretched_axis_automatic() {
+        let sidebar = Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM;
+        let bounds = size(px(720.), px(900.));
+        assert_eq!(layer_request_size(sidebar, bounds), size(720, 0));
+        assert_eq!(
+            layer_request_size(sidebar, size(px(480.), px(832.))),
+            size(480, 0)
+        );
+        assert_eq!(layer_request_size(Anchor::RIGHT, bounds), size(720, 900));
+        assert_eq!(
+            layer_request_size(Anchor::LEFT | Anchor::RIGHT, bounds),
+            size(0, 900)
+        );
+        assert_eq!(layer_request_size(Anchor::TOP, Size::default()), size(1, 1));
+    }
+
+    #[test]
+    fn configure_hints_override_requests_per_axis() {
+        assert_eq!(layer_dimension(640, 720, px(380.)), px(640.));
+        assert_eq!(layer_dimension(0, 720, px(380.)), px(720.));
+        assert_eq!(layer_dimension(832, 0, px(900.)), px(832.));
+        assert_eq!(layer_dimension(0, 0, px(832.)), px(832.));
+    }
 }
 
 pub struct WaylandPopupSurfaceState {
@@ -429,17 +483,8 @@ impl WaylandSurfaceState {
     }
 
     fn set_geometry(&self, x: i32, y: i32, width: i32, height: i32) {
-        match self {
-            WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, .. }) => {
-                xdg_surface.set_window_geometry(x, y, width, height);
-            }
-            WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState { layer_surface, .. }) => {
-                // cannot set window position of a layer surface
-                layer_surface.set_size(width as u32, height as u32);
-            }
-            WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
-                xdg_surface.set_window_geometry(x, y, width, height);
-            }
+        if let Some(surface) = self.xdg_surface() {
+            surface.set_window_geometry(x, y, width, height);
         }
     }
 
@@ -1358,26 +1403,31 @@ impl WaylandWindowStatePtr {
                 height,
                 serial,
             } => {
-                let size = if width == 0 || height == 0 {
-                    None
-                } else {
-                    Some(size(px(width as f32), px(height as f32)))
+                let state = self.state.borrow_mut();
+                let WaylandSurfaceState::LayerShell(layer) = &state.surface_state else {
+                    return false;
                 };
-
-                let mut state = self.state.borrow_mut();
-                state.in_progress_configure = Some(InProgressConfigure {
-                    size,
-                    fullscreen: false,
-                    maximized: false,
-                    resizing: false,
-                    visibility: WindowVisibility::Visible,
-                    tiling: Tiling::default(),
-                });
-                drop(state);
-
-                // just do the same thing we'd do as an xdg_surface
-                self.handle_xdg_surface_event(xdg_surface::Event::Configure { serial });
-
+                // Acknowledge before any resize callback can commit. Do not echo
+                // the configured buffer size back as another layer size request.
+                state.surface_state.ack_configure(serial);
+                let current = state.bounds.size;
+                let configured = size(
+                    layer_dimension(width, layer.requested.width, current.width),
+                    layer_dimension(height, layer.requested.height, current.height),
+                );
+                if configured != current {
+                    drop(state);
+                    self.resize(configured);
+                } else if !self.is_configured() {
+                    update_window(state);
+                } else {
+                    return false;
+                }
+                if self.is_configured() {
+                    self.request_redraw();
+                } else {
+                    self.frame(None, FrameRequestSource::NativeCallback);
+                }
                 false
             }
             zwlr_layer_surface_v1::Event::Closed => {
@@ -1783,8 +1833,18 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let state = self.borrow();
-        let state_ptr = self.0.clone();
+        let mut state = self.borrow_mut();
+        if let WaylandSurfaceState::LayerShell(layer) = &mut state.surface_state {
+            // set_size is double-buffered. Commit the request, not a speculative
+            // drawable resize: only Configure knows the compositor's allocation.
+            let request = layer_request_size(layer.anchor, size);
+            if request != layer.requested {
+                layer.requested = request;
+                layer.layer_surface.set_size(request.width, request.height);
+                state.surface.commit();
+            }
+            return;
+        }
 
         // A popup's placement is the compositor's, so a resize re-runs the positioner and the
         // configure reply drives the buffer resize. Before the first configure the popup is
@@ -1824,6 +1884,7 @@ impl PlatformWindow for WaylandWindow {
             window_geometry.size.height,
         );
 
+        let state_ptr = self.0.clone();
         state
             .globals
             .executor

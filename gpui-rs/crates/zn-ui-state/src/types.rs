@@ -730,6 +730,7 @@ pub enum MenuAction {
 
     // Utility & onboarding dialogs
     OpenShortcutHelp,
+    OpenWhatsNew,
     OpenDiagnosticReport,
     OpenFirstRun,
     OpenSyncStatus,
@@ -844,6 +845,7 @@ pub enum ActiveDialog {
         name: String,
     },
     ShortcutHelp,
+    WhatsNew,
     DiagnosticReport,
     FirstRun,
     SyncStatus,
@@ -1069,9 +1071,21 @@ pub struct PersistedPrefs {
     pub universal_picker_last_format: Option<zn_cite_runtime::UniversalCiteFormat>,
     #[serde(default = "default_universal_picker_latex_command")]
     pub universal_picker_latex_command: String,
+    #[serde(default)]
+    pub universal_picker_pinned: bool,
+    #[serde(default)]
+    pub universal_picker_edge_tab_enabled: bool,
+    #[serde(default = "default_edge_cite_sidebar_width")]
+    pub edge_cite_sidebar_width: f32,
+    /// Watched `.docx` / `.odt` / `.rtf` / `.md` manuscripts refreshed automatically on save.
+    #[serde(default)]
+    pub watched_documents: Vec<zn_services::DocWatchConfig>,
     /// Settings > Read Aloud. Older preference files have no such field.
     #[serde(default)]
     pub read_aloud: crate::read_aloud::ReadAloudPrefs,
+    /// Last installed Zinc release version the user has seen (for the post-update What's New modal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_version: Option<String>,
 }
 
 impl Default for PersistedPrefs {
@@ -1151,10 +1165,15 @@ impl Default for PersistedPrefs {
             watched_folders: zn_services::WatchedFoldersSettings::default(),
             universal_picker_hotkey_enabled: true,
             universal_picker_hotkey: default_universal_picker_hotkey(),
-            universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat::Formatted,
+            universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat::PlainText,
             universal_picker_last_format: None,
             universal_picker_latex_command: default_universal_picker_latex_command(),
+            universal_picker_pinned: false,
+            universal_picker_edge_tab_enabled: false,
+            edge_cite_sidebar_width: default_edge_cite_sidebar_width(),
+            watched_documents: Vec::new(),
             read_aloud: crate::read_aloud::ReadAloudPrefs::default(),
+            last_seen_version: None,
         }
     }
 }
@@ -1172,6 +1191,17 @@ pub fn default_universal_picker_hotkey() -> String {
 
 pub fn default_universal_picker_latex_command() -> String {
     "\\cite".into()
+}
+
+/// Minimum allowed width (logical px) for the docked right-edge citation sidebar.
+pub const EDGE_CITE_SIDEBAR_MIN_W: f32 = 320.0;
+
+/// Maximum allowed width (logical px) for the docked right-edge citation sidebar.
+pub const EDGE_CITE_SIDEBAR_MAX_W: f32 = 720.0;
+
+/// Default width (logical px) for the docked right-edge citation sidebar.
+pub fn default_edge_cite_sidebar_width() -> f32 {
+    380.0
 }
 
 fn default_reader_zoom() -> String {

@@ -18,6 +18,11 @@ pub use zn_services::{
 pub use backend::{
     WATCHED_ACTIVITY_LIMIT, WatchedImportActivity, WatchedImportStatus, abbreviate_folder_path,
 };
+pub use backend::whats_new::{
+    MAX_RECENT_RELEASES, ReleaseNoteGroup, ReleaseNoteItem, ReleaseNotesEntry,
+    current_installed_release_version, normalize_release_version, parse_changelog_releases,
+    recent_release_notes, should_show_whats_new_after_update,
+};
 pub use attachment_kind::{
     AttachmentKind, classify_attachment, image_mime_for, plugin_document_format, reader_type_label,
 };
@@ -36,8 +41,9 @@ pub use backend::style_preview::{
     CITE_PREVIEW_MIN_PX, CITE_PREVIEW_SHARE, CITE_SIDE_BY_SIDE_MIN_PANE_PX, CiteColumns,
     OnlineStylePreview, OnlineStylePreviewStatus, SETTINGS_NAV_WIDTH_PX, SPEED_SAMPLE_NOTE,
     STYLE_PREVIEW_DEBOUNCE, StyleFetcher, StylePreviewState, cite_columns_for_pane,
-    cite_preview_column_width, compute_style_preview, default_style_fetcher, format_duration_ms,
-    settings_pane_width, speed_vs_citeproc_js, timing_sentence,
+    cite_preview_column_width, compute_style_preview, compute_style_preview_items,
+    default_style_fetcher, format_duration_ms, settings_pane_width, speed_vs_citeproc_js,
+    timing_sentence,
 };
 pub use backend::sync_account::{
     MemoryZoteroKeyStore, SyncConflictChoice, SyncFilesMode, ZOTERO_KEYS_URL, ZoteroKeyStore,
@@ -54,20 +60,27 @@ pub use backend::zotero_local_sync::{
     locate_zotero_folders_under, zotero_local_dir_in_use,
 };
 pub use backend::universal_cite::{
-    RichClipboardWriter, UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
+    RichClipboardReader, RichClipboardWriter, SystemPasteFn, UNIVERSAL_CITE_DIALOG_KIND,
+    UNIVERSAL_CITE_DIALOG_PREFIX,
+};
+pub use zn_services::{
+    DocWatchConfig, DocWatchEntry, DocWatchManager, DocWatchMode, is_watchable_document_path,
 };
 pub use zn_cite_runtime::{
-    CiteprocJsSource, CiteprocJsStatus, LATEX_CITE_COMMANDS, ScanDocumentKind, ScanDocumentResult,
-    ScanPreviewResult, ScanPreviewRow, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOutput,
-    UnmatchedMarker, default_scanned_output_path, format_latex_cluster, format_pandoc_cluster,
-    format_scannable_cluster, normalize_latex_command,
+    CiteprocJsSource, CiteprocJsStatus, ClipboardRefreshResult, LATEX_CITE_COMMANDS,
+    RepoStyleEntry, ScanDocumentKind, ScanDocumentResult, ScanPreviewResult, ScanPreviewRow,
+    StyleCatalogEntry, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOutput,
+    UnmatchedMarker, default_scanned_output_path, download_and_install_repo_style,
+    fetch_or_load_repo_index, format_latex_cluster, format_pandoc_cluster,
+    format_scannable_cluster, normalize_latex_command, search_repo_styles, search_styles,
+    styles_index_cache_path,
 };
 pub use backend::{
-    AppState, CitationCopy, CitePreviewRequest, CitePreviewResult, ExternalOpenHook,
-    FILTER_QUERY_DEBOUNCE,
-    MetadataHttpHook, WebSyncError, WebSyncErrorKind, WebSyncHttpHook, WebSyncPhase,
-    WebSyncProgress, WebSyncTracker, compute_cite_preview, evaluate_saved_search,
-    item_matches_condition, item_matches_saved_search,
+    AppState, CitationCopy, CitePreviewRequest, CitePreviewResult, CitePreviewSample,
+    ExternalOpenHook, FILTER_QUERY_DEBOUNCE, MetadataHttpHook, WebSyncError, WebSyncErrorKind,
+    WebSyncHttpHook, WebSyncPhase, WebSyncProgress, WebSyncTracker, compute_cite_preview,
+    compute_cite_preview_items, evaluate_saved_search, item_matches_condition,
+    item_matches_saved_search, sample_preview_item, sample_preview_items,
 };
 pub use backend::{
     DuplicateMergeField, DuplicateMergeItem, DuplicateMergeSession, DuplicateMergeUnion,

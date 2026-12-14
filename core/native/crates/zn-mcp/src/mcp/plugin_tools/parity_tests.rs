@@ -120,7 +120,7 @@ fn opts_for(f: &Fake) -> McpOptions<'_> {
     }
 }
 
-const BUILTIN_COUNT: usize = 18;
+const BUILTIN_COUNT: usize = 21;
 
 // ---------------------------------------------------------------- tools/list
 

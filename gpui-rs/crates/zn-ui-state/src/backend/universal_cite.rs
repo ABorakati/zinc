@@ -14,13 +14,17 @@ use serde_json::{Value, json};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_cite_runtime::default_scanned_output_path;
 use zn_cite_runtime::{
-    ScanDocumentOptions, ScanDocumentResult, ScanPreviewResult, UniversalCiteFormat,
-    UniversalCiteItem, UniversalCiteOptions, UniversalCiteOutput, normalize_latex_command,
+    ClipboardRefreshResult, ScanDocumentOptions, ScanDocumentResult, ScanPreviewResult,
+    UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions, UniversalCiteOutput,
+    normalize_latex_command, refresh_clipboard_citations as runtime_refresh_clipboard,
 };
 use zn_db::db::items::{ListOptions, get_item_detail, list_items};
 
 use super::AppState;
-use crate::types::{ActiveDialog, ToastKind};
+use crate::types::{
+    ActiveDialog, EDGE_CITE_SIDEBAR_MAX_W, EDGE_CITE_SIDEBAR_MIN_W, ToastKind,
+    default_edge_cite_sidebar_width,
+};
 
 /// Prefix used for Universal Floating Citation Picker synthetic dialog IDs.
 pub const UNIVERSAL_CITE_DIALOG_PREFIX: &str = "universal-cite-";
@@ -31,12 +35,81 @@ pub const UNIVERSAL_CITE_DIALOG_KIND: &str = "universal_citation";
 /// Callback signature for writing both plain text and rich HTML to the native OS clipboard.
 pub type RichClipboardWriter = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
+/// Callback signature for reading `(plain_text, rich_html)` from the native OS clipboard.
+pub type RichClipboardReader = Arc<dyn Fn() -> (Option<String>, Option<String>) + Send + Sync>;
+
+/// Callback signature for dispatching a native OS paste keystroke (`Ctrl+V` / `Cmd+V`) into the
+/// previously focused writing application. Returns `true` if the paste event was dispatched, or
+/// `false` when synthetic input is unavailable or blocked.
+pub type SystemPasteFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
 impl AppState {
     /// Register the desktop native rich-HTML clipboard writer (`CF_HTML` on Windows,
     /// `NSPasteboard` on macOS, X11/Wayland on Linux). On `wasm32` or headless tests this
     /// stays `None` and GPUI's built-in plain-text clipboard is used.
     pub fn set_rich_clipboard_writer(&mut self, writer: RichClipboardWriter) {
         self.rich_clipboard_writer = Some(writer);
+    }
+
+    /// Register the desktop native rich-HTML clipboard reader so Clipboard Format & Refresh
+    /// can inspect `#zn-cite:` anchors copied from Google Docs, Word, LibreOffice, or email.
+    pub fn set_rich_clipboard_reader(&mut self, reader: RichClipboardReader) {
+        self.rich_clipboard_reader = Some(reader);
+    }
+
+    /// Register the desktop native synthetic paste callback (`SendInput` on Windows, `osascript`
+    /// on macOS, `wtype`/`ydotool`/`xdotool` on Linux) for direct citation insertion.
+    pub fn set_system_paste_fn(&mut self, f: SystemPasteFn) {
+        self.system_paste_fn = Some(f);
+    }
+
+    /// Wait `delay_ms` so the citation manager hides and returns OS focus to the writing app,
+    /// invoke the registered [`SystemPasteFn`], optionally wait briefly (`80ms`) and reopen a
+    /// pinned sidebar without stealing focus back from the user's editor. Shows a subtle fallback
+    /// info toast if synthetic paste is unavailable or returns `false`.
+    pub fn trigger_system_paste_and_reopen(
+        &self,
+        delay_ms: u64,
+        reopen_sidebar: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let paste_fn = self.system_paste_fn.clone();
+        cx.spawn(async move |this, cx| {
+            if delay_ms > 0 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(delay_ms))
+                    .await;
+            }
+            let pasted = match paste_fn {
+                Some(f) => cx.background_executor().spawn(async move { f() }).await,
+                None => false,
+            };
+            if reopen_sidebar {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(80))
+                    .await;
+            }
+            let _ = this.update(cx, |st, cx| {
+                if reopen_sidebar {
+                    st.set_edge_cite_sidebar_open_with_focus(true, false, cx);
+                }
+                if !pasted {
+                    #[cfg(target_os = "macos")]
+                    let msg = "Copied — press Cmd+V to paste";
+                    #[cfg(not(target_os = "macos"))]
+                    let msg = "Copied — press Ctrl+V to paste";
+                    st.toast(msg, None, ToastKind::Info, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Wait `delay_ms` so the citation manager hides and returns OS focus to the writing app,
+    /// then invoke the registered [`SystemPasteFn`]. Shows a subtle fallback info toast only if
+    /// synthetic paste is unavailable or returns `false`.
+    pub fn trigger_system_paste_async(&self, delay_ms: u64, cx: &mut Context<Self>) {
+        self.trigger_system_paste_and_reopen(delay_ms, false, cx);
     }
 
     /// Output format to open the Universal Floating Citation Picker with:
@@ -115,6 +188,83 @@ impl AppState {
         }
     }
 
+    /// Pin or unpin the floating citation picker and edge citation sidebar so copying keeps it open.
+    pub fn set_universal_picker_pinned(&mut self, pinned: bool, cx: &mut Context<Self>) {
+        if self.universal_picker_pinned == pinned {
+            return;
+        }
+        self.universal_picker_pinned = pinned;
+        self.save_prefs_now();
+        cx.notify();
+    }
+
+    /// Show or hide the slim right-edge citation pull tab. Disabling also collapses the sidebar.
+    pub fn set_universal_picker_edge_tab_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let changed = self.universal_picker_edge_tab_enabled != enabled
+            || (!enabled && self.edge_cite_sidebar_open);
+        if !changed {
+            return;
+        }
+        self.universal_picker_edge_tab_enabled = enabled;
+        if !enabled {
+            self.edge_cite_sidebar_open = false;
+        }
+        self.save_prefs_now();
+        cx.notify();
+    }
+
+    /// Persist the preferred width (logical px) of the docked right-edge citation sidebar,
+    /// clamped to `EDGE_CITE_SIDEBAR_MIN_W..=EDGE_CITE_SIDEBAR_MAX_W`.
+    pub fn set_edge_cite_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let clamped = if width.is_finite() {
+            width.clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W)
+        } else {
+            default_edge_cite_sidebar_width()
+        };
+        if (self.edge_cite_sidebar_width - clamped).abs() < 0.01 {
+            return;
+        }
+        self.edge_cite_sidebar_width = clamped;
+        self.save_prefs_now();
+        cx.notify();
+    }
+
+    /// Open or collapse the docked right-edge citation sidebar with an explicit focus preference.
+    /// Opening ensures the edge tab is enabled.
+    pub fn set_edge_cite_sidebar_open_with_focus(
+        &mut self,
+        open: bool,
+        focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let need_enable = open && !self.universal_picker_edge_tab_enabled;
+        let focus_changed = open && self.edge_cite_sidebar_focus_on_open != focus;
+        if self.edge_cite_sidebar_open == open && !need_enable && !focus_changed {
+            return;
+        }
+        if open {
+            self.edge_cite_sidebar_focus_on_open = focus;
+        }
+        self.edge_cite_sidebar_open = open;
+        if need_enable {
+            self.universal_picker_edge_tab_enabled = true;
+            self.save_prefs_now();
+        }
+        cx.notify();
+    }
+
+    /// Open or collapse the docked right-edge citation sidebar. Opening ensures the edge tab is
+    /// enabled and requests keyboard focus for the search input.
+    pub fn set_edge_cite_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.set_edge_cite_sidebar_open_with_focus(open, true, cx);
+    }
+
+    /// Toggle the docked right-edge citation sidebar open or collapsed.
+    pub fn toggle_edge_cite_sidebar(&mut self, cx: &mut Context<Self>) {
+        let next = !self.edge_cite_sidebar_open;
+        self.set_edge_cite_sidebar_open(next, cx);
+    }
+
     /// Open the floating citation picker in Universal / Anywhere mode (not tied to a word-processor
     /// TCP socket). Never lifts the main Zinc library window when hosted in a standalone window.
     pub fn open_universal_cite_picker(&mut self, cx: &mut Context<Self>) {
@@ -151,8 +301,31 @@ impl AppState {
         format: UniversalCiteFormat,
         cx: &mut Context<Self>,
     ) -> Result<UniversalCiteOutput> {
-        self.universal_picker_last_format = Some(format);
-        self.save_prefs_now();
+        self.format_and_write_universal_clipboard(cluster, format, true, cx)
+    }
+
+    /// Quietly format and sync the active citation cluster to the clipboard (plain text + rich
+    /// HTML when applicable) on every selection, format, or style change without spamming toasts.
+    pub fn sync_universal_cluster_to_clipboard(
+        &mut self,
+        cluster: &[UniversalCiteItem],
+        format: UniversalCiteFormat,
+        cx: &mut Context<Self>,
+    ) -> Result<UniversalCiteOutput> {
+        self.format_and_write_universal_clipboard(cluster, format, false, cx)
+    }
+
+    fn format_and_write_universal_clipboard(
+        &mut self,
+        cluster: &[UniversalCiteItem],
+        format: UniversalCiteFormat,
+        show_toast: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<UniversalCiteOutput> {
+        if self.universal_picker_last_format != Some(format) {
+            self.universal_picker_last_format = Some(format);
+            self.save_prefs_now();
+        }
 
         let mut items_json = Vec::with_capacity(cluster.len());
         for entry in cluster {
@@ -189,14 +362,228 @@ impl AppState {
             let _ = writer(&output.plain, html);
         }
 
+        if show_toast {
+            self.toast(
+                format!("Copied {}", format.label()),
+                Some(output.plain.clone()),
+                ToastKind::Success,
+                cx,
+            );
+        }
+        cx.notify();
+        Ok(output)
+    }
+
+    /// Read the OS clipboard (both rich HTML and plain text), renumber/restyle all `#zn-cite:`
+    /// anchors or inline citation markers (`[@key]`, `{Author, Year}`), update or append the
+    /// bibliography, and write the refreshed rich HTML + plain text back to the clipboard.
+    pub fn refresh_clipboard_citations(
+        &mut self,
+        style_override: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<ClipboardRefreshResult> {
+        let (native_plain, native_html) = self
+            .rich_clipboard_reader
+            .as_ref()
+            .map(|r| r())
+            .unwrap_or((None, None));
+        let gpui_plain = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty());
+        let plain_in = native_plain.or(gpui_plain).unwrap_or_default();
+        let html_in = native_html.as_deref();
+
+        if plain_in.trim().is_empty() && html_in.map(str::trim).unwrap_or("").is_empty() {
+            let empty = ClipboardRefreshResult {
+                plain: String::new(),
+                html: String::new(),
+                citations_found: 0,
+                unique_items: 0,
+                unresolved: Vec::new(),
+                bibliography_updated: false,
+            };
+            self.toast(
+                "Clipboard is empty",
+                Some("Select & copy text with citations (Ctrl+A, Ctrl+C), then click Refresh.".into()),
+                ToastKind::Info,
+                cx,
+            );
+            return Ok(empty);
+        }
+
+        let style_id = style_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.cite_style.as_str())
+            .to_owned();
+        let opts = ScanDocumentOptions {
+            style_id,
+            locale: None,
+            kind: None,
+            include_bibliography: true,
+        };
+        let library_items = self.load_all_library_items_json();
+        let result = runtime_refresh_clipboard(
+            &plain_in,
+            html_in,
+            &library_items,
+            &self.cite_runtime,
+            &opts,
+        )?;
+
+        if result.citations_found == 0 {
+            self.toast(
+                "No citations found in clipboard",
+                Some("Copy text with Zinc citations or [@key] markers (Ctrl+A, Ctrl+C) first.".into()),
+                ToastKind::Info,
+                cx,
+            );
+            return Ok(result);
+        }
+
+        cx.write_to_clipboard(ClipboardItem::new_string(result.plain.clone()));
+        if let Some(ref writer) = self.rich_clipboard_writer {
+            let _ = writer(&result.plain, &result.html);
+        }
+
+        let detail = if result.bibliography_updated {
+            format!(
+                "Updated {} citation(s) + bibliography ({} source(s)) — paste (Ctrl+V) to apply",
+                result.citations_found, result.unique_items
+            )
+        } else {
+            format!(
+                "Updated {} citation(s) — paste (Ctrl+V) to apply",
+                result.citations_found
+            )
+        };
         self.toast(
-            format!("Copied {}", format.label()),
-            Some(output.plain.clone()),
+            "Clipboard citations refreshed",
+            Some(detail),
             ToastKind::Success,
             cx,
         );
         cx.notify();
-        Ok(output)
+        Ok(result)
+    }
+
+    /// Non-blocking async version of [`Self::refresh_clipboard_citations`] used by interactive
+    /// UI buttons (Edge Citation Sidebar & Universal Citation Picker) so native clipboard IPC
+    /// (`wl-paste` / `xclip` / `CF_HTML` / `NSPasteboard`) and `citeproc-rs` formatting run off
+    /// the GPUI UI thread without stalling a single frame.
+    pub fn refresh_clipboard_citations_async(
+        &mut self,
+        style_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let reader = self.rich_clipboard_reader.clone();
+        let writer = self.rich_clipboard_writer.clone();
+        let gpui_plain = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty());
+        let style_id = style_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.cite_style.as_str())
+            .to_owned();
+        let library_items = self.load_all_library_items_json();
+        let runtime = Arc::clone(&self.cite_runtime);
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let (native_plain, native_html) = reader
+                        .as_ref()
+                        .map(|r| r())
+                        .unwrap_or((None, None));
+                    let plain_in = native_plain.or(gpui_plain).unwrap_or_default();
+                    let html_in = native_html.as_deref();
+                    if plain_in.trim().is_empty()
+                        && html_in.map(str::trim).unwrap_or("").is_empty()
+                    {
+                        return Ok(None);
+                    }
+                    let opts = ScanDocumentOptions {
+                        style_id,
+                        locale: None,
+                        kind: None,
+                        include_bibliography: true,
+                    };
+                    let res = runtime_refresh_clipboard(
+                        &plain_in,
+                        html_in,
+                        &library_items,
+                        &runtime,
+                        &opts,
+                    )?;
+                    if res.citations_found > 0
+                        && let Some(ref w) = writer
+                    {
+                        let _ = w(&res.plain, &res.html);
+                    }
+                    Ok::<Option<ClipboardRefreshResult>, anyhow::Error>(Some(res))
+                })
+                .await;
+
+            let _ = this.update(cx, |st, cx| match outcome {
+                Ok(None) => {
+                    st.toast(
+                        "Clipboard is empty",
+                        Some(
+                            "Select & copy text with citations (Ctrl+A, Ctrl+C), then click Refresh."
+                                .into(),
+                        ),
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+                Ok(Some(result)) if result.citations_found == 0 => {
+                    st.toast(
+                        "No citations found in clipboard",
+                        Some(
+                            "Copy text with Zinc citations or [@key] markers (Ctrl+A, Ctrl+C) first."
+                                .into(),
+                        ),
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+                Ok(Some(result)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(result.plain.clone()));
+                    let detail = if result.bibliography_updated {
+                        format!(
+                            "Updated {} citation(s) + bibliography ({} source(s)) — paste (Ctrl+V) to apply",
+                            result.citations_found, result.unique_items
+                        )
+                    } else {
+                        format!(
+                            "Updated {} citation(s) — paste (Ctrl+V) to apply",
+                            result.citations_found
+                        )
+                    };
+                    st.toast(
+                        "Clipboard citations refreshed",
+                        Some(detail),
+                        ToastKind::Success,
+                        cx,
+                    );
+                    cx.notify();
+                }
+                Err(err) => {
+                    st.toast(
+                        "Clipboard refresh failed",
+                        Some(format!("{err:#}")),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     /// Load all active library items as CSL-ready JSON objects with their citation keys attached.
@@ -265,21 +652,334 @@ impl AppState {
             .scan_and_format_document(content, &library_items, path, &opts)
     }
 
-    /// Read an input Markdown or RTF file, scan & format its citations through `citeproc-rs`,
-    /// and write the formatted output to a new non-destructive file (`<name> (cited).<ext>`).
-    /// An existing cited copy is never overwritten: the export uses `<name> (cited 2).<ext>`,
-    /// `<name> (cited 3).<ext>`, … instead.
+    /// Preview citations detected in a document file on disk (`.docx`, `.odt`, `.rtf`, `.md`, `.txt`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn preview_document_file(&self, input_path: &Path) -> Result<ScanPreviewResult> {
+        let library_items = self.load_all_library_items_json();
+        let opts = ScanDocumentOptions {
+            style_id: self.cite_style.clone(),
+            locale: None,
+            kind: None,
+            include_bibliography: true,
+        };
+        zn_cite_runtime::preview_document_file(input_path, &library_items, &opts)
+    }
+
+    /// Read an input `.docx`, `.odt`, `.rtf`, or Markdown file, scan & format its citations
+    /// through `citeproc-rs`, and write the formatted output to a new non-destructive file
+    /// (`<name> (cited).<ext>`). An existing cited copy is never overwritten: the export uses
+    /// `<name> (cited 2).<ext>`, `<name> (cited 3).<ext>`, … instead.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn scan_document_file_and_export(
         &self,
         input_path: &Path,
         style_id: &str,
     ) -> Result<(PathBuf, ScanDocumentResult)> {
-        let content = std::fs::read_to_string(input_path)
+        let bytes = std::fs::read(input_path)
             .with_context(|| format!("failed to read {}", input_path.display()))?;
-        let result = self.scan_document_citations(&content, Some(input_path), style_id)?;
-        let out_path = write_new_cited_file(input_path, &result.output)?;
+        let library_items = self.load_all_library_items_json();
+        let opts = ScanDocumentOptions {
+            style_id: if style_id.trim().is_empty() {
+                self.cite_style.clone()
+            } else {
+                style_id.trim().to_owned()
+            },
+            locale: None,
+            kind: None,
+            include_bibliography: true,
+        };
+        let (out_bytes, result) = zn_cite_runtime::scan_document_bytes(
+            Some(input_path),
+            &bytes,
+            &library_items,
+            &self.cite_runtime,
+            &opts,
+        )?;
+        let out_path = write_new_cited_bytes(input_path, &out_bytes)?;
         Ok((out_path, result))
+    }
+
+    /// Start (or update) Watch-on-Save auto-formatting for a `.docx`, `.odt`, `.rtf`, or `.md` file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn watch_document_on_save(
+        &mut self,
+        source_path: PathBuf,
+        style_id: String,
+        mode: zn_services::DocWatchMode,
+        scan_now: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let effective_style = if style_id.trim().is_empty() {
+            self.cite_style.clone()
+        } else {
+            style_id.trim().to_owned()
+        };
+        self.doc_watch
+            .watch(source_path.clone(), effective_style, mode);
+        if scan_now {
+            self.doc_watch.trigger_scan_now(&source_path);
+        }
+        self.save_prefs_now();
+        let label = source_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("document")
+            .to_owned();
+        self.toast(
+            format!("Watching {label} on save"),
+            Some("Citations and bibliography will refresh automatically after each save.".into()),
+            ToastKind::Success,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Stop watching a document on save.
+    pub fn unwatch_document(&mut self, source_path: &Path, cx: &mut Context<Self>) {
+        if self.doc_watch.unwatch(source_path) {
+            self.save_prefs_now();
+            cx.notify();
+        }
+    }
+
+    /// Pause or resume Watch-on-Save for a document.
+    pub fn set_watched_document_paused(
+        &mut self,
+        source_path: &Path,
+        paused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc_watch.set_paused(source_path, paused) {
+            self.save_prefs_now();
+            cx.notify();
+        }
+    }
+
+    /// Switch a watched document between `LiveCitedCopy` and `InPlaceWhenUnlocked`.
+    pub fn set_watched_document_mode(
+        &mut self,
+        source_path: &Path,
+        mode: zn_services::DocWatchMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc_watch.set_mode(source_path, mode) {
+            self.save_prefs_now();
+            cx.notify();
+        }
+    }
+
+    /// Throttled (~800 ms) Watch-on-Save poll invoked from `poll_service_events`.
+    /// O(1) with zero syscalls when no documents are watched; dispatches actual ZIP/XML/CSL
+    /// formatting onto GPUI's background executor so saving a large `.docx`/`.odt` never stalls
+    /// the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn poll_watched_documents_if_due(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.doc_watch.is_empty() {
+            return false;
+        }
+        let now_inst = std::time::Instant::now();
+        if let Some(last) = self.doc_watch_last_poll
+            && now_inst.duration_since(last) < std::time::Duration::from_millis(800)
+        {
+            return false;
+        }
+        self.doc_watch_last_poll = Some(now_inst);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let events = self.doc_watch.poll(now_ms);
+        if events.is_empty() {
+            return false;
+        }
+
+        let mut changed = false;
+        let mut library_items: Option<Arc<Vec<Value>>> = None;
+        for ev in events {
+            match ev {
+                zn_services::DocWatchPollEvent::ReadyToScan {
+                    source_path,
+                    output_path,
+                    style_id,
+                    mode: _,
+                    source_meta,
+                } => {
+                    if !self.doc_watch_in_flight.insert(source_path.clone()) {
+                        continue;
+                    }
+                    let items = Arc::clone(
+                        library_items
+                            .get_or_insert_with(|| Arc::new(self.load_all_library_items_json())),
+                    );
+                    let runtime = Arc::clone(&self.cite_runtime);
+                    let effective_style = if style_id.trim().is_empty() {
+                        self.cite_style.clone()
+                    } else {
+                        style_id
+                    };
+                    let src_for_bg = source_path.clone();
+                    let out_for_bg = output_path.clone();
+
+                    cx.spawn(async move |this, cx| {
+                        let bg_res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let opts = ScanDocumentOptions {
+                                    style_id: effective_style,
+                                    locale: None,
+                                    kind: None,
+                                    include_bibliography: true,
+                                };
+                                let bytes = std::fs::read(&src_for_bg).with_context(|| {
+                                    format!("failed to read {}", src_for_bg.display())
+                                })?;
+                                let (out_bytes, res) = zn_cite_runtime::scan_document_bytes(
+                                    Some(&src_for_bg),
+                                    &bytes,
+                                    &items,
+                                    &runtime,
+                                    &opts,
+                                )?;
+                                let written_hash =
+                                    zn_services::atomic_write_bytes(&out_for_bg, &out_bytes)
+                                        .with_context(|| {
+                                            format!("failed to write {}", out_for_bg.display())
+                                        })?;
+                                Ok::<(u64, ScanDocumentResult), anyhow::Error>((written_hash, res))
+                            })
+                            .await;
+
+                        let _ = this.update(cx, |st, cx| {
+                            st.doc_watch_in_flight.remove(&source_path);
+                            match bg_res {
+                                Ok((written_hash, res)) => {
+                                    st.doc_watch.record_scan_success(
+                                        &source_path,
+                                        source_meta,
+                                        written_hash,
+                                        res.matched_clusters,
+                                        now_ms,
+                                    );
+                                    let name = output_path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("document");
+                                    st.toast(
+                                        format!("Auto-formatted {name}"),
+                                        Some(format!(
+                                            "{} of {} citation(s) refreshed",
+                                            res.matched_clusters, res.total_clusters
+                                        )),
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }
+                                Err(err) => {
+                                    st.doc_watch
+                                        .record_scan_error(&source_path, format!("{err:#}"));
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                zn_services::DocWatchPollEvent::SkippedLocked { .. } => {}
+                zn_services::DocWatchPollEvent::SourceMissing { .. } => {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Deterministic Watch-on-Save poll at an explicit millisecond timestamp (also used in tests).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn poll_watched_documents_at(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
+        let events = self.doc_watch.poll(now_ms);
+        if events.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut library_items: Option<Vec<Value>> = None;
+        for ev in events {
+            match ev {
+                zn_services::DocWatchPollEvent::ReadyToScan {
+                    source_path,
+                    output_path,
+                    style_id,
+                    mode: _,
+                    source_meta,
+                } => {
+                    let items =
+                        library_items.get_or_insert_with(|| self.load_all_library_items_json());
+                    let opts = ScanDocumentOptions {
+                        style_id: if style_id.trim().is_empty() {
+                            self.cite_style.clone()
+                        } else {
+                            style_id
+                        },
+                        locale: None,
+                        kind: None,
+                        include_bibliography: true,
+                    };
+                    match std::fs::read(&source_path)
+                        .with_context(|| format!("failed to read {}", source_path.display()))
+                        .and_then(|bytes| {
+                            zn_cite_runtime::scan_document_bytes(
+                                Some(&source_path),
+                                &bytes,
+                                items,
+                                &self.cite_runtime,
+                                &opts,
+                            )
+                        })
+                        .and_then(|(out_bytes, res)| {
+                            let written_hash =
+                                zn_services::atomic_write_bytes(&output_path, &out_bytes)
+                                    .with_context(|| {
+                                        format!("failed to write {}", output_path.display())
+                                    })?;
+                            Ok((written_hash, res))
+                        }) {
+                        Ok((written_hash, res)) => {
+                            self.doc_watch.record_scan_success(
+                                &source_path,
+                                source_meta,
+                                written_hash,
+                                res.matched_clusters,
+                                now_ms,
+                            );
+                            let name = output_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("document");
+                            self.toast(
+                                format!("Auto-formatted {name}"),
+                                Some(format!(
+                                    "{} of {} citation(s) refreshed",
+                                    res.matched_clusters, res.total_clusters
+                                )),
+                                ToastKind::Success,
+                                cx,
+                            );
+                            changed = true;
+                        }
+                        Err(err) => {
+                            self.doc_watch
+                                .record_scan_error(&source_path, format!("{err:#}"));
+                            changed = true;
+                        }
+                    }
+                }
+                zn_services::DocWatchPollEvent::SkippedLocked { .. } => {}
+                zn_services::DocWatchPollEvent::SourceMissing { .. } => {
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -307,12 +1007,12 @@ fn numbered_cited_output_path(input: &Path, copy: u32) -> PathBuf {
     first.with_file_name(name)
 }
 
-/// Write `contents` to the first free cited destination of `input` and return its path.
+/// Write `bytes` to the first free cited destination of `input` and return its path.
 ///
 /// The file is created with `create_new`, so an existing file (for example a cited copy the user
 /// edited by hand) is never truncated, even if another process creates it concurrently.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_new_cited_file(input: &Path, contents: &str) -> Result<PathBuf> {
+fn write_new_cited_bytes(input: &Path, bytes: &[u8]) -> Result<PathBuf> {
     use std::io::Write as _;
 
     for copy in 1..=MAX_CITED_COPIES {
@@ -323,7 +1023,7 @@ fn write_new_cited_file(input: &Path, contents: &str) -> Result<PathBuf> {
             .open(&path)
         {
             Ok(mut file) => {
-                file.write_all(contents.as_bytes())
+                file.write_all(bytes)
                     .with_context(|| format!("failed to write {}", path.display()))?;
                 return Ok(path);
             }
@@ -339,6 +1039,11 @@ fn write_new_cited_file(input: &Path, contents: &str) -> Result<PathBuf> {
     )
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn write_new_cited_file(input: &Path, contents: &str) -> Result<PathBuf> {
+    write_new_cited_bytes(input, contents.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,7 +1053,10 @@ mod tests {
     fn persisted_prefs_universal_picker_defaults_and_round_trip() {
         let defaults = PersistedPrefs::default();
         assert!(defaults.universal_picker_hotkey_enabled);
-        assert_eq!(defaults.universal_picker_default_format, UniversalCiteFormat::Formatted);
+        assert_eq!(
+            defaults.universal_picker_default_format,
+            UniversalCiteFormat::PlainText
+        );
         assert_eq!(defaults.universal_picker_last_format, None);
         assert_eq!(defaults.universal_picker_latex_command, "\\cite");
 

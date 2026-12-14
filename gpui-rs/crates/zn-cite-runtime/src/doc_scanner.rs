@@ -12,12 +12,19 @@
 //! bibliography generation), and emits a formatted copy without ever overwriting the source file.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context as _;
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zip::ZipArchive;
 
+use crate::doc_scanner_ooxml::{
+    preview_docx_bytes, preview_odt_bytes, scan_docx_bytes, scan_odt_bytes,
+};
 use crate::{
     CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
     decode_html_entities,
@@ -29,17 +36,15 @@ use crate::{
 pub enum ScanDocumentKind {
     Markdown,
     Rtf,
+    Docx,
+    Odt,
 }
 
 impl ScanDocumentKind {
-    /// Detect document kind from file path extension and leading document content.
+    /// Detect document kind from file path extension and leading text content.
     pub fn detect(path: Option<&Path>, content: &str) -> Self {
-        if let Some(p) = path
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rtf"))
-        {
-            return Self::Rtf;
+        if let Some(ext_kind) = Self::from_extension(path) {
+            return ext_kind;
         }
         let trimmed = content.trim_start_matches('\u{feff}').trim_start();
         if trimmed.starts_with("{\\rtf") {
@@ -49,10 +54,53 @@ impl ScanDocumentKind {
         }
     }
 
+    /// Detect document kind from file path extension and raw bytes (recognizing `.docx`, `.odt`,
+    /// `.rtf`, and Markdown/plain text).
+    pub fn detect_bytes(path: Option<&Path>, bytes: &[u8]) -> Self {
+        if let Some(ext_kind) = Self::from_extension(path) {
+            return ext_kind;
+        }
+        if (bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06"))
+            && let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes))
+        {
+            if archive.by_name("word/document.xml").is_ok() {
+                return Self::Docx;
+            }
+            if archive.by_name("content.xml").is_ok() {
+                return Self::Odt;
+            }
+        }
+        let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        let first_non_ws = stripped
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(stripped.len());
+        if stripped[first_non_ws..].starts_with(b"{\\rtf") {
+            Self::Rtf
+        } else {
+            Self::Markdown
+        }
+    }
+
+    fn from_extension(path: Option<&Path>) -> Option<Self> {
+        let ext = path?.extension()?.to_str()?;
+        if ext.eq_ignore_ascii_case("docx") {
+            Some(Self::Docx)
+        } else if ext.eq_ignore_ascii_case("odt") {
+            Some(Self::Odt)
+        } else if ext.eq_ignore_ascii_case("rtf") {
+            Some(Self::Rtf)
+        } else {
+            None
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Markdown => "Markdown / Plain Text",
             Self::Rtf => "Rich Text Format (RTF)",
+            Self::Docx => "Word Document (.docx)",
+            Self::Odt => "OpenDocument Text (.odt)",
         }
     }
 }
@@ -166,23 +214,24 @@ pub struct ScanPreviewResult {
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct IndexedItem<'a> {
-    item_key: String,
-    title: String,
-    value: &'a Value,
+pub(crate) struct IndexedItem<'a> {
+    pub(crate) item_key: String,
+    pub(crate) preferred_citekey: String,
+    pub(crate) title: String,
+    pub(crate) value: &'a Value,
     first_surname_lower: String,
     all_surnames_lower: Vec<String>,
-    year: String,
+    pub(crate) year: String,
 }
 
-struct LibraryIndex<'a> {
+pub(crate) struct LibraryIndex<'a> {
     items: Vec<IndexedItem<'a>>,
     by_exact_key: HashMap<String, usize>,
     by_norm_key: HashMap<String, usize>,
 }
 
 impl<'a> LibraryIndex<'a> {
-    fn build(library_items: &'a [Value]) -> Self {
+    pub(crate) fn build(library_items: &'a [Value]) -> Self {
         let mut items = Vec::with_capacity(library_items.len());
         let mut by_exact_key = HashMap::new();
         let mut by_norm_key = HashMap::new();
@@ -211,6 +260,7 @@ impl<'a> LibraryIndex<'a> {
 
             let idx = items.len();
             let mut candidate_keys = Vec::new();
+            let mut preferred_citekey: Option<String> = None;
             if let Some(ck) = value
                 .get("citationKey")
                 .or_else(|| value.get("citation_key"))
@@ -218,11 +268,15 @@ impl<'a> LibraryIndex<'a> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                preferred_citekey = Some(ck.to_owned());
                 candidate_keys.push(ck.to_owned());
             }
             if let Some(extra) = value.get("extra").and_then(Value::as_str)
                 && let Some(ck) = extract_citation_key_from_extra(extra)
             {
+                if preferred_citekey.is_none() {
+                    preferred_citekey = Some(ck.clone());
+                }
                 candidate_keys.push(ck);
             }
             if let Some(id) = value
@@ -244,8 +298,10 @@ impl<'a> LibraryIndex<'a> {
                 }
             }
 
+            let preferred_citekey = preferred_citekey.unwrap_or_else(|| item_key.clone());
             items.push(IndexedItem {
                 item_key,
+                preferred_citekey,
                 title,
                 value,
                 first_surname_lower,
@@ -261,7 +317,7 @@ impl<'a> LibraryIndex<'a> {
         }
     }
 
-    fn resolve(&self, item: &ScannedCitationItem) -> Option<&IndexedItem<'a>> {
+    pub(crate) fn resolve(&self, item: &ScannedCitationItem) -> Option<&IndexedItem<'a>> {
         if let Some(ref ck) = item.citekey {
             let lower = ck.trim().to_ascii_lowercase();
             if let Some(&idx) = self.by_exact_key.get(&lower) {
@@ -1465,6 +1521,151 @@ pub fn html_to_markdown(html: &str) -> String {
 // Document Scanning & Formatting Engine
 // -----------------------------------------------------------------------------
 
+fn preview_text_document(
+    content: &str,
+    library_items: &[Value],
+    kind: ScanDocumentKind,
+) -> ScanPreviewResult {
+    let scanned = match kind {
+        ScanDocumentKind::Markdown => parse_markdown_clusters(content),
+        ScanDocumentKind::Rtf => parse_rtf_clusters(content),
+        ScanDocumentKind::Docx | ScanDocumentKind::Odt => Vec::new(),
+    };
+    let index = LibraryIndex::build(library_items);
+
+    let mut matched_clusters = 0usize;
+    let mut partial_clusters = 0usize;
+    let mut unmatched_markers = Vec::new();
+    let mut preview = Vec::with_capacity(scanned.len());
+
+    for cluster in &scanned {
+        let mut matched_keys = Vec::new();
+        let mut matched_titles = Vec::new();
+        let mut unmatched_queries = Vec::new();
+
+        for item in &cluster.items {
+            if let Some(found) = index.resolve(item) {
+                matched_keys.push(found.item_key.clone());
+                matched_titles.push(if found.title.is_empty() {
+                    found.item_key.clone()
+                } else {
+                    found.title.clone()
+                });
+            } else {
+                let query = item
+                    .citekey
+                    .clone()
+                    .unwrap_or_else(|| item.raw_segment.clone());
+                unmatched_queries.push(query.clone());
+                unmatched_markers.push(UnmatchedMarker {
+                    line: cluster.line,
+                    raw_marker: cluster.raw_marker.clone(),
+                    query,
+                });
+            }
+        }
+
+        if !cluster.items.is_empty() && unmatched_queries.is_empty() {
+            matched_clusters += 1;
+        } else if !matched_keys.is_empty() {
+            partial_clusters += 1;
+        }
+        preview.push(ScanPreviewRow {
+            line: cluster.line,
+            raw_marker: cluster.raw_marker.clone(),
+            matched_keys,
+            matched_titles,
+            unmatched_queries,
+        });
+    }
+
+    ScanPreviewResult {
+        kind,
+        total_clusters: scanned.len(),
+        matched_clusters,
+        partial_clusters,
+        unmatched_markers,
+        preview,
+    }
+}
+
+/// Preview citations in raw document bytes (`.docx`, `.odt`, `.rtf`, or `.md`/`.txt`).
+pub fn preview_document_bytes(
+    path: Option<&Path>,
+    bytes: &[u8],
+    library_items: &[Value],
+    options: &ScanDocumentOptions,
+) -> Result<ScanPreviewResult> {
+    let kind = options
+        .kind
+        .unwrap_or_else(|| ScanDocumentKind::detect_bytes(path, bytes));
+    match kind {
+        ScanDocumentKind::Docx => preview_docx_bytes(bytes, library_items),
+        ScanDocumentKind::Odt => preview_odt_bytes(bytes, library_items),
+        ScanDocumentKind::Markdown | ScanDocumentKind::Rtf => {
+            let text = String::from_utf8_lossy(bytes);
+            Ok(preview_text_document(&text, library_items, kind))
+        }
+    }
+}
+
+/// Scan and format raw document bytes (`.docx`, `.odt`, `.rtf`, or `.md`/`.txt`), returning the
+/// formatted output bytes alongside the scan summary.
+pub fn scan_document_bytes(
+    path: Option<&Path>,
+    bytes: &[u8],
+    library_items: &[Value],
+    runtime: &CiteRuntime,
+    options: &ScanDocumentOptions,
+) -> Result<(Vec<u8>, ScanDocumentResult)> {
+    let kind = options
+        .kind
+        .unwrap_or_else(|| ScanDocumentKind::detect_bytes(path, bytes));
+    match kind {
+        ScanDocumentKind::Docx => scan_docx_bytes(bytes, library_items, runtime, options),
+        ScanDocumentKind::Odt => scan_odt_bytes(bytes, library_items, runtime, options),
+        ScanDocumentKind::Markdown | ScanDocumentKind::Rtf => {
+            let text = String::from_utf8_lossy(bytes);
+            let mut effective = options.clone();
+            effective.kind = Some(kind);
+            let res = runtime.scan_and_format_document(&text, library_items, path, &effective)?;
+            let out_bytes = res.output.as_bytes().to_vec();
+            Ok((out_bytes, res))
+        }
+    }
+}
+
+/// Preview citations in a document file on disk (`.docx`, `.odt`, `.rtf`, or `.md`/`.txt`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn preview_document_file(
+    path: &Path,
+    library_items: &[Value],
+    options: &ScanDocumentOptions,
+) -> Result<ScanPreviewResult> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read document file {}", path.display()))?;
+    preview_document_bytes(Some(path), &bytes, library_items, options)
+}
+
+/// Scan and format citations in a document file on disk (`.docx`, `.odt`, `.rtf`, or `.md`/`.txt`),
+/// writing the formatted copy to `output` without modifying `input`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn scan_document_file(
+    input: &Path,
+    output: &Path,
+    library_items: &[Value],
+    runtime: &CiteRuntime,
+    options: &ScanDocumentOptions,
+) -> Result<ScanDocumentResult> {
+    let bytes = std::fs::read(input)
+        .with_context(|| format!("failed to read document file {}", input.display()))?;
+    let (out_bytes, res) =
+        scan_document_bytes(Some(input), &bytes, library_items, runtime, options)?;
+    std::fs::write(output, &out_bytes)
+        .with_context(|| format!("failed to write formatted document {}", output.display()))?;
+    Ok(res)
+}
+
 impl CiteRuntime {
     /// Preview citations found in a Markdown or RTF document against `library_items` without
     /// formatting or writing any files.
@@ -1476,66 +1677,7 @@ impl CiteRuntime {
         explicit_kind: Option<ScanDocumentKind>,
     ) -> ScanPreviewResult {
         let kind = explicit_kind.unwrap_or_else(|| ScanDocumentKind::detect(path, content));
-        let scanned = match kind {
-            ScanDocumentKind::Markdown => parse_markdown_clusters(content),
-            ScanDocumentKind::Rtf => parse_rtf_clusters(content),
-        };
-        let index = LibraryIndex::build(library_items);
-
-        let mut matched_clusters = 0usize;
-        let mut partial_clusters = 0usize;
-        let mut unmatched_markers = Vec::new();
-        let mut preview = Vec::with_capacity(scanned.len());
-
-        for cluster in &scanned {
-            let mut matched_keys = Vec::new();
-            let mut matched_titles = Vec::new();
-            let mut unmatched_queries = Vec::new();
-
-            for item in &cluster.items {
-                if let Some(found) = index.resolve(item) {
-                    matched_keys.push(found.item_key.clone());
-                    matched_titles.push(if found.title.is_empty() {
-                        found.item_key.clone()
-                    } else {
-                        found.title.clone()
-                    });
-                } else {
-                    let query = item
-                        .citekey
-                        .clone()
-                        .unwrap_or_else(|| item.raw_segment.clone());
-                    unmatched_queries.push(query.clone());
-                    unmatched_markers.push(UnmatchedMarker {
-                        line: cluster.line,
-                        raw_marker: cluster.raw_marker.clone(),
-                        query,
-                    });
-                }
-            }
-
-            if !cluster.items.is_empty() && unmatched_queries.is_empty() {
-                matched_clusters += 1;
-            } else if !matched_keys.is_empty() {
-                partial_clusters += 1;
-            }
-            preview.push(ScanPreviewRow {
-                line: cluster.line,
-                raw_marker: cluster.raw_marker.clone(),
-                matched_keys,
-                matched_titles,
-                unmatched_queries,
-            });
-        }
-
-        ScanPreviewResult {
-            kind,
-            total_clusters: scanned.len(),
-            matched_clusters,
-            partial_clusters,
-            unmatched_markers,
-            preview,
-        }
+        preview_text_document(content, library_items, kind)
     }
 
     /// Scan a Markdown or RTF document, resolve markers against `library_items`, format all
@@ -1554,6 +1696,12 @@ impl CiteRuntime {
         let scanned = match kind {
             ScanDocumentKind::Markdown => parse_markdown_clusters(content),
             ScanDocumentKind::Rtf => parse_rtf_clusters(content),
+            ScanDocumentKind::Docx | ScanDocumentKind::Odt => {
+                return Err(anyhow!(
+                    "{} files are binary archives; use scan_document_bytes or scan_document_file",
+                    kind.label()
+                ));
+            }
         };
         let index = LibraryIndex::build(library_items);
 
@@ -1690,6 +1838,7 @@ impl CiteRuntime {
             let rendered = match kind {
                 ScanDocumentKind::Markdown => html_to_markdown(raw_html),
                 ScanDocumentKind::Rtf => html_to_rtf(raw_html),
+                ScanDocumentKind::Docx | ScanDocumentKind::Odt => String::new(),
             };
             if !rendered.is_empty() {
                 replacements.push((span.start, span.end, rendered));
@@ -1774,6 +1923,7 @@ impl CiteRuntime {
                             }
                         }
                     }
+                    ScanDocumentKind::Docx | ScanDocumentKind::Odt => {}
                 }
             }
         }
@@ -2236,5 +2386,27 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
         assert!(rtf_res.bibliography_inserted);
         assert!(!rtf_res.output.contains("\\{\\{BIBLIOGRAPHY\\}\\}"));
         assert!(rtf_res.output.contains("First study on hepatic resection"));
+    }
+
+    #[test]
+    fn detect_bytes_distinguishes_docx_odt_rtf_and_markdown() {
+        assert_eq!(
+            ScanDocumentKind::detect(Some(Path::new("paper.docx")), ""),
+            ScanDocumentKind::Docx
+        );
+        assert_eq!(
+            ScanDocumentKind::detect(Some(Path::new("paper.odt")), ""),
+            ScanDocumentKind::Odt
+        );
+        assert_eq!(
+            ScanDocumentKind::detect_bytes(None, b"{\\rtf1\\ansi Hello}"),
+            ScanDocumentKind::Rtf
+        );
+        assert_eq!(
+            ScanDocumentKind::detect_bytes(None, b"# Heading\n\nText [@smith2020a]."),
+            ScanDocumentKind::Markdown
+        );
+        assert_eq!(ScanDocumentKind::Docx.label(), "Word Document (.docx)");
+        assert_eq!(ScanDocumentKind::Odt.label(), "OpenDocument Text (.odt)");
     }
 }

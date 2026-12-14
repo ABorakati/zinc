@@ -10,22 +10,100 @@
 use super::*;
 use gpui::AppContext as _;
 
+/// Which reference type (or library item) the Settings > Citations live preview formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CitePreviewSample {
+    /// Preview the item currently selected in the library (falls back to JournalArticle if none selected).
+    #[default]
+    Selected,
+    JournalArticle,
+    Book,
+    BookSection,
+    Webpage,
+    ConferencePaper,
+    Thesis,
+    /// Format a curated multi-type set (Journal article + Book + Book chapter + Webpage) together,
+    /// just like Zotero's Reference Test Pane / Style Editor.
+    AllTypes,
+}
+
+impl CitePreviewSample {
+    /// Fixed sample choices shown in the Reference Type selector (in display order).
+    pub const ALL_FIXED: &'static [Self] = &[
+        Self::JournalArticle,
+        Self::Book,
+        Self::BookSection,
+        Self::Webpage,
+        Self::ConferencePaper,
+        Self::Thesis,
+        Self::AllTypes,
+    ];
+
+    /// Short UI label for the Reference Type selector chip.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Selected => "Selected",
+            Self::JournalArticle => "Article",
+            Self::Book => "Book",
+            Self::BookSection => "Chapter",
+            Self::Webpage => "Webpage",
+            Self::ConferencePaper => "Conference",
+            Self::Thesis => "Thesis",
+            Self::AllTypes => "All types",
+        }
+    }
+
+    /// Stable lowercase slug used in deterministic GPUI element IDs.
+    pub fn id_slug(&self) -> &'static str {
+        match self {
+            Self::Selected => "selected",
+            Self::JournalArticle => "article",
+            Self::Book => "book",
+            Self::BookSection => "chapter",
+            Self::Webpage => "webpage",
+            Self::ConferencePaper => "conference",
+            Self::Thesis => "thesis",
+            Self::AllTypes => "all",
+        }
+    }
+
+    /// The sample actually formatted given whether a library item is selected
+    /// (`Selected` falls back to `JournalArticle` when nothing is selected).
+    pub fn effective(self, has_selected_item: bool) -> Self {
+        if self == Self::Selected && !has_selected_item {
+            Self::JournalArticle
+        } else {
+            self
+        }
+    }
+
+    /// Number of reference items formatted for this sample (`4` for `AllTypes`, `1` otherwise).
+    pub fn item_count(self) -> usize {
+        match self {
+            Self::AllTypes => 4,
+            _ => 1,
+        }
+    }
+}
+
 /// What a citation preview is made for. Two requests with the same fields give the same preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CitePreviewRequest {
     pub style: String,
     pub engine: CiteEngine,
     pub compare_all: bool,
-    /// Selected item key plus its last-modified stamp; `None` previews the built-in sample item.
+    pub sample: CitePreviewSample,
+    /// Selected item key plus its last-modified stamp; `None` when not previewing a selected item.
     pub item: Option<String>,
 }
 
 impl CitePreviewRequest {
     /// Whether a preview made for `self` also answers `wanted` (a three-engine run answers a
-    /// single-engine request for the same style, engine and item).
+    /// single-engine request for the same style, engine, sample and item).
     fn covers(&self, wanted: &Self) -> bool {
         self.style == wanted.style
             && self.engine == wanted.engine
+            && self.sample == wanted.sample
             && self.item == wanted.item
             && (self.compare_all || !wanted.compare_all)
     }
@@ -70,8 +148,7 @@ fn engine_label(engine: CiteRuntimeEngine) -> &'static str {
     }
 }
 
-/// Item previewed when nothing is selected.
-pub(super) fn sample_preview_item() -> Value {
+fn sample_journal_article() -> Value {
     json!({
         "key": "PREVIEW1",
         "itemType": "journalArticle",
@@ -84,8 +161,118 @@ pub(super) fn sample_preview_item() -> Value {
         "volume": "394",
         "issue": "9",
         "pages": "812-826",
-        "date": "2026-02-15"
+        "date": "2026-02-15",
+        "DOI": "10.1056/NEJMoa2601234"
     })
+}
+
+fn sample_book() -> Value {
+    json!({
+        "key": "PREVIEW_BOOK",
+        "itemType": "book",
+        "title": "Foundations of Clinical Trial Design",
+        "creators": [
+            { "creatorType": "author", "firstName": "Clara E.", "lastName": "Henderson" }
+        ],
+        "publisher": "Oxford University Press",
+        "place": "Oxford",
+        "edition": "3rd",
+        "date": "2024",
+        "ISBN": "978-0-19-884210-1"
+    })
+}
+
+fn sample_book_section() -> Value {
+    json!({
+        "key": "PREVIEW_CHAPTER",
+        "itemType": "bookSection",
+        "title": "Adaptive Randomization in Surgical Outcomes Research",
+        "creators": [
+            { "creatorType": "author", "firstName": "David K.", "lastName": "Patel" },
+            { "creatorType": "author", "firstName": "Mei-Ling", "lastName": "Zhou" },
+            { "creatorType": "editor", "firstName": "Robert S.", "lastName": "Grant" }
+        ],
+        "bookTitle": "Handbook of Evidence-Based Surgery",
+        "publisher": "Springer",
+        "place": "Cham",
+        "pages": "145-178",
+        "date": "2025"
+    })
+}
+
+fn sample_webpage() -> Value {
+    json!({
+        "key": "PREVIEW_WEBPAGE",
+        "itemType": "webpage",
+        "title": "Global Guidelines for Safe Surgery and Perioperative Care",
+        "creators": [
+            { "creatorType": "author", "name": "World Health Organization" }
+        ],
+        "websiteTitle": "WHO Health Topics",
+        "url": "https://www.who.int/publications/guidelines/safe-surgery",
+        "date": "2025-11-04",
+        "accessDate": "2026-03-18"
+    })
+}
+
+fn sample_conference_paper() -> Value {
+    json!({
+        "key": "PREVIEW_CONF",
+        "itemType": "conferencePaper",
+        "title": "Zero-Overhead Citation Formatting in Native Desktop Reference Managers",
+        "creators": [
+            { "creatorType": "author", "firstName": "Sofia", "lastName": "Alvarez" },
+            { "creatorType": "author", "firstName": "Marcus", "lastName": "Lindqvist" }
+        ],
+        "proceedingsTitle": "Proceedings of the International Conference on Digital Libraries",
+        "place": "Zurich",
+        "pages": "42-55",
+        "date": "2025-09-12"
+    })
+}
+
+fn sample_thesis() -> Value {
+    json!({
+        "key": "PREVIEW_THESIS",
+        "itemType": "thesis",
+        "title": "Machine Learning Risk Stratification After Hepatic Resection",
+        "creators": [
+            { "creatorType": "author", "firstName": "Priya", "lastName": "Nair" }
+        ],
+        "thesisType": "PhD thesis",
+        "university": "University of Cambridge",
+        "place": "Cambridge",
+        "date": "2025"
+    })
+}
+
+/// Build the Zotero-schema item(s) formatted by the citation preview for `sample`.
+pub fn sample_preview_items(
+    sample: CitePreviewSample,
+    selected: Option<&ItemDetail>,
+) -> Vec<Value> {
+    match sample {
+        CitePreviewSample::Selected => selected
+            .map(|d| vec![Value::Object(d.data.clone())])
+            .unwrap_or_else(|| vec![sample_journal_article()]),
+        CitePreviewSample::JournalArticle => vec![sample_journal_article()],
+        CitePreviewSample::Book => vec![sample_book()],
+        CitePreviewSample::BookSection => vec![sample_book_section()],
+        CitePreviewSample::Webpage => vec![sample_webpage()],
+        CitePreviewSample::ConferencePaper => vec![sample_conference_paper()],
+        CitePreviewSample::Thesis => vec![sample_thesis()],
+        CitePreviewSample::AllTypes => vec![
+            sample_journal_article(),
+            sample_book(),
+            sample_book_section(),
+            sample_webpage(),
+        ],
+    }
+}
+
+/// Item previewed when nothing is selected.
+pub fn sample_preview_item() -> Value {
+    sample_journal_article()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -117,21 +304,16 @@ impl Stopwatch {
     }
 }
 
-/// Format `item` with one engine for the preview, never panicking.
+/// Format `items` with one engine for the preview, never panicking.
 pub(super) fn preview_one_engine(
     runtime: &CiteRuntime,
     engine: CiteRuntimeEngine,
     style: &str,
-    item: &Value,
+    items: &[Value],
 ) -> EnginePreviewOutput {
     let started = Stopwatch::start();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runtime.format_items(
-            engine,
-            style,
-            std::slice::from_ref(item),
-            CiteOutputFormat::Text,
-        )
+        runtime.format_items(engine, style, items, CiteOutputFormat::Text)
     }));
     let elapsed_ms = started.elapsed_ms();
     let (citation, bibliography, error) = match outcome {
@@ -162,22 +344,22 @@ pub(super) fn preview_one_engine(
     }
 }
 
-/// Make a citation preview of `item`: only `engine` unless `compare_all`, when all three engines
+/// Make a citation preview of `items`: only `engine` unless `compare_all`, when all three engines
 /// run side by side. Blocking; call it off the UI thread.
-pub fn compute_cite_preview(
+pub fn compute_cite_preview_items(
     runtime: &CiteRuntime,
     style: &str,
     engine: CiteRuntimeEngine,
     compare_all: bool,
-    item: &Value,
+    items: &[Value],
 ) -> CitePreviewResult {
     if !compare_all {
         return CitePreviewResult {
-            active: preview_one_engine(runtime, engine, style, item),
+            active: preview_one_engine(runtime, engine, style, items),
             comparison: None,
         };
     }
-    let cmp = runtime.preview_all_engines(style, std::slice::from_ref(item));
+    let cmp = runtime.preview_all_engines(style, items);
     let active = match engine {
         CiteRuntimeEngine::CiteprocJs => cmp.citeproc_js.clone(),
         CiteRuntimeEngine::Hayagriva => cmp.hayagriva.clone(),
@@ -187,6 +369,24 @@ pub fn compute_cite_preview(
         active,
         comparison: Some(cmp),
     }
+}
+
+/// Make a citation preview of `item`: only `engine` unless `compare_all`, when all three engines
+/// run side by side. Blocking; call it off the UI thread.
+pub fn compute_cite_preview(
+    runtime: &CiteRuntime,
+    style: &str,
+    engine: CiteRuntimeEngine,
+    compare_all: bool,
+    item: &Value,
+) -> CitePreviewResult {
+    compute_cite_preview_items(
+        runtime,
+        style,
+        engine,
+        compare_all,
+        std::slice::from_ref(item),
+    )
 }
 
 /// Format `details` for the clipboard (plain text, plus HTML when `want_html`), falling back to a
@@ -247,20 +447,36 @@ pub(super) fn is_cite_section(section: &str) -> bool {
 impl AppState {
     /// The preview the current settings and selection call for.
     pub fn wanted_cite_preview(&self) -> CitePreviewRequest {
-        let item = self.selected_detail.as_ref().map(|d| {
-            let key = d.data.get("key").and_then(Value::as_str).unwrap_or("");
-            let stamp = d
-                .data
-                .get("dateModified")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            format!("{key}@{stamp}")
-        });
+        let item = if self.cite_preview_sample == CitePreviewSample::Selected {
+            self.selected_detail.as_ref().map(|d| {
+                let key = d.data.get("key").and_then(Value::as_str).unwrap_or("");
+                let stamp = d
+                    .data
+                    .get("dateModified")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                format!("{key}@{stamp}")
+            })
+        } else {
+            None
+        };
         CitePreviewRequest {
             style: self.cite_style.clone(),
             engine: self.cite_engine,
             compare_all: self.cite_preview_compare_all,
+            sample: self.cite_preview_sample,
             item,
+        }
+    }
+
+    /// Change which reference type (or selected library item) the Settings > Citations preview
+    /// formats, refreshing both the active style preview and any open side preview.
+    pub fn set_cite_preview_sample(&mut self, sample: CitePreviewSample, cx: &mut Context<Self>) {
+        let changed = self.cite_preview_sample != sample;
+        self.cite_preview_sample = sample;
+        self.ensure_cite_preview(cx);
+        if changed {
+            cx.notify();
         }
     }
 
@@ -276,11 +492,7 @@ impl AppState {
         self.cite_preview_generation += 1;
         let generation = self.cite_preview_generation;
         let request = self.wanted_cite_preview();
-        let item = self
-            .selected_detail
-            .as_ref()
-            .map(|d| Value::Object(d.data.clone()))
-            .unwrap_or_else(sample_preview_item);
+        let items = sample_preview_items(self.cite_preview_sample, self.selected_detail.as_ref());
         let runtime = Arc::clone(&self.cite_runtime);
         let style = request.style.clone();
         let engine = runtime_engine(request.engine);
@@ -289,14 +501,14 @@ impl AppState {
         self.cite_preview_pending = true;
 
         let job = cx.background_spawn(async move {
-            compute_cite_preview(&runtime, &style, engine, compare_all, &item)
+            compute_cite_preview_items(&runtime, &style, engine, compare_all, &items)
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = job.await;
             let _ = this.update(cx, |st, cx| st.apply_cite_preview(generation, result, cx));
         })
         .detach();
-        // A style being previewed from the list follows the engine and item too.
+        // A style being previewed from the list follows the engine and sample too.
         self.rerun_style_preview(cx);
         cx.notify();
     }
@@ -467,15 +679,197 @@ mod tests {
 
     #[test]
     fn three_engine_request_covers_single_engine_request_but_not_the_reverse() {
-        let req = |compare_all, item: Option<&str>| CitePreviewRequest {
+        let req = |compare_all, sample, item: Option<&str>| CitePreviewRequest {
             style: "apa".into(),
             engine: CiteEngine::Hayagriva,
             compare_all,
+            sample,
             item: item.map(str::to_owned),
         };
-        assert!(req(true, None).covers(&req(false, None)));
-        assert!(!req(false, None).covers(&req(true, None)));
-        assert!(!req(true, Some("A@1")).covers(&req(true, Some("B@1"))));
-        assert!(!req(true, Some("A@1")).covers(&req(true, Some("A@2"))));
+        assert!(req(true, CitePreviewSample::Selected, None).covers(&req(
+            false,
+            CitePreviewSample::Selected,
+            None
+        )));
+        assert!(!req(false, CitePreviewSample::Selected, None).covers(&req(
+            true,
+            CitePreviewSample::Selected,
+            None
+        )));
+        assert!(
+            !req(true, CitePreviewSample::Selected, Some("A@1")).covers(&req(
+                true,
+                CitePreviewSample::Selected,
+                Some("B@1")
+            ))
+        );
+        assert!(
+            !req(true, CitePreviewSample::Selected, Some("A@1")).covers(&req(
+                true,
+                CitePreviewSample::Selected,
+                Some("A@2")
+            ))
+        );
+        assert!(!req(true, CitePreviewSample::Book, None).covers(&req(
+            false,
+            CitePreviewSample::Webpage,
+            None
+        )));
+        assert!(req(true, CitePreviewSample::AllTypes, None).covers(&req(
+            false,
+            CitePreviewSample::AllTypes,
+            None
+        )));
+    }
+
+    #[test]
+    fn preview_samples_format_distinct_reference_types_in_apa_and_vancouver() {
+        let runtime = CiteRuntime::new();
+        let samples = [
+            CitePreviewSample::JournalArticle,
+            CitePreviewSample::Book,
+            CitePreviewSample::BookSection,
+            CitePreviewSample::Webpage,
+            CitePreviewSample::ConferencePaper,
+            CitePreviewSample::Thesis,
+            CitePreviewSample::AllTypes,
+        ];
+
+        let mut apa_bibs = Vec::new();
+        for sample in samples {
+            let items = sample_preview_items(sample, None);
+            assert_eq!(items.len(), sample.item_count(), "{sample:?}");
+            for style in ["apa", "vancouver"] {
+                let out = compute_cite_preview_items(
+                    &runtime,
+                    style,
+                    CiteRuntimeEngine::Hayagriva,
+                    false,
+                    &items,
+                );
+                assert!(
+                    out.active.error.is_none(),
+                    "{sample:?} in {style}: {:?}",
+                    out.active.error
+                );
+                assert!(
+                    !out.active.citation.is_empty(),
+                    "{sample:?} in {style}: empty citation"
+                );
+                assert!(
+                    !out.active.bibliography.is_empty(),
+                    "{sample:?} in {style}: empty bibliography"
+                );
+                if style == "apa" {
+                    apa_bibs.push((sample, out.active.bibliography));
+                }
+            }
+        }
+
+        let bib_for = |target: CitePreviewSample| -> &str {
+            apa_bibs
+                .iter()
+                .find(|(s, _)| *s == target)
+                .map(|(_, b)| b.as_str())
+                .expect("sample formatted")
+        };
+
+        let book_bib = bib_for(CitePreviewSample::Book);
+        assert!(
+            book_bib.contains("Henderson") && book_bib.contains("Oxford University Press"),
+            "Book bibliography: {book_bib}"
+        );
+
+        let chapter_bib = bib_for(CitePreviewSample::BookSection);
+        assert!(
+            chapter_bib.contains("Patel")
+                && chapter_bib.contains("Handbook of Evidence-Based Surgery"),
+            "BookSection bibliography: {chapter_bib}"
+        );
+
+        let webpage_bib = bib_for(CitePreviewSample::Webpage);
+        assert!(
+            webpage_bib.contains("World Health Organization") && webpage_bib.contains("who.int"),
+            "Webpage bibliography: {webpage_bib}"
+        );
+
+        let conf_bib = bib_for(CitePreviewSample::ConferencePaper);
+        assert!(
+            conf_bib.contains("Alvarez") && conf_bib.contains("Digital Libraries"),
+            "ConferencePaper bibliography: {conf_bib}"
+        );
+
+        let thesis_bib = bib_for(CitePreviewSample::Thesis);
+        assert!(
+            thesis_bib.contains("Nair") && thesis_bib.contains("University of Cambridge"),
+            "Thesis bibliography: {thesis_bib}"
+        );
+
+        let all_bib = bib_for(CitePreviewSample::AllTypes);
+        let non_empty_lines: Vec<&str> = all_bib
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(
+            non_empty_lines.len(),
+            4,
+            "AllTypes should format 4 bibliography entries, got:\n{all_bib}"
+        );
+        assert!(
+            all_bib.contains("Smith")
+                && all_bib.contains("Henderson")
+                && all_bib.contains("Patel")
+                && all_bib.contains("World Health Organization"),
+            "AllTypes bibliography missing an entry:\n{all_bib}"
+        );
+
+        // Vancouver AllTypes also formats all 4 items.
+        let van_all = compute_cite_preview_items(
+            &runtime,
+            "vancouver",
+            CiteRuntimeEngine::Hayagriva,
+            false,
+            &sample_preview_items(CitePreviewSample::AllTypes, None),
+        );
+        assert!(van_all.active.error.is_none(), "{:?}", van_all.active.error);
+        let van_lines: Vec<&str> = van_all
+            .active
+            .bibliography
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(
+            van_lines.len(),
+            4,
+            "Vancouver AllTypes should format 4 entries:\n{}",
+            van_all.active.bibliography
+        );
+
+        // Each sample produces a distinct bibliography in APA.
+        let unique: std::collections::HashSet<&str> =
+            apa_bibs.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(unique.len(), apa_bibs.len());
+    }
+
+    #[test]
+    fn sample_metadata_and_selected_fallback_behave_consistently() {
+        assert_eq!(CitePreviewSample::ALL_FIXED.len(), 7);
+        assert_eq!(
+            CitePreviewSample::Selected.effective(false),
+            CitePreviewSample::JournalArticle
+        );
+        assert_eq!(
+            CitePreviewSample::Selected.effective(true),
+            CitePreviewSample::Selected
+        );
+        assert_eq!(CitePreviewSample::Selected.label(), "Selected");
+        assert_eq!(CitePreviewSample::AllTypes.id_slug(), "all");
+        assert_eq!(CitePreviewSample::AllTypes.item_count(), 4);
+        assert_eq!(CitePreviewSample::Book.item_count(), 1);
+
+        let fallback = sample_preview_items(CitePreviewSample::Selected, None);
+        assert_eq!(fallback, vec![sample_preview_item()]);
     }
 }

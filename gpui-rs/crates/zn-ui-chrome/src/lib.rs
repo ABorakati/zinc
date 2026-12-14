@@ -10,6 +10,10 @@ pub mod top_bar;
 
 pub use duplicates_merge_pane::DuplicatesMergePane;
 pub use first_run::FirstRunStep;
+pub use overlays::edge_cite_sidebar::{
+    EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EDGE_CITE_SIDEBAR_W, EdgeCiteHandleView,
+    EdgeCiteSidebarView,
+};
 pub use overlays::integration_dialog::{
     integration_dialog_desired_size, integration_dialog_window_spec, IntegrationDialogView,
 };

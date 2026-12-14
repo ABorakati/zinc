@@ -73,7 +73,7 @@ pub enum ReflowBlock {
 pub struct ReadingViewOptions {
     /// `"Literata"` | `"Source Serif 4"` | `"Inter"`
     pub font_family: String,
-    /// Body font size in pixels (default `17.0`, clamped to `14.0..=22.0`).
+    /// Body font size in pixels (default `17.0`, clamped to `12.0..=28.0`).
     pub font_size: f32,
     /// Reading column maximum width in pixels (`680.0` Narrow, `820.0` Medium, `1020.0` Wide,
     /// or `>= 1400.0` / `<= 0.0` for Full width; default `860.0`).
@@ -91,8 +91,8 @@ impl Default for ReadingViewOptions {
 }
 
 impl ReadingViewOptions {
-    pub const MIN_FONT_SIZE: f32 = 14.0;
-    pub const MAX_FONT_SIZE: f32 = 22.0;
+    pub const MIN_FONT_SIZE: f32 = 12.0;
+    pub const MAX_FONT_SIZE: f32 = 28.0;
     pub const MEASURE_NARROW: f32 = 680.0;
     pub const MEASURE_MEDIUM: f32 = 820.0;
     pub const MEASURE_WIDE: f32 = 1020.0;
@@ -185,6 +185,18 @@ pub enum ReadingViewAction {
     DismissPopover,
     /// Enlarge a figure or table picture in place.
     OpenFigure { label: String, page_index: usize },
+    /// Enlarge a structured or rasterized table in place in the Reading View lightbox.
+    OpenTable {
+        label: String,
+        caption: String,
+        page_index: usize,
+        headers: Vec<(String, bool)>,
+        rows: Vec<Vec<(String, bool)>>,
+    },
+    /// Multiply the open lightbox zoom by `factor` (clamped to `0.25..=6.0`).
+    ZoomLightbox(f32),
+    /// Reset the open lightbox zoom back to Fit (`None`) and reset pan/scroll.
+    ResetLightboxZoom,
     /// Close the enlarged figure.
     CloseFigure,
     /// The Reading View scrolled (wheel, trackpad, or scrollbar). Hover cards close and stay
@@ -218,13 +230,23 @@ pub enum ReadingViewAction {
     ReadAloudFromSelection,
 }
 
-/// Enlarged figure shown over the Reading View.
+/// Structured table data rendered inside [`ReadingLightbox`] when enlarging an extracted table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadingLightboxTable {
+    pub headers: Vec<(String, bool)>,
+    pub rows: Vec<Vec<(String, bool)>>,
+}
+
+/// Enlarged figure or table shown over the Reading View.
 #[derive(Debug, Clone)]
 pub struct ReadingLightbox {
     pub label: String,
     pub caption: String,
     pub page_index: usize,
     pub image: Option<Arc<RenderImage>>,
+    pub table: Option<ReadingLightboxTable>,
+    /// `None` = Fit, `Some(scale)` = zoomed (`0.25..=6.0`).
+    pub zoom: Option<f32>,
 }
 
 /// Transient overlays and shared layout state owned by the reader and drawn on top of the
@@ -238,6 +260,7 @@ pub struct ReadingOverlay<'a> {
     pub popover_thumb: Option<Arc<RenderImage>>,
     pub link_card: Option<InternalLinkCard<'a>>,
     pub lightbox: Option<ReadingLightbox>,
+    pub lightbox_scroll: &'a ScrollHandle,
     /// Filled while painting: window bounds of each reference-list row, keyed by reference
     /// number, so the reader can scroll to a reference.
     pub ref_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
@@ -4040,15 +4063,20 @@ impl ReadingPalette {
     }
 }
 
-fn figure_inline_display_size(image: &RenderImage, col_max_width: f32) -> (f32, f32) {
+fn figure_inline_display_size(
+    image: &RenderImage,
+    col_max_width: f32,
+    font_size: f32,
+) -> (f32, f32) {
     let sz = image.size(0);
     let img_w = (sz.width.0.max(1) as f32).max(1.0);
     let img_h = (sz.height.0.max(1) as f32).max(1.0);
     let aspect = img_w / img_h;
-    let max_w = (col_max_width - 24.0).clamp(320.0, 960.0);
+    let zoom_scale = (font_size / 16.0).clamp(0.75, 2.0);
+    let max_w = ((col_max_width - 24.0) * zoom_scale).clamp(320.0, 1400.0);
     // Figures are rasterized at 2x scale; display crisply up to column width while preserving aspect ratio.
-    let target_w = (img_w * 0.75).clamp(240.0, max_w);
-    let max_h = 560.0f32;
+    let target_w = (img_w * 0.75 * zoom_scale).clamp(240.0 * zoom_scale.min(1.0), max_w);
+    let max_h = 560.0f32 * zoom_scale;
     let mut w = target_w;
     let mut h = w / aspect;
     if h > max_h {
@@ -4517,7 +4545,7 @@ fn estimate_item_height(
         CachedReadingItem::Figure { caption, image, .. } => {
             let mut h = 12.0; // my(6.)
             if let Some(img) = image {
-                let (_, disp_h) = figure_inline_display_size(img, col_max_width);
+                let (_, disp_h) = figure_inline_display_size(img, col_max_width, font_size);
                 h += disp_h + 26.0 + 10.0 + 22.0;
             } else {
                 h += 30.0 + 22.0;
@@ -4543,7 +4571,7 @@ fn estimate_item_height(
                 h += 3.0 + estimate_wrapped_lines(cap, effective_text_w, cap_sz) * cap_lh;
             }
             if headers.len() >= 2 && !rows.is_empty() {
-                let cell_sz = (font_size - 3.0).max(12.0);
+                let cell_sz = (font_size - 3.0).max(10.0);
                 let cell_lh = (cell_sz * 1.42).round();
                 let col_w = ((effective_text_w
                     - 24.0
@@ -4563,7 +4591,7 @@ fn estimate_item_height(
                     h += 15.0 + row_lines * cell_lh;
                 }
             } else if let Some(img) = fallback_image {
-                let (_, disp_h) = figure_inline_display_size(img, col_max_width);
+                let (_, disp_h) = figure_inline_display_size(img, col_max_width, font_size);
                 h += disp_h + 26.0;
             }
             h
@@ -6280,6 +6308,7 @@ pub(crate) fn render_reading_view_cached(
         popover_thumb,
         link_card,
         lightbox,
+        lightbox_scroll,
         ref_bounds: _,
         selection: _,
         text_blocks: _,
@@ -6340,21 +6369,31 @@ pub(crate) fn render_reading_view_cached(
         ));
     }
 
-    // Enlarged figure: stays inside Reading View; "Show in PDF" is an explicit, labelled control.
+    // Enlarged figure or table: stays inside Reading View with full zoom controls (buttons,
+    // Ctrl/Cmd+wheel, trackpad pinch, and keyboard shortcuts).
     if let Some(lb) = lightbox {
         let scrim_cb = Rc::clone(&dispatch);
         let close_cb = Rc::clone(&dispatch);
         let pdf_cb = Rc::clone(&dispatch);
+        let zoom_out_cb = Rc::clone(&dispatch);
+        let zoom_reset_cb = Rc::clone(&dispatch);
+        let zoom_in_cb = Rc::clone(&dispatch);
         let page_index = lb.page_index;
-        let has_image = lb.image.is_some();
+        let has_visual = lb.image.is_some() || lb.table.is_some();
+        let zoom_readout = match lb.zoom {
+            None => "Fit".to_owned(),
+            Some(z) => format!("{}%", (z * 100.0).round() as i32),
+        };
         let mut panel = div()
             .id("reading-lightbox-panel")
+            .debug_selector(|| "reading-lightbox-panel".into())
+            .relative()
             .flex()
             .flex_col()
             .w_full()
             .max_w(px(1160.))
-            .when(has_image, |d| d.h_full().max_h(px(860.)))
-            .when(!has_image, |d| d.max_h_full())
+            .when(has_visual, |d| d.h_full().max_h(px(860.)))
+            .when(!has_visual, |d| d.max_h_full())
             .gap(px(12.))
             .p(px(16.))
             .rounded(px(10.))
@@ -6363,6 +6402,7 @@ pub(crate) fn render_reading_view_cached(
             .bg(paper_bg)
             .shadow(theme.raised_shadow())
             .on_click(|_, _, cx| cx.stop_propagation())
+            .child(lightbox_zoom_layer(Rc::clone(&dispatch)))
             .child(
                 div()
                     .flex()
@@ -6382,7 +6422,89 @@ pub(crate) fn render_reading_view_cached(
                         div()
                             .flex()
                             .flex_row()
+                            .items_center()
                             .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .px(px(4.))
+                                    .py(px(2.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rule_color)
+                                    .bg(figure_frame_bg)
+                                    .child(
+                                        div()
+                                            .id("reading-lightbox-zoom-out")
+                                            .debug_selector(|| "reading-lightbox-zoom-out".into())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(24.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .on_click(move |_, window, cx| {
+                                                zoom_out_cb(
+                                                    ReadingViewAction::ZoomLightbox(1.0 / 1.2),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .child(icon("zoom-out", 14., ink)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("reading-lightbox-zoom-readout")
+                                            .debug_selector(|| {
+                                                "reading-lightbox-zoom-readout".into()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .h(px(24.))
+                                            .min_w(px(44.))
+                                            .px(px(6.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .on_click(move |_, window, cx| {
+                                                zoom_reset_cb(
+                                                    ReadingViewAction::ResetLightboxZoom,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .text_size(px(11.5 * theme.scale))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ink)
+                                            .whitespace_nowrap()
+                                            .child(zoom_readout),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("reading-lightbox-zoom-in")
+                                            .debug_selector(|| "reading-lightbox-zoom-in".into())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(24.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .on_click(move |_, window, cx| {
+                                                zoom_in_cb(
+                                                    ReadingViewAction::ZoomLightbox(1.2),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .child(icon("zoom-in", 14., ink)),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .id("reading-lightbox-pdf")
@@ -6405,6 +6527,7 @@ pub(crate) fn render_reading_view_cached(
                             .child(
                                 div()
                                     .id("reading-lightbox-close")
+                                    .debug_selector(|| "reading-lightbox-close".into())
                                     .px(px(8.))
                                     .py(px(3.))
                                     .rounded(px(5.))
@@ -6420,25 +6543,94 @@ pub(crate) fn render_reading_view_cached(
                     ),
             );
         if let Some(image) = lb.image.as_ref() {
+            if let Some(scale) = lb.zoom {
+                let sz = image.size(0);
+                let raw_w = (sz.width.0.max(1) as f32).max(1.0);
+                let raw_h = (sz.height.0.max(1) as f32).max(1.0);
+                let nat_w = (raw_w / 2.0).max(240.0);
+                let nat_h = (nat_w * (raw_h / raw_w)).max(120.0);
+                let disp_w = (nat_w * scale).round().max(64.0);
+                let disp_h = (nat_h * scale).round().max(64.0);
+                panel = panel.child(
+                    div()
+                        .id("reading-lightbox-viewport")
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_x_scroll()
+                        .overflow_y_scroll()
+                        .track_scroll(lightbox_scroll)
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rule_color)
+                        .bg(figure_frame_bg)
+                        .p(px(12.))
+                        .child(img(image.clone()).w(px(disp_w)).h(px(disp_h)).flex_none()),
+                );
+            } else {
+                panel = panel.child(
+                    div()
+                        .id("reading-lightbox-viewport")
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rule_color)
+                        .bg(figure_frame_bg)
+                        .p(px(12.))
+                        .child(
+                            img(image.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                );
+            }
+        } else if let Some(tbl) = lb.table.as_ref() {
+            let scale = lb.zoom.unwrap_or(1.0);
+            let base_cell_sz = (font_size - 2.5).max(12.0);
+            let min_col_w = lb.zoom.map(|z| {
+                let base_col_w = (760.0 / tbl.headers.len().max(1) as f32).clamp(90.0, 240.0);
+                (base_col_w * z).clamp(56.0, 960.0)
+            });
+            let table_el = render_booktabs_table(
+                &tbl.headers,
+                &tbl.rows,
+                &body_font,
+                base_cell_sz,
+                scale,
+                min_col_w,
+                ink,
+                muted_ink,
+                rule_color,
+                strong_rule_color,
+                table_header_bg,
+                table_alt_bg,
+            );
             panel = panel.child(
                 div()
+                    .id("reading-lightbox-viewport")
                     .flex()
                     .flex_1()
+                    .flex_col()
                     .min_w_0()
                     .min_h_0()
                     .w_full()
-                    .items_center()
-                    .justify_center()
+                    .overflow_x_scroll()
+                    .overflow_y_scroll()
+                    .track_scroll(lightbox_scroll)
                     .rounded(px(8.))
                     .border_1()
                     .border_color(rule_color)
                     .bg(figure_frame_bg)
                     .p(px(12.))
-                    .child(
-                        img(image.clone())
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    ),
+                    .child(table_el),
             );
         }
         if !lb.caption.trim().is_empty() {
@@ -6679,7 +6871,7 @@ fn render_inline_figure_block(
     if let Some(render_img) = image {
         let zoom_cb = Rc::clone(dispatch);
         let zoom_label = label.to_owned();
-        let (disp_w, disp_h) = figure_inline_display_size(render_img, col_max_width);
+        let (disp_w, disp_h) = figure_inline_display_size(render_img, col_max_width, font_size);
         block = block.child(
             div()
                 .id(SharedString::from(format!("reading-fig-zoom-{item_idx}")))
@@ -6753,26 +6945,78 @@ fn render_inline_figure_block(
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("reading-fig-jump-{item_idx}")))
                         .flex()
                         .flex_none()
                         .flex_row()
                         .items_center()
                         .gap(px(4.))
-                        .px(px(7.))
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(move |_, window, cx| {
-                            jump_cb(ReadingViewAction::JumpToPdfPage(page_index), window, cx);
+                        .when(image.is_some(), |d| {
+                            let enlarge_cb = Rc::clone(dispatch);
+                            let enlarge_label = label.to_owned();
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "reading-fig-enlarge-{item_idx}"
+                                    )))
+                                    .debug_selector(move || {
+                                        format!("reading-fig-enlarge-{item_idx}")
+                                    })
+                                    .flex()
+                                    .flex_none()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(move |_, window, cx| {
+                                        enlarge_cb(
+                                            ReadingViewAction::OpenFigure {
+                                                label: enlarge_label.clone(),
+                                                page_index,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .text_size(px(11. * theme.scale))
+                                    .line_height(px((11. * theme.scale * 1.4).round()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cite_color)
+                                    .whitespace_nowrap()
+                                    .child(icon("zoom-in", 12., cite_color))
+                                    .child("Enlarge"),
+                            )
                         })
-                        .text_size(px(11. * theme.scale))
-                        .line_height(px((11. * theme.scale * 1.4).round()))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(cite_color)
-                        .whitespace_nowrap()
-                        .child(format!("Open in PDF p.{}", page_index + 1)),
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("reading-fig-jump-{item_idx}")))
+                                .flex()
+                                .flex_none()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(move |_, window, cx| {
+                                    jump_cb(
+                                        ReadingViewAction::JumpToPdfPage(page_index),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .text_size(px(11. * theme.scale))
+                                .line_height(px((11. * theme.scale * 1.4).round()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cite_color)
+                                .whitespace_nowrap()
+                                .child(format!("Open in PDF p.{}", page_index + 1)),
+                        ),
                 ),
         );
 
@@ -6802,6 +7046,155 @@ fn render_inline_figure_block(
     block.child(meta)
 }
 
+/// Capture-phase wheel & trackpad pinch layer placed inside `reading-lightbox-panel` so
+/// Ctrl/Cmd + wheel and pinch gestures zoom the enlarged figure or table without scrolling it away.
+fn lightbox_zoom_layer(
+    dispatch: Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
+) -> impl gpui::IntoElement {
+    gpui::canvas(
+        |bounds, window, _cx| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+        move |_bounds, hitbox, window, _cx| {
+            let wheel_dispatch = Rc::clone(&dispatch);
+            let wheel_hitbox = hitbox.clone();
+            window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
+                if phase != gpui::DispatchPhase::Capture
+                    || !wheel_hitbox.should_handle_scroll(window)
+                    || !(ev.modifiers.control || ev.modifiers.platform)
+                {
+                    return;
+                }
+                cx.stop_propagation();
+                let factor = match &ev.delta {
+                    gpui::ScrollDelta::Lines(d) => crate::controls::wheel_zoom_factor(d.y, true),
+                    gpui::ScrollDelta::Pixels(d) => {
+                        crate::controls::wheel_zoom_factor(f32::from(d.y), false)
+                    }
+                };
+                if let Some(factor) = factor {
+                    wheel_dispatch(ReadingViewAction::ZoomLightbox(factor), window, cx);
+                }
+            });
+            let pinch_dispatch = Rc::clone(&dispatch);
+            window.on_mouse_event(move |ev: &gpui::PinchEvent, phase, window, cx| {
+                if phase != gpui::DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                cx.stop_propagation();
+                if ev.phase != gpui::TouchPhase::Moved {
+                    return;
+                }
+                if let Some(factor) = crate::controls::pinch_zoom_factor(ev.delta) {
+                    pinch_dispatch(ReadingViewAction::ZoomLightbox(factor), window, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shares booktabs rendering between inline tables and the zoomable lightbox"
+)]
+fn render_booktabs_table(
+    headers: &[(String, bool)],
+    rows: &[Vec<(String, bool)>],
+    body_font: &SharedString,
+    base_cell_size: f32,
+    scale: f32,
+    min_col_w: Option<f32>,
+    ink: Hsla,
+    muted_ink: Hsla,
+    rule_color: Hsla,
+    strong_rule_color: Hsla,
+    table_header_bg: Hsla,
+    table_alt_bg: Hsla,
+) -> Div {
+    let cell_size = (base_cell_size * scale).clamp(9.0, 40.0);
+    let cell_lh = (cell_size * 1.42).round();
+    let pad_x = (12.0 * scale).clamp(6.0, 32.0);
+    let head_pad_y = (8.0 * scale).clamp(4.0, 24.0);
+    let row_pad_y = (7.0 * scale).clamp(4.0, 22.0);
+    let col_gap = (12.0 * scale).clamp(6.0, 32.0);
+
+    let mut table = div().flex().flex_col().w_full();
+    if let Some(col_w) = min_col_w {
+        let cols = headers.len().max(1) as f32;
+        let total_w =
+            col_w * cols + pad_x * 2.0 + col_gap * (headers.len().saturating_sub(1) as f32);
+        table = table.min_w(px(total_w));
+    }
+    table = table.child(div().w_full().h(px(1.5)).bg(strong_rule_color));
+
+    // Column header row
+    let mut head_row = div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .items_start()
+        .bg(table_header_bg)
+        .border_b_1()
+        .border_color(rule_color)
+        .px(px(pad_x))
+        .py(px(head_pad_y))
+        .gap(px(col_gap));
+    for (display_h, h_rtl) in headers {
+        let mut cell = div()
+            .flex_1()
+            .when(*h_rtl, |d| d.text_right())
+            .text_size(px(cell_size))
+            .line_height(px(cell_lh))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ink)
+            .child(display_h.clone());
+        cell = match min_col_w {
+            Some(w) => cell.min_w(px(w)),
+            None => cell.min_w_0(),
+        };
+        head_row = head_row.child(cell);
+    }
+    table = table.child(head_row);
+
+    // Data rows with alternating subtle row tint
+    for (r_idx, row_cells) in rows.iter().enumerate() {
+        let mut tr = div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .items_start()
+            .px(px(pad_x))
+            .py(px(row_pad_y))
+            .gap(px(col_gap))
+            .when(r_idx % 2 == 1, |d| d.bg(table_alt_bg))
+            .when(r_idx + 1 < rows.len(), |d| {
+                d.border_b_1().border_color(with_alpha(rule_color, 0.7))
+            });
+        for c_idx in 0..headers.len() {
+            let (display_cell, cell_rtl) = row_cells
+                .get(c_idx)
+                .map(|(s, r)| (s.clone(), *r))
+                .unwrap_or_else(|| (String::new(), false));
+            let mut cell = div()
+                .flex_1()
+                .when(cell_rtl, |d| d.text_right())
+                .font_family(body_font.clone())
+                .text_size(px(cell_size))
+                .line_height(px(cell_lh))
+                .text_color(if c_idx == 0 { ink } else { muted_ink })
+                .child(display_cell);
+            cell = match min_col_w {
+                Some(w) => cell.min_w(px(w)),
+                None => cell.min_w_0(),
+            };
+            tr = tr.child(cell);
+        }
+        table = table.child(tr);
+    }
+
+    table.child(div().w_full().h(px(1.5)).bg(strong_rule_color))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_inline_table_block(
     item_idx: usize,
@@ -6827,10 +7220,11 @@ fn render_inline_table_block(
     dispatch: &Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
 ) -> Div {
     let jump_cb = Rc::clone(dispatch);
-    let cell_size = (font_size - 3.0).max(12.0);
-    let cell_lh = (cell_size * 1.42).round();
+    let cell_size = (font_size - 3.0).max(10.0);
     let caption_size = (font_size - 2.0).max(12.5);
     let display_label = label.unwrap_or("Table");
+    let has_structured_grid = headers.len() >= 2 && !rows.is_empty();
+    let can_enlarge = has_structured_grid || fallback_image.is_some();
 
     let mut wrap = div()
         .flex()
@@ -6839,7 +7233,7 @@ fn render_inline_table_block(
         .my(px(8.))
         .gap(px(8.));
 
-    // Header bar with bold Table label, optional caption, and subtle PDF page link.
+    // Header bar with bold Table label, optional caption, Enlarge control, and subtle PDF page link.
     let mut header_meta = div()
         .flex()
         .flex_col()
@@ -6870,23 +7264,102 @@ fn render_inline_table_block(
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("reading-tbl-jump-{item_idx}")))
                         .flex()
                         .flex_none()
-                        .px(px(7.))
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(move |_, window, cx| {
-                            jump_cb(ReadingViewAction::JumpToPdfPage(page_index), window, cx);
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .when(can_enlarge, |d| {
+                            let enlarge_cb = Rc::clone(dispatch);
+                            let enlarge_label = display_label.to_owned();
+                            let enlarge_caption = display_caption
+                                .map(|(cap, _)| cap.clone())
+                                .unwrap_or_default();
+                            let enlarge_headers = if has_structured_grid {
+                                headers.to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            let enlarge_rows = if has_structured_grid {
+                                rows.to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "reading-tbl-enlarge-{item_idx}"
+                                    )))
+                                    .debug_selector(move || {
+                                        format!("reading-tbl-enlarge-{item_idx}")
+                                    })
+                                    .flex()
+                                    .flex_none()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(move |_, window, cx| {
+                                        if has_structured_grid {
+                                            enlarge_cb(
+                                                ReadingViewAction::OpenTable {
+                                                    label: enlarge_label.clone(),
+                                                    caption: enlarge_caption.clone(),
+                                                    page_index,
+                                                    headers: enlarge_headers.clone(),
+                                                    rows: enlarge_rows.clone(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            enlarge_cb(
+                                                ReadingViewAction::OpenFigure {
+                                                    label: enlarge_label.clone(),
+                                                    page_index,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })
+                                    .text_size(px(11. * theme.scale))
+                                    .line_height(px((11. * theme.scale * 1.4).round()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(accent)
+                                    .whitespace_nowrap()
+                                    .child(icon("zoom-in", 12., accent))
+                                    .child("Enlarge"),
+                            )
                         })
-                        .text_size(px(11. * theme.scale))
-                        .line_height(px((11. * theme.scale * 1.4).round()))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(accent)
-                        .whitespace_nowrap()
-                        .child(format!("Open in PDF p.{}", page_index + 1)),
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("reading-tbl-jump-{item_idx}")))
+                                .flex()
+                                .flex_none()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(move |_, window, cx| {
+                                    jump_cb(
+                                        ReadingViewAction::JumpToPdfPage(page_index),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .text_size(px(11. * theme.scale))
+                                .line_height(px((11. * theme.scale * 1.4).round()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(accent)
+                                .whitespace_nowrap()
+                                .child(format!("Open in PDF p.{}", page_index + 1)),
+                        ),
                 ),
         );
 
@@ -6904,80 +7377,25 @@ fn render_inline_table_block(
     }
     wrap = wrap.child(header_meta);
 
-    let has_structured_grid = headers.len() >= 2 && !rows.is_empty();
     if has_structured_grid {
         // Publication-grade booktabs horizontal-rule table.
-        let mut table = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .child(div().w_full().h(px(1.5)).bg(strong_rule_color));
-
-        // Column header row
-        let mut head_row = div()
-            .flex()
-            .flex_row()
-            .w_full()
-            .items_start()
-            .bg(table_header_bg)
-            .border_b_1()
-            .border_color(rule_color)
-            .px(px(12.))
-            .py(px(8.))
-            .gap(px(12.));
-        for (display_h, h_rtl) in headers {
-            head_row = head_row.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .when(*h_rtl, |d| d.text_right())
-                    .text_size(px(cell_size))
-                    .line_height(px(cell_lh))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ink)
-                    .child(display_h.clone()),
-            );
-        }
-        table = table.child(head_row);
-
-        // Data rows with alternating subtle row tint
-        for (r_idx, row_cells) in rows.iter().enumerate() {
-            let mut tr = div()
-                .flex()
-                .flex_row()
-                .w_full()
-                .items_start()
-                .px(px(12.))
-                .py(px(7.))
-                .gap(px(12.))
-                .when(r_idx % 2 == 1, |d| d.bg(table_alt_bg))
-                .when(r_idx + 1 < rows.len(), |d| {
-                    d.border_b_1().border_color(with_alpha(rule_color, 0.7))
-                });
-            for c_idx in 0..headers.len() {
-                let (display_cell, cell_rtl) = row_cells
-                    .get(c_idx)
-                    .map(|(s, r)| (s.clone(), *r))
-                    .unwrap_or_else(|| (String::new(), false));
-                tr = tr.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .when(cell_rtl, |d| d.text_right())
-                        .font_family(body_font.clone())
-                        .text_size(px(cell_size))
-                        .line_height(px(cell_lh))
-                        .text_color(if c_idx == 0 { ink } else { muted_ink })
-                        .child(display_cell),
-                );
-            }
-            table = table.child(tr);
-        }
-
-        table = table.child(div().w_full().h(px(1.5)).bg(strong_rule_color));
+        let table = render_booktabs_table(
+            headers,
+            rows,
+            body_font,
+            cell_size,
+            1.0,
+            None,
+            ink,
+            muted_ink,
+            rule_color,
+            strong_rule_color,
+            table_header_bg,
+            table_alt_bg,
+        );
         wrap = wrap.child(table);
     } else if let Some(render_img) = fallback_image {
-        let (disp_w, disp_h) = figure_inline_display_size(render_img, col_max_width);
+        let (disp_w, disp_h) = figure_inline_display_size(render_img, col_max_width, font_size);
         let zoom_cb = Rc::clone(dispatch);
         let zoom_label = display_label.to_owned();
         wrap = wrap.child(
