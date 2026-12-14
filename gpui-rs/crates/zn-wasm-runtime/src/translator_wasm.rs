@@ -285,11 +285,13 @@ fn compile_translator_aot_bytes(engine: &Engine, gz_bytes: &[u8], out_cwasm: &Pa
 /// never a `cargo test` / `nextest` harness binary where `--compile-translator-aot` would be
 /// rejected by `libtest`.
 fn current_exe_supports_aot_subcommand(exe: &Path) -> bool {
-    let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else {
+    let Some(raw) = exe.to_str() else {
         return false;
     };
-    let lower = stem.to_ascii_lowercase();
-    matches!(lower.as_str(), "zinc-gpui" | "zinc")
+    let file_name = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(stem, "zinc-gpui" | "zinc")
 }
 
 fn try_subprocess_aot_compile(cwasm_path: &Path) -> bool {

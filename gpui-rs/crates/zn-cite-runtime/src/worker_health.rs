@@ -79,7 +79,7 @@ impl EngineFailure {
         )
     }
 
-    #[cfg_attr(not(any(feature = "v8", test)), allow(dead_code))]
+    #[cfg_attr(not(feature = "v8"), allow(dead_code))]
     pub fn timed_out(limit: Duration) -> anyhow::Error {
         Self::new(
             FailureKind::TimedOut,

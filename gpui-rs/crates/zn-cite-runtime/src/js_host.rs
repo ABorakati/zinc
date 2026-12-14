@@ -210,6 +210,7 @@ impl CiteprocHost {
 /// `citeproc_js_path` (with V8, the startup snapshot `*.v8snap`; Brimstone loads source directly).
 /// Returns one summary line per file.
 pub fn precompile_citeproc_files(citeproc_js_path: &Path) -> Result<String> {
+    #[cfg_attr(not(feature = "v8"), allow(unused_mut))]
     let mut summary = String::new();
     #[cfg(feature = "v8")]
     {

@@ -167,7 +167,7 @@ version = "1.30.2"
 package = "http-client-gpui-unofficial"
 
 [dependencies.icu_segmenter]
-version = "2.3.0"
+version = "2.2.0"
 features = ["compiled_data"]
 default-features = false
 

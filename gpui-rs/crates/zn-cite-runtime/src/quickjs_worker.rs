@@ -12,14 +12,14 @@ use anyhow::{Context as _, Result, anyhow};
 use brimstone_core::common::error::FormatOptions;
 use brimstone_core::common::options::OptionsBuilder;
 use brimstone_core::common::wtf_8::Wtf8String;
-use brimstone_core::parser::{ParseContext, analyze::analyze, parse_script, source::Source};
+use brimstone_core::parser::source::Source;
 use brimstone_core::runtime::abstract_operations::call;
-use brimstone_core::runtime::bytecode::generator::{BytecodeProgramGenerator, EmitError};
+use brimstone_core::runtime::bytecode::generator::EmitError;
 use brimstone_core::runtime::error::{BsError, type_error};
 use brimstone_core::runtime::eval_result::EvalError;
 use brimstone_core::runtime::gc::{GcType, HandleScopeGuard, Heap as GcHeap};
 use brimstone_core::runtime::{
-    BsResult, Context, ContextBuilder, EvalResult, Handle, PropertyKey, Value, get, to_string,
+    Context, ContextBuilder, EvalResult, Handle, PropertyKey, Value, get, to_string,
 };
 
 use crate::citeproc_js::{
@@ -116,33 +116,32 @@ pub(crate) fn eval_script(mut cx: Context, name: &str, code: &str) -> Result<()>
         .map_err(|e| format_bs_error(cx, e))
 }
 
-/// Evaluate a global JavaScript script and project its completion value before releasing handles.
+/// Evaluate a global JavaScript expression/script via indirect `globalThis.eval` (so Brimstone
+/// returns its ECMAScript completion value) and project it before releasing handles.
 pub(crate) fn eval_script_map<T>(
     mut cx: Context,
-    name: &str,
+    _name: &str,
     code: &str,
     map: impl FnOnce(Context, Handle<Value>) -> Result<T>,
 ) -> Result<T> {
     let _scope = HandleScopeGuard::new(cx);
-    let result: BsResult<Handle<Value>> = (|| {
-        let source = Rc::new(Source::new_for_string(name, Wtf8String::from_str(code))?);
-        let pcx = ParseContext::new(source);
-        let parse_result = parse_script(&pcx, cx.options.clone())?;
-        let analyzed_result = analyze(parse_result)?;
-        let bytecode_script = BytecodeProgramGenerator::generate_from_parse_script_result(
-            cx,
-            &analyzed_result,
-            cx.initial_realm(),
-        )?;
-        let value = cx.with_initial_realm_stack_frame(cx.initial_realm_ptr(), |mut cx| {
-            cx.vm().execute_script(bytecode_script)
-        })?;
-        cx.run_all_tasks()?;
-        Ok(value)
-    })();
+    let result: EvalResult<Handle<Value>> =
+        cx.with_initial_realm_stack_frame(cx.initial_realm_ptr(), |mut cx| {
+            let global = cx.initial_realm().global_object().as_object();
+            let eval_str = cx.alloc_string("eval")?;
+            let eval_key = PropertyKey::string_handle(cx, eval_str)?;
+            let eval_fn = get(cx, global, eval_key)?;
+            let code_arg = cx.alloc_string(code)?.as_value();
+            call(cx, eval_fn, global.as_value(), &[code_arg])
+        });
     match result {
-        Ok(value) => map(cx, value),
-        Err(err) => Err(format_bs_error(cx, err)),
+        Ok(value) => {
+            if let Err(err) = cx.run_all_tasks() {
+                return Err(format_eval_error(cx, err));
+            }
+            map(cx, value)
+        }
+        Err(err) => Err(format_eval_error(cx, err)),
     }
 }
 
