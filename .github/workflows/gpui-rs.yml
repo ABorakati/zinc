@@ -227,15 +227,56 @@ jobs:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
         run: ${ZN_CARGO:-cargo} test --manifest-path gpui-rs/Cargo.toml --workspace --locked --doc --no-fail-fast --target-dir "${ZN_TARGET_DIR:-gpui-rs/target}"
 
-      # Workspace feature unification turns on zn-gpui-app's default `v8` and `velopack` features;
-      # explicitly verify the default-off QuickJS-only and signed-feed code paths compile and pass tests.
-      - name: Check --no-default-features builds (zn-cite-runtime, zn-services, zn-ui-settings)
-        if: matrix.os == 'ubuntu-24.04'
+  # Workspace feature unification turns on zn-gpui-app's default `v8` and `velopack` features;
+  # run the default-off Brimstone-only and signed-feed checks in parallel with `test` instead of
+  # adding ~7.5 minutes serially onto test (ubuntu-24.04).
+  no-default-features:
+    name: test --no-default-features (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux GTK, WebKitGTK, XKB, Vulkan, and mold linker
         shell: bash
         run: |
-          cargo check --manifest-path gpui-rs/Cargo.toml --locked --no-default-features \
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            mold \
+            pkg-config \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb-xkb-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libssl-dev
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+
+      - *cache-cargo-registry
+      - *install-forge
+
+      - name: Fetch optional citeproc_commonjs.js (for Brimstone citeproc-js tests)
+        shell: bash
+        run: |
+          mkdir -p gpui-rs/target/citeproc
+          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C gpui-rs/target/citeproc --strip-components=1 package/citeproc_commonjs.js
+          echo "ZN_CITEPROC_JS=$GITHUB_WORKSPACE/gpui-rs/target/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
+
+      - name: Check & test --no-default-features (zn-cite-runtime, zn-services, zn-ui-settings)
+        shell: bash
+        env:
+          ZN_CITE_JS_TIMEOUT_SECS: "120"
+        run: |
+          forge check --manifest-path gpui-rs/Cargo.toml --locked --no-default-features \
             -p zn-cite-runtime -p zn-services -p zn-ui-settings --tests --target-dir gpui-rs/target
-          ${ZN_CARGO:-cargo} test --manifest-path gpui-rs/Cargo.toml --locked --no-default-features \
+          forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --locked --no-default-features \
             -p zn-cite-runtime --lib --target-dir gpui-rs/target
 
   wasm32:
@@ -498,7 +539,7 @@ jobs:
   # Attaches the packaged Windows/macOS/Linux installers & archives to the release. It does not check anything out and runs
   # nothing from the repository: it downloads the artifacts, signs provenance attestations, and uploads them.
   release:
-    needs: [test, wasm32, package, package-macos]
+    needs: [test, no-default-features, wasm32, package, package-macos]
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
