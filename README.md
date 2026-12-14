@@ -2,9 +2,21 @@
 
 <h1 align="center">Zinc</h1>
 
+<p align="center">
+  <a href="https://aborakati.github.io/zinc/"><strong>Website</strong></a> ·
+  <a href="https://aborakati.github.io/zinc/app-demo/">Try in Browser</a> ·
+  <a href="https://aborakati.github.io/zinc/download/">Download</a> ·
+  <a href="https://aborakati.github.io/zinc/features/">Features</a> ·
+  <a href="https://aborakati.github.io/zinc/compare/">Compare</a> ·
+  <a href="https://aborakati.github.io/zinc/user-guide/install/">Docs</a> ·
+  <a href="https://github.com/ABorakati/citeproc-rs">citeproc-rs</a>
+</p>
+
 **Zinc is a fast, modern, Zotero-compatible reference manager for Windows, Linux, macOS and the browser. It reads and writes your Zotero library.** Built as a pure-Rust application on Zed's GPUI, it opens in ~0.6 seconds, searches a 12,400-item library in milliseconds, uses a third of Zotero's working memory, and keeps saving references and inserting Word citations when the app is closed. It reads and syncs your Zotero data, runs Zotero's own translators, hosts sandboxed WebAssembly plugins, and includes a built-in MCP server for AI agents.
 
 [![CI](https://github.com/ABorakati/zinc/actions/workflows/ci.yml/badge.svg)](https://github.com/ABorakati/zinc/actions/workflows/ci.yml)
+[![Website](https://img.shields.io/badge/website-aborakati.github.io%2Fzinc-084CCF)](https://aborakati.github.io/zinc/)
+[![citeproc-rs](https://img.shields.io/badge/citations-citeproc--rs-B7410E?logo=rust&logoColor=white)](https://github.com/ABorakati/citeproc-rs)
 <!-- The badges below are static. -->
 ![Platforms: Windows, Linux, macOS](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-0078D4)
 ![Zotero-compatible](https://img.shields.io/badge/Zotero-compatible-CC2936?logo=zotero&logoColor=white)
@@ -38,7 +50,7 @@ Zinc opens the same kind of library as Zotero and speaks the same connector prot
 | Library ready | 16.3 s | 0.65 s |
 | Search a 12.4k-item library | 1.9 to 2.0 s | 2 to 106 ms |
 
-Start-up is nearly 3 times faster to a window and 25 times faster to a usable library, with tight run-to-run variance (0.61 to 0.70 s). Searches answer roughly 18 to 950 times faster against the same library: 2 ms for a specific term, 37 ms for FTS5 full-text search, and 106 ms for a broad common word matching over 3,400 items. In the pure-Rust PDF reader, 2× HiDPI page rasterization takes 15.9 ms and structured Reading View reflow takes 0.46 ms (down from 5 to 6 s with the old JS document worker).
+Start-up is nearly 3 times faster to a window and 25 times faster to a usable library, with tight run-to-run variance (0.61 to 0.70 s). Searches answer roughly 18 to 950 times faster against the same library: 2 ms for a specific term, 37 ms for FTS5 full-text search, and 106 ms for a broad common word matching over 3,400 items. Citations are formatted in pure Rust by [`citeproc-rs`](https://github.com/ABorakati/citeproc-rs) — **8× faster** than `citeproc-js` on a 200-citation APA refresh (**0.2 s** vs **1.6 s**), with warm single-citation edits in a 300-citation document taking **4.8 ms** (APA) and **1.8 ms** (Vancouver) (see [Citation speed and CSL compatibility](#citation-speed-and-csl-compatibility)). In the pure-Rust PDF reader, 2× HiDPI page rasterization takes 15.9 ms and structured Reading View reflow takes 0.46 ms (down from 5 to 6 s with the old JS document worker).
 
 ### Light
 
@@ -49,7 +61,7 @@ Start-up is nearly 3 times faster to a window and 25 times faster to a usable li
 ### Modern
 
 - A pure-Rust native interface drawn by [Zed's GPUI](https://www.gpui.rs) that compiles from the same codebase to desktop and browser WebAssembly: **Folio Split** cards (variable per-item heights, responsive 4-tier reflow, lazy PDF page-1 thumbnails and frameless website icons, always-visible controls, aligned tabular publication years) and a sortable **Classic** table. Light and dark themes, coloured and pinned collections, customisable cards and layouts, and grouping and multi-level sorting.
-- A pure-Rust PDF reader on `hayro 0.8` (no PDFium binary required) with annotations, a **reflowed Reading View** that lays out in under a millisecond with figures and tables as cards, clickable reference and citation cards, and **Read Aloud** across both PDF View and Reading View with free built-in System voices on macOS, Linux, Windows and Zinc Web.
+- A pure-Rust PDF reader on `hayro 0.10` (no PDFium binary required) with annotations, a **reflowed Reading View** that lays out in under a millisecond with figures and tables as cards, clickable reference and citation cards, and **Read Aloud** across both PDF View and Reading View with free built-in System voices on macOS, Linux, Windows and Zinc Web.
 - Direct **`.bib` file support** (`File > Open .bib File…` or `zinc-gpui refs.bib`) and **two-way linked `.bib` collections** backed by a loss-minimizing round-trip engine that preserves `@preamble`, `@string`, `%` comments, untouched entries byte-for-byte, and custom BibTeX fields.
 - Sandboxed WebAssembly plugins (`zinc:plugin@0.1.0`) powered by an embedded Wasmtime runtime, with **Install Plugin…** and two-step **Uninstall** built directly into Settings and the Plugin Manager.
 - Drag files onto the window or a collection to add them, paste identifiers straight into the list, and drag citations into Word, a browser or an email.
@@ -94,7 +106,7 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 
 - **The pure-Rust app** is `gpui-rs/`. It is a Cargo workspace built directly on [Zed's GPUI](https://www.gpui.rs) (`gpui` 1.30), with no Bun or Node runtime required at runtime. The same Rust UI codebase compiles to a native desktop executable (`zn-gpui-app` -> `zinc-gpui`) and to the browser WebAssembly edition (`zn-gpui-web` over `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`).
 - **The shared Rust core** is `core/native/`. Its crates (`zn-db`, `zn-search`, `zn-ops`, `zn-pdf`, `zn-pdf-annot`, `zn-cite`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-core`) are linked directly into `zinc-gpui` with zero-copy in-process calls, while `zn-services` serves the local HTTP API, MCP endpoint, Zotero Connector port, and background sync.
-- **PDF, citations, translators and plugins** all live in Rust: pure-Rust `hayro 0.8` rasterizes PDFs and extracts text/structure (no PDFium DLL); citations and bibliographies come by default from `citeproc-rs`, a pure-Rust rewrite of `citeproc-js` (the CSL engine Zotero itself uses) kept in a fork, [ABorakati/citeproc-rs](https://github.com/ABorakati/citeproc-rs), and chosen in Settings > Citations; Zotero's own `citeproc-js` and the pure-Rust `hayagriva` engine are the other two choices. On desktop `citeproc-js` runs on an embedded V8 (QuickJS-NG is the fallback), and in the browser edition it runs on the page's own JavaScript engine. The Zotero web translators run in an embedded QuickJS-NG runtime (`rquickjs`); and an embedded **Wasmtime** host (`zn-wasm-runtime`) runs sandboxed `zinc:plugin@0.1.0` WebAssembly components with Install/Uninstall in Settings.
+- **PDF, citations, translators and plugins** all live in Rust: pure-Rust `hayro 0.10` rasterizes PDFs and extracts text/structure (no PDFium DLL); citations and bibliographies come by default from [`citeproc-rs`](https://github.com/ABorakati/citeproc-rs), a pure-Rust rewrite of `citeproc-js` (the CSL engine Zotero itself uses) kept in [ABorakati/citeproc-rs](https://github.com/ABorakati/citeproc-rs), and chosen in Settings > Citations; Zotero's own `citeproc-js` and the pure-Rust `hayagriva` engine are the other two choices. On desktop `citeproc-js` runs on an embedded V8 (QuickJS-NG is the fallback), and in the browser edition it runs on the page's own JavaScript engine. The Zotero web translators run in an embedded QuickJS-NG runtime (`rquickjs`); and an embedded **Wasmtime** host (`zn-wasm-runtime`) runs sandboxed `zinc:plugin@0.1.0` WebAssembly components with Install/Uninstall in Settings.
 - **Legacy frontend**: `gpui-ui/` is the earlier Bun/SolidJS/GPUIX desktop frontend, kept in the repository alongside the TypeScript `core/` reference implementation and test suites.
 
 ## Features
@@ -133,7 +145,7 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 ### Getting references in and out
 
 - **Zotero's translators, built in**: add a paper from its web address, and import or export any format a Zotero translator handles. RIS, BibTeX, CSL JSON, EndNote XML, PubMed, Zotero RDF and MODS also have faster importers of their own.
-- **Citations in any style**: any CSL style file works, including your journal's own. The default engine, `citeproc-rs` (a Rust rewrite of `citeproc-js`, Zotero's formatter), is fast and matched Zotero's own result on all 84 citations and reference-list entries checked in Word, in six styles. Across all 2,867 official CSL styles, 97.8% of 5,728 test citations and reference lists come out exactly as Zotero's formatter makes them. The rest are known mistakes in Zotero's formatter that `citeproc-rs` does not copy. Choose `citeproc-js` in Settings > Citations for exactly what Zotero prints, mistakes included. Hayagriva is a faster, more basic preview.
+- **Citations in any style**: any CSL style file works, including your journal's own. The default engine, [`citeproc-rs`](https://github.com/ABorakati/citeproc-rs) (a pure-Rust rewrite of `citeproc-js`, Zotero's formatter), passes **814 / 845** cases in the official CSL test suite (vs **813 / 845** for npm `citeproc-js`) and matched Zotero's own result on all **84 / 84** citations and reference-list entries checked in Word across six styles. Across all 2,867 official CSL styles, **97.8%** of 5,728 test citations and reference lists match Zotero's formatter exactly, and every remaining difference is a documented bug in `citeproc-js` ([full differences list](https://github.com/ABorakati/citeproc-rs/blob/main/docs/citeproc-js-differences.md)). Choose `citeproc-js` in Settings > Citations for exact bug-for-bug Zotero parity, or `hayagriva` for a lighter preview. See [Citation speed and CSL compatibility](#citation-speed-and-csl-compatibility) for timings.
 
 ### Better BibTeX & Direct `.bib` files
 
@@ -221,7 +233,7 @@ Zinc's own benchmark tool, on the same library copy, plus the browser edition:
 | Memory: Zinc's own / total in use (median) | 194 MB private (190 to 196 MB) / 261 MB working set (259 to 264 MB) |
 | Show the first 200 items | 8.0 ms |
 | Group by year (62 buckets) | 70.0 ms |
-| Format a short reference list (warm) | citeproc-js 146 ms APA, 40 ms Vancouver; Hayagriva 5.5 ms APA. Timed when citeproc-js was the default; citeproc-rs was not timed here (its Word timings are under [The Word add-in](#the-word-add-in)) |
+| Format a short reference list (warm) | `citeproc-rs` 4.8 ms APA / 1.8 ms Vancouver (300-citation warm edit); `citeproc-js` 146 ms APA, 40 ms Vancouver; Hayagriva 5.5 ms APA (full table under [Citation speed and CSL compatibility](#citation-speed-and-csl-compatibility)) |
 | Open a 3-page PDF and read out its words | 4.0 ms |
 | Draw one PDF page for a high-resolution screen (1224×1584) | 15.9 ms |
 | Reflow a paper for the reading view | 0.46 ms (5 to 6 s in Zinc's earlier JavaScript build) |
@@ -232,6 +244,32 @@ Zinc's own benchmark tool, on the same library copy, plus the browser edition:
 Zinc now needs **194 MB** of memory of its own, a quarter of the 791 MB its earlier JavaScript build used. The browser edition is one 10.4 MB download (30.7 MB unpacked) with the fonts (Arabic and Hebrew included), icons, PDF reader, citation engine, database and the whole desktop interface inside.
 
 *How measured:* run `cargo run --release -p zn-bench -- --db <path-to-library-COPY.sqlite> --exe target/release/zinc-gpui.exe` inside `gpui-rs/`. `zn-bench` refuses to touch a live library database and runs all benchmarks against an isolated copy.
+
+### Citation speed and CSL compatibility
+
+Zinc formats citations and bibliographies by default with **[`ABorakati/citeproc-rs`](https://github.com/ABorakati/citeproc-rs)** — a pure-Rust CSL 1.0.2 and CSL-M processor with 63 bundled CSL locales, ICU4X Unicode collation/case mapping, HTML/Plain/RTF output, and zero-filesystem embedding across native desktop and `wasm32` browser builds. You can also switch to Zotero's `citeproc-js` or `hayagriva` at any time in **Settings > Citations**.
+
+#### Compatibility with `citeproc-js` and the CSL specification
+
+| Suite | `citeproc-rs` | Notes |
+| --- | --- | --- |
+| Official CSL test suite (`master` `6eefc5b`) | **814 / 845** passing | npm `citeproc-js` passes **813 / 845** |
+| Official CSL styles repo — all 2,867 styles (5,728 jobs) | **97.8%** exact match (**5,556 / 5,728** HTML `97.0%`, **5,551 / 5,728** RTF `96.9%` byte-identical) | Every remaining difference is a documented bug in `citeproc-js` ([`docs/citeproc-js-differences.md`](https://github.com/ABorakati/citeproc-rs/blob/main/docs/citeproc-js-differences.md)) |
+| Real Microsoft Word (in Zinc) | **84 / 84** (100%) exact match | Checked against Zotero's `citeproc-js` across APA, Vancouver, IEEE, Chicago notes, OSCOLA, and Nature |
+
+#### Citation formatting speed
+
+| Workload | `citeproc-rs` | `citeproc-js` | Notes |
+| --- | ---: | ---: | --- |
+| 300-citation APA warm single-citation edit | **4.8 ms** | — | Incremental Salsa session (down from ~23–32 ms before parallel/warm tuning) |
+| 300-citation Vancouver warm single-citation edit | **1.8 ms** | — | Incremental Salsa session (down from ~10–11 ms) |
+| 200-citation / 120-item APA open & refresh (formatter only) | **0.2 s** | 1.6 s | **8× faster** pure citation formatting |
+| Word end-to-end: APA open & refresh (200 citations) | **4.8 s** | 8.3 s | Includes Word COM field updates (most wall-clock time is Word itself) |
+| Word end-to-end: APA insert one citation at start | **2.7 s** | 7.4 s | |
+| Word end-to-end: Vancouver open & refresh (200 citations) | **4.7 s** | 6.2 s | |
+| Word end-to-end: Vancouver insert one citation at start | **9.0 s** | 12.8 s | Renumbers and rewrites all 200 Word fields |
+
+Full benchmarks, API examples, and parity documentation live in **[ABorakati/citeproc-rs](https://github.com/ABorakati/citeproc-rs)**.
 
 ## Feature comparison with Zotero 10
 
@@ -272,6 +310,8 @@ Zinc now needs **194 MB** of memory of its own, a quarter of the 791 MB its earl
 | MCP server for AI agents | ❌ | ✅ | In the core, and in the Word add-in. No MCP server was found in the Zotero 10 install. |
 
 ## Install
+
+Download installers for Windows, Linux, macOS and the browser extension from the **[Zinc Download page](https://aborakati.github.io/zinc/download/)** or [GitHub Releases](https://github.com/ABorakati/zinc/releases), or try Zinc straight away in the **[hosted browser demo](https://aborakati.github.io/zinc/app-demo/)** ([overview](https://aborakati.github.io/zinc/demo/)).
 
 ### Windows
 
