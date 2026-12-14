@@ -1,0 +1,125 @@
+package zinc:plugin@0.1.0;
+
+/// A document format that Zinc does not read itself (DjVu, for example), opened in Zinc's page reader
+/// through a plugin. Once such a plugin is installed and on, attachments in its format open in a reader tab
+/// like a PDF: pages, zoom, rotation, page colours, thumbnails, find, the outline, links, text selection,
+/// highlights, notes, image and ink annotations, Reading View and Read Aloud all work on them.
+///
+/// How the host uses it:
+/// - The manifest's `document_format` block says which files the plugin opens (file extensions, MIME types
+///   and the bytes a file starts with). The host decides from it alone, without calling the plugin.
+/// - For each document it opens, the host makes a new instance of the plugin's component on a background
+///   thread, calls `open` once with the whole file, and then asks for pages, words, the outline and links
+///   as the user reads. It drops the instance when the document closes, which frees all its memory. So a
+///   plugin keeps the one open document in its own global state; it never sees two documents in one instance.
+/// - Calls are data only and need no permission and no host import. The host gives a document instance far
+///   more memory and time than a normal plugin call (a scanned book can be hundreds of megabytes), but still
+///   stops one that runs away.
+///
+/// Coordinates:
+/// - A page size is in points (1/72 inch), as the page is shown, after any rotation the file itself sets. A
+///   scan of W x H pixels at D dpi is (W * 72 / D) x (H * 72 / D) points.
+/// - Boxes (words, links) and `y` positions are fractions of the page width and height, from 0 to 1, measured
+///   from the top-left corner of the page as shown.
+/// - Pages are numbered from 0.
+///
+/// Only the `plugin-format` world exports this interface. It is not part of the `plugin` world, because the
+/// host never calls it on the plugin's main instance (the one that runs `lifecycle`), only on a document's own
+/// instance.
+interface document-format {
+  use types.{error};
+
+  /// The size of one page in points, as shown.
+  record page-size {
+    width: f32,
+    height: f32,
+  }
+
+  /// What `open` learns about the file.
+  record document-info {
+    /// One entry per page, in reading order. Must not be empty.
+    pages: list<page-size>,
+    /// A title stored in the file, if it has one.
+    title: option<string>,
+  }
+
+  /// A rendered page: 8-bit RGBA pixels, row by row from the top, with no padding between rows
+  /// (`width * height * 4` bytes). Alpha is ignored; paper is drawn opaque.
+  record page-image {
+    width: u32,
+    height: u32,
+    rgba: list<u8>,
+  }
+
+  /// One word of a page's text layer (for a scan, its OCR layer), with its box.
+  record word {
+    text: string,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    /// The line the word is on, counted from 0 for each page. Words of one line share it; the host uses it to
+    /// select, copy and read text in order.
+    line: u32,
+  }
+
+  /// The text layer of one page: its words, in reading order.
+  record page-text {
+    page: u32,
+    words: list<word>,
+  }
+
+  /// One row of the outline (table of contents), in reading order.
+  record outline-entry {
+    title: string,
+    /// 0 is the top level.
+    level: u32,
+    page: u32,
+    /// Where on the page the entry points, if the file says.
+    y: option<f32>,
+  }
+
+  /// A place inside the document.
+  record page-target {
+    page: u32,
+    y: option<f32>,
+  }
+
+  /// Where a link goes.
+  variant link-target {
+    /// A web address or another external link. The host opens only http, https and mailto links, and asks first.
+    uri(string),
+    /// A page of this document.
+    page(page-target),
+  }
+
+  /// A link area on a page.
+  record link {
+    page: u32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    target: link-target,
+  }
+
+  /// Read the whole file. Called once, first. Return `invalid-argument` when the file is not one this plugin can
+  /// read (the host then says it cannot open it) and `unavailable` for a variant of the format the plugin does not
+  /// support. Time limit: 60 seconds.
+  open: func(bytes: list<u8>) -> result<document-info, error>;
+
+  /// Render `page` to exactly `width` x `height` pixels: the page as shown, scaled to fill that size. The host
+  /// asks for the size it draws at (zoom times screen density), up to 16 megapixels, so render straight at that
+  /// size rather than at the file's own resolution. Time limit: 20 seconds.
+  render-page: func(page: u32, width: u32, height: u32) -> result<page-image, error>;
+
+  /// The words of the given pages. Leave out pages past the end. A page with no text layer gives an empty list.
+  /// The host asks for a few pages at a time, and for all of them when the user searches. Time limit: 20 seconds.
+  page-words: func(pages: list<u32>) -> result<list<page-text>, error>;
+
+  /// The outline, or an empty list when the file has none (the host then lists the pages). Time limit: 20 seconds.
+  outline: func() -> result<list<outline-entry>, error>;
+
+  /// The links on the given pages, or an empty list. Time limit: 20 seconds.
+  page-links: func(pages: list<u32>) -> result<list<link>, error>;
+}

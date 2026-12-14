@@ -153,6 +153,13 @@ impl PluginHostRuntime {
         false
     }
 
+    /// Plugins do not run in the browser edition, so no plugin opens a file type there.
+    pub fn list_document_formats(&self) -> Vec<crate::document_format::DocumentFormatRegistration> {
+        Vec::new()
+    }
+
+    pub fn publish_document_formats(&mut self) {}
+
     pub fn zhw_binary_path() -> Option<PathBuf> {
         None
     }

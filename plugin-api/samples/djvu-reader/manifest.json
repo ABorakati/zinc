@@ -1,0 +1,20 @@
+{
+	"manifest_version": 1,
+	"id": "djvu-reader@zinc.example",
+	"name": "DjVu Reader",
+	"version": "0.1.0",
+	"description": "Opens DjVu files in Zinc's reader, like PDFs: zoom, find, outline, links, highlights and notes.",
+	"author": "Zinc samples",
+	"license": "Apache-2.0",
+	"zinc": { "api_version": "0.1" },
+	"main": { "wasm": "plugin.wasm", "world": "plugin-format", "language": "rust" },
+	"activation_events": ["onDocumentOpen"],
+	"permissions": { "capabilities": [] },
+	"document_format": {
+		"label": "DjVu",
+		"extensions": ["djvu", "djv"],
+		"mime_types": ["image/vnd.djvu", "image/x-djvu", "image/djvu", "image/x.djvu"],
+		"signatures": [{ "offset": 0, "hex": "41 54 26 54 46 4F 52 4D" }],
+		"max_file_mb": 1024
+	}
+}

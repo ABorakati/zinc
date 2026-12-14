@@ -574,13 +574,16 @@ fn readable_child_attachment(children: &[ChildSummary]) -> Option<&ChildSummary>
         let name = c.title.as_str();
         if ct.contains("pdf") || has_suffix_ignore_case(name, ".pdf") {
             Some(0)
-        } else if ct.contains("epub") || has_suffix_ignore_case(name, ".epub") {
+        } else if crate::attachment_kind::plugin_document_format(ct, Some(name)).is_some() {
+            // A file type an installed extension opens in the reader (DjVu, ...).
             Some(1)
+        } else if ct.contains("epub") || has_suffix_ignore_case(name, ".epub") {
+            Some(2)
         } else if ct.contains("html")
             || has_suffix_ignore_case(name, ".html")
             || has_suffix_ignore_case(name, ".htm")
         {
-            Some(2)
+            Some(3)
         } else {
             None
         }
@@ -815,6 +818,8 @@ impl AppState {
                 Arc::clone(&cite_runtime),
             ));
             let _ = ph.start_enabled_plugins();
+            // File types that plugins open in the reader (DjVu, ...), kept current from now on.
+            ph.publish_document_formats();
             let ph_arc = Arc::new(Mutex::new(ph));
             let mut svcs = ServicesManager::new();
             svcs.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&ph_arc))));
@@ -2528,6 +2533,8 @@ impl AppState {
                     Arc::clone(&cite_runtime),
                 ));
                 let _ = ph.start_enabled_plugins();
+                // File types that plugins open in the reader (DjVu, ...), kept current from now on.
+                ph.publish_document_formats();
                 let plugin_host = Arc::new(Mutex::new(ph));
                 let mut services = ServicesManager::new();
                 services

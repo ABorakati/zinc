@@ -1,0 +1,4 @@
+# WebAssembly SIMD: Wasmtime runs it, and djvu-rs uses it for wavelet and compositing loops.
+[target.wasm32-wasip2]
+rustflags = ["-C", "target-feature=+simd128"]
+

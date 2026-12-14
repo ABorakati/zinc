@@ -24,6 +24,7 @@ pub mod host_extend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host_ui;
 
+pub mod document_format;
 pub mod events;
 pub mod io_bridge;
 #[cfg(not(target_arch = "wasm32"))]

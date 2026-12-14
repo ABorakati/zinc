@@ -444,6 +444,7 @@ impl PluginHostRuntime {
             if stale_cwasm.is_file() {
                 let _ = fs::remove_file(&stale_cwasm);
             }
+            let _ = fs::remove_file(format_cwasm_path(&self.cache_dir, &id));
 
             if !same_dir {
                 let nanos = SystemTime::now()
@@ -658,6 +659,7 @@ impl PluginHostRuntime {
         if cwasm_file.is_file() {
             let _ = fs::remove_file(&cwasm_file);
         }
+        let _ = fs::remove_file(format_cwasm_path(&self.cache_dir, id));
 
         self.persist_enabled_state();
         self.persist_grants();

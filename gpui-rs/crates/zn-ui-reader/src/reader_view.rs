@@ -386,7 +386,7 @@ fn apply_pdf_load_error_state(
     *password_error = match err {
         PdfLoadError::PasswordRequired => None,
         PdfLoadError::WrongPassword => Some("Incorrect password. Please try again.".into()),
-        PdfLoadError::Other(msg) => Some(msg),
+        PdfLoadError::Other(msg) | PdfLoadError::Unreadable(msg) => Some(msg),
     };
 }
 
@@ -771,6 +771,9 @@ pub struct ReaderView {
     loading: bool,
     pdf_password_required: bool,
     pdf_password_error: Option<String>,
+    /// Why the file could not be opened, for a file type an extension opens (DjVu, ...). PDFs
+    /// that fail to open show the sample document instead, as before.
+    load_error: Option<String>,
     pdf_password_input: Entity<ZnTextInput>,
     needs_password_focus: bool,
     pending_restore_page: usize,
@@ -1218,6 +1221,7 @@ impl ReaderView {
             doc: None,
             loading: true,
             pdf_password_required: false,
+            load_error: None,
             pdf_password_error: None,
             pdf_password_input,
             needs_password_focus: false,
@@ -1353,6 +1357,7 @@ impl ReaderView {
     fn start_load(&mut self, password: Option<String>, cx: &mut Context<Self>) {
         self.loading = true;
         self.pdf_password_error = None;
+        self.load_error = None;
         let path_for_load = self.file_path.clone();
         let title_for_load = self.title.clone();
         let has_password_attempt = password.is_some();
@@ -1498,6 +1503,11 @@ impl ReaderView {
                     }
                     cx.notify();
                 }
+                Err(PdfLoadError::Unreadable(message)) => {
+                    view.loading = false;
+                    view.load_error = Some(message);
+                    cx.notify();
+                }
                 Err(err) => {
                     apply_pdf_load_error_state(
                         err,
@@ -1520,6 +1530,75 @@ impl ReaderView {
         let password = self.pdf_password_input.read(cx).text().to_owned();
         self.start_load(Some(password), cx);
         cx.notify();
+    }
+
+    /// Shown instead of the pages when an extension recognised the file but could not read it.
+    fn render_load_error(&self, theme: &ThemeTokens, message: String) -> Div {
+        let card = div()
+            .id("reader-load-error")
+            .w(px(380.))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.))
+            .p(px(24.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.card)
+            .shadow(theme.raised_shadow())
+            .child(
+                div()
+                    .flex()
+                    .size(px(40.))
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(theme.muted)
+                    .child(icon("file-text", 20., theme.muted_foreground)),
+            )
+            .child(
+                div()
+                    .text_size(px(15. * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child("This file could not be opened"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5 * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .text_center()
+                    .child(message),
+            );
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .bg(theme.muted)
+            .p(px(24.))
+            .child(card)
+    }
+
+    /// For a file an extension draws (DjVu, ...): says that `action` works only with PDF files and
+    /// returns true. Such a file is never rewritten or exported page by page.
+    fn refuse_pdf_only_action(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
+        let Some(label) = self.doc.as_ref().and_then(|d| d.plugin_format_label()) else {
+            return false;
+        };
+        let title = format!("{action} works only with PDF files");
+        let detail = format!(
+            "This {label} file is opened by an extension, which cannot change or export it. \
+             Your highlights and notes stay in Zinc."
+        );
+        self.state.update(cx, |s, cx| {
+            s.toast(title, Some(detail), ToastKind::Info, cx);
+        });
+        true
     }
 
     fn render_password_prompt(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> Div {
@@ -2740,6 +2819,9 @@ impl ReaderView {
     }
 
     fn request_page_op(&mut self, op: PageOpConfirm, cx: &mut Context<Self>) {
+        if self.refuse_pdf_only_action("Changing pages", cx) {
+            return;
+        }
         if self.page_op_busy || self.file_path.is_none() || self.doc.as_ref().is_none_or(|d| d.is_demo) {
             self.state.update(cx, |state, cx| {
                 state.toast(
@@ -2861,6 +2943,9 @@ impl ReaderView {
     }
 
     fn extract_current_page(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_pdf_only_action("Extracting a page", cx) {
+            return;
+        }
         let Some(doc) = self.doc.clone() else {
             return;
         };
@@ -3655,6 +3740,9 @@ impl ReaderView {
     }
 
     fn save_all_annotations_to_pdf(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_pdf_only_action("Saving annotations into the file", cx) {
+            return;
+        }
         let Some(doc) = &self.doc else {
             return;
         };
@@ -7971,12 +8059,18 @@ impl ReaderView {
                                 .text_size(px(13. * theme.scale))
                                 .text_color(theme.muted_foreground)
                                 .child(if self.pdf_password_required {
-                                    "Unlocking PDF…"
+                                    "Unlocking PDF…".to_owned()
                                 } else {
-                                    "Opening PDF…"
+                                    // "PDF", or the file type an extension opens ("DjVu").
+                                    format!(
+                                        "Opening {}…",
+                                        zn_ui_state::reader_type_label("", self.file_path.as_deref())
+                                    )
                                 }),
                         ),
                 )
+        } else if let Some(message) = self.load_error.clone() {
+            self.render_load_error(&theme, message)
         } else if self.pdf_password_required {
             self.render_password_prompt(&theme, cx)
         } else {

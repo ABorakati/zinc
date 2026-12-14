@@ -98,7 +98,7 @@
         },
         "world": {
           "description": "Which world the component was built for.",
-          "enum": ["plugin", "plugin-minimal", "plugin-core", "plugin-library", "plugin-extend", "plugin-ui", "plugin-reader", "plugin-dialogs", "plugin-mcp", "plugin-extractor"],
+          "enum": ["plugin", "plugin-minimal", "plugin-core", "plugin-library", "plugin-extend", "plugin-ui", "plugin-reader", "plugin-dialogs", "plugin-mcp", "plugin-extractor", "plugin-format"],
           "default": "plugin"
         },
         "language": {
@@ -124,7 +124,7 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^(onStartup|onUiReady|onCommand:[\\w.-]+|onMenu:[\\w.-]+|onItemPaneSection:[\\w.-]+|onColumn:[\\w.-]+|onPreferencePane:[\\w.-]+|onReaderEvent:[\\w.-]+|onUriScheme:[\\w+.-]+|onItemSelected|onLibraryChange|onWebExtract)$"
+        "pattern": "^(onStartup|onUiReady|onCommand:[\\w.-]+|onMenu:[\\w.-]+|onItemPaneSection:[\\w.-]+|onColumn:[\\w.-]+|onPreferencePane:[\\w.-]+|onReaderEvent:[\\w.-]+|onUriScheme:[\\w+.-]+|onItemSelected|onLibraryChange|onWebExtract|onDocumentOpen)$"
       },
       "uniqueItems": true,
       "default": ["onStartup"]
@@ -199,6 +199,56 @@
           "minimum": 0,
           "maximum": 65535,
           "default": 100
+        }
+      }
+    },
+
+    "document_format": {
+      "description": "Files the plugin opens in Zinc's page reader, for a plugin that exports `zinc:plugin/document-format@0.1.0` (plugin-api/wit/format.wit, world `plugin-format`). Zinc decides from this block alone which attachments go to the plugin: a file matches when its MIME type or its extension is listed, or when it starts with one of the `signatures`. Without this block the plugin opens nothing.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label"],
+      "properties": {
+        "label": {
+          "description": "The format's name, shown in Settings > Plugins and in messages (for example \"DjVu\").",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "extensions": {
+          "description": "File extensions without the dot, lower case (for example \"djvu\").",
+          "type": "array",
+          "maxItems": 16,
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9+_-]{0,15}$" },
+          "uniqueItems": true
+        },
+        "mime_types": {
+          "description": "MIME types, lower case, without parameters (for example \"image/vnd.djvu\").",
+          "type": "array",
+          "maxItems": 16,
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$", "maxLength": 127 },
+          "uniqueItems": true
+        },
+        "signatures": {
+          "description": "Bytes a file of this format starts with, so a file with a wrong or missing extension still opens. Each is `hex` (pairs of hex digits, spaces allowed) at byte `offset`.",
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["hex"],
+            "properties": {
+              "offset": { "type": "integer", "minimum": 0, "maximum": 1024, "default": 0 },
+              "hex": { "type": "string", "pattern": "^\\s*[0-9A-Fa-f]{2}(\\s*[0-9A-Fa-f]{2}){0,31}\\s*$" }
+            }
+          }
+        },
+        "max_file_mb": {
+          "description": "Largest file the plugin is given, in MiB. Bigger files open in another app. Default 512, at most 2048.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2048,
+          "default": 512
         }
       }
     },

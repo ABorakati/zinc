@@ -45,6 +45,7 @@ export const DOCS_NAV = [
 			"developer-guide/releasing",
 			"developer-guide/wasm-plugins",
 			"developer-guide/wasm-plugins/writing-a-plugin",
+			"developer-guide/wasm-plugins/document-formats",
 			"developer-guide/wasm-plugins/agent-skills",
 			"developer-guide/wasm-plugins/mcp",
 			"developer-guide/contributing",

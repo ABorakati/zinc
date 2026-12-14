@@ -51,3 +51,6 @@ scripts/zinc-vendor.sh          text eol=lf
 
 # Byte-exact goldens: Zotero's own note HTML, compared byte for byte. No line-ending conversion on Windows checkouts.
 core/native/crates/zn-richtext/tests/fixtures/** -text
+
+# DjVu documents (test fixtures) are binary: never convert their line endings on any platform.
+*.djvu                          binary

@@ -11887,6 +11887,7 @@ dependencies = [
  "zn-speech",
  "zn-ui-state",
  "zn-ui-theme",
+ "zn-wasm-runtime",
 ]
 
 [[package]]

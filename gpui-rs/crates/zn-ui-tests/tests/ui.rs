@@ -18,6 +18,7 @@ mod connectors_and_wasm;
 mod creator_editing;
 mod dec_dialogs_reader_ui;
 mod dec_settings_integrations;
+mod djvu_reader;
 mod drop_files;
 mod duplicate_parent_pane;
 mod duplicates_merge;

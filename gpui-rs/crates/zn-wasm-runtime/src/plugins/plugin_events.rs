@@ -479,6 +479,10 @@ impl PluginHostRuntime {
             if !rec.summary.enabled {
                 bail!("cannot start disabled plugin '{id}'");
             }
+            if is_document_format_only(rec) {
+                // Nothing to start: its instances are made per open document.
+                return Ok(WireResult::Ok(Value::Null));
+            }
             let path = rec
                 .summary
                 .wasm_path

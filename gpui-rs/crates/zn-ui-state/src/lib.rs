@@ -18,7 +18,9 @@ pub use zn_services::{
 pub use backend::{
     WATCHED_ACTIVITY_LIMIT, WatchedImportActivity, WatchedImportStatus, abbreviate_folder_path,
 };
-pub use attachment_kind::{AttachmentKind, classify_attachment, image_mime_for};
+pub use attachment_kind::{
+    AttachmentKind, classify_attachment, image_mime_for, plugin_document_format, reader_type_label,
+};
 pub use backend::add_items_full::{
     AddItemChoice, AddItemsDialog, AddItemsPrompt, ChoosePrompt, CreateParentPrompt,
     DuplicateChoice, DuplicatePrompt, ExistingMatch, TranslatorAttachment,

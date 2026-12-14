@@ -33,6 +33,7 @@
 /// |-------------|--------------------|------|
 /// | (none)      | `plugin-core`      | lifecycle, events, app, prefs, l10n, timers, log |
 /// | `extractor` | `plugin-extractor` | `plugin-core` plus web-extractor (`detect` / `extract`); not with `library` (use `full`) |
+/// | `format`    | `plugin-format`    | `plugin-core` plus document-format (open a file format in the page reader); not with any other feature |
 /// | `library`   | `plugin-library`   | library, attachments, fulltext, schema, cite, translate, sync-control, data-utils, notifier |
 /// | `mcp`       | `plugin-mcp`       | `library` plus mcp (register tools for AI agents) and the mcp-handler callback; not with `extend` (use `full`) |
 /// | `extend`    | `plugin-extend`    | extend (menus, columns, panes, ...) and the extend-handlers callbacks |
@@ -59,7 +60,9 @@ pub mod bindings {
     pub use self::w_library::*;
     #[cfg(all(feature = "extractor", not(feature = "library"), not(feature = "full")))]
     pub use self::w_extractor::*;
-    #[cfg(all(not(feature = "library"), not(feature = "extractor"), not(feature = "full")))]
+    #[cfg(all(feature = "format", not(feature = "library"), not(feature = "extractor"), not(feature = "full")))]
+    pub use self::w_format::*;
+    #[cfg(all(not(feature = "library"), not(feature = "extractor"), not(feature = "format"), not(feature = "full")))]
     pub use self::w_core::*;
 
     macro_rules! world {
@@ -113,8 +116,13 @@ pub mod bindings {
         "zinc:plugin/plugin-extractor"
     );
     world!(
+        w_format,
+        all(feature = "format", not(feature = "library"), not(feature = "extractor"), not(feature = "full")),
+        "zinc:plugin/plugin-format"
+    );
+    world!(
         w_core,
-        all(not(feature = "library"), not(feature = "extractor"), not(feature = "full")),
+        all(not(feature = "library"), not(feature = "extractor"), not(feature = "format"), not(feature = "full")),
         "zinc:plugin/plugin-core"
     );
 }
@@ -125,7 +133,12 @@ compile_error!("feature `mcp` with `extend`, `ui` or `reader`: enable `full` (th
 #[cfg(all(feature = "extractor", feature = "library", not(feature = "full"), not(all(feature = "dialogs", feature = "reader"))))]
 compile_error!("feature `extractor` with `library`, `mcp`, `extend`, `ui` or `reader`: enable `full` (the `plugin` world is the only one with both)");
 
+#[cfg(all(feature = "format", any(feature = "library", feature = "extractor", feature = "full")))]
+compile_error!("feature `format` goes alone: the `plugin-format` world is `plugin-core` plus document-format, and no other world has document-format");
+
 pub mod err;
+#[cfg(feature = "format")]
+pub mod format;
 pub mod json;
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -174,6 +187,8 @@ pub mod callbacks {
     pub use crate::bindings::exports::zinc::plugin::mcp_handler;
     #[cfg(any(feature = "full", all(feature = "dialogs", feature = "reader"), all(feature = "extractor", not(feature = "library"))))]
     pub use crate::bindings::exports::zinc::plugin::web_extractor;
+    #[cfg(feature = "format")]
+    pub use crate::bindings::exports::zinc::plugin::document_format;
 }
 
 /// `log::info("...")` and friends. Thin wrapper over `zinc:plugin/log`.
@@ -228,4 +243,8 @@ pub mod prelude {
     pub use crate::mcp::{self, Tool};
     #[cfg(any(feature = "full", all(feature = "dialogs", feature = "reader"), all(feature = "extractor", not(feature = "library"))))]
     pub use crate::callbacks::web_extractor::{DetectResult, ExtractInput, ExtractedItem};
+    #[cfg(feature = "format")]
+    pub use crate::callbacks::document_format::{
+        DocumentInfo, Link, LinkTarget, OutlineEntry, PageImage, PageSize, PageTarget, PageText, Word,
+    };
 }

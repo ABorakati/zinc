@@ -50,6 +50,9 @@ use crate::sandbox::{
     WasmSandboxEngine, ZhwBridge,
 };
 
+use crate::document_format::{
+    format_cwasm_path, DocumentFormatManifestConfig, DocumentFormatRegistration,
+};
 use crate::events::{LifecycleReason, PluginEvent, PluginEventBus, PrefScope, TimerKind};
 use crate::web_extractor::{
     sort_detect_matches, url_patterns_match, wire_result_to_detect,
@@ -844,6 +847,8 @@ struct LoadedPluginRecord {
     static_contributions: Vec<PluginContribution>,
     static_mcp_tools: Vec<WitMcpToolDef>,
     web_extractor: Option<WebExtractorManifestConfig>,
+    /// The manifest's `document_format` block (a file type the plugin opens in the reader).
+    document_format: Option<DocumentFormatManifestConfig>,
     default_prefs: BTreeMap<String, Value>,
     user_prefs: BTreeMap<String, Value>,
     grants: Grants,
@@ -884,6 +889,9 @@ pub struct PluginHostRuntime {
     next_stop_reason: BTreeMap<String, LifecycleReason>,
     /// Optional in-process `web-extractor` handlers keyed by plugin id (used alongside live Wasmtime components).
     web_extractor_handlers: BTreeMap<String, Box<dyn WebExtractorHandler>>,
+    /// Whether this host keeps the process-wide list of document formats
+    /// (`crate::document_format`) up to date. Only the app's own host does.
+    publishes_document_formats: bool,
 }
 
 impl std::fmt::Debug for PluginHostRuntime {
@@ -917,6 +925,7 @@ impl PluginHostRuntime {
             next_stop_reason: BTreeMap::new(),
             grant_records: Default::default(),
             web_extractor_handlers: BTreeMap::new(),
+            publishes_document_formats: false,
         }
     }
 
@@ -1081,6 +1090,7 @@ impl PluginHostRuntime {
             next_lifecycle_reason: BTreeMap::new(),
             next_stop_reason: BTreeMap::new(),
             web_extractor_handlers: BTreeMap::new(),
+            publishes_document_formats: false,
         })
     }
 
@@ -1199,6 +1209,7 @@ impl PluginHostRuntime {
             .filter(|(_, rec)| {
                 rec.summary.enabled
                     && rec.component.is_none()
+                    && !is_document_format_only(rec)
                     && rec.summary.wasm_path.as_ref().is_some_and(|p| p.is_file())
             })
             .map(|(id, _)| id.clone())
@@ -2426,6 +2437,34 @@ impl PluginHostRuntime {
         out
     }
 
+    /// The document formats of enabled plugins whose program file is on disk, sorted by plugin
+    /// id (the first plugin to claim a file type wins).
+    pub fn list_document_formats(&self) -> Vec<DocumentFormatRegistration> {
+        self.plugins
+            .values()
+            .filter(|rec| rec.summary.enabled)
+            .filter_map(|rec| {
+                let config = rec.document_format.clone()?;
+                let wasm_path = rec.summary.wasm_path.clone().filter(|p| p.is_file())?;
+                Some(DocumentFormatRegistration {
+                    plugin_id: rec.summary.id.clone(),
+                    plugin_name: rec.summary.name.clone(),
+                    config,
+                    wasm_path,
+                    cwasm_path: format_cwasm_path(&self.cache_dir, &rec.summary.id),
+                })
+            })
+            .collect()
+    }
+
+    /// Makes this host keep the process-wide list of document formats (which the attachment
+    /// classifier and the reader read) up to date from now on, and publishes it once now. The
+    /// app calls this on its own host; other hosts (tests, tools) leave the list alone.
+    pub fn publish_document_formats(&mut self) {
+        self.publishes_document_formats = true;
+        crate::document_format::publish(self.list_document_formats());
+    }
+
     /// Runs `web-extractor.detect` across all enabled plugins using the default per-call deadline
     /// ([`WEB_EXTRACT_DETECT_DEADLINE_MS`]). Plugins that do not export `web-extractor` are skipped
     /// silently; errors and timeouts are isolated per plugin.
@@ -2853,6 +2892,11 @@ impl PluginHostRuntime {
     }
 
     fn persist_enabled_state(&self) {
+        // Every change of the on/off state passes through here, so this is where the reader
+        // learns which file types plugins open now.
+        if self.publishes_document_formats {
+            crate::document_format::publish(self.list_document_formats());
+        }
         let Some(state_path) = self.state_file.as_deref() else {
             return;
         };
@@ -3068,6 +3112,13 @@ fn load_plugin_record(
     };
 
     let web_extractor = WebExtractorManifestConfig::parse_from_manifest(&full_json);
+    let document_format = match DocumentFormatManifestConfig::parse_from_manifest(&full_json) {
+        Ok(cfg) => cfg,
+        Err(reason) => {
+            log::warn!("plugin '{}': ignoring its document_format block: {reason}", manifest.id);
+            None
+        }
+    };
 
     Ok(LoadedPluginRecord {
         summary,
@@ -3076,6 +3127,7 @@ fn load_plugin_record(
         static_contributions,
         static_mcp_tools,
         web_extractor,
+        document_format,
         default_prefs,
         user_prefs,
         grants,
@@ -3578,6 +3630,12 @@ fn safe_plugin_filename(plugin_id: &str) -> String {
             }
         })
         .collect()
+}
+
+/// A plugin built only to open a file type (world `plugin-format`). It has no startup work: the
+/// reader makes its instances when a document of that type is opened (`crate::document_format`).
+fn is_document_format_only(rec: &LoadedPluginRecord) -> bool {
+    rec.summary.world == "plugin-format"
 }
 
 fn cwasm_path_for(cache_dir: &Path, plugin_id: &str) -> PathBuf {
@@ -4505,6 +4563,54 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zn-wasm-runtime-{tag}-{nanos}"));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn document_format_plugins_are_listed_but_not_started() {
+        let tmp = temp_test_dir("document-format");
+        let dir = tmp.join("djvu");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "manifest_version": 1,
+                "id": "djvu@zinc.test",
+                "name": "DjVu Test",
+                "version": "1.0.0",
+                "zinc": { "api_version": "0.1" },
+                "main": { "wasm": "plugin.wasm", "world": "plugin-format", "language": "rust" },
+                "document_format": {
+                    "label": "DjVu",
+                    "extensions": ["djvu"],
+                    "signatures": [{ "hex": "41 54 26 54 46 4F 52 4D" }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Not a real component: a document-format plugin must never be instantiated at startup.
+        fs::write(dir.join("plugin.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(tmp.clone(), false)],
+            tmp.join("cache"),
+            Some(tmp.join("state.json")),
+        )
+        .expect("discover");
+        let formats = host.list_document_formats();
+        assert_eq!(formats.len(), 1);
+        assert_eq!(formats[0].plugin_id, "djvu@zinc.test");
+        assert_eq!(formats[0].config.label, "DjVu");
+        assert!(formats[0].cwasm_path.ends_with("djvu_zinc.test.format.cwasm"));
+
+        let started = host.start_enabled_plugins();
+        assert!(started.is_empty(), "{started:?}");
+        assert!(!host.is_sandbox_initialized());
+        assert!(matches!(host.start_plugin("djvu@zinc.test"), Ok(WireResult::Ok(_))));
+
+        host.set_enabled("djvu@zinc.test", false).unwrap();
+        assert!(host.list_document_formats().is_empty());
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
