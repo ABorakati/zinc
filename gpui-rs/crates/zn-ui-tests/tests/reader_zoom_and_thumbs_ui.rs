@@ -939,3 +939,215 @@ fn reading_view_lightbox_zoom_with_buttons_keys_wheel_and_pinch(cx: &mut TestApp
         "Ctrl+0 in Reading View must reset to default 17px, got {fs_reset}"
     );
 }
+
+fn assert_primary_toolbar_no_overlap(r: &mut ReaderRig<'_>, label: &str) {
+    let primary =
+        r.cx.debug_bounds("reader-toolbar-primary")
+            .unwrap_or_else(|| panic!("{label}: reader-toolbar-primary must render"));
+    let left =
+        r.cx.debug_bounds("reader-toolbar-left")
+            .unwrap_or_else(|| panic!("{label}: reader-toolbar-left must render"));
+    let center =
+        r.cx.debug_bounds("reader-toolbar-center")
+            .unwrap_or_else(|| panic!("{label}: reader-toolbar-center must render"));
+    let right =
+        r.cx.debug_bounds("reader-toolbar-right")
+            .unwrap_or_else(|| panic!("{label}: reader-toolbar-right must render"));
+
+    let eps = 0.5_f32;
+    assert!(
+        f32::from(left.left()) >= f32::from(primary.left()) - eps,
+        "{label}: left_group clipped past primary left ({left:?} vs {primary:?})"
+    );
+    assert!(
+        f32::from(right.right()) <= f32::from(primary.right()) + eps,
+        "{label}: right_group clipped past primary right ({right:?} vs {primary:?})"
+    );
+    assert!(
+        f32::from(left.right()) <= f32::from(center.left()) + eps,
+        "{label}: left_group overlapped center_group ({left:?} vs {center:?})"
+    );
+    assert!(
+        f32::from(center.right()) <= f32::from(right.left()) + eps,
+        "{label}: center_group overlapped right_group ({center:?} vs {right:?})"
+    );
+
+    // Every rendered center control must stay strictly inside center_group and never touch Print.
+    let print_bounds = r.cx.debug_bounds("reader-print-btn");
+    for sel in [
+        "reader-zoom-out",
+        "reader-zoom-readout",
+        "reader-zoom-in",
+        "reader-fit-toggle",
+        "reader-tool-ink",
+        "reader-tool-color",
+    ] {
+        if let Some(b) = r.cx.debug_bounds(sel) {
+            let in_primary_row = (f32::from(b.top()) - f32::from(primary.top())).abs()
+                < f32::from(primary.size.height);
+            if in_primary_row {
+                assert!(
+                    f32::from(b.left()) >= f32::from(center.left()) - eps
+                        && f32::from(b.right()) <= f32::from(center.right()) + eps,
+                    "{label}: primary control `{sel}` overflowed center_group ({b:?} vs {center:?})"
+                );
+                if let Some(pb) = print_bounds {
+                    let print_in_primary = (f32::from(pb.top()) - f32::from(primary.top())).abs()
+                        < f32::from(primary.size.height);
+                    if print_in_primary {
+                        assert!(
+                            f32::from(b.right()) <= f32::from(pb.left()) + eps,
+                            "{label}: `{sel}` ({b:?}) overlapped reader-print-btn ({pb:?})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn reader_toolbar_responsive_overflow_avoids_overlap_across_widths(cx: &mut TestAppContext) {
+    let mut r = open_multi_page_reader(cx, "toolbar-overflow", 8, 1500.0, 800.0);
+
+    // 1. Wide (1500px): all controls inline, no overflow tray, inline Find when open.
+    assert!(
+        r.cx.debug_bounds("reader-narrow-tools-toggle").is_none(),
+        "1500px wide toolbar must not show overflow toggle"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-toolbar-secondary").is_none(),
+        "1500px wide toolbar must not show secondary tray"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-toolbar-find-strip").is_none(),
+        "Find strip must be absent when Find is closed"
+    );
+    assert_primary_toolbar_no_overlap(&mut r, "1500px find=closed");
+
+    r.reader
+        .update(r.cx, |v, cx| v.set_find_open_for_test(true, cx));
+    r.draw_frame();
+    assert!(
+        r.cx.debug_bounds("reader-find-inline").is_some(),
+        "1500px with Find open should keep Find bar inline"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-toolbar-find-strip").is_none(),
+        "1500px with Find open must not drop Find to second row"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-narrow-tools-toggle").is_none(),
+        "1500px with Find open must not show overflow toggle"
+    );
+    assert_primary_toolbar_no_overlap(&mut r, "1500px find=open");
+
+    // 2. Medium (1120px with Find open): Tier 2 drops Find into reader-toolbar-find-strip
+    //    so all tools remain on the primary row without collision.
+    r.cx.simulate_resize(size(px(1120.0), px(800.0)));
+    r.force_draw_frame();
+    assert!(
+        r.cx.debug_bounds("reader-toolbar-find-strip").is_some(),
+        "1120px with Find open must drop Find into reader-toolbar-find-strip"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-find-inline").is_none(),
+        "1120px with Find open must not render inline Find bar"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-narrow-tools-toggle").is_none(),
+        "1120px with Find in strip should fit all tools in compact mode without overflow toggle"
+    );
+    assert_primary_toolbar_no_overlap(&mut r, "1120px find=open");
+
+    // 3. Medium (960px with Find open): Tier 2 Find strip + Tier 3a overflow toggle.
+    r.cx.simulate_resize(size(px(960.0), px(800.0)));
+    r.force_draw_frame();
+    assert!(
+        r.cx.debug_bounds("reader-toolbar-find-strip").is_some(),
+        "960px with Find open must render reader-toolbar-find-strip"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-narrow-tools-toggle").is_some(),
+        "960px must render reader-narrow-tools-toggle for overflowed secondary tools"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-toolbar-secondary").is_none(),
+        "reader-toolbar-secondary must start closed before clicking overflow toggle"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-tool-ink").is_some(),
+        "960px should keep annotation tools on primary row"
+    );
+    assert_primary_toolbar_no_overlap(&mut r, "960px find=open tray=closed");
+
+    // Clicking the overflow toggle reveals reader-toolbar-secondary with overflowed tools.
+    r.click_selector("reader-narrow-tools-toggle");
+    let sec_960 = r
+        .cx
+        .debug_bounds("reader-toolbar-secondary")
+        .expect("clicking reader-narrow-tools-toggle at 960px must open reader-toolbar-secondary");
+    assert!(
+        f32::from(sec_960.right()) <= 960.5,
+        "reader-toolbar-secondary at 960px must stay within viewport ({sec_960:?})"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-print-btn").is_some()
+            && r.cx.debug_bounds("reader-rotate-ccw").is_some(),
+        "overflowed secondary tools must be accessible inside reader-toolbar-secondary"
+    );
+    assert_primary_toolbar_no_overlap(&mut r, "960px find=open tray=open");
+
+    // Clicking again closes the tray.
+    r.click_selector("reader-narrow-tools-toggle");
+    assert!(
+        r.cx.debug_bounds("reader-toolbar-secondary").is_none(),
+        "clicking reader-narrow-tools-toggle a second time must close reader-toolbar-secondary"
+    );
+
+    // 4. Narrow (600px with Find open): Find strip + overflow toggle housing secondary & annotation tools.
+    r.cx.simulate_resize(size(px(600.0), px(800.0)));
+    r.force_draw_frame();
+    assert!(
+        r.cx.debug_bounds("reader-toolbar-find-strip").is_some(),
+        "600px with Find open must render reader-toolbar-find-strip"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-narrow-tools-toggle").is_some(),
+        "600px must render reader-narrow-tools-toggle"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-tool-ink").is_none(),
+        "600px should move annotation tools into the overflow tray"
+    );
+    assert_primary_toolbar_no_overlap(&mut r, "600px find=open tray=closed");
+
+    r.click_selector("reader-narrow-tools-toggle");
+    let sec_600 = r
+        .cx
+        .debug_bounds("reader-toolbar-secondary")
+        .expect("clicking reader-narrow-tools-toggle at 600px must open reader-toolbar-secondary");
+    assert!(
+        f32::from(sec_600.right()) <= 600.5,
+        "reader-toolbar-secondary at 600px must wrap cleanly within viewport ({sec_600:?})"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-tool-ink").is_some()
+            && r.cx.debug_bounds("reader-print-btn").is_some(),
+        "annotation tools and Print must appear inside reader-toolbar-secondary at 600px"
+    );
+    assert_primary_toolbar_no_overlap(&mut r, "600px find=open tray=open");
+
+    // Widening back to 1500px cleanly dismisses overflow tray and restores inline Find.
+    r.cx.simulate_resize(size(px(1500.0), px(800.0)));
+    r.force_draw_frame();
+    assert!(
+        r.cx.debug_bounds("reader-toolbar-secondary").is_none(),
+        "widening back to 1500px must close reader-toolbar-secondary"
+    );
+    assert!(
+        r.cx.debug_bounds("reader-find-inline").is_some(),
+        "widening back to 1500px must restore inline Find"
+    );
+    assert_primary_toolbar_no_overlap(&mut r, "1500px restored");
+}

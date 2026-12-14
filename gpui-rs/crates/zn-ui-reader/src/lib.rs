@@ -30,7 +30,9 @@ pub use pdf_engine::{
     OutlineEntry, PageAppearance, PageSection, PdfDocumentData, PdfLinkTarget, PdfLoadError,
     ReaderAnnotation, SearchMatch, TextWord,
 };
-pub use reader_view::{LinkCardProbe, ReadAloudProbe, ReaderView, ReadingViewProbe};
+pub use reader_view::{
+    LinkCardProbe, ReadAloudProbe, ReaderView, ReadingViewProbe, ToolbarLayout,
+};
 pub use reading_view::{ReadingFigureAsset, ReadingViewAction, ReadingViewOptions, ReflowBlock};
 pub use references_engine::{
     CitedByEntry, ExtractedFigure, ExtractedReference, ReaderDocumentAnalysis,

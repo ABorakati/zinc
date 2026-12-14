@@ -6,12 +6,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, CursorStyle, Div, Element,
-    ElementId, Entity, FocusHandle, Focusable, FontWeight, GlobalElementId, InspectorElementId,
-    InteractiveElement, IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseButton,
-    MouseDownEvent, NavigationDirection, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Style, Styled, StyledImage,
-    Subscription, WeakEntity, Window, div, img, point, px, relative, rgba,
+    AnyElement, AnyView, App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, CursorStyle,
+    Div, Element, ElementId, Entity, FocusHandle, Focusable, FontWeight, GlobalElementId,
+    InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ObjectFit,
+    ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Style, Styled, StyledImage, Subscription, WeakEntity, Window, div,
+    img, point, px, relative, rgba,
 };
 use zn_ui_state::{AppState, MenuAction, ToastKind};
 use zn_ui_theme::bidi::safe_truncate_chars;
@@ -69,6 +70,342 @@ mod read_aloud;
 mod reading_hover;
 pub use read_aloud::ReadAloudProbe;
 pub use reading_hover::ReadingViewProbe;
+
+/// Small hover tooltip for compact / icon-only reader toolbar controls.
+struct ToolbarTooltip(SharedString);
+
+impl Render for ToolbarTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>();
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .max_w(px(260.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow(theme.sm_shadow())
+            .font_family(theme.font_sans.clone())
+            .text_size(px(11.5 * theme.scale))
+            .text_color(theme.popover_foreground)
+            .child(self.0.clone())
+    }
+}
+
+fn toolbar_tooltip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| cx.new(|_| ToolbarTooltip(text.clone())).into()
+}
+
+/// Budget-driven responsive layout plan for the document/PDF reader toolbar.
+///
+/// Selects the richest tier whose conservative primary-row width fits within
+/// `eff_w` (viewport width divided by `theme.scale.max(0.75)`):
+/// - **Tier 0**: full labels, all tools and inline Find on the primary row.
+/// - **Tier 1**: compact/icon-only labels (`Print`, `Single`/`Spread (2-up)`,
+///   `Reading view`, `Fit`/`Page`) while keeping every tool on the primary row.
+/// - **Tier 2**: drop an open Find bar into the second-row
+///   `reader-toolbar-find-strip` before hiding any toolbar buttons.
+/// - **Tier 3**: progressively move overflowing controls into the wrapping
+///   `reader-toolbar-secondary` tray toggled by `reader-narrow-tools-toggle`:
+///   first secondary page/view tools + Print + plugin buttons, then annotation
+///   tools, and finally `Fit` + `Read aloud` in narrow density.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolbarLayout {
+    /// Tighten button sizes, gaps, and horizontal padding for narrow viewports.
+    pub narrow_density: bool,
+    /// Shorten verbose button labels (`Print`, `Single`/`Spread (2-up)`,
+    /// `Reading view`, `Fit width`/`Fit page` -> `Fit`/`Page`).
+    pub compact_labels: bool,
+    /// Render the open Find bar inline inside `right_group`.
+    pub inline_find: bool,
+    /// Render the open Find bar in the second-row `reader-toolbar-find-strip`.
+    pub find_in_strip: bool,
+    /// Move secondary page/view tools (Rotate CCW/CW, Page Ops, Page Colors,
+    /// Single/Spread, Scroll Mode, Print, and plugin buttons) to the overflow tray.
+    pub overflow_secondary_tools: bool,
+    /// Move annotation tools (Highlight, Note, Underline, Area, Ink, Eraser, Color)
+    /// to the overflow tray.
+    pub overflow_annotation_tools: bool,
+    /// Move `reader-fit-toggle` and `reader-read-aloud` to the overflow tray.
+    pub overflow_fit_and_read_aloud: bool,
+    /// Show the `reader-narrow-tools-toggle` (`...`) overflow button.
+    pub show_overflow_toggle: bool,
+    /// Conservative scale-1 logical width (px) of the primary toolbar row.
+    pub estimated_primary_width: f32,
+}
+
+/// Tier-specific placement flags passed into [`ToolbarLayout::build_tier`].
+#[derive(Clone, Copy)]
+struct ToolbarTierFlags {
+    narrow_density: bool,
+    compact_labels: bool,
+    inline_find: bool,
+    find_in_strip: bool,
+    overflow_secondary_tools: bool,
+    overflow_annotation_tools: bool,
+    overflow_fit_and_read_aloud: bool,
+}
+
+impl ToolbarLayout {
+    const CHROME_NORMAL: f32 = 36.0;
+    const CHROME_NARROW: f32 = 20.0;
+
+    const LEFT_NORMAL: f32 = 176.0;
+    const LEFT_NARROW: f32 = 138.0;
+
+    const ZOOM_FULL_PDF: f32 = 174.0;
+    const ZOOM_COMPACT_WITH_FIT: f32 = 152.0;
+    const ZOOM_NARROW_NO_FIT: f32 = 104.0;
+
+    const CENTER_DIVIDER: f32 = 9.0;
+    const PAGE_TOOLS_FULL: f32 = 340.0;
+    const PAGE_TOOLS_COMPACT: f32 = 224.0;
+
+    const ANNOT_TOOLS_BASE: f32 = 192.0;
+    const COLOR_SWATCH_W: f32 = 30.0;
+
+    const PLUGIN_DIVIDER_W: f32 = 9.0;
+    const PLUGIN_BTN_EST_W: f32 = 96.0;
+
+    const PRINT_FULL_W: f32 = 74.0;
+    const PRINT_COMPACT_W: f32 = 36.0;
+    const READ_ALOUD_NORMAL_W: f32 = 36.0;
+    const FIND_ICON_NORMAL_W: f32 = 30.0;
+    const FIND_ICON_NARROW_W: f32 = 28.0;
+    const FIND_INLINE_W: f32 = 290.0;
+    const READING_FULL_W: f32 = 130.0;
+    const READING_COMPACT_NORMAL_W: f32 = 36.0;
+    const READING_COMPACT_NARROW_W: f32 = 31.0;
+    const OVERFLOW_BTN_NORMAL_W: f32 = 34.0;
+    const OVERFLOW_BTN_NARROW_W: f32 = 31.0;
+
+    /// Compute the toolbar layout for `eff_w` (scale-normalized viewport width).
+    pub fn compute(
+        eff_w: f32,
+        find_open: bool,
+        reading_view: bool,
+        show_color_swatches: bool,
+    ) -> Self {
+        Self::compute_with_plugins(eff_w, find_open, reading_view, show_color_swatches, 0)
+    }
+
+    /// Compute the toolbar layout accounting for additional plugin toolbar buttons.
+    pub fn compute_with_plugins(
+        eff_w: f32,
+        find_open: bool,
+        reading_view: bool,
+        show_color_swatches: bool,
+        plugin_button_count: usize,
+    ) -> Self {
+        let budget = if eff_w.is_finite() {
+            eff_w.max(0.0)
+        } else {
+            1024.0
+        };
+
+        let build = |flags: ToolbarTierFlags| {
+            Self::build_tier(
+                flags,
+                reading_view,
+                show_color_swatches,
+                plugin_button_count,
+            )
+        };
+
+        // Candidate 0 (Tier 0): full labels, everything inline.
+        let tier0 = build(ToolbarTierFlags {
+            narrow_density: false,
+            compact_labels: false,
+            inline_find: find_open,
+            find_in_strip: false,
+            overflow_secondary_tools: false,
+            overflow_annotation_tools: false,
+            overflow_fit_and_read_aloud: false,
+        });
+        if tier0.estimated_primary_width <= budget {
+            return tier0;
+        }
+
+        // Candidate 1 (Tier 1): compact labels, all tools and inline Find still on primary row.
+        let tier1 = build(ToolbarTierFlags {
+            narrow_density: false,
+            compact_labels: true,
+            inline_find: find_open,
+            find_in_strip: false,
+            overflow_secondary_tools: false,
+            overflow_annotation_tools: false,
+            overflow_fit_and_read_aloud: false,
+        });
+        if tier1.estimated_primary_width <= budget {
+            return tier1;
+        }
+
+        // Candidate 2 (Tier 2): when Find is open, drop it into the second-row find strip
+        // before hiding any toolbar buttons.
+        if find_open {
+            let tier2 = build(ToolbarTierFlags {
+                narrow_density: false,
+                compact_labels: true,
+                inline_find: false,
+                find_in_strip: true,
+                overflow_secondary_tools: false,
+                overflow_annotation_tools: false,
+                overflow_fit_and_read_aloud: false,
+            });
+            if tier2.estimated_primary_width <= budget {
+                return tier2;
+            }
+        }
+
+        // Candidate 3 (Tier 3a): overflow secondary page/view tools, Print, and plugin buttons.
+        let tier3a = build(ToolbarTierFlags {
+            narrow_density: false,
+            compact_labels: true,
+            inline_find: false,
+            find_in_strip: find_open,
+            overflow_secondary_tools: true,
+            overflow_annotation_tools: false,
+            overflow_fit_and_read_aloud: false,
+        });
+        if tier3a.estimated_primary_width <= budget {
+            return tier3a;
+        }
+
+        // Candidate 4 (Tier 3b): also overflow annotation tools into the secondary tray.
+        let tier3b = build(ToolbarTierFlags {
+            narrow_density: false,
+            compact_labels: true,
+            inline_find: false,
+            find_in_strip: find_open,
+            overflow_secondary_tools: true,
+            overflow_annotation_tools: true,
+            overflow_fit_and_read_aloud: false,
+        });
+        if tier3b.estimated_primary_width <= budget {
+            return tier3b;
+        }
+
+        // Candidate 5 (Tier 3c): narrow density, also moving Fit and Read aloud to the tray.
+        build(ToolbarTierFlags {
+            narrow_density: true,
+            compact_labels: true,
+            inline_find: false,
+            find_in_strip: find_open,
+            overflow_secondary_tools: true,
+            overflow_annotation_tools: true,
+            overflow_fit_and_read_aloud: true,
+        })
+    }
+
+    fn build_tier(
+        flags: ToolbarTierFlags,
+        reading_view: bool,
+        show_color_swatches: bool,
+        plugin_button_count: usize,
+    ) -> Self {
+        let ToolbarTierFlags {
+            narrow_density,
+            compact_labels,
+            inline_find,
+            find_in_strip,
+            overflow_secondary_tools,
+            overflow_annotation_tools,
+            overflow_fit_and_read_aloud,
+        } = flags;
+        let show_overflow_toggle =
+            overflow_secondary_tools || overflow_annotation_tools || overflow_fit_and_read_aloud;
+
+        let chrome = if narrow_density {
+            Self::CHROME_NARROW
+        } else {
+            Self::CHROME_NORMAL
+        };
+        let left = if narrow_density {
+            Self::LEFT_NARROW
+        } else {
+            Self::LEFT_NORMAL
+        };
+        let zoom = if overflow_fit_and_read_aloud {
+            Self::ZOOM_NARROW_NO_FIT
+        } else if compact_labels || reading_view {
+            Self::ZOOM_COMPACT_WITH_FIT
+        } else {
+            Self::ZOOM_FULL_PDF
+        };
+
+        let mut center_extras = 0.0;
+        if !overflow_secondary_tools {
+            center_extras += Self::CENTER_DIVIDER
+                + if compact_labels {
+                    Self::PAGE_TOOLS_COMPACT
+                } else {
+                    Self::PAGE_TOOLS_FULL
+                };
+            if plugin_button_count > 0 {
+                center_extras +=
+                    Self::PLUGIN_DIVIDER_W + (plugin_button_count as f32) * Self::PLUGIN_BTN_EST_W;
+            }
+        }
+        if !overflow_annotation_tools {
+            center_extras += Self::CENTER_DIVIDER
+                + Self::ANNOT_TOOLS_BASE
+                + if show_color_swatches {
+                    Self::COLOR_SWATCH_W
+                } else {
+                    0.0
+                };
+        }
+
+        let mut right = 0.0;
+        if !overflow_secondary_tools {
+            right += if compact_labels {
+                Self::PRINT_COMPACT_W
+            } else {
+                Self::PRINT_FULL_W
+            };
+        }
+        if !overflow_fit_and_read_aloud {
+            right += Self::READ_ALOUD_NORMAL_W;
+        }
+        right += if inline_find {
+            Self::FIND_INLINE_W
+        } else if narrow_density {
+            Self::FIND_ICON_NARROW_W
+        } else {
+            Self::FIND_ICON_NORMAL_W
+        };
+        right += if !compact_labels {
+            Self::READING_FULL_W
+        } else if narrow_density {
+            Self::READING_COMPACT_NARROW_W
+        } else {
+            Self::READING_COMPACT_NORMAL_W
+        };
+        if show_overflow_toggle {
+            right += if narrow_density {
+                Self::OVERFLOW_BTN_NARROW_W
+            } else {
+                Self::OVERFLOW_BTN_NORMAL_W
+            };
+        }
+
+        Self {
+            narrow_density,
+            compact_labels,
+            inline_find,
+            find_in_strip,
+            overflow_secondary_tools,
+            overflow_annotation_tools,
+            overflow_fit_and_read_aloud,
+            show_overflow_toggle,
+            estimated_primary_width: chrome + left + zoom + center_extras + right,
+        }
+    }
+}
 
 /// Most places Back can walk through.
 const NAV_HISTORY_LIMIT: usize = 100;
@@ -5119,6 +5456,14 @@ impl ReaderView {
         self.focus_reader(window, cx);
     }
 
+    /// Test hook: toggle the in-document Find bar state directly.
+    #[doc(hidden)]
+    pub fn set_find_open_for_test(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.find_open = open;
+        self.needs_find_focus = false;
+        cx.notify();
+    }
+
     /// Test hook: current zoom factor of the open Reading View lightbox (`None` = Fit).
     #[doc(hidden)]
     pub fn lightbox_zoom_for_test(&self) -> Option<f32> {
@@ -5765,13 +6110,40 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> Div {
         let eff_w = viewport_w / theme.scale.max(0.75);
-        let is_narrow = eff_w < 640.0;
-        let is_compact = eff_w < 980.0;
         let sidebar_active = if is_narrow_vp {
             self.narrow_sidebar_open
         } else {
             self.sidebar_open
         };
+
+        let plugin_buttons: Vec<zn_ui_state::PluginReaderButton> = {
+            let st = self.state.read(cx);
+            st.plugins
+                .reader_buttons
+                .iter()
+                .filter(|btn| {
+                    st.plugins
+                        .plugins
+                        .iter()
+                        .find(|p| p.id == btn.plugin_id)
+                        .map_or(true, |p| p.enabled)
+                })
+                .cloned()
+                .collect()
+        };
+
+        let layout = ToolbarLayout::compute_with_plugins(
+            eff_w,
+            self.find_open,
+            self.reading_view,
+            true,
+            plugin_buttons.len(),
+        );
+        if !layout.show_overflow_toggle {
+            self.narrow_tools_open = false;
+        }
+        let is_narrow = layout.narrow_density;
+        let is_compact = layout.compact_labels;
 
         let count = self.page_count();
         let page_display = if count == 0 {
@@ -5795,14 +6167,14 @@ impl ReaderView {
         } else {
             match self.zoom_mode {
                 ZoomMode::FitWidth => {
-                    if is_narrow {
+                    if is_compact {
                         "Fit".to_owned()
                     } else {
                         "Fit width".to_owned()
                     }
                 }
                 ZoomMode::FitPage => {
-                    if is_narrow {
+                    if is_compact {
                         "Page".to_owned()
                     } else {
                         "Fit page".to_owned()
@@ -5816,24 +6188,9 @@ impl ReaderView {
             parse_hex_color(ZOTERO_COLORS[self.tool_color_idx % ZOTERO_COLORS.len()].1)
                 .unwrap_or(theme.amber);
 
-        let plugin_buttons: Vec<zn_ui_state::PluginReaderButton> = {
-            let st = self.state.read(cx);
-            st.plugins
-                .reader_buttons
-                .iter()
-                .filter(|btn| {
-                    st.plugins
-                        .plugins
-                        .iter()
-                        .find(|p| p.id == btn.plugin_id)
-                        .map_or(true, |p| p.enabled)
-                })
-                .cloned()
-                .collect()
-        };
-
         // Left group: sidebar toggle + page navigation
         let left_group = div()
+            .debug_selector(|| "reader-toolbar-left".into())
             .flex()
             .flex_none()
             .flex_row()
@@ -5849,6 +6206,7 @@ impl ReaderView {
                     false,
                     theme,
                 )
+                .tooltip(toolbar_tooltip("Toggle sidebar"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if is_narrow_vp {
                         this.narrow_sidebar_open = !this.narrow_sidebar_open;
@@ -5870,6 +6228,7 @@ impl ReaderView {
                     false,
                     theme,
                 )
+                .tooltip(toolbar_tooltip("Previous page"))
                 .on_click(cx.listener(|this, _, _, cx| this.step_page(-1, cx))),
             )
             .child(
@@ -5901,8 +6260,36 @@ impl ReaderView {
                     false,
                     theme,
                 )
+                .tooltip(toolbar_tooltip("Next page"))
                 .on_click(cx.listener(|this, _, _, cx| this.step_page(1, cx))),
             );
+
+        // Fit toggle button (primary in normal/medium tiers; moved to overflow tray in narrow density)
+        let fit_toggle_btn = icon_button(
+            "reader-fit-toggle",
+            "maximize-2",
+            28.,
+            15.,
+            self.zoom_mode != ZoomMode::Custom,
+            false,
+            theme,
+        )
+        .debug_selector(|| "reader-fit-toggle".into())
+        .tooltip(toolbar_tooltip(if self.reading_view {
+            "Reset zoom"
+        } else {
+            "Toggle fit width / fit page"
+        }))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.focus_reader(window, cx);
+            if this.reading_view && this.reading_lightbox.is_some() {
+                this.lightbox_reset_zoom(cx);
+            } else if this.reading_view {
+                this.reading_reset_zoom(cx);
+            } else {
+                this.toggle_fit_mode(cx);
+            }
+        }));
 
         // Spread segmented toggle: Single | Spread (2-up)
         let is_single = self.spread_mode == SpreadMode::None;
@@ -5922,6 +6309,7 @@ impl ReaderView {
             .child(
                 div()
                     .id("reader-spread-single")
+                    .debug_selector(|| "reader-spread-single".into())
                     .flex()
                     .flex_none()
                     .h(px(20.))
@@ -5930,8 +6318,11 @@ impl ReaderView {
                     .px(px(6.))
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .when(is_single, |d| d.bg(theme.background).shadow(theme.sm_shadow()))
+                    .when(is_single, |d| {
+                        d.bg(theme.background).shadow(theme.sm_shadow())
+                    })
                     .when(!is_single, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .tooltip(toolbar_tooltip("Single page"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_spread_mode(SpreadMode::None, cx);
                     }))
@@ -5966,6 +6357,7 @@ impl ReaderView {
             .child(
                 div()
                     .id("reader-spread-2up")
+                    .debug_selector(|| "reader-spread-2up".into())
                     .flex()
                     .flex_none()
                     .h(px(20.))
@@ -5974,8 +6366,11 @@ impl ReaderView {
                     .px(px(6.))
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .when(!is_single, |d| d.bg(theme.background).shadow(theme.sm_shadow()))
+                    .when(!is_single, |d| {
+                        d.bg(theme.background).shadow(theme.sm_shadow())
+                    })
                     .when(is_single, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .tooltip(toolbar_tooltip("Spread (2-up)"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_spread_mode(SpreadMode::Odd, cx);
                     }))
@@ -6008,224 +6403,196 @@ impl ReaderView {
                     }),
             );
 
-        // Secondary tools: rotate, page ops, appearance, spread, scroll mode, annotation tools, plugin buttons
-        let mut extra_tools = div()
-            .flex()
-            .flex_row()
-            .when(is_narrow, |d| d.flex_wrap())
-            .items_center()
-            .gap(px(4.))
-            .when(is_narrow, |d| {
-                d.child(
-                    icon_button(
-                        "reader-fit-toggle",
-                        "maximize-2",
-                        28.,
-                        15.,
-                        self.zoom_mode != ZoomMode::Custom,
-                        false,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.focus_reader(window, cx);
-                        if this.reading_view && this.reading_lightbox.is_some() {
-                            this.lightbox_reset_zoom(cx);
-                        } else if this.reading_view {
-                            this.reading_reset_zoom(cx);
-                        } else {
-                            this.toggle_fit_mode(cx);
-                        }
-                    })),
-                )
-            })
-            .child(
-                icon_button(
-                    "reader-rotate-ccw",
-                    "rotate-ccw",
-                    28.,
-                    15.,
-                    false,
-                    false,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.rotate_current_page(-90, cx))),
+        // Secondary page/view tools (Tier 3a overflow items)
+        let secondary_page_tools: Vec<AnyElement> = vec![
+            icon_button(
+                "reader-rotate-ccw",
+                "rotate-ccw",
+                28.,
+                15.,
+                false,
+                false,
+                theme,
             )
-            .child(
-                icon_button(
-                    "reader-rotate-cw",
-                    "rotate-cw",
-                    28.,
-                    15.,
-                    self.rotation != 0
-                        || self
-                            .page_rotations
-                            .get(&self.raw_page_index(self.current_page))
-                            .copied()
-                            .unwrap_or(0)
-                            != 0,
-                    false,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.rotate_current_page(90, cx))),
+            .debug_selector(|| "reader-rotate-ccw".into())
+            .tooltip(toolbar_tooltip("Rotate counterclockwise"))
+            .on_click(cx.listener(|this, _, _, cx| this.rotate_current_page(-90, cx)))
+            .into_any_element(),
+            icon_button(
+                "reader-rotate-cw",
+                "rotate-cw",
+                28.,
+                15.,
+                self.rotation != 0
+                    || self
+                        .page_rotations
+                        .get(&self.raw_page_index(self.current_page))
+                        .copied()
+                        .unwrap_or(0)
+                        != 0,
+                false,
+                theme,
             )
-            .child(
-                icon_button(
-                    "reader-page-ops-toggle",
-                    "layers",
-                    28.,
-                    15.,
-                    self.page_ops_menu_open,
-                    self.page_ops_menu_open,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.page_ops_menu_open = !this.page_ops_menu_open;
-                    cx.notify();
-                })),
+            .tooltip(toolbar_tooltip("Rotate clockwise"))
+            .on_click(cx.listener(|this, _, _, cx| this.rotate_current_page(90, cx)))
+            .into_any_element(),
+            icon_button(
+                "reader-page-ops-toggle",
+                "layers",
+                28.,
+                15.,
+                self.page_ops_menu_open,
+                self.page_ops_menu_open,
+                theme,
             )
-            .child(
-                icon_button(
-                    "reader-appearance",
-                    self.appearance.icon_name(),
-                    28.,
-                    15.,
-                    self.appearance != PageAppearance::Normal,
-                    false,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.cycle_appearance(cx))),
+            .tooltip(toolbar_tooltip("Page operations"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.page_ops_menu_open = !this.page_ops_menu_open;
+                cx.notify();
+            }))
+            .into_any_element(),
+            icon_button(
+                "reader-appearance",
+                self.appearance.icon_name(),
+                28.,
+                15.,
+                self.appearance != PageAppearance::Normal,
+                false,
+                theme,
             )
-            .child(spread_toggle)
-            .child(
-                icon_button(
-                    "reader-scroll-mode",
-                    if self.scroll_mode.is_horizontal() { "columns-2" } else { "rows-3" },
-                    28.,
-                    15.,
-                    self.scroll_mode != ScrollMode::Vertical,
-                    false,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let next = match this.scroll_mode {
-                        ScrollMode::Vertical => ScrollMode::Horizontal,
-                        ScrollMode::Horizontal => ScrollMode::Wrapped,
-                        ScrollMode::Wrapped => ScrollMode::Vertical,
-                    };
-                    this.set_scroll_mode(next, cx);
-                })),
+            .debug_selector(|| "reader-appearance".into())
+            .tooltip(toolbar_tooltip("Page colors"))
+            .on_click(cx.listener(|this, _, _, cx| this.cycle_appearance(cx)))
+            .into_any_element(),
+            spread_toggle.into_any_element(),
+            icon_button(
+                "reader-scroll-mode",
+                if self.scroll_mode.is_horizontal() {
+                    "columns-2"
+                } else {
+                    "rows-3"
+                },
+                28.,
+                15.,
+                self.scroll_mode != ScrollMode::Vertical,
+                false,
+                theme,
             )
-            .child(v_divider(18., theme))
-            .child(
-                icon_button(
-                    "reader-tool-hl",
-                    "highlighter",
-                    28.,
-                    15.,
-                    self.active_tool == Some(AnnotationTool::Highlight),
-                    self.active_tool == Some(AnnotationTool::Highlight),
-                    theme,
-                )
-                .on_click(
-                    cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Highlight, cx)),
-                ),
-            )
-            .child(
-                icon_button(
-                    "reader-tool-note",
-                    "sticky-note",
-                    28.,
-                    15.,
-                    self.active_tool == Some(AnnotationTool::Note),
-                    self.active_tool == Some(AnnotationTool::Note),
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Note, cx))),
-            )
-            .child(
-                icon_button(
-                    "reader-tool-ul",
-                    "underline",
-                    28.,
-                    15.,
-                    self.active_tool == Some(AnnotationTool::Underline),
-                    self.active_tool == Some(AnnotationTool::Underline),
-                    theme,
-                )
-                .on_click(
-                    cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Underline, cx)),
-                ),
-            )
-            .child(
-                icon_button(
-                    "reader-tool-area",
-                    "square-dashed",
-                    28.,
-                    15.,
-                    self.active_tool == Some(AnnotationTool::Area),
-                    self.active_tool == Some(AnnotationTool::Area),
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Area, cx))),
-            )
-            .child(
-                icon_button(
-                    "reader-tool-ink",
-                    "pen-tool",
-                    28.,
-                    15.,
-                    self.active_tool == Some(AnnotationTool::Ink),
-                    self.active_tool == Some(AnnotationTool::Ink),
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Ink, cx))),
-            )
-            .child(
-                icon_button(
-                    "reader-tool-eraser",
-                    "eraser",
-                    28.,
-                    15.,
-                    self.active_tool == Some(AnnotationTool::Eraser),
-                    self.active_tool == Some(AnnotationTool::Eraser),
-                    theme,
-                )
-                .on_click(
-                    cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Eraser, cx)),
-                ),
-            )
-            .child(
-                div()
-                    .id("reader-tool-color")
-                    .flex()
-                    .flex_none()
-                    .size(px(26.))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_tool_color(cx)))
-                    .child(
-                        div()
-                            .size(px(12.))
-                            .rounded_full()
-                            .bg(active_tool_color)
-                            .border_1()
-                            .border_color(with_alpha(theme.foreground, 0.25)),
-                    ),
-            );
+            .tooltip(toolbar_tooltip("Scroll mode"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let next = match this.scroll_mode {
+                    ScrollMode::Vertical => ScrollMode::Horizontal,
+                    ScrollMode::Horizontal => ScrollMode::Wrapped,
+                    ScrollMode::Wrapped => ScrollMode::Vertical,
+                };
+                this.set_scroll_mode(next, cx);
+            }))
+            .into_any_element(),
+        ];
 
-        if is_narrow {
-            extra_tools = extra_tools.child(
-                icon_button("reader-print-btn", "printer", 28., 14., false, false, theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.print_document(cx))),
-            );
-        }
+        // Annotation tools + color swatch (Tier 3b overflow items)
+        let annotation_tools: Vec<AnyElement> = vec![
+            icon_button(
+                "reader-tool-hl",
+                "highlighter",
+                28.,
+                15.,
+                self.active_tool == Some(AnnotationTool::Highlight),
+                self.active_tool == Some(AnnotationTool::Highlight),
+                theme,
+            )
+            .tooltip(toolbar_tooltip("Highlight text"))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Highlight, cx)))
+            .into_any_element(),
+            icon_button(
+                "reader-tool-note",
+                "sticky-note",
+                28.,
+                15.,
+                self.active_tool == Some(AnnotationTool::Note),
+                self.active_tool == Some(AnnotationTool::Note),
+                theme,
+            )
+            .tooltip(toolbar_tooltip("Add note"))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Note, cx)))
+            .into_any_element(),
+            icon_button(
+                "reader-tool-ul",
+                "underline",
+                28.,
+                15.,
+                self.active_tool == Some(AnnotationTool::Underline),
+                self.active_tool == Some(AnnotationTool::Underline),
+                theme,
+            )
+            .tooltip(toolbar_tooltip("Underline text"))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Underline, cx)))
+            .into_any_element(),
+            icon_button(
+                "reader-tool-area",
+                "square-dashed",
+                28.,
+                15.,
+                self.active_tool == Some(AnnotationTool::Area),
+                self.active_tool == Some(AnnotationTool::Area),
+                theme,
+            )
+            .tooltip(toolbar_tooltip("Select area"))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Area, cx)))
+            .into_any_element(),
+            icon_button(
+                "reader-tool-ink",
+                "pen-tool",
+                28.,
+                15.,
+                self.active_tool == Some(AnnotationTool::Ink),
+                self.active_tool == Some(AnnotationTool::Ink),
+                theme,
+            )
+            .debug_selector(|| "reader-tool-ink".into())
+            .tooltip(toolbar_tooltip("Draw ink"))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Ink, cx)))
+            .into_any_element(),
+            icon_button(
+                "reader-tool-eraser",
+                "eraser",
+                28.,
+                15.,
+                self.active_tool == Some(AnnotationTool::Eraser),
+                self.active_tool == Some(AnnotationTool::Eraser),
+                theme,
+            )
+            .tooltip(toolbar_tooltip("Eraser"))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Eraser, cx)))
+            .into_any_element(),
+            div()
+                .id("reader-tool-color")
+                .debug_selector(|| "reader-tool-color".into())
+                .flex()
+                .flex_none()
+                .size(px(26.))
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .tooltip(toolbar_tooltip("Annotation color"))
+                .on_click(cx.listener(|this, _, _, cx| this.cycle_tool_color(cx)))
+                .child(
+                    div()
+                        .size(px(12.))
+                        .rounded_full()
+                        .bg(active_tool_color)
+                        .border_1()
+                        .border_color(with_alpha(theme.foreground, 0.25)),
+                )
+                .into_any_element(),
+        ];
 
-        if !plugin_buttons.is_empty() {
-            extra_tools = extra_tools.child(v_divider(18., theme));
-            for (idx, pbtn) in plugin_buttons.into_iter().enumerate() {
+        let plugin_tool_elements: Vec<AnyElement> = plugin_buttons
+            .into_iter()
+            .enumerate()
+            .map(|(idx, pbtn)| {
                 let icon_name = if pbtn.icon.trim().is_empty() {
                     "puzzle".to_owned()
                 } else {
@@ -6234,52 +6601,117 @@ impl ReaderView {
                 let label = pbtn.label.clone();
                 let plugin_id = pbtn.plugin_id.clone();
                 let action_id = pbtn.id.clone();
-                extra_tools = extra_tools.child(
-                    div()
-                        .id(SharedString::from(format!("reader-plugin-btn-{idx}")))
-                        .flex()
-                        .flex_none()
-                        .h(px(26.))
-                        .items_center()
-                        .gap(px(5.))
-                        .px(px(8.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.background)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let pid = plugin_id.clone();
-                            let aid = action_id.clone();
-                            this.state.update(cx, |s, cx| {
-                                s.run_menu_action(
-                                    MenuAction::RunPluginAction {
-                                        plugin_id: pid,
-                                        action_id: aid,
-                                    },
-                                    cx,
-                                );
-                            });
-                        }))
-                        .child(icon(&icon_name, 13., theme.primary_deep))
-                        .child(
-                            div()
-                                .text_size(px(11. * theme.scale))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .whitespace_nowrap()
-                                .child(label),
-                        ),
-                );
-            }
-        }
+                div()
+                    .id(SharedString::from(format!("reader-plugin-btn-{idx}")))
+                    .flex()
+                    .flex_none()
+                    .h(px(26.))
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let pid = plugin_id.clone();
+                        let aid = action_id.clone();
+                        this.state.update(cx, |s, cx| {
+                            s.run_menu_action(
+                                MenuAction::RunPluginAction {
+                                    plugin_id: pid,
+                                    action_id: aid,
+                                },
+                                cx,
+                            );
+                        });
+                    }))
+                    .child(icon(&icon_name, 13., theme.primary_deep))
+                    .child(
+                        div()
+                            .text_size(px(11. * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .child(label),
+                    )
+                    .into_any_element()
+            })
+            .collect();
 
-        // Center group: zoom (+ extra tools on desktop/tablet)
+        // Print button (in primary right_group when secondary tools fit; otherwise in overflow tray)
+        let print_btn = if layout.overflow_secondary_tools {
+            icon_button("reader-print-btn", "printer", 28., 14., false, false, theme)
+                .debug_selector(|| "reader-print-btn".into())
+                .tooltip(toolbar_tooltip("Print (Ctrl+P)"))
+                .on_click(cx.listener(|this, _, _, cx| this.print_document(cx)))
+                .into_any_element()
+        } else {
+            div()
+                .id("reader-print-btn")
+                .debug_selector(|| "reader-print-btn".into())
+                .flex()
+                .flex_none()
+                .h(px(28.))
+                .when(is_compact, |d| d.w(px(30.)).justify_center())
+                .items_center()
+                .gap(px(5.))
+                .when(!is_compact, |d| d.px(px(8.)))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .tooltip(toolbar_tooltip("Print (Ctrl+P)"))
+                .on_click(cx.listener(|this, _, _, cx| this.print_document(cx)))
+                .child(icon("printer", 14., theme.muted_foreground))
+                .when(!is_compact, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .child("Print"),
+                    )
+                })
+                .into_any_element()
+        };
+
+        // Read Aloud button (in primary right_group except in narrow density)
+        let read_aloud_btn = icon_button(
+            "reader-read-aloud",
+            "speech",
+            if is_narrow { 28. } else { 30. },
+            15.,
+            self.read_aloud_open(),
+            false,
+            theme,
+        )
+        .debug_selector(|| "reader-read-aloud".into())
+        .tooltip(toolbar_tooltip("Read aloud"))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx)))
+        .into_any_element();
+
+        let mut overflow_items: Vec<AnyElement> = Vec::new();
+        let mut fit_toggle_opt = Some(fit_toggle_btn.into_any_element());
+        let mut secondary_page_opt = Some(secondary_page_tools);
+        let mut annotation_tools_opt = Some(annotation_tools);
+        let mut plugin_tools_opt = Some(plugin_tool_elements);
+        let mut print_btn_opt = Some(print_btn);
+        let mut read_aloud_btn_opt = Some(read_aloud_btn);
+
+        // Center group: zoom (+ fitting tool groups). Overflow is hidden as a hard
+        // collision barrier so center controls can never paint over left/right groups.
         let mut center_group = div()
+            .debug_selector(|| "reader-toolbar-center".into())
             .flex()
             .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .flex_row()
             .items_center()
             .justify_center()
@@ -6295,6 +6727,7 @@ impl ReaderView {
                     theme,
                 )
                 .debug_selector(|| "reader-zoom-out".into())
+                .tooltip(toolbar_tooltip("Zoom out"))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_reader(window, cx);
                     if this.reading_view && this.reading_lightbox.is_some() {
@@ -6309,16 +6742,30 @@ impl ReaderView {
             .child(
                 div()
                     .id("reader-zoom-readout")
+                    .debug_selector(|| "reader-zoom-readout".into())
                     .flex()
                     .flex_none()
                     .h(px(26.))
-                    .min_w(px(if is_narrow { 38. } else { 60. }))
+                    .min_w(px(if is_narrow {
+                        38.
+                    } else if is_compact {
+                        44.
+                    } else {
+                        60.
+                    }))
                     .items_center()
                     .justify_center()
-                    .px(px(if is_narrow { 4. } else { 6. }))
+                    .px(px(if is_narrow {
+                        4.
+                    } else if is_compact {
+                        5.
+                    } else {
+                        6.
+                    }))
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
+                    .tooltip(toolbar_tooltip("Cycle zoom mode"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.focus_reader(window, cx);
                         if this.reading_view && this.reading_lightbox.is_some() {
@@ -6346,6 +6793,7 @@ impl ReaderView {
                     theme,
                 )
                 .debug_selector(|| "reader-zoom-in".into())
+                .tooltip(toolbar_tooltip("Zoom in"))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_reader(window, cx);
                     if this.reading_view && this.reading_lightbox.is_some() {
@@ -6358,37 +6806,55 @@ impl ReaderView {
                 })),
             );
 
-        let mut extra_tools_opt = Some(extra_tools);
-
-        if !is_narrow {
-            center_group = center_group
-                .child(
-                    icon_button(
-                        "reader-fit-toggle",
-                        "maximize-2",
-                        28.,
-                        15.,
-                        self.zoom_mode != ZoomMode::Custom,
-                        false,
-                        theme,
-                    )
-                    .debug_selector(|| "reader-fit-toggle".into())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.focus_reader(window, cx);
-                        if this.reading_view && this.reading_lightbox.is_some() {
-                            this.lightbox_reset_zoom(cx);
-                        } else if this.reading_view {
-                            this.reading_reset_zoom(cx);
-                        } else {
-                            this.toggle_fit_mode(cx);
-                        }
-                    })),
-                )
-                .child(v_divider(18., theme))
-                .children(extra_tools_opt.take());
+        if layout.overflow_fit_and_read_aloud {
+            if let Some(btn) = fit_toggle_opt.take() {
+                overflow_items.push(btn);
+            }
+        } else if let Some(btn) = fit_toggle_opt.take() {
+            center_group = center_group.child(btn);
         }
 
-        // Inline find bar widget (in primary row when wide, or full-width second strip when narrow)
+        if layout.overflow_secondary_tools {
+            if let Some(items) = secondary_page_opt.take() {
+                overflow_items.extend(items);
+            }
+        } else if let Some(items) = secondary_page_opt.take() {
+            center_group = center_group.child(v_divider(18., theme)).children(items);
+        }
+
+        if layout.overflow_annotation_tools {
+            if let Some(items) = annotation_tools_opt.take() {
+                if !overflow_items.is_empty() {
+                    overflow_items.push(v_divider(18., theme).into_any_element());
+                }
+                overflow_items.extend(items);
+            }
+        } else if let Some(items) = annotation_tools_opt.take() {
+            center_group = center_group.child(v_divider(18., theme)).children(items);
+        }
+
+        if layout.overflow_secondary_tools {
+            if let Some(btn) = print_btn_opt.take() {
+                overflow_items.push(btn);
+            }
+            if layout.overflow_fit_and_read_aloud {
+                if let Some(btn) = read_aloud_btn_opt.take() {
+                    overflow_items.push(btn);
+                }
+            }
+            if let Some(plugins) = plugin_tools_opt.take() {
+                if !plugins.is_empty() {
+                    overflow_items.push(v_divider(18., theme).into_any_element());
+                    overflow_items.extend(plugins);
+                }
+            }
+        } else if let Some(plugins) = plugin_tools_opt.take() {
+            if !plugins.is_empty() {
+                center_group = center_group.child(v_divider(18., theme)).children(plugins);
+            }
+        }
+
+        // Inline find bar widget (in primary row when Tier 0/1 fits, or full-width second strip in Tier 2/3)
         let build_find_bar = |full_width: bool, cx: &mut Context<Self>| {
             let match_counter = if self.find_matches.is_empty() {
                 if self.find_query.trim().is_empty() {
@@ -6401,6 +6867,9 @@ impl ReaderView {
             };
 
             div()
+                .when(!full_width, |d| {
+                    d.debug_selector(|| "reader-find-inline".into())
+                })
                 .flex()
                 .when(full_width, |d| d.flex_1().w_full())
                 .when(!full_width, |d| d.flex_none())
@@ -6456,60 +6925,24 @@ impl ReaderView {
                 )
         };
 
-        // Right group: Print + find toggle + inline find bar + Reading view button (+ narrow tools toggle)
+        // Right group: Print (when inline) + Read aloud (when inline) + Find + Reading view (+ overflow toggle)
         let mut right_group = div()
+            .debug_selector(|| "reader-toolbar-right".into())
             .flex()
             .flex_none()
             .flex_row()
             .items_center()
             .gap(px(if is_narrow { 3. } else { 6. }));
 
-        if !is_narrow {
-            right_group = right_group.child(
-                div()
-                    .id("reader-print-btn")
-                    .flex()
-                    .flex_none()
-                    .h(px(28.))
-                    .items_center()
-                    .gap(px(5.))
-                    .px(px(if is_compact { 7. } else { 8. }))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(cx.listener(|this, _, _, cx| this.print_document(cx)))
-                    .child(icon("printer", 14., theme.muted_foreground))
-                    .when(!is_compact, |d| {
-                        d.child(
-                            div()
-                                .text_size(px(11.5 * theme.scale))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .whitespace_nowrap()
-                                .child("Print"),
-                        )
-                    }),
-            );
+        if let Some(btn) = print_btn_opt.take() {
+            right_group = right_group.child(btn);
         }
 
-        right_group = right_group.child(
-            icon_button(
-                "reader-read-aloud",
-                "speech",
-                if is_narrow { 28. } else { 30. },
-                15.,
-                self.read_aloud_open(),
-                false,
-                theme,
-            )
-            .debug_selector(|| "reader-read-aloud".into())
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx))),
-        );
+        if let Some(btn) = read_aloud_btn_opt.take() {
+            right_group = right_group.child(btn);
+        }
 
-        if self.find_open && !is_narrow {
+        if layout.inline_find {
             right_group = right_group.child(build_find_bar(false, cx));
         } else {
             right_group = right_group.child(
@@ -6522,6 +6955,8 @@ impl ReaderView {
                     false,
                     theme,
                 )
+                .debug_selector(|| "reader-find-open".into())
+                .tooltip(toolbar_tooltip("Find in document (Ctrl+F)"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     if this.find_open {
                         this.close_find(window, cx);
@@ -6532,15 +6967,18 @@ impl ReaderView {
             );
         }
 
-        // Reading view button (icon-only when compact/narrow)
+        // Reading view button (icon-only with tooltip when compact/narrow)
         let reading_on = self.reading_view;
         let show_reading_label = !is_compact;
         let reading_btn = div()
             .id("reader-reading-view")
+            .debug_selector(|| "reader-reading-view".into())
             .flex()
             .flex_none()
             .h(px(if is_narrow { 28. } else { 32. }))
-            .when(!show_reading_label, |d| d.w(px(30.)))
+            .when(!show_reading_label, |d| {
+                d.w(px(if is_narrow { 28. } else { 30. }))
+            })
             .items_center()
             .justify_center()
             .gap(px(6.))
@@ -6555,6 +6993,7 @@ impl ReaderView {
             .cursor_pointer()
             .when(reading_on, |d| d.bg(theme.accent))
             .hover(move |s| s.bg(hover_bg))
+            .tooltip(toolbar_tooltip("Reading view"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.set_reading_view(!this.reading_view, cx);
             }))
@@ -6580,8 +7019,9 @@ impl ReaderView {
 
         right_group = right_group.child(reading_btn);
 
-        if is_narrow {
-            let tools_active = self.narrow_tools_open || self.active_tool.is_some();
+        if layout.show_overflow_toggle {
+            let tools_active = self.narrow_tools_open
+                || (layout.overflow_annotation_tools && self.active_tool.is_some());
             right_group = right_group.child(
                 icon_button(
                     "reader-narrow-tools-toggle",
@@ -6592,6 +7032,8 @@ impl ReaderView {
                     self.narrow_tools_open,
                     theme,
                 )
+                .debug_selector(|| "reader-narrow-tools-toggle".into())
+                .tooltip(toolbar_tooltip("More toolbar tools"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.narrow_tools_open = !this.narrow_tools_open;
                     cx.notify();
@@ -6628,35 +7070,37 @@ impl ReaderView {
             .min_w_0()
             .child(primary_row);
 
-        if let Some(bar) = self.render_read_aloud_bar(theme, is_narrow, cx) {
+        if let Some(bar) = self.render_read_aloud_bar(theme, eff_w < 640.0, cx) {
             wrapper = wrapper.child(bar);
         }
 
-        if is_narrow && self.narrow_tools_open {
-            if let Some(extra_tools) = extra_tools_opt.take() {
-                wrapper = wrapper.child(
-                    div()
-                        .id("reader-toolbar-secondary")
-                        .debug_selector(|| "reader-toolbar-secondary".into())
-                        .flex()
-                        .flex_none()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .bg(theme.topbar)
-                        .px(px(8.))
-                        .py(px(5.))
-                        .child(extra_tools),
-                );
-            }
+        if layout.show_overflow_toggle && self.narrow_tools_open && !overflow_items.is_empty() {
+            wrapper = wrapper.child(
+                div()
+                    .id("reader-toolbar-secondary")
+                    .debug_selector(|| "reader-toolbar-secondary".into())
+                    .flex()
+                    .flex_none()
+                    .flex_row()
+                    .flex_wrap()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(4.))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.topbar)
+                    .px(px(8.))
+                    .py(px(5.))
+                    .children(overflow_items),
+            );
         }
 
-        if is_narrow && self.find_open {
+        if layout.find_in_strip {
             wrapper = wrapper.child(
                 div()
                     .id("reader-toolbar-find-strip")
+                    .debug_selector(|| "reader-toolbar-find-strip".into())
                     .flex()
                     .flex_none()
                     .w_full()
@@ -9330,5 +9774,98 @@ mod tests {
         let pin_bounds = selection_anchor_rect(&pin);
         assert!((pin_bounds.x - 0.35).abs() < 1e-4);
         assert!((pin_bounds.y - 0.72).abs() < 1e-4);
+    }
+
+    #[test]
+    fn toolbar_layout_primary_width_fits_budget_across_viewports() {
+        let widths = [480.0_f32, 640.0, 900.0, 1080.0, 1240.0, 1440.0, 1600.0];
+        for &eff_w in &widths {
+            for find_open in [false, true] {
+                for reading_view in [false, true] {
+                    for show_color_swatches in [false, true] {
+                        let layout = ToolbarLayout::compute(
+                            eff_w,
+                            find_open,
+                            reading_view,
+                            show_color_swatches,
+                        );
+                        assert!(
+                            layout.estimated_primary_width <= eff_w,
+                            "primary row estimate ({}) exceeded eff_w={eff_w} (find_open={find_open}, reading_view={reading_view}, swatches={show_color_swatches}): {layout:?}",
+                            layout.estimated_primary_width,
+                        );
+                        if !find_open {
+                            assert!(
+                                !layout.inline_find && !layout.find_in_strip,
+                                "closed Find must not claim inline or strip layout at eff_w={eff_w}"
+                            );
+                        } else {
+                            assert_ne!(
+                                layout.inline_find, layout.find_in_strip,
+                                "open Find must be either inline or in the second-row strip at eff_w={eff_w}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toolbar_layout_cascades_cleanly_across_tiers() {
+        // Wide viewport: Tier 0 full labels, inline Find, no overflow toggle.
+        let wide_closed = ToolbarLayout::compute(1600.0, false, false, true);
+        assert!(!wide_closed.compact_labels);
+        assert!(!wide_closed.show_overflow_toggle);
+        let wide_open = ToolbarLayout::compute(1600.0, true, false, true);
+        assert!(!wide_open.compact_labels);
+        assert!(wide_open.inline_find);
+        assert!(!wide_open.find_in_strip);
+        assert!(!wide_open.show_overflow_toggle);
+
+        // 1440px with Find open: Tier 1 compact labels keeps inline Find without hiding tools.
+        let lap_open = ToolbarLayout::compute(1440.0, true, false, true);
+        assert!(lap_open.compact_labels);
+        assert!(lap_open.inline_find);
+        assert!(!lap_open.find_in_strip);
+        assert!(!lap_open.show_overflow_toggle);
+
+        // 1080px / 1120px with Find open: Tier 2 drops Find to second-row strip before hiding tools.
+        let mid_open = ToolbarLayout::compute(1080.0, true, false, true);
+        assert!(mid_open.compact_labels);
+        assert!(!mid_open.inline_find);
+        assert!(mid_open.find_in_strip);
+        assert!(!mid_open.show_overflow_toggle);
+
+        // 900px: Tier 3a overflows secondary page/view tools + Print while keeping annotation tools & Fit.
+        let med = ToolbarLayout::compute(900.0, false, false, true);
+        assert!(med.compact_labels);
+        assert!(med.overflow_secondary_tools);
+        assert!(!med.overflow_annotation_tools);
+        assert!(!med.overflow_fit_and_read_aloud);
+        assert!(med.show_overflow_toggle);
+
+        // 640px: Tier 3b also overflows annotation tools.
+        let tablet = ToolbarLayout::compute(640.0, true, false, true);
+        assert!(tablet.find_in_strip);
+        assert!(tablet.overflow_secondary_tools);
+        assert!(tablet.overflow_annotation_tools);
+        assert!(!tablet.overflow_fit_and_read_aloud);
+        assert!(tablet.show_overflow_toggle);
+
+        // 480px: Tier 3c switches to narrow density and moves Fit + Read aloud into the tray too.
+        let narrow = ToolbarLayout::compute(480.0, true, false, true);
+        assert!(narrow.narrow_density);
+        assert!(narrow.find_in_strip);
+        assert!(narrow.overflow_secondary_tools);
+        assert!(narrow.overflow_annotation_tools);
+        assert!(narrow.overflow_fit_and_read_aloud);
+        assert!(narrow.show_overflow_toggle);
+
+        // Extra plugin buttons are accounted for in the budget and trigger overflow instead of clipping.
+        let with_plugins = ToolbarLayout::compute_with_plugins(1080.0, false, false, true, 3);
+        assert!(with_plugins.estimated_primary_width <= 1080.0);
+        assert!(with_plugins.overflow_secondary_tools);
+        assert!(with_plugins.show_overflow_toggle);
     }
 }
