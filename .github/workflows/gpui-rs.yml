@@ -88,6 +88,16 @@ jobs:
           restore-keys: |
             cargo-registry-${{ runner.os }}-
 
+      - &cache-forge-native
+        name: Cache Forge native C/C++ object cache (Linux, macOS)
+        if: runner.os != 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.forge/native-cache
+          key: forge-native-v1-${{ runner.os }}-${{ hashFiles('gpui-rs/Cargo.lock', 'core/native/Cargo.lock') }}
+          restore-keys: |
+            forge-native-v1-${{ runner.os }}-
+
       # Linux, macOS, and Windows (experimental MSVC) compile with Forge (https://github.com/0xtlt/forge),
       # a Rust code generator that replaces LLVM. A crate Forge cannot compile falls back to LLVM
       # (one `forge: warning:` line each). Forge has its own S3 build store (`forge/`), replacing kache.
@@ -111,6 +121,7 @@ jobs:
           {
             echo "RUSTUP_TOOLCHAIN=1.100.1" # Forge's backend plugin must match rustc exactly
             echo "ZN_CARGO=forge"           # read by gpui-rs/scripts/bundle-standalone.sh and the test steps
+            echo "FORGE_NATIVE_CACHE=1"     # persist build.rs C/C++ objects in ~/.forge/native-cache even if ccache is on PATH
             if [ -n "$S3_BUCKET" ]; then
               echo "FORGE_STORE_S3_BUCKET=$S3_BUCKET"
               echo "FORGE_STORE_S3_ENDPOINT=$S3_ENDPOINT"
@@ -293,6 +304,7 @@ jobs:
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - *cache-cargo-registry
+      - *cache-forge-native
       - *install-forge
 
       - name: Fetch optional citeproc_commonjs.js (for Brimstone citeproc-js tests)
@@ -408,6 +420,7 @@ jobs:
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - *cache-cargo-registry
+      - *cache-forge-native
       - *install-forge
       - *install-forge-windows
 
@@ -519,6 +532,7 @@ jobs:
 
       - *verify-release-tag
       - *cache-cargo-registry
+      - *cache-forge-native
       - *install-forge
 
       - name: Verify static vendor assets (icons from gpui-rs/assets/icons)
