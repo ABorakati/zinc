@@ -1043,11 +1043,14 @@ mod tests {
             LinkTarget::Page(PageTarget { page: 1, .. })
         ));
 
-        // Two threads at once: the second gets its own instance.
+        // Two threads at once: hold the first slot so the worker deterministically
+        // spawns a second pooled instance instead of racing a fast mock render.
+        let held = session.take_slot().expect("take first slot");
         let other = session.clone();
         let worker = thread::spawn(move || other.render_page(1, 200, 259).map(|i| i.width));
-        assert_eq!(session.render_page(2, 120, 155).expect("render").width, 120);
         assert_eq!(worker.join().unwrap().expect("render in thread"), 200);
+        session.give_back(held);
+        assert_eq!(session.render_page(2, 120, 155).expect("render").width, 120);
         assert_eq!(lock(&session.inner.pool).live, 2);
 
         // Out-of-range page and invalid magic rejection.
