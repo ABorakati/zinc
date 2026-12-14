@@ -214,6 +214,44 @@ fn in_storage(data_dir: &str, p: &str) -> bool {
     relative_under_platform(p, &storage, cfg!(windows), None).is_some()
 }
 
+/// True when `p` is a safe absolute path to an existing file inside another Zotero
+/// storage folder for this exact attachment key (`.../storage/<key>/<filename>`).
+fn is_existing_storage_file(key: &str, p: &str, fs: &dyn FsBackend) -> bool {
+    if !is_abs_path(p) || p.contains('\0') || !valid_key(key) || p.ends_with(['/', '\\']) {
+        return false;
+    }
+    let mut rev = p.rsplit(['/', '\\']);
+    let Some(file_seg) = rev.next().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let mut non_empty = rev.filter(|s| !s.is_empty());
+    let Some(key_seg) = non_empty.next() else {
+        return false;
+    };
+    let Some(storage_seg) = non_empty.next() else {
+        return false;
+    };
+    let storage_ok = if cfg!(windows) {
+        storage_seg.eq_ignore_ascii_case("storage")
+    } else {
+        storage_seg == "storage"
+    };
+    let key_ok = if cfg!(windows) {
+        key_seg.eq_ignore_ascii_case(key)
+    } else {
+        key_seg == key
+    };
+    if !storage_ok
+        || !key_ok
+        || file_seg == "."
+        || file_seg == ".."
+        || non_empty.any(|seg| seg == "." || seg == "..")
+    {
+        return false;
+    }
+    fs.exists(p)
+}
+
 fn attachment_path(
     data_dir: &str,
     fs: &dyn FsBackend,
@@ -235,7 +273,7 @@ fn attachment_path(
     }
     let mut kept = existing.map(str::to_owned);
     if let Some(ref e) = kept {
-        if !in_storage(data_dir, e) {
+        if !in_storage(data_dir, e) && !is_existing_storage_file(key, e, fs) {
             kept = None;
         }
     }
@@ -2178,5 +2216,152 @@ mod tests {
         assert_eq!(res.library_version, 7);
         assert_eq!(res.applied, 0);
         assert_eq!(res.fetched, 0);
+    }
+
+    #[test]
+    fn preserves_existing_zotero_storage_path_across_metadata_pull() {
+        let base = std::env::temp_dir().join(format!(
+            "zn-websync-zotero-storage-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let zotero_dir = base.join("zotero");
+        let zinc_dir = base.join("zinc");
+        let snap_dir = zotero_dir.join("storage").join("SNAP0001");
+        let other_dir = zotero_dir.join("storage").join("OTHER001");
+        let outside_dir = zotero_dir.join("outside");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(zinc_dir.join("storage")).unwrap();
+
+        let zotero_snap = snap_dir.join("snapshot.html");
+        std::fs::write(&zotero_snap, b"<html>snapshot</html>").unwrap();
+        let wrong_key_file = other_dir.join("snapshot.html");
+        std::fs::write(&wrong_key_file, b"<html>other</html>").unwrap();
+        let outside_file = outside_dir.join("snapshot.html");
+        std::fs::write(&outside_file, b"<html>outside</html>").unwrap();
+
+        let zotero_snap_str = zotero_snap.to_string_lossy().into_owned();
+        let wrong_key_str = wrong_key_file.to_string_lossy().into_owned();
+        let outside_str = outside_file.to_string_lossy().into_owned();
+        let missing_str = snap_dir.join("missing.html").to_string_lossy().into_owned();
+        let zinc_dir_str = zinc_dir.to_string_lossy().into_owned();
+
+        let meta: Map<String, Value> = serde_json::from_value(json!({
+            "itemType": "attachment",
+            "linkMode": "imported_url",
+            "contentType": "text/html",
+            "filename": "snapshot.html",
+            "title": "Updated Snapshot Title"
+        }))
+        .unwrap();
+
+        // 1. Existing Zotero storage/<key>/<file> path on disk is preserved when Zinc's data_dir differs
+        assert_eq!(
+            attachment_path(&zinc_dir_str, &NativeFs, "SNAP0001", &meta, Some(&zotero_snap_str)),
+            Some(zotero_snap_str.clone())
+        );
+        // 2. Outside non-storage paths, wrong-key storage paths, and missing files are still rejected
+        assert_eq!(
+            attachment_path(&zinc_dir_str, &NativeFs, "SNAP0001", &meta, Some(&outside_str)),
+            None
+        );
+        assert_eq!(
+            attachment_path(&zinc_dir_str, &NativeFs, "SNAP0001", &meta, Some(&wrong_key_str)),
+            None
+        );
+        assert_eq!(
+            attachment_path(&zinc_dir_str, &NativeFs, "SNAP0001", &meta, Some(&missing_str)),
+            None
+        );
+
+        // 3. End-to-end pull_once preserves the Zotero storage path in SQLite
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute(
+            "INSERT INTO items(key, library_id, item_type, title, data, date_added, date_modified) \
+             VALUES('PARENT01', 1, 'journalArticle', 'Parent', '{\"key\":\"PARENT01\",\"itemType\":\"journalArticle\"}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO items(key, library_id, item_type, parent_key, title, data, date_added, date_modified) \
+             VALUES('SNAP0001', 1, 'attachment', 'PARENT01', 'Snapshot', '{\"key\":\"SNAP0001\",\"itemType\":\"attachment\",\"linkMode\":\"imported_url\"}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path, url) \
+             VALUES('SNAP0001', 'imported_url', 'text/html', ?, 'https://example.org')",
+            &[SqlValue::Text(zotero_snap_str.clone())],
+        )
+        .unwrap();
+
+        let client = ZoteroWebClient::new(ClientOptions::with_key_getter(Arc::new(|| {
+            Ok(Some("k".into()))
+        })));
+        let http = TestHttp {
+            handler: Box::new(|req| {
+                let mut headers = BTreeMap::new();
+                headers.insert("Last-Modified-Version".into(), "4".into());
+                if req.url.contains("format=versions") && req.url.contains("/items") {
+                    return HttpResponse {
+                        status: 200,
+                        headers,
+                        body: br#"{"SNAP0001":4}"#.to_vec(),
+                    };
+                }
+                if req.url.contains("/items") && req.url.contains("itemKey=SNAP0001") {
+                    return HttpResponse {
+                        status: 200,
+                        headers,
+                        body: serde_json::to_vec(&json!([{
+                            "key": "SNAP0001",
+                            "version": 4,
+                            "data": {
+                                "key": "SNAP0001",
+                                "version": 4,
+                                "itemType": "attachment",
+                                "parentItem": "PARENT01",
+                                "linkMode": "imported_url",
+                                "contentType": "text/html",
+                                "filename": "snapshot.html",
+                                "title": "Updated Snapshot Title",
+                                "url": "https://example.org"
+                            }
+                        }]))
+                        .unwrap(),
+                    };
+                }
+                HttpResponse {
+                    status: 200,
+                    headers,
+                    body: b"[]".to_vec(),
+                }
+            }),
+        };
+        let ctx = PullContext {
+            db: &db,
+            fs: &NativeFs,
+            http: &http,
+            client: &client,
+            user_id: 42,
+            ref_lib: None,
+            data_dir: &zinc_dir_str,
+            files_config: None,
+            zotero_base: None,
+            now_iso: Some("2026-06-01T00:00:00Z"),
+        };
+        let res = pull_once(&ctx).unwrap();
+        assert_eq!(res.applied, 1);
+        let rows = db
+            .query_rows(
+                "SELECT path FROM attachments WHERE item_key = 'SNAP0001'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows[0].get_str("path"), Some(zotero_snap_str.as_str()));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

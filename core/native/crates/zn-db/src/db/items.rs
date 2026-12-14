@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::db::attachments::{
-    PrimaryAttachment, insert_attachment_row, pick_primary, resolve_stored_path_with_base,
+    PrimaryAttachment, content_rank, insert_attachment_row, resolve_stored_path_with_base,
     update_attachment_fields,
 };
 use crate::db::collections::collection_exists;
@@ -774,7 +774,7 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
     let keys: Vec<&str> = rows.iter().filter_map(|r| r.get_str("key")).collect();
     let keys_json = serde_json::to_string(&keys)?;
     let kid_rows = db.query_rows(
-        "SELECT i.parent_key AS parent, i.key, i.item_type, a.content_type
+        "SELECT i.parent_key AS parent, i.key, i.item_type, a.link_mode, a.content_type
          FROM json_each(?) j CROSS JOIN items i ON i.parent_key = j.value
          LEFT JOIN attachments a ON a.item_key = i.key
          WHERE i.deleted = 0 AND i.item_type IN ('attachment', 'note')
@@ -785,9 +785,10 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
     struct Kid<'a> {
         key: &'a str,
         item_type: &'a str,
+        link_mode: Option<&'a str>,
         content_type: Option<&'a str>,
     }
-    let mut by_parent: HashMap<&str, Vec<Kid<'_>>> = HashMap::new();
+    let mut by_parent: HashMap<&str, Vec<Kid<'_>>> = HashMap::with_capacity(rows.len().min(kid_rows.len()));
     for kr in &kid_rows {
         let Some(parent) = kr.get_str("parent") else {
             continue;
@@ -796,10 +797,12 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
             continue;
         };
         let it = kr.get_str("item_type").unwrap_or("");
+        let lm = kr.get_str("link_mode");
         let ct = kr.get_str("content_type");
         by_parent.entry(parent).or_default().push(Kid {
             key: k,
             item_type: it,
+            link_mode: lm,
             content_type: ct,
         });
     }
@@ -808,12 +811,27 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
     for r in rows {
         let key = r.get_str("key").unwrap_or("").to_owned();
         let kids = by_parent.get(key.as_str()).map(Vec::as_slice).unwrap_or(&[]);
-        let atts: Vec<(&str, Option<&str>)> = kids
-            .iter()
-            .filter(|c| c.item_type == "attachment")
-            .map(|c| (c.key, c.content_type))
-            .collect();
-        let attachment_count = atts.len() as i64;
+        let mut attachment_count = 0i64;
+        let mut best_rank = 99u8;
+        let mut primary_key: Option<&str> = None;
+        let mut primary_ct: Option<&str> = None;
+        for c in kids {
+            if c.item_type == "attachment" {
+                attachment_count += 1;
+                if c.link_mode != Some("linked_url") {
+                    let rank = content_rank(c.content_type);
+                    if rank < best_rank {
+                        best_rank = rank;
+                        primary_key = Some(c.key);
+                        primary_ct = c.content_type;
+                    }
+                }
+            }
+        }
+        let primary_attachment = primary_key.map(|k| PrimaryAttachment {
+            key: k.to_owned(),
+            content_type: primary_ct.unwrap_or("").to_owned(),
+        });
         let note_count = kids.len() as i64 - attachment_count;
         out.push(ItemSummary {
             key,
@@ -823,7 +841,7 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
             year: r.get_i64("year"),
             publication: r.get_str("publication").map(str::to_owned),
             date_added: r.get_str("date_added").unwrap_or("").to_owned(),
-            primary_attachment: pick_primary(&atts),
+            primary_attachment,
             attachment_count,
             note_count,
             fields: None,
@@ -2365,6 +2383,119 @@ pub fn find_existing_by_identifiers(
     }
     sync_item_ident(db)?;
     candidate_item_keys(db, library_id, ids)
+}
+
+/// Lightweight summary of one item whose `deleted` flag was updated by [`set_items_deleted`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedItemChange {
+    pub key: String,
+    pub item_type: String,
+    pub parent_key: Option<String>,
+    pub was_deleted: bool,
+    pub collections: Vec<String>,
+    pub had_tags: bool,
+}
+
+/// Set or clear the `deleted` flag on `keys` in a single transaction, returning lightweight
+/// metadata for each updated item so callers can patch UI state without reloading the library.
+/// Missing or read-only-library keys are skipped.
+pub fn set_items_deleted(
+    db: &dyn SqlBackend,
+    keys: &[String],
+    deleted: bool,
+) -> CoreResult<Vec<DeletedItemChange>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = resolve_now_iso(db, None);
+    let deleted_flag = i64::from(deleted);
+    let mut changes = Vec::with_capacity(keys.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(keys.len());
+    let mut writable_libs: HashMap<i64, bool> = HashMap::new();
+
+    in_tx(db, || {
+        for key in keys {
+            if !seen.insert(key.as_str()) {
+                continue;
+            }
+            let rows = db.query_rows(
+                "SELECT data, library_id, parent_key, item_type, deleted FROM items WHERE key = ?",
+                &[SqlValue::Text(key.clone())],
+            )?;
+            let Some(row) = rows.first() else {
+                continue;
+            };
+            let lib = row.get_i64("library_id").unwrap_or(USER_LIBRARY);
+            let is_writable = match writable_libs.get(&lib).copied() {
+                Some(ok) => ok,
+                None => {
+                    let ok = assert_writable(db, lib).is_ok();
+                    writable_libs.insert(lib, ok);
+                    ok
+                }
+            };
+            if !is_writable {
+                continue;
+            }
+
+            let was_deleted = row.get_i64("deleted").unwrap_or(0) != 0;
+            let parent_key = row
+                .get_str("parent_key")
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let item_type = row.get_str("item_type").unwrap_or("").to_owned();
+            let raw_data = row.get_str("data").unwrap_or("{}");
+            let mut data: Map<String, Value> = serde_json::from_str(raw_data)?;
+            if deleted {
+                data.insert("deleted".into(), Value::from(1));
+            } else {
+                data.remove("deleted");
+            }
+            data.insert("dateModified".into(), Value::String(now.clone()));
+            let data_json = serde_json::to_string(&data)?;
+
+            db.execute(
+                "UPDATE items SET data = ?, date_modified = ?, deleted = ? WHERE key = ?",
+                &[
+                    SqlValue::Text(data_json),
+                    SqlValue::Text(now.clone()),
+                    SqlValue::Integer(deleted_flag),
+                    SqlValue::Text(key.clone()),
+                ],
+            )?;
+
+            let collections = if parent_key.is_none() {
+                db.query_rows(
+                    "SELECT collection_key FROM collection_items WHERE item_key = ?",
+                    &[SqlValue::Text(key.clone())],
+                )?
+                .into_iter()
+                .filter_map(|r| r.get_str("collection_key").map(str::to_owned))
+                .collect()
+            } else {
+                Vec::new()
+            };
+
+            let had_tags = !db
+                .query_rows(
+                    "SELECT 1 FROM item_tags WHERE item_key = ? LIMIT 1",
+                    &[SqlValue::Text(key.clone())],
+                )?
+                .is_empty();
+
+            changes.push(DeletedItemChange {
+                key: key.clone(),
+                item_type,
+                parent_key,
+                was_deleted,
+                collections,
+                had_tags,
+            });
+        }
+        Ok(())
+    })?;
+
+    Ok(changes)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -4024,5 +4155,99 @@ mod tests {
         db.execute_batch("PRAGMA query_only = OFF;").unwrap();
         assert_eq!(lookup_key(&db, &q).as_deref(), Some("RDONLY01"));
         assert!(ident_table_exists(&db));
+    }
+
+    #[test]
+    fn set_items_deleted_batches_updates_and_reports_metadata() {
+        let db = build_fixture();
+        let mut note_map = Map::new();
+        note_map.insert("itemType".into(), json!("note"));
+        note_map.insert("parentItem".into(), json!("AAAAAAA1"));
+        note_map.insert("note".into(), json!("<p>child note</p>"));
+        let child_note =
+            create_item(&db, &note_map, None, CreateItemOptions::default()).unwrap();
+        let child_key = child_note.data["key"].as_str().unwrap().to_owned();
+
+        add_tags(&db, "BBBBBBB2", &["TagOne".into()]).unwrap();
+
+        let changes = set_items_deleted(
+            &db,
+            &[
+                child_key.clone(),
+                "BBBBBBB2".to_owned(),
+                "MISSING1".to_owned(),
+                child_key.clone(),
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(changes.len(), 2);
+
+        let child_chg = changes.iter().find(|c| c.key == child_key).unwrap();
+        assert_eq!(child_chg.item_type, "note");
+        assert_eq!(child_chg.parent_key.as_deref(), Some("AAAAAAA1"));
+        assert!(!child_chg.was_deleted);
+        assert!(child_chg.collections.is_empty());
+        assert!(!child_chg.had_tags);
+
+        let top_chg = changes.iter().find(|c| c.key == "BBBBBBB2").unwrap();
+        assert!(top_chg.parent_key.is_none());
+        assert!(!top_chg.was_deleted);
+        assert!(top_chg.had_tags);
+
+        // Child note is marked deleted in DB and excluded from parent's children.
+        let parent_det = get_item_detail(&db, "AAAAAAA1").unwrap().unwrap();
+        assert!(!parent_det.children.iter().any(|c| c.key == child_key));
+        let child_det = get_item_detail(&db, &child_key).unwrap().unwrap();
+        assert_eq!(child_det.data.get("deleted"), Some(&Value::from(1)));
+
+        // Restoring flips was_deleted = true and removes "deleted" from JSON.
+        let restored = set_items_deleted(&db, &[child_key.clone()], false).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert!(restored[0].was_deleted);
+        let child_det = get_item_detail(&db, &child_key).unwrap().unwrap();
+        assert!(child_det.data.get("deleted").is_none());
+        let parent_det = get_item_detail(&db, "AAAAAAA1").unwrap().unwrap();
+        assert!(parent_det.children.iter().any(|c| c.key == child_key));
+    }
+
+    #[test]
+    fn summarize_excludes_linked_url_from_primary_attachment_but_keeps_html_snapshot() {
+        let db = build_fixture();
+        // Attach a linked_url (text/html, no file) to BBBBBBB2: should NOT become primary_attachment.
+        let mut link = Map::new();
+        link.insert("itemType".into(), json!("attachment"));
+        link.insert("parentItem".into(), json!("BBBBBBB2"));
+        link.insert("linkMode".into(), json!("linked_url"));
+        link.insert("title".into(), json!("PubMed entry"));
+        link.insert("contentType".into(), json!("text/html"));
+        link.insert("url".into(), json!("https://pubmed.ncbi.nlm.nih.gov/12345/"));
+        create_item(&db, &link, None, CreateItemOptions::default()).unwrap();
+
+        let listed = list_items(&db, &ListOptions::default()).unwrap();
+        let b = listed.items.iter().find(|i| i.key == "BBBBBBB2").unwrap();
+        assert_eq!(b.attachment_count, 1);
+        assert!(
+            b.primary_attachment.is_none(),
+            "linked_url text/html should not be selected as primary_attachment"
+        );
+
+        // Attach a real imported_url HTML snapshot to BBBBBBB2: SHOULD become primary_attachment.
+        let mut snap = Map::new();
+        snap.insert("itemType".into(), json!("attachment"));
+        snap.insert("parentItem".into(), json!("BBBBBBB2"));
+        snap.insert("linkMode".into(), json!("imported_url"));
+        snap.insert("title".into(), json!("Snapshot"));
+        snap.insert("contentType".into(), json!("text/html"));
+        snap.insert("filename".into(), json!("index.html"));
+        let created = create_item(&db, &snap, None, CreateItemOptions::default()).unwrap();
+        let snap_key = created.data["key"].as_str().unwrap().to_owned();
+
+        let listed = list_items(&db, &ListOptions::default()).unwrap();
+        let b = listed.items.iter().find(|i| i.key == "BBBBBBB2").unwrap();
+        assert_eq!(b.attachment_count, 2);
+        let pa = b.primary_attachment.as_ref().expect("snapshot primary");
+        assert_eq!(pa.key, snap_key);
+        assert_eq!(pa.content_type, "text/html");
     }
 }

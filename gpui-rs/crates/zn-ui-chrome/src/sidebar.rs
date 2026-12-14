@@ -5,8 +5,8 @@ use gpui::ExternalPaths;
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window,
-    div, px, relative,
+    ParentElement, Pixels, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px, relative,
 };
 use zn_ui_state::{
     build_collection_rows, palette_hex, ActiveDialog, ActiveTab, AppState, Collection,
@@ -17,8 +17,8 @@ use zn_ui_state::{
 use zn_ui_theme::{
     ElasticScroll, ScrollEdges, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
     bidi::{auto_bidi, is_rtl},
-    collection_folder_color, count_badge, elastic_viewport, hot_call, icon, parse_hex_color,
-    sidebar_glow_layer, with_alpha,
+    PRESS_OFFSET, collection_folder_color, count_badge, elastic_viewport, hot_call, icon,
+    parse_hex_color, sidebar_glow_layer, with_alpha,
 };
 
 const TAG_LIMIT: usize = 500;
@@ -1041,11 +1041,13 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let hover_bg = with_alpha(theme.foreground, 0.05);
+        let glass = theme.glass;
         let id_click = hdr.id.clone();
         let section_for_menu = hdr.section.clone();
 
         let mut row = div()
             .id(("col-grp-hdr", idx))
+            .relative()
             .flex()
             .min_h(px(24.))
             .w_full()
@@ -1057,6 +1059,11 @@ impl SidebarView {
             .cursor_pointer()
             .when(add_top_gap, |d| d.mt(px(6.)))
             .hover(move |s| s.bg(hover_bg))
+            .active(move |s| {
+                s.bg(glass.pressed_fill(hover_bg))
+                    .shadow(glass.pressed_shadows())
+                    .top(px(PRESS_OFFSET))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 let gid = id_click.clone();
                 this.state.update(cx, |st, cx| {
@@ -2033,6 +2040,7 @@ fn section_header(
     on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let hover_bg = theme.border_soft;
+    let glass = theme.glass;
     let mut toggle = div()
         .id(id)
         .flex()
@@ -2044,8 +2052,6 @@ fn section_header(
         .pl(px(8.))
         .pr(px(4.))
         .py(px(4.))
-        .cursor_pointer()
-        .on_click(on_toggle)
         .child(icon(
             if open {
                 "chevron-down"
@@ -2074,6 +2080,8 @@ fn section_header(
     );
 
     let mut row = div()
+        .id(SharedString::from(format!("{id}-row")))
+        .relative()
         .flex()
         .flex_none()
         .min_h(px(26.))
@@ -2085,11 +2093,25 @@ fn section_header(
         .gap(px(4.))
         .rounded(px(8.))
         .pr(px(4.))
+        .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
+        .active(move |s| {
+            s.bg(glass.pressed_fill(hover_bg))
+                .shadow(glass.pressed_shadows())
+                .top(px(PRESS_OFFSET))
+        })
+        .on_click(on_toggle)
         .child(toggle);
 
     if let Some(act) = action {
-        row = row.child(act);
+        row = row.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(act),
+        );
     }
 
     row

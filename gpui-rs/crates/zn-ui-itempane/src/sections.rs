@@ -17,8 +17,9 @@ use zn_ui_theme::bidi::{
     Dir, auto_bidi, bidi_isolate, field_direction, is_rtl, safe_truncate_chars,
 };
 use zn_ui_theme::{
-    ThemeTokens, collection_folder_color, count_badge, glow_layer_rounded, icon, icon_button,
-    item_type_icon, item_type_label, parse_hex_color, scroll_thumb_overlay, with_alpha,
+    PRESS_OFFSET, ThemeTokens, collection_folder_color, count_badge, glow_layer_rounded, icon,
+    icon_button, item_type_icon, item_type_label, parse_hex_color, scroll_thumb_overlay,
+    with_alpha,
 };
 
 use crate::plugin_view::render_plugin_section;
@@ -69,7 +70,7 @@ fn render_section_frame(
     let head_border = theme.section_header_border();
     let glass = theme.glass;
 
-    // The glow and the hover fill cover the whole header row, edge to edge.
+    // The glow, hover fill, and press feedback cover the whole header row, edge to edge.
     let mut head_row = div()
         .id(SharedString::from(format!("ip-sec-head-{id}")))
         .relative()
@@ -81,7 +82,23 @@ fn render_section_frame(
         .gap(px(6.))
         .px(px(20.))
         .bg(head_bg)
+        .cursor_pointer()
         .hover(move |s| s.bg(head_hover))
+        .active(move |s| {
+            s.bg(glass.pressed_fill(head_hover))
+                .shadow(glass.pressed_shadows())
+                .top(px(PRESS_OFFSET))
+        })
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            this.state.update(cx, |s, cx| {
+                if s.collapsed_itempane_sections.contains(id) {
+                    s.collapsed_itempane_sections.remove(id);
+                } else {
+                    s.collapsed_itempane_sections.insert(id.to_owned());
+                }
+                cx.notify();
+            });
+        }))
         .border_b_1()
         .border_color(head_border)
         .child(glow_layer_rounded(theme, 0.))
@@ -91,25 +108,12 @@ fn render_section_frame(
         .child(
             div()
                 .id(SharedString::from(format!("ip-sec-toggle-{id}")))
-                .relative()
                 .flex()
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .items_center()
                 .gap(px(6.))
-                .cursor_pointer()
-                .active(move |s| s.bg(glass.pressed_fill(head_hover)).shadow(glass.pressed_shadows()).top(px(1.)))
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.state.update(cx, |s, cx| {
-                        if s.collapsed_itempane_sections.contains(id) {
-                            s.collapsed_itempane_sections.remove(id);
-                        } else {
-                            s.collapsed_itempane_sections.insert(id.to_owned());
-                        }
-                        cx.notify();
-                    });
-                }))
                 .child(icon(chevron, 12., theme.muted_foreground))
                 .child(icon(icon_name, 14., theme.muted_foreground))
                 .child(
@@ -126,7 +130,14 @@ fn render_section_frame(
         );
 
     if let Some(action) = right_action {
-        head_row = head_row.child(div().flex().flex_none().items_center().child(action));
+        head_row = head_row.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(action),
+        );
     }
     if let Some(sec) = edit_sec {
         head_row = head_row.child(section_move_controls(sec, theme, cx));
@@ -145,6 +156,7 @@ fn render_section_frame(
                 .rounded(px(5.))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                     this.state.update(cx, |s, cx| {
                         s.request_section_move(sec, SectionDestination::ItemPane, cx);
@@ -261,6 +273,7 @@ fn section_drag_handle(
         .rounded(px(5.))
         .cursor(CursorStyle::OpenHand)
         .hover(move |s| s.bg(hover))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_drag(
             DragSectionPayload {
                 section: sec,
@@ -316,6 +329,7 @@ fn section_move_controls(
         .flex_none()
         .items_center()
         .gap(px(2.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             btn("up", "arrow-up").on_click(cx.listener(move |this, _ev, _w, cx| {
                 this.state.update(cx, |s, cx| {
@@ -2511,10 +2525,22 @@ pub fn render_attachments_section(
                 } else {
                     "linked_file"
                 };
+                let is_snapshot = att.link_mode.as_deref() == Some("imported_url")
+                    && att
+                        .content_type
+                        .as_deref()
+                        .map(|ct| {
+                            let lower = ct.to_ascii_lowercase();
+                            lower.starts_with("text/html")
+                                || lower.starts_with("application/xhtml")
+                        })
+                        .unwrap_or(false);
                 let mode_badge = if is_url {
                     "Web Link"
                 } else if is_linked_file {
                     "Linked File"
+                } else if is_snapshot {
+                    "Snapshot"
                 } else {
                     "Stored Copy"
                 };

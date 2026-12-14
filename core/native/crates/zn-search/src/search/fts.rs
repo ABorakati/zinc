@@ -218,7 +218,11 @@ pub fn rebuild_search_index(db: &dyn SqlBackend) -> CoreResult<()> {
     })
 }
 
-pub(crate) fn index_item_inner(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
+fn index_item_with_dedup(
+    db: &dyn SqlBackend,
+    key: &str,
+    indexed_roots: Option<&mut HashSet<i64>>,
+) -> CoreResult<()> {
     let mut rows = db.query_rows(
         "SELECT rowid, key, title, publication, data, parent_key, item_type FROM items WHERE key = ?",
         &[SqlValue::Text(key.to_owned())],
@@ -247,6 +251,11 @@ pub(crate) fn index_item_inner(db: &dyn SqlBackend, key: &str) -> CoreResult<()>
     let Some(rowid) = row.get_i64("rowid") else {
         return Ok(());
     };
+    if let Some(roots) = indexed_roots
+        && !roots.insert(rowid)
+    {
+        return Ok(());
+    }
     db.execute("DELETE FROM search WHERE rowid = ?", &[SqlValue::Integer(rowid)])?;
 
     let item_type = row.get_str("item_type").unwrap_or("");
@@ -266,6 +275,10 @@ pub(crate) fn index_item_inner(db: &dyn SqlBackend, key: &str) -> CoreResult<()>
     insert_row(db, rowid, resolved_key, title, publication, data)
 }
 
+pub(crate) fn index_item_inner(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
+    index_item_with_dedup(db, key, None)
+}
+
 /// Refresh an item within a transaction already opened by the caller.
 pub fn index_item_in_transaction(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
     index_item_inner(db, key)
@@ -276,16 +289,18 @@ pub fn index_item(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
     with_tx(db, || index_item_inner(db, key))
 }
 
-/// Re-index multiple items in a single transaction, deduplicating repeated keys.
+/// Re-index multiple items in a single transaction, deduplicating both repeated keys and
+/// shared parent items so bulk child updates only rebuild each parent's FTS row once.
 pub fn index_items(db: &dyn SqlBackend, keys: &[&str]) -> CoreResult<()> {
     if keys.is_empty() {
         return Ok(());
     }
     with_tx(db, || {
         let mut seen = HashSet::with_capacity(keys.len());
+        let mut indexed_roots = HashSet::with_capacity(keys.len());
         for &key in keys {
             if seen.insert(key) {
-                index_item_inner(db, key)?;
+                index_item_with_dedup(db, key, Some(&mut indexed_roots))?;
             }
         }
         Ok(())

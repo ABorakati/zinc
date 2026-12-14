@@ -361,8 +361,33 @@ impl ItemPaneView {
         ) else {
             return NoteSaveOutcome::Nothing;
         };
+        // If the note was just trashed or permanently deleted (e.g. clicking the trash button
+        // before the autosave debounce fires), discard the dirty flag instead of saving into
+        // a deleted note and triggering an extra synchronous reload.
+        let stored_detail = {
+            let s = self.state.read(cx);
+            zn_db::db::items::get_item_detail(s.db(), &key).ok().flatten()
+        };
+        let Some(detail) = stored_detail else {
+            self.native.dirty = false;
+            return NoteSaveOutcome::Nothing;
+        };
+        let is_deleted = match detail.data.get("deleted") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_i64().is_some_and(|v| v != 0),
+            _ => false,
+        };
+        if is_deleted {
+            self.native.dirty = false;
+            return NoteSaveOutcome::Nothing;
+        }
         let html = serialize_note(editor.read(cx).document(), meta);
-        let stored = self.load_note_html(&key, cx);
+        let stored = detail
+            .data
+            .get("note")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         if html == stored {
             self.native.dirty = false;
             self.native.loaded_html = stored;

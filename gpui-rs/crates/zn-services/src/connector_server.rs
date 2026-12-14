@@ -38,17 +38,15 @@ use zn_cite_runtime::{
     refresh_clipboard_citations, resolve_style_xml, scan_document_bytes, search_styles,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use zn_connector::connector::handlers::{ConnectorCtx, DisabledHttpBackend, route_connector_api};
-#[cfg(not(target_arch = "wasm32"))]
-use zn_connector::connector::items::save_translated_item;
+use zn_connector::connector::handlers::{
+    ConnectorCtx, DisabledHttpBackend, route_connector_api, save_items as connector_save_items,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_connector::connector::proxy::{ProxyScheme, proxy_from};
 use zn_connector::connector::session::SessionManager;
 use zn_connector::connector::state::{
     ConnectorState, RevealOpen, SelectionKind, UiSelection, is_valid_key_token,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use zn_connector::connector::targets::selected_collection;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_core::http::route_core_api;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2508,9 +2506,12 @@ fn route_request(
         }
     }
 
-    // 2. Connector Save Items -> persist to SQLite (into active collection) AND push ConnectorEvent::ItemsSaved
+    // 2. Connector Save Items -> delegate to zn-connector's save_items so a Connector
+    // session is created and registered for follow-up /connector/saveSingleFile and
+    // /connector/saveAttachment requests, while preserving ConnectorEvent::ItemsSaved,
+    // ProxyDetected, ui_selection.bump_rev(), and the JSON response body.
     if path == "/connector/saveItems" && method == "POST" {
-        let res = handle_save_items(db, ui_selection, events, req);
+        let res = handle_save_items(db, db_path, ui_selection, sessions, events, http_backend, req);
         return zn_zport::index::with_cors(
             res,
             zn_zport::index::allowed_cors_origin(req, path).as_deref(),
@@ -3182,10 +3183,14 @@ fn handle_cite_search(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_save_items(
     db: &dyn SqlBackend,
+    db_path: Option<&str>,
     ui_selection: &Arc<UiSelectionState>,
+    sessions: &Arc<SessionManager>,
     events: &Arc<Mutex<Vec<ConnectorEvent>>>,
+    http_backend: &UreqHttpBackend,
     req: &ApiRequest,
 ) -> ApiResponse {
     let raw_bytes = req.body.as_deref().unwrap_or(&[]);
@@ -3196,62 +3201,125 @@ fn handle_save_items(
         }
     };
 
-    let items_slice: Vec<Value> = match &parsed {
+    let (items_slice, mut payload_obj, needs_rewrite) = match &parsed {
         Value::Object(map) => match map.get("items").and_then(Value::as_array) {
-            Some(arr) => arr.clone(),
+            Some(arr) => (arr.clone(), map.clone(), false),
             None => {
                 if map.contains_key("itemType") || map.contains_key("title") {
-                    vec![parsed.clone()]
+                    let items = vec![parsed.clone()];
+                    let mut obj = Map::new();
+                    obj.insert("items".into(), Value::Array(items.clone()));
+                    (items, obj, true)
                 } else {
                     return json_resp(400, &json!({ "error": "items must be an array" }));
                 }
             }
         },
-        Value::Array(arr) => arr.clone(),
+        Value::Array(arr) => {
+            let mut obj = Map::new();
+            obj.insert("items".into(), Value::Array(arr.clone()));
+            (arr.clone(), obj, true)
+        }
         _ => return json_resp(400, &json!({ "error": "items must be an array" })),
     };
 
-    let active_collection = selected_collection(db, ui_selection.connector_state())
-        .ok()
-        .flatten()
-        .map(|c| c.key);
-
-    let mut saved_keys = Vec::with_capacity(items_slice.len());
-    let mut saved_titles = Vec::with_capacity(items_slice.len());
-
-    for raw in &items_slice {
-        let Some(obj) = raw.as_object() else {
-            continue;
-        };
-        let title = obj
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        match save_translated_item(db, obj, active_collection.as_deref(), &[], None) {
-            Ok(saved) => {
-                saved_keys.push(saved.key);
-                saved_titles.push(title);
+    let existing_sid = payload_obj
+        .get("sessionID")
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => {
+                if *b {
+                    "true".to_owned()
+                } else {
+                    "false".to_owned()
+                }
             }
-            Err(e) => {
-                log::warn!("zn-services: failed saving connector item: {e}");
-                    return json_resp(
-                        500,
-                        &json!({ "error": format!("failed to save item: {e}") }),
-                    );
-            }
+            _ => String::new(),
+        })
+        .filter(|s| !s.is_empty());
+
+    let (session_id, rewritten_req) = if let Some(sid) = existing_sid {
+        if needs_rewrite {
+            let mut forwarded = req.clone();
+            forwarded.body =
+                Some(serde_json::to_vec(&Value::Object(payload_obj)).unwrap_or_default());
+            (sid, Some(forwarded))
+        } else {
+            (sid, None)
         }
+    } else {
+        static SYNTH_SESSION_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let mut sid = format!(
+            "zn-save-{}",
+            SYNTH_SESSION_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        while sessions.get(&sid).is_some() {
+            sid = format!(
+                "zn-save-{}",
+                SYNTH_SESSION_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+        }
+        payload_obj.insert("sessionID".into(), Value::String(sid.clone()));
+        let mut forwarded = req.clone();
+        forwarded.body = Some(serde_json::to_vec(&Value::Object(payload_obj)).unwrap_or_default());
+        (sid, Some(forwarded))
+    };
+
+    let offline = is_offline_env();
+    let disabled = DisabledHttpBackend;
+    let http_ref: &dyn HttpBackend = if offline { &disabled } else { http_backend };
+    let ctx = ConnectorCtx {
+        db,
+        fs: &NativeFs,
+        http: http_ref,
+        state: ui_selection.connector_state(),
+        sessions: sessions.as_ref(),
+        db_file: db_path,
+        storage_cfg: None,
+        files_cfg: None,
+        zotero_base: None,
+        styles_dir: None,
+        clock: None,
+        extra_integration_origins: None,
+        find_full_text: None,
+        recognize: None,
+    };
+
+    let effective_req = rewritten_req.as_ref().unwrap_or(req);
+    let res = connector_save_items(&ctx, effective_req);
+    if res.status != 201 {
+        return res;
     }
+
+    let saved_keys = sessions
+        .get(&session_id)
+        .and_then(|s_arc| {
+            let s = s_arc.lock().unwrap_or_else(|e| e.into_inner());
+            s.top_level_keys(db).ok()
+        })
+        .unwrap_or_default();
+    let saved_titles: Vec<String> = items_slice
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|obj| {
+            obj.get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        })
+        .collect();
 
     if !saved_keys.is_empty() {
         ui_selection.bump_rev();
         prewarm_saved_items_favicons(&parsed, &items_slice);
     }
-        let proxy_event = if saved_keys.is_empty() {
-            None
-        } else {
-            detected_proxy(&parsed, &items_slice)
-        };
+    let proxy_event = if saved_keys.is_empty() {
+        None
+    } else {
+        detected_proxy(&parsed, &items_slice)
+    };
 
     if let Ok(mut queue) = events.lock() {
         queue.push(ConnectorEvent::ItemsSaved {
@@ -3259,17 +3327,23 @@ fn handle_save_items(
             titles: saved_titles,
             raw_items: items_slice,
         });
-            queue.extend(proxy_event);
+        queue.extend(proxy_event);
     }
 
-    json_resp(
+    let mut out = json_resp(
         201,
         &json!({
             "saved": saved_keys,
             "count": saved_keys.len()
         }),
-    )
+    );
+    for (k, v) in res.headers {
+        if !k.eq_ignore_ascii_case("content-type") {
+            out.headers.entry(k).or_insert(v);
+        }
     }
+    out
+}
 
     fn detected_proxy(payload: &Value, items: &[Value]) -> Option<ConnectorEvent> {
         let proxy = proxy_from(payload.get("proxy"))?;
@@ -7175,6 +7249,122 @@ mod reader_tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{db_path_str}{suffix}"));
         }
+    }
+
+    #[test]
+    fn save_items_registers_session_for_followup_save_single_file_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "zn-connector-save-snapshot-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("library.sqlite");
+        let db_path_str = db_path.to_string_lossy().into_owned();
+        {
+            let _db = RusqliteBackend::open_library(&db_path_str).expect("init temp sqlite");
+        }
+
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: Some(db_path_str.clone()),
+        })
+        .expect("start connector server");
+        let base = server.base_url();
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+
+        // 1. POST /connector/saveItems with a sessionID and connector item id
+        let save_resp = agent
+            .post(&format!("{base}/connector/saveItems"))
+            .header("Content-Type", "application/json")
+            .send(
+                json!({
+                    "sessionID": "S-snap-1",
+                    "items": [{
+                        "id": "conn-item-1",
+                        "itemType": "journalArticle",
+                        "title": "Snapshot Followup Verification",
+                        "url": "https://example.org/articles/snap-1"
+                    }]
+                })
+                .to_string(),
+            )
+            .expect("POST /connector/saveItems");
+        assert_eq!(save_resp.status().as_u16(), 201);
+        let save_json: Value = serde_json::from_str(
+            &save_resp
+                .into_body()
+                .read_to_string()
+                .expect("saveItems body"),
+        )
+        .expect("saveItems json");
+        assert_eq!(save_json["count"], 1);
+        let parent_key = save_json["saved"][0]
+            .as_str()
+            .expect("saved parent key")
+            .to_owned();
+
+        let events = server.drain_events();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                ConnectorEvent::ItemsSaved { keys, .. } if keys == &vec![parent_key.clone()]
+            )),
+            "expected ConnectorEvent::ItemsSaved for {parent_key}, got {events:?}"
+        );
+
+        // 2. Follow-up POST /connector/saveSingleFile using the same sessionID
+        let html = "<!DOCTYPE html><html><body><h1>Saved Web Snapshot</h1></body></html>";
+        let snap_resp = agent
+            .post(&format!("{base}/connector/saveSingleFile"))
+            .header("Content-Type", "application/json")
+            .send(
+                json!({
+                    "sessionID": "S-snap-1",
+                    "url": "https://example.org/articles/snap-1",
+                    "title": "Snapshot",
+                    "snapshotContent": html,
+                    "items": [{ "id": "conn-item-1" }]
+                })
+                .to_string(),
+            )
+            .expect("POST /connector/saveSingleFile");
+        assert_eq!(
+            snap_resp.status().as_u16(),
+            201,
+            "saveSingleFile must find the session created by saveItems"
+        );
+
+        // 3. Verify the HTML snapshot attachment was stored under parent_key and written to disk
+        let db = RusqliteBackend::open_library(&db_path_str).expect("reopen temp sqlite");
+        let rows = db
+            .query_rows(
+                "SELECT i.key, a.content_type, a.path FROM items i \
+                 JOIN attachments a ON a.item_key = i.key \
+                 WHERE i.parent_key = ?",
+                &[SqlValue::Text(parent_key.clone())],
+            )
+            .expect("query child attachments");
+        assert_eq!(
+            rows.len(),
+            1,
+            "expected 1 HTML snapshot attachment under {parent_key}"
+        );
+        assert_eq!(rows[0].get_str("content_type"), Some("text/html"));
+        let stored_path = rows[0]
+            .get_str("path")
+            .expect("snapshot attachment path must be populated");
+        let disk_html = std::fs::read_to_string(stored_path)
+            .expect("snapshot HTML file must exist on disk");
+        assert_eq!(disk_html, html);
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 #[cfg(test)]

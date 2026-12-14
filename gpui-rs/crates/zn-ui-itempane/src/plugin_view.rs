@@ -6,7 +6,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use zn_ui_state::{MenuAction, PluginSectionDef, ToastKind};
-use zn_ui_theme::{ThemeTokens, icon, parse_hex_color, toggle_switch, with_alpha};
+use zn_ui_theme::{PRESS_OFFSET, ThemeTokens, icon, parse_hex_color, toggle_switch, with_alpha};
 
 use crate::ItemPaneView;
 use crate::util::open_external_url_in_app;
@@ -1532,6 +1532,7 @@ pub fn render_plugin_section(
     };
     let toggle_key = collapse_key.clone();
     let head_hover = with_alpha(theme.foreground, 0.05);
+    let glass = theme.glass;
 
     let parsed = parse_plugin_section_body(&section.body);
 
@@ -1550,6 +1551,7 @@ pub fn render_plugin_section(
                     "ip-plugin-sec-{section_idx}-{}",
                     section.id
                 )))
+                .relative()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1560,6 +1562,11 @@ pub fn render_plugin_section(
                 .py(px(7.))
                 .cursor_pointer()
                 .hover(move |s| s.bg(head_hover))
+                .active(move |s| {
+                    s.bg(glass.pressed_fill(head_hover))
+                        .shadow(glass.pressed_shadows())
+                        .top(px(PRESS_OFFSET))
+                })
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     let k = toggle_key.clone();
                     this.state.update(cx, |s, cx| {
@@ -3189,6 +3196,7 @@ fn render_ui_node(
                 "chevron-right"
             };
             let hover_bg = with_alpha(theme.foreground, 0.04);
+            let glass = theme.glass;
 
             let mut card = div()
                 .flex()
@@ -3204,6 +3212,7 @@ fn render_ui_node(
                         .id(SharedString::from(format!(
                             "ip-plug-acc-{section_idx}-{nid}"
                         )))
+                        .relative()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -3213,6 +3222,11 @@ fn render_ui_node(
                         .py(px(6.))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
+                        .active(move |s| {
+                            s.bg(glass.pressed_fill(hover_bg))
+                                .shadow(glass.pressed_shadows())
+                                .top(px(PRESS_OFFSET))
+                        })
                         .on_click(cx.listener(move |_this, _ev, _window, cx| {
                             let k = state_key.clone();
                             mutate_ui_state(cx, |u| {

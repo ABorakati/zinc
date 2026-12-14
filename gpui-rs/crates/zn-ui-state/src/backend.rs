@@ -28,8 +28,9 @@ use zn_db::db::{
         delete_collection, list_collections, update_collection,
     },
     items::{
-        ChildSummary, CreateItemOptions, ItemDetail, ItemGroup, ItemSummary, ListOptions,
-        create_item, get_item_detail, list_item_groups, list_items, patch_item,
+        ChildSummary, CreateItemOptions, DeletedItemChange, ItemDetail, ItemGroup, ItemSummary,
+        ListOptions, create_item, get_item_detail, list_item_groups, list_items, patch_item,
+        set_items_deleted as db_set_items_deleted,
     },
     libraries::{Library, USER_LIBRARY, list_libraries},
     tags::{TagColor, TagCount, add_tags, get_tag_colors, remove_tags, set_tag_colors},
@@ -4360,19 +4361,227 @@ impl AppState {
         self.toast("Note saved", None, ToastKind::Success, cx);
     }
 
+    /// Apply the in-memory UI state updates for items whose `deleted` flag just flipped.
+    /// Returns `true` only when an asynchronous reload is still needed to reconcile state that
+    /// cannot be derived locally (items entering the active view, active search filter or saved
+    /// search, tags pane open on tagged items, partial grouped list, in-flight hydration, active
+    /// Duplicates view, or sorting by child counts).
+    fn apply_deleted_changes_in_memory(
+        &mut self,
+        changes: &[DeletedItemChange],
+        deleted: bool,
+    ) -> bool {
+        let mut key_set: HashSet<&str> = HashSet::with_capacity(changes.len());
+        let mut top_level_keys: HashSet<&str> = HashSet::new();
+        let mut parent_note_deltas: HashMap<&str, i64> = HashMap::new();
+        let mut parent_att_deltas: HashMap<&str, i64> = HashMap::new();
+        let mut touched_parents: HashSet<&str> = HashSet::new();
+        let mut col_deltas: HashMap<&str, i64> = HashMap::new();
+        let mut any_top_level = false;
+        let mut any_had_tags = false;
+
+        for c in changes {
+            key_set.insert(c.key.as_str());
+            if c.was_deleted == deleted {
+                continue;
+            }
+            let delta: i64 = if deleted { -1 } else { 1 };
+            if c.had_tags {
+                any_had_tags = true;
+            }
+            if let Some(ref pk) = c.parent_key {
+                touched_parents.insert(pk.as_str());
+                if c.item_type == "note" {
+                    *parent_note_deltas.entry(pk.as_str()).or_insert(0) += delta;
+                } else if c.item_type == "attachment" {
+                    *parent_att_deltas.entry(pk.as_str()).or_insert(0) += delta;
+                }
+            } else {
+                any_top_level = true;
+                top_level_keys.insert(c.key.as_str());
+                for ck in &c.collections {
+                    *col_deltas.entry(ck.as_str()).or_insert(0) += delta;
+                }
+            }
+        }
+
+        if deleted
+            && self
+                .editing_note_key
+                .as_deref()
+                .is_some_and(|k| key_set.contains(k))
+        {
+            self.editing_note_key = None;
+        }
+
+        // 1. Update collection item counts in-place (only top-level items affect them).
+        if !col_deltas.is_empty() {
+            for col in &mut self.collections {
+                if let Some(&delta) = col_deltas.get(col.key.as_str()) {
+                    col.item_count = (col.item_count + delta).max(0);
+                }
+            }
+        }
+
+        // 2. Update parent note/attachment counts, expanded child cache, and expanded state.
+        if !touched_parents.is_empty() {
+            let mut remaining = touched_parents.len();
+            for item in &mut self.items {
+                if !touched_parents.contains(item.key.as_str()) {
+                    continue;
+                }
+                if let Some(&d) = parent_note_deltas.get(item.key.as_str()) {
+                    item.note_count = (item.note_count + d).max(0);
+                }
+                if let Some(&d) = parent_att_deltas.get(item.key.as_str()) {
+                    item.attachment_count = (item.attachment_count + d).max(0);
+                }
+                if item.note_count == 0 && item.attachment_count == 0 {
+                    self.expanded_items.remove(&item.key);
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            for &pk in &touched_parents {
+                if deleted {
+                    if let Some(children) = self.item_children.get_mut(pk) {
+                        children.retain(|ch| !key_set.contains(ch.key.as_str()));
+                    }
+                } else if self.item_children.contains_key(pk) {
+                    if let Ok(Some(det)) = get_item_detail(&*self.db, pk) {
+                        self.item_children.insert(pk.to_owned(), det.children);
+                    }
+                }
+            }
+        }
+
+        // 3. Remove top-level items leaving the current view immediately.
+        let leaving_view = any_top_level
+            && ((deleted && self.view != LibraryView::Trash)
+                || (!deleted && self.view == LibraryView::Trash));
+        let entering_view = any_top_level
+            && ((deleted && self.view == LibraryView::Trash)
+                || (!deleted && self.view != LibraryView::Trash));
+        let mut groups_partial = false;
+
+        if leaving_view {
+            let before = self.items.len();
+            self.items
+                .retain(|it| !top_level_keys.contains(it.key.as_str()));
+            let removed = before.saturating_sub(self.items.len()) as i64;
+            if removed > 0 {
+                self.total_items = (self.total_items - removed).max(0);
+            }
+            for &k in &top_level_keys {
+                self.expanded_items.remove(k);
+                self.item_children.remove(k);
+            }
+            if !self.fulltext_hits.is_empty() {
+                let before_ft = self.fulltext_hits.len();
+                self.fulltext_hits
+                    .retain(|h| !top_level_keys.contains(h.key.as_str()));
+                let removed_ft = before_ft.saturating_sub(self.fulltext_hits.len()) as i64;
+                if removed_ft > 0 {
+                    self.fulltext_total = (self.fulltext_total - removed_ft).max(0);
+                }
+            }
+            if !self.groups.is_empty() && removed > 0 {
+                if (self.items.len() as i64) >= self.total_items {
+                    self.groups = compute_groups_from_items(&self.items, self.group_by);
+                } else {
+                    groups_partial = true;
+                }
+            }
+        }
+
+        // 4. Keep selected_detail consistent with minimal DB work.
+        let selected_action = match self.primary_selected.as_deref() {
+            Some(pk)
+                if deleted
+                    && touched_parents.contains(pk)
+                    && self
+                        .selected_detail
+                        .as_ref()
+                        .and_then(|d| d.data.get("key").and_then(Value::as_str))
+                        == Some(pk) =>
+            {
+                Some(true)
+            }
+            Some(pk) if key_set.contains(pk) || touched_parents.contains(pk) => Some(false),
+            _ => None,
+        };
+        match selected_action {
+            Some(true) => {
+                if let Some(detail) = self.selected_detail.as_mut() {
+                    detail
+                        .children
+                        .retain(|ch| !key_set.contains(ch.key.as_str()));
+                }
+            }
+            Some(false) => self.load_selected_detail_sync(),
+            None => {}
+        }
+
+        let duplicates_active = matches!(self.view, LibraryView::Duplicates)
+            || matches!(self.open_dialog, Some(ActiveDialog::DuplicateMerge));
+        if any_top_level && !duplicates_active {
+            self.duplicates_loaded = false;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let hydrating = self.bg_hydrate_rx.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let hydrating = false;
+
+        let filter_active = !self.filter_query.trim().is_empty();
+        let tags_dirty = any_had_tags && (self.tags_section_open || self.tags_loaded);
+        let saved_search_view = matches!(self.view, LibraryView::SavedSearch(_));
+        let sorted_by_child_count = !touched_parents.is_empty()
+            && self.sort_levels.iter().any(|l| {
+                matches!(
+                    l.key.as_str(),
+                    "numNotes" | "numAttachments" | "hasAttachment"
+                )
+            });
+
+        entering_view
+            || filter_active
+            || tags_dirty
+            || groups_partial
+            || (leaving_view && hydrating)
+            || (any_top_level && duplicates_active)
+            || saved_search_view
+            || sorted_by_child_count
+    }
+
     pub fn set_items_deleted(&mut self, keys: &[String], deleted: bool, cx: &mut Context<Self>) {
-        if !self.guard_writable(cx) {
+        if keys.is_empty() || !self.guard_writable(cx) {
             return;
         }
-        let mut patch = Map::new();
-        patch.insert("deleted".into(), json!(deleted));
-        for k in keys {
-            let _ = patch_item(&*self.db, k, &patch);
+        let changes = db_set_items_deleted(&*self.db, keys, deleted).unwrap_or_default();
+        // FTS5 `search` filters `items.deleted = 0` at query time, so flipping `deleted` on a
+        // top-level item never changes its FTS row. Only distinct parents of changed child items
+        // (notes / attachments) need their aggregated notes/fulltext FTS row refreshed.
+        let mut reindex_parents: Vec<String> = Vec::new();
+        let mut seen_parents: HashSet<&str> = HashSet::new();
+        for c in &changes {
+            if c.was_deleted != deleted
+                && let Some(ref pk) = c.parent_key
+                && seen_parents.insert(pk.as_str())
+            {
+                reindex_parents.push(pk.clone());
+            }
         }
-        self.reindex_items(keys);
+        if !reindex_parents.is_empty() {
+            self.reindex_items(&reindex_parents);
+        }
         self.services.acknowledge_db_self_write();
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
+        let needs_async_reload = self.apply_deleted_changes_in_memory(&changes, deleted);
+        if needs_async_reload {
+            self.reload_all_async(cx);
+        }
         self.toast(
             if deleted {
                 "Moved to Trash"
@@ -8746,5 +8955,126 @@ mod tests {
         let _: fn(&mut AppState, &mut Context<AppState>) = AppState::toggle_edge_cite_sidebar;
         let _: fn(&AppState, u64, bool, &mut Context<AppState>) =
             AppState::trigger_system_paste_and_reopen;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn apply_deleted_changes_updates_child_and_standalone_notes_without_full_reload() {
+        let backend: Box<dyn SqlBackend> =
+            Box::new(RusqliteBackend::open_library(":memory:").expect("memory sqlite"));
+        let mut st = AppState::open_with_backend(backend, ":memory:".into(), true, true)
+            .expect("open_with_backend succeeds");
+
+        // 1. Create a child note on the first item, select the parent, and cache its children.
+        let parent_key = st.items[0].key.clone();
+        let mut note_map = Map::new();
+        note_map.insert("itemType".into(), json!("note"));
+        note_map.insert("parentItem".into(), json!(parent_key));
+        note_map.insert("note".into(), json!("<p>quick note</p>"));
+        let child_det = create_item(
+            &*st.db,
+            &note_map,
+            Some(st.library_id),
+            CreateItemOptions::default(),
+        )
+        .expect("create child note");
+        let child_key = child_det.data["key"].as_str().unwrap().to_owned();
+
+        st.reload_items_sync();
+        st.primary_selected = Some(parent_key.clone());
+        st.load_selected_detail_sync();
+        let initial_notes = st
+            .items
+            .iter()
+            .find(|i| i.key == parent_key)
+            .unwrap()
+            .note_count;
+        st.item_children.insert(
+            parent_key.clone(),
+            st.selected_detail.as_ref().unwrap().children.clone(),
+        );
+        st.editing_note_key = Some(child_key.clone());
+
+        // Trash the child note: in-memory patch handles everything with no reload needed.
+        let changes =
+            db_set_items_deleted(&*st.db, std::slice::from_ref(&child_key), true).unwrap();
+        let needs_reload = st.apply_deleted_changes_in_memory(&changes, true);
+        assert!(
+            !needs_reload,
+            "trashing an untagged child note in MyLibrary must not trigger a full reload"
+        );
+        assert_eq!(
+            st.items
+                .iter()
+                .find(|i| i.key == parent_key)
+                .unwrap()
+                .note_count,
+            initial_notes - 1
+        );
+        assert!(
+            !st.selected_detail
+                .as_ref()
+                .unwrap()
+                .children
+                .iter()
+                .any(|c| c.key == child_key)
+        );
+        assert!(
+            !st.item_children
+                .get(&parent_key)
+                .unwrap()
+                .iter()
+                .any(|c| c.key == child_key)
+        );
+        assert!(st.editing_note_key.is_none());
+
+        // 2. Create and trash a standalone note in a collection: also no reload needed.
+        let coll_key = st.collections[0].key.clone();
+        let mut standalone_map = Map::new();
+        standalone_map.insert("itemType".into(), json!("note"));
+        standalone_map.insert("note".into(), json!("<p>standalone</p>"));
+        standalone_map.insert("collections".into(), json!([coll_key]));
+        let standalone_det = create_item(
+            &*st.db,
+            &standalone_map,
+            Some(st.library_id),
+            CreateItemOptions::default(),
+        )
+        .expect("create standalone note");
+        let standalone_key = standalone_det.data["key"].as_str().unwrap().to_owned();
+        st.reload_all_sync();
+        let before_items = st.items.len();
+        let before_total = st.total_items;
+        let before_coll_count = st
+            .collections
+            .iter()
+            .find(|c| c.key == coll_key)
+            .unwrap()
+            .item_count;
+
+        let changes =
+            db_set_items_deleted(&*st.db, std::slice::from_ref(&standalone_key), true).unwrap();
+        let needs_reload = st.apply_deleted_changes_in_memory(&changes, true);
+        assert!(
+            !needs_reload,
+            "trashing an untagged standalone note in MyLibrary must not trigger a full reload"
+        );
+        assert_eq!(st.items.len(), before_items - 1);
+        assert_eq!(st.total_items, before_total - 1);
+        assert!(!st.items.iter().any(|i| i.key == standalone_key));
+        assert_eq!(
+            st.collections
+                .iter()
+                .find(|c| c.key == coll_key)
+                .unwrap()
+                .item_count,
+            before_coll_count - 1
+        );
+
+        // 3. When a search filter is active, an async reload IS requested.
+        st.filter_query = "standalone".to_owned();
+        let restored =
+            db_set_items_deleted(&*st.db, std::slice::from_ref(&standalone_key), false).unwrap();
+        assert!(st.apply_deleted_changes_in_memory(&restored, false));
     }
 }

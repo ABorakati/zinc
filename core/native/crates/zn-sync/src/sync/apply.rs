@@ -144,6 +144,44 @@ fn in_storage(data_dir: &str, p: &str) -> bool {
     relative_under(p, &storage).is_some()
 }
 
+/// True when `p` is a safe absolute path to an existing file inside another Zotero
+/// storage folder for this exact attachment key (`.../storage/<key>/<filename>`).
+fn is_existing_storage_file(key: &str, p: &str, fs: &dyn FsBackend) -> bool {
+    if !is_abs_path(p) || p.contains('\0') || !valid_key(key) || p.ends_with(['/', '\\']) {
+        return false;
+    }
+    let mut rev = p.rsplit(['/', '\\']);
+    let Some(file_seg) = rev.next().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let mut non_empty = rev.filter(|s| !s.is_empty());
+    let Some(key_seg) = non_empty.next() else {
+        return false;
+    };
+    let Some(storage_seg) = non_empty.next() else {
+        return false;
+    };
+    let storage_ok = if cfg!(windows) {
+        storage_seg.eq_ignore_ascii_case("storage")
+    } else {
+        storage_seg == "storage"
+    };
+    let key_ok = if cfg!(windows) {
+        key_seg.eq_ignore_ascii_case(key)
+    } else {
+        key_seg == key
+    };
+    if !storage_ok
+        || !key_ok
+        || file_seg == "."
+        || file_seg == ".."
+        || non_empty.any(|seg| seg == "." || seg == "..")
+    {
+        return false;
+    }
+    fs.exists(p)
+}
+
 fn attachment_path(
     data_dir: &str,
     key: &str,
@@ -165,6 +203,7 @@ fn attachment_path(
     }
     if let Some(ex) = &existing
         && !in_storage(data_dir, ex)
+        && !fs.is_some_and(|f| is_existing_storage_file(key, ex, f))
     {
         existing = None;
     }
@@ -2105,6 +2144,84 @@ mod tests {
             vec![],
         );
         assert_eq!(path_of("ATTB0001"), Some(join_path(&z.path(), &["storage", "ATTB0001", "missing.pdf"])));
+    }
+
+    #[test]
+    fn preserves_existing_external_zotero_storage_attachment_path() {
+        let db = library();
+        let zotero_dir = Zdir::new();
+        let zinc_dir = Zdir::new();
+        let _ = zotero_dir.write("storage/SNAP0001/snapshot.html", b"<html>snap</html>");
+        let expected_snap = join_path(&zotero_dir.path(), &["storage", "SNAP0001", "snapshot.html"]);
+        let outside_path = zotero_dir.write("outside/secret.html", b"<html>nope</html>");
+
+        apply_ok(
+            &db,
+            &zotero_dir,
+            vec![
+                plain_article("PARENT01", "Parent", T1),
+                up_item(
+                    "SNAP0001",
+                    json!({
+                        "itemType": "attachment",
+                        "parentItem": "PARENT01",
+                        "linkMode": "imported_url",
+                        "contentType": "text/html",
+                        "filename": "snapshot.html",
+                        "title": "Snapshot"
+                    }),
+                    T1,
+                ),
+            ],
+            vec![],
+        );
+        let path_of = |key: &str| text(&db, &format!("SELECT path FROM attachments WHERE item_key = '{key}'"));
+        assert_eq!(path_of("SNAP0001"), Some(expected_snap.clone()));
+
+        // Metadata update applied against Zinc's separate data_dir preserves the existing Zotero storage file
+        apply_ok(
+            &db,
+            &zinc_dir,
+            vec![up_item(
+                "SNAP0001",
+                json!({
+                    "itemType": "attachment",
+                    "parentItem": "PARENT01",
+                    "linkMode": "imported_url",
+                    "contentType": "text/html",
+                    "filename": "snapshot.html",
+                    "title": "Snapshot Renamed"
+                }),
+                T2,
+            )],
+            vec![],
+        );
+        assert_eq!(path_of("SNAP0001"), Some(expected_snap));
+
+        // Non-storage paths are still cleared when linkMode is imported_url
+        db.execute(
+            "UPDATE attachments SET path = ? WHERE item_key = 'SNAP0001'",
+            &[SqlValue::Text(outside_path)],
+        )
+        .unwrap();
+        apply_ok(
+            &db,
+            &zinc_dir,
+            vec![up_item(
+                "SNAP0001",
+                json!({
+                    "itemType": "attachment",
+                    "parentItem": "PARENT01",
+                    "linkMode": "imported_url",
+                    "contentType": "text/html",
+                    "filename": "snapshot.html",
+                    "title": "Snapshot Renamed Again"
+                }),
+                T3,
+            )],
+            vec![],
+        );
+        assert_eq!(path_of("SNAP0001"), None);
     }
 
     #[test]

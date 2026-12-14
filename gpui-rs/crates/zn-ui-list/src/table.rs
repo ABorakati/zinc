@@ -17,9 +17,9 @@ use zn_ui_state::{
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
-    ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener, format_number,
-    glow_layer_rounded, icon, item_type_icon, item_type_label, list_checkbox, mix_hsla,
-    parse_hex_color, stretch_layer, with_alpha,
+    PRESS_OFFSET, ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener,
+    format_number, glow_layer_rounded, icon, item_type_icon, item_type_label, list_checkbox,
+    mix_hsla, parse_hex_color, stretch_layer, with_alpha,
 };
 
 use crate::ItemsPaneView;
@@ -1852,10 +1852,12 @@ fn render_table_group_row(
 ) -> impl IntoElement + use<> {
     let state_c = state.clone();
     let gkey = group_key.to_owned();
+    let glass = theme.glass;
     let hover_bg = theme.section_header_hover();
 
     div()
         .id(("table-group-row", row_idx))
+        .relative()
         .flex()
         .flex_none()
         .h(px(ROW_H))
@@ -1869,6 +1871,12 @@ fn render_table_group_row(
         .hover(move |s| s.bg(hover_bg))
         .px(px(12.))
         .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| {
+            s.bg(glass.pressed_fill(hover_bg))
+                .shadow(glass.pressed_shadows())
+                .top(px(PRESS_OFFSET))
+        })
         .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
             state_c.update(cx, |st, cx| {
                 if st.collapsed_groups.contains(&gkey) {

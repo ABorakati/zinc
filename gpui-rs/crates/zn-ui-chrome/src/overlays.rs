@@ -6687,6 +6687,7 @@ impl OverlayHostView {
                     .unwrap_or(default_open);
                 let next_open = !is_open;
                 let hover_bg = with_alpha(theme.foreground, 0.04);
+                let glass = theme.glass;
 
                 let mut card = div()
                     .flex()
@@ -6700,13 +6701,20 @@ impl OverlayHostView {
                     .child(
                         div()
                             .id(SharedString::from(format!("pdlg-acc-{nid}")))
+                            .relative()
                             .flex()
+                            .w_full()
                             .items_center()
                             .gap(px(6.))
                             .px(px(9.))
                             .py(px(6.))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
+                            .active(move |s| {
+                                s.bg(glass.pressed_fill(hover_bg))
+                                    .shadow(glass.pressed_shadows())
+                                    .top(px(PRESS_OFFSET))
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.plugin_dialog_accordions
                                     .insert(skey.clone(), next_open);
