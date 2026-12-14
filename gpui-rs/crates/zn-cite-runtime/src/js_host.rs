@@ -1,6 +1,7 @@
 //! Desktop JavaScript engine hosting citeproc-js: V8 (cargo feature `v8`, the default for the
-//! app) or QuickJS. Both run the same glue on a dedicated worker thread and format identically;
-//! `ZN_CITE_JS_ENGINE=quickjs` (or `v8`) picks one, and QuickJS takes over if V8 cannot start.
+//! app) or pure-Rust Brimstone (`brimstone_core`). Both run the same glue on a dedicated worker
+//! thread and format identically; `ZN_CITE_JS_ENGINE=brimstone` (or `quickjs` / `v8`) picks one,
+//! and Brimstone takes over if V8 cannot start.
 
 use std::path::Path;
 use std::time::Duration;
@@ -14,19 +15,19 @@ use crate::quickjs_worker::CiteprocWorker;
 use crate::v8_worker::V8Worker;
 
 impl CiteJsBackend {
-    /// Engine chosen by `ZN_CITE_JS_ENGINE` (`v8` / `quickjs`), else V8 when built in.
+    /// Engine chosen by `ZN_CITE_JS_ENGINE` (`v8` / `brimstone` / `quickjs`), else V8 when built in.
     pub fn from_env() -> Self {
         match std::env::var("ZN_CITE_JS_ENGINE")
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Ok("quickjs" | "qjs") => Self::QuickJs,
+            Ok("brimstone" | "quickjs" | "qjs") => Self::QuickJs,
             Ok("v8") if Self::V8.is_built_in() => Self::V8,
             _ => Self::default_for_build(),
         }
     }
 
-    /// V8 when this build includes it, else QuickJS.
+    /// V8 when this build includes it, else Brimstone.
     pub fn default_for_build() -> Self {
         if Self::V8.is_built_in() {
             Self::V8
@@ -74,7 +75,7 @@ impl CiteprocHost {
             match V8Worker::spawn(citeproc_js_path, v8_warm, timeout) {
                 Ok(worker) => return Ok(Self::V8(worker)),
                 Err(err) => log::warn!(
-                    "citeproc-js could not start on V8 ({err:#}); using QuickJS instead"
+                    "citeproc-js could not start on V8 ({err:#}); using Brimstone instead"
                 ),
             }
         }
@@ -110,7 +111,9 @@ impl CiteprocHost {
         output_format: &str,
     ) -> Result<JsFormatOutput> {
         match self {
-            Self::QuickJs(w) => w.format_items(style_xml, locale_xml, items_json, mode, output_format),
+            Self::QuickJs(w) => {
+                w.format_items(style_xml, locale_xml, items_json, mode, output_format)
+            }
             #[cfg(feature = "v8")]
             Self::V8(w) => w.format_items(style_xml, locale_xml, items_json, mode, output_format),
         }
@@ -125,13 +128,21 @@ impl CiteprocHost {
         output_format: &str,
     ) -> Result<JsFormatOutput> {
         match self {
-            Self::QuickJs(w) => {
-                w.format_document(style_xml, locale_xml, items_json, clusters_json, output_format)
-            }
+            Self::QuickJs(w) => w.format_document(
+                style_xml,
+                locale_xml,
+                items_json,
+                clusters_json,
+                output_format,
+            ),
             #[cfg(feature = "v8")]
-            Self::V8(w) => {
-                w.format_document(style_xml, locale_xml, items_json, clusters_json, output_format)
-            }
+            Self::V8(w) => w.format_document(
+                style_xml,
+                locale_xml,
+                items_json,
+                clusters_json,
+                output_format,
+            ),
         }
     }
 
@@ -176,15 +187,9 @@ impl CiteprocHost {
     #[cfg(test)]
     pub fn eval_for_test(&self, js: &'static str) -> Result<()> {
         match self {
-            Self::QuickJs(w) => w.run(move |_, ctx, heap| {
-                let res = ctx.with(|ctx| {
-                    ctx.eval::<(), _>(js)
-                        .map_err(|e| anyhow::anyhow!("test script failed: {e}"))
-                });
-                if heap.take_timeout() {
-                    return Err(crate::worker_health::EngineFailure::timed_out(heap.timeout()));
-                }
-                res
+            Self::QuickJs(w) => w.run(move |cx, _heap| {
+                crate::quickjs_worker::eval_script(cx, "test.js", js)
+                    .map_err(|e| anyhow::anyhow!("test script failed: {e}"))
             })?,
             #[cfg(feature = "v8")]
             Self::V8(w) => w.run(move |e| e.eval(js, "test.js"))?,
@@ -202,18 +207,22 @@ impl CiteprocHost {
 }
 
 /// Packaging: write every precompiled form of citeproc-js this build uses next to
-/// `citeproc_js_path` (QuickJS bytecode `*.qbc`; with V8 also the startup snapshot `*.v8snap`).
+/// `citeproc_js_path` (with V8, the startup snapshot `*.v8snap`; Brimstone loads source directly).
 /// Returns one summary line per file.
 pub fn precompile_citeproc_files(citeproc_js_path: &Path) -> Result<String> {
     let mut summary = String::new();
-    let qbc = crate::js_bytecode::shipped_path(citeproc_js_path);
-    let n = crate::quickjs_worker::compile_citeproc_bytecode_file(citeproc_js_path, &qbc)?;
-    summary.push_str(&format!("citeproc: {} ({n} bytes)\n", qbc.display()));
     #[cfg(feature = "v8")]
     {
         let snap = crate::v8_worker::shipped_snapshot_path(citeproc_js_path);
         let n = crate::v8_worker::write_shipped_snapshot(citeproc_js_path, &snap)?;
-        summary.push_str(&format!("citeproc (V8 snapshot): {} ({n} bytes)\n", snap.display()));
+        summary.push_str(&format!(
+            "citeproc (V8 snapshot): {} ({n} bytes)\n",
+            snap.display()
+        ));
+    }
+    #[cfg(not(feature = "v8"))]
+    {
+        let _ = citeproc_js_path;
     }
     Ok(summary)
 }

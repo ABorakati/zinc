@@ -1,36 +1,30 @@
-//! QuickJS bytecode for every JavaScript file the desktop app runs: the citeproc-js bundle and the
-//! Zotero translators (see `zn-wasm-runtime`).
+//! Authenticated binary cache files for desktop JavaScript engine artifacts (such as V8 startup
+//! snapshots; see `v8_worker`).
 //!
-//! Scripts are compiled as plain *global scripts* (not modules), so top-level `function`/`var`
-//! declarations become globals and sloppy-mode code behaves exactly as when evaluated from source.
+//! Files reach a run from, in order: (1) a file shipped next to the source (written at packaging
+//! time by `zinc-gpui --precompile-js <vendor-dir>`), (2) the app cache folder (written on first
+//! use), (3) the source itself. A file is only used when its header key matches: hash of the
+//! source text(s) + engine id + crate version + target. Any problem (missing, truncated, corrupt,
+//! wrong key, untrusted, rejected by the engine) silently moves to the next option; cached binary
+//! files never make a run fail.
 //!
-//! Bytecode reaches a run from, in order: (1) a file shipped next to the source (`*.qbc`, written
-//! at packaging time by `zinc-gpui --precompile-js <vendor-dir>`), (2) the app cache folder
-//! (written on first use), (3) the source itself. A file is only used when its header key matches:
-//! hash of the source text(s) + QuickJS version + binding id + crate version + target. Any problem
-//! (missing, truncated, corrupt, wrong key, untrusted, rejected by QuickJS) silently moves to the
-//! next option; bytecode never makes a run fail.
-//!
-//! Trust: QuickJS's bytecode reader (and V8's snapshot reader) is not memory-safe on crafted
-//! input, so a file is only loaded when it is *trusted*, not merely well-formed:
+//! Trust: a binary snapshot reader is not memory-safe on crafted input, so a file is only loaded
+//! when it is *trusted*, not merely well-formed:
 //! - it sits inside the app's own install folder (the executable's folder, or on macOS the
 //!   bundle's `Contents/Resources`), as packaged by `bundle-standalone.*`; or
 //! - it carries a valid HMAC-SHA256 tag made with this install's random secret
 //!   (`js-cache.key` in the app config folder, readable only by the user). Cache files are
-//!   tagged when written; a `.qbc` dropped next to a translator in any other folder is ignored.
+//!   tagged when written; an untrusted file dropped in another folder is ignored.
 //!
 //! File layout: `ZNQJSBC3` | key (16 ASCII hex) | payload length (u64 LE) | payload SHA-256 (32) |
 //! HMAC-SHA256(secret, magic | key | length | payload) (32) | payload.
 
-use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::{Result, anyhow};
 use hmac::{Hmac, Mac};
-use rquickjs::{Context, Ctx, Runtime, Value, qjs};
 use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 8] = b"ZNQJSBC3";
@@ -41,10 +35,8 @@ const SHA_AT: usize = LEN_AT + 8;
 const MAC_AT: usize = SHA_AT + DIGEST_LEN;
 const HEADER_LEN: usize = MAC_AT + DIGEST_LEN;
 const SECRET_LEN: usize = 32;
-/// Keep in step with the `rquickjs` version in `gpui-rs/Cargo.toml`.
-const BINDING_ID: &str = "rquickjs-0.15";
-const COMPILE_STACK_BYTES: usize = 8 * 1024 * 1024;
-const COMPILE_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+/// Cache format binding identifier included in [`cache_key`].
+const BINDING_ID: &str = "brimstone-0.1";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -62,15 +54,7 @@ pub fn fnv1a64(parts: &[&[u8]]) -> u64 {
     h
 }
 
-/// Version string of the linked QuickJS engine.
-pub fn quickjs_version() -> String {
-    // SAFETY: JS_GetVersion returns a pointer to a static NUL-terminated string.
-    unsafe { CStr::from_ptr(qjs::JS_GetVersion()) }
-        .to_string_lossy()
-        .into_owned()
-}
-
-/// Cache key for bytecode compiled from `parts` (source texts, prelude, ...) on this build/target.
+/// Cache key for cached artifacts built from `parts` (source texts, prelude, ...) on this target.
 pub fn cache_key(parts: &[&[u8]]) -> String {
     let target = format!(
         "{}-{}-{}-{}",
@@ -83,9 +67,7 @@ pub fn cache_key(parts: &[&[u8]]) -> String {
             "le"
         }
     );
-    let version = quickjs_version();
     let mut all: Vec<&[u8]> = parts.to_vec();
-    all.push(version.as_bytes());
     all.push(BINDING_ID.as_bytes());
     all.push(env!("CARGO_PKG_VERSION").as_bytes());
     all.push(target.as_bytes());
@@ -246,10 +228,7 @@ pub fn read_valid_with(
     trusted_roots: &[PathBuf],
 ) -> Option<Vec<u8>> {
     let bytes = fs::read(path).ok()?;
-    if bytes.len() <= HEADER_LEN
-        || &bytes[..8] != MAGIC
-        || &bytes[8..LEN_AT] != key.as_bytes()
-    {
+    if bytes.len() <= HEADER_LEN || &bytes[..8] != MAGIC || &bytes[8..LEN_AT] != key.as_bytes() {
         return None;
     }
     let len = u64::from_le_bytes(bytes[LEN_AT..SHA_AT].try_into().ok()?);
@@ -318,131 +297,6 @@ pub fn write_file_atomic_with(
     result
 }
 
-/// Compile `source` as a global script to bytecode inside `ctx`.
-pub fn compile_global_script_in(ctx: &Ctx<'_>, source: &str, name: &str) -> Result<Vec<u8>> {
-    let src = CString::new(source).map_err(|_| anyhow!("script contains a NUL byte"))?;
-    let cname = CString::new(name).map_err(|_| anyhow!("bad script name"))?;
-    let raw = ctx.as_raw().as_ptr();
-    // SAFETY: valid context, NUL-terminated source/name; the result is owned by `val`.
-    let jsv = unsafe {
-        qjs::JS_Eval(
-            raw,
-            src.as_ptr(),
-            source.len() as _,
-            cname.as_ptr(),
-            (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32,
-        )
-    };
-    // SAFETY: `jsv` is a freshly created QuickJS value belonging to `ctx`.
-    let val = unsafe { Value::from_raw(ctx.clone(), jsv) };
-    if val.is_exception() {
-        return Err(anyhow!("compile of {name} failed: {:?}", ctx.catch()));
-    }
-    let mut len: usize = 0;
-    // SAFETY: `raw` is a live JSContext, `len` is a valid writable pointer, and `val` is owned by `ctx`.
-    let buf = unsafe {
-        qjs::JS_WriteObject(
-            raw,
-            &mut len as *mut usize as *mut _,
-            val.as_raw(),
-            qjs::JS_WRITE_OBJ_BYTECODE as i32,
-        )
-    };
-    if buf.is_null() {
-        return Err(anyhow!(
-            "bytecode serialisation of {name} failed: {:?}",
-            ctx.catch()
-        ));
-    }
-    // SAFETY: `buf` is non-null and points to `len` initialized bytes allocated by `JS_WriteObject`.
-    let out = unsafe { std::slice::from_raw_parts(buf, len) }.to_vec();
-    // SAFETY: `buf` was allocated by QuickJS in `raw` via `JS_WriteObject` and is no longer referenced.
-    unsafe { qjs::js_free(raw, buf as _) };
-    Ok(out)
-}
-
-/// Compile `source` as a global script to bytecode in a throwaway runtime.
-pub fn compile_global_script(source: &str, name: &str) -> Result<Vec<u8>> {
-    let rt = Runtime::new().map_err(|e| anyhow!("QuickJS Runtime::new failed: {e}"))?;
-    rt.set_max_stack_size(COMPILE_STACK_BYTES);
-    rt.set_memory_limit(COMPILE_MEMORY_BYTES);
-    let ctx = Context::full(&rt).map_err(|e| anyhow!("QuickJS Context::full failed: {e}"))?;
-    ctx.with(|ctx| compile_global_script_in(&ctx, source, name))
-}
-
-/// Evaluate bytecode produced by [`compile_global_script`] as a global script in `ctx`.
-/// Bytes are copied by QuickJS, so `bytes` need not outlive the call.
-/// How [`eval_global_bytecode_split`] failed.
-pub enum BytecodeEvalError {
-    /// QuickJS would not load the bytes; nothing ran, so the caller can use the source instead.
-    Rejected(anyhow::Error),
-    /// The bytecode loaded and ran, and the script threw; running the source would run it twice.
-    Threw(anyhow::Error),
-}
-
-/// Like [`eval_global_bytecode`], telling "not loadable" apart from "ran and threw".
-pub fn eval_global_bytecode_split(
-    ctx: &Ctx<'_>,
-    bytes: &[u8],
-) -> std::result::Result<(), BytecodeEvalError> {
-    let raw = ctx.as_raw().as_ptr();
-    // SAFETY: as in `eval_global_bytecode`.
-    let obj = unsafe {
-        qjs::JS_ReadObject(
-            raw,
-            bytes.as_ptr(),
-            bytes.len() as _,
-            qjs::JS_READ_OBJ_BYTECODE as i32,
-        )
-    };
-    // SAFETY: `obj` was returned by `JS_ReadObject` for `ctx`; inspecting its tag does not move it.
-    if unsafe { qjs::JS_VALUE_GET_TAG(obj) } == qjs::JS_TAG_EXCEPTION {
-        // SAFETY: `obj` is an unowned exception value belonging to `ctx`; wrap to release it cleanly.
-        let _ = unsafe { Value::from_raw(ctx.clone(), obj) };
-        return Err(BytecodeEvalError::Rejected(anyhow!(
-            "QuickJS rejected bytecode: {:?}",
-            ctx.catch()
-        )));
-    }
-    // SAFETY: `obj` is a valid non-exception bytecode object owned by `raw`; `JS_EvalFunction` consumes it.
-    let res = unsafe { qjs::JS_EvalFunction(raw, obj) };
-    // SAFETY: `res` is a freshly returned QuickJS value belonging to `ctx`.
-    let val = unsafe { Value::from_raw(ctx.clone(), res) };
-    if val.is_exception() {
-        return Err(BytecodeEvalError::Threw(anyhow!("{:?}", ctx.catch())));
-    }
-    Ok(())
-}
-
-pub fn eval_global_bytecode(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<()> {
-    let raw = ctx.as_raw().as_ptr();
-    // SAFETY: callers only pass bytes from `read_valid` (trusted: app install folder or tagged
-    // with this install's secret) or freshly compiled in-process. QuickJS's reader is not
-    // hardened against crafted input, which is why untrusted files never get here.
-    let obj = unsafe {
-        qjs::JS_ReadObject(
-            raw,
-            bytes.as_ptr(),
-            bytes.len() as _,
-            qjs::JS_READ_OBJ_BYTECODE as i32,
-        )
-    };
-    // SAFETY: `obj` was returned by `JS_ReadObject` for `ctx`; inspecting its tag does not move it.
-    if unsafe { qjs::JS_VALUE_GET_TAG(obj) } == qjs::JS_TAG_EXCEPTION {
-        // SAFETY: `obj` is an unowned exception value belonging to `ctx`; wrap to release it cleanly.
-        let _ = unsafe { Value::from_raw(ctx.clone(), obj) };
-        return Err(anyhow!("QuickJS rejected bytecode: {:?}", ctx.catch()));
-    }
-    // SAFETY: `obj` is a valid non-exception bytecode object owned by `raw`; `JS_EvalFunction` consumes it.
-    let res = unsafe { qjs::JS_EvalFunction(raw, obj) };
-    // SAFETY: `res` is a freshly returned QuickJS value belonging to `ctx`.
-    let val = unsafe { Value::from_raw(ctx.clone(), res) };
-    if val.is_exception() {
-        return Err(anyhow!("evaluating bytecode failed: {:?}", ctx.catch()));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,7 +321,10 @@ mod tests {
         let dir = tmp_dir("roundtrip");
         let f = dir.join("a.qbc");
         write_file_atomic_with(&f, KEY, b"payload", b"secret-a").unwrap();
-        assert_eq!(read_valid_with(&f, KEY, b"secret-a", &[]).as_deref(), Some(&b"payload"[..]));
+        assert_eq!(
+            read_valid_with(&f, KEY, b"secret-a", &[]).as_deref(),
+            Some(&b"payload"[..])
+        );
         assert!(read_valid_with(&f, "fedcba9876543210", b"secret-a", &[]).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -525,7 +382,10 @@ mod tests {
         let root = bundle.canonicalize().unwrap();
         assert!(read_valid_with(&f, KEY, b"mine", std::slice::from_ref(&root)).is_none());
         // A `..` path that only looks like it is inside the bundle does not count.
-        let sneaky = bundle.join("..").join(outside.file_name().unwrap()).join("x.qbc");
+        let sneaky = bundle
+            .join("..")
+            .join(outside.file_name().unwrap())
+            .join("x.qbc");
         assert!(read_valid_with(&sneaky, KEY, b"mine", &[root]).is_none());
         let _ = fs::remove_dir_all(&bundle);
         let _ = fs::remove_dir_all(&outside);
@@ -569,7 +429,13 @@ mod tests {
         }
 
         let roots = bundle_roots_for_exe_dir(&bin_dir);
-        for expected in [&bin_dir, &share_zinc, &share_zinc_gpui, &lib_zinc, &lib_zinc_gpui] {
+        for expected in [
+            &bin_dir,
+            &share_zinc,
+            &share_zinc_gpui,
+            &lib_zinc,
+            &lib_zinc_gpui,
+        ] {
             let canon = expected.canonicalize().unwrap();
             assert!(
                 roots.contains(&canon),

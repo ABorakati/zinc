@@ -4,9 +4,9 @@
 //! - Default engine: `citeproc-rs`, a pure-Rust port of `citeproc-js`, built into both desktop
 //!   and browser (`wasm32`) builds with persistent per-document sessions (`ZincDocSession`).
 //! - Optional engine: `citeproc-js` on a persistent warm background worker thread with LRU-cached
-//!   `CSL.Engine` instances, running on V8 (cargo feature `v8`, see `v8_worker`) or QuickJS-NG
-//!   (`rquickjs` 0.15, always built in; `ZN_CITE_JS_ENGINE=quickjs`, and the fallback if V8 cannot
-//!   start). Enabled automatically whenever a user supplies `citeproc_commonjs.js` via
+//!   `CSL.Engine` instances, running on V8 (cargo feature `v8`, see `v8_worker`) or pure-Rust
+//!   Brimstone (`brimstone_core`, always built in; `ZN_CITE_JS_ENGINE=brimstone`, and the fallback
+//!   if V8 cannot start). Enabled automatically whenever a user supplies `citeproc_commonjs.js` via
 //!   `ZN_CITEPROC_JS`, `<data_dir>/vendor/citeproc_commonjs.js`,
 //!   `<config_dir>/vendor/citeproc_commonjs.js`, or `<exe_dir>/vendor/citeproc_commonjs.js`. In
 //!   the browser edition (`wasm32`), `citeproc-js` is enabled if the page loads `citeproc-web.js`
@@ -100,7 +100,7 @@ pub use universal_cite::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use js_host::precompile_citeproc_files;
 #[cfg(not(target_arch = "wasm32"))]
-pub use quickjs_worker::{compile_bytecode_cache, compile_citeproc_bytecode_file};
+pub use quickjs_worker::compile_bytecode_cache;
 pub use styles::{
     RepoStyleEntry, StyleCatalogEntry, StyleInfo, ZOTERO_STYLE_DOWNLOAD_BASE,
     ZOTERO_STYLES_INDEX_URL, citeproc_js_install_hint, csl_locale_xml,
@@ -119,12 +119,11 @@ use styles::StyleRegistry;
 #[cfg(not(target_arch = "wasm32"))]
 pub use styles::discover_citeproc_js;
 
-/// Compile a JavaScript bundle (such as `citeproc_commonjs.js`) into QuickJS-NG serialized
-/// module bytecode. Unavailable on `wasm32` targets.
+/// Legacy bytecode compilation entry point; unavailable on `wasm32` targets.
 #[cfg(target_arch = "wasm32")]
 pub fn compile_bytecode_cache(_js_source: &str) -> Result<Vec<u8>> {
     Err(anyhow!(
-        "QuickJS bytecode compilation is not available on wasm32 targets"
+        "bytecode compilation is not available on wasm32 targets"
     ))
 }
 
@@ -177,7 +176,7 @@ fn log_web_fallback_once(err: &anyhow::Error) {
 /// Which citation formatting backend to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum CiteRuntimeEngine {
-    /// Optional `citeproc-js` runtime: a persistent warm V8/QuickJS-NG worker thread on desktop
+    /// Optional `citeproc-js` runtime: a persistent warm V8/Brimstone worker thread on desktop
     /// (when user-supplied `citeproc_commonjs.js` is present) or the page's JS engine in the
     /// browser (when `citeproc-web.js` is loaded).
     CiteprocJs,
@@ -205,12 +204,14 @@ fn engine_from_code(code: u8) -> CiteRuntimeEngine {
 }
 
 /// JavaScript engine running citeproc-js on desktop (ignored in the browser, which uses the
-/// page's engine). Both format identically; V8 is much faster, QuickJS is smaller.
+/// page's engine). Both format identically; V8 is faster, Brimstone is pure Rust and always built
+/// in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CiteJsBackend {
     /// V8 (cargo feature `v8`): the desktop default when built in.
     V8,
-    /// QuickJS-NG (`rquickjs`): always built in; the fallback if V8 cannot start.
+    /// Native pure-Rust Brimstone (`brimstone_core`): always built in; the fallback if V8 cannot
+    /// start. Variant name preserved for saved-preferences compatibility.
     QuickJs,
 }
 
@@ -565,7 +566,7 @@ pub(crate) fn format_citeproc_rs_bibliography(
 
 impl CiteRuntime {
     /// Initialize the citation runtime, discovering `citeproc_commonjs.js`, CSL styles, and
-    /// locales. The QuickJS-NG `citeproc-js` worker thread starts lazily on first citation call
+    /// locales. The desktop `citeproc-js` worker thread starts lazily on first citation call
     /// so application startup stays instantaneous and uses zero JS heap until needed.
     pub fn new() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
@@ -949,7 +950,8 @@ impl CiteRuntime {
         self.styles.search_styles(query, category)
     }
 
-    /// Compile the discovered `citeproc_commonjs.js` bundle into QuickJS-NG bytecode.
+    /// Legacy bytecode compilation entry point; reports the install hint when `citeproc_commonjs.js`
+    /// is absent, and explains that native Brimstone loads source directly when present.
     pub fn compile_citeproc_bytecode(&self) -> Result<Vec<u8>> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2292,10 +2294,13 @@ mod tests {
     }
 
     #[test]
-    fn compile_bytecode_cache_emits_quickjs_bytecode() {
-        let bytes = compile_bytecode_cache("module.exports = { version: '1.0' };")
-            .expect("bytecode compilation should succeed");
-        assert!(!bytes.is_empty(), "expected non-empty QuickJS bytecode");
+    fn compile_bytecode_cache_reports_unsupported_for_brimstone() {
+        let err = compile_bytecode_cache("module.exports = { version: '1.0' };")
+            .expect_err("Brimstone loads source directly without QuickJS bytecode");
+        assert!(
+            err.to_string().contains("Brimstone"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! JavaScript glue shared by every `citeproc-js` host: the desktop QuickJS-NG worker and the
-//! browser edition (page JS engine). Both hosts load the same wrapper and the same helpers, so
+//! JavaScript glue shared by every `citeproc-js` host: the desktop worker (Brimstone / V8) and
+//! the browser edition (page JS engine). Both hosts load the same wrapper and the same helpers, so
 //! both editions format identically.
 
 use serde::Deserialize;
