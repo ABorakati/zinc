@@ -48,8 +48,8 @@ use crate::pdf_engine::{
     pdf_scroll_offset_for_destination, rasterize_page,
 };
 use crate::reading_view::{
-    ReadingFigureAsset, ReadingViewAction, ReadingViewCache, ReadingViewOptions,
-    render_reading_view_cached,
+    ReadingFigureAsset, ReadingLightbox, ReadingLightboxTable, ReadingViewAction, ReadingViewCache,
+    ReadingViewOptions, canonical_figure_key, render_reading_view_cached,
 };
 use crate::references_engine::{
     CitedByEntry, ExtractedReference, ReaderDocumentAnalysis, demo_cited_by_for_title,
@@ -711,6 +711,56 @@ fn zoom_wheel_layer(view: WeakEntity<ReaderView>, eff_zoom: f32) -> impl IntoEle
     .inset_0()
 }
 
+/// Invisible layer under the Reading View that turns Ctrl/Cmd + wheel and trackpad pinch
+/// gestures into Reading View zoom without scrolling the article away.
+fn reading_zoom_wheel_layer(view: WeakEntity<ReaderView>) -> impl IntoElement {
+    gpui::canvas(
+        |bounds, window, _cx| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+        move |_bounds, hitbox, window, _cx| {
+            let wheel_view = view.clone();
+            let wheel_hitbox = hitbox.clone();
+            window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
+                if phase != gpui::DispatchPhase::Capture
+                    || !wheel_hitbox.should_handle_scroll(window)
+                    || !(ev.modifiers.control || ev.modifiers.platform)
+                {
+                    return;
+                }
+                cx.stop_propagation();
+                let Some(factor) = wheel_zoom_factor_for(&ev.delta) else {
+                    return;
+                };
+                let _ = wheel_view.update(cx, |this, cx| {
+                    if this.reading_view && this.reading_lightbox.is_none() {
+                        this.note_scroll_activity(cx);
+                        this.reading_zoom_by(factor, cx);
+                    }
+                });
+            });
+            window.on_mouse_event(move |ev: &gpui::PinchEvent, phase, window, cx| {
+                if phase != gpui::DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                cx.stop_propagation();
+                if ev.phase != gpui::TouchPhase::Moved {
+                    return;
+                }
+                let Some(factor) = controls::pinch_zoom_factor(ev.delta) else {
+                    return;
+                };
+                let _ = view.update(cx, |this, cx| {
+                    if this.reading_view && this.reading_lightbox.is_none() {
+                        this.note_scroll_activity(cx);
+                        this.reading_zoom_by(factor, cx);
+                    }
+                });
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 /// Invisible overlay element capturing the PDF canvas pane's window bounds for anchored popovers.
 struct PaneBoundsTracker {
     slot: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -960,6 +1010,7 @@ pub struct ReaderView {
     /// Window position of the Reading View hover card, and the enlarged figure, if any.
     reading_popover_anchor: Option<(f32, f32)>,
     reading_lightbox: Option<crate::reading_view::ReadingLightbox>,
+    reading_lightbox_scroll: ScrollHandle,
     /// Active text selection in the Reading View and its floating toolbar anchor.
     reading_selection: Option<crate::reading_selection::ReadingSelection>,
     reading_text_blocks: crate::reading_selection::ReadingBlockRegistry,
@@ -1391,6 +1442,7 @@ impl ReaderView {
             reading_scroll: ScrollHandle::new(),
             reading_popover_anchor: None,
             reading_lightbox: None,
+            reading_lightbox_scroll: ScrollHandle::new(),
             reading_selection: None,
             reading_text_blocks: Rc::default(),
             reading_floating_anchor: None,
@@ -2193,18 +2245,127 @@ impl ReaderView {
         });
     }
 
-    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pdf_password_required {
+    /// Focus this reader's root focus handle so keyboard shortcuts work immediately.
+    pub fn focus_reader(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    fn lightbox_zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        if !factor.is_finite() || factor <= 0.0 {
             return;
+        }
+        if let Some(lb) = self.reading_lightbox.as_mut() {
+            let base = lb.zoom.unwrap_or(1.0);
+            lb.zoom = Some((base * factor).clamp(0.25, 6.0));
+            cx.notify();
+        }
+    }
+
+    fn lightbox_reset_zoom(&mut self, cx: &mut Context<Self>) {
+        if let Some(lb) = self.reading_lightbox.as_mut() {
+            lb.zoom = None;
+            self.reading_lightbox_scroll
+                .set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        }
+    }
+
+    fn reading_zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let cur = self.reading_options.clamped_font_size();
+        let next = (cur * factor).clamp(
+            ReadingViewOptions::MIN_FONT_SIZE,
+            ReadingViewOptions::MAX_FONT_SIZE,
+        );
+        if (next - self.reading_options.font_size).abs() > 1e-4 {
+            self.reading_options.font_size = next;
+            self.reading_font_size = next;
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    fn reading_reset_zoom(&mut self, cx: &mut Context<Self>) {
+        let default_sz = ReadingViewOptions::default().font_size;
+        if (self.reading_options.font_size - default_sz).abs() > 1e-4 {
+            self.reading_options.font_size = default_sz;
+            self.reading_font_size = default_sz;
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    fn open_reading_table(
+        &mut self,
+        label: String,
+        caption: String,
+        page_index: usize,
+        headers: Vec<(String, bool)>,
+        rows: Vec<Vec<(String, bool)>>,
+        cx: &mut Context<Self>,
+    ) {
+        let table = (headers.len() >= 2 && !rows.is_empty())
+            .then_some(ReadingLightboxTable { headers, rows });
+        let image = if table.is_none() {
+            let want = canonical_figure_key(&label);
+            self.doc_analysis
+                .figures
+                .iter()
+                .find(|f| {
+                    f.id.eq_ignore_ascii_case(&label)
+                        || want.as_deref().is_some_and(|w| {
+                            canonical_figure_key(&f.id).as_deref() == Some(w)
+                                || format!("{} {}", f.kind.to_ascii_lowercase(), f.number) == w
+                        })
+                })
+                .and_then(|f| self.figure_thumbs.get(&f.id).cloned())
+        } else {
+            None
+        };
+        self.close_popover(cx);
+        self.reading_lightbox_scroll
+            .set_offset(point(px(0.), px(0.)));
+        self.reading_lightbox = Some(ReadingLightbox {
+            label,
+            caption,
+            page_index,
+            image,
+            table,
+            zoom: None,
+        });
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.handle_window_key_down(ev, window, cx);
+    }
+
+    /// Handle a reader key event from either focused `on_key_down` or window-level forwarding.
+    /// Returns `true` when the key was handled and propagation was stopped.
+    pub fn handle_window_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pdf_password_required {
+            return false;
         }
         let key = ev.keystroke.key.as_str();
         let mods = &ev.keystroke.modifiers;
 
         // Ctrl+F / Cmd+F (unless changed in Settings) always opens & focuses the PDF Find bar
-        if self.state.read(cx).shortcuts.matches("reader.find", &ev.keystroke) {
+        if self
+            .state
+            .read(cx)
+            .shortcuts
+            .matches("reader.find", &ev.keystroke)
+        {
             cx.stop_propagation();
             self.open_find(cx);
-            return;
+            return true;
         }
 
         // F3 / Shift+F3 steps through find matches even while find input is focused
@@ -2217,7 +2378,7 @@ impl ReaderView {
             } else {
                 self.step_find(1, cx);
             }
-            return;
+            return true;
         }
 
         // If Find input is focused: Shift+Enter steps backward; never swallow normal typing!
@@ -2231,63 +2392,77 @@ impl ReaderView {
             if key == "enter" && mods.shift {
                 cx.stop_propagation();
                 self.step_find(-1, cx);
+                return true;
             }
-            return;
+            return false;
         }
 
         // Never steal keys from any other focused text input
         if self.any_text_input_focused(window, cx) {
-            return;
+            return false;
         }
 
         if self.try_read_aloud_shortcut(&ev.keystroke, cx) {
             cx.stop_propagation();
-            return;
+            return true;
         }
 
         if key == "escape" {
-            if self.pending_page_op.is_some() {
+            let handled = if self.pending_page_op.is_some() {
                 self.pending_page_op = None;
-                cx.stop_propagation();
                 cx.notify();
+                true
             } else if self.page_ops_menu_open {
                 self.page_ops_menu_open = false;
-                cx.stop_propagation();
                 cx.notify();
+                true
             } else if self.selected_annotation_id.is_some() {
                 self.selected_annotation_id = None;
                 self.popup_editing_comment = false;
-                cx.stop_propagation();
                 cx.notify();
+                true
             } else if self.close_reading_lightbox(cx) {
-                cx.stop_propagation();
+                true
             } else if self.active_popover.is_some() {
                 self.close_popover(cx);
-                cx.stop_propagation();
+                true
             } else if self.selection.is_some() {
                 self.clear_selection(cx);
-                cx.stop_propagation();
+                true
             } else if self.find_open {
                 self.close_find(window, cx);
-                cx.stop_propagation();
+                true
             } else if self.read_aloud_open() {
                 self.close_read_aloud(cx);
+                true
+            } else {
+                false
+            };
+            if handled {
                 cx.stop_propagation();
             }
-            return;
+            return handled;
         }
 
         if self.try_nav_shortcut(key, mods, cx) {
             cx.stop_propagation();
-            return;
+            return true;
         }
 
-        if let Some(action) = controls::reader_key(
-            key,
-            mods.control || mods.platform,
-            mods.shift,
-            mods.alt,
-        ) {
+        let ctrl = mods.control || mods.platform;
+        let action = controls::reader_key(key, ctrl, mods.shift, mods.alt).or_else(|| {
+            if mods.alt {
+                return None;
+            }
+            match ev.keystroke.key_char.as_deref() {
+                Some("+") | Some("=") => Some(controls::ReaderKey::ZoomIn),
+                Some("-") => Some(controls::ReaderKey::ZoomOut),
+                Some("0") if ctrl => Some(controls::ReaderKey::FitWidth),
+                _ => None,
+            }
+        });
+
+        if let Some(action) = action {
             match action {
                 controls::ReaderKey::ScrollPages(delta) => {
                     if self.reading_view {
@@ -2319,18 +2494,38 @@ impl ReaderView {
                         self.go_to_display_page(last, cx);
                     }
                 }
-                // Step from the zoom on screen: in Fit Width or Fit Page that is not `self.zoom`.
-                controls::ReaderKey::ZoomIn => self.zoom_by(1.15, self.last_effective_zoom, cx),
+                // Step from the zoom on screen: lightbox > Reading View > PDF canvas.
+                controls::ReaderKey::ZoomIn => {
+                    if self.reading_view && self.reading_lightbox.is_some() {
+                        self.lightbox_zoom_by(1.2, cx);
+                    } else if self.reading_view {
+                        self.reading_zoom_by(1.15, cx);
+                    } else {
+                        self.zoom_by(1.15, self.last_effective_zoom, cx);
+                    }
+                }
                 controls::ReaderKey::ZoomOut => {
-                    self.zoom_by(1.0 / 1.15, self.last_effective_zoom, cx)
+                    if self.reading_view && self.reading_lightbox.is_some() {
+                        self.lightbox_zoom_by(1.0 / 1.2, cx);
+                    } else if self.reading_view {
+                        self.reading_zoom_by(1.0 / 1.15, cx);
+                    } else {
+                        self.zoom_by(1.0 / 1.15, self.last_effective_zoom, cx);
+                    }
                 }
                 controls::ReaderKey::FitWidth => {
-                    if self.zoom_mode != ZoomMode::FitWidth {
-                        self.zoom_mode = ZoomMode::FitWidth;
-                        self.demote_rendered_pages_to_stale();
+                    if self.reading_view && self.reading_lightbox.is_some() {
+                        self.lightbox_reset_zoom(cx);
+                    } else if self.reading_view {
+                        self.reading_reset_zoom(cx);
+                    } else {
+                        if self.zoom_mode != ZoomMode::FitWidth {
+                            self.zoom_mode = ZoomMode::FitWidth;
+                            self.demote_rendered_pages_to_stale();
+                        }
+                        self.persist_session();
+                        cx.notify();
                     }
-                    self.persist_session();
-                    cx.notify();
                 }
                 controls::ReaderKey::NextPage => self.step_page(1, cx),
                 controls::ReaderKey::PreviousPage => self.step_page(-1, cx),
@@ -2338,10 +2533,10 @@ impl ReaderView {
                     self.rotate_current_page(turns, cx)
                 }
                 controls::ReaderKey::Print => self.print_document(cx),
-                controls::ReaderKey::Copy => return,
+                controls::ReaderKey::Copy => return false,
             }
             cx.stop_propagation();
-            return;
+            return true;
         }
         if key == "pagedown" {
             cx.stop_propagation();
@@ -2350,6 +2545,7 @@ impl ReaderView {
             } else {
                 self.step_page(1, cx);
             }
+            return true;
         } else if key == "pageup" {
             cx.stop_propagation();
             if self.reading_view {
@@ -2357,7 +2553,9 @@ impl ReaderView {
             } else {
                 self.step_page(-1, cx);
             }
+            return true;
         }
+        false
     }
 
     fn scroll_reading_view_by(&mut self, delta_y: f32, cx: &mut Context<Self>) {
@@ -4816,7 +5014,76 @@ impl ReaderView {
     /// Test hook: focus the reader's root focus handle for keyboard shortcut tests.
     #[doc(hidden)]
     pub fn focus_for_test(&self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle, cx);
+        self.focus_reader(window, cx);
+    }
+
+    /// Test hook: current zoom factor of the open Reading View lightbox (`None` = Fit).
+    #[doc(hidden)]
+    pub fn lightbox_zoom_for_test(&self) -> Option<f32> {
+        self.reading_lightbox.as_ref().and_then(|lb| lb.zoom)
+    }
+
+    /// Test hook: whether a Reading View figure/table lightbox is currently open.
+    #[doc(hidden)]
+    pub fn reading_lightbox_open_for_test(&self) -> bool {
+        self.reading_lightbox.is_some()
+    }
+
+    /// Test hook: current clamped Reading View body font size in CSS px.
+    #[doc(hidden)]
+    pub fn reading_font_size_for_test(&self) -> f32 {
+        self.reading_options.clamped_font_size()
+    }
+
+    /// Test hook: open an image figure in the Reading View lightbox with a synthetic bitmap.
+    #[doc(hidden)]
+    pub fn open_image_lightbox_for_test(
+        &mut self,
+        label: String,
+        caption: String,
+        page_index: usize,
+        width: u32,
+        height: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let rgba = image::RgbaImage::from_pixel(
+            width.max(1),
+            height.max(1),
+            image::Rgba([40, 100, 180, 255]),
+        );
+        let render_img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            rgba
+        )]));
+        self.reading_lightbox_scroll
+            .set_offset(point(px(0.), px(0.)));
+        self.reading_lightbox = Some(ReadingLightbox {
+            label,
+            caption,
+            page_index,
+            image: Some(render_img),
+            table: None,
+            zoom: None,
+        });
+        cx.notify();
+    }
+
+    /// Test hook: open a structured table in the Reading View lightbox.
+    #[doc(hidden)]
+    pub fn open_table_lightbox_for_test(
+        &mut self,
+        label: String,
+        caption: String,
+        page_index: usize,
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let headers = headers.into_iter().map(|h| (h, false)).collect();
+        let rows = rows
+            .into_iter()
+            .map(|r| r.into_iter().map(|c| (c, false)).collect())
+            .collect();
+        self.open_reading_table(label, caption, page_index, headers, rows, cx);
     }
 
     fn handle_reading_view_action(&mut self, action: ReadingViewAction, cx: &mut Context<Self>) {
@@ -4827,7 +5094,10 @@ impl ReaderView {
                 cx.notify();
             }
             ReadingViewAction::SetFontSize(sz) => {
-                self.reading_options.font_size = sz.clamp(14.0, 22.0);
+                self.reading_options.font_size = sz.clamp(
+                    ReadingViewOptions::MIN_FONT_SIZE,
+                    ReadingViewOptions::MAX_FONT_SIZE,
+                );
                 self.reading_font_size = self.reading_options.font_size;
                 self.persist_session();
                 cx.notify();
@@ -4851,6 +5121,21 @@ impl ReaderView {
             ReadingViewAction::ClickFigureMention { label, page_index } => {
                 // Stay in Reading View and enlarge the figure in place.
                 self.open_reading_figure(&label, page_index, cx);
+            }
+            ReadingViewAction::OpenTable {
+                label,
+                caption,
+                page_index,
+                headers,
+                rows,
+            } => {
+                self.open_reading_table(label, caption, page_index, headers, rows, cx);
+            }
+            ReadingViewAction::ZoomLightbox(factor) => {
+                self.lightbox_zoom_by(factor, cx);
+            }
+            ReadingViewAction::ResetLightboxZoom => {
+                self.lightbox_reset_zoom(cx);
             }
             hover_or_figure @ (ReadingViewAction::HoverCitation { .. }
             | ReadingViewAction::HoverFigure { .. }
@@ -5392,22 +5677,37 @@ impl ReaderView {
         } else {
             format!("{} / {}", self.current_page + 1, count)
         };
-        let zoom_label = match self.zoom_mode {
-            ZoomMode::FitWidth => {
-                if is_narrow {
-                    "Fit".to_owned()
-                } else {
-                    "Fit width".to_owned()
+        let zoom_label = if self.reading_view {
+            if let Some(lb) = self.reading_lightbox.as_ref() {
+                match lb.zoom {
+                    None => "Fit".to_owned(),
+                    Some(z) => format!("{}%", (z * 100.0).round() as i32),
                 }
+            } else {
+                let pct = ((self.reading_options.clamped_font_size()
+                    / ReadingViewOptions::default().font_size)
+                    * 100.0)
+                    .round() as i32;
+                format!("{pct}%")
             }
-            ZoomMode::FitPage => {
-                if is_narrow {
-                    "Page".to_owned()
-                } else {
-                    "Fit page".to_owned()
+        } else {
+            match self.zoom_mode {
+                ZoomMode::FitWidth => {
+                    if is_narrow {
+                        "Fit".to_owned()
+                    } else {
+                        "Fit width".to_owned()
+                    }
                 }
+                ZoomMode::FitPage => {
+                    if is_narrow {
+                        "Page".to_owned()
+                    } else {
+                        "Fit page".to_owned()
+                    }
+                }
+                ZoomMode::Custom => format!("{}%", (eff_zoom * 100.0).round() as i32),
             }
-            ZoomMode::Custom => format!("{}%", (eff_zoom * 100.0).round() as i32),
         };
         let hover_bg = with_alpha(theme.foreground, 0.06);
         let active_tool_color =
@@ -5624,7 +5924,16 @@ impl ReaderView {
                         false,
                         theme,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_fit_mode(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.focus_reader(window, cx);
+                        if this.reading_view && this.reading_lightbox.is_some() {
+                            this.lightbox_reset_zoom(cx);
+                        } else if this.reading_view {
+                            this.reading_reset_zoom(cx);
+                        } else {
+                            this.toggle_fit_mode(cx);
+                        }
+                    })),
                 )
             })
             .child(
@@ -5884,8 +6193,15 @@ impl ReaderView {
                     theme,
                 )
                 .debug_selector(|| "reader-zoom-out".into())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.zoom_by(1.0 / 1.15, eff_zoom, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_reader(window, cx);
+                    if this.reading_view && this.reading_lightbox.is_some() {
+                        this.lightbox_zoom_by(1.0 / 1.2, cx);
+                    } else if this.reading_view {
+                        this.reading_zoom_by(1.0 / 1.15, cx);
+                    } else {
+                        this.zoom_by(1.0 / 1.15, eff_zoom, cx);
+                    }
                 })),
             )
             .child(
@@ -5901,7 +6217,16 @@ impl ReaderView {
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_zoom_readout(cx)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.focus_reader(window, cx);
+                        if this.reading_view && this.reading_lightbox.is_some() {
+                            this.lightbox_reset_zoom(cx);
+                        } else if this.reading_view {
+                            this.reading_reset_zoom(cx);
+                        } else {
+                            this.cycle_zoom_readout(cx);
+                        }
+                    }))
                     .text_size(px(11.5 * theme.scale))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.secondary_foreground)
@@ -5919,8 +6244,15 @@ impl ReaderView {
                     theme,
                 )
                 .debug_selector(|| "reader-zoom-in".into())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.zoom_by(1.15, eff_zoom, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_reader(window, cx);
+                    if this.reading_view && this.reading_lightbox.is_some() {
+                        this.lightbox_zoom_by(1.2, cx);
+                    } else if this.reading_view {
+                        this.reading_zoom_by(1.15, cx);
+                    } else {
+                        this.zoom_by(1.15, eff_zoom, cx);
+                    }
                 })),
             );
 
@@ -5939,7 +6271,16 @@ impl ReaderView {
                         theme,
                     )
                     .debug_selector(|| "reader-fit-toggle".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_fit_mode(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.focus_reader(window, cx);
+                        if this.reading_view && this.reading_lightbox.is_some() {
+                            this.lightbox_reset_zoom(cx);
+                        } else if this.reading_view {
+                            this.reading_reset_zoom(cx);
+                        } else {
+                            this.toggle_fit_mode(cx);
+                        }
+                    })),
                 )
                 .child(v_divider(18., theme))
                 .children(extra_tools_opt.take());
@@ -6849,7 +7190,8 @@ impl ReaderView {
             ))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    this.focus_reader(window, cx);
                     if this.active_popover.is_some() {
                         this.close_popover(cx);
                     }
@@ -8381,11 +8723,21 @@ impl ReaderView {
                 };
                 let mut rv_pane = div()
                     .relative()
+                    .debug_selector(|| "reader-reading-pane".into())
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .child(reading_view_el);
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                            this.focus_reader(window, cx);
+                        }),
+                    );
+                if self.reading_lightbox.is_none() {
+                    rv_pane = rv_pane.child(reading_zoom_wheel_layer(cx.entity().downgrade()));
+                }
+                rv_pane = rv_pane.child(reading_view_el);
                 if let Some(pills) = nav_pills {
                     rv_pane = rv_pane.child(pills);
                 }

@@ -240,6 +240,7 @@ pub struct ZincApp {
     focus_handle: FocusHandle,
     inspector_focus_handle: FocusHandle,
     last_focused_slot: Option<PaneSlot>,
+    last_focused_reader_tab: Option<String>,
     drag_split: Option<DragSplit>,
     dragging_pane: Option<PaneSlot>,
     dock_layout: DockLayoutState,
@@ -758,6 +759,15 @@ impl ZincApp {
     pub fn settings_view(&self) -> &Entity<SettingsView> {
         &self.settings_view
     }
+
+    /// Test hook: active PDF [`ReaderView`], if a PDF tab is currently selected.
+    #[doc(hidden)]
+    pub fn active_reader_for_test(&self, cx: &App) -> Option<Entity<ReaderView>> {
+        match &self.state.read(cx).active_tab {
+            ActiveTab::Reader(id) => self.reader_views.get(id).cloned(),
+            _ => None,
+        }
+    }
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let (is_demo, initial_left_open, initial_right_open) = {
             let st = state.read(cx);
@@ -841,6 +851,7 @@ impl ZincApp {
             focus_handle: cx.focus_handle(),
             inspector_focus_handle: cx.focus_handle(),
             last_focused_slot: None,
+            last_focused_reader_tab: None,
             drag_split: None,
             dragging_pane: None,
             dock_layout: DockLayoutState::new(is_demo),
@@ -1197,6 +1208,23 @@ impl ZincApp {
         }
         if undo_layout && self.dock_layout.edit_mode && self.dock_layout.can_undo() {
             self.undo_layout(cx);
+            cx.stop_propagation();
+            return;
+        }
+        let active_reader = {
+            let st = self.state.read(cx);
+            if st.open_dialog.is_none() && st.open_menu.is_none() {
+                match &st.active_tab {
+                    ActiveTab::Reader(id) => self.reader_views.get(id).cloned(),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(reader) = active_reader
+            && reader.update(cx, |r, cx| r.handle_window_key_down(ev, window, cx))
+        {
             cx.stop_propagation();
         }
     }
@@ -2793,6 +2821,7 @@ impl ZincApp {
         let theme = cx.global::<ThemeTokens>().clone();
         let (
             active_tab,
+            has_overlay,
             left_open,
             right_open,
             sidebar_w,
@@ -2806,6 +2835,7 @@ impl ZincApp {
             let st = self.state.read(cx);
             (
                 st.active_tab.clone(),
+                st.open_dialog.is_some() || st.open_menu.is_some(),
                 st.left_open,
                 st.right_open,
                 st.sidebar_width,
@@ -2896,6 +2926,17 @@ impl ZincApp {
             }
             _ => None,
         };
+        match (&active_tab, active_reader.as_ref()) {
+            (ActiveTab::Reader(id), Some(rv)) => {
+                if !has_overlay && self.last_focused_reader_tab.as_deref() != Some(id.as_str()) {
+                    rv.update(cx, |r, cx| r.focus_reader(window, cx));
+                    self.last_focused_reader_tab = Some(id.clone());
+                }
+            }
+            _ => {
+                self.last_focused_reader_tab = None;
+            }
+        }
 
         let handle_hover = with_alpha(theme.primary, 0.55);
 

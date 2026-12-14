@@ -930,8 +930,12 @@ pub fn reader_key(key: &str, ctrl: bool, shift: bool, alt: bool) -> Option<Reade
     let k = key.to_ascii_lowercase();
     if ctrl {
         return match k.as_str() {
-            "=" | "+" | "plus" | "equals" => Some(ReaderKey::ZoomIn),
-            "-" | "minus" | "_" => Some(ReaderKey::ZoomOut),
+            "=" | "+" | "plus" | "equal" | "equals" | "add" | "kp_add" | "numpad_add" => {
+                Some(ReaderKey::ZoomIn)
+            }
+            "-" | "minus" | "_" | "subtract" | "kp_subtract" | "numpad_subtract" => {
+                Some(ReaderKey::ZoomOut)
+            }
             "0" => Some(ReaderKey::FitWidth),
             "]" => Some(if shift {
                 ReaderKey::RotatePage(90)
@@ -961,8 +965,12 @@ pub fn reader_key(key: &str, ctrl: bool, shift: bool, alt: bool) -> Option<Reade
         };
     }
     match k.as_str() {
-        "+" | "=" | "plus" | "equals" => Some(ReaderKey::ZoomIn),
-        "-" | "minus" | "_" => Some(ReaderKey::ZoomOut),
+        "+" | "=" | "plus" | "equal" | "equals" | "add" | "kp_add" | "numpad_add" => {
+            Some(ReaderKey::ZoomIn)
+        }
+        "-" | "minus" | "_" | "subtract" | "kp_subtract" | "numpad_subtract" => {
+            Some(ReaderKey::ZoomOut)
+        }
         "space" => Some(ReaderKey::ScrollPages(if shift { -1 } else { 1 })),
         "pagedown" => Some(ReaderKey::ScrollPages(1)),
         "pageup" => Some(ReaderKey::ScrollPages(-1)),
@@ -1795,6 +1803,46 @@ mod tests {
         );
         assert_eq!(reader_key("=", true, false, false), Some(ReaderKey::ZoomIn));
         assert_eq!(reader_key("+", true, false, false), Some(ReaderKey::ZoomIn));
+        for k in [
+            "+",
+            "=",
+            "plus",
+            "equal",
+            "equals",
+            "add",
+            "kp_add",
+            "numpad_add",
+        ] {
+            assert_eq!(
+                reader_key(k, true, false, false),
+                Some(ReaderKey::ZoomIn),
+                "Ctrl+{k} should zoom in"
+            );
+            assert_eq!(
+                reader_key(k, false, false, false),
+                Some(ReaderKey::ZoomIn),
+                "bare {k} should zoom in"
+            );
+        }
+        for k in [
+            "-",
+            "minus",
+            "_",
+            "subtract",
+            "kp_subtract",
+            "numpad_subtract",
+        ] {
+            assert_eq!(
+                reader_key(k, true, false, false),
+                Some(ReaderKey::ZoomOut),
+                "Ctrl+{k} should zoom out"
+            );
+            assert_eq!(
+                reader_key(k, false, false, false),
+                Some(ReaderKey::ZoomOut),
+                "bare {k} should zoom out"
+            );
+        }
         assert_eq!(
             reader_key("-", true, false, false),
             Some(ReaderKey::ZoomOut)
