@@ -15,8 +15,9 @@ use zn_ui_state::{
     UniversalCiteItem, format_latex_cluster, format_pandoc_cluster, format_scannable_cluster,
 };
 use zn_ui_theme::{
-    button, icon, item_type_icon, toggle_switch, with_alpha, ButtonVariant, TextInputEvent,
-    ThemeTokens, WhenExt, ZnTextInput,
+    button, client_decorations, icon, item_type_icon, toggle_switch, window_drag_area,
+    window_frame, with_alpha, ButtonVariant, TextInputEvent, ThemeTokens, WhenExt,
+    WindowDragState, ZnTextInput,
 };
 
 use super::{dialog_description, dialog_title, parse_mini_json, MiniJson};
@@ -227,6 +228,9 @@ pub struct IntegrationDialogView {
     standalone: bool,
     last_window_title: Option<&'static str>,
     last_window_size: Option<(f32, f32)>,
+    /// Where the desktop draws no title bar (GNOME on Wayland), the strip along the top of the
+    /// standalone window moves it.
+    window_drag: WindowDragState,
 }
 
 impl IntegrationDialogView {
@@ -285,6 +289,7 @@ impl IntegrationDialogView {
             standalone,
             last_window_title: None,
             last_window_size: None,
+            window_drag: WindowDragState::default(),
         }
     }
 
@@ -473,7 +478,8 @@ impl Render for IntegrationDialogView {
             // Slight frosted translucency over native window blur (`WindowBackgroundAppearance::Blurred`)
             // plus a crisp 1px outer hairline so the floating dialog stays legible on white pages.
             let surface_alpha = theme.floating_surface_alpha();
-            div()
+            let draws_title_bar = client_decorations(window).is_some();
+            let root = div()
                 .id("standalone-integration-dialog-root")
                 .track_focus(&self.focus_handle)
                 .size_full()
@@ -554,7 +560,19 @@ impl Render for IntegrationDialogView {
                     }
                 }))
                 .child(body)
-                .into_any_element()
+                // No title bar from the desktop: the top padding moves the window instead.
+                .when(draws_title_bar, |root| {
+                    root.child(
+                        window_drag_area("integration-dialog-drag-area", &self.window_drag)
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(12.)),
+                    )
+                });
+            // The dialog draws its own border; add only the resize edges.
+            window_frame(root, false, window, &theme)
         })
     }
 }

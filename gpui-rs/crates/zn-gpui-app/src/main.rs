@@ -661,7 +661,7 @@ fn open_main_window(
     let _ = window.update(cx, |view, window, cx| {
         let pane = view.item_pane().downgrade();
         let app_view = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
+        let should_close: zn_gpui_app::CloseRequest = std::rc::Rc::new(move |window, cx| {
             zn_ui_theme::hot_call(|| {
                 let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
                 save_frame_on_close(window, cx);
@@ -713,6 +713,9 @@ fn open_main_window(
                 }
             })
         });
+        // The desktop's close button, and the one Zinc draws where the desktop draws no title bar.
+        view.set_close_request(should_close.clone());
+        window.on_window_should_close(cx, move |window, cx| should_close(window, cx));
         view.poll_desktop_integrations(window, cx);
     });
     Some((window, win_size))

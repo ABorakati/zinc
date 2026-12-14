@@ -12,6 +12,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Fixed
 - **Restart to Update on macOS:** a Zinc.app installed from the `.pkg` now asks for an administrator password once and updates, instead of starting the old version again with no message.
 - **Reopening Zinc from the Dock on macOS:** after the red close button, clicking Zinc's Dock icon brings the library window back as you left it. On Windows and Linux, closing the window still quits Zinc. With **Background daemon** (or **System tray** without a tray icon), closing on macOS now quits Zinc after the handoff, as on Windows and Linux.
+- **Window buttons and resizing on GNOME (Ubuntu):** where the desktop draws no title bar for Zinc, as on GNOME with Wayland, the library window now has its own minimize, maximize and close buttons at the right of the top bar, and its edges and corners resize it. Drag the empty space beside the tabs (or the menu bar) to move the window, double-click it to maximize or restore, and right-click it for the window menu. The close button does what closing the window does on other desktops: a note still being typed is saved, and with a tray icon Zinc goes to the tray. The citation window can be resized and moved by its top edge too. Other desktops keep their own title bars.
 
 ## [0.4.11] - 2026-12-11
 
