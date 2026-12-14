@@ -38,6 +38,37 @@ pub const EDGE_CITE_SIDEBAR_MIN_W: f32 = 320.0;
 /// Maximum width (logical px) when resizing the right-edge citation sidebar.
 pub const EDGE_CITE_SIDEBAR_MAX_W: f32 = 720.0;
 
+struct SidebarDrag {
+    grab_offset: f32,
+    width: f32,
+}
+
+impl SidebarDrag {
+    fn start(surface_w: f32, panel_w: f32, x: f32) -> Self {
+        Self {
+            grab_offset: x - (surface_w - panel_w),
+            width: panel_w,
+        }
+    }
+
+    fn width_at(&self, surface_w: f32, x: f32) -> f32 {
+        // Both measurements are surface-local. Never add a delta to a pending width.
+        (surface_w - x + self.grab_offset)
+            .round()
+            .clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W)
+    }
+}
+
+fn next_sidebar_width(width: f32) -> f32 {
+    if width < 430.0 {
+        480.0
+    } else if width < 560.0 {
+        620.0
+    } else {
+        EDGE_CITE_SIDEBAR_W
+    }
+}
+
 /// Slim always-on pull tab docked to the right edge of the screen.
 ///
 /// Clicking the tab opens [`EdgeCiteSidebarView`] via `AppState::set_edge_cite_sidebar_open(true)`.
@@ -1596,11 +1627,9 @@ pub struct EdgeCiteSidebarView {
     format: UniversalCiteFormat,
     format_dropdown_open: bool,
     style_dropdown_open: bool,
-    resizing: bool,
-    resize_start_x: f32,
-    resize_last_w: f32,
-    #[cfg(not(target_arch = "wasm32"))]
-    resize_last_commit: Option<std::time::Instant>,
+    layer_surface: bool,
+    input_region: Option<gpui::Bounds<gpui::Pixels>>,
+    resize: Option<SidebarDrag>,
     cluster: Vec<ClusterItem>,
     live_copied_text: Option<String>,
     copied_flash: Option<String>,
@@ -1628,13 +1657,12 @@ impl EdgeCiteSidebarView {
         let style_picker =
             StandaloneStylePickerState::new(|this: &mut Self, cx| this.handle_escape(cx), cx);
 
-        let (initial_format, initial_open, initial_focus_on_open, initial_width) = {
+        let (initial_format, initial_open, initial_focus_on_open) = {
             let st = state.read(cx);
             (
                 st.effective_universal_picker_format(),
                 st.edge_cite_sidebar_open,
                 st.edge_cite_sidebar_focus_on_open,
-                st.edge_cite_sidebar_width,
             )
         };
 
@@ -1706,11 +1734,9 @@ impl EdgeCiteSidebarView {
             format: initial_format,
             format_dropdown_open: false,
             style_dropdown_open: false,
-            resizing: false,
-            resize_start_x: 0.0,
-            resize_last_w: initial_width,
-            #[cfg(not(target_arch = "wasm32"))]
-            resize_last_commit: None,
+            layer_surface: false,
+            input_region: None,
+            resize: None,
             cluster: Vec::new(),
             live_copied_text: None,
             copied_flash: None,
@@ -1836,16 +1862,37 @@ impl EdgeCiteSidebarView {
         self.on_cite_style_changed(cx);
     }
 
-    fn apply_sidebar_width(
-        &mut self,
-        target_w: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Keep the Wayland surface fixed and resize only its right-aligned content.
+    #[cfg(target_os = "linux")]
+    pub fn with_layer_surface(mut self) -> Self {
+        self.layer_surface = true;
+        self
+    }
+
+    pub fn is_layer_surface(&self) -> bool {
+        self.layer_surface
+    }
+
+    fn panel_width(&self, window: &Window, cx: &App) -> f32 {
+        let surface_w = f32::from(window.viewport_size().width);
+        if surface_w <= 0.0 {
+            return self.state.read(cx).edge_cite_sidebar_width;
+        }
+        if !self.layer_surface {
+            return surface_w;
+        }
+        self.resize
+            .as_ref()
+            .map_or_else(|| self.state.read(cx).edge_cite_sidebar_width, |d| d.width)
+            .round()
+            .min(surface_w)
+    }
+
+    fn apply_sidebar_width(&mut self, target_w: f32, window: &mut Window, cx: &mut Context<Self>) {
         let clamped = target_w.clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W);
-        self.resize_last_w = clamped;
+        self.resize = None;
         let cur_h = window.bounds().size.height;
-        if f32::from(cur_h) > 0.0 {
+        if !self.layer_surface && f32::from(cur_h) > 0.0 {
             window.resize(gpui::size(px(clamped), cur_h));
         }
         self.state.update(cx, |st, cx| {
@@ -1855,20 +1902,12 @@ impl EdgeCiteSidebarView {
     }
 
     fn cycle_sidebar_width(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let bounds_w = f32::from(window.bounds().size.width);
-        let cur_w = if bounds_w > 0.0 {
-            bounds_w
-        } else {
+        let width = if self.layer_surface {
             self.state.read(cx).edge_cite_sidebar_width
-        };
-        let next_w = if cur_w < 430.0 {
-            480.0
-        } else if cur_w < 560.0 {
-            620.0
         } else {
-            EDGE_CITE_SIDEBAR_W
+            self.panel_width(window, cx)
         };
-        self.apply_sidebar_width(next_w, window, cx);
+        self.apply_sidebar_width(next_sidebar_width(width), window, cx);
     }
 
     fn on_resize_mouse_down(
@@ -1879,87 +1918,85 @@ impl EdgeCiteSidebarView {
     ) {
         cx.stop_propagation();
         if ev.click_count >= 2 {
-            self.resizing = false;
             self.apply_sidebar_width(EDGE_CITE_SIDEBAR_W, window, cx);
             return;
         }
-        #[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
-        {
+        if !self.layer_surface && !cfg!(target_arch = "wasm32") {
             window.start_window_resize(gpui::ResizeEdge::Left);
+            return;
         }
-        #[cfg(any(target_os = "linux", target_arch = "wasm32"))]
-        {
-            let bounds_w = f32::from(window.bounds().size.width);
-            let cur_w = if bounds_w > 0.0 {
-                bounds_w
-            } else {
-                self.state.read(cx).edge_cite_sidebar_width
-            };
-            self.resizing = true;
-            self.resize_start_x = f32::from(ev.position.x);
-            self.resize_last_w = cur_w;
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.resize_last_commit = None;
-            }
-            cx.notify();
-        }
+        self.resize = Some(SidebarDrag::start(
+            window.viewport_size().width.into(),
+            self.panel_width(window, cx),
+            ev.position.x.into(),
+        ));
+        cx.notify();
     }
 
     fn on_resize_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.resizing {
-            return;
-        }
-        if ev.pressed_button != Some(MouseButton::Left) {
-            self.finish_resize(cx);
-            return;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if self
-                .resize_last_commit
-                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(50))
-            {
-                return;
-            }
-        }
-        let x = f32::from(ev.position.x);
-        let base_w = self.resize_last_w;
-        // On Wayland LayerShell right-anchored surfaces, moving left past x=0 leaves the surface
-        // unless we step wider as the pointer pushes against the left edge; dragging right shrinks
-        // proportionally without recreating the Vulkan swapchain on every 1px motion event.
-        let delta_x = if x <= 10.0 && x < self.resize_start_x {
-            (self.resize_start_x - x).max(28.0)
+        if ev.pressed_button == Some(MouseButton::Left) {
+            self.update_resize(ev.position.x.into(), window, cx);
         } else {
-            self.resize_start_x - x
-        };
-        let new_w = (base_w + delta_x).clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W);
-        if (new_w - self.resize_last_w).abs() >= 12.0 {
-            self.resize_last_w = new_w;
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.resize_last_commit = Some(std::time::Instant::now());
-            }
-            window.resize(gpui::size(px(new_w), window.bounds().size.height));
-            cx.notify();
+            self.finish_resize(cx);
         }
     }
 
-    fn on_resize_end(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.resizing {
-            self.finish_resize(cx);
+    fn update_resize(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = &mut self.resize else {
+            return;
+        };
+        cx.stop_propagation();
+        let viewport = window.viewport_size();
+        let width = drag.width_at(viewport.width.into(), x);
+        if width != drag.width {
+            drag.width = width;
+            #[cfg(target_arch = "wasm32")]
+            window.resize(gpui::size(px(width), viewport.height));
+            cx.notify();
         }
     }
 
     fn finish_resize(&mut self, cx: &mut Context<Self>) {
-        self.resizing = false;
-        let final_w = self
-            .resize_last_w
-            .clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W);
+        let Some(drag) = self.resize.take() else {
+            return;
+        };
         self.state.update(cx, |st, cx| {
-            st.set_edge_cite_sidebar_width(final_w, cx);
+            st.set_edge_cite_sidebar_width(drag.width, cx);
         });
         cx.notify();
+    }
+
+    // Div::on_mouse_move requires a hovered hitbox. Install capture listeners even
+    // before the press so a fast drag can leave the panel before the next paint.
+    fn resize_listeners(cx: &Context<Self>) -> impl IntoElement + use<> {
+        let on_move = cx.listener(Self::on_resize_move);
+        let on_up = cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+            this.update_resize(ev.position.x.into(), window, cx);
+            this.finish_resize(cx);
+        });
+        let on_exit = cx.listener(|this, _: &gpui::MouseExitEvent, _, cx| this.finish_resize(cx));
+        gpui::canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() {
+                        on_move(ev, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                    if phase.capture() && ev.button == MouseButton::Left {
+                        on_up(ev, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |ev: &gpui::MouseExitEvent, phase, window, cx| {
+                    if phase.capture() {
+                        on_exit(ev, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
     }
 
     fn set_format(&mut self, format: UniversalCiteFormat, cx: &mut Context<Self>) {
@@ -2322,19 +2359,34 @@ impl Render for EdgeCiteSidebarView {
 
             let theme = cx.global::<ThemeTokens>().clone();
             let settings_open = self.settings_open;
-            let bounds_w = f32::from(window.bounds().size.width);
-            let (pinned, cite_style, latex_cmd, query, saved_sidebar_w) = if settings_open {
+            let sidebar_w = self.panel_width(window, cx);
+            let is_resizing = self.resize.is_some();
+            if self.layer_surface {
+                let viewport = window.viewport_size();
+                // Let clicks through the transparent gutter. During a grab, keep the
+                // whole surface live without committing a new region on every motion.
+                let region = (!is_resizing).then(|| {
+                    gpui::Bounds::new(
+                        gpui::point(viewport.width - px(sidebar_w), px(0.)),
+                        gpui::size(px(sidebar_w), viewport.height),
+                    )
+                });
+                if region != self.input_region {
+                    window.set_input_region(region.as_ref().map(std::slice::from_ref));
+                    self.input_region = region;
+                }
+            }
+            let (pinned, cite_style, latex_cmd, query) = if settings_open {
                 let st = self.state.read(cx);
                 (
                     st.universal_picker_pinned,
                     String::new(),
                     String::new(),
                     String::new(),
-                    st.edge_cite_sidebar_width,
                 )
             } else {
                 let query = self.search_input.read(cx).text().to_owned();
-                let (pinned, cite_style, latex_cmd, saved_w) = {
+                let (pinned, cite_style, latex_cmd) = {
                     let st = self.state.read(cx);
                     let items_rev = st.list_rows_revision();
                     let items_len = st.items.len();
@@ -2355,16 +2407,9 @@ impl Render for EdgeCiteSidebarView {
                         st.universal_picker_pinned,
                         st.cite_style.clone(),
                         st.universal_picker_latex_command.clone(),
-                        st.edge_cite_sidebar_width,
                     )
                 };
-                (pinned, cite_style, latex_cmd, query, saved_w)
-            };
-
-            let sidebar_w = if bounds_w > 0.0 {
-                bounds_w
-            } else {
-                saved_sidebar_w
+                (pinned, cite_style, latex_cmd, query)
             };
             let compact_header = sidebar_w < 460.0;
 
@@ -2373,33 +2418,55 @@ impl Render for EdgeCiteSidebarView {
             let primary_hover = with_alpha(theme.primary, 0.08);
             let danger_hover = with_alpha(theme.destructive, 0.12);
             let resize_accent = theme.primary_line;
-            let is_resizing = self.resizing;
-
-            let make_resize_handle = |cx: &mut Context<Self>| {
-                div()
-                    .id("edge-cite-resize-handle")
-                    .debug_selector(|| "edge-cite-resize-handle".into())
-                    .tooltip(cite_settings_tooltip(
-                        "Drag to resize · Double-click to reset width",
-                    ))
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left_0()
-                    .w(px(6.))
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .when(is_resizing, |d| d.bg(with_alpha(resize_accent, 0.35)))
-                    .hover(move |s| s.bg(with_alpha(resize_accent, 0.35)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_resize_mouse_down))
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left_0()
-                            .w(px(2.))
-                            .when(is_resizing, |d| d.bg(resize_accent)),
-                    )
+            let resize_handle = div()
+                .id("edge-cite-resize-handle")
+                .debug_selector(|| "edge-cite-resize-handle".into())
+                .tooltip(cite_settings_tooltip(
+                    "Drag to resize · Double-click to reset width",
+                ))
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(6.))
+                .cursor(CursorStyle::ResizeLeftRight)
+                .when(is_resizing, |d| d.bg(with_alpha(resize_accent, 0.35)))
+                .hover(move |s| s.bg(with_alpha(resize_accent, 0.35)))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_resize_mouse_down))
+                .when(self.layer_surface || cfg!(target_arch = "wasm32"), |d| {
+                    d.child(Self::resize_listeners(cx))
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(2.))
+                        .when(is_resizing, |d| d.bg(resize_accent)),
+                );
+            let root = div()
+                .id("edge-cite-sidebar-root")
+                .debug_selector(|| "edge-cite-sidebar-root".into())
+                .track_focus(&self.focus_handle)
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .border_l_1()
+                .border_color(theme.border)
+                .bg(with_alpha(theme.popover, surface_alpha))
+                .text_color(theme.popover_foreground)
+                .font_family(theme.font_sans.clone());
+            let layer_surface = self.layer_surface;
+            let gutter = window.viewport_size().width - px(sidebar_w);
+            let wrap_panel = |panel: AnyElement| {
+                if layer_surface {
+                    div().size_full().pl(gutter).child(panel).into_any_element()
+                } else {
+                    panel
+                }
             };
 
             let pin_bg = if pinned {
@@ -2659,24 +2726,7 @@ impl Render for EdgeCiteSidebarView {
                     },
                     cx,
                 );
-                let resize_handle = make_resize_handle(cx);
-                return div()
-                    .id("edge-cite-sidebar-root")
-                    .debug_selector(|| "edge-cite-sidebar-root".into())
-                    .track_focus(&self.focus_handle)
-                    .relative()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .border_l_1()
-                    .border_color(theme.border)
-                    .bg(with_alpha(theme.popover, surface_alpha))
-                    .text_color(theme.popover_foreground)
-                    .font_family(theme.font_sans.clone())
-                    .on_mouse_move(cx.listener(Self::on_resize_move))
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_resize_end))
-                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_resize_end))
+                let panel = root
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                         if ev.keystroke.key == "escape" {
                             this.handle_escape(cx);
@@ -2685,8 +2735,8 @@ impl Render for EdgeCiteSidebarView {
                     }))
                     .child(header)
                     .child(settings_body)
-                    .child(resize_handle)
-                    .into_any_element();
+                    .child(resize_handle);
+                return wrap_panel(panel.into_any_element());
             }
 
             // Single crisp control row: Format dropdown (left) + Style dropdown (right)
@@ -3441,25 +3491,7 @@ impl Render for EdgeCiteSidebarView {
                         ),
                 );
 
-            let resize_handle = make_resize_handle(cx);
-
-            div()
-                .id("edge-cite-sidebar-root")
-                .debug_selector(|| "edge-cite-sidebar-root".into())
-                .track_focus(&self.focus_handle)
-                .relative()
-                .size_full()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .border_l_1()
-                .border_color(theme.border)
-                .bg(with_alpha(theme.popover, surface_alpha))
-                .text_color(theme.popover_foreground)
-                .font_family(theme.font_sans.clone())
-                .on_mouse_move(cx.listener(Self::on_resize_move))
-                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_resize_end))
-                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_resize_end))
+            let panel = root
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                     if ev.keystroke.key == "escape" {
                         this.handle_escape(cx);
@@ -3523,8 +3555,8 @@ impl Render for EdgeCiteSidebarView {
                 .child(header)
                 .child(body)
                 .child(footer)
-                .child(resize_handle)
-                .into_any_element()
+                .child(resize_handle);
+            wrap_panel(panel.into_any_element())
         })
     }
 }
@@ -3554,6 +3586,44 @@ fn item_to_universal(item: &ItemSummary) -> UniversalCiteItem {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn right_edge_drag_does_not_accumulate_pending_resizes() {
+        let mut drag = SidebarDrag::start(380., 380., 2.);
+        for _ in 0..5 {
+            drag.width = drag.width_at(380., -40.);
+            assert_eq!(drag.width, 422.);
+        }
+        // Same pointer after a configure moves the left edge under the grab.
+        assert_eq!(drag.width_at(422., 2.), 422.);
+        for _ in 0..5 {
+            drag.width = drag.width_at(422., 50.);
+            assert_eq!(drag.width, 374.);
+        }
+    }
+
+    #[test]
+    fn transparent_gutter_tracks_small_moves_reversals_and_both_limits() {
+        let drag = SidebarDrag::start(720., 380., 342.5);
+        for (x, width) in [
+            (342.5, 380.),
+            (341.5, 381.),
+            (300.5, 422.),
+            (360.5, 362.),
+            (-40., 720.),
+            (500., 320.),
+            (342.5, 380.),
+        ] {
+            assert_eq!(drag.width_at(720., x), width);
+        }
+    }
+
+    #[test]
+    fn width_button_cycles_from_the_panel_width() {
+        assert_eq!(next_sidebar_width(380.), 480.);
+        assert_eq!(next_sidebar_width(480.), 620.);
+        assert_eq!(next_sidebar_width(620.), 380.);
+    }
 
     #[test]
     fn edge_cite_constants_match_contract() {
