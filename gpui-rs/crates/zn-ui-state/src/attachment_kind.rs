@@ -1,12 +1,18 @@
 //! Decides how an attachment is opened: in the PDF reader, in a web tab (saved pages and
 //! e-books), in the simple image viewer, or with the computer's default app.
+//!
+//! The reader also opens the file types that installed plugins add (DjVu, ...): those count as
+//! [`AttachmentKind::Pdf`] here, and [`plugin_document_format`] tells which plugin reads them.
 
 use std::path::Path;
+use std::sync::Arc;
+
+pub use zn_wasm_runtime::document_format::DocumentFormatRegistration;
 
 /// How an attachment should be opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentKind {
-    /// PDF reader tab.
+    /// Reader tab: a PDF, or a file type an enabled plugin opens in the reader.
     Pdf,
     /// Web tab: saved web page (HTML) or e-book (EPUB).
     Web,
@@ -61,6 +67,27 @@ pub fn image_mime_for(content_type: &str, path: Option<&str>) -> Option<&'static
     }
 }
 
+/// The enabled plugin that opens this attachment in the reader, judged by content type first,
+/// then file extension. `None` for PDFs and for types no plugin claims.
+pub fn plugin_document_format(
+    content_type: &str,
+    path: Option<&str>,
+) -> Option<Arc<DocumentFormatRegistration>> {
+    let mime = main_mime(content_type);
+    if matches!(mime.as_str(), "application/pdf" | "application/x-pdf") {
+        return None;
+    }
+    zn_wasm_runtime::document_format::find(&mime, path.map(str::trim).unwrap_or(""))
+}
+
+/// Plain-language name of an attachment's file type when it opens in the reader: "PDF", or the
+/// name a plugin gives its format ("DjVu").
+pub fn reader_type_label(content_type: &str, path: Option<&str>) -> String {
+    plugin_document_format(content_type, path)
+        .map(|f| f.config.label.clone())
+        .unwrap_or_else(|| "PDF".to_owned())
+}
+
 /// Classify an attachment from its stored content type first, then its file extension.
 ///
 /// An attachment with neither a content type nor an extension is treated as a PDF (the
@@ -74,6 +101,9 @@ pub fn classify_attachment(content_type: &str, path: Option<&str>) -> Attachment
             return AttachmentKind::Web;
         }
         _ => {}
+    }
+    if plugin_document_format(content_type, path).is_some() {
+        return AttachmentKind::Pdf;
     }
     if image_mime_for(content_type, None).is_some() {
         return AttachmentKind::Image;
@@ -127,5 +157,41 @@ mod tests {
         assert_eq!(classify_attachment("", Some("data.xlsx")), External);
         assert_eq!(classify_attachment("text/plain", None), External);
         assert_eq!(classify_attachment("", None), Pdf);
+        assert_eq!(classify_attachment("image/vnd.djvu", Some("book.djvu")), External);
+    }
+
+    #[test]
+    fn file_types_from_plugins_open_in_the_reader() {
+        use zn_wasm_runtime::document_format::{self as formats, DocumentFormatManifestConfig};
+        let config = DocumentFormatManifestConfig::parse_from_manifest(&serde_json::json!({
+            "document_format": {
+                "label": "Test pages",
+                "extensions": ["zntestpages"],
+                "mime_types": ["application/x-zinc-test-pages"]
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        let before = formats::registered();
+        let mut with_test = before.iter().map(|f| (**f).clone()).collect::<Vec<_>>();
+        with_test.push(DocumentFormatRegistration {
+            plugin_id: "test-pages@zinc.test".into(),
+            plugin_name: "Test Pages".into(),
+            config,
+            wasm_path: "/nowhere/plugin.wasm".into(),
+            cwasm_path: "/nowhere/plugin.format.cwasm".into(),
+        });
+        formats::publish(with_test);
+
+        use AttachmentKind::*;
+        assert_eq!(classify_attachment("application/x-zinc-test-pages", None), Pdf);
+        assert_eq!(classify_attachment("application/octet-stream", Some("/a/b.ZNTESTPAGES")), Pdf);
+        assert_eq!(classify_attachment("", Some(r"C:\a\b.zntestpages")), Pdf);
+        assert_eq!(reader_type_label("", Some("b.zntestpages")), "Test pages");
+        assert_eq!(reader_type_label("application/pdf", Some("b.zntestpages")), "PDF");
+        assert_eq!(classify_attachment("application/pdf", None), Pdf);
+
+        formats::publish(before.iter().map(|f| (**f).clone()).collect());
+        assert_eq!(classify_attachment("", Some("b.zntestpages")), External);
     }
 }

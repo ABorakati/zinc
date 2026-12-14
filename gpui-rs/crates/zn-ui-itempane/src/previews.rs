@@ -465,7 +465,11 @@ fn size_text(_bytes: u64) -> String {
 /// Plain-language name of a kind of file, for the file card.
 fn type_label(kind: AttachmentKind, att: &ChildSummary) -> String {
     match kind {
-        AttachmentKind::Pdf => "PDF".to_owned(),
+        // "PDF", or the name of a file type a plugin opens in the reader ("DjVu").
+        AttachmentKind::Pdf => zn_ui_state::reader_type_label(
+            att.content_type.as_deref().unwrap_or(""),
+            Some(&att.title),
+        ),
         AttachmentKind::Image => "Image".to_owned(),
         AttachmentKind::Web => {
             if att.title.to_ascii_lowercase().ends_with(".epub") {

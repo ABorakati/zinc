@@ -22,6 +22,8 @@ use crate::callbacks::mcp_handler;
 use crate::callbacks::web_extractor;
 #[cfg(any(feature = "ui", all(feature = "dialogs", feature = "reader")))]
 use crate::callbacks::ui_events;
+#[cfg(feature = "format")]
+use crate::callbacks::document_format as df;
 #[cfg(feature = "library")]
 use crate::host::notifier;
 #[cfg(feature = "extend")]
@@ -95,6 +97,36 @@ pub trait Plugin: 'static {
     /// Extract one or more bibliographic items from `input`. Default: empty list.
     #[cfg(any(feature = "full", all(feature = "dialogs", feature = "reader"), all(feature = "extractor", not(feature = "library"))))]
     fn extract_web(input: web_extractor::ExtractInput) -> Res<Vec<web_extractor::ExtractedItem>> {
+        Ok(Vec::new())
+    }
+
+    // ---- a document format for the page reader (the `format` feature) ------------------------------------------
+    // One instance serves one document: keep it in a `thread_local!` set by `open_document`. See `crate::format` for
+    // helpers (points from pixels and dpi, boxes from pixel rectangles). Defaults answer `unavailable`, except the
+    // outline, words and links, which default to "none".
+    /// Read the whole file (`document-format.open`).
+    #[cfg(feature = "format")]
+    fn open_document(bytes: Vec<u8>) -> Res<df::DocumentInfo> {
+        Err(Error::Unavailable("this plugin opens no documents".into()))
+    }
+    /// Render a page to exactly `width` x `height` RGBA pixels (`document-format.render-page`).
+    #[cfg(feature = "format")]
+    fn render_page(page: u32, width: u32, height: u32) -> Res<df::PageImage> {
+        Err(Error::Unavailable("this plugin renders no pages".into()))
+    }
+    /// The words of `pages` (`document-format.page-words`). Default: no text layer.
+    #[cfg(feature = "format")]
+    fn page_words(pages: Vec<u32>) -> Res<Vec<df::PageText>> {
+        Ok(Vec::new())
+    }
+    /// The outline (`document-format.outline`). Default: none (the host lists the pages).
+    #[cfg(feature = "format")]
+    fn outline() -> Res<Vec<df::OutlineEntry>> {
+        Ok(Vec::new())
+    }
+    /// The links on `pages` (`document-format.page-links`). Default: none.
+    #[cfg(feature = "format")]
+    fn page_links(pages: Vec<u32>) -> Res<Vec<df::Link>> {
         Ok(Vec::new())
     }
 
@@ -287,6 +319,25 @@ impl<P: Plugin> events::Guest for Glue<P> {
 impl<P: Plugin> mcp_handler::Guest for Glue<P> {
     fn on_mcp_call(tool: String, args: String) -> Res<String> {
         P::on_mcp_call(tool, args)
+    }
+}
+
+#[cfg(feature = "format")]
+impl<P: Plugin> df::Guest for Glue<P> {
+    fn open(bytes: Vec<u8>) -> Res<df::DocumentInfo> {
+        P::open_document(bytes)
+    }
+    fn render_page(page: u32, width: u32, height: u32) -> Res<df::PageImage> {
+        P::render_page(page, width, height)
+    }
+    fn page_words(pages: Vec<u32>) -> Res<Vec<df::PageText>> {
+        P::page_words(pages)
+    }
+    fn outline() -> Res<Vec<df::OutlineEntry>> {
+        P::outline()
+    }
+    fn page_links(pages: Vec<u32>) -> Res<Vec<df::Link>> {
+        P::page_links(pages)
     }
 }
 

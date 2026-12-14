@@ -5,6 +5,7 @@ pub mod citations_overlay;
 pub mod controls;
 pub mod ink_and_area;
 pub mod pdf_engine;
+pub mod plugin_pages;
 mod reader_view;
 pub mod reading_selection;
 pub mod reading_slice;

@@ -12,7 +12,7 @@ export interface Grants {
 }
 
 /** The worlds of `zinc:plugin` (plugin-api/wit/world.wit) a component may target. */
-export type PluginWorld = "plugin" | "plugin-minimal" | "plugin-core" | "plugin-library" | "plugin-extend" | "plugin-ui" | "plugin-reader" | "plugin-dialogs" | "plugin-mcp";
+export type PluginWorld = "plugin" | "plugin-minimal" | "plugin-core" | "plugin-library" | "plugin-extend" | "plugin-ui" | "plugin-reader" | "plugin-dialogs" | "plugin-mcp" | "plugin-extractor" | "plugin-format";
 
 /** The parts of manifest.json the tools read. The full file is whatever the manifest schema allows. */
 export interface PluginManifest {

@@ -166,7 +166,7 @@ pub trait ComponentImportDispatcher: Send + Sync {
     fn drop_resource(&self, _plugin_id: &str, _iface: &str, _resource: &str, _rep: u32) {}
 }
 
-struct ComponentStoreState {
+pub(crate) struct ComponentStoreState {
     plugin_id: String,
     limits: StoreLimits,
     res_ids: Arc<HashMap<String, u32>>,
@@ -174,6 +174,14 @@ struct ComponentStoreState {
     import_calls: u64,
     max_import_calls: u64,
     dispatcher: Arc<dyn ComponentImportDispatcher>,
+}
+
+impl ComponentStoreState {
+    /// Starts a new call's count of host import calls (the per-call cap of
+    /// [`DEFAULT_MAX_IMPORT_CALLS`]).
+    pub(crate) fn reset_import_calls(&mut self) {
+        self.import_calls = 0;
+    }
 }
 
 /// Live instantiated `zinc:plugin@0.1.0` WebAssembly Component hosted in-process via Wasmtime 50.
@@ -445,6 +453,80 @@ impl WasmSandboxEngine {
             store,
             funcs,
         })
+    }
+
+    /// An engine for document-format instances (`zinc:plugin/document-format`): the same component
+    /// model and Cranelift settings as [`Self::new`], but with fuel metering off. A document
+    /// instance decodes whole page images, which costs billions of guest instructions, so fuel
+    /// would only slow it down; its calls are bounded by epoch deadlines instead (see
+    /// `document_format`). It has its own engine so that those deadlines never interrupt the
+    /// plugin calls of the main engine, and the other way round.
+    pub fn for_document_formats() -> Result<Self> {
+        let mut config = Config::new();
+        config.consume_fuel(false);
+        config.epoch_interruption(true);
+        config.wasm_component_model(true);
+        config.parallel_compilation(true);
+        config.debug_symbols(false);
+        let engine = Engine::new(&config)
+            .map_err(|e| anyhow::anyhow!("failed to initialize Wasmtime engine: {e:#}"))?;
+        Ok(Self {
+            engine,
+            policy: SandboxPolicy::default(),
+        })
+    }
+
+    /// Links every import of `comp` like [`Self::instantiate_component`] does (host imports through
+    /// a dispatcher, minimal WASI stubs) and pre-instantiates it, so that many instances can be
+    /// made cheaply with [`Self::instantiate_raw`].
+    pub(crate) fn pre_instantiate(
+        &self,
+        plugin_id: &str,
+        comp: &Component,
+    ) -> Result<(wasmtime::component::InstancePre<ComponentStoreState>, Arc<HashMap<String, u32>>)> {
+        let (linker, res_ids) = build_component_linker(&self.engine, comp)
+            .map_err(|e| anyhow::anyhow!("failed to link component for '{plugin_id}': {e:#}"))?;
+        let pre = linker
+            .instantiate_pre(comp)
+            .map_err(|e| anyhow::anyhow!("failed to pre-instantiate '{plugin_id}': {e:#}"))?;
+        Ok((pre, res_ids))
+    }
+
+    /// Makes one instance from a [`Self::pre_instantiate`] result, in a store limited to
+    /// `memory_limit_bytes` of linear memory. Fuel is not set (use it with an engine from
+    /// [`Self::for_document_formats`]); the epoch deadline starts at one tick.
+    pub(crate) fn instantiate_raw(
+        &self,
+        plugin_id: &str,
+        pre: &wasmtime::component::InstancePre<ComponentStoreState>,
+        res_ids: Arc<HashMap<String, u32>>,
+        memory_limit_bytes: usize,
+        dispatcher: Arc<dyn ComponentImportDispatcher>,
+    ) -> Result<(Store<ComponentStoreState>, wasmtime::component::Instance)> {
+        let policy = SandboxPolicy::default();
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(memory_limit_bytes)
+            .table_elements(policy.table_elements_limit)
+            .instances(policy.max_instances)
+            .tables(policy.max_tables)
+            .memories(policy.max_memories)
+            .build();
+        let state = ComponentStoreState {
+            plugin_id: plugin_id.to_owned(),
+            limits,
+            res_ids,
+            next_rep: 1,
+            import_calls: 0,
+            max_import_calls: DEFAULT_MAX_IMPORT_CALLS,
+            dispatcher,
+        };
+        let mut store = Store::new(&self.engine, state);
+        store.limiter(|s| &mut s.limits);
+        store.set_epoch_deadline(1);
+        let instance = pre
+            .instantiate(&mut store)
+            .map_err(|e| anyhow::anyhow!("failed to instantiate component '{plugin_id}': {e:#}"))?;
+        Ok((store, instance))
     }
 
     /// Enforces network host policy using `zn_plugin_sup::match_net_host`.
@@ -951,6 +1033,21 @@ fn define_component_import_func(
     })
 }
 
+/// A fresh pseudo-random number for the WASI random stubs: clock time mixed with a counter
+/// (splitmix64). Not for cryptography; the stubs never were.
+fn wasi_stub_random_u64() -> u64 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut z = nanos ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// Minimal sandboxed WASI Preview 2 stubs (no filesystem, no network, no env leakage)
 /// so Rust/QuickJS guests compiled for `wasm32-wasip2` instantiate cleanly in-process.
 fn handle_wasi_stub(
@@ -982,7 +1079,28 @@ fn handle_wasi_stub(
         }
         return Ok(());
     }
-    if iface.starts_with("wasi:random/random") && func == "get-random-bytes" {
+    // Rust's standard library seeds every `HashMap` from `insecure-seed`, so a guest that uses
+    // one traps on the first insert without this (the generic fallback answers `none`, but the
+    // function returns a pair of numbers).
+    if iface.starts_with("wasi:random/insecure-seed") && func == "insecure-seed" {
+        if !results.is_empty() {
+            let a = wasi_stub_random_u64();
+            let b = wasi_stub_random_u64().rotate_left(29) ^ 0xD6E8_FEB8_6659_FD93;
+            results[0] = Val::Tuple(vec![Val::U64(a), Val::U64(b)]);
+        }
+        return Ok(());
+    }
+    if (iface.starts_with("wasi:random/random") && func == "get-random-u64")
+        || (iface.starts_with("wasi:random/insecure") && func == "get-insecure-random-u64")
+    {
+        if !results.is_empty() {
+            results[0] = Val::U64(wasi_stub_random_u64());
+        }
+        return Ok(());
+    }
+    if (iface.starts_with("wasi:random/random") && func == "get-random-bytes")
+        || (iface.starts_with("wasi:random/insecure") && func == "get-insecure-random-bytes")
+    {
         let len = match params.first() {
             Some(Val::U64(n)) => (*n).min(64 * 1024) as usize,
             _ => 0,

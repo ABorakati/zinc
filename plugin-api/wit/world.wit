@@ -74,6 +74,7 @@ world plugin {
 /// shell, util, permissions; library.wit: library, attachments, fulltext, schema, cite, translate, sync-control, data-utils,
 /// notifier, notifier-handler; extend.wit: extend, extend-handlers; ui.wit: ui, ui-events; reader.wit: annotations, reader,
 /// note-editor, reader-events, note-events; mcp.wit: mcp, mcp-handler; extract.wit: web-extractor; types.wit: types, used by the others).
+/// The one exception is format.wit: document-format, which only `plugin-format` exports (see that world).
 world plugin-minimal {
   import app;
   import prefs;
@@ -188,4 +189,14 @@ world plugin-extractor {
   include plugin-core;
 
   export web-extractor;
+}
+
+/// `plugin-core` plus `document-format`: a plugin that opens files of a format Zinc does not read itself (DjVu, for
+/// example) in Zinc's page reader. The host runs the plugin like any other (lifecycle on its main instance) and, for
+/// each document the user opens, makes one more instance that only gets `document-format` calls. `document-format`
+/// is not in the `plugin` world for that reason: it is never called on the main instance.
+world plugin-format {
+  include plugin-core;
+
+  export document-format;
 }

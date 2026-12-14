@@ -54,6 +54,10 @@ A plugin can offer tools to AI agents through Zinc's [MCP server](mcp.md#tools-f
 
 With MCP exposure enabled, an agent connected to Zinc's loopback `/mcp` endpoint can invoke the plugin's tools within the plugin's granted permissions. Turn it on only for plugins you trust; disabling or uninstalling the plugin removes its tools immediately.
 
+## Plugins that open more file types
+
+Some plugins let Zinc's reader open file types it cannot open on its own — for example, the community [DjVu Reader](https://github.com/ashutoshjangle/zinc-djvu-reader) plugin. Once a document-format plugin is installed and switched on, matching attachments open in a reader tab just like a PDF: zoom, rotate, page colours, thumbnails, find, the outline, links, selecting and copying text, highlights, underlines, notes, Reading View and Read Aloud all work. Finding and selecting text needs the file to have a text layer (scanned books usually have one from OCR). Your highlights and notes are saved in your library, as for a PDF; the file itself is never changed, so changing pages or saving annotations into the file stays PDF-only. The item pane shows the file type declared by the plugin. Switch the plugin off and such files open in your computer's default app again.
+
 ## Web extractors and optional Zotero translators
 
 Under **Settings > Plugins > Web Extractors & Site Translators**, you can manage both sandboxed WASM site extractors and optional user-synced Zotero translators:

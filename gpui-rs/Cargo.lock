@@ -11982,6 +11982,7 @@ dependencies = [
  "zn-speech",
  "zn-ui-state",
  "zn-ui-theme",
+ "zn-wasm-runtime",
 ]
 
 [[package]]
@@ -12139,7 +12140,10 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "ureq",
+ "wasm-encoder",
  "wasmtime",
+ "wit-component",
+ "wit-parser",
  "zn-base",
  "zn-cite-runtime",
  "zn-connector",

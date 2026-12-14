@@ -23,11 +23,11 @@ Totals are tallied by script from the status column of each report's parity tabl
 
 - [`plugin-api/manifest.schema.json`](https://github.com/ABorakati/zinc/blob/main/plugin-api/manifest.schema.json): JSON Schema for the `manifest.json` at the root of a plugin package. `$defs.capability` lists all 36 permission ids with risk tiers (`x-risk`).
 - [`plugin-api/ui-schema/ui-tree.schema.json`](https://github.com/ABorakati/zinc/blob/main/plugin-api/ui-schema/ui-tree.schema.json): the nested JSON form of a UI tree.
-- [`plugin-api/wit/world.wit`](https://github.com/ABorakati/zinc/blob/main/plugin-api/wit/world.wit): world `plugin` (every interface, including `web-extractor`), `plugin-minimal` (app, prefs, l10n, log, timers, extend, ui; no `fs`, `clipboard`, `shell`, `reader`), and `plugin-extractor` (minimal data-only `plugin-core` + `export web-extractor`, requiring zero data/network capabilities).
+- [`plugin-api/wit/world.wit`](https://github.com/ABorakati/zinc/blob/main/plugin-api/wit/world.wit): world `plugin` (every interface, including `web-extractor`), `plugin-minimal` (app, prefs, l10n, log, timers, extend, ui; no `fs`, `clipboard`, `shell`, `reader`), `plugin-extractor` (minimal data-only `plugin-core` + `export web-extractor`, requiring zero data/network capabilities), and `plugin-format` (`plugin-core` + `export document-format`: open a file format in the reader; see [document-formats.md](document-formats.md)).
 
 ## The WIT package
 
-One package, `zinc:plugin@0.1.0`, spread over eight files.
+One package, `zinc:plugin@0.1.0`, spread over ten files.
 
 | Interface | File | Direction | Purpose |
 |---|---|---|---|
@@ -49,6 +49,7 @@ One package, `zinc:plugin@0.1.0`, spread over eight files.
 | `annotations`, `reader`, `note-editor` | reader.wit | host imports | Annotations, readers, note editor |
 | `reader-events`, `note-events` | reader.wit | plugin exports | Reader and note editor callbacks |
 | `web-extractor` | extract.wit | plugin exports | Data-only web metadata detection and extraction (`detect`, `extract`); sample in `plugin-api/samples/youtube-extractor/` |
+| `document-format` | format.wit | plugin exports | Open a file format in the page reader (`open`, `render-page`, `page-words`, `outline`, `page-links`), one instance per document; world `plugin-format` only ([document-formats.md](document-formats.md), community example: [zinc-djvu-reader](https://github.com/ashutoshjangle/zinc-djvu-reader)) |
 
 Check the whole package from the worktree root:
 

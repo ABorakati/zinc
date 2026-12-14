@@ -404,16 +404,22 @@ pub fn primary_attachment(children: &[ChildSummary]) -> Option<&ChildSummary> {
         if c.link_mode.as_deref() == Some("linked_url") {
             continue;
         }
-        if !is_reader_content_type(c.content_type.as_deref()) {
+        // A file type an installed extension opens in the reader (DjVu, ...).
+        let from_plugin =
+            zn_ui_state::plugin_document_format(c.content_type.as_deref().unwrap_or(""), Some(&c.title))
+                .is_some();
+        if !from_plugin && !is_reader_content_type(c.content_type.as_deref()) {
             continue;
         }
         let ct = c.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
         let rank = if ct.contains("pdf") {
             0
-        } else if ct.contains("epub") {
+        } else if from_plugin {
             1
-        } else {
+        } else if ct.contains("epub") {
             2
+        } else {
+            3
         };
         if best.map(|(r, _)| rank < r).unwrap_or(true) {
             best = Some((rank, c));

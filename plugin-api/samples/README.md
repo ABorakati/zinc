@@ -20,5 +20,7 @@ cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime --ex
 bun plugin-api/samples/test.ts [--only word-count] [--keep]
 ```
 
+For an external example of a `document-format` (`plugin-format`) reader plugin, see the community [DjVu Reader plugin](https://github.com/ashutoshjangle/zinc-djvu-reader).
+
 It needs more than 9 GiB free on the drive of `%TEMP%` for the Rust builds. The guide is
 [`writing-a-plugin.md`](../../docs/developer-guide/wasm-plugins/writing-a-plugin.md).

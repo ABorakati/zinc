@@ -10,6 +10,8 @@ license = "MIT"
 default = []
 # Sandboxed data-only web metadata extractor (the `plugin-extractor` world: `plugin-core` + web-extractor). With library/extend/ui/reader use `full` (the `plugin` world has web-extractor too).
 extractor = []
+# Opens a file format in Zinc's page reader (the `plugin-format` world: `plugin-core` + document-format). Not with any other feature.
+format = []
 library = []
 # Tools for AI agents (the `plugin-mcp` world: `library` + mcp). With extend/ui/reader use `full` (the `plugin` world has mcp too).
 mcp = ["library"]

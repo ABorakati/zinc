@@ -163,10 +163,18 @@ fn resolve_pdf_tile(item: &ItemSummary) -> Option<CardTile> {
         let is_linked_url =
             field_str(item, "linkMode").is_some_and(|m| m.eq_ignore_ascii_case("linked_url"));
         if !is_linked_url {
-            let ct_pdf = field_str(item, "contentType").is_some_and(|ct| is_pdf_content_type(&ct));
-            let fn_pdf = field_str(item, "filename").is_some_and(|f| ends_with_pdf(&f));
+            let ct = field_str(item, "contentType");
+            let filename = field_str(item, "filename");
+            let ct_pdf = ct.as_deref().is_some_and(is_pdf_content_type);
+            let fn_pdf = filename.as_deref().is_some_and(ends_with_pdf);
             let title_pdf = ends_with_pdf(&item.title);
-            if ct_pdf || fn_pdf || title_pdf {
+            // Page one of a file type an installed extension opens (DjVu, ...) is drawn the same way.
+            let from_plugin = zn_ui_state::plugin_document_format(
+                ct.as_deref().unwrap_or(""),
+                Some(filename.as_deref().unwrap_or(&item.title)),
+            )
+            .is_some();
+            if ct_pdf || fn_pdf || title_pdf || from_plugin {
                 return Some(CardTile::Pdf {
                     att_key: item.key.clone(),
                     title: card_tile_title(item),

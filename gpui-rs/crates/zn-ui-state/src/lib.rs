@@ -23,7 +23,9 @@ pub use backend::whats_new::{
     current_installed_release_version, normalize_release_version, parse_changelog_releases,
     recent_release_notes, should_show_whats_new_after_update,
 };
-pub use attachment_kind::{AttachmentKind, classify_attachment, image_mime_for};
+pub use attachment_kind::{
+    AttachmentKind, classify_attachment, image_mime_for, plugin_document_format, reader_type_label,
+};
 pub use backend::add_items_full::{
     AddItemChoice, AddItemsDialog, AddItemsPrompt, ChoosePrompt, CreateParentPrompt,
     DuplicateChoice, DuplicatePrompt, ExistingMatch, TranslatorAttachment,

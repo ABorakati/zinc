@@ -215,6 +215,9 @@ pub enum PdfLoadError {
     WrongPassword,
     /// Another error occurred (I/O failure, corrupt or unsupported PDF, or parser error).
     Other(String),
+    /// The file is of a type an installed extension opens (DjVu, ...), but it could not be read.
+    /// Unlike [`Self::Other`], the reader shows this instead of the sample document.
+    Unreadable(String),
 }
 
 impl fmt::Display for PdfLoadError {
@@ -224,7 +227,7 @@ impl fmt::Display for PdfLoadError {
                 write!(f, "This PDF is password-protected. Enter the password to open it.")
             }
             Self::WrongPassword => write!(f, "Incorrect password. Please try again."),
-            Self::Other(msg) => f.write_str(msg),
+            Self::Other(msg) | Self::Unreadable(msg) => f.write_str(msg),
         }
     }
 }
@@ -342,6 +345,12 @@ pub struct PdfDocumentData {
     pub annotations: Vec<ReaderAnnotation>,
 }
 
+impl Drop for PdfDocumentData {
+    fn drop(&mut self) {
+        crate::plugin_pages::release(&self.bytes);
+    }
+}
+
 impl PdfDocumentData {
     /// The words of `pages` (page indexes), pulled out of the PDF now: for pages past
     /// [`OPEN_WORD_PAGES`], which have none in [`Self::page_words`]. Pages that cannot be read
@@ -350,6 +359,10 @@ impl PdfDocumentData {
     pub fn words_of_pages(&self, pages: &[usize]) -> Vec<(usize, Vec<TextWord>)> {
         if pages.is_empty() || self.bytes.is_empty() {
             return Vec::new();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(session) = crate::plugin_pages::session_for(&self.bytes) {
+            return crate::plugin_pages::words_of_pages(&session, pages);
         }
         let password = resolve_password(&self.bytes, None).map(Cow::into_owned);
         let parsed = match catch_unwind(AssertUnwindSafe(|| {
@@ -492,6 +505,14 @@ impl PdfDocumentData {
         password: Option<&str>,
     ) -> Result<Self, PdfLoadError> {
         let bytes = Arc::new(raw);
+        // A file type an installed extension opens (DjVu, ...): its pages come from the plugin.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(opened) = crate::plugin_pages::claim_for_reader(&bytes) {
+            return match opened {
+                Ok(session) => Ok(Self::from_plugin_session(bytes, session, is_demo, title)),
+                Err(err) => Err(PdfLoadError::Unreadable(err.to_string())),
+            };
+        }
         let parsed = match catch_unwind(AssertUnwindSafe(|| {
             parse_pdf(Arc::clone(&bytes), password)
         })) {
@@ -604,6 +625,62 @@ impl PdfDocumentData {
             outline,
             annotations,
         })
+    }
+
+    /// A document whose pages a plugin draws ([`crate::plugin_pages`]): page sizes, the words of
+    /// the first [`OPEN_WORD_PAGES`] pages and the outline come from the plugin. Such files carry
+    /// no PDF annotations; highlights and notes live in Zinc's database as for any attachment.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_plugin_session(
+        bytes: Arc<Vec<u8>>,
+        session: zn_wasm_runtime::document_format::DocumentSession,
+        is_demo: bool,
+        title: &str,
+    ) -> Self {
+        let page_dims = crate::plugin_pages::page_sizes(&session);
+        let count = page_dims.len();
+        let first: Vec<usize> = (0..count.min(OPEN_WORD_PAGES)).collect();
+        let mut page_words = vec![Vec::new(); count];
+        let mut page_texts = vec![String::new(); count];
+        for (idx, words) in crate::plugin_pages::words_of_pages(&session, &first) {
+            if idx < count {
+                page_texts[idx] = words_to_plain_text(&words);
+                page_words[idx] = words;
+            }
+        }
+        let mut outline = crate::plugin_pages::outline(&session);
+        if outline.is_empty() {
+            let doc_title = session.info().title.clone().unwrap_or_else(|| title.to_owned());
+            outline = fallback_outline(count, &doc_title);
+        }
+        Self {
+            bytes,
+            is_demo,
+            page_dims,
+            page_words,
+            page_texts,
+            outline,
+            annotations: Vec::new(),
+        }
+    }
+
+    /// True when an installed extension draws this document's pages (DjVu, ...) rather than the
+    /// PDF engine. Actions that rewrite or export the PDF file itself do not apply to it.
+    pub fn is_plugin_document(&self) -> bool {
+        self.plugin_format_label().is_some()
+    }
+
+    /// The name of the file type when an extension draws this document ("DjVu").
+    pub fn plugin_format_label(&self) -> Option<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::plugin_pages::opened_session(&self.bytes)
+                .map(|s| s.registration().config.label.clone())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
     }
 
     fn build_demo(title: &str) -> Self {
@@ -863,6 +940,12 @@ impl PdfDocumentData {
         if self.bytes.is_empty() || page_count == 0 {
             return vec![Vec::new(); page_count];
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(session) = crate::plugin_pages::session_for(&self.bytes) {
+            let mut links = crate::plugin_pages::links_by_page(&session);
+            links.resize(page_count, Vec::new());
+            return links;
+        }
         let bytes = Arc::clone(&self.bytes);
         let password = self.password();
         catch_unwind(AssertUnwindSafe(move || {
@@ -901,6 +984,10 @@ pub fn rasterize_page_bgra_with_password(
         let mut buf = vec![255u8; 612 * 792 * 4];
         recolor_rgba_to_bgra(&mut buf, appearance);
         return Some((612, 792, buf));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(session) = crate::plugin_pages::session_for(bytes) {
+        return crate::plugin_pages::rasterize(&session, page_index, scale, rotation, appearance);
     }
 
     let bytes_clone = Arc::clone(bytes);
@@ -1288,6 +1375,10 @@ pub fn pdf_page_sizes_with_password(
     bytes: &Arc<Vec<u8>>,
     password: Option<&str>,
 ) -> Option<Vec<(f32, f32)>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(session) = crate::plugin_pages::session_for(bytes) {
+        return Some(crate::plugin_pages::page_sizes(&session));
+    }
     let bytes_clone = Arc::clone(bytes);
     let resolved_pw = resolve_password(bytes, password).map(Cow::into_owned);
     catch_unwind(AssertUnwindSafe(move || {
@@ -1313,7 +1404,7 @@ fn render_placeholder_sheet(w: u32, h: u32, appearance: PageAppearance) -> Optio
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
 }
 
-fn clamp_scale(pw: f32, ph: f32, scale: f32) -> f32 {
+pub(crate) fn clamp_scale(pw: f32, ph: f32, scale: f32) -> f32 {
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
     } else {
