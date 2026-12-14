@@ -28,11 +28,18 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 /// Largest file a format plugin may ask Zinc to hand it (manifest `max_file_mb` is capped here).
-pub const MAX_FILE_MB_CAP: u64 = 2048;
+pub const MAX_FILE_MB_CAP: u64 = 512;
 /// `max_file_mb` when the manifest leaves it out.
 pub const DEFAULT_MAX_FILE_MB: u64 = 512;
 /// Most bytes at the start of a file that a signature can look at (offset plus length).
 pub const MAX_SIGNATURE_END: usize = 1024 + 32;
+
+/// True if the first 1024 bytes contain a `%PDF-` header (even after leading preamble bytes).
+/// Such files always go to Zinc's built-in PDF engine and are never claimed by a plugin.
+pub fn looks_like_pdf(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    head.windows(5).any(|w| w == b"%PDF-")
+}
 
 /// MIME types Zinc opens itself. A plugin cannot take them over.
 const RESERVED_MIME_TYPES: &[&str] = &[
@@ -103,7 +110,9 @@ impl DocumentFormatManifestConfig {
         for raw in string_list(obj.get("extensions")).into_iter().take(16) {
             let ext = raw.trim().trim_start_matches('.').to_ascii_lowercase();
             if !valid_extension(&ext) {
-                return Err(format!("document_format.extensions: '{raw}' is not a file extension"));
+                return Err(format!(
+                    "document_format.extensions: '{raw}' is not a file extension"
+                ));
             }
             if RESERVED_EXTENSIONS.contains(&ext.as_str()) {
                 log::warn!("document_format: ignoring extension '{ext}', which Zinc opens itself");
@@ -118,7 +127,9 @@ impl DocumentFormatManifestConfig {
         for raw in string_list(obj.get("mime_types")).into_iter().take(16) {
             let mime = raw.trim().to_ascii_lowercase();
             if !mime.contains('/') || mime.len() > 127 || mime.chars().any(char::is_whitespace) {
-                return Err(format!("document_format.mime_types: '{raw}' is not a MIME type"));
+                return Err(format!(
+                    "document_format.mime_types: '{raw}' is not a MIME type"
+                ));
             }
             if RESERVED_MIME_TYPES.contains(&mime.as_str()) {
                 log::warn!("document_format: ignoring MIME type '{mime}', which Zinc opens itself");
@@ -134,13 +145,15 @@ impl DocumentFormatManifestConfig {
             for (i, sig) in list.iter().take(8).enumerate() {
                 let offset = sig.get("offset").and_then(Value::as_u64).unwrap_or(0);
                 if offset > 1024 {
-                    return Err(format!("document_format.signatures[{i}].offset is above 1024"));
+                    return Err(format!(
+                        "document_format.signatures[{i}].offset is above 1024"
+                    ));
                 }
                 let hex = sig.get("hex").and_then(Value::as_str).unwrap_or("");
                 let bytes = parse_hex(hex).ok_or_else(|| {
                     format!("document_format.signatures[{i}].hex is not 1 to 32 hex bytes")
                 })?;
-                if offset == 0 && bytes.starts_with(b"%PDF") {
+                if looks_like_pdf(&bytes) || (offset == 0 && bytes.starts_with(b"%PDF")) {
                     log::warn!("document_format: ignoring a signature that matches PDF files");
                     continue;
                 }
@@ -152,7 +165,9 @@ impl DocumentFormatManifestConfig {
         }
 
         if extensions.is_empty() && mime_types.is_empty() && signatures.is_empty() {
-            return Err("document_format names no file extension, MIME type or signature".to_owned());
+            return Err(
+                "document_format names no file extension, MIME type or signature".to_owned(),
+            );
         }
 
         let max_mb = obj
@@ -190,9 +205,10 @@ impl DocumentFormatManifestConfig {
     }
 
     /// True if one of this format's signatures is found in `head` (the first bytes of a file;
-    /// [`MAX_SIGNATURE_END`] bytes are always enough).
+    /// [`MAX_SIGNATURE_END`] bytes are always enough). Files containing `%PDF-` anywhere in the
+    /// first 1024 bytes are never matched.
     pub fn matches_bytes(&self, head: &[u8]) -> bool {
-        if head.starts_with(b"%PDF") {
+        if looks_like_pdf(head) {
             return false;
         }
         self.signatures.iter().any(|sig| {
@@ -204,7 +220,12 @@ impl DocumentFormatManifestConfig {
 
 fn string_list(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -215,7 +236,8 @@ fn valid_extension(ext: &str) -> bool {
     };
     ext.len() <= 16
         && (first.is_ascii_lowercase() || first.is_ascii_digit())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '_' | '-'))
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '_' | '-'))
 }
 
 fn parse_hex(hex: &str) -> Option<Vec<u8>> {
@@ -293,20 +315,34 @@ impl FormatRegistry {
     }
 
     /// By MIME type first, then by extension.
-    pub fn find(&self, content_type: &str, name_or_path: &str) -> Option<Arc<DocumentFormatRegistration>> {
+    pub fn find(
+        &self,
+        content_type: &str,
+        name_or_path: &str,
+    ) -> Option<Arc<DocumentFormatRegistration>> {
         self.formats
             .iter()
             .find(|f| f.config.matches_mime(content_type))
-            .or_else(|| self.formats.iter().find(|f| f.config.matches_extension(name_or_path)))
+            .or_else(|| {
+                self.formats
+                    .iter()
+                    .find(|f| f.config.matches_extension(name_or_path))
+            })
             .cloned()
     }
 
     pub fn find_for_bytes(&self, head: &[u8]) -> Option<Arc<DocumentFormatRegistration>> {
-        self.formats.iter().find(|f| f.config.matches_bytes(head)).cloned()
+        self.formats
+            .iter()
+            .find(|f| f.config.matches_bytes(head))
+            .cloned()
     }
 
     pub fn find_by_plugin(&self, plugin_id: &str) -> Option<Arc<DocumentFormatRegistration>> {
-        self.formats.iter().find(|f| f.plugin_id == plugin_id).cloned()
+        self.formats
+            .iter()
+            .find(|f| f.plugin_id == plugin_id)
+            .cloned()
     }
 }
 
@@ -404,13 +440,25 @@ pub enum DocumentFormatError {
 impl std::fmt::Display for DocumentFormatError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(m) if m.is_empty() => write!(f, "The file is damaged or of another type."),
+            Self::Invalid(m) if m.is_empty() => {
+                write!(f, "The file is damaged or of another type.")
+            }
             Self::Invalid(m) => write!(f, "The file is damaged or of another type: {m}"),
-            Self::Unsupported(m) if m.is_empty() => write!(f, "This file uses a feature that cannot be read yet."),
-            Self::Unsupported(m) => write!(f, "This file uses a feature that cannot be read yet: {m}"),
-            Self::TooLarge { limit_mb } => write!(f, "The file is larger than {limit_mb} MB, the most this reader opens."),
+            Self::Unsupported(m) if m.is_empty() => {
+                write!(f, "This file uses a feature that cannot be read yet.")
+            }
+            Self::Unsupported(m) => {
+                write!(f, "This file uses a feature that cannot be read yet: {m}")
+            }
+            Self::TooLarge { limit_mb } => write!(
+                f,
+                "The file is larger than {limit_mb} MB, the most this reader opens."
+            ),
             Self::TimedOut => write!(f, "Reading the file took too long."),
-            Self::Failed(m) => write!(f, "The reader for this file type stopped with an error: {m}"),
+            Self::Failed(m) => write!(
+                f,
+                "The reader for this file type stopped with an error: {m}"
+            ),
             Self::Unavailable(m) => write!(f, "This file type cannot be opened here: {m}"),
         }
     }
@@ -422,6 +470,9 @@ impl std::error::Error for DocumentFormatError {}
 mod session;
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::*;
+
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+pub mod mock_component;
 
 /// Where a plugin's compiled document-format component is cached. It is kept apart from the
 /// plugin's ordinary cache file because document instances run on an engine with other settings.
@@ -444,13 +495,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn djvu_manifest() -> Value {
+    fn mock_manifest() -> Value {
         json!({
             "document_format": {
-                "label": "DjVu",
-                "extensions": ["djvu", ".DJV", "pdf"],
-                "mime_types": ["image/vnd.djvu", "Image/X-DjVu", "application/pdf"],
-                "signatures": [{ "offset": 0, "hex": "41 54 26 54 46 4F 52 4D" }],
+                "label": "MockDoc",
+                "extensions": ["znmock", ".ZNM", "pdf"],
+                "mime_types": ["application/x-znmock", "Application/X-MockDoc", "application/pdf"],
+                "signatures": [{ "offset": 0, "hex": "5A 4E 4D 4F 43 4B 00" }],
                 "max_file_mb": 100
             }
         })
@@ -458,14 +509,45 @@ mod tests {
 
     #[test]
     fn parses_the_manifest_block_and_drops_reserved_types() {
-        let cfg = DocumentFormatManifestConfig::parse_from_manifest(&djvu_manifest())
+        let cfg = DocumentFormatManifestConfig::parse_from_manifest(&mock_manifest())
             .unwrap()
             .unwrap();
-        assert_eq!(cfg.label, "DjVu");
-        assert_eq!(cfg.extensions, vec!["djvu", "djv"]);
-        assert_eq!(cfg.mime_types, vec!["image/vnd.djvu", "image/x-djvu"]);
-        assert_eq!(cfg.signatures[0].bytes, b"AT&TFORM");
+        assert_eq!(cfg.label, "MockDoc");
+        assert_eq!(cfg.extensions, vec!["znmock", "znm"]);
+        assert_eq!(
+            cfg.mime_types,
+            vec!["application/x-znmock", "application/x-mockdoc"]
+        );
+        assert_eq!(cfg.signatures[0].bytes, b"ZNMOCK\0");
         assert_eq!(cfg.max_file_bytes, 100 * 1024 * 1024);
+    }
+
+    #[test]
+    fn caps_max_file_mb_at_512_mib() {
+        assert_eq!(MAX_FILE_MB_CAP, 512);
+        assert_eq!(DEFAULT_MAX_FILE_MB, 512);
+        let over_cap = json!({
+            "document_format": {
+                "label": "MockDoc",
+                "extensions": ["znmock"],
+                "max_file_mb": 1024
+            }
+        });
+        let cfg = DocumentFormatManifestConfig::parse_from_manifest(&over_cap)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.max_file_bytes, 512 * 1024 * 1024);
+
+        let omitted = json!({
+            "document_format": {
+                "label": "MockDoc",
+                "extensions": ["znmock"]
+            }
+        });
+        let cfg = DocumentFormatManifestConfig::parse_from_manifest(&omitted)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.max_file_bytes, 512 * 1024 * 1024);
     }
 
     #[test]
@@ -479,38 +561,68 @@ mod tests {
     #[test]
     fn rejects_bad_blocks() {
         for bad in [
-            json!({"document_format": {"extensions": ["djvu"]}}),
+            json!({"document_format": {"extensions": ["znmock"]}}),
             json!({"document_format": {"label": "X", "extensions": ["no spaces"]}}),
             json!({"document_format": {"label": "X", "signatures": [{"hex": "4"}]}}),
             json!({"document_format": {"label": "X", "extensions": ["pdf"]}}),
         ] {
-            assert!(DocumentFormatManifestConfig::parse_from_manifest(&bad).is_err(), "{bad}");
+            assert!(
+                DocumentFormatManifestConfig::parse_from_manifest(&bad).is_err(),
+                "{bad}"
+            );
         }
     }
 
     #[test]
     fn matches_by_type_name_and_bytes() {
-        let cfg = DocumentFormatManifestConfig::parse_from_manifest(&djvu_manifest())
+        let cfg = DocumentFormatManifestConfig::parse_from_manifest(&mock_manifest())
             .unwrap()
             .unwrap();
-        assert!(cfg.matches_mime("image/vnd.djvu; charset=binary"));
+        assert!(cfg.matches_mime("application/x-znmock; charset=binary"));
         assert!(!cfg.matches_mime("application/pdf"));
-        assert!(cfg.matches_extension(r"C:\Books\Spec.DjVu"));
-        assert!(cfg.matches_extension("/home/a/b.djv"));
-        assert!(!cfg.matches_extension("/home/a/djvu"));
-        assert!(cfg.matches_bytes(b"AT&TFORM\0\0\0\0DJVM"));
+        assert!(cfg.matches_extension(r"C:\Books\Spec.ZnMock"));
+        assert!(cfg.matches_extension("/home/a/b.znm"));
+        assert!(!cfg.matches_extension("/home/a/znmock"));
+        assert!(cfg.matches_bytes(b"ZNMOCK\0\x02rest"));
         assert!(!cfg.matches_bytes(b"%PDF-1.7"));
-        assert!(!cfg.matches_bytes(b"AT&T"));
+        assert!(!cfg.matches_bytes(b"ZNMOC"));
+    }
+
+    #[test]
+    fn pdf_header_within_first_1024_bytes_is_never_claimed_by_plugin() {
+        let cfg = DocumentFormatManifestConfig::parse_from_manifest(&mock_manifest())
+            .unwrap()
+            .unwrap();
+
+        // Leading preamble containing the plugin's own signature, followed by %PDF-1.7 within 1024 bytes.
+        let mut with_preamble = b"ZNMOCK\0\x02preamble-junk\n".to_vec();
+        with_preamble.extend_from_slice(b"%PDF-1.7\n");
+        assert!(looks_like_pdf(&with_preamble));
+        assert!(!cfg.matches_bytes(&with_preamble));
+
+        // Exact boundary: `%PDF-` ending at byte 1024 (starts at offset 1019) must still be refused.
+        let mut at_boundary = vec![0u8; 1028];
+        at_boundary[..7].copy_from_slice(b"ZNMOCK\0");
+        at_boundary[1019..1027].copy_from_slice(b"%PDF-1.7");
+        assert!(looks_like_pdf(&at_boundary));
+        assert!(!cfg.matches_bytes(&at_boundary));
+
+        // Past the 1024-byte guard (offset 1024), a genuine plugin file is allowed to match.
+        let mut past_boundary = vec![0u8; 1040];
+        past_boundary[..7].copy_from_slice(b"ZNMOCK\0");
+        past_boundary[1024..1032].copy_from_slice(b"%PDF-1.7");
+        assert!(!looks_like_pdf(&past_boundary));
+        assert!(cfg.matches_bytes(&past_boundary));
     }
 
     #[test]
     fn registry_finds_registered_formats() {
-        let cfg = DocumentFormatManifestConfig::parse_from_manifest(&djvu_manifest())
+        let cfg = DocumentFormatManifestConfig::parse_from_manifest(&mock_manifest())
             .unwrap()
             .unwrap();
         let reg = DocumentFormatRegistration {
-            plugin_id: "djvu-test@zinc".into(),
-            plugin_name: "DjVu".into(),
+            plugin_id: "mock-format@zinc.test".into(),
+            plugin_name: "MockDoc".into(),
             config: cfg,
             wasm_path: PathBuf::from("/nowhere/plugin.wasm"),
             cwasm_path: PathBuf::from("/nowhere/plugin.format.cwasm"),
@@ -520,13 +632,21 @@ mod tests {
         assert_eq!(registry.generation(), 1);
         registry.replace(vec![reg]);
         assert_eq!(registry.generation(), 1, "same entries, same generation");
-        assert!(registry.find("image/vnd.djvu", "").is_some());
-        assert!(registry.find("application/octet-stream", "book.djvu").is_some());
-        assert!(registry.find("application/octet-stream", "book.txt").is_none());
-        assert!(registry.find_for_bytes(b"AT&TFORM....").is_some());
-        assert!(registry.find_by_plugin("djvu-test@zinc").is_some());
+        assert!(registry.find("application/x-znmock", "").is_some());
+        assert!(
+            registry
+                .find("application/octet-stream", "book.znmock")
+                .is_some()
+        );
+        assert!(
+            registry
+                .find("application/octet-stream", "book.txt")
+                .is_none()
+        );
+        assert!(registry.find_for_bytes(b"ZNMOCK\0\x01").is_some());
+        assert!(registry.find_by_plugin("mock-format@zinc.test").is_some());
         registry.replace(Vec::new());
         assert_eq!(registry.generation(), 2);
-        assert!(registry.find("image/vnd.djvu", "").is_none());
+        assert!(registry.find("application/x-znmock", "").is_none());
     }
 }

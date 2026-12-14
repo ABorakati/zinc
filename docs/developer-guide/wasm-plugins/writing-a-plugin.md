@@ -83,7 +83,7 @@ for tests needs the runner, a `zn-wasm-runtime` example (`cargo build --offline 
 ## Manifest and permissions
 
 `manifest.json` follows `plugin-api/manifest.schema.json`. The parts you always write: `id` (`name@domain`), `name`, `version` (semver), `zinc.api_version` (`"0.1"`),
-`main` (`wasm`, `world`), `permissions`. Default prefs go in `default_prefs`; localized strings in `locale/`. `main.world` names the world the component was built for (a JS build uses it as the componentize input; for Rust the cargo feature decides and the field is informational, but keep it true). The samples `word-count`, `quick-tags` and `highlight-export` set it to `plugin`; `mcp-tools` sets `plugin-mcp`; `djvu-reader` sets `plugin-format` (with a `document_format` block).
+`main` (`wasm`, `world`), `permissions`. Default prefs go in `default_prefs`; localized strings in `locale/`. `main.world` names the world the component was built for (a JS build uses it as the componentize input; for Rust the cargo feature decides and the field is informational, but keep it true). The samples `word-count`, `quick-tags` and `highlight-export` set it to `plugin`; `mcp-tools` sets `plugin-mcp`; a document-format plugin sets `plugin-format` (with a `document_format` block).
 
 A plugin can do only what `permissions.capabilities` lists (37 ids, with risk tiers in the schema) and the user grants. Calling an import without its permission returns
 `error::permission-denied(<id>)`. Network hosts are listed in `permissions.net.hosts`. Ask for the least: `library.read` for reading, `library.write` for
@@ -106,7 +106,7 @@ trait method for each is in parentheses (Rust) and the export name in brackets (
 | Library changes | `notifier.observe` | `notifier-handler.on-events` |
 | Dialogs, prompts, toasts | `ui.open-dialog` (wrapped by SDK `ui.dialog` / `ui::open_dialog_with`), `ui.confirm`, `ui.prompt`, `ui.show-toast` | dialog `close` and control events through `ui-events.on-event` |
 
-To open a new file type in the reader (DjVu, for example), a plugin targets the world `plugin-format` instead and exports `document-format`; it registers nothing. See [Plugins that open a file format in the reader](document-formats.md) and the sample `plugin-api/samples/djvu-reader`.
+To open a new file type in the reader (for example, DjVu via the community [zinc-djvu-reader](https://github.com/ashutoshjangle/zinc-djvu-reader) plugin), a plugin targets the world `plugin-format` instead and exports `document-format`; it registers nothing. See [Plugins that open a file format in the reader](document-formats.md).
 
 ### UI trees and dialogs
 

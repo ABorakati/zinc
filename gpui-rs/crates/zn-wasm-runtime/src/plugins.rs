@@ -4573,21 +4573,21 @@ mod tests {
     #[test]
     fn document_format_plugins_are_listed_but_not_started() {
         let tmp = temp_test_dir("document-format");
-        let dir = tmp.join("djvu");
+        let dir = tmp.join("mock-format");
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("manifest.json"),
             serde_json::to_string_pretty(&json!({
                 "manifest_version": 1,
-                "id": "djvu@zinc.test",
-                "name": "DjVu Test",
+                "id": "mock-format@zinc.test",
+                "name": "MockDoc Test",
                 "version": "1.0.0",
                 "zinc": { "api_version": "0.1" },
                 "main": { "wasm": "plugin.wasm", "world": "plugin-format", "language": "rust" },
                 "document_format": {
-                    "label": "DjVu",
-                    "extensions": ["djvu"],
-                    "signatures": [{ "hex": "41 54 26 54 46 4F 52 4D" }]
+                    "label": "MockDoc",
+                    "extensions": ["znmock"],
+                    "signatures": [{ "hex": "5A 4E 4D 4F 43 4B 00" }]
                 }
             }))
             .unwrap(),
@@ -4604,17 +4604,17 @@ mod tests {
         .expect("discover");
         let formats = host.list_document_formats();
         assert_eq!(formats.len(), 1);
-        assert_eq!(formats[0].plugin_id, "djvu@zinc.test");
-        assert_eq!(formats[0].config.label, "DjVu");
-        assert!(formats[0].cwasm_path.ends_with("djvu_zinc.test.format.cwasm"));
+        assert_eq!(formats[0].plugin_id, "mock-format@zinc.test");
+        assert_eq!(formats[0].config.label, "MockDoc");
+        assert!(formats[0].cwasm_path.ends_with("mock-format_zinc.test.format.cwasm"));
 
         let started = host.start_enabled_plugins();
         assert!(started.is_empty(), "{started:?}");
         assert!(!host.is_sandbox_initialized());
-        assert!(matches!(host.start_plugin("djvu@zinc.test"), Ok(WireResult::Ok(_))));
+        assert!(matches!(host.start_plugin("mock-format@zinc.test"), Ok(WireResult::Ok(_))));
         // Never running is normal for it, not a failed start.
         assert!(host.failed_start_plugin_ids().is_empty());
-        assert!(!host.get_plugin("djvu@zinc.test").unwrap().aot_cached);
+        assert!(!host.get_plugin("mock-format@zinc.test").unwrap().aot_cached);
 
         // "Verified" once the reader has compiled it (its own `.format.cwasm`), after the next start.
         fs::create_dir_all(tmp.join("cache")).unwrap();
@@ -4625,9 +4625,9 @@ mod tests {
             Some(tmp.join("state.json")),
         )
         .expect("discover again");
-        assert!(host_again.get_plugin("djvu@zinc.test").unwrap().aot_cached);
+        assert!(host_again.get_plugin("mock-format@zinc.test").unwrap().aot_cached);
 
-        host.set_enabled("djvu@zinc.test", false).unwrap();
+        host.set_enabled("mock-format@zinc.test", false).unwrap();
         assert!(host.list_document_formats().is_empty());
         let _ = fs::remove_dir_all(&tmp);
     }

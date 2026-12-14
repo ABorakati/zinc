@@ -2,7 +2,7 @@
 
 A document-format plugin teaches Zinc to read a file type it does not read itself. Once it is installed and on, attachments of that type open in a reader tab like a PDF, with the PDF reader's tools: zoom, rotation, page colours, thumbnails, find, the outline, links, text selection and copy, highlights, underlines, notes, image and ink annotations, Reading View and Read Aloud. Annotations are stored in the library like those on a PDF. Actions that change the file itself (adding, deleting, rotating or extracting pages, saving annotations into the file) are for PDFs only; the reader says so instead of failing.
 
-The sample is [`plugin-api/samples/djvu-reader`](https://github.com/ABorakati/zinc/tree/main/plugin-api/samples/djvu-reader): DjVu, in pure Rust on the [`djvu-rs`](https://crates.io/crates/djvu-rs) decoder.
+For a complete external example, see the community [DjVu Reader plugin](https://github.com/ashutoshjangle/zinc-djvu-reader).
 
 ## The world and the interface
 
@@ -24,16 +24,16 @@ Errors: return `invalid-argument` from `open` for a file the plugin cannot read 
 
 ```json
 {
-  "id": "djvu-reader@zinc.example",
+  "id": "my-format-reader@example.org",
   "main": { "wasm": "plugin.wasm", "world": "plugin-format", "language": "rust" },
   "activation_events": ["onDocumentOpen"],
   "permissions": { "capabilities": [] },
   "document_format": {
-    "label": "DjVu",
-    "extensions": ["djvu", "djv"],
-    "mime_types": ["image/vnd.djvu", "image/x-djvu"],
-    "signatures": [{ "offset": 0, "hex": "41 54 26 54 46 4F 52 4D" }],
-    "max_file_mb": 1024
+    "label": "MyFormat",
+    "extensions": ["myfmt"],
+    "mime_types": ["application/x-myfmt"],
+    "signatures": [{ "offset": 0, "hex": "4D 59 46 4D 54 00" }],
+    "max_file_mb": 512
   }
 }
 ```
@@ -44,9 +44,9 @@ Errors: return `invalid-argument` from `open` for a file the plugin cannot read 
 | `extensions` | Up to 16, lowercase, without the dot. |
 | `mime_types` | Up to 16. |
 | `signatures` | Up to 8 byte patterns: `hex` (1 to 32 bytes, spaces allowed) found at `offset` (0 to 1024) from the file's start. |
-| `max_file_mb` | Larger files are refused with a message saying so. Default 512, at most 2048. |
+| `max_file_mb` | Larger files are refused with a message saying so. Default 512, at most 512. |
 
-At least one extension, MIME type or signature is required. Zinc decides from this block alone, without running the plugin: an attachment is the plugin's when its MIME type, its file name's extension, or its first bytes match. Types Zinc reads itself are never handed to a plugin and are ignored if listed: PDF, HTML, EPUB and the common image types (PNG, JPEG, GIF, WebP, BMP, SVG). A file that starts with `%PDF` always opens as a PDF. If two plugins claim the same file, the one whose id sorts first opens it.
+At least one extension, MIME type or signature is required. Zinc decides from this block alone, without running the plugin: an attachment is the plugin's when its MIME type, its file name's extension, or its first bytes match. Types Zinc reads itself are never handed to a plugin and are ignored if listed: PDF, HTML, EPUB and the common image types (PNG, JPEG, GIF, WebP, BMP, SVG). A file containing `%PDF-` within its first 1024 bytes always opens as a PDF. If two plugins claim the same file, the one whose id sorts first opens it.
 
 Calls are data only: the plugin needs no permission, and it can call only `log`.
 
@@ -76,17 +76,17 @@ impl Plugin for MyFormat {
 zinc_plugin::export_plugin!(MyFormat);
 ```
 
-An instance holds one document, so keep it in a `thread_local!`. `zinc_plugin::format` has helpers for points from pixels and boxes from top-left or bottom-left coordinates. Build with `cargo build --release --target wasm32-wasip2` (or `bun tools/plugin-kit/scripts/build-plugin.ts <dir>`). Image decoders gain a lot from WebAssembly SIMD: the sample turns it on in `.cargo/config.toml` (`-C target-feature=+simd128`), and Zinc runs it on every platform.
+An instance holds one document, so keep it in a `thread_local!`. `zinc_plugin::format` has helpers for points from pixels and boxes from top-left or bottom-left coordinates. Build with `cargo build --release --target wasm32-wasip2` (or `bun tools/plugin-kit/scripts/build-plugin.ts <dir>`). Image decoders gain a lot from WebAssembly SIMD: a plugin can turn it on in `.cargo/config.toml` (`-C target-feature=+simd128`), and Zinc runs it on every platform.
 
 ## How Zinc runs it
 
 - **Its own engine.** Document instances run in a second Wasmtime engine without fuel metering, so decoding runs at full speed, with a time limit per call (60 s for `open`, 20 s for the others) enforced by an epoch clock that sleeps while nothing runs. A call over its limit, or a trap, throws that instance away; the next call gets a new one (up to 8 times per document).
-- **Instances per document.** Up to two, so two pages can render at once (one for files over 128 MiB, to save memory), each with up to 3 GiB of memory. They are dropped when the document closes.
+- **Instances per document.** Up to two, so two pages can render at once (one for files over 128 MiB, to save memory), each with up to 1 GiB of memory. They are dropped immediately when the document closes.
 - **Compiled once.** The component is compiled on first use and cached as `<id>.format.cwasm` next to the plugin's other compiled code; installing, updating or removing the plugin clears it.
 - **Checked answers.** Zinc does not trust the answers: page counts, sizes, boxes, titles, words, outline levels and link addresses are bounded and cleaned, a rendered image's pixels must match its stated size (an image of another size is scaled to the size asked for), and pages are asked for at most 8192 pixels on a side and about 16 megapixels.
 - **Text features.** Find, selection, Reading View and Read Aloud use the words from `page-words`, so they work on pages that have a text layer (for a scan, its OCR layer). Without one, a page can still be viewed and marked with image and ink annotations.
 
-The host code is `gpui-rs/crates/zn-wasm-runtime/src/document_format.rs` (manifest block, registry) and `document_format/session.rs` (engine, instances, calls); the reader side is `gpui-rs/crates/zn-ui-reader/src/plugin_pages.rs`. Tests: `document_format` in `zn-wasm-runtime` (runs the built DjVu sample when present), `plugin_pages` in `zn-ui-reader`, and `djvu_reader` in the UI tests, which installs the sample into a throwaway library and opens a DjVu attachment.
+The host code is `gpui-rs/crates/zn-wasm-runtime/src/document_format.rs` (manifest block, registry) and `document_format/session.rs` (engine, instances, calls); the reader side is `gpui-rs/crates/zn-ui-reader/src/plugin_pages.rs`. Tests: `document_format` in `zn-wasm-runtime`, `plugin_pages` in `zn-ui-reader`, and `document_format_plugin` in the UI tests (all driven by a deterministic, format-agnostic mock WASM component).
 
 ## Platforms
 

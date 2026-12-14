@@ -30,7 +30,7 @@ pub const OPEN_DEADLINE: Duration = Duration::from_secs(60);
 /// Time limit for every other call.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(20);
 /// Linear-memory limit of one instance (the file itself plus decoding buffers).
-pub const INSTANCE_MEMORY_LIMIT_BYTES: usize = 3 << 30;
+pub const INSTANCE_MEMORY_LIMIT_BYTES: usize = 1 << 30;
 /// Largest page image Zinc asks for or accepts, per side and in pixels.
 pub const MAX_RENDER_SIDE: u32 = 16_384;
 pub const MAX_RENDER_PIXELS: u64 = 40_000_000;
@@ -178,7 +178,9 @@ impl From<WitError> for DocumentFormatError {
             WitError::Unavailable(m) => Self::Unsupported(short(m)),
             WitError::Timeout => Self::TimedOut,
             WitError::Cancelled => Self::Failed("cancelled".to_owned()),
-            WitError::LimitExceeded(m) => Self::Failed(format!("a limit was reached ({})", short(m))),
+            WitError::LimitExceeded(m) => {
+                Self::Failed(format!("a limit was reached ({})", short(m)))
+            }
             WitError::PermissionDenied(m)
             | WitError::ReadOnly(m)
             | WitError::Conflict(m)
@@ -281,7 +283,10 @@ fn load_component(
             reg.plugin_id,
             reg.wasm_path.display()
         );
-        DocumentFormatError::Unavailable(format!("the {} extension is missing files", reg.plugin_name))
+        DocumentFormatError::Unavailable(format!(
+            "the {} extension is missing files",
+            reg.plugin_name
+        ))
     })?;
     let stamp: FileStamp = (meta.modified().ok(), meta.len());
 
@@ -295,7 +300,10 @@ fn load_component(
 
     let fail = |what: &str, e: &dyn std::fmt::Display| {
         log::error!("document formats: {} {what}: {e}", reg.plugin_id);
-        DocumentFormatError::Unavailable(format!("the {} extension could not be started", reg.plugin_name))
+        DocumentFormatError::Unavailable(format!(
+            "the {} extension could not be started",
+            reg.plugin_name
+        ))
     };
     let comp = engine
         .sandbox
@@ -363,9 +371,9 @@ impl ComponentImportDispatcher for FormatImports {
                 log::warn!(target: "zinc_plugin", "[{plugin_id}] {}", text(0));
                 Ok(Value::Null)
             }
-            ("zinc:plugin/log", "debug-enabled") => {
-                Ok(Value::Bool(log::log_enabled!(target: "zinc_plugin", log::Level::Debug)))
-            }
+            ("zinc:plugin/log", "debug-enabled") => Ok(Value::Bool(
+                log::log_enabled!(target: "zinc_plugin", log::Level::Debug),
+            )),
             _ => Err(ComponentImportError::unavailable(
                 "a document format can only write to the log",
             )),
@@ -392,10 +400,7 @@ enum CallFailure {
 }
 
 impl Slot {
-    fn new(
-        engine: &FormatEngine,
-        comp: &LoadedComponent,
-    ) -> Result<Self, DocumentFormatError> {
+    fn new(engine: &FormatEngine, comp: &LoadedComponent) -> Result<Self, DocumentFormatError> {
         let fail = |e: &dyn std::fmt::Display| {
             log::error!("document formats: {} could not start: {e}", comp.plugin_id);
             DocumentFormatError::Failed("the reader could not be started".to_owned())
@@ -594,12 +599,17 @@ impl DocumentSession {
         height: u32,
     ) -> Result<PageImage, DocumentFormatError> {
         if page >= self.page_count() {
-            return Err(DocumentFormatError::Invalid(format!("there is no page {}", page + 1)));
+            return Err(DocumentFormatError::Invalid(format!(
+                "there is no page {}",
+                page + 1
+            )));
         }
         let width = width.clamp(1, MAX_RENDER_SIDE);
         let height = height.clamp(1, MAX_RENDER_SIDE);
         if width as u64 * height as u64 > MAX_RENDER_PIXELS {
-            return Err(DocumentFormatError::Failed("the page image would be too large".to_owned()));
+            return Err(DocumentFormatError::Failed(
+                "the page image would be too large".to_owned(),
+            ));
         }
         let img: PageImage = self.with_slot("render-page", |slot, engine| {
             let f = slot.render_page;
@@ -618,7 +628,9 @@ impl DocumentSession {
                 img.height,
                 img.rgba.len()
             );
-            return Err(DocumentFormatError::Failed("it returned a malformed page image".to_owned()));
+            return Err(DocumentFormatError::Failed(
+                "it returned a malformed page image".to_owned(),
+            ));
         }
         Ok(img)
     }
@@ -788,12 +800,15 @@ impl DocumentSession {
         let mut slot = Slot::new(&inner.engine, &inner.component)?;
         let open = slot.open;
         let info: DocumentInfo = slot
-            .call(&inner.engine, open, OPEN_DEADLINE, (inner.bytes.as_slice(),))
+            .call(
+                &inner.engine,
+                open,
+                OPEN_DEADLINE,
+                (inner.bytes.as_slice(),),
+            )
             .map_err(|f| match f {
                 CallFailure::Answered(e) => e.into(),
-                CallFailure::Trapped(e) => {
-                    describe_trap(&inner.registration.plugin_id, "open", &e)
-                }
+                CallFailure::Trapped(e) => describe_trap(&inner.registration.plugin_id, "open", &e),
             })?;
         if info.pages.len() != inner.info.pages.len() {
             return Err(DocumentFormatError::Failed(
@@ -813,7 +828,9 @@ impl DocumentSession {
 
 fn clean_info(mut info: DocumentInfo) -> Result<DocumentInfo, DocumentFormatError> {
     if info.pages.is_empty() {
-        return Err(DocumentFormatError::Invalid("the file has no pages".to_owned()));
+        return Err(DocumentFormatError::Invalid(
+            "the file has no pages".to_owned(),
+        ));
     }
     if info.pages.len() > MAX_PAGES {
         return Err(DocumentFormatError::Unsupported(format!(
@@ -821,11 +838,20 @@ fn clean_info(mut info: DocumentInfo) -> Result<DocumentInfo, DocumentFormatErro
         )));
     }
     for size in &mut info.pages {
-        let fix = |v: f32| if v.is_finite() && v > 0.0 { v.clamp(1.0, 20_000.0) } else { 612.0 };
+        let fix = |v: f32| {
+            if v.is_finite() && v > 0.0 {
+                v.clamp(1.0, 20_000.0)
+            } else {
+                612.0
+            }
+        };
         size.width = fix(size.width);
         size.height = fix(size.height);
     }
-    info.title = info.title.map(|t| clean_title(&t)).filter(|t| !t.is_empty());
+    info.title = info
+        .title
+        .map(|t| clean_title(&t))
+        .filter(|t| !t.is_empty());
     Ok(info)
 }
 
@@ -895,59 +921,97 @@ mod tests {
     #[test]
     fn info_is_repaired_or_refused() {
         let info = DocumentInfo {
-            pages: vec![PageSize { width: f32::NAN, height: -3.0 }, PageSize { width: 500.0, height: 700.0 }],
+            pages: vec![
+                PageSize {
+                    width: f32::NAN,
+                    height: -3.0,
+                },
+                PageSize {
+                    width: 500.0,
+                    height: 700.0,
+                },
+            ],
             title: Some("  A\n title \u{7}".to_owned()),
         };
         let info = clean_info(info).unwrap();
-        assert_eq!(info.pages[0], PageSize { width: 612.0, height: 612.0 });
+        assert_eq!(
+            info.pages[0],
+            PageSize {
+                width: 612.0,
+                height: 612.0
+            }
+        );
         assert_eq!(info.title.as_deref(), Some("A title"));
-        assert!(clean_info(DocumentInfo { pages: vec![], title: None }).is_err());
-    }
-
-    /// The DjVu sample plugin, if it has been built (`cargo build --release --target
-    /// wasm32-wasip2` in `plugin-api/samples/djvu-reader`, or `ZINC_DJVU_PLUGIN_WASM`), with
-    /// its manifest and test document.
-    fn djvu_sample() -> Option<(PathBuf, Value, Vec<u8>)> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../plugin-api/samples/djvu-reader");
-        let wasm = std::env::var_os("ZINC_DJVU_PLUGIN_WASM")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| root.join("target/wasm32-wasip2/release/zinc_djvu_reader.wasm"));
-        let manifest = std::fs::read_to_string(root.join("manifest.json")).ok()?;
-        let sample = std::fs::read(root.join("tests/fixtures/sample.djvu")).ok()?;
-        wasm.is_file()
-            .then(|| (wasm, serde_json::from_str(&manifest).expect("manifest"), sample))
+        assert!(
+            clean_info(DocumentInfo {
+                pages: vec![],
+                title: None
+            })
+            .is_err()
+        );
     }
 
     #[test]
-    fn opens_the_djvu_sample_through_the_plugin() {
-        let Some((wasm, manifest, sample)) = djvu_sample() else {
-            eprintln!("skipped: the DjVu sample plugin is not built");
-            return;
+    fn instance_memory_limit_is_1_gib() {
+        assert_eq!(INSTANCE_MEMORY_LIMIT_BYTES, 1 << 30);
+    }
+
+    #[test]
+    fn opens_renders_and_queries_mock_document_format_plugin() {
+        use super::super::mock_component::{
+            MOCK_PLUGIN_NAME, build_mock_document_format_component, mock_document_bytes,
+            mock_manifest,
         };
+
+        let manifest = mock_manifest();
         let config = super::super::DocumentFormatManifestConfig::parse_from_manifest(&manifest)
             .unwrap()
             .unwrap();
         let id = manifest["id"].as_str().unwrap().to_owned();
-        let tmp = std::env::temp_dir().join(format!("zn-format-test-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!(
+            "zn-format-mock-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wasm_path = tmp.join("plugin.wasm");
+        std::fs::write(
+            &wasm_path,
+            build_mock_document_format_component().expect("encode mock component"),
+        )
+        .unwrap();
+
         let reg = Arc::new(DocumentFormatRegistration {
             cwasm_path: super::super::format_cwasm_path(&tmp, &id),
             plugin_id: id,
-            plugin_name: "DjVu Reader".into(),
+            plugin_name: MOCK_PLUGIN_NAME.into(),
             config,
-            wasm_path: wasm,
+            wasm_path,
         });
 
+        let sample = mock_document_bytes(3);
         let session = DocumentSession::open(reg.clone(), Arc::new(sample)).expect("open");
         assert_eq!(session.page_count(), 3);
-        assert_eq!(session.info().title.as_deref(), Some("Zinc DjVu sample"));
-        assert_eq!(session.info().pages[0], PageSize { width: 612.0, height: 792.0 });
+        assert_eq!(session.info().title.as_deref(), Some("Mock Document"));
+        assert_eq!(
+            session.info().pages[0],
+            PageSize {
+                width: 612.0,
+                height: 792.0
+            }
+        );
 
         let img = session.render_page(0, 306, 396).expect("render");
-        assert_eq!((img.width, img.height, img.rgba.len()), (306, 396, 306 * 396 * 4));
+        assert_eq!(
+            (img.width, img.height, img.rgba.len()),
+            (306, 396, 306 * 396 * 4)
+        );
         assert_eq!(&img.rgba[..4], &[255, 255, 255, 255]);
-        let ink = (40 * 306 + 40) * 4;
-        assert!(img.rgba[ink] < 128, "the first word should be drawn");
+        let ink = (45 * 306 + 45) * 4;
+        assert!(img.rgba[ink] < 128, "the ink band should be drawn");
 
         let text = session.page_words(&[1, 0, 7, 0]).expect("words");
         assert_eq!(text.iter().map(|t| t.page).collect::<Vec<_>>(), vec![0, 1]);
@@ -955,14 +1019,29 @@ mod tests {
         assert!(text[1].words.iter().any(|w| w.text == "quokka"));
 
         let outline = session.outline().expect("outline");
-        let rows: Vec<(&str, u32, u32)> =
-            outline.iter().map(|e| (e.title.as_str(), e.level, e.page)).collect();
-        assert_eq!(rows, vec![("Introduction", 0, 0), ("Chapter two", 0, 1), ("Section 2.1", 1, 2)]);
+        let rows: Vec<(&str, u32, u32)> = outline
+            .iter()
+            .map(|e| (e.title.as_str(), e.level, e.page))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("Introduction", 0, 0),
+                ("Chapter two", 0, 1),
+                ("Section 2.1", 1, 2)
+            ]
+        );
 
         let links = session.page_links(&[0, 1]).expect("links");
         assert_eq!(links.len(), 2);
-        assert_eq!(links[0].target, LinkTarget::Uri("https://example.org/".into()));
-        assert!(matches!(links[1].target, LinkTarget::Page(PageTarget { page: 1, .. })));
+        assert_eq!(
+            links[0].target,
+            LinkTarget::Uri("https://example.org/".into())
+        );
+        assert!(matches!(
+            links[1].target,
+            LinkTarget::Page(PageTarget { page: 1, .. })
+        ));
 
         // Two threads at once: the second gets its own instance.
         let other = session.clone();
@@ -971,20 +1050,42 @@ mod tests {
         assert_eq!(worker.join().unwrap().expect("render in thread"), 200);
         assert_eq!(lock(&session.inner.pool).live, 2);
 
-        assert!(matches!(session.render_page(9, 10, 10), Err(DocumentFormatError::Invalid(_))));
-        let broken = DocumentSession::open(reg.clone(), Arc::new(b"AT&TFORM\0\0\0\x04DJVU".to_vec()));
-        assert!(matches!(broken, Err(DocumentFormatError::Invalid(_))), "{broken:?}");
+        // Out-of-range page and invalid magic rejection.
+        assert!(matches!(
+            session.render_page(9, 10, 10),
+            Err(DocumentFormatError::Invalid(_))
+        ));
+        let broken = DocumentSession::open(reg.clone(), Arc::new(b"BADMAGIC\x01".to_vec()));
+        assert!(
+            matches!(broken, Err(DocumentFormatError::Invalid(_))),
+            "{broken:?}"
+        );
+        let zero_pages = DocumentSession::open(reg.clone(), Arc::new(mock_document_bytes(0)));
+        assert!(
+            matches!(zero_pages, Err(DocumentFormatError::Invalid(_))),
+            "{zero_pages:?}"
+        );
+
+        // File size cap enforcement.
         let mut small = (*reg).clone();
         small.config.max_file_bytes = 10;
         let too_big = DocumentSession::open(Arc::new(small), session.bytes().clone());
         assert!(matches!(too_big, Err(DocumentFormatError::TooLarge { .. })));
+
         assert!(reg.cwasm_path.is_file(), "the compiled plugin is cached");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn words_without_text_or_area_are_dropped() {
-        let w = |text: &str, x: f32| Word { text: text.into(), x, y: 0.1, width: 0.1, height: 0.05, line: 0 };
+        let w = |text: &str, x: f32| Word {
+            text: text.into(),
+            x,
+            y: 0.1,
+            width: 0.1,
+            height: 0.05,
+            line: 0,
+        };
         let kept = clean_words(vec![w(" hi ", 0.1), w("  ", 0.2), w("x", 2.0)]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].text, "hi");

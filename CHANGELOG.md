@@ -7,7 +7,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
-- **DjVu files in the reader, through a plugin:** with the new sample **DjVu Reader** plugin installed and on, DjVu attachments open in a reader tab like PDFs, on Windows, macOS and Linux: zoom, rotation, page colours, thumbnails, find, the outline, links, text selection, highlights, underlines, notes, Reading View and Read Aloud (text features use the file's text layer). Highlights and notes are saved in your library; actions that change the file itself stay PDF-only, and the reader says so. Plugin authors can open other file types the same way (see *Plugins that open a file format in the reader* in the developer guide).
+- **Document-format plugins in the reader:** installed `document-format` WebAssembly plugins (such as the community [DjVu Reader](https://github.com/ashutoshjangle/zinc-djvu-reader) plugin) open additional file types directly in a reader tab like PDFs, on Windows, macOS and Linux: zoom, rotation, page colours, thumbnails, find, the outline, links, text selection, highlights, underlines, notes, Reading View and Read Aloud (text features use the file's text layer). Highlights and notes are saved in your library; actions that change the file itself stay PDF-only, and the reader says so. Plugin authors can add support for new file types through the `plugin-format` world (see *Plugins that open a file format in the reader* in the developer guide).
 
 ## [0.5.0] - 2026-12-14
 

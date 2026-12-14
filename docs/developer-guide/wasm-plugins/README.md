@@ -49,7 +49,7 @@ One package, `zinc:plugin@0.1.0`, spread over ten files.
 | `annotations`, `reader`, `note-editor` | reader.wit | host imports | Annotations, readers, note editor |
 | `reader-events`, `note-events` | reader.wit | plugin exports | Reader and note editor callbacks |
 | `web-extractor` | extract.wit | plugin exports | Data-only web metadata detection and extraction (`detect`, `extract`); sample in `plugin-api/samples/youtube-extractor/` |
-| `document-format` | format.wit | plugin exports | Open a file format in the page reader (`open`, `render-page`, `page-words`, `outline`, `page-links`), one instance per document; world `plugin-format` only; sample in `plugin-api/samples/djvu-reader/` ([document-formats.md](document-formats.md)) |
+| `document-format` | format.wit | plugin exports | Open a file format in the page reader (`open`, `render-page`, `page-words`, `outline`, `page-links`), one instance per document; world `plugin-format` only ([document-formats.md](document-formats.md), community example: [zinc-djvu-reader](https://github.com/ashutoshjangle/zinc-djvu-reader)) |
 
 Check the whole package from the worktree root:
 

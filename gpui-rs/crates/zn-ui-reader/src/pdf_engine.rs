@@ -345,6 +345,12 @@ pub struct PdfDocumentData {
     pub annotations: Vec<ReaderAnnotation>,
 }
 
+impl Drop for PdfDocumentData {
+    fn drop(&mut self) {
+        crate::plugin_pages::release(&self.bytes);
+    }
+}
+
 impl PdfDocumentData {
     /// The words of `pages` (page indexes), pulled out of the PDF now: for pages past
     /// [`OPEN_WORD_PAGES`], which have none in [`Self::page_words`]. Pages that cannot be read

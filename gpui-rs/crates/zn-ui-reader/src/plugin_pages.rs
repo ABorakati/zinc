@@ -15,16 +15,15 @@
 //! [`PdfDocumentData::words_of_pages`]: crate::pdf_engine::PdfDocumentData::words_of_pages
 //! [`PdfDocumentData::extract_pdf_links`]: crate::pdf_engine::PdfDocumentData::extract_pdf_links
 
-#[cfg(not(target_arch = "wasm32"))]
-pub use native::*;
 #[cfg(target_arch = "wasm32")]
 pub use browser::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::*;
 
 /// True if the first kilobyte holds a PDF header (`%PDF-` may follow some junk bytes). Such files
 /// always go to the PDF engine, whatever a plugin claims.
 pub fn looks_like_pdf(bytes: &[u8]) -> bool {
-    let head = &bytes[..bytes.len().min(1024)];
-    head.windows(5).any(|w| w == b"%PDF-")
+    zn_wasm_runtime::document_format::looks_like_pdf(bytes)
 }
 
 /// Rotates a tightly packed RGBA image clockwise by `rotation` degrees (0, 90, 180 or 270),
@@ -75,7 +74,13 @@ pub fn rotate_rgba(rgba: Vec<u8>, width: u32, height: u32, rotation: u16) -> (u3
 }
 
 /// Scales a tightly packed RGBA image to `width` x `height` by nearest neighbour.
-pub fn resize_rgba_nearest(rgba: &[u8], from_w: u32, from_h: u32, width: u32, height: u32) -> Vec<u8> {
+pub fn resize_rgba_nearest(
+    rgba: &[u8],
+    from_w: u32,
+    from_h: u32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
     let (fw, fh) = (from_w.max(1) as usize, from_h.max(1) as usize);
     let (tw, th) = (width.max(1) as usize, height.max(1) as usize);
     let mut out = vec![255u8; tw * th * 4];
@@ -106,8 +111,8 @@ mod native {
 
     use super::{looks_like_pdf, resize_rgba_nearest, rotate_rgba};
     use crate::pdf_engine::{
-        clamp_scale, recolor_rgba_to_bgra, NativePdfLink, NormalizedRect, OutlineEntry,
-        PageAppearance, PdfLinkTarget, TextWord,
+        NativePdfLink, NormalizedRect, OutlineEntry, PageAppearance, PdfLinkTarget, TextWord,
+        clamp_scale, recolor_rgba_to_bgra,
     };
 
     /// How long a document opened at startup waits for the plugins to be found before it is
@@ -119,6 +124,8 @@ mod native {
 
     struct Entry {
         bytes: Weak<Vec<u8>>,
+        data_ptr: usize,
+        data_len: usize,
         opened: Arc<OnceLock<Opened>>,
     }
 
@@ -129,15 +136,24 @@ mod native {
         SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Drops entries whose bytes nobody else holds (an open session holds one reference itself).
-    fn purge(map: &mut HashMap<usize, Entry>) {
-        map.retain(|_, e| {
-            let strong = e.bytes.strong_count();
-            match e.opened.get() {
-                Some(Ok(_)) => strong > 1,
-                _ => strong > 0,
-            }
-        });
+    /// Collects entries whose bytes nobody else holds (an open session holds one reference itself)
+    /// so callers can drop them outside the session mutex.
+    fn take_dead_entries(map: &mut HashMap<usize, Entry>) -> Vec<Entry> {
+        let dead_keys: Vec<usize> = map
+            .iter()
+            .filter_map(|(&k, e)| {
+                let strong = e.bytes.strong_count();
+                let alive = match e.opened.get() {
+                    Some(Ok(_)) => strong > 1,
+                    _ => strong > 0,
+                };
+                (!alive).then_some(k)
+            })
+            .collect();
+        dead_keys
+            .into_iter()
+            .filter_map(|k| map.remove(&k))
+            .collect()
     }
 
     fn same_allocation(weak: &Weak<Vec<u8>>, bytes: &Arc<Vec<u8>>) -> bool {
@@ -167,26 +183,34 @@ mod native {
             return None;
         }
         let key = Arc::as_ptr(bytes) as usize;
-        let cell = {
+        let (cell, evicted) = {
             let mut map = sessions();
-            purge(&mut map);
-            match map.get(&key) {
-                Some(e) if same_allocation(&e.bytes, bytes) => Arc::clone(&e.opened),
+            let evicted = take_dead_entries(&mut map);
+            let cell = match map.get(&key) {
+                Some(e) if same_allocation(&e.bytes, bytes) => Some(Arc::clone(&e.opened)),
                 _ => {
                     let head = &bytes[..bytes.len().min(formats::MAX_SIGNATURE_END)];
-                    formats::find_for_bytes(head)?;
-                    let cell = Arc::new(OnceLock::new());
-                    map.insert(
-                        key,
-                        Entry {
-                            bytes: Arc::downgrade(bytes),
-                            opened: Arc::clone(&cell),
-                        },
-                    );
-                    cell
+                    if formats::find_for_bytes(head).is_some() {
+                        let cell = Arc::new(OnceLock::new());
+                        map.insert(
+                            key,
+                            Entry {
+                                bytes: Arc::downgrade(bytes),
+                                data_ptr: bytes.as_ptr() as usize,
+                                data_len: bytes.len(),
+                                opened: Arc::clone(&cell),
+                            },
+                        );
+                        Some(cell)
+                    } else {
+                        None
+                    }
                 }
-            }
+            };
+            (cell, evicted)
         };
+        drop(evicted);
+        let cell = cell?;
         // Outside the lock: other documents stay usable while this one opens, and a second
         // caller for the same bytes waits for the first.
         Some(cell.get_or_init(|| open_now(bytes)).clone())
@@ -223,6 +247,26 @@ mod native {
             return None;
         }
         entry.opened.get()?.as_ref().ok().cloned()
+    }
+
+    /// Immediately removes the cached plugin session matching `bytes` from the session map and
+    /// drops the removed entry outside the mutex so Wasmtime linear memory is reclaimed right away
+    /// when a document tab closes.
+    pub fn release(bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let data_ptr = bytes.as_ptr() as usize;
+        let data_len = bytes.len();
+        let removed = {
+            let mut map = sessions();
+            let key = map
+                .iter()
+                .find(|(_, e)| e.data_ptr == data_ptr && e.data_len == data_len)
+                .map(|(&k, _)| k);
+            key.and_then(|k| map.remove(&k))
+        };
+        drop(removed);
     }
 
     /// Page sizes in points, as the plugin reports them.
@@ -285,8 +329,14 @@ mod native {
     }
 
     /// The words of `pages`, like `PdfDocumentData::words_of_pages`.
-    pub fn words_of_pages(session: &DocumentSession, pages: &[usize]) -> Vec<(usize, Vec<TextWord>)> {
-        let wanted: Vec<u32> = pages.iter().filter_map(|&p| u32::try_from(p).ok()).collect();
+    pub fn words_of_pages(
+        session: &DocumentSession,
+        pages: &[usize],
+    ) -> Vec<(usize, Vec<TextWord>)> {
+        let wanted: Vec<u32> = pages
+            .iter()
+            .filter_map(|&p| u32::try_from(p).ok())
+            .collect();
         match session.page_words(&wanted) {
             Ok(texts) => texts
                 .into_iter()
@@ -366,6 +416,9 @@ mod browser {
     pub fn opened_session(_bytes: &Arc<Vec<u8>>) -> Option<()> {
         None
     }
+
+    /// No-op in the browser edition, which does not run document-format plugins.
+    pub fn release(_bytes: &[u8]) {}
 }
 
 #[cfg(test)]
@@ -413,70 +466,116 @@ mod tests {
         assert_eq!(at(&out, 2, 1, 1), (2, 2));
     }
 
-    /// Opens `plugin-api/samples/djvu-reader/tests/fixtures/sample.djvu` through the reader's
-    /// usual entry points, with the DjVu sample plugin registered. Skipped when the plugin is not
-    /// built (`cargo build --release --target wasm32-wasip2` in that folder, or
-    /// `ZINC_DJVU_PLUGIN_WASM`).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn register_mock_format(
+        tmp: &std::path::Path,
+    ) -> Vec<zn_wasm_runtime::document_format::DocumentFormatRegistration> {
+        use zn_wasm_runtime::document_format::{
+            self as formats, DocumentFormatManifestConfig, DocumentFormatRegistration,
+            format_cwasm_path,
+            mock_component::{
+                MOCK_PLUGIN_ID, MOCK_PLUGIN_NAME, build_mock_document_format_component,
+                mock_manifest,
+            },
+        };
+
+        std::fs::create_dir_all(tmp).unwrap();
+        let wasm_path = tmp.join("mock_format.wasm");
+        std::fs::write(
+            &wasm_path,
+            build_mock_document_format_component().expect("encode mock component"),
+        )
+        .unwrap();
+        let manifest = mock_manifest();
+        let registration = DocumentFormatRegistration {
+            plugin_id: MOCK_PLUGIN_ID.into(),
+            plugin_name: MOCK_PLUGIN_NAME.into(),
+            config: DocumentFormatManifestConfig::parse_from_manifest(&manifest)
+                .unwrap()
+                .unwrap(),
+            wasm_path,
+            cwasm_path: format_cwasm_path(tmp, MOCK_PLUGIN_ID),
+        };
+        let before: Vec<DocumentFormatRegistration> = formats::registered()
+            .iter()
+            .map(|f| (**f).clone())
+            .collect();
+        let mut with_mock = before.clone();
+        with_mock.push(registration);
+        formats::publish(with_mock);
+        before
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    static FORMAT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Always-on integration test: opens a deterministic mock-format document through the
+    /// reader's standard entry points, verifies rendering, text, outline, links, and error handling.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn djvu_sample_opens_like_a_pdf() {
+    fn mock_document_format_opens_like_a_pdf() {
         use crate::pdf_engine::{
-            pdf_page_sizes, rasterize_page_bgra, PageAppearance, PdfDocumentData, PdfLinkTarget,
+            PageAppearance, PdfDocumentData, PdfLinkTarget, pdf_page_sizes, rasterize_page_bgra,
         };
         use zn_wasm_runtime::document_format::{
-            self as formats, format_cwasm_path, DocumentFormatManifestConfig,
-            DocumentFormatRegistration,
+            self as formats,
+            mock_component::{MOCK_FORMAT_LABEL, mock_document_bytes},
         };
 
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../plugin-api/samples/djvu-reader");
-        let wasm = std::env::var_os("ZINC_DJVU_PLUGIN_WASM")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| root.join("target/wasm32-wasip2/release/zinc_djvu_reader.wasm"));
-        let (Ok(manifest), Ok(sample)) = (
-            std::fs::read_to_string(root.join("manifest.json")),
-            std::fs::read(root.join("tests/fixtures/sample.djvu")),
-        ) else {
-            return;
-        };
-        if !wasm.is_file() {
-            eprintln!("skipped: the DjVu sample plugin is not built");
-            return;
-        }
-        let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
-        let tmp = std::env::temp_dir().join(format!("zn-reader-djvu-{}", std::process::id()));
-        let registration = DocumentFormatRegistration {
-            plugin_id: "djvu-reader-test@zinc.test".into(),
-            plugin_name: "DjVu Reader".into(),
-            config: DocumentFormatManifestConfig::parse_from_manifest(&manifest).unwrap().unwrap(),
-            wasm_path: wasm,
-            cwasm_path: format_cwasm_path(&tmp, "djvu-reader-test@zinc.test"),
-        };
-        let before: Vec<DocumentFormatRegistration> =
-            formats::registered().iter().map(|f| (**f).clone()).collect();
-        let mut with_djvu = before.clone();
-        with_djvu.push(registration);
-        formats::publish(with_djvu);
+        let _guard = FORMAT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "zn-reader-mock-open-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let before = register_mock_format(&tmp);
 
-        let doc = PdfDocumentData::from_bytes(sample).expect("open the DjVu sample");
+        let sample = mock_document_bytes(3);
+        let doc = PdfDocumentData::from_bytes(sample).expect("open the mock document");
         assert!(doc.is_plugin_document());
-        assert_eq!(doc.plugin_format_label().as_deref(), Some("DjVu"));
+        assert_eq!(
+            doc.plugin_format_label().as_deref(),
+            Some(MOCK_FORMAT_LABEL)
+        );
         assert_eq!(doc.page_count(), 3);
         assert_eq!(doc.page_dims[0], (612.0, 792.0));
         assert_eq!(doc.page_words[0][0].text, "Zinc");
         assert!(doc.page_texts[1].contains("quokka"));
         assert!(doc.annotations.is_empty());
-        let outline: Vec<(&str, usize, usize)> =
-            doc.outline.iter().map(|o| (o.title.as_str(), o.level, o.page)).collect();
-        assert_eq!(outline, vec![("Introduction", 0, 0), ("Chapter two", 0, 1), ("Section 2.1", 1, 2)]);
+        let outline: Vec<(&str, usize, usize)> = doc
+            .outline
+            .iter()
+            .map(|o| (o.title.as_str(), o.level, o.page))
+            .collect();
+        assert_eq!(
+            outline,
+            vec![
+                ("Introduction", 0, 0),
+                ("Chapter two", 0, 1),
+                ("Section 2.1", 1, 2)
+            ]
+        );
 
-        let found: Vec<usize> = doc.search_document("quokka").iter().map(|m| m.page).collect();
+        let found: Vec<usize> = doc
+            .search_document("quokka")
+            .iter()
+            .map(|m| m.page)
+            .collect();
         assert_eq!(found, vec![1, 2]);
         let links = doc.extract_pdf_links();
         assert_eq!(links.len(), 3);
         assert_eq!(links[0].len(), 2);
-        assert_eq!(links[0][0].target, PdfLinkTarget::Uri("https://example.org/".into()));
-        assert!(matches!(links[0][1].target, PdfLinkTarget::Page { page: 1, .. }));
+        assert_eq!(
+            links[0][0].target,
+            PdfLinkTarget::Uri("https://example.org/".into())
+        );
+        assert!(matches!(
+            links[0][1].target,
+            PdfLinkTarget::Page { page: 1, .. }
+        ));
         let words = doc.words_of_pages(&[2]);
         assert_eq!(words.len(), 1);
         assert_eq!(words[0].1[0].text, "Section");
@@ -489,9 +588,58 @@ mod tests {
         assert_eq!(bgra.len(), 396 * 306 * 4);
         assert!(!doc.extract_reading_sections("Sample").is_empty());
 
-        let damaged = PdfDocumentData::from_bytes(b"AT&TFORM\0\0\0\x04DJVU".to_vec());
-        let message = damaged.err().expect("a damaged DjVu file is refused");
+        let damaged = PdfDocumentData::from_bytes(mock_document_bytes(0));
+        let message = damaged.err().expect("a damaged mock file is refused");
         assert!(message.contains("damaged"), "{message}");
+
+        drop(doc);
+        formats::publish(before);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Dropping `PdfDocumentData` must immediately remove and drop the cached Wasmtime
+    /// `DocumentSession` without waiting for future LRU/purge cycles.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dropping_pdf_document_data_immediately_releases_plugin_session() {
+        use std::sync::Arc;
+
+        use crate::pdf_engine::PdfDocumentData;
+        use zn_wasm_runtime::document_format::{
+            self as formats, mock_component::mock_document_bytes,
+        };
+
+        let _guard = FORMAT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "zn-reader-mock-drop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let before = register_mock_format(&tmp);
+
+        let doc = PdfDocumentData::from_bytes(mock_document_bytes(2)).expect("open mock doc");
+        let probe = Arc::clone(&doc.bytes);
+        assert!(
+            opened_session(&probe).is_some(),
+            "session should be cached while PdfDocumentData is alive"
+        );
+        // `probe`, `doc.bytes`, and the cached `DocumentSession` all hold `Arc<Vec<u8>>`.
+        assert!(Arc::strong_count(&probe) >= 3);
+
+        drop(doc);
+
+        assert!(
+            opened_session(&probe).is_none(),
+            "dropping PdfDocumentData must immediately remove the cached plugin session"
+        );
+        assert_eq!(
+            Arc::strong_count(&probe),
+            1,
+            "the DocumentSession holding the bytes must have been dropped immediately"
+        );
 
         formats::publish(before);
         let _ = std::fs::remove_dir_all(&tmp);
@@ -501,6 +649,6 @@ mod tests {
     fn pdf_headers_are_found_after_junk() {
         assert!(looks_like_pdf(b"%PDF-1.7"));
         assert!(looks_like_pdf(b"\xEF\xBB\xBFjunk\n%PDF-1.4"));
-        assert!(!looks_like_pdf(b"AT&TFORM\0\0\0\x10DJVU"));
+        assert!(!looks_like_pdf(b"ZNMOCK\0\x02payload"));
     }
 }

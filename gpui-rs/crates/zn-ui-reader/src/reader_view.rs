@@ -5024,6 +5024,12 @@ impl ReaderView {
         self.page_count()
     }
 
+    /// Test hook: cloned `Arc` to the loaded document's raw bytes (for verifying session lifecycle).
+    #[doc(hidden)]
+    pub fn document_bytes_for_test(&self) -> Option<Arc<Vec<u8>>> {
+        self.doc.as_ref().map(|d| Arc::clone(&d.bytes))
+    }
+
     /// Test hook: effective zoom level rendered on the last frame.
     #[doc(hidden)]
     pub fn effective_zoom_for_test(&self) -> f32 {
