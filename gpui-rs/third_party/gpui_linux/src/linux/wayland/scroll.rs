@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 use gpui::{Pixels, Point, point, px};
 
-/// Wayland `wl_pointer::Event::Axis` continuous values are already in logical surface pixels.
-pub(crate) const TOUCHPAD_SCROLL_SCALE: f32 = 1.0;
+/// Wayland `wl_pointer::Event::Axis` continuous values scaled for crisp browser/GTK4-like travel.
+pub(crate) const TOUCHPAD_SCROLL_SCALE: f32 = 1.35;
 
 /// Exponential friction coefficient (s^-1). Total glide distance for initial speed `v` is `v / k`:
-/// e.g. 1500 px/s -> ~357 px over ~0.9 s, 3000 px/s -> ~714 px over ~1.1 s.
-pub(crate) const KINETIC_FRICTION: f32 = 4.2;
+/// e.g. 1500 px/s -> ~682 px over ~2.1 s, 2000 px/s -> ~902 px.
+pub(crate) const KINETIC_FRICTION: f32 = 2.2;
 
 /// Minimum lift speed (px/s) required to start kinetic momentum.
 pub(crate) const KINETIC_MIN_START_PX_S: f32 = 120.0;
@@ -252,11 +252,11 @@ mod tests {
 
         let dist_125hz = integrate(0.008);
         let dist_60hz = integrate(1.0 / 60.0);
-        // Expected analytic total: -(2000 - 15) / 4.2 ≈ -472.6 px
+        // Expected analytic total: -(2000 - 15) / 2.2 ≈ -902.3 px
         assert!(
             (dist_125hz - dist_60hz).abs() < 2.0,
             "125Hz={dist_125hz}, 60Hz={dist_60hz}"
         );
-        assert!(dist_125hz < -450.0 && dist_125hz > -490.0);
+        assert!(dist_125hz < -880.0 && dist_125hz > -925.0);
     }
 }

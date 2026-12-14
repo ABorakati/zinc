@@ -46,7 +46,7 @@ use gpui::{
 use gpui::{Pixels, Point, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
-pub(crate) const SCROLL_LINES: f32 = 3.0;
+pub(crate) const SCROLL_LINES: f32 = 5.0;
 
 // Values match the defaults on GTK.
 // Taken from https://github.com/GNOME/gtk/blob/main/gtk/gtksettings.c#L320

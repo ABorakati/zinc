@@ -162,7 +162,8 @@ impl Focusable for ItemsPaneView {
 impl ItemsPaneView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        let card_list_state = ListState::new(0, ListAlignment::Top, px(600.));
+        // Keep ~180px overdraw (~2 cards above/below viewport) to stay snappy during fast scroll.
+        let card_list_state = ListState::new(0, ListAlignment::Top, px(180.));
         let table_scroll_handle = UniformListScrollHandle::new();
 
         let (initial_query, initial_is_ft) = {
