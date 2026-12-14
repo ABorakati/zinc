@@ -149,6 +149,9 @@ jobs:
             "RUSTUP_TOOLCHAIN=1.100.1"
             "ZN_CARGO=forge"
             "FORGE_EXPERIMENTAL_WINDOWS=1"
+            # Short target dir keeps Forge's expanded rustc.exe argv under Windows' 32,767-char CreateProcessW limit.
+            "CARGO_TARGET_DIR=D:\t"
+            "ZN_TARGET_DIR=D:/t"
           ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           if ($env:S3_BUCKET) {
             $ro = if ($env:S3_WRITE -eq "true") { "false" } else { "true" }
@@ -210,10 +213,11 @@ jobs:
         # On Linux and macOS, `forge test --fast` does what nextest's `ci` profile does (each test in its own process, in
         # parallel, every test run, slow tests reported after 60 s); `forge nextest` would skip the Forge backend.
         run: |
+          TARGET_DIR="${ZN_TARGET_DIR:-gpui-rs/target}"
           if [ "${ZN_CARGO:-}" = forge ]; then
-            forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --workspace --locked --target-dir gpui-rs/target
+            forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --workspace --locked --target-dir "$TARGET_DIR"
           else
-            cargo nextest run --manifest-path gpui-rs/Cargo.toml --workspace --locked --profile ci --target-dir gpui-rs/target
+            cargo nextest run --manifest-path gpui-rs/Cargo.toml --workspace --locked --profile ci --target-dir "$TARGET_DIR"
           fi
 
       - name: Run gpui-rs doctests
@@ -221,7 +225,7 @@ jobs:
         shell: bash
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
-        run: ${ZN_CARGO:-cargo} test --manifest-path gpui-rs/Cargo.toml --workspace --locked --doc --no-fail-fast --target-dir gpui-rs/target
+        run: ${ZN_CARGO:-cargo} test --manifest-path gpui-rs/Cargo.toml --workspace --locked --doc --no-fail-fast --target-dir "${ZN_TARGET_DIR:-gpui-rs/target}"
 
       # Workspace feature unification turns on zn-gpui-app's default `v8` and `velopack` features;
       # explicitly verify the default-off QuickJS-only and signed-feed code paths compile and pass tests.
