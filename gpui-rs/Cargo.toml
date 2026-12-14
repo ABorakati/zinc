@@ -53,8 +53,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
 quick_cache = "0.6"
 hayro = "0.10"
-# Pure-Rust JS engine (copying tracing GC) for optional citeproc-js on desktop.
-brimstone_core = { git = "https://github.com/Hans-Halverson/brimstone", rev = "3688945d79de34d3a6d01e76894a62d5a5848680", default-features = false, features = ["no_jemalloc", "alloc_error"] }
+# Pure-Rust JS engine (copying tracing GC, OS mmap/VirtualAlloc 4 GiB-aligned heap) for optional citeproc-js on desktop.
+brimstone_core = { git = "https://github.com/ABorakati/brimstone", rev = "d756f875c53ac36452cf736cf16ae8ca184544fb", default-features = false, features = ["no_jemalloc", "alloc_error"] }
 # Unicode collation (CLDR data compiled in) for citeproc-js sorting on desktop.
 # Pinned to 2.2.0 to match brimstone_icu_collections's baked ICU4X 2.2.0 data files.
 icu_collator = "=2.2.0"
