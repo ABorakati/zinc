@@ -437,7 +437,9 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
         runtime.set_include_paper_urls(prefs.include_paper_urls);
         if matches!(
             format,
-            UniversalCiteFormat::Formatted | UniversalCiteFormat::Bibliography
+            UniversalCiteFormat::PlainText
+                | UniversalCiteFormat::Formatted
+                | UniversalCiteFormat::Bibliography
         ) {
             self.ensure_style(runtime, &style)?;
         }

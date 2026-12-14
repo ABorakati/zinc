@@ -377,7 +377,8 @@ impl StandaloneStylePickerState {
 /// Compact 1-line description shown inside the Citation Manager format dropdown.
 fn format_dropdown_hint(fmt: UniversalCiteFormat) -> &'static str {
     match fmt {
-        UniversalCiteFormat::Formatted => "In-text rich HTML + plain",
+        UniversalCiteFormat::PlainText => "In-text plain text (no links)",
+        UniversalCiteFormat::Formatted => "In-text rich HTML + Refresh",
         UniversalCiteFormat::Bibliography => "Full reference entry",
         UniversalCiteFormat::Latex => "\\cite{key}",
         UniversalCiteFormat::Pandoc => "[@key]",
@@ -2144,6 +2145,9 @@ impl EdgeCiteSidebarView {
             UniversalCiteFormat::Latex => format_latex_cluster(&items, latex_command),
             UniversalCiteFormat::Pandoc => format_pandoc_cluster(&items),
             UniversalCiteFormat::Scannable => format_scannable_cluster(&items),
+            UniversalCiteFormat::PlainText => {
+                format!("Plain text in-text citation ({style} style)")
+            }
             UniversalCiteFormat::Formatted => {
                 format!("Rich HTML + plain text in-text citation ({style} style)")
             }
@@ -3508,6 +3512,7 @@ impl Render for EdgeCiteSidebarView {
                             "3" => Some(2),
                             "4" => Some(3),
                             "5" => Some(4),
+                            "6" => Some(5),
                             _ => None,
                         };
                         if let Some(fmt) = idx.and_then(UniversalCiteFormat::from_index) {

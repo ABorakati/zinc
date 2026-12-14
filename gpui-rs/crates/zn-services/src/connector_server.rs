@@ -961,7 +961,9 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
 
         if matches!(
             format,
-            UniversalCiteFormat::Formatted | UniversalCiteFormat::Bibliography
+            UniversalCiteFormat::PlainText
+                | UniversalCiteFormat::Formatted
+                | UniversalCiteFormat::Bibliography
         ) {
             self.ensure_style(&style)?;
         }

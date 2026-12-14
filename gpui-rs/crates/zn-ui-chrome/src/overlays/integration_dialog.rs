@@ -436,6 +436,9 @@ impl IntegrationDialogView {
             ),
             UniversalCiteFormat::Pandoc => format_pandoc_cluster(&preview_items),
             UniversalCiteFormat::Scannable => format_scannable_cluster(&preview_items),
+            UniversalCiteFormat::PlainText => {
+                format!("Plain text in-text citation ({style_label} style)")
+            }
             UniversalCiteFormat::Formatted => {
                 format!("Rich HTML + plain text in-text citation ({style_label} style)")
             }
@@ -601,6 +604,7 @@ impl Render for IntegrationDialogView {
                                 "3" => Some(2),
                                 "4" => Some(3),
                                 "5" => Some(4),
+                                "6" => Some(5),
                                 _ => None,
                             };
                             if let Some(fmt) = idx.and_then(UniversalCiteFormat::from_index) {
@@ -843,7 +847,7 @@ impl IntegrationDialogState {
             locator_input,
             prefix_input,
             suffix_input,
-            universal_format: UniversalCiteFormat::Formatted,
+            universal_format: UniversalCiteFormat::PlainText,
             universal_latex_command: "\\cite".to_owned(),
             live_copied_text: None,
             universal_copied_flash: None,

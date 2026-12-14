@@ -1053,7 +1053,10 @@ mod tests {
     fn persisted_prefs_universal_picker_defaults_and_round_trip() {
         let defaults = PersistedPrefs::default();
         assert!(defaults.universal_picker_hotkey_enabled);
-        assert_eq!(defaults.universal_picker_default_format, UniversalCiteFormat::Formatted);
+        assert_eq!(
+            defaults.universal_picker_default_format,
+            UniversalCiteFormat::PlainText
+        );
         assert_eq!(defaults.universal_picker_last_format, None);
         assert_eq!(defaults.universal_picker_latex_command, "\\cite");
 

@@ -1165,7 +1165,7 @@ impl Default for PersistedPrefs {
             watched_folders: zn_services::WatchedFoldersSettings::default(),
             universal_picker_hotkey_enabled: true,
             universal_picker_hotkey: default_universal_picker_hotkey(),
-            universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat::Formatted,
+            universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat::PlainText,
             universal_picker_last_format: None,
             universal_picker_latex_command: default_universal_picker_latex_command(),
             universal_picker_pinned: false,
