@@ -387,8 +387,8 @@ fn edge_cite_sidebar_bounds(
     )
 }
 
-/// Resize an already-open `EdgeCiteSidebarView` window when `AppState::edge_cite_sidebar_width`
-/// changes (for example via an in-UI resize handle on Wayland LayerShell or width controls).
+/// Sync native windows in both the desktop and standalone processes. A layer surface
+/// stays at its maximum width and lays out the visible panel from the preference.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sync_edge_cite_sidebar_window_width(
     handle: &gpui::WindowHandle<EdgeCiteSidebarView>,
@@ -401,7 +401,10 @@ pub fn sync_edge_cite_sidebar_window_width(
         return;
     }
     *last_synced_width = Some(clamped);
-    let _ = handle.update(cx, |_view, window, _cx| {
+    let _ = handle.update(cx, |view, window, _cx| {
+        if view.is_layer_surface() {
+            return;
+        }
         let cur = window.viewport_size();
         let cur_w: f32 = cur.width.into();
         let cur_h: f32 = cur.height.into();
@@ -621,8 +624,18 @@ pub fn open_edge_cite_sidebar_window(
         )
     };
     let (work, display_id) = primary_display_work_area(cx);
-    let bounds = gpui::WindowBounds::Windowed(edge_cite_sidebar_bounds(work, sidebar_w));
-    let make_options = |window_kind: gpui::WindowKind| {
+    let open_with_kind = |window_kind: gpui::WindowKind, cx: &mut App| {
+        #[cfg(target_os = "linux")]
+        let layer = matches!(window_kind, gpui::WindowKind::LayerShell(_));
+        #[cfg(not(target_os = "linux"))]
+        let layer = false;
+        // Only the actual layer surface gets a transparent gutter, never the floating fallback.
+        let width = if layer {
+            EDGE_CITE_SIDEBAR_MAX_W.min(f32::from(work.size.width))
+        } else {
+            sidebar_w
+        };
+        let bounds = gpui::WindowBounds::Windowed(edge_cite_sidebar_bounds(work, width));
         #[cfg(target_os = "windows")]
         let titlebar = Some(gpui::TitlebarOptions {
             title: Some(EDGE_CITE_SIDEBAR_TITLE.into()),
@@ -631,7 +644,7 @@ pub fn open_edge_cite_sidebar_window(
         });
         #[cfg(not(target_os = "windows"))]
         let titlebar = None;
-        gpui::WindowOptions {
+        let options = gpui::WindowOptions {
             window_bounds: Some(bounds),
             display_id,
             titlebar,
@@ -646,12 +659,17 @@ pub fn open_edge_cite_sidebar_window(
             focus: focus_on_open,
             show: true,
             ..Default::default()
-        }
-    };
-    let open_with_kind = |window_kind: gpui::WindowKind, cx: &mut App| {
+        };
         let state_view = state.clone();
-        cx.open_window(make_options(window_kind), move |_window, cx| {
-            cx.new(|cx| EdgeCiteSidebarView::new(state_view, cx))
+        cx.open_window(options, move |_window, cx| {
+            cx.new(|cx| {
+                let view = EdgeCiteSidebarView::new(state_view, cx);
+                #[cfg(target_os = "linux")]
+                if layer {
+                    return view.with_layer_surface();
+                }
+                view
+            })
         })
     };
 
@@ -689,20 +707,23 @@ pub fn open_edge_cite_sidebar_window(
             window.focus(&fh, cx);
             window.activate_window();
         }
-        cx.observe_window_bounds(window, move |_, window, cx| {
-            hot_call(|| {
-                let w: f32 = window.viewport_size().width.into();
-                if w.is_finite() && w >= 100.0 {
-                    let clamped = clamp_edge_cite_sidebar_width(w);
-                    state_bounds.update(cx, |st, _| {
-                        if (st.edge_cite_sidebar_width - clamped).abs() >= 1.0 {
-                            st.edge_cite_sidebar_width = clamped;
-                        }
-                    });
-                }
-            });
-        })
-        .detach();
+        // A layer configure describes the backing surface, not the user's panel width.
+        if !view.is_layer_surface() {
+            cx.observe_window_bounds(window, move |_, window, cx| {
+                hot_call(|| {
+                    let w: f32 = window.viewport_size().width.into();
+                    if w.is_finite() && w >= 100.0 {
+                        let clamped = clamp_edge_cite_sidebar_width(w);
+                        state_bounds.update(cx, |st, _| {
+                            if (st.edge_cite_sidebar_width - clamped).abs() >= 1.0 {
+                                st.edge_cite_sidebar_width = clamped;
+                            }
+                        });
+                    }
+                });
+            })
+            .detach();
+        }
         window.on_window_should_close(cx, move |_window, cx| {
             hot_call(|| {
                 state_close.update(cx, |st, cx| st.set_edge_cite_sidebar_open(false, cx));

@@ -2741,3 +2741,49 @@ fn edge_cite_sidebar_width_clamps_and_persists_in_prefs(cx: &mut TestAppContext)
         .expect("reopen temp library");
     assert_eq!(reopened.edge_cite_sidebar_width, 512.0);
 }
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn edge_cite_layer_drag_and_width_cycle_keep_the_right_edge_fixed(cx: &mut TestAppContext) {
+    use gpui::MouseButton::Left;
+
+    let (state, _fixture, _env) = open_seeded_state(cx, "edge-sidebar-layer-surface-drag-resize");
+    state.update(cx, |s, cx| {
+        s.set_universal_picker_pinned(true, cx);
+        s.set_edge_cite_sidebar_open(true, cx);
+    });
+    cx.run_until_parked();
+
+    let st = state.clone();
+    let (sidebar, vcx) =
+        cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st, cx).with_layer_surface());
+    vcx.simulate_resize(size(px(720.), px(720.)));
+    let check_panel = |vcx: &mut VisualTestContext, visible: f32, saved: f32| {
+        draw_view(vcx, &sidebar, 720., 720.);
+        let panel = vcx.debug_bounds("edge-cite-sidebar-root").unwrap();
+        assert_eq!(panel.size.width, px(visible));
+        assert_eq!(panel.right(), px(720.));
+        assert_eq!(vcx.update(|w, _| w.bounds().size.width), px(720.));
+        assert_eq!(vcx.read(|cx| state.read(cx).edge_cite_sidebar_width), saved);
+    };
+    check_panel(vcx, 380., 380.);
+    let start = vcx
+        .debug_bounds("edge-cite-resize-handle")
+        .unwrap()
+        .center();
+    vcx.simulate_mouse_down(start, Left, Modifiers::default());
+
+    // Leave the old hitbox, cross the surface boundary, then reverse the drag.
+    let at = |dx| point(start.x + px(dx), start.y);
+    for (dx, width) in [(-120., 500.), (-400., 720.), (30., 350.), (-120., 500.)] {
+        vcx.simulate_mouse_move(at(dx), Left, Modifiers::default());
+        check_panel(vcx, width, 380.);
+    }
+    vcx.simulate_mouse_up(at(-121.), Left, Modifiers::default());
+    check_panel(vcx, 501., 501.);
+
+    for width in [620., 380., 480.] {
+        click_selector(vcx, &sidebar, "edge-cite-width-btn", 720., 720.);
+        check_panel(vcx, width, width);
+    }
+}
