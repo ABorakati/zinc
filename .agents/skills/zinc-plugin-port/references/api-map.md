@@ -209,13 +209,13 @@ plus `library.trash` / `library.erase` for those changes.
 |---|---|---|---|
 | `Styles.getAll`, `Style.getXML`, install/remove | `cite.list-styles`, `get-style-xml`, `install-style`, `remove-style` (install by repository id only) | C/P | lib: Cite |
 | bibliography / citation formatting, `QuickCopy` | `cite.format` (html/text/rtf/note-citation), `quick-copy`, `get-quick-copy-settings`; no citeproc engine object | P | lib: Cite |
-| `Translate.Import/Export/Search/Web`, `Translators.getAllForType` | `translate.import-text`, `export-items` (text only), `lookup` (DOI, PMID, PMCID, arXiv, ISBN), `web` + `web-select`, `list-translators`; no custom translators, no DOM hand-over | C/P | lib: Translate |
+| `Translate.Import/Export/Search/Web`, `Translators.getAllForType` | `translate.import-text`, `export-items` (text only), `lookup` (DOI, PMID, PMCID, arXiv, ISBN), `web` + `web-select`, `list-translators`; for custom site-specific web scrapers/translators, export `web-extractor` (`plugin-extractor` world, `manifest.web_extractor`, `onWebExtract`, zero permissions; data-only URL+HTML in, item JSON out, no DOM hand-over) | C/P | lib: Translate; `extract.wit` |
 | `Sync.Runner.sync()`, listeners | `sync-control.sync-now`, `get-state`; notifier type `sync` | C | lib: Sync |
 | `Zotero.Date.strToDate/strToISO`, `Utilities.Item.itemToCSLJSON` | `data-utils.parse-date`, `to-iso-date`, `display-date`, `item-to-csl-json`, `item-from-csl-json` | C/P | lib: utilities |
 | `Utilities.cleanDOI/cleanISBN/cleanISSN/capitalizeTitle/text2html/semverCompare`, `extractIdentifiers` | `util.clean-doi`, `clean-isbn`, `clean-issn`, `capitalize-title`, `text-to-html`, `html-to-text`, `semver-compare`; `data-utils.extract-identifiers` | P | lc 107 |
 | other `Zotero.Utilities` string, HTML, XML helpers | none: generic code, ship it | N | lib: utilities |
 | `crypto.getRandomValues/randomUUID`, md5, `subtle.digest` | `util.random-bytes`, `uuid-v4`, `hash` (md5, sha1, sha256, sha512); no HMAC or encryption | P | lc 108 |
-| `DOMParser`, `TextEncoder`, `URL`, `btoa`, `Blob` | the guest language's own libraries | N | lc 109 |
+| `DOMParser`, `TextEncoder`/`TextDecoder`, `URL`/`URLSearchParams`, `structuredClone`, `btoa`, `Blob` | `@zinc/plugin-sdk` `prelude.js` polyfills `TextEncoder`/`TextDecoder` (UTF-8), `URL`, `URLSearchParams`, and `structuredClone` automatically (raw non-SDK QuickJS guests lack them); `DOMParser`, `Blob` and HTML/XML parsers come from guest libraries | P/N | lc 109; `sdk/js/README.md` |
 
 ## Network
 
@@ -252,8 +252,8 @@ written out; loopback and private hosts need an exact `host:port`; `*` is high r
 | `launchFileWithApplication`, `Utilities.Internal.exec`, `subprocess`, native messaging | none | N | lc 102 |
 | clipboard write (`copyTextToClipboard`, nsIClipboard) | `clipboard.write` (permission `clipboard.write`; text, html, image) | C | lc 97 |
 | clipboard read | `clipboard.read` (permission `clipboard.read`, high risk, first read confirmed) | C | lc 98 |
-| `setTimeout`, `setInterval`, `requestIdleCallback`, `Zotero.Promise.delay` | `timers.set-timeout/set-interval/request-idle/clear/sleep`; the callback is the export `events.on-timer(timer, kind)` | C | lc 91-94 |
-| `Date.now`, `performance.now` | `timers.now`, `monotonic-ms` | C | lc 95 |
+| `setTimeout`, `setInterval`, `requestIdleCallback`, `Zotero.Promise.delay` | `timers.set-timeout/set-interval/request-idle/clear/sleep` (`events.on-timer`). `@zinc/plugin-sdk` `prelude.js` polyfills `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval` over `timers.*` via `definePlugin`; use `timers.requestIdle` for idle callbacks | C | lc 91-94 |
+| `Date.now`, `new Date()`, `performance.now` | `timers.now`, `monotonic-ms`. `@zinc/plugin-sdk` `prelude.js` patches `Date`, `performance.now()`, and `console.*` automatically; raw non-SDK QuickJS guests must call `timers.*` directly | C | lc 95 |
 | `Worker`, `ChromeWorker` | none: one single-threaded component; split long work into timer steps or use Rust | N | lc 96 |
 | `Zotero.debug`, `warn`, `logError`, `Debug.enabled` | `log.write(level, msg)`, `write-error`, `debug-enabled` | C | lc 103-105 |
 
@@ -341,6 +341,7 @@ Permissions: `reader.read`, `reader.control`, `reader.ui`, `reader.themes`. Row 
 | pointer events on the reader iframe | `subscribe(selection-changed)` for "user finished selecting"; others not planned | P | rd 65 |
 | inject CSS / DOM into the reader, sidebar buttons | `register-panel` (sidebar tab or alt view), slots, overlays, themes | P | rd 66 |
 | reader context pane sections | `extend.register-section` with `tab-kinds` | C | rd 104 |
+| custom non-PDF document format readers (DjVu, CBZ, XPS, etc.) *(Zinc 0.5.1+)* | `plugin-format` world (`zinc:plugin/document-format@0.1.0`: `open`, `render-page`, `page-words`, `outline`, `page-links`), `manifest.document_format`, `activation_events: ["onDocumentOpen"]`, zero permissions; one dedicated per-document instance (1 GiB, 60 s open / 20 s call); `%PDF-` in first 1024 bytes always reserved for Zinc's native PDF reader; recommend Rust | C | `plugin-format` |
 
 ## Annotations and the note editor
 

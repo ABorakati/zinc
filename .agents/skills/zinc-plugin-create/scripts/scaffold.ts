@@ -2,14 +2,15 @@
 // Scaffold a new Zinc WASM plugin (JS/QuickJS or Rust) with the parts you pick. No network, no dependencies.
 //
 //   bun <skill>/scripts/scaffold.ts <dir> --id my-plugin@example.com --name "My Plugin" --lang js|rust
-//        [--with menu,column,section,prefs,dialog,notifier,library,reader,net,toast,mcp] [--no-l10n] [--zinc <zinc root>] [--force]
+//        [--with menu,column,section,prefs,dialog,notifier,library,reader,net,toast,mcp,extractor] [--no-l10n] [--zinc <zinc root>] [--force]
 //
-// Parts:  menu      Tools-menu command                      column   item list column
-//         section   item pane section with a button         prefs    a boolean pref + settings pane + pref observer
-//         dialog    non-blocking dialog (adds a menu entry) notifier library change subscription
-//         library   read-only library query (menu entry)    reader   reader toolbar button
-//         net       one HTTP GET (menu entry)               toast    only toasts (a ui import, no views)
+// Parts:  menu      Tools-menu command                      column    item list column
+//         section   item pane section with a button         prefs     a boolean pref + settings pane + pref observer
+//         dialog    non-blocking dialog (adds a menu entry) notifier  library change subscription
+//         library   read-only library query (menu entry)    reader    reader toolbar button
+//         net       one HTTP GET (menu entry)               toast     only toasts (a ui import, no views)
 //         mcp       a read-only tool for AI agents (count items by tag), declared in manifest.json; needs mcp.expose
+//         extractor sandboxed, data-only web metadata extractor (web-extractor interface; zero permissions)
 // The script picks the smallest world and the fewest permissions the parts need and prints what it chose.
 // After scaffolding:  bun <zinc>/plugin-api/sdk/js/scripts/build.ts <dir>        (JS)
 //                     bun <zinc>/tools/plugin-kit/scripts/build-plugin.ts <dir>  (Rust)
@@ -47,7 +48,7 @@ if (!dirArg || !id || !displayName) die('usage: scaffold.ts <dir> --id name@doma
 if (lang !== "js" && lang !== "rust") die("--lang must be js or rust");
 if (!/^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$/.test(id!)) die(`id "${id}" must look like name@domain (letters, digits . _ + - ; a domain after @)`);
 
-const PARTS = ["menu", "column", "section", "prefs", "dialog", "notifier", "library", "reader", "net", "toast", "mcp"] as const;
+const PARTS = ["menu", "column", "section", "prefs", "dialog", "notifier", "library", "reader", "net", "toast", "mcp", "extractor"] as const;
 type Part = (typeof PARTS)[number];
 const parts = new Set<Part>();
 for (const p of withArg.split(",").map((s) => s.trim()).filter(Boolean)) {
@@ -86,6 +87,8 @@ const needsExtend = has("menu") || has("column") || has("section") || has("prefs
 const needsView = has("section") || has("dialog"); // ui imports AND the ui-events callbacks (dialog close events arrive there)
 const needsUiImport = needsView || has("toast");
 const worldOf = (): string => {
+	// plugin-extractor is plugin-core + web-extractor; combined with anything else (beyond prefs) only `plugin` has web-extractor too
+	if (has("extractor")) return needsExtend || needsUiImport || has("net") || has("mcp") || has("notifier") || has("library") ? "plugin" : "plugin-extractor";
 	// plugin-mcp is plugin-library + mcp; with menus, views, reader or net only the full `plugin` world has mcp too
 	if (has("mcp")) return needsExtend || needsUiImport || has("net") ? "plugin" : "plugin-mcp";
 	if (has("net")) return "plugin";
@@ -99,7 +102,7 @@ const worldOf = (): string => {
 };
 const world = worldOf();
 const rustFeatures: string[] =
-	world === "plugin" ? (has("mcp") ? ["full", "mcp"] : ["full"]) : world === "plugin-mcp" ? ["mcp"] : world === "plugin-reader" ? ["reader"] : world === "plugin-ui" ? ["ui"] : world === "plugin-dialogs" ? ["dialogs"] : world === "plugin-extend" ? ["extend"] : world === "plugin-library" ? ["library"] : [];
+	world === "plugin" ? (has("mcp") ? ["full", "mcp"] : ["full"]) : world === "plugin-extractor" ? ["extractor"] : world === "plugin-mcp" ? ["mcp"] : world === "plugin-reader" ? ["reader"] : world === "plugin-ui" ? ["ui"] : world === "plugin-dialogs" ? ["dialogs"] : world === "plugin-extend" ? ["extend"] : world === "plugin-library" ? ["library"] : [];
 
 const caps = new Set<string>();
 const reasons: Record<string, string> = {};
@@ -137,12 +140,15 @@ const manifest: Record<string, unknown> = {
 	license: "MIT",
 	zinc: { api_version: "0.1" },
 	main: { wasm: "plugin.wasm", world, language: lang },
-	activation_events: ["onStartup"],
+	activation_events: world === "plugin-extractor" ? ["onWebExtract"] : has("extractor") ? ["onStartup", "onWebExtract"] : ["onStartup"],
 	permissions: { capabilities: [...caps], ...(netHosts.length ? { net: { hosts: netHosts } } : {}) },
 	permission_reasons: reasons,
 	...(has("prefs") ? { default_prefs: { enabled: true } } : {}),
 	...(has("mcp")
 		? { mcp: { tools: [{ name: TOOL_NAME, description: TOOL_DESCRIPTION, input_schema: TOOL_INPUT, output_schema: TOOL_OUTPUT, annotations: { read_only: true, destructive: false, idempotent: true } }] } }
+		: {}),
+	...(has("extractor")
+		? { web_extractor: { label: displayName, url_patterns: ["^https?://example\\.com/"], priority: 100 } }
 		: {}),
 	...(noL10n ? {} : { locales: { default: "en-US" } }),
 };
@@ -225,12 +231,9 @@ function genJs(): string {
 		);
 	}
 	if (has("net")) {
-		top.push(
-			`/** Bytes -> string. QuickJS has no TextDecoder, so decode by hand. */\nfunction utf8(bytes) {\n\tlet s = "";\n\tfor (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);\n\ttry { return decodeURIComponent(escape(s)); } catch { return s; }\n}`,
-		);
 		menuEntries.push(`ext.entry(${Q(slug + ".fetch")}, "Fetch example.com")`);
 		menuCmd.push(
-			`if (entryId === ${Q(slug + ".fetch")}) {\n\ttry {\n\t\tconst res = net.send(fill("net/HttpRequest", { method: "GET", url: "https://example.com/", headers: [], redirect: "follow", cookies: { tag: "none" }, bypassCache: false }));\n\t\tlog.write("info", \`HTTP \${res.status}, \${utf8(res.body).length} chars\`);\n\t} catch (e) {\n\t\tlog.write("warn", \`fetch failed: \${JSON.stringify(e.payload ?? String(e))}\`); // e.payload is the net-error variant\n\t}\n\treturn;\n}`,
+			`if (entryId === ${Q(slug + ".fetch")}) {\n\ttry {\n\t\tconst res = net.send(fill("net/HttpRequest", { method: "GET", url: "https://example.com/", headers: [], redirect: "follow", cookies: { tag: "none" }, bypassCache: false }));\n\t\tlog.write("info", \`HTTP \${res.status}, \${new TextDecoder().decode(res.body).length} chars\`);\n\t} catch (e) {\n\t\tlog.write("warn", \`fetch failed: \${JSON.stringify(e.payload ?? String(e))}\`); // e.payload is the net-error variant\n\t}\n\treturn;\n}`,
 		);
 	}
 	if (has("mcp")) {
@@ -283,6 +286,22 @@ const countTagged = defineTool(
 	}
 	if (notifyBody.length) groups.push(group("notifierHandler", [fn("onEvents", "subscription, batch", notifyBody)]));
 	if (readerCmd.length) groups.push(group("readerEvents", [fn("onMenuCommand", "listenerId, command, context", readerCmd)]));
+	if (has("extractor")) {
+		groups.push(
+			group("webExtractor", [
+				fn("detect", "input", [
+					`const u = new URL(input.url);`,
+					`if (u.hostname !== "example.com") return undefined;`,
+					`return { itemType: "webpage", label: ${Q(displayName!)}, priority: 100, multiItem: false };`,
+				]),
+				fn("extract", "input", [
+					`const m = input.html.match(/<title>([^<]+)<\\/title>/i);`,
+					`const title = m ? m[1].trim() : "Untitled";`,
+					`return [{ itemJson: JSON.stringify({ itemType: "webpage", title, url: input.url }), pdfUrls: [], snapshotTitle: title }];`,
+				]),
+			]),
+		);
+	}
 
 	const L: string[] = [];
 	L.push(`// ${displayName} (${id}). QuickJS guest: the JS is interpreted, so keep it to glue and UI; heavy loops belong in a Rust plugin.`);
@@ -294,7 +313,7 @@ const countTagged = defineTool(
 	L.push(`const plugin = definePlugin({\n${tabs(groups.join("\n"), 1)}\n});`);
 	L.push("");
 	L.push(`// The QuickJS guest looks its exports up by these names. Keep the line as it is.`);
-	L.push(`export const { lifecycle, events, netEvents, notifierHandler, uiEvents, extendHandlers, readerEvents, noteEvents, mcpHandler } = plugin;`);
+	L.push(`export const { lifecycle, events, netEvents, notifierHandler, uiEvents, extendHandlers, readerEvents, noteEvents, mcpHandler, webExtractor } = plugin;`);
 	return L.join("\n") + "\n";
 }
 
@@ -419,6 +438,12 @@ function genRust(): string {
 		hostUses.push("reader");
 		impl.push(
 			`    fn on_reader_menu_command(listener_id: String, command: String, context: MenuContext) {\n        if listener_id == READER_BTN && command == ${Q(slug + ".reader")} {\n            log::info(format!("reader button on {}", context.reader.title));\n        }\n    }`,
+		);
+	}
+	if (has("extractor")) {
+		uses.push("use zinc_plugin::json;");
+		impl.push(
+			`    fn detect_web(input: ExtractInput) -> Result<Option<DetectResult>, Error> {\n        if !input.url.starts_with("https://example.com/") {\n            return Ok(None);\n        }\n        Ok(Some(DetectResult {\n            item_type: "webpage".into(),\n            label: Some(${Q(displayName!)}.into()),\n            priority: 100,\n            multi_item: false,\n        }))\n    }\n\n    fn extract_web(input: ExtractInput) -> Result<Vec<ExtractedItem>, Error> {\n        let item = json::json!({\n            "itemType": "webpage",\n            "title": "Untitled",\n            "url": input.url,\n        });\n        Ok(vec![ExtractedItem {\n            item_json: item.to_string(),\n            pdf_urls: Vec::new(),\n            snapshot_title: Some("Example Snapshot".into()),\n        }])\n    }`,
 		);
 	}
 	if (has("menu")) {

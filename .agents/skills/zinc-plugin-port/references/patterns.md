@@ -402,20 +402,23 @@ const bytes = attachments.readFileAll(attachmentKey, 64n * 1024n * 1024n);      
 
 Before: `setTimeout(() => refresh(), 500); const id = setInterval(poll, 5000); clearInterval(id);`
 
-After: **(from WIT, not run)** timers are host-side; the callback is a single export.
+After: timers are host-side. When built with `@zinc/plugin-sdk` (`build.ts`), `prelude.js` polyfills `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval`, `Date.now()`, `new Date()`, `performance.now()`, and `console.*` automatically (through `definePlugin`'s `events.onTimer` and `timers.*`). You can keep standard `setTimeout` / `Date.now()` calls in SDK plugins, or call `timers.*` directly (needed for `timers.requestIdle`, or in raw non-SDK QuickJS guests):
 
 ```js
 import timers from "zinc:plugin/timers@0.1.0";
-const pending = new Map();                                  // timer id -> function
-function later(ms, fn) { const id = timers.setTimeout(ms); pending.set(id, fn); return id; }
-events: { onTimer(id, kind) { const f = pending.get(id); if (kind === "timeout") pending.delete(id); f?.(); } }
-timers.clear(id);  timers.sleep(200);                       // sleep blocks the plugin (synchronous call)
-const now = Number(timers.now());                           // epoch ms; use instead of Date.now()
+// SDK plugins can use standard globals directly:
+const t = setTimeout(() => refresh(), 500);
+clearTimeout(t);
+const now = Date.now();                                     // backed by timers.now() via prelude.js
+
+// Direct WIT API (also available for requestIdle or custom timer routing):
+const idleId = timers.requestIdle(50);
+// events: { onTimer(id, kind) { /* SDK-managed setTimeout/setInterval ids are routed first; your own ids arrive here */ } }
 ```
 
-- **Never call `new Date()` / `Date.now()` with no argument** in the JS guest: the component has no WASI clock and the call traps (`wasm unreachable`). `new Date(Number(timers.now()))` works. **(found in the dry run)**
-- `performance.now()` -> `timers.monotonicMs()`. `requestIdleCallback` -> `timers.requestIdle(deadlineMs)`.
-- Debounce = keep the latest timer id and `clear` it.
+- Only **raw non-SDK QuickJS guests** trap (`wasm unreachable`) on argument-less `new Date()` / `Date.now()` / `performance.now()`. With `@zinc/plugin-sdk`, `prelude.js` patches them onto `timers.now()` and `timers.monotonicMs()` without running any clock calls during wizer snapshotting.
+- `requestIdleCallback` is not polyfilled -> use `timers.requestIdle(deadlineMs)`. Avoid `timers.sleep(ms)` (blocks the plugin synchronously).
+- Debounce = keep the latest timer id and `clearTimeout` / `timers.clear` it.
 
 ## 14. Clipboard
 
@@ -447,12 +450,14 @@ The plugin cannot change host code. For each patch in the inventory (`patching` 
 | Replace a Zotero dialog or pane (item box, collection tree behaviour) | sections, info rows, side panels, tabs | **not portable** |
 | Override or add keyboard handling globally | `register-shortcut` (named chord) | partial |
 | Patch the reader (`ReaderInstance`, `_internalReader`, PDF.js) | `reader.*` typed API, overlays, panels | case by case (api-map, Reader) |
-| Change sync, translators, the schema, the DB layer | none | **not portable** |
+| Add a site-specific web scraper / translator | `web-extractor` (`plugin-extractor` world, `manifest.web_extractor`, `onWebExtract`, zero permissions) | covered (data-only URL+HTML in, item JSON out) |
+| Add reader support for a non-PDF format (DjVu, CBZ, XPS, ...) *(Zinc 0.5.1+)* | `document-format` (`plugin-format` world, `manifest.document_format`, `onDocumentOpen`, zero permissions; recommend Rust) | covered (`%PDF-` in first 1024 bytes always reserved for native PDF reader) |
+| Change sync, built-in export translators, the schema, the DB layer | none | **not portable** |
 | Wrap `Zotero.Prefs`, `Zotero.Notifier`, `Zotero.HTTP` to log or alter other plugins | none | **not portable** |
 
 ## 16. Traps found in practice
 
-- **`new Date()` with no argument traps** in a JS guest (no WASI clock). Use `timers.now()`. The trap message is only `wasm unreachable`: bisect with `log.write` lines.
+- **JS prelude globals vs raw QuickJS**: `@zinc/plugin-sdk` (`build.ts` + `prelude.js`) automatically polyfills `Date` (`new Date()`, `Date.now()`), `performance.now()`, `console.*`, `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval`, `TextEncoder`/`TextDecoder` (UTF-8), `URL`, `URLSearchParams`, and `structuredClone`. Only raw non-SDK QuickJS guests lack them (and trap with `wasm unreachable` on no-arg `new Date()` / `Date.now()`). Still unavailable in JS plugins: `fetch` (use `net.send`), `AbortController`, `setImmediate`, `requestIdleCallback` (use `timers.requestIdle`).
 - **JSON-typed WIT fields are strings**: `library.getItems` returns `option<json>` (JSON text), `update-item.patch` and `dialog-spec.content` take JSON text. `JSON.parse` / `JSON.stringify` at the edge.
 - **Variants are `{ tag, val }`**: a pref is `{ tag: "text", val: "x" }`, an event payload `{ tag: "button", val: "ok" }`, a cell body `{ tag: "text", val }`; an `option` is the value or `undefined`; `u64` is a `BigInt` (`timers.now()` returns one: `Number(...)`).
 - **A required record field you leave out traps the guest.** The SDK builders (`ext.*`, `ui.*`) and `definePlugin` fill defaults for you; for a hand-built record use `fill("extend/ColumnRegistration", {...})`.

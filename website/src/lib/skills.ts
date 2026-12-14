@@ -1,13 +1,13 @@
-// The agent skills for plugin authors (.claude/skills/zinc-plugin-*), zipped at build time for download from the site:
+// The agent skills for plugin authors (.agents/skills/zinc-plugin-*), zipped at build time for download from the site:
 //   /skills/<name>.zip   one skill folder, as <name>/SKILL.md, <name>/references/..., <name>/scripts/...
-// Unzip it into ~/.claude/skills/ (or a project's .claude/skills/) and Claude Code finds the skill. The page that explains them is
-// docs/developer-guide/wasm-plugins/agent-skills.md.
+// Unzip it into ~/.claude/skills/ or ~/.agents/skills/ (or a project's .claude/skills/ or .agents/skills/) and coding agents find the skill.
+// The page that explains them is docs/developer-guide/wasm-plugins/agent-skills.md.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { writeZip, type ZipWriteEntry } from "../../../tools/plugin-kit/src/zip";
 
 // from the working folder (website/), as lib/llms.ts does: in the build bundle a module's own URL points into dist
-const SKILLS_ROOT = path.resolve(process.cwd(), "..", ".claude", "skills");
+const SKILLS_ROOT = path.resolve(process.cwd(), "..", ".agents", "skills");
 
 /** The skills offered for download: every skill folder whose name starts with "zinc-plugin-" and that has a SKILL.md. */
 export function skillNames(): string[] {

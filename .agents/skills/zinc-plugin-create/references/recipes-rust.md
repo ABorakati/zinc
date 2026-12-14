@@ -1,6 +1,6 @@
 # Recipes, Rust
 
-Built with `bun tools/plugin-kit/scripts/build-plugin.ts` against the matching cargo feature (menu, column, section, prefs, dialog, notifier, library, reader, toast, and the condition/apply/query/note/prefs/timers/push snippets below); the `net` snippet is marked where it was not compiled. Contents: skeleton; menus and commands; columns; sections; dialogs; preferences; notifier; library; reader; network; tools for AI agents (MCP); l10n; timers.
+Built with `bun tools/plugin-kit/scripts/build-plugin.ts` against the matching cargo feature (menu, column, section, prefs, dialog, notifier, library, reader, toast, and the condition/apply/query/note/prefs/timers/push snippets below); the `net` snippet is marked where it was not compiled. Contents: skeleton; menus and commands; columns; sections; dialogs; preferences; notifier; library; reader; network; tools for AI agents (MCP); web metadata extractor (`plugin-extractor`); custom document format (`plugin-format`, Zinc 0.5.1+); l10n; timers.
 
 ## Skeleton
 
@@ -252,6 +252,82 @@ impl Plugin for MyPlugin {
 ```
 
 Built and called through `smoke.ts` (the `scaffold.ts --with mcp` output, alone with feature `mcp` and with `menu` under `full` + `mcp`); the `register_all` line is from the SDK docs (`plugin-api/sdk/rust/src/mcp.rs`). With serde in your own Cargo.toml, `mcp::args::<MyArgs>(&args)?` parses into a struct. `Tool` builder: `.read_only()`, `.destructive(false)` for add-only tools (the default is destructive), `.idempotent()`, `.output(schema)`; `mcp::manifest(&tools)` prints the manifest block. The user must still turn on the plugin's switch in Settings > Plugins.
+
+## Web metadata extractor (`plugin-extractor`, feature `extractor`)
+
+Sandboxed, data-only web metadata extraction (`zinc:plugin/web-extractor@0.1.0`). Requires **zero permissions** (`permissions.capabilities = []`), `main.world = "plugin-extractor"`, `activation_events = ["onWebExtract"]`, and a `web_extractor` block in `manifest.json` (`label`, `url_patterns`, `priority`). Complete working sample: `plugin-api/samples/youtube-extractor`.
+
+```rust
+use zinc_plugin::json::json;
+use zinc_plugin::prelude::*;
+
+pub struct MyExtractor;
+
+impl Plugin for MyExtractor {
+    fn detect_web(input: ExtractInput) -> Result<Option<DetectResult>, Error> {
+        if !input.url.starts_with("https://example.com/article/") {
+            return Ok(None);
+        }
+        Ok(Some(DetectResult {
+            item_type: "journalArticle".into(),
+            label: Some("Example Extractor".into()),
+            priority: 100,       // lower runs first: 100 = site-specific, 300+ = generic fallback
+            multi_item: false,
+        }))
+    }
+
+    fn extract_web(input: ExtractInput) -> Result<Vec<ExtractedItem>, Error> {
+        let item = json!({
+            "itemType": "journalArticle",
+            "title": "Extracted Title",
+            "url": input.url,
+        });
+        Ok(vec![ExtractedItem {
+            item_json: item.to_string(),
+            pdf_urls: Vec::new(),             // host fetches PDFs through its own SSRF guardrails
+            snapshot_title: Some("Example Snapshot".into()),
+        }])
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+zinc_plugin::export_plugin!(MyExtractor);
+```
+
+Keep the parsing logic in pure Rust helper functions so `cargo test` runs directly on the host (as in `plugin-api/samples/youtube-extractor/src/lib.rs`, which guards `export_plugin!` with `#[cfg(target_arch = "wasm32")]`). If the plugin also needs outbound `net` requests or library/UI hooks, target `plugin` (`features = ["full"]`).
+
+## Custom document format (`plugin-format`, Zinc 0.5.1+)
+
+Adds native reader support for a non-PDF format (such as DjVu, CBZ, or XPS) via the WIT interface `zinc:plugin/document-format@0.1.0`. **Rust is strongly recommended** for binary decoding and page rasterization performance. Requires **zero permissions** (`permissions.capabilities = []`), `main.world = "plugin-format"`, `activation_events = ["onDocumentOpen"]`, and a `document_format` block in `manifest.json`:
+
+```json
+"document_format": {
+  "label": "DjVu Document",
+  "extensions": ["djvu", "djv"],
+  "mime_types": ["image/vnd.djvu", "image/x-djvu"],
+  "signatures": [{ "offset": 0, "hex": "41542654464f524d" }],
+  "max_file_mb": 512
+}
+```
+
+Exact WIT interface (`zinc:plugin/document-format@0.1.0`):
+
+```wit
+interface document-format {
+  open: func(bytes: list<u8>) -> result<document-info, error>;
+  render-page: func(page: u32, width: u32, height: u32) -> result<page-image, error>;
+  page-words: func(pages: list<u32>) -> result<list<page-text>, error>;
+  outline: func() -> result<list<outline-entry>, error>;
+  page-links: func(pages: list<u32>) -> result<list<link>, error>;
+}
+```
+
+Host lifecycle and constraints:
+
+- **One dedicated Wasmtime instance per open document** (1 GiB linear memory limit, 60 s `open` timeout, 20 s per-call timeout). Keep decoded document state in a `RefCell` / `thread_local!` inside the instance; Zinc drops the instance immediately when the reader tab closes.
+- **`max_file_mb`** defaults to and caps at `512` MiB.
+- **`%PDF-` in the first 1024 bytes** is always reserved for Zinc's native PDF reader and cannot be claimed by a `document_format` plugin.
+- Complete external community example: [zinc-djvu-reader](https://github.com/ashutoshjangle/zinc-djvu-reader).
 
 ## l10n
 

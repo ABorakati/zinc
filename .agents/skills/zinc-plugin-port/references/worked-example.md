@@ -51,8 +51,7 @@ received `Read_Status: To Read` from the notifier handler. 8 of 8 checks passed.
 
 ## What went wrong on the way, and what the skill now says
 
-- The first run trapped (`wasm unreachable`, no message) on the first menu command. Cause: `new Date().toISOString()` for the status date: the guest has no clock. Fix: `new Date(Number(timers.now()))`.
-  The parity table says this (lifecycle row 95) but only in passing; `patterns.md` section 13 and 16 now call it out.
+- The first run (before `@zinc/plugin-sdk`'s `prelude.js` existed) trapped (`wasm unreachable`, no message) on the first menu command. Cause: `new Date().toISOString()` for the status date: a raw QuickJS guest has no WASI clock. `@zinc/plugin-sdk` now patches `Date`, `performance.now`, `console.*`, `setTimeout`/`setInterval`, `TextEncoder`/`TextDecoder`, `URL`, `URLSearchParams`, and `structuredClone` automatically in `prelude.js` (only raw non-SDK guests still need `new Date(Number(timers.now()))`).
 - The harness's pref stub first returned plain strings; `pref-value` is a variant (`{tag, val}`), so the notifier handler never saw the setting. The harness now wraps values; the pattern is in `patterns.md` section 2.
 - `Zotero.Prefs.get(name, true)` made the scan flag "global prefs" as partial. In Zotero the `true` means "the name is absolute", and a plugin's own `extensions.<id>.key` is a normal case. The scan rule's note now says to
   check the key. (Parity table rows lifecycle 38 and 39 contradict each other on this point.)
