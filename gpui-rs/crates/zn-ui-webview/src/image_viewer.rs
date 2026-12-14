@@ -12,8 +12,8 @@ use std::sync::Arc;
 use gpui::{
     Context, Entity, FocusHandle, Focusable, FontWeight, ImageSource, ImgResourceLoader,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement, RenderImage, Render, Resource, ScrollEvent, SharedString, Styled, Window,
-    canvas, div, img, prelude::*, px,
+    ParentElement, PinchEvent, Render, RenderImage, Resource, ScrollEvent, SharedString, Styled,
+    TouchPhase, Window, canvas, div, img, prelude::*, px,
 };
 use zn_ui_state::AppState;
 use zn_ui_theme::bidi::{auto_bidi, safe_truncate_chars};
@@ -163,6 +163,15 @@ impl ImageViewerView {
             cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    fn on_pinch(&mut self, ev: &PinchEvent, cx: &mut Context<Self>) {
+        if ev.phase == TouchPhase::Moved && ev.delta.is_finite() && ev.delta != 0.0 {
+            let factor = ev.delta.clamp(-0.6, 0.6).exp();
+            self.zoom_by(factor);
+            cx.notify();
+        }
+        cx.stop_propagation();
     }
 }
 
@@ -445,6 +454,9 @@ impl Render for ImageViewerView {
                     )
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                         this.on_scroll(ev, cx);
+                    }))
+                    .on_pinch(cx.listener(|this, ev: &PinchEvent, _, cx| {
+                        this.on_pinch(ev, cx);
                     }))
                     .child(
                         canvas(

@@ -658,17 +658,19 @@ fn wheel_zoom_factor_for(delta: &gpui::ScrollDelta) -> Option<f32> {
     }
 }
 
-/// Invisible layer under the page view that turns Ctrl + wheel (Cmd + wheel on macOS) into zoom
-/// around the pointer. It listens in the capture phase because a scroll container moves on the
-/// wheel before its own `on_scroll` handlers run: zooming there also scrolled the page away.
+/// Invisible layer under the page view that turns Ctrl + wheel (Cmd + wheel on macOS) and
+/// trackpad pinch gestures into zoom around the pointer. It listens in the capture phase because
+/// a scroll container moves on the wheel before its own `on_scroll` handlers run: zooming there
+/// also scrolled the page away.
 fn zoom_wheel_layer(view: WeakEntity<ReaderView>, eff_zoom: f32) -> impl IntoElement {
     gpui::canvas(
         |bounds, window, _cx| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
         move |_bounds, hitbox, window, _cx| {
-            let view = view.clone();
+            let wheel_view = view.clone();
+            let wheel_hitbox = hitbox.clone();
             window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
                 if phase != gpui::DispatchPhase::Capture
-                    || !hitbox.should_handle_scroll(window)
+                    || !wheel_hitbox.should_handle_scroll(window)
                     || !(ev.modifiers.control || ev.modifiers.platform)
                 {
                     return;
@@ -676,6 +678,24 @@ fn zoom_wheel_layer(view: WeakEntity<ReaderView>, eff_zoom: f32) -> impl IntoEle
                 // Never let a Ctrl/Cmd step scroll the page, even one with no vertical movement.
                 cx.stop_propagation();
                 let Some(factor) = wheel_zoom_factor_for(&ev.delta) else {
+                    return;
+                };
+                let position = ev.position;
+                let _ = wheel_view.update(cx, |this, cx| {
+                    this.note_scroll_activity(cx);
+                    this.zoom_around(position);
+                    this.zoom_by(factor, eff_zoom, cx);
+                });
+            });
+            window.on_mouse_event(move |ev: &gpui::PinchEvent, phase, window, cx| {
+                if phase != gpui::DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                cx.stop_propagation();
+                if ev.phase != gpui::TouchPhase::Moved {
+                    return;
+                }
+                let Some(factor) = controls::pinch_zoom_factor(ev.delta) else {
                     return;
                 };
                 let position = ev.position;
@@ -4704,6 +4724,101 @@ impl ReaderView {
         self.handle_popover_action(PopoverAction::ShowInReferences(ref_index), cx);
     }
 
+    /// Test hook: total page count of the loaded document.
+    #[doc(hidden)]
+    pub fn page_count_for_test(&self) -> usize {
+        self.page_count()
+    }
+
+    /// Test hook: effective zoom level rendered on the last frame.
+    #[doc(hidden)]
+    pub fn effective_zoom_for_test(&self) -> f32 {
+        self.last_effective_zoom
+    }
+
+    /// Test hook: current zoom mode (`"fit-width"`, `"fit-page"`, or `"custom"`).
+    #[doc(hidden)]
+    pub fn zoom_mode_for_test(&self) -> &'static str {
+        match self.zoom_mode {
+            ZoomMode::FitWidth => "fit-width",
+            ZoomMode::FitPage => "fit-page",
+            ZoomMode::Custom => "custom",
+        }
+    }
+
+    /// Test hook: positive `(x, y)` scroll offset of the PDF canvas.
+    #[doc(hidden)]
+    pub fn canvas_scroll_offset_for_test(&self) -> (f32, f32) {
+        let offset = self.canvas_scroll.offset();
+        ((-f32::from(offset.x)).max(0.0), (-f32::from(offset.y)).max(0.0))
+    }
+
+    /// Test hook: window bounds of the PDF canvas scroll container.
+    #[doc(hidden)]
+    pub fn canvas_scroll_bounds_for_test(&self) -> Bounds<Pixels> {
+        self.canvas_scroll.bounds()
+    }
+
+    /// Test hook: main-axis start coordinate of the row containing `disp_page`.
+    #[doc(hidden)]
+    pub fn page_scroll_top_for_test(&self, disp_page: usize) -> Option<f32> {
+        let (_, geom) = self.pdf_layout_rc.as_ref()?;
+        let row = geom.row_of_display_page(disp_page)?;
+        geom.row_tops.get(row).copied()
+    }
+
+    /// Test hook: document anchor `(disp_page, frac)` at window y-coordinate `window_y`
+    /// (or at the vertical middle of the canvas viewport when `None`).
+    #[doc(hidden)]
+    pub fn canvas_anchor_for_test(&self, window_y: Option<f32>) -> Option<(usize, f32)> {
+        let (_, geom) = self.pdf_layout_rc.as_ref()?;
+        let bounds = self.canvas_scroll.bounds();
+        let offset = self.canvas_scroll.offset();
+        let scroll_y = (-f32::from(offset.y)).max(0.0);
+        let viewport_h = f32::from(bounds.size.height).max(0.0);
+        let origin_y = f32::from(bounds.origin.y);
+        let offset_in_view = window_y
+            .map(|y| (y - origin_y).clamp(0.0, viewport_h))
+            .unwrap_or(viewport_h / 2.0);
+        let anchor = geom.anchor_at(scroll_y + offset_in_view)?;
+        Some((anchor.disp_page, anchor.frac))
+    }
+
+    /// Test hook: move the PDF canvas vertical scroll offset to `y` without touching
+    /// `current_page`, so the next render exercises natural scroll-to-page tracking.
+    #[doc(hidden)]
+    pub fn set_canvas_scroll_y_for_test(&mut self, y: f32, cx: &mut Context<Self>) {
+        self.canvas_scroll.set_offset(point(px(0.), px(-y.max(0.0))));
+        cx.notify();
+    }
+
+    /// Test hook: open the left sidebar directly on the Thumbnails tab.
+    #[doc(hidden)]
+    pub fn open_thumbnails_for_test(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Thumbnails;
+        cx.notify();
+    }
+
+    /// Test hook: positive vertical scroll offset of the sidebar thumbnail list.
+    #[doc(hidden)]
+    pub fn thumbs_scroll_offset_for_test(&self) -> f32 {
+        (-f32::from(self.sidebar_scroll.offset().y)).max(0.0)
+    }
+
+    /// Test hook: manually move the sidebar thumbnail list vertical scroll offset to `y`.
+    #[doc(hidden)]
+    pub fn set_thumbs_scroll_y_for_test(&mut self, y: f32, cx: &mut Context<Self>) {
+        self.sidebar_scroll.set_offset(point(px(0.), px(-y.max(0.0))));
+        cx.notify();
+    }
+
+    /// Test hook: focus the reader's root focus handle for keyboard shortcut tests.
+    #[doc(hidden)]
+    pub fn focus_for_test(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+    }
+
     fn handle_reading_view_action(&mut self, action: ReadingViewAction, cx: &mut Context<Self>) {
         match action {
             ReadingViewAction::SetFont(font) => {
@@ -5768,6 +5883,7 @@ impl ReaderView {
                     false,
                     theme,
                 )
+                .debug_selector(|| "reader-zoom-out".into())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.zoom_by(1.0 / 1.15, eff_zoom, cx);
                 })),
@@ -5802,6 +5918,7 @@ impl ReaderView {
                     false,
                     theme,
                 )
+                .debug_selector(|| "reader-zoom-in".into())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.zoom_by(1.15, eff_zoom, cx);
                 })),
@@ -5821,6 +5938,7 @@ impl ReaderView {
                         false,
                         theme,
                     )
+                    .debug_selector(|| "reader-fit-toggle".into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_fit_mode(cx))),
                 )
                 .child(v_divider(18., theme))

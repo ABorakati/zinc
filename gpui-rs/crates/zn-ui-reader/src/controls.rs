@@ -678,6 +678,25 @@ pub fn wheel_zoom_factor(dy: f32, lines: bool) -> Option<f32> {
     Some(WHEEL_ZOOM_STEP.powf(notches.clamp(-3.0, 3.0)))
 }
 
+/// Maximum single-event trackpad pinch delta clamped before exponentiation.
+pub const PINCH_ZOOM_MAX_DELTA: f32 = 0.6;
+
+/// Zoom factor for a trackpad pinch gesture delta, or `None` when the delta is zero or non-finite.
+///
+/// Maps `delta` via `delta.clamp(-0.6, 0.6).exp()`: for small trackpad increments `exp(d) ≈ 1 + d`,
+/// opposite pinches cancel cleanly (`f(d) * f(-d) == 1.0`), and extreme negative bursts stay
+/// strictly positive.
+pub fn pinch_zoom_factor(delta: f32) -> Option<f32> {
+    if !delta.is_finite() || delta == 0.0 {
+        return None;
+    }
+    Some(
+        delta
+            .clamp(-PINCH_ZOOM_MAX_DELTA, PINCH_ZOOM_MAX_DELTA)
+            .exp(),
+    )
+}
+
 /// A spot in the PDF canvas that stays put on screen while the zoom changes.
 ///
 /// It is tied to a page rather than a pixel offset, so the same text stays under the viewport
@@ -2240,6 +2259,32 @@ mod tests {
         assert!((step.powi(10) - WHEEL_ZOOM_STEP).abs() < 1e-4);
         // A burst (fast wheel, flung touchpad) is capped.
         assert_eq!(wheel_zoom_factor(50.0, true), wheel_zoom_factor(3.0, true));
+    }
+
+    #[test]
+    fn pinch_zoom_factor_scales_cancels_and_clamps() {
+        let zoom_in = pinch_zoom_factor(0.25).expect("positive delta zooms in");
+        let zoom_out = pinch_zoom_factor(-0.25).expect("negative delta zooms out");
+        assert!(zoom_in > 1.0);
+        assert!(zoom_out > 0.0 && zoom_out < 1.0);
+        assert!((zoom_in * zoom_out - 1.0).abs() < 1e-6);
+
+        assert_eq!(pinch_zoom_factor(0.0), None);
+        assert_eq!(pinch_zoom_factor(-0.0), None);
+        assert_eq!(pinch_zoom_factor(f32::NAN), None);
+        assert_eq!(pinch_zoom_factor(f32::INFINITY), None);
+        assert_eq!(pinch_zoom_factor(f32::NEG_INFINITY), None);
+
+        assert_eq!(
+            pinch_zoom_factor(5.0),
+            pinch_zoom_factor(PINCH_ZOOM_MAX_DELTA)
+        );
+        let clamped_out = pinch_zoom_factor(-5.0).unwrap();
+        assert_eq!(
+            clamped_out,
+            pinch_zoom_factor(-PINCH_ZOOM_MAX_DELTA).unwrap()
+        );
+        assert!(clamped_out > 0.0);
     }
 
     #[test]
