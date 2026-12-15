@@ -21,8 +21,20 @@ on:
     inputs:
       release_tag:
         description: >-
-          Attach packages to this existing release (e.g. v0.1.0). The dispatch ref must point to the same commit.
+          Attach packages to this existing release (e.g. v0.5.3). The dispatch ref must point to the same commit.
           Leave empty to build artifacts only.
+        required: false
+        default: ""
+      version:
+        description: >-
+          Optional package version (e.g. 0.5.3) for pre-release candidate builds without a release tag yet.
+          Includes Velopack deltas from the prior release so artifacts can later be promoted with promote_run_id.
+        required: false
+        default: ""
+      promote_run_id:
+        description: >-
+          Optional completed GPUI Native Rust run ID on the same commit whose already-built artifacts will be
+          attested and attached to release_tag without rebuilding or re-testing.
         required: false
         default: ""
 
@@ -38,10 +50,99 @@ env:
   ZN_UPDATE_URL: ${{ vars.ZN_UPDATE_URL }}
   ZN_UPDATE_PUBKEY: ${{ vars.ZN_UPDATE_PUBKEY }}
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag || (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name) || '' }}
+  PACK_VERSION: ${{ inputs.version || github.event.release.tag_name || inputs.release_tag || '' }}
 
 jobs:
+  # Fast (5s) gate: on `release` and `workflow_dispatch`, checks whether this exact commit SHA
+  # already passed all 5 test/check jobs (so cutting a release does not re-run 20+ min of tests
+  # or block macOS packaging behind macOS tests), and validates optional `promote_run_id` inputs.
+  gate:
+    name: release & test gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+      actions: read
+    outputs:
+      tests_already_passed: ${{ steps.check.outputs.tests_already_passed }}
+      promote_run_id: ${{ steps.check.outputs.promote_run_id }}
+    steps:
+      - name: Check prior test status and optional artifact promotion
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PROMOTE_RUN_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.promote_run_id || '' }}
+        run: |
+          set -euo pipefail
+          tests_passed="false"
+          verified_promote=""
+
+          # On push and pull_request, always run the full test matrix.
+          if [ "${{ github.event_name }}" = "release" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            checks_json="$(gh api --paginate "repos/$GH_REPO/commits/$GITHUB_SHA/check-runs?per_page=100" --jq '.check_runs' | jq -s 'add // []')"
+            required=(
+              "test (windows-latest)"
+              "test (macos-latest)"
+              "test (ubuntu-24.04)"
+              "test --no-default-features (ubuntu-24.04)"
+              "wasm32 check"
+            )
+            all_ok=1
+            for name in "${required[@]}"; do
+              if ! jq -e --arg n "$name" 'any(.[]; .name == $n and .conclusion == "success")' <<<"$checks_json" >/dev/null; then
+                echo "Check not yet passed on $GITHUB_SHA: $name"
+                all_ok=0
+              fi
+            done
+            if [ "$all_ok" -eq 1 ]; then
+              echo "All 5 required checks already passed on $GITHUB_SHA; skipping redundant test jobs."
+              tests_passed="true"
+            fi
+          fi
+
+          if [ -n "$PROMOTE_RUN_ID" ]; then
+            if [ -z "$RELEASE_TAG" ]; then
+              echo "::error::promote_run_id requires release_tag to be set."
+              exit 1
+            fi
+            if ! [[ "$PROMOTE_RUN_ID" =~ ^[0-9]+$ ]]; then
+              echo "::error::promote_run_id must be a numeric workflow run ID (got '$PROMOTE_RUN_ID')."
+              exit 1
+            fi
+            if [ "$tests_passed" != "true" ]; then
+              echo "::error::Cannot promote run $PROMOTE_RUN_ID because commit $GITHUB_SHA does not have all 5 passing checks."
+              exit 1
+            fi
+            run_json="$(gh api "repos/$GH_REPO/actions/runs/$PROMOTE_RUN_ID")"
+            run_path="$(jq -r '.path // ""' <<<"$run_json")"
+            run_status="$(jq -r '.status // ""' <<<"$run_json")"
+            run_conclusion="$(jq -r '.conclusion // ""' <<<"$run_json")"
+            run_sha="$(jq -r '.head_sha // ""' <<<"$run_json")"
+            if [ "$run_path" != ".github/workflows/gpui-rs.yml" ] || [ "$run_status" != "completed" ] || [ "$run_conclusion" != "success" ] || [ "$run_sha" != "$GITHUB_SHA" ]; then
+              echo "::error::Run $PROMOTE_RUN_ID is not a completed successful gpui-rs.yml run for $GITHUB_SHA (path=$run_path status=$run_status conclusion=$run_conclusion sha=$run_sha)."
+              exit 1
+            fi
+            artifacts_json="$(gh api "repos/$GH_REPO/actions/runs/$PROMOTE_RUN_ID/artifacts?per_page=100" --jq '.artifacts // []')"
+            for art in zinc-gpui-rs-windows-latest zinc-gpui-rs-ubuntu-24.04 zinc-gpui-rs-macos-latest; do
+              if ! jq -e --arg a "$art" 'any(.[]; .name == $a and (.expired == false))' <<<"$artifacts_json" >/dev/null; then
+                echo "::error::Run $PROMOTE_RUN_ID is missing unexpired artifact '$art'."
+                exit 1
+              fi
+            done
+            echo "Verified run $PROMOTE_RUN_ID on $GITHUB_SHA with all 3 desktop artifacts; skipping rebuild and promoting directly to $RELEASE_TAG."
+            verified_promote="$PROMOTE_RUN_ID"
+          fi
+
+          echo "tests_already_passed=$tests_passed" >> "$GITHUB_OUTPUT"
+          echo "promote_run_id=$verified_promote" >> "$GITHUB_OUTPUT"
+
   test:
     name: test (${{ matrix.os }})
+    needs: [gate]
+    if: needs.gate.outputs.tests_already_passed != 'true'
     env:
       CARGO_INCREMENTAL: "0"
     runs-on: ${{ matrix.os }}
@@ -276,6 +377,8 @@ jobs:
   # adding ~7.5 minutes serially onto test (ubuntu-24.04).
   no-default-features:
     name: test --no-default-features (ubuntu-24.04)
+    needs: [gate]
+    if: needs.gate.outputs.tests_already_passed != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -326,6 +429,8 @@ jobs:
 
   wasm32:
     name: wasm32 check
+    needs: [gate]
+    if: needs.gate.outputs.tests_already_passed != 'true'
     env:
       CARGO_INCREMENTAL: "0"
     runs-on: ubuntu-24.04
@@ -367,7 +472,10 @@ jobs:
   # right after `test` so it never collides on GitHub's single macOS runner and auto-cancels.
   package:
     name: package (${{ matrix.os }})
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
+    needs: [gate]
+    if: >-
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'release')
+      && needs.gate.outputs.promote_run_id == ''
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -473,8 +581,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           $packArgs = @{}
-          if ($env:RELEASE_TAG) {
-            $env:ZN_RELEASE = $env:RELEASE_TAG -creplace '^v', ''
+          if ($env:PACK_VERSION) {
+            $env:ZN_RELEASE = $env:PACK_VERSION -creplace '^v', ''
             $packArgs["DownloadPreviousRepo"] = "https://github.com/${{ github.repository }}"
           }
           & gpui-rs/scripts/package-velopack.ps1 @packArgs
@@ -488,8 +596,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           PACK_ARGS=()
-          if [ -n "$RELEASE_TAG" ]; then
-            export ZN_RELEASE="${RELEASE_TAG#v}"
+          if [ -n "$PACK_VERSION" ]; then
+            export ZN_RELEASE="${PACK_VERSION#v}"
             PACK_ARGS+=(--download-github "https://github.com/${{ github.repository }}")
           fi
           bash gpui-rs/scripts/package-velopack-unix.sh "${PACK_ARGS[@]}"
@@ -518,11 +626,17 @@ jobs:
             gpui-rs/dist/release/*.version
           retention-days: 14
 
-  # Runs after `test` finishes so macOS packaging never sits in the 1-runner queue and auto-cancels.
+  # Runs after `test` when tests execute so macOS packaging never collides on GitHub's single macOS
+  # runner; starts immediately in parallel with Windows/Linux packaging when `test` is skipped.
   package-macos:
     name: package (macos-latest)
-    needs: [test]
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
+    needs: [gate, test]
+    if: >-
+      !failure() && !cancelled()
+      && (github.event_name == 'workflow_dispatch' || github.event_name == 'release')
+      && needs.gate.outputs.promote_run_id == ''
+      && needs.gate.result == 'success'
+      && (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.gate.outputs.tests_already_passed == 'true'))
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -557,8 +671,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           PACK_ARGS=()
-          if [ -n "$RELEASE_TAG" ]; then
-            export ZN_RELEASE="${RELEASE_TAG#v}"
+          if [ -n "$PACK_VERSION" ]; then
+            export ZN_RELEASE="${PACK_VERSION#v}"
             PACK_ARGS+=(--download-github "https://github.com/${{ github.repository }}")
           fi
           bash gpui-rs/scripts/package-velopack-unix.sh "${PACK_ARGS[@]}"
@@ -586,24 +700,60 @@ jobs:
   # Attaches the packaged Windows/macOS/Linux installers & archives to the release. It does not check anything out and runs
   # nothing from the repository: it downloads the artifacts, signs provenance attestations, and uploads them.
   release:
-    needs: [test, no-default-features, wasm32, package, package-macos]
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    needs: [gate, test, no-default-features, wasm32, package, package-macos]
+    if: >-
+      !failure() && !cancelled()
+      && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
+      && needs.gate.result == 'success'
+      && (needs.gate.outputs.tests_already_passed == 'true'
+          || (needs.test.result == 'success' && needs.no-default-features.result == 'success' && needs.wasm32.result == 'success'))
+      && (needs.gate.outputs.promote_run_id != ''
+          || (needs.package.result == 'success' && needs.package-macos.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write # gh release upload
+      actions: read # download promoted artifacts from a prior workflow run
       id-token: write # build provenance attestations of the desktop packages
       attestations: write
     steps:
       # The tag can move after packaging. Check it again before attesting or uploading the artifacts.
       - *verify-release-tag
 
-      - name: Download packaged desktop artifacts
+      - name: Download packaged desktop artifacts (current run)
+        if: needs.gate.outputs.promote_run_id == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: zinc-gpui-rs-*
           merge-multiple: true
           path: release-assets
+
+      - name: Download packaged desktop artifacts (promoted run)
+        if: needs.gate.outputs.promote_run_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.gate.outputs.promote_run_id }}
+          pattern: zinc-gpui-rs-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Verify packaged version matches release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="${RELEASE_TAG#v}"
+          for feed in release-assets/releases.win.json release-assets/releases.osx-arm64.json release-assets/releases.linux-x64.json; do
+            if [ ! -f "$feed" ]; then
+              echo "::error::Missing expected Velopack release feed: $feed"
+              exit 1
+            fi
+            if ! jq -e --arg ver "$expected" 'any(.Assets[]?; .Version == $ver)' "$feed" >/dev/null; then
+              echo "::error::Release feed $feed does not contain version '$expected'. Build candidate artifacts with inputs.version=$expected before promoting."
+              exit 1
+            fi
+          done
+          echo "Verified all 3 Velopack feeds match release version $expected."
 
       # a signed statement that these packages were built by this workflow from this commit: `gh attestation verify <file> -R ABorakati/zinc`
       - name: Attest build provenance

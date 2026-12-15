@@ -6,7 +6,21 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "website/**"
+      - ".agents/**"
+      - "CHANGELOG*"
+      - "RELEASE_NOTES*"
   pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "website/**"
+      - ".agents/**"
+      - "CHANGELOG*"
+      - "RELEASE_NOTES*"
   workflow_dispatch:
 
 # A newer push to the same branch / PR cancels the run in progress.
