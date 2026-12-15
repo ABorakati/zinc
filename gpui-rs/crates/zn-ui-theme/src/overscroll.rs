@@ -81,6 +81,9 @@ const FIRST_HOLD_SECS: f32 = 0.05;
 const HOLD_PER_GAP: f32 = 1.5;
 const MIN_HOLD_SECS: f32 = 0.03;
 const MAX_HOLD_SECS: f32 = 0.06;
+/// Safety ceiling for a pinned touchpad stretch with zero incoming scroll steps so a dropped
+/// `TouchPhase::Ended` from the OS can never leave elastic overscroll wedged indefinitely.
+const MAX_PINNED_HOLD_SECS: f32 = 4.0;
 /// Steps closer together than this arrived in the same burst: they add to the stretch but say
 /// nothing about speed.
 const MIN_STEP_SECS: f32 = 1.0 / 240.0;
@@ -475,7 +478,7 @@ impl Overscroll {
             } => {
                 let idle = idle + dt;
                 let hold = if pinned {
-                    f32::INFINITY
+                    MAX_PINNED_HOLD_SECS
                 } else if gap > 0.0 {
                     (HOLD_PER_GAP * gap).clamp(MIN_HOLD_SECS, MAX_HOLD_SECS)
                 } else {
@@ -1049,6 +1052,25 @@ mod tests {
             StepResult::Handled
         );
         run_frames(&mut input, 0.32);
+        assert_eq!(input.state().stretch(), 0.0);
+        assert!(!input.state().is_active());
+    }
+
+    #[test]
+    fn pinned_touchpad_stretch_recovers_if_touch_ended_is_dropped() {
+        let mut input = ElasticInput::default();
+        let mut now = 0.0;
+        assert_eq!(
+            input.step(4.0, TouchPhase::Started, now, TOP),
+            StepResult::Handled
+        );
+        for _ in 0..10 {
+            now += 0.008;
+            input.step(4.0, TouchPhase::Moved, now, TOP);
+        }
+        assert!(input.state().stretch() > 5.0);
+        // No TouchPhase::Ended ever arrives; after MAX_PINNED_HOLD_SECS + return bounce, it recovers.
+        run_frames(&mut input, MAX_PINNED_HOLD_SECS + 0.5);
         assert_eq!(input.state().stretch(), 0.0);
         assert!(!input.state().is_active());
     }

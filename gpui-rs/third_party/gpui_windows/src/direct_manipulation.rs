@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui::*;
@@ -18,6 +19,87 @@ use crate::*;
 /// visual output.
 const DEFAULT_VIEWPORT_SIZE: i32 = 1000;
 
+/// Grace window after `DM_POINTERHITTEST` (`SetContact`) during which VSync keeps polling
+/// `Update(None)` even while the viewport status is still `READY` (e.g. two fingers resting
+/// briefly on the touchpad before crossing the pan threshold, or another repaint consuming the
+/// first frame). Cleared immediately once the gesture enters `RUNNING` or finishes in `READY`.
+const CONTACT_POLL_WINDOW: Duration = Duration::from_millis(600);
+
+/// Bounded safety window to flush the `ZoomToRect` identity reset under `MANUALUPDATE` so the
+/// next touchpad contact never collides with an unflushed reset, without ever spinning forever.
+const RESET_FLUSH_POLL_WINDOW: Duration = Duration::from_millis(250);
+
+/// Pure polling/reset coordination state shared by [`DirectManipulationHandler`] and
+/// [`DirectManipulationEventHandler`], factored so state transitions are unit-testable without COM.
+#[derive(Default)]
+struct PollingState {
+    active: Cell<bool>,
+    pending_contact_until: Cell<Option<Instant>>,
+    resetting_viewport: Cell<bool>,
+    reset_flush_until: Cell<Option<Instant>>,
+}
+
+impl PollingState {
+    fn on_contact_registered(&self, now: Instant) {
+        self.pending_contact_until
+            .set(Some(now + CONTACT_POLL_WINDOW));
+    }
+
+    fn on_reset_started(&self, now: Instant) {
+        self.resetting_viewport.set(true);
+        self.reset_flush_until
+            .set(Some(now + RESET_FLUSH_POLL_WINDOW));
+    }
+
+    fn on_reset_finished(&self) {
+        self.resetting_viewport.set(false);
+        self.reset_flush_until.set(None);
+        self.active.set(false);
+    }
+
+    fn on_status_running(&self) {
+        self.active.set(true);
+        self.pending_contact_until.set(None);
+    }
+
+    fn on_status_inertia(&self) {
+        self.active.set(true);
+        self.pending_contact_until.set(None);
+    }
+
+    fn on_status_ready(&self) {
+        self.active.set(false);
+        self.pending_contact_until.set(None);
+    }
+
+    fn cancel_all(&self) {
+        self.active.set(false);
+        self.pending_contact_until.set(None);
+        self.resetting_viewport.set(false);
+        self.reset_flush_until.set(None);
+    }
+
+    fn needs_polling_at(&self, now: Instant, viewport_busy: bool) -> bool {
+        if self.active.get() || viewport_busy {
+            return true;
+        }
+        if let Some(until) = self.pending_contact_until.get() {
+            if now < until {
+                return true;
+            }
+            self.pending_contact_until.set(None);
+        }
+        if let Some(until) = self.reset_flush_until.get() {
+            if now < until {
+                return true;
+            }
+            self.reset_flush_until.set(None);
+            self.resetting_viewport.set(false);
+        }
+        false
+    }
+}
+
 pub(crate) struct DirectManipulationHandler {
     manager: IDirectManipulationManager,
     update_manager: IDirectManipulationUpdateManager,
@@ -26,7 +108,7 @@ pub(crate) struct DirectManipulationHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
-    active: Rc<Cell<bool>>,
+    polling: Rc<PollingState>,
 }
 
 impl DirectManipulationHandler {
@@ -66,14 +148,14 @@ impl DirectManipulationHandler {
 
             let scale_factor = Rc::new(Cell::new(scale_factor));
             let pending_events = Rc::new(RefCell::new(Vec::new()));
-            let active = Rc::new(Cell::new(false));
+            let polling = Rc::new(PollingState::default());
 
             let event_handler: IDirectManipulationViewportEventHandler =
                 DirectManipulationEventHandler::new(
                     window,
                     Rc::clone(&scale_factor),
                     Rc::clone(&pending_events),
-                    Rc::clone(&active),
+                    Rc::clone(&polling),
                 )
                 .into();
 
@@ -89,7 +171,7 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 pending_events,
-                active,
+                polling,
             })
         }
     }
@@ -98,21 +180,72 @@ impl DirectManipulationHandler {
         self.scale_factor.set(scale_factor);
     }
 
+    fn viewport_is_busy(&self) -> bool {
+        unsafe {
+            matches!(
+                self.viewport.GetStatus(),
+                Ok(DIRECTMANIPULATION_RUNNING | DIRECTMANIPULATION_INERTIA)
+            )
+        }
+    }
+
     pub fn on_pointer_hit_test(&self, wparam: WPARAM) -> bool {
         unsafe {
             let pointer_id = wparam.loword() as u32;
             let mut pointer_type = POINTER_INPUT_TYPE::default();
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
-                self.viewport.SetContact(pointer_id).log_err();
-                return true;
+                // Flush any pending ZoomToRect reset before binding a new contact so the
+                // deferred READY->RUNNING->READY reset cannot race with or reject SetContact.
+                if self.polling.reset_flush_until.get().is_some()
+                    || self.polling.resetting_viewport.get()
+                {
+                    self.update_manager.Update(None).log_err();
+                    if matches!(self.viewport.GetStatus(), Ok(DIRECTMANIPULATION_READY)) {
+                        self.polling.on_reset_finished();
+                    }
+                }
+                if matches!(
+                    self.viewport.GetStatus(),
+                    Ok(DIRECTMANIPULATION_DISABLED | DIRECTMANIPULATION_SUSPENDED)
+                ) {
+                    self.viewport.Enable().log_err();
+                }
+                let set_ok = self.viewport.SetContact(pointer_id).is_ok() || {
+                    // Recover once if the viewport was left in a transient state.
+                    self.viewport.Stop().log_err();
+                    self.viewport.Enable().log_err();
+                    self.polling.on_reset_finished();
+                    self.viewport.SetContact(pointer_id).log_err().is_some()
+                };
+                if set_ok {
+                    self.polling.on_contact_registered(Instant::now());
+                    return true;
+                }
             }
         }
         false
     }
 
-    pub fn is_active(&self) -> bool {
-        self.active.get()
+    /// Returns true while DirectManipulation needs VSync frames to call [`Self::update`]:
+    /// while a gesture or inertia is running, while a freshly registered touchpad contact is
+    /// awaiting pan recognition, or while a `ZoomToRect` reset is flushing.
+    pub fn needs_polling(&self) -> bool {
+        self.polling
+            .needs_polling_at(Instant::now(), self.viewport_is_busy())
+    }
+
+    /// Stops any active gesture when the window loses activation so VSync returns to idle and
+    /// elastic overscroll receives a clean `TouchPhase::Ended`.
+    pub fn cancel_if_active(&self) {
+        if !self.needs_polling() {
+            return;
+        }
+        unsafe {
+            self.viewport.Stop().log_err();
+            self.update_manager.Update(None).log_err();
+        }
+        self.polling.cancel_all();
     }
 
     pub fn update(&self) {
@@ -153,7 +286,7 @@ struct DirectManipulationEventHandler {
     last_y_offset: Cell<f32>,
     scroll_phase: Cell<TouchPhase>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
-    active: Rc<Cell<bool>>,
+    polling: Rc<PollingState>,
 }
 
 impl DirectManipulationEventHandler {
@@ -161,7 +294,7 @@ impl DirectManipulationEventHandler {
         window: HWND,
         scale_factor: Rc<Cell<f32>>,
         pending_events: Rc<RefCell<Vec<PlatformInput>>>,
-        active: Rc<Cell<bool>>,
+        polling: Rc<PollingState>,
     ) -> Self {
         Self {
             window,
@@ -172,7 +305,7 @@ impl DirectManipulationEventHandler {
             last_y_offset: Cell::new(0.0),
             scroll_phase: Cell::new(TouchPhase::Started),
             pending_events,
-            active,
+            polling,
         }
     }
 
@@ -228,9 +361,25 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
             return Ok(());
         }
 
-        self.active.set(
-            current == DIRECTMANIPULATION_RUNNING || current == DIRECTMANIPULATION_INERTIA,
-        );
+        // Handle our own ZoomToRect identity-reset cycle cleanly without disturbing any newly
+        // registered touchpad contact or emitting synthetic gesture events.
+        if self.polling.resetting_viewport.get() {
+            if current == DIRECTMANIPULATION_READY {
+                self.polling.on_reset_finished();
+                self.last_scale.set(1.0);
+                self.last_x_offset.set(0.0);
+                self.last_y_offset.set(0.0);
+            }
+            return Ok(());
+        }
+
+        if current == DIRECTMANIPULATION_RUNNING {
+            self.polling.on_status_running();
+        } else if current == DIRECTMANIPULATION_INERTIA {
+            self.polling.on_status_inertia();
+        } else {
+            self.polling.on_status_ready();
+        }
 
         // A new gesture interrupted inertia, so end the old sequence.
         if current == DIRECTMANIPULATION_RUNNING && previous == DIRECTMANIPULATION_INERTIA {
@@ -260,14 +409,16 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
             self.end_gesture();
 
             // Reset the content transform so the viewport is ready for the next gesture.
-            // ZoomToRect triggers a second RUNNING -> READY cycle, so prevent an infinite loop here.
+            // Mark the reset cycle so MANUALUPDATE flushes it on the next frame and
+            // OnContentUpdated ignores the synthetic snap-back transform.
             if self.last_scale.get() != 1.0
                 || self.last_x_offset.get() != 0.0
                 || self.last_y_offset.get() != 0.0
             {
                 if let Some(viewport) = viewport.as_ref() {
+                    self.polling.on_reset_started(Instant::now());
                     unsafe {
-                        viewport
+                        if viewport
                             .ZoomToRect(
                                 0.0,
                                 0.0,
@@ -275,7 +426,11 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
                                 DEFAULT_VIEWPORT_SIZE as f32,
                                 false,
                             )
-                            .log_err();
+                            .log_err()
+                            .is_none()
+                        {
+                            self.polling.on_reset_finished();
+                        }
                     }
                 }
             }
@@ -314,6 +469,14 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
         let y_offset = xform[5] / scale_factor;
 
         if scale == 0.0 {
+            return Ok(());
+        }
+
+        // Ignore synthetic snap-back transforms produced while ZoomToRect resets the viewport.
+        if self.polling.resetting_viewport.get() {
+            self.last_scale.set(scale);
+            self.last_x_offset.set(x_offset);
+            self.last_y_offset.set(y_offset);
             return Ok(());
         }
 
@@ -394,4 +557,58 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
 fn float_equals(f1: f32, f2: f32) -> bool {
     const EPSILON_SCALE: f32 = 0.00001;
     (f1 - f2).abs() < EPSILON_SCALE * f1.abs().max(f2.abs()).max(EPSILON_SCALE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CONTACT_POLL_WINDOW, PollingState};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn contact_registration_keeps_polling_until_running_or_timeout() {
+        let state = PollingState::default();
+        let t0 = Instant::now();
+        assert!(!state.needs_polling_at(t0, false));
+
+        // DM_POINTERHITTEST registers contact while viewport is still READY.
+        state.on_contact_registered(t0);
+        assert!(state.needs_polling_at(t0 + Duration::from_millis(16), false));
+        assert!(state.needs_polling_at(t0 + Duration::from_millis(200), false));
+
+        // Once pan starts and finishes, polling stops immediately (no wasted idle frames).
+        state.on_status_running();
+        assert!(state.needs_polling_at(t0 + Duration::from_millis(250), false));
+        state.on_status_ready();
+        assert!(!state.needs_polling_at(t0 + Duration::from_millis(260), false));
+
+        // If the user rests fingers without moving, polling expires cleanly after the grace window.
+        state.on_contact_registered(t0);
+        assert!(!state.needs_polling_at(t0 + CONTACT_POLL_WINDOW + Duration::from_millis(1), false));
+    }
+
+    #[test]
+    fn zoom_to_rect_reset_keeps_polling_and_preserves_new_contact() {
+        let state = PollingState::default();
+        let t0 = Instant::now();
+
+        state.on_status_running();
+        state.on_status_ready();
+        state.on_reset_started(t0);
+        assert!(state.resetting_viewport.get());
+        assert!(state.needs_polling_at(t0 + Duration::from_millis(16), false));
+
+        // A new contact arrives while ZoomToRect is flushing; finishing the reset must not
+        // clear the new contact's polling window.
+        state.on_contact_registered(t0 + Duration::from_millis(10));
+        state.on_reset_finished();
+        assert!(!state.resetting_viewport.get());
+        assert!(state.needs_polling_at(t0 + Duration::from_millis(30), false));
+    }
+
+    #[test]
+    fn viewport_busy_overrides_cached_active_flag() {
+        let state = PollingState::default();
+        let t0 = Instant::now();
+        assert!(state.needs_polling_at(t0, true));
+    }
 }

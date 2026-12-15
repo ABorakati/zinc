@@ -155,6 +155,8 @@ impl WindowsWindowInner {
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
+            WM_CAPTURECHANGED => self.handle_capture_changed_msg(handle, lparam),
+            WM_CANCELMODE => self.handle_cancel_mode_msg(),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_CURSOR_STYLE_CHANGED
@@ -484,6 +486,7 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         unsafe { SetCapture(handle) };
+        self.state.captured_button.set(Some(button));
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -513,6 +516,7 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
+        self.state.captured_button.set(None);
         unsafe { ReleaseCapture().log_err() };
 
         let Some(mut func) = self.state.callbacks.input.take() else {
@@ -813,6 +817,16 @@ impl WindowsWindowInner {
 
         if !activated {
             this.state.cursor_visible.store(true, Ordering::Relaxed);
+            this.state.direct_manipulation.cancel_if_active();
+            let dm_events = this.state.direct_manipulation.drain_events();
+            if !dm_events.is_empty()
+                && let Some(mut func) = this.state.callbacks.input.take()
+            {
+                for event in dm_events {
+                    func(event);
+                }
+                this.state.callbacks.input.set(Some(func));
+            }
         }
 
         // When the window is activated (gains focus), reset the modifier tracking state.
@@ -1354,6 +1368,37 @@ impl WindowsWindowInner {
         Some(0)
     }
 
+    fn handle_capture_changed_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        if HWND(lparam.0 as *mut std::ffi::c_void) != handle {
+            self.cancel_captured_mouse_button();
+        }
+        None
+    }
+
+    fn handle_cancel_mode_msg(&self) -> Option<isize> {
+        self.cancel_captured_mouse_button();
+        None
+    }
+
+    fn cancel_captured_mouse_button(&self) {
+        let Some(button) = self.state.captured_button.take() else {
+            return;
+        };
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return;
+        };
+        // Dispatch off-window with click_count 0 so active drags, scrollbar captures, and
+        // pressed states unwind cleanly without firing an unintended click under the cursor.
+        let input = PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: point(px(-1.0), px(-1.0)),
+            modifiers: current_modifiers(),
+            click_count: 0,
+        });
+        func(input);
+        self.state.callbacks.input.set(Some(func));
+    }
+
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
         if self.state.direct_manipulation.on_pointer_hit_test(wparam) {
             self.state.request_vsync_frame();
@@ -1377,9 +1422,10 @@ impl WindowsWindowInner {
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
+        let draw_started = std::time::Instant::now();
 
         self.state.direct_manipulation.update();
-        if self.state.direct_manipulation.is_active() {
+        if self.state.direct_manipulation.needs_polling() {
             self.state.request_vsync_frame();
         }
 
@@ -1392,6 +1438,7 @@ impl WindowsWindowInner {
                 self.state.callbacks.input.set(Some(func));
             }
         }
+        let dm_ms = draw_started.elapsed().as_secs_f64() * 1000.0;
 
         let force_render = force_render || self.state.force_render_pending.take();
         if force_render {
@@ -1403,16 +1450,24 @@ impl WindowsWindowInner {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        let req_started = std::time::Instant::now();
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,
             signal_at,
             signal_source,
         });
+        let req_ms = req_started.elapsed().as_secs_f64() * 1000.0;
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+        let total_ms = draw_started.elapsed().as_secs_f64() * 1000.0;
+        if total_ms >= 50.0 {
+            log::warn!(
+                "[zinc::frame] draw_window total_ms={total_ms:.1} dm_ms={dm_ms:.1} req_ms={req_ms:.1} force={force_render}"
+            );
+        }
 
         Some(0)
     }
