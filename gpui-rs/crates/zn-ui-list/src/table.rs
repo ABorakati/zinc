@@ -1868,7 +1868,6 @@ fn render_table_group_row(
         .border_b_1()
         .border_color(theme.section_header_border())
         .bg(theme.section_header_bg())
-        .hover(move |s| s.bg(hover_bg))
         .px(px(12.))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
