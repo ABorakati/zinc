@@ -10267,9 +10267,17 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db_file = dir.join("library.sqlite").to_string_lossy().into_owned();
-        let st = AppState::open(Some(db_file.clone()), false).expect("file-backed state");
-        assert_eq!(st.db_path_for_readonly().as_deref(), Some(db_file.as_str()));
-        drop(st);
+        let sync_st = AppState::open(Some(db_file.clone()), false).expect("sync file-backed state");
+        assert_eq!(sync_st.db_path_for_readonly(), None);
+        drop(sync_st);
+
+        let fast_st =
+            AppState::open_fast(Some(db_file.clone()), false).expect("fast file-backed state");
+        assert_eq!(
+            fast_st.db_path_for_readonly().as_deref(),
+            Some(db_file.as_str())
+        );
+        drop(fast_st);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
