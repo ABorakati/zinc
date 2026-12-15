@@ -11,6 +11,9 @@
 //!
 //! On macOS and Linux, all platform hooks compile to warning-free no-op stubs.
 
+/// Windows AppUserModelID stamped on Start Menu shortcuts by Velopack (`vpk pack --packId Zinc`).
+pub const VELOPACK_AUMID: &str = "velopack.Zinc";
+
 /// Convert `0xRRGGBB` into Win32 `COLORREF` (`0x00BBGGRR`).
 #[inline]
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -82,6 +85,9 @@ mod imp {
 
     const IMAGE_ICON: u32 = 1;
     const LR_LOADFROMFILE: u32 = 0x0010;
+    const LR_SHARED: u32 = 0x8000;
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    const SHCNF_IDLIST: u32 = 0x0000;
     const GCLP_HICON: i32 = -14;
     const GCLP_HICONSM: i32 = -34;
     const WM_SETICON: u32 = 0x0080;
@@ -168,6 +174,7 @@ mod imp {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> u32;
+        fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
         fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
         fn GlobalLock(mem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(mem: *mut c_void) -> i32;
@@ -238,6 +245,8 @@ mod imp {
             formats: *const FormatEtc,
             out: *mut *mut c_void,
         ) -> Hresult;
+        fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> Hresult;
+        fn SHChangeNotify(event_id: i32, flags: u32, item1: *const c_void, item2: *const c_void);
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -288,6 +297,30 @@ mod imp {
             (&mut search as *mut TitleSearch<'_>) as isize,
         );
         search.found
+    }
+
+    unsafe extern "system" fn enum_collect_zinc_hwnds(hwnd: *mut c_void, lparam: isize) -> i32 {
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == "Zinc" || title.starts_with("Zinc ") || title.starts_with("Zinc —") {
+                let list = &mut *(lparam as *mut Vec<*mut c_void>);
+                list.push(hwnd);
+            }
+        }
+        1
+    }
+
+    unsafe fn find_all_zinc_hwnds() -> Vec<*mut c_void> {
+        let mut list: Vec<*mut c_void> = Vec::new();
+        let tid = GetCurrentThreadId();
+        EnumThreadWindows(
+            tid,
+            enum_collect_zinc_hwnds,
+            (&mut list as *mut Vec<*mut c_void>) as isize,
+        );
+        list
     }
 
     /// Locate the Zinc top-level HWND on the calling GUI thread via `EnumThreadWindows`.
@@ -380,7 +413,7 @@ mod imp {
     static CACHED_ICONS: OnceLock<Mutex<Vec<CachedIconPair>>> = OnceLock::new();
 
     unsafe fn cached_or_load_icons(
-        wide_path: &[u16],
+        wide_path: Option<&[u16]>,
         sm_cx: i32,
         big_cx: i32,
     ) -> Option<(isize, isize)> {
@@ -394,28 +427,70 @@ mod imp {
             }
         }
 
-        let small = LoadImageW(
-            null_mut(),
-            wide_path.as_ptr(),
-            IMAGE_ICON,
-            sm_cx,
-            sm_cx,
-            LR_LOADFROMFILE,
-        );
-        let big = LoadImageW(
-            null_mut(),
-            wide_path.as_ptr(),
-            IMAGE_ICON,
-            big_cx,
-            big_cx,
-            LR_LOADFROMFILE,
-        );
-        if small.is_null() || big.is_null() {
-            if !small.is_null() {
-                DestroyIcon(small);
+        let (mut small, mut big, mut owned) = (null_mut(), null_mut(), false);
+        if let Some(path) = wide_path {
+            small = LoadImageW(
+                null_mut(),
+                path.as_ptr(),
+                IMAGE_ICON,
+                sm_cx,
+                sm_cx,
+                LR_LOADFROMFILE,
+            );
+            big = LoadImageW(
+                null_mut(),
+                path.as_ptr(),
+                IMAGE_ICON,
+                big_cx,
+                big_cx,
+                LR_LOADFROMFILE,
+            );
+            if !small.is_null() && !big.is_null() {
+                owned = true;
+            } else {
+                if !small.is_null() {
+                    DestroyIcon(small);
+                }
+                if !big.is_null() {
+                    DestroyIcon(big);
+                }
+                small = null_mut();
+                big = null_mut();
             }
-            if !big.is_null() {
-                DestroyIcon(big);
+        }
+
+        // Fall back to the embedded PE RT_GROUP_ICON resource (#1) if vendor/icon.ico is absent
+        // or failed to load, so packaged and standalone executables never lose their icon.
+        if small.is_null() || big.is_null() {
+            let module = GetModuleHandleW(std::ptr::null());
+            if !module.is_null() {
+                small = LoadImageW(
+                    module,
+                    1usize as *const u16,
+                    IMAGE_ICON,
+                    sm_cx,
+                    sm_cx,
+                    LR_SHARED,
+                );
+                big = LoadImageW(
+                    module,
+                    1usize as *const u16,
+                    IMAGE_ICON,
+                    big_cx,
+                    big_cx,
+                    LR_SHARED,
+                );
+            }
+        }
+
+        if small.is_null() || big.is_null() {
+            if owned {
+                if !small.is_null() {
+                    DestroyIcon(small);
+                }
+                if !big.is_null() {
+                    DestroyIcon(big);
+                }
             }
             return None;
         }
@@ -427,8 +502,10 @@ mod imp {
                 .find(|entry| entry.sm_cx == sm_cx && entry.big_cx == big_cx)
             {
                 let res = (existing.small, existing.big);
-                DestroyIcon(small);
-                DestroyIcon(big);
+                if owned {
+                    DestroyIcon(small);
+                    DestroyIcon(big);
+                }
                 return Some(res);
             }
             guard.push(CachedIconPair {
@@ -441,42 +518,65 @@ mod imp {
         Some(pair)
     }
 
-    pub fn apply_window_icon() {
-        let Some(path) = find_icon_path() else {
+    pub fn set_process_app_user_model_id(aumid: &str) {
+        if aumid.is_empty() {
             return;
-        };
-        let path_str = path.to_string_lossy();
-        let wide_path = wide(&path_str);
+        }
+        let wide_id = wide(aumid);
+        // SAFETY: `wide_id` is NUL-terminated UTF-16 and outlives the Win32 call.
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(wide_id.as_ptr());
+        }
+    }
 
-        // SAFETY: Called on the GUI thread; `wide_path` is NUL-terminated UTF-16, `hwnd` is
-        // checked non-null before Win32 icon messages, and loaded `HICON` handles are cached for
+    pub fn notify_shell_icon_change() {
+        // SAFETY: `SHChangeNotify` with `SHCNE_ASSOCCHANGED` + `SHCNF_IDLIST` and null pointers
+        // is the documented way to ask Windows Explorer to refresh cached shortcut/executable icons.
+        unsafe {
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED,
+                SHCNF_IDLIST,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+    }
+
+    pub fn apply_window_icon() {
+        let wide_path = find_icon_path().map(|p| wide(&p.to_string_lossy()));
+
+        // SAFETY: Called on the GUI thread; `wide_path` is NUL-terminated UTF-16 when present,
+        // every `hwnd` comes from `EnumThreadWindows`, and loaded `HICON` handles are cached for
         // the process lifetime so repeated calls never leak or destroy shared handles.
         unsafe {
-            let hwnd = find_zinc_hwnd();
-            if hwnd.is_null() {
+            let hwnds = find_all_zinc_hwnds();
+            if hwnds.is_empty() {
                 return;
             }
-            let dpi = match GetDpiForWindow(hwnd) {
-                0 => 96,
-                d => d,
-            };
-            let sm_cx = match GetSystemMetricsForDpi(SM_CXSMICON, dpi) {
-                n if n > 0 => n,
-                _ => 16,
-            };
-            let big_cx = match GetSystemMetricsForDpi(SM_CXICON, dpi) {
-                n if n > 0 => n,
-                _ => 32,
-            };
+            for hwnd in hwnds {
+                let dpi = match GetDpiForWindow(hwnd) {
+                    0 => 96,
+                    d => d,
+                };
+                let sm_cx = match GetSystemMetricsForDpi(SM_CXSMICON, dpi) {
+                    n if n > 0 => n,
+                    _ => 16,
+                };
+                let big_cx = match GetSystemMetricsForDpi(SM_CXICON, dpi) {
+                    n if n > 0 => n,
+                    _ => 32,
+                };
 
-            let Some((small, big)) = cached_or_load_icons(&wide_path, sm_cx, big_cx) else {
-                return;
-            };
+                let Some((small, big)) = cached_or_load_icons(wide_path.as_deref(), sm_cx, big_cx)
+                else {
+                    continue;
+                };
 
-            SetClassLongPtrW(hwnd, GCLP_HICON, big);
-            SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small);
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG, big);
+                SetClassLongPtrW(hwnd, GCLP_HICON, big);
+                SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small);
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, big);
+            }
         }
     }
 
@@ -963,6 +1063,10 @@ mod imp {
 
     pub fn apply_window_icon() {}
 
+    pub fn set_process_app_user_model_id(_aumid: &str) {}
+
+    pub fn notify_shell_icon_change() {}
+
     pub fn begin_ole_quick_copy_drag(
         _plain_text: &str,
         _html_fragment: &str,
@@ -982,9 +1086,22 @@ pub fn apply_dwm_frame_theme(dark: bool, caption_rgb: u32, text_rgb: u32, border
     imp::apply_dwm_frame_theme(dark, caption_rgb, text_rgb, border_rgb);
 }
 
-/// Apply the DPI-appropriate Zinc window icon (`icon.ico`) to the titlebar, taskbar, and Alt-Tab.
+/// Apply the DPI-appropriate Zinc window icon (`icon.ico` or embedded PE resource #1) to all
+/// Zinc windows on the calling GUI thread (titlebar, taskbar, Alt-Tab).
 pub fn apply_window_icon() {
     imp::apply_window_icon();
+}
+
+/// Bind the current Windows process to an explicit AppUserModelID before creating windows so
+/// Windows 11 taskbar grouping and Start Menu shortcuts (`velopack.Zinc`) resolve Zinc's icon.
+pub fn set_process_app_user_model_id(aumid: &str) {
+    imp::set_process_app_user_model_id(aumid);
+}
+
+/// Notify Windows Explorer (`SHChangeNotify(SHCNE_ASSOCCHANGED)`) to refresh cached executable
+/// and Start Menu shortcut icons after an install or update.
+pub fn notify_shell_icon_change() {
+    imp::notify_shell_icon_change();
 }
 
 /// Run a native Windows OLE Quick Copy drag-out offering `CF_UNICODETEXT` and `CF_HTML`.

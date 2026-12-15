@@ -207,6 +207,10 @@ if [ "$OS_NAME" = "Darwin" ]; then
   done
   iconutil -c icns "$ICONSET_DIR" -o "$ICON_ICNS"
   rm -rf "$ICONSET_DIR"
+  if [ ! -s "$ICON_ICNS" ] || [ "$(head -c 4 "$ICON_ICNS")" != "icns" ]; then
+    echo "Error: generated macOS icon at $ICON_ICNS is missing or invalid (expected 'icns' magic)" >&2
+    exit 1
+  fi
 
   INFO_PLIST="$META_DIR/Info.plist"
   cat > "$INFO_PLIST" <<EOF
@@ -324,6 +328,58 @@ EOF
     exit 1
   fi
 
+  # Verify the packaged macOS .app bundle declares CFBundleIconFile and ships a valid matching .icns
+  # inside Contents/Resources/ (so macOS Dock/Finder never falls back to a generic icon).
+  verify_macos_app_icon() {
+    local app_bundle="$1"
+    local plist="$app_bundle/Contents/Info.plist"
+    if [ ! -f "$plist" ]; then
+      echo "Error: macOS bundle missing Info.plist: $app_bundle" >&2
+      exit 1
+    fi
+    local icon_file
+    icon_file="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$plist" 2>/dev/null || true)"
+    if [ -z "$icon_file" ]; then
+      echo "Error: CFBundleIconFile missing in $plist" >&2
+      exit 1
+    fi
+    local res_dir="$app_bundle/Contents/Resources"
+    local resolved=""
+    if [ -f "$res_dir/$icon_file" ]; then
+      resolved="$res_dir/$icon_file"
+    elif [ -f "$res_dir/${icon_file}.icns" ]; then
+      resolved="$res_dir/${icon_file}.icns"
+    fi
+    if [ -z "$resolved" ] || [ ! -s "$resolved" ] || [ "$(head -c 4 "$resolved")" != "icns" ]; then
+      echo "Error: macOS bundle icon '$icon_file' missing or invalid in $res_dir (found: $(ls -1 "$res_dir" 2>/dev/null | tr '\n' ' '))" >&2
+      exit 1
+    fi
+    echo "[package-velopack] Verified macOS .app icon: $resolved (CFBundleIconFile=$icon_file)"
+  }
+
+  VERIFIED_MACOS_APP=0
+  for app_bundle in "$OUT_DIR"/*.app; do
+    verify_macos_app_icon "$app_bundle"
+    VERIFIED_MACOS_APP=1
+  done
+  if [ "$VERIFIED_MACOS_APP" -eq 0 ] && command -v ditto >/dev/null 2>&1; then
+    for zip_artifact in "$OUT_DIR"/*.zip; do
+      VERIFY_TMP="$GPUI_RS_ROOT/dist/velopack-icon-verify-tmp"
+      rm -rf "$VERIFY_TMP"
+      mkdir -p "$VERIFY_TMP"
+      ditto -x -k "$zip_artifact" "$VERIFY_TMP"
+      for app_bundle in "$VERIFY_TMP"/*.app; do
+        verify_macos_app_icon "$app_bundle"
+        VERIFIED_MACOS_APP=1
+      done
+      rm -rf "$VERIFY_TMP"
+    done
+  fi
+  if [ "$VERIFIED_MACOS_APP" -eq 0 ]; then
+    echo "Error: could not locate packaged macOS .app bundle to verify icon" >&2
+    exit 1
+  fi
+
   for artifact in "$OUT_DIR"/*.pkg "$OUT_DIR"/*.zip; do
     write_metadata "$artifact"
   done
@@ -379,6 +435,24 @@ EOF
   cp "$ICON_PNG" "$APPDIR/org.zinc.app.png"
   cp "$ICON_PNG" "$APPDIR/.DirIcon"
   cp "$ICON_PNG" "$APPDIR/usr/share/icons/hicolor/256x256/apps/org.zinc.app.png"
+
+  # Verify Linux AppDir desktop entry + icon files before handing to vpk
+  for desk_file in "$APPDIR/org.zinc.app.desktop" "$APPDIR/usr/share/applications/org.zinc.app.desktop"; do
+    if ! grep -qx 'StartupWMClass=org.zinc.app' "$desk_file" || ! grep -qx 'Icon=org.zinc.app' "$desk_file"; then
+      echo "Error: Linux desktop file $desk_file missing StartupWMClass=org.zinc.app or Icon=org.zinc.app" >&2
+      exit 1
+    fi
+  done
+  for png_file in \
+    "$APPDIR/org.zinc.app.png" \
+    "$APPDIR/.DirIcon" \
+    "$APPDIR/usr/share/icons/hicolor/256x256/apps/org.zinc.app.png"; do
+    if [ ! -s "$png_file" ] || [ "$(od -An -tx1 -N4 "$png_file" | tr -d ' \n')" != "89504e47" ]; then
+      echo "Error: Linux AppDir icon missing or invalid PNG: $png_file" >&2
+      exit 1
+    fi
+  done
+  echo "[package-velopack] Verified Linux AppDir desktop entry and PNG icons"
 
   cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh

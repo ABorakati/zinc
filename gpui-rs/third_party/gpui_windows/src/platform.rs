@@ -99,6 +99,7 @@ pub struct WindowsPlatform {
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
     icon: HICON,
+    icon_small: HICON,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -300,10 +301,13 @@ impl WindowsPlatform {
         } else {
             None
         };
-        let icon = if !headless {
-            load_icon().unwrap_or_default()
+        let (icon, icon_small) = if !headless {
+            (
+                load_icon().unwrap_or_default(),
+                load_small_icon().unwrap_or_default(),
+            )
         } else {
-            HICON::default()
+            (HICON::default(), HICON::default())
         };
 
         Ok(Self {
@@ -314,6 +318,7 @@ impl WindowsPlatform {
             vsync_stop: RefCell::new(None),
             headless,
             icon,
+            icon_small,
             background_executor,
             foreground_executor,
             text_system,
@@ -346,6 +351,7 @@ impl WindowsPlatform {
     fn generate_creation_info(&self) -> WindowCreationInfo {
         WindowCreationInfo {
             icon: self.icon,
+            icon_small: self.icon_small,
             executor: self.foreground_executor.clone(),
             current_cursor: self.inner.state.current_cursor.get(),
             cursor_visible: self.inner.state.cursor_visible.clone(),
@@ -1569,6 +1575,7 @@ impl Drop for WindowsPlatform {
 
 pub(crate) struct WindowCreationInfo {
     pub(crate) icon: HICON,
+    pub(crate) icon_small: HICON,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) current_cursor: Option<HCURSOR>,
     pub(crate) cursor_visible: Arc<AtomicBool>,
@@ -1791,6 +1798,24 @@ fn load_icon() -> Result<HICON> {
             LR_DEFAULTSIZE | LR_SHARED,
         )
         .context("unable to load icon file")?
+    };
+    Ok(HICON(handle.0))
+}
+
+fn load_small_icon() -> Result<HICON> {
+    let module = unsafe { GetModuleHandleW(None).context("unable to get module handle")? };
+    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+    let handle = unsafe {
+        LoadImageW(
+            Some(module.into()),
+            windows::core::PCWSTR(1 as _),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_SHARED,
+        )
+        .context("unable to load small icon resource")?
     };
     Ok(HICON(handle.0))
 }

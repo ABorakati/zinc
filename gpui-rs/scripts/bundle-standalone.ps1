@@ -223,7 +223,7 @@ if ($IconIcoSrc) {
     Copy-Item -LiteralPath $IconIcoSrc -Destination (Join-Path $VendorDir "icon.ico") -Force
     Write-Host "[bundle-standalone] Staged vendor/icon.ico from $IconIcoSrc"
 } else {
-    Write-Warning "[bundle-standalone] icon.ico not found in gpui-rs/assets"
+    throw "Required Windows application icon not found in gpui-rs/assets/icon.ico"
 }
 
 # 10. Audit: confirm zero bun, node, or node_modules exist in dist/zinc

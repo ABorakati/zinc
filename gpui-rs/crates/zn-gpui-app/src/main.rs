@@ -981,6 +981,7 @@ fn reopen_main_window(cx: &mut App) {
             window.activate_window();
         });
         cx.activate(true);
+        win_native::apply_window_icon();
         sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
     });
 }
@@ -1267,6 +1268,7 @@ mod velopack_hooks {
         migrate_legacy_nsis_install(exe_dir);
         register_zinc_url_protocol(&exe);
         run_installer_helper(exe_dir, "PostInstall");
+        zn_gpui_app::win_native::notify_shell_icon_change();
     }
 
     pub(super) fn velopack_windows_after_update() {
@@ -1278,6 +1280,7 @@ mod velopack_hooks {
         };
         register_zinc_url_protocol(&exe);
         run_installer_helper(exe_dir, "PostInstall");
+        zn_gpui_app::win_native::notify_shell_icon_change();
     }
 
     pub(super) fn velopack_windows_before_uninstall() {
@@ -1746,11 +1749,18 @@ fn main() {
 
     if !is_automation {
         zn_gpui_app::linux_desktop::ensure_desktop_integration();
+        // Bind the Windows process AppUserModelID before GPUI creates any HWND so Windows 11's
+        // taskbar matches Zinc's Start Menu shortcut (`velopack.Zinc`) and icon on first show.
+        win_native::set_process_app_user_model_id(win_native::VELOPACK_AUMID);
     }
 
     with_dock_reopen(gpui_platform::application().with_assets(ZincAssets::discover()))
         .run(move |cx: &mut App| {
             telemetry::trace_mark("gpui_ready", "");
+            #[cfg(target_os = "windows")]
+            if !is_automation {
+                cx.set_app_identity(win_native::VELOPACK_AUMID, "Zinc");
+            }
             // Text-box keys now; the app's own shortcuts (with the person's changes) are bound
             // by `ZincApp::new` once the saved preferences are loaded, and again on every change.
             bind_text_input_keys(cx);

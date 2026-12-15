@@ -466,6 +466,7 @@ impl WindowsWindow {
 
         let WindowCreationInfo {
             icon,
+            icon_small,
             executor,
             current_cursor,
             cursor_visible,
@@ -479,7 +480,7 @@ impl WindowsWindow {
             vsync_wake,
             draw_coordinator,
         } = creation_info;
-        register_window_class(icon);
+        register_window_class(icon, icon_small);
         let parent_hwnd = if params.kind == WindowKind::Dialog {
             let parent_window = unsafe { GetActiveWindow() };
             if parent_window.is_invalid() {
@@ -588,6 +589,29 @@ impl WindowsWindow {
         let this = context.inner.take().transpose()?;
         let hwnd = creation_result?;
         let this = this.unwrap();
+
+        // Populate per-window icons before the window is first shown so Explorer/Taskbar
+        // observes valid big + small icons on `HSHELL_WINDOWCREATED`.
+        if !icon.is_invalid() {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                );
+            }
+        }
+        if !icon_small.is_invalid() {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(icon_small.0 as isize)),
+                );
+            }
+        }
 
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
@@ -1457,19 +1481,21 @@ enum WindowOpenState {
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("Zed::Window");
 
-fn register_window_class(icon_handle: HICON) {
+fn register_window_class(icon_handle: HICON, small_icon_handle: HICON) {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let wc = WNDCLASSW {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_procedure),
             hIcon: icon_handle,
+            hIconSm: small_icon_handle,
             lpszClassName: PCWSTR(WINDOW_CLASS_NAME.as_ptr()),
             style: CS_HREDRAW | CS_VREDRAW,
             hInstance: get_module_handle().into(),
             hbrBackground: unsafe { CreateSolidBrush(COLORREF(0x00000000)) },
             ..Default::default()
         };
-        unsafe { RegisterClassW(&wc) };
+        unsafe { RegisterClassExW(&wc) };
     });
 }
 

@@ -280,7 +280,8 @@ if [ -n "$ICON_ICO_SRC" ]; then
   cp "$ICON_ICO_SRC" "$VENDOR_DIR/icon.ico"
   echo "[bundle-standalone] Staged vendor/icon.ico from $ICON_ICO_SRC"
 else
-  echo "[bundle-standalone] Warning: icon.ico not found in gpui-rs/assets" >&2
+  echo "Error: required icon.ico not found in gpui-rs/assets" >&2
+  exit 1
 fi
 
 ICON_PNG_SRC=""
@@ -295,7 +296,8 @@ if [ -n "$ICON_PNG_SRC" ]; then
   cp "$ICON_PNG_SRC" "$VENDOR_DIR/icon.png"
   echo "[bundle-standalone] Staged vendor/icon.png from $ICON_PNG_SRC"
 else
-  echo "[bundle-standalone] Warning: icon.png not found in gpui-rs/assets" >&2
+  echo "Error: required icon.png not found in gpui-rs/assets" >&2
+  exit 1
 fi
 
 # 10. Audit: confirm zero bun, node, or node_modules exist in dist/zinc

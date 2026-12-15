@@ -566,6 +566,7 @@ pub fn open_integration_dialog_window_with_view(
         });
     });
     crate::win_native::force_show_and_lift_title("Zinc — ", false);
+    crate::win_native::apply_window_icon();
     if pinned {
         crate::win_native::set_window_topmost_by_title("Zinc — ", true);
     }
@@ -593,6 +594,7 @@ pub fn open_edge_cite_handle_window(
             display_id,
             titlebar,
             app_id: Some("org.zinc.app".to_owned()),
+            icon: crate::zinc_window_icon(),
             window_decorations: Some(gpui::WindowDecorations::Client),
             window_background: gpui::WindowBackgroundAppearance::Transparent,
             kind: window_kind,
@@ -670,6 +672,7 @@ pub fn open_edge_cite_sidebar_window(
             display_id,
             titlebar,
             app_id: Some("org.zinc.app".to_owned()),
+            icon: crate::zinc_window_icon(),
             window_min_size: Some(gpui::size(px(EDGE_CITE_SIDEBAR_MIN_W), px(360.))),
             window_decorations: Some(gpui::WindowDecorations::Client),
             window_background: gpui::WindowBackgroundAppearance::Transparent,

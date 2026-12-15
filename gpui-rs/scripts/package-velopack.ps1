@@ -172,6 +172,88 @@ if (-not (Test-Path -LiteralPath $IconPath -PathType Leaf)) {
     throw "Expected Windows application icon not found at: $IconPath"
 }
 
+function Assert-WindowsIcoFormat([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 22) { throw "Invalid ICO file (too small): $Path" }
+    $reserved = [BitConverter]::ToUInt16($bytes, 0)
+    $icoType = [BitConverter]::ToUInt16($bytes, 2)
+    $count = [BitConverter]::ToUInt16($bytes, 4)
+    if ($reserved -ne 0 -or $icoType -ne 1 -or $count -lt 4) {
+        throw "Invalid ICO header in $Path (reserved=$reserved type=$icoType count=$count)"
+    }
+    $seenSizes = @{}
+    for ($i = 0; $i -lt $count; $i++) {
+        $off = 6 + ($i * 16)
+        $w = if ($bytes[$off] -eq 0) { 256 } else { [int]$bytes[$off] }
+        $h = if ($bytes[$off + 1] -eq 0) { 256 } else { [int]$bytes[$off + 1] }
+        $imgOff = [BitConverter]::ToInt32($bytes, $off + 12)
+        if ($w -ne $h) { throw "Non-square ICO entry ${w}x${h} in $Path" }
+        $seenSizes[$w] = $true
+        $isPng = ($bytes[$imgOff] -eq 0x89 -and $bytes[$imgOff + 1] -eq 0x50 -and $bytes[$imgOff + 2] -eq 0x4E -and $bytes[$imgOff + 3] -eq 0x47)
+        $isDib = ($bytes[$imgOff] -eq 0x28 -and $bytes[$imgOff + 1] -eq 0x00 -and $bytes[$imgOff + 2] -eq 0x00 -and $bytes[$imgOff + 3] -eq 0x00)
+        if ($w -lt 256 -and -not $isDib) {
+            throw "ICO entry ${w}x${h} in $Path must be uncompressed 32-bit BMP-DIB (0x28), not PNG"
+        }
+        if ($w -eq 256 -and -not ($isPng -or $isDib)) {
+            throw "ICO entry 256x256 in $Path has unrecognized image header"
+        }
+    }
+    foreach ($req in @(16, 24, 32, 48, 64, 256)) {
+        if (-not $seenSizes.ContainsKey($req)) {
+            throw "ICO $Path is missing required ${req}x${req} entry"
+        }
+    }
+}
+
+function Assert-PeHasEmbeddedIcon([string]$ExePath) {
+    if (-not ('ZincIconVerify' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ZincIconVerify {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr LoadLibraryExW(string lpFileName, IntPtr hFile, uint dwFlags);
+    [DllImport("kernel32.dll")]
+    public static extern bool FreeLibrary(IntPtr hModule);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr LoadImageW(IntPtr hinst, IntPtr name, uint type, int cx, int cy, uint fuLoad);
+    [DllImport("user32.dll")]
+    public static extern bool DestroyIcon(IntPtr hIcon);
+}
+'@
+    }
+    $mod = [ZincIconVerify]::LoadLibraryExW($ExePath, [IntPtr]::Zero, 2)
+    if ($mod -eq [IntPtr]::Zero) {
+        throw "Failed to open PE binary as datafile for icon check: $ExePath"
+    }
+    try {
+        $groupRes = [ZincIconVerify]::FindResourceW($mod, [IntPtr]1, [IntPtr]14)
+        if ($groupRes -eq [IntPtr]::Zero) {
+            throw "PE binary is missing embedded RT_GROUP_ICON #1: $ExePath"
+        }
+        foreach ($sz in @(16, 32, 48)) {
+            $hIcon = [ZincIconVerify]::LoadImageW($mod, [IntPtr]1, 1, $sz, $sz, 0)
+            if ($hIcon -eq [IntPtr]::Zero) {
+                throw "LoadImageW failed for RT_GROUP_ICON #1 at ${sz}x${sz} in $ExePath"
+            }
+            [ZincIconVerify]::DestroyIcon($hIcon) | Out-Null
+        }
+    } finally {
+        [ZincIconVerify]::FreeLibrary($mod) | Out-Null
+    }
+}
+
+Assert-WindowsIcoFormat $IconPath
+$StagedVendorIcon = Join-Path $StageDir "vendor\icon.ico"
+if (-not (Test-Path -LiteralPath $StagedVendorIcon -PathType Leaf)) {
+    throw "Expected staged vendor\icon.ico not found at: $StagedVendorIcon"
+}
+Assert-WindowsIcoFormat $StagedVendorIcon
+Assert-PeHasEmbeddedIcon $StagedExe
+Write-Host "[package-velopack] Verified icon.ico format and embedded RT_GROUP_ICON #1 in $StagedExe" -ForegroundColor Green
+
 $packArgs = @(
     "pack",
     "--packId", "Zinc",
@@ -209,6 +291,9 @@ if (-not (Test-Path -LiteralPath $ReleasesJsonPath -PathType Leaf)) {
 if ($FullNupkgs.Count -eq 0) {
     throw "Expected Velopack full package (*-full.nupkg) not found in: $OutDir"
 }
+
+Assert-PeHasEmbeddedIcon $SetupPath
+Write-Host "[package-velopack] Verified embedded icon resource in $SetupPath" -ForegroundColor Green
 
 Invoke-OptionalCodeSign -TargetFile $SetupPath
 Write-ArtifactMetadata -ArtifactPath $SetupPath -Stamp $BuildStamp
