@@ -8,6 +8,8 @@
 use std::path::PathBuf;
 
 use gpui::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{AsyncApp, WeakEntity};
 use gpui::{
     AnyElement, Context, Entity, Focusable, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
@@ -39,6 +41,9 @@ pub struct DocumentScannerDialog {
     selected_style: String,
     preview: Option<ScanPreviewResult>,
     preview_error: Option<String>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    scan_generation: u64,
+    scanning: bool,
 }
 
 impl DocumentScannerDialog {
@@ -52,6 +57,8 @@ impl DocumentScannerDialog {
 
         cx.subscribe(&path_input, |this, _inp, ev: &TextInputEvent, cx| match ev {
             TextInputEvent::Changed(_) => {
+                this.scan_generation = this.scan_generation.wrapping_add(1);
+                this.scanning = false;
                 this.preview_error = None;
                 cx.notify();
             }
@@ -75,6 +82,8 @@ impl DocumentScannerDialog {
             },
             preview: None,
             preview_error: None,
+            scan_generation: 0,
+            scanning: false,
         }
     }
 
@@ -109,8 +118,10 @@ impl DocumentScannerDialog {
     }
 
     fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        self.scan_generation = self.scan_generation.wrapping_add(1);
         let raw_path = self.path_input.read(cx).text().trim().to_owned();
         if raw_path.is_empty() {
+            self.scanning = false;
             self.preview = None;
             self.preview_error =
                 Some("Choose a .docx, .odt, .rtf, or .md file first.".into());
@@ -119,26 +130,55 @@ impl DocumentScannerDialog {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let generation = self.scan_generation;
             let path = PathBuf::from(&raw_path);
-            match self.state.read(cx).preview_document_file(&path) {
-                Ok(preview) => {
-                    self.preview = Some(preview);
-                    self.preview_error = None;
-                }
-                Err(err) => {
-                    self.preview = None;
-                    self.preview_error = Some(format!("Could not read file: {err}"));
-                }
-            }
+            let bg_path = path.clone();
+            self.scanning = true;
+            self.preview = None;
+            self.preview_error = None;
+            cx.notify();
+
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                // Pre-read file bytes off the UI thread so disk/cloud-drive I/O never stalls painting.
+                let read_check = cx
+                    .background_executor()
+                    .spawn(async move { std::fs::read(&bg_path).map(|_| ()) })
+                    .await;
+                let _ = this.update(cx, |dlg, cx| {
+                    if dlg.scan_generation != generation {
+                        return;
+                    }
+                    dlg.scanning = false;
+                    match read_check {
+                        Err(err) => {
+                            dlg.preview = None;
+                            dlg.preview_error = Some(format!("Could not read file: {err}"));
+                        }
+                        Ok(()) => match dlg.state.read(cx).preview_document_file(&path) {
+                            Ok(preview) => {
+                                dlg.preview = Some(preview);
+                                dlg.preview_error = None;
+                            }
+                            Err(err) => {
+                                dlg.preview = None;
+                                dlg.preview_error = Some(format!("Could not read file: {err}"));
+                            }
+                        },
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         #[cfg(target_arch = "wasm32")]
         {
+            self.scanning = false;
             self.preview = None;
             self.preview_error = Some(
                 "Local file scanning is available in the Zinc desktop app.".to_owned(),
             );
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub fn export_formatted(&mut self, cx: &mut Context<Self>) {
@@ -319,7 +359,7 @@ impl Render for DocumentScannerDialog {
         file_row = file_row.child(
             button(
                 "doc-scan-preview",
-                "Scan",
+                if self.scanning { "Scanning…" } else { "Scan" },
                 Some("search"),
                 ButtonVariant::Outline,
                 30.,
@@ -376,7 +416,30 @@ impl Render for DocumentScannerDialog {
         }
 
         // Scan preview panel
-        if let Some(ref preview) = self.preview {
+        if self.scanning {
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Scanning document citations…"),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .p(px(6.))
+                            .child(zn_ui_theme::skeleton::list_rows(4, true, &theme)),
+                    ),
+            );
+        } else if let Some(ref preview) = self.preview {
             let unmatched_count = preview.unmatched_markers.len();
             let summary_line = format!(
                 "{} · {} cluster(s) found · {} matched · {} unmatched",

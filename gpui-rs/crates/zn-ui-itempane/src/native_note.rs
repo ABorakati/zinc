@@ -173,7 +173,11 @@ impl ItemPaneView {
             // Same note: View and Edit share one editor, so only the read-only switch changes.
             if let (Some(key), Some(ed)) = (want.as_deref(), self.native.editor.clone()) {
                 let read_only = !editing || self.native.newer_schema;
-                if read_only && !self.native.dirty && self.load_note_html(key, cx) != self.native.loaded_html {
+                let date_modified = self.note_date_modified_for(key, cx);
+                if read_only
+                    && !self.native.dirty
+                    && self.load_note_html_cached(key, &date_modified, cx) != self.native.loaded_html
+                {
                     // Changed elsewhere (sync, plugin) while only being viewed: show the new text.
                 } else {
                     if ed.read(cx).read_only != read_only {
@@ -201,7 +205,8 @@ impl ItemPaneView {
             return;
         };
 
-        let html = self.load_note_html(&key, cx);
+        let date_modified = self.note_date_modified_for(&key, cx);
+        let html = self.load_note_html_cached(&key, &date_modified, cx);
         let parsed = parse_note(&html);
         #[cfg(any(test, feature = "test-support"))]
         let parsed = if self.native.force_parse_error {
@@ -401,6 +406,8 @@ impl ItemPaneView {
             return match copy {
                 Ok(copy_key) => {
                     // The editor now holds the copy; the next render reopens the original as stored.
+                    self.invalidate_note_cache(&key);
+                    self.invalidate_note_cache(&copy_key);
                     self.native.note_key = Some(copy_key);
                     self.native.loaded_html = html;
                     self.native.dirty = false;
@@ -432,7 +439,9 @@ impl ItemPaneView {
             Ok(()) => {
                 // What the library now holds, so the next save's "changed elsewhere" check compares
                 // like with like.
-                self.native.loaded_html = self.load_note_html(&key, cx);
+                self.invalidate_note_cache(&key);
+                let date_modified = self.note_date_modified_for(&key, cx);
+                self.native.loaded_html = self.load_note_html_cached(&key, &date_modified, cx);
                 self.native.dirty = false;
                 NoteSaveOutcome::Saved
             }

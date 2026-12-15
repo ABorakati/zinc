@@ -240,6 +240,7 @@ fn build_list_options(db: &RusqliteBackend, input: ListOptsInput) -> std::result
         library: input.library,
         collection: input.collection,
         tag: input.tag,
+        tags: None,
         q: input.q,
         sort: input.sort,
         dir: input.dir,

@@ -30,6 +30,7 @@ pub struct ReadMeta {
     /// Items the person marked unread.
     pub unread_keys: HashSet<String>,
     /// When the file was first made, as written in it.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub installed_at: String,
     /// `installed_at` in milliseconds since 1970 (0 when it cannot be read).
     pub installed_at_ms: i64,
@@ -270,6 +271,7 @@ pub fn open_read_state(path: Option<&std::path::Path>, is_demo: bool) -> (HashSe
 
 impl AppState {
     /// The file as the app holds it now.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn read_state_snapshot(&self) -> ReadStateFile {
         let mut items = BTreeMap::new();
         for k in &self.read_meta.unread_keys {

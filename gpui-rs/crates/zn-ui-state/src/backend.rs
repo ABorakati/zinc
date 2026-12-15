@@ -260,6 +260,8 @@ pub struct AppState {
     /// `true` from a keystroke in the search box until its results are on screen.
     pub search_pending: bool,
     search_generation: u64,
+    /// When `true`, the next finished list query selects the first returned row (view/library switch).
+    select_first_after_query: bool,
     /// Searches the typing path has started (tests: several quick keystrokes must run one).
     #[doc(hidden)]
     pub filter_query_runs: u32,
@@ -461,6 +463,8 @@ pub struct AppState {
     #[cfg(not(target_arch = "wasm32"))]
     remote_daemon_backoff_ms: u64,
     pub duplicate_groups: Vec<DuplicateGroupUi>,
+    /// True while background duplicate detection is running.
+    pub duplicates_loading: bool,
     /// The set loaded in the Duplicate Merge pane (master, differing fields, choices).
     pub duplicate_merge: Option<DuplicateMergeSession>,
     /// Active "Find Reference Updates" review session (single or batch).
@@ -468,7 +472,12 @@ pub struct AppState {
     reference_updates_generation: u64,
     duplicates_loaded: bool,
     duplicates_library_id: Option<i64>,
+    duplicates_generation: u64,
     boot_generation: u64,
+    #[cfg(target_arch = "wasm32")]
+    wasm_hydration_gen: u64,
+    pub import_in_progress: bool,
+    pub export_in_progress: bool,
     #[cfg(not(target_arch = "wasm32"))]
     reload_generation: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -620,6 +629,166 @@ struct AtomicBoolResetGuard(Arc<AtomicBool>);
 impl Drop for AtomicBoolResetGuard {
     fn drop(&mut self) {
         self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Coalesced atomic background JSON writer for `prefs.json` and `read-state.json`.
+///
+/// Desktop users get zero UI-thread file I/O on rapid toggles and arrow-key navigation, while
+/// unit tests and `EnvIsolationGuard`-isolated UI tests persist synchronously for deterministic
+/// reload assertions. Dropping `AppState` flushes any queued writes cleanly before shutdown.
+#[cfg(not(target_arch = "wasm32"))]
+mod bg_persist {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    const COALESCE_DELAY: Duration = Duration::from_millis(120);
+
+    struct State {
+        pending: HashMap<PathBuf, String>,
+        deadline: Option<Instant>,
+        flush_requested: bool,
+        writing: bool,
+    }
+
+    struct Writer {
+        state: Mutex<State>,
+        cv: Condvar,
+    }
+
+    static WRITER: OnceLock<Arc<Writer>> = OnceLock::new();
+
+    pub(super) fn should_persist_sync() -> bool {
+        cfg!(test)
+            || std::env::var_os("ZN_CONFIG_DIR").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("ZN_READ_STATE").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("ZN_SYNC_PERSIST_TEST").is_some_and(|v| !v.is_empty())
+    }
+
+    pub(super) fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp = path.with_file_name(format!(
+            "{}.{}.{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("zinc.json"),
+            std::process::id(),
+            nanos
+        ));
+        std::fs::write(&temp, content)?;
+        if let Err(err) = std::fs::rename(&temp, path) {
+            let _ = std::fs::remove_file(&temp);
+            if std::fs::write(path, content).is_err() {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn writer() -> &'static Arc<Writer> {
+        WRITER.get_or_init(|| {
+            let w = Arc::new(Writer {
+                state: Mutex::new(State {
+                    pending: HashMap::new(),
+                    deadline: None,
+                    flush_requested: false,
+                    writing: false,
+                }),
+                cv: Condvar::new(),
+            });
+            let bg = Arc::clone(&w);
+            let _ = std::thread::Builder::new()
+                .name("zn-bg-persist".into())
+                .spawn(move || loop {
+                    let batch: HashMap<PathBuf, String> = {
+                        let mut st = bg.state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if st.pending.is_empty() {
+                                st.flush_requested = false;
+                                st.deadline = None;
+                                bg.cv.notify_all();
+                                st = bg.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                            if st.flush_requested {
+                                break;
+                            }
+                            let now = Instant::now();
+                            let deadline = st.deadline.unwrap_or(now);
+                            if now >= deadline {
+                                break;
+                            }
+                            let wait = deadline.saturating_duration_since(now);
+                            let (guard, _) = bg
+                                .cv
+                                .wait_timeout(st, wait)
+                                .unwrap_or_else(|e| e.into_inner());
+                            st = guard;
+                        }
+                        st.deadline = None;
+                        st.writing = true;
+                        std::mem::take(&mut st.pending)
+                    };
+                    for (path, content) in batch {
+                        let _ = write_file_atomic(&path, &content);
+                    }
+                    let mut st = bg.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.writing = false;
+                    if st.pending.is_empty() {
+                        st.flush_requested = false;
+                        bg.cv.notify_all();
+                    }
+                });
+            w
+        })
+    }
+
+    pub(super) fn enqueue(path: PathBuf, content: String) {
+        let w = writer();
+        let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending.insert(path, content);
+        st.deadline = Some(Instant::now() + COALESCE_DELAY);
+        w.cv.notify_all();
+    }
+
+    pub(super) fn flush() {
+        let Some(w) = WRITER.get() else {
+            return;
+        };
+        let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.pending.is_empty() && !st.writing {
+            return;
+        }
+        st.flush_requested = true;
+        w.cv.notify_all();
+        let timeout = Instant::now() + Duration::from_secs(2);
+        while !st.pending.is_empty() || st.writing {
+            let rem = timeout.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, _) = w
+                .cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.cancel_background_hydration();
+        bg_persist::flush();
     }
 }
 
@@ -1007,6 +1176,7 @@ impl AppState {
             filter_query: String::new(),
             search_pending: false,
             search_generation: 0,
+            select_first_after_query: false,
             filter_query_runs: 0,
             qmode: prefs.qmode,
             view_mode: prefs.view_mode,
@@ -1186,12 +1356,18 @@ impl AppState {
             #[cfg(not(target_arch = "wasm32"))]
             remote_daemon_backoff_ms: 0,
             duplicate_groups: Vec::new(),
+            duplicates_loading: false,
             duplicate_merge: None,
             reference_updates: None,
             reference_updates_generation: 0,
             duplicates_loaded: false,
             duplicates_library_id: None,
+            duplicates_generation: 0,
             boot_generation: 0,
+            #[cfg(target_arch = "wasm32")]
+            wasm_hydration_gen: 0,
+            import_in_progress: false,
+            export_in_progress: false,
             #[cfg(not(target_arch = "wasm32"))]
             reload_generation: 0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1322,6 +1498,12 @@ impl AppState {
 
     pub fn db(&self) -> &dyn SqlBackend {
         &*self.db
+    }
+
+    /// Returns the library file path when opening a secondary read-only SQLite connection
+    /// off the UI thread is safe (native, non-demo, non-empty, non-`:memory:`).
+    pub fn db_path_for_readonly(&self) -> Option<String> {
+        self.async_ui_ops_ok().then(|| self.db_path.clone())
     }
 
     fn theme_appearance(&self) -> ThemeAppearance {
@@ -1535,11 +1717,12 @@ impl AppState {
                 last_seen_version: self.last_seen_version.clone(),
             };
             if let Some(path) = prefs_file_path() {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
                 if let Ok(json) = serde_json::to_string_pretty(&prefs) {
-                    let _ = std::fs::write(path, json);
+                    if bg_persist::should_persist_sync() {
+                        let _ = bg_persist::write_file_atomic(&path, &json);
+                    } else {
+                        bg_persist::enqueue(path, json);
+                    }
                 }
             }
         }
@@ -1726,7 +1909,7 @@ impl AppState {
     pub fn web_extractors_status(&self) -> WebExtractorsStatus {
         let wasm_extractors = self
             .plugin_host
-            .lock()
+            .try_lock()
             .map(|ph| ph.list_web_extractors())
             .unwrap_or_default();
 
@@ -2362,13 +2545,12 @@ impl AppState {
         {
             self.reload_all_sync();
             self.load_selected_detail_sync();
+            self.spawn_wasm_hydration_if_needed(cx);
             cx.notify();
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let bg_ok =
-                !self.is_demo && !self.db_path.trim().is_empty() && self.db_path != ":memory:";
-            if !bg_ok {
+            if !self.background_reads_ok() {
                 self.reload_all_sync();
                 self.load_selected_detail_sync();
                 cx.notify();
@@ -2381,6 +2563,9 @@ impl AppState {
             let want_tags = self.tags_section_open || self.tags_loaded;
             let want_duplicates = matches!(self.view, LibraryView::Duplicates)
                 || matches!(self.open_dialog, Some(ActiveDialog::DuplicateMerge));
+            if want_duplicates {
+                self.duplicates_loading = true;
+            }
             let query = self.items_query();
             let primary_selected = self.primary_selected.clone();
 
@@ -2449,6 +2634,17 @@ impl AppState {
                     selected_detail,
                 )) = loaded
                 else {
+                    let _ = this.update(cx, |st, cx| {
+                        if st.reload_generation != generation {
+                            return;
+                        }
+                        st.search_pending = false;
+                        st.duplicates_loading = false;
+                        st.select_first_after_query = false;
+                        st.reload_all_sync();
+                        st.load_selected_detail_sync();
+                        cx.notify();
+                    });
                     return;
                 };
 
@@ -2499,19 +2695,25 @@ impl AppState {
                             st.tags_library_id = None;
                         }
                         if let Some(groups) = duplicate_groups {
+                            st.duplicates_generation = st.duplicates_generation.wrapping_add(1);
+                            st.duplicates_loading = false;
                             st.duplicate_count = groups.len() as i64;
                             st.duplicate_groups = groups;
                             st.duplicates_loaded = true;
                             st.duplicates_library_id = Some(library_id);
                         } else {
+                            st.duplicates_loading = false;
                             st.duplicates_loaded = false;
                         }
+                        let selecting_first = st.select_first_after_query;
                         st.apply_items_result(items_result);
                         st.bump_items_revision();
-                        if st.primary_selected == primary_selected {
-                            st.selected_detail = selected_detail;
-                        } else {
-                            st.load_selected_detail_sync();
+                        if !selecting_first {
+                            if st.primary_selected == primary_selected {
+                                st.selected_detail = selected_detail;
+                            } else {
+                                st.load_selected_detail_sync();
+                            }
                         }
                     }
                     cx.notify();
@@ -2614,6 +2816,8 @@ impl AppState {
     /// Synchronously recomputes duplicate groups and updates `duplicate_count` / `duplicate_groups`.
     pub fn refresh_duplicates(&mut self) {
         let _span = TraceSpan::start("on_demand_duplicates", "");
+        self.duplicates_generation = self.duplicates_generation.wrapping_add(1);
+        self.duplicates_loading = false;
         let dup_sets = zn_services::detect_duplicate_sets(&*self.db, Some(self.library_id))
             .unwrap_or_default();
         self.duplicate_count = dup_sets.len() as i64;
@@ -2634,12 +2838,89 @@ impl AppState {
         );
     }
 
+    /// Recomputes duplicate groups off the UI thread on file-backed desktop libraries,
+    /// falling back to synchronous [`Self::refresh_duplicates`] on `:memory:`, demo, and browser
+    /// libraries.
+    pub fn refresh_duplicates_async(&mut self, cx: &mut Context<Self>) {
+        if !self.async_ui_ops_ok() {
+            self.refresh_duplicates();
+            cx.notify();
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.duplicates_generation = self.duplicates_generation.wrapping_add(1);
+            let generation = self.duplicates_generation;
+            let db_path = self.db_path.clone();
+            let library_id = self.library_id;
+            self.duplicates_loading = true;
+            self.duplicates_library_id = Some(library_id);
+            cx.notify();
+
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let _span = TraceSpan::start("on_demand_duplicates_async", "");
+                        let ro_db = RusqliteBackend::open_readonly(&db_path).ok()?;
+                        let dup_sets =
+                            zn_services::detect_duplicate_sets(&ro_db, Some(library_id))
+                                .unwrap_or_default();
+                        let groups: Vec<DuplicateGroupUi> = dup_sets
+                            .into_iter()
+                            .map(|d| DuplicateGroupUi {
+                                id: d.id,
+                                keys: d.keys,
+                                title: d.title,
+                                reason: d.reason,
+                            })
+                            .collect();
+                        Some((db_path, library_id, groups))
+                    })
+                    .await;
+
+                let _ = this.update(cx, |st, cx| {
+                    if st.duplicates_generation != generation {
+                        return;
+                    }
+                    st.duplicates_loading = false;
+                    if let Some((db_path, library_id, groups)) = loaded
+                        && st.db_path == db_path
+                        && st.library_id == library_id
+                    {
+                        st.duplicate_count = groups.len() as i64;
+                        st.duplicate_groups = groups;
+                        st.duplicates_loaded = true;
+                        st.duplicates_library_id = Some(library_id);
+                        trace_mark(
+                            "on_demand_duplicates_ready",
+                            &format!("count={}", st.duplicate_count),
+                        );
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
     /// Ensures duplicate groups are populated for the current library strictly on demand
     /// (called only when the user opens Duplicates or Duplicate Merge).
     pub fn ensure_duplicates_loaded(&mut self) {
         if !self.duplicates_loaded || self.duplicates_library_id != Some(self.library_id) {
             self.refresh_duplicates();
         }
+    }
+
+    /// Non-blocking variant of [`Self::ensure_duplicates_loaded`] for interactive UI entry points.
+    pub fn ensure_duplicates_loaded_async(&mut self, cx: &mut Context<Self>) {
+        if self.duplicates_loaded && self.duplicates_library_id == Some(self.library_id) {
+            return;
+        }
+        if self.duplicates_loading && self.duplicates_library_id == Some(self.library_id) {
+            return;
+        }
+        self.refresh_duplicates_async(cx);
     }
 
     /// Returns true while any one-shot startup or on-demand background task is still running.
@@ -2958,8 +3239,8 @@ impl AppState {
             }
         }
 
-        if let Some(tag) = self.tag_filter.first() {
-            opts.tag = Some(tag.clone());
+        if !self.tag_filter.is_empty() {
+            opts.tags = Some(self.tag_filter.clone());
         }
         if !self.filter_query.trim().is_empty() {
             opts.q = Some(self.filter_query.trim().to_owned());
@@ -3009,7 +3290,27 @@ impl AppState {
         self.view = view;
         self.active_tab = ActiveTab::Library;
         if matches!(self.view, LibraryView::Duplicates) {
-            self.ensure_duplicates_loaded();
+            self.ensure_duplicates_loaded_async(cx);
+        }
+        if self.async_ui_ops_ok() {
+            self.items.clear();
+            self.groups.clear();
+            self.total_items = 0;
+            self.fulltext_hits.clear();
+            self.fulltext_total = 0;
+            self.bump_items_revision();
+            self.selected_keys.clear();
+            self.primary_selected = None;
+            self.focus_index = 0;
+            self.selected_detail = None;
+            self.editing_field = None;
+            self.editing_note_key = None;
+            self.invalidate_selection_cache();
+            self.sync_services_selection();
+            self.select_first_after_query = true;
+            self.reload_items_async_or_sync(cx);
+            cx.notify();
+            return;
         }
         self.reload_items_sync();
         if let Some(first) = self.items.first().map(|i| i.key.clone()) {
@@ -3023,7 +3324,73 @@ impl AppState {
         self.invalidate_selection_cache();
         self.load_selected_detail_sync();
         self.sync_services_selection();
+        #[cfg(target_arch = "wasm32")]
+        self.spawn_wasm_hydration_if_needed(cx);
         cx.notify();
+    }
+
+    /// Switch active library and view in one atomic transition, avoiding double reloads when
+    /// navigating between My Library and group libraries.
+    pub fn switch_library(&mut self, library_id: i64, view: LibraryView, cx: &mut Context<Self>) {
+        if self.library_id == library_id {
+            self.set_view(view, cx);
+            return;
+        }
+        self.library_id = library_id;
+        self.view = view;
+        self.active_tab = ActiveTab::Library;
+        self.tag_filter.clear();
+        self.filter_query.clear();
+        self.fulltext_hits.clear();
+        self.fulltext_total = 0;
+        self.expanded_items.clear();
+        self.item_children.clear();
+        self.selected_keys.clear();
+        self.primary_selected = None;
+        self.focus_index = 0;
+        self.selected_detail = None;
+        self.editing_field = None;
+        self.editing_note_key = None;
+        self.invalidate_selection_cache();
+        self.duplicates_loaded = false;
+        self.duplicates_library_id = None;
+        self.duplicates_loading = false;
+        self.tags_loaded = false;
+        self.tags_loading = false;
+        self.tags_library_id = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.bg_tags_rx = None;
+            self.cancel_background_hydration();
+        }
+        self.sync_services_selection();
+        if self.async_ui_ops_ok() {
+            self.items.clear();
+            self.groups.clear();
+            self.total_items = 0;
+            self.collections.clear();
+            self.tags.clear();
+            self.auto_only_tags.clear();
+            self.bump_items_revision();
+            self.search_generation = self.search_generation.wrapping_add(1);
+            self.search_pending = true;
+            self.select_first_after_query = true;
+            self.reload_all_async(cx);
+            cx.notify();
+        } else {
+            self.reload_all_sync();
+            if let Some(first) = self.items.first().map(|i| i.key.clone()) {
+                self.selected_keys = vec![first.clone()];
+                self.primary_selected = Some(first);
+                self.focus_index = 0;
+            }
+            self.invalidate_selection_cache();
+            self.load_selected_detail_sync();
+            self.sync_services_selection();
+            #[cfg(target_arch = "wasm32")]
+            self.spawn_wasm_hydration_if_needed(cx);
+            cx.notify();
+        }
     }
 
     pub fn select_item(
@@ -3151,7 +3518,19 @@ impl AppState {
             return;
         }
         if let Some(ref path) = self.read_state_path {
-            let _ = read_state::save_read_state(path, &self.read_state_snapshot());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let snapshot = self.read_state_snapshot();
+                if bg_persist::should_persist_sync() {
+                    let _ = read_state::save_read_state(path, &snapshot);
+                } else {
+                    bg_persist::enqueue(path.clone(), read_state::render_read_state(&snapshot));
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = path;
+            }
         }
     }
 
@@ -3457,13 +3836,13 @@ impl AppState {
 
     pub fn set_filter_query(&mut self, q: String, cx: &mut Context<Self>) {
         self.filter_query = q;
-        self.reload_items_sync();
+        self.reload_items_async_or_sync(cx);
         cx.notify();
     }
 
     pub fn set_qmode(&mut self, m: QuickSearchMode, cx: &mut Context<Self>) {
         self.qmode = m;
-        self.reload_items_sync();
+        self.reload_items_async_or_sync(cx);
         self.save_prefs_now();
         cx.notify();
     }
@@ -3489,7 +3868,14 @@ impl AppState {
             );
             self.sort_levels.truncate(4);
         }
-        self.reload_items_sync();
+        self.reload_items_async_or_sync(cx);
+        self.save_prefs_now();
+        cx.notify();
+    }
+
+    pub fn set_sort_levels(&mut self, levels: Vec<SortLevel>, cx: &mut Context<Self>) {
+        self.sort_levels = levels;
+        self.reload_items_async_or_sync(cx);
         self.save_prefs_now();
         cx.notify();
     }
@@ -3500,7 +3886,7 @@ impl AppState {
         } else {
             self.tag_filter.push(tag.to_owned());
         }
-        self.reload_items_sync();
+        self.reload_items_async_or_sync(cx);
         cx.notify();
     }
 
@@ -3508,7 +3894,15 @@ impl AppState {
         let before = self.tag_filter.len();
         self.tag_filter.retain(|t| t != tag);
         if self.tag_filter.len() != before {
-            self.reload_items_sync();
+            self.reload_items_async_or_sync(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_tag_filter(&mut self, cx: &mut Context<Self>) {
+        if !self.tag_filter.is_empty() {
+            self.tag_filter.clear();
+            self.reload_items_async_or_sync(cx);
             cx.notify();
         }
     }
@@ -3603,6 +3997,155 @@ impl AppState {
         }
     }
 
+    /// Patch a single top-level item row in `self.items` from a freshly written `ItemDetail`
+    /// without re-querying 500 rows, `COUNT(*)`, or group buckets.
+    fn update_item_summary_in_place(&mut self, key: &str, detail: &ItemDetail) -> bool {
+        let Some(item) = self.items.iter_mut().find(|it| it.key == key) else {
+            return false;
+        };
+        let cols = zn_db::db::keys::derive_columns(&detail.data);
+        item.item_type = detail
+            .data
+            .get("itemType")
+            .and_then(Value::as_str)
+            .unwrap_or(&item.item_type)
+            .to_owned();
+        item.title = cols.title;
+        item.creators_summary = cols.creators_summary;
+        item.year = cols.year;
+        item.publication = cols.publication;
+        item.tags = Some(detail.tags.clone());
+        if let Some(arr) = detail.data.get("creators").and_then(Value::as_array) {
+            let creators = arr
+                .iter()
+                .map(|v| {
+                    zn_db::db::items::format_creator_initials(
+                        v.get("firstName").and_then(Value::as_str),
+                        v.get("lastName").and_then(Value::as_str),
+                        v.get("name").and_then(Value::as_str),
+                    )
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            item.creators = Some(creators);
+        } else if detail.data.contains_key("creators") {
+            item.creators = Some(Vec::new());
+        }
+        if let Some(fields) = item.fields.as_mut() {
+            for (field_name, slot) in fields.iter_mut() {
+                if field_name == "citationKey" {
+                    if let Some(ck) = detail
+                        .data
+                        .get("citationKey")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        *slot = Value::String(ck.to_owned());
+                    }
+                    continue;
+                }
+                *slot = match detail.data.get(field_name) {
+                    None | Some(Value::Null) => Value::Null,
+                    Some(Value::String(s)) if s.is_empty() => Value::Null,
+                    Some(Value::String(s)) => Value::String(s.clone()),
+                    Some(Value::Number(n)) => Value::String(n.to_string()),
+                    Some(other) => other.clone(),
+                };
+            }
+        }
+        self.bump_items_revision();
+        true
+    }
+
+    fn field_affects_sort_or_group(&self, field: &str) -> bool {
+        let field_matches_sort = |sort_key: &str| -> bool {
+            match field {
+                "title" | "note" => sort_key == "title",
+                "date" => sort_key == "year",
+                "creators" => matches!(sort_key, "creator" | "firstAuthor"),
+                "publicationTitle" | "bookTitle" | "proceedingsTitle" | "websiteTitle"
+                | "blogTitle" | "forumTitle" | "dictionaryTitle" | "encyclopediaTitle"
+                | "university" | "institution" | "publisher" => {
+                    matches!(sort_key, "publication" | "publisher") || sort_key == field
+                }
+                "itemType" => sort_key == "itemType",
+                _ => sort_key == field,
+            }
+        };
+        let affects_sort = self
+            .sort_levels
+            .iter()
+            .any(|l| l.key == "dateModified" || field_matches_sort(&l.key));
+        let affects_group = match self.group_by {
+            GroupBy::None => false,
+            GroupBy::Year => field == "date",
+            GroupBy::ItemType => field == "itemType",
+            GroupBy::Publication => matches!(
+                field,
+                "publicationTitle"
+                    | "bookTitle"
+                    | "proceedingsTitle"
+                    | "websiteTitle"
+                    | "blogTitle"
+                    | "forumTitle"
+                    | "dictionaryTitle"
+                    | "encyclopediaTitle"
+                    | "university"
+                    | "institution"
+                    | "publisher"
+            ),
+            GroupBy::FirstAuthor => field == "creators",
+            GroupBy::DateAdded => false,
+            GroupBy::DateModified => true,
+            GroupBy::HasPdf => false,
+            GroupBy::Language => field == "language",
+            GroupBy::Publisher => field == "publisher",
+        };
+        affects_sort || affects_group
+    }
+
+    /// Apply a freshly patched `ItemDetail` in place to `self.items`, `self.item_children`,
+    /// and `self.selected_detail`. Returns `true` only when the list order, grouping, or filter
+    /// membership may have changed and a list refresh is still needed.
+    fn apply_patched_item_in_place(&mut self, key: &str, field: &str, detail: ItemDetail) -> bool {
+        let parent_key = detail
+            .data
+            .get("parentItem")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(parent_key) = parent_key {
+            // Child item (e.g. child note): not a top-level row in `self.items`.
+            let parent_selected = self.primary_selected.as_deref() == Some(parent_key.as_str());
+            let parent_cached = self.item_children.contains_key(&parent_key);
+            if parent_selected || parent_cached {
+                if let Ok(Some(parent_detail)) = get_item_detail(&*self.db, &parent_key) {
+                    if parent_cached {
+                        self.item_children
+                            .insert(parent_key.clone(), parent_detail.children.clone());
+                        self.bump_items_revision();
+                    }
+                    if parent_selected {
+                        self.selected_detail = Some(parent_detail);
+                    }
+                }
+            }
+            if self.primary_selected.as_deref() == Some(key) {
+                self.selected_detail = Some(detail);
+            }
+            return false;
+        }
+
+        self.update_item_summary_in_place(key, &detail);
+        if self.primary_selected.as_deref() == Some(key) {
+            self.selected_detail = Some(detail);
+        }
+        let affects_membership = matches!(field, "deleted" | "collections" | "inPublications" | "tags")
+            || matches!(self.view, LibraryView::SavedSearch(_))
+            || !self.filter_query.trim().is_empty();
+        affects_membership || self.field_affects_sort_or_group(field)
+    }
+
     pub fn patch_item_field(
         &mut self,
         key: &str,
@@ -3616,13 +4159,14 @@ impl AppState {
         let mut patch = Map::new();
         patch.insert(field.to_owned(), value);
         match patch_item(&*self.db, key, &patch) {
-            Ok(_) => {
+            Ok(detail) => {
                 self.reindex_item(key);
                 self.services.acknowledge_db_self_write();
                 #[cfg(not(target_arch = "wasm32"))]
                 self.live_bib.mark_dirty();
-                self.reload_items_sync();
-                self.load_selected_detail_sync();
+                if self.apply_patched_item_in_place(key, field, detail) {
+                    self.reload_items_async_or_sync(cx);
+                }
                 cx.notify();
             }
             Err(e) => {
@@ -3649,11 +4193,14 @@ impl AppState {
         }
         let mut patch = Map::new();
         patch.insert("note".to_owned(), Value::String(html));
-        patch_item(&*self.db, note_key, &patch).map_err(|e| e.to_string())?;
+        let detail = patch_item(&*self.db, note_key, &patch).map_err(|e| e.to_string())?;
         self.reindex_item(note_key);
         self.services.acknowledge_db_self_write();
-        self.reload_items_sync();
-        self.load_selected_detail_sync();
+        if self.apply_patched_item_in_place(note_key, "note", detail)
+            && !self.filter_query.trim().is_empty()
+        {
+            self.reload_items_async_or_sync(cx);
+        }
         cx.notify();
         Ok(())
     }
@@ -5223,7 +5770,7 @@ impl AppState {
 
     pub fn refresh_plugin_sections(&mut self) {
         let item_ctx = self.selected_item_plugin_context();
-        let Ok(mut ph) = self.plugin_host.lock() else {
+        let Ok(mut ph) = self.plugin_host.try_lock() else {
             return;
         };
         for sec in &mut self.plugins.sections {
@@ -6098,6 +6645,10 @@ impl AppState {
                 self.prewarm_citations();
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.spawn_wasm_hydration_if_needed(cx);
+        }
 
         if should_notify {
             cx.notify();
@@ -6360,7 +6911,7 @@ impl AppState {
                 } else {
                     self.sort_levels.push(SortLevel { key, dir });
                 }
-                self.reload_items_sync();
+                self.reload_items_async_or_sync(cx);
                 self.save_prefs_now();
                 cx.notify();
             }
@@ -6368,7 +6919,7 @@ impl AppState {
                 if self.sort_levels.len() < 4 && !self.sort_levels.iter().any(|l| l.key == key) {
                     let dir = SortLevel::default_dir_for(&key);
                     self.sort_levels.push(SortLevel { key, dir });
-                    self.reload_items_sync();
+                    self.reload_items_async_or_sync(cx);
                     self.save_prefs_now();
                     cx.notify();
                 }
@@ -6376,7 +6927,7 @@ impl AppState {
             MenuAction::RemoveSortLevel { index } => {
                 if self.sort_levels.len() > 1 && index < self.sort_levels.len() {
                     self.sort_levels.remove(index);
-                    self.reload_items_sync();
+                    self.reload_items_async_or_sync(cx);
                     self.save_prefs_now();
                     cx.notify();
                 }
@@ -6465,9 +7016,7 @@ impl AppState {
                 cx.notify();
             }
             MenuAction::ClearTagFilter => {
-                self.tag_filter.clear();
-                self.reload_items_sync();
-                cx.notify();
+                self.clear_tag_filter(cx);
             }
             MenuAction::OpenTagColorPicker(tag) => {
                 self.open_dialog = Some(ActiveDialog::TagColorPicker { tag });
@@ -6565,7 +7114,7 @@ impl AppState {
                 cx.notify();
             }
             MenuAction::OpenDuplicateMerge => {
-                self.ensure_duplicates_loaded();
+                self.ensure_duplicates_loaded_async(cx);
                 self.duplicate_merge = None;
                 self.open_dialog = Some(ActiveDialog::DuplicateMerge);
                 cx.notify();
@@ -6965,56 +7514,127 @@ impl AppState {
                 || fmt_low == "sqlite"
                 || (fmt_low == "auto" && is_sqlite_ext);
             if is_zotero_sqlite {
-                match zn_services::import_zotero_sqlite(&p, &*self.db) {
-                    Ok(summary) => {
-                        self.queue_missing_file_index(cx);
-                        self.services.acknowledge_db_self_write();
-                        self.reload_all_sync();
-                        self.load_selected_detail_sync();
-                        self.toast(
-                            format!("Imported {} Zotero item(s)", summary.items),
-                            Some(format!("{} collections", summary.collections)),
-                            ToastKind::Success,
-                            cx,
-                        );
-                    }
-                    Err(zot_err) => {
-                        // In auto mode, gracefully fall back to Mendeley SQLite if the DB has a Documents table.
-                        if fmt_low == "auto" && self.import_mendeley_path(&p, cx).is_ok() {
-                            return;
-                        }
-                        self.toast(
-                            "Zotero library import failed",
-                            Some(zot_err.to_string()),
-                            ToastKind::Error,
-                            cx,
-                        );
-                    }
-                }
+                self.import_zotero_sqlite_path(&p, fmt_low == "auto", cx);
                 return;
             }
-            let Ok(raw) = std::fs::read_to_string(&p) else {
-                self.toast(
-                    "Could not read file",
-                    Some(path_str.to_owned()),
-                    ToastKind::Error,
-                    cx,
-                );
-                return;
-            };
-            self.import_text_with_options(
-                raw,
-                p.parent(),
-                format_hint,
-                true,
-                false,
-                false,
-                cx,
-            );
+            self.import_text_file_with_options(&p, format_hint, true, false, false, cx);
         }
     }
 
     pub fn export_to_path(&mut self, dest_path: &str, format: &str, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.async_ui_ops_ok() {
+            if self.export_in_progress {
+                self.toast("Export already in progress", None, ToastKind::Info, cx);
+                return;
+            }
+            self.export_in_progress = true;
+            let dest_owned = dest_path.to_owned();
+            let format_owned = format.to_owned();
+            let progress_toast = self.upsert_toast(
+                None,
+                "Exporting…",
+                Some(dest_owned.clone()),
+                ToastKind::Info,
+                cx,
+            );
+            let col_key = self.export_collection_key.take();
+            let selected_keys = (col_key.is_none() && self.selected_keys.len() > 1)
+                .then(|| self.selected_keys.clone());
+            let fallback_keys = (col_key.is_none() && selected_keys.is_none())
+                .then(|| self.items.iter().map(|i| i.key.clone()).collect::<Vec<_>>());
+            let db_path = self.db_path.clone();
+            let library_id = self.library_id;
+            let translators = self.translators.clone();
+            let db_guard = self.services.begin_db_self_write();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let _db_guard = db_guard;
+                        let db = RusqliteBackend::open_existing(&db_path)
+                            .map_err(|e| ("Export failed", format!("Could not open library: {e}")))?;
+                        let keys: Vec<String> = if let Some(col_key) = col_key {
+                            let opts = ListOptions {
+                                library: Some(library_id),
+                                collection: Some(col_key),
+                                limit: Some(5000),
+                                offset: Some(0),
+                                ..Default::default()
+                            };
+                            list_items(&db, &opts)
+                                .map(|l| l.items.into_iter().map(|i| i.key).collect())
+                                .unwrap_or_default()
+                        } else if let Some(sel) = selected_keys {
+                            sel
+                        } else {
+                            fallback_keys.unwrap_or_default()
+                        };
+                        let exported: Result<String, String> =
+                            if format_owned == "betterbibtex" || format_owned == "betterbiblatex" {
+                                let bbt_fmt = if format_owned == "betterbiblatex" {
+                                    zn_bbt::types::BbtExportFormat::BetterBiblatex
+                                } else {
+                                    zn_bbt::types::BbtExportFormat::BetterBibtex
+                                };
+                                zn_services::export_bibtex_bbt(&db, Some(&keys), bbt_fmt)
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                let mut items: Vec<Value> = Vec::new();
+                                for k in &keys {
+                                    if let Ok(Some(det)) = get_item_detail(&db, k) {
+                                        items.push(Value::Object(det.data));
+                                    }
+                                }
+                                if translators.find_by_id(&format_owned).is_some() {
+                                    translators
+                                        .export_with_translator(
+                                            &format_owned,
+                                            &items,
+                                            Default::default(),
+                                        )
+                                        .map(|r| r.output)
+                                        .map_err(|e| e.to_string())
+                                } else {
+                                    zn_wasm_runtime::export_items(&items, &format_owned)
+                                        .map_err(|e| e.to_string())
+                                }
+                            };
+                        drop(db);
+                        let content = exported.map_err(|e| ("Export failed", e))?;
+                        std::fs::write(&dest_owned, &content)
+                            .map_err(|e| ("Could not write export file", e.to_string()))?;
+                        Ok::<(usize, String), (&'static str, String)>((keys.len(), dest_owned))
+                    })
+                    .await;
+                let _ = this.update(cx, |st, cx| {
+                    st.export_in_progress = false;
+                    match res {
+                        Ok((count, path)) => {
+                            st.upsert_toast(
+                                Some(progress_toast),
+                                format!("Exported {count} item(s)"),
+                                Some(path),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }
+                        Err((title, err)) => {
+                            st.upsert_toast(
+                                Some(progress_toast),
+                                title,
+                                Some(err),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         let keys: Vec<String> = if let Some(col_key) = self.export_collection_key.take() {
             let opts = ListOptions {
                 library: Some(self.library_id),
@@ -7215,7 +7835,7 @@ impl AppState {
         if !to_trash.is_empty() {
             self.set_items_deleted(&to_trash, true, cx);
             if !self.duplicates_loaded {
-                self.refresh_duplicates();
+                self.refresh_duplicates_async(cx);
             }
             self.toast(
                 "Merged duplicate set",
@@ -7992,6 +8612,7 @@ pub fn evaluate_saved_search(def: &SavedSearchDef, items: &[ItemSummary]) -> Vec
 /// `list_items` caps one request at 1,000 rows, so full loads walk the view in pages.
 const ITEM_PAGE_SIZE: i64 = 1000;
 /// First synchronous page when the rest of the view is loaded in the background.
+#[cfg(not(target_arch = "wasm32"))]
 const FIRST_PAGE_ITEMS: i64 = 500;
 
 /// Walk the view described by `opts` page by page, handing each page (with its starting row and
@@ -9502,5 +10123,153 @@ mod tests {
         assert!(st.is_selected("ADDED32"));
         st.selected_keys.clear();
         assert!(!st.is_selected("ADDED32"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn single_row_note_and_field_updates_avoid_full_list_reload() {
+        let backend: Box<dyn SqlBackend> =
+            Box::new(RusqliteBackend::open_library(":memory:").expect("memory sqlite"));
+        let mut st = AppState::open_with_backend(backend, ":memory:".into(), true, true)
+            .expect("open_with_backend succeeds");
+        st.sort_levels = vec![SortLevel {
+            key: "dateAdded".to_owned(),
+            dir: SortDir::Desc,
+        }];
+        st.group_by = GroupBy::Year;
+        st.reload_items_sync();
+
+        let parent_key = st.items[0].key.clone();
+        st.primary_selected = Some(parent_key.clone());
+        st.load_selected_detail_sync();
+
+        // 1. Child note edit updates parent detail and cached children without re-querying list.
+        let mut child_map = Map::new();
+        child_map.insert("itemType".into(), json!("note"));
+        child_map.insert("parentItem".into(), json!(parent_key));
+        child_map.insert("note".into(), json!("<p>initial child note</p>"));
+        let child_created = create_item(
+            &*st.db,
+            &child_map,
+            Some(st.library_id),
+            CreateItemOptions::default(),
+        )
+        .expect("create child note");
+        let child_key = child_created.data["key"].as_str().unwrap().to_owned();
+        st.load_selected_detail_sync();
+        st.item_children.insert(
+            parent_key.clone(),
+            st.selected_detail.as_ref().unwrap().children.clone(),
+        );
+
+        let mut note_patch = Map::new();
+        note_patch.insert("note".into(), json!("<p>updated child note title</p>"));
+        let patched_child = patch_item(&*st.db, &child_key, &note_patch).expect("patch child note");
+        let needs_requery = st.apply_patched_item_in_place(&child_key, "note", patched_child);
+        assert!(
+            !needs_requery,
+            "child note save must not trigger a full list requery"
+        );
+        assert!(
+            st.selected_detail
+                .as_ref()
+                .unwrap()
+                .children
+                .iter()
+                .any(|c| c.key == child_key && c.title.contains("updated child note title"))
+        );
+        assert!(
+            st.item_children
+                .get(&parent_key)
+                .unwrap()
+                .iter()
+                .any(|c| c.key == child_key && c.title.contains("updated child note title"))
+        );
+
+        // 2. Standalone note edit updates ONLY that single row in `self.items` in place.
+        let mut standalone_map = Map::new();
+        standalone_map.insert("itemType".into(), json!("note"));
+        standalone_map.insert("note".into(), json!("<p>standalone v1</p>"));
+        let standalone_created = create_item(
+            &*st.db,
+            &standalone_map,
+            Some(st.library_id),
+            CreateItemOptions::default(),
+        )
+        .expect("create standalone note");
+        let standalone_key = standalone_created.data["key"].as_str().unwrap().to_owned();
+        st.reload_items_sync();
+        st.primary_selected = Some(standalone_key.clone());
+        st.load_selected_detail_sync();
+        let rev_before = st.items_revision;
+
+        let mut sn_patch = Map::new();
+        sn_patch.insert("note".into(), json!("<p>standalone v2 heading</p>"));
+        let patched_sn = patch_item(&*st.db, &standalone_key, &sn_patch).expect("patch standalone");
+        let needs_requery = st.apply_patched_item_in_place(&standalone_key, "note", patched_sn);
+        assert!(!needs_requery);
+        assert!(st.items_revision > rev_before);
+        let row = st.items.iter().find(|i| i.key == standalone_key).unwrap();
+        assert_eq!(row.title, "standalone v2 heading");
+        assert_eq!(
+            st.selected_detail
+                .as_ref()
+                .and_then(|d| d.data.get("note"))
+                .and_then(Value::as_str),
+            Some("<p>standalone v2 heading</p>")
+        );
+
+        // 3. Top-level field edit updates `ItemSummary` in place; only sort/group/filter fields request requery.
+        st.primary_selected = Some(parent_key.clone());
+        st.load_selected_detail_sync();
+        let mut doi_patch = Map::new();
+        doi_patch.insert("DOI".into(), json!("10.1000/in-place-test"));
+        let patched_doi = patch_item(&*st.db, &parent_key, &doi_patch).expect("patch DOI");
+        assert!(
+            !st.apply_patched_item_in_place(&parent_key, "DOI", patched_doi),
+            "editing DOI when sorted by dateAdded / grouped by year must not requery"
+        );
+        let parent_row = st.items.iter().find(|i| i.key == parent_key).unwrap();
+        assert_eq!(
+            parent_row
+                .fields
+                .as_ref()
+                .and_then(|f| f.get("DOI"))
+                .and_then(Value::as_str),
+            Some("10.1000/in-place-test")
+        );
+
+        // Editing `date` while grouped by Year updates year in place AND signals requery for group buckets.
+        let mut date_patch = Map::new();
+        date_patch.insert("date".into(), json!("2031-04-05"));
+        let patched_date = patch_item(&*st.db, &parent_key, &date_patch).expect("patch date");
+        assert!(
+            st.apply_patched_item_in_place(&parent_key, "date", patched_date),
+            "editing date while grouped by Year must request a list/group refresh"
+        );
+        let parent_row = st.items.iter().find(|i| i.key == parent_key).unwrap();
+        assert_eq!(parent_row.year, Some(2031));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn db_path_for_readonly_reflects_background_reads_policy() {
+        let demo = AppState::open(None, true).expect("demo state");
+        assert_eq!(demo.db_path_for_readonly(), None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "zinc-ro-path-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("library.sqlite").to_string_lossy().into_owned();
+        let st = AppState::open(Some(db_file.clone()), false).expect("file-backed state");
+        assert_eq!(st.db_path_for_readonly().as_deref(), Some(db_file.as_str()));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

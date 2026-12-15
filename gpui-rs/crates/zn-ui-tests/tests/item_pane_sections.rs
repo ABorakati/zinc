@@ -85,7 +85,7 @@ impl Rig<'_> {
 
     /// The order a fresh start of the app would use (it reads the saved preferences).
     fn order_after_restart(&self) -> Vec<ItemSection> {
-        open_state(&self.fixture).item_section_order
+        open_state(&self.fixture).item_section_order.clone()
     }
 }
 

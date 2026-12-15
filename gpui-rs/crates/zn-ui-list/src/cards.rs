@@ -1168,15 +1168,46 @@ fn card_list_edges(state: &gpui::ListState) -> ScrollEdges {
     ScrollEdges { top, bottom }
 }
 
-/// Snapshot of the last query and item prefix synced into `card_list_state`, used to
-/// distinguish progressive hydration appends and local expand/collapse edits (which can
-/// `splice` without resetting scroll or dropping wheel events) from view/filter/sort resets.
+/// Snapshot of the last query, item content, and structural state synced into `card_list_state`,
+/// used to:
+/// - skip redundant O(N) rebuilds when a background reload returns identical rows,
+/// - defer non-structural background reloads while active scrolling is in progress, and
+/// - distinguish progressive hydration appends and local expand/collapse edits (which can
+///   `splice` without resetting scroll or dropping wheel events) from view/filter/sort resets.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CardListSyncState {
     pub(crate) base_query_sig: u64,
     pub(crate) items_len: usize,
     pub(crate) first_item_key: Option<String>,
     pub(crate) last_item_key: Option<String>,
+    pub(crate) content_fingerprint: u64,
+    pub(crate) structure_sig: u64,
+    pub(crate) avg_card_h_bits: u32,
+}
+
+impl CardListSyncState {
+    fn same_rows(&self, other: &Self) -> bool {
+        self.base_query_sig == other.base_query_sig
+            && self.items_len == other.items_len
+            && self.first_item_key == other.first_item_key
+            && self.last_item_key == other.last_item_key
+            && self.content_fingerprint == other.content_fingerprint
+            && self.structure_sig == other.structure_sig
+    }
+
+    fn est_row_height(&self, loaded_height: f32, row_count: usize) -> f32 {
+        let avg_card = f32::from_bits(self.avg_card_h_bits);
+        let avg = if loaded_height.is_finite() && loaded_height > 0.0 && row_count > 0 {
+            loaded_height / row_count as f32
+        } else {
+            avg_card
+        };
+        if avg.is_finite() && avg > 0.0 {
+            avg.max(24.0)
+        } else {
+            96.0
+        }
+    }
 }
 
 fn card_base_query_sig(st: &AppState) -> u64 {
@@ -1208,12 +1239,179 @@ fn card_base_query_sig(st: &AppState) -> u64 {
     hasher.finish()
 }
 
+fn hash_single<T: Hash>(value: &T) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Order-independent fingerprint of collapsed groups, expanded items, and their loaded child rows.
+fn card_structure_sig(
+    collapsed_groups: &HashSet<String>,
+    expanded_items: &HashSet<String>,
+    item_children: &HashMap<String, Vec<ChildSummary>>,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    collapsed_groups.len().hash(&mut hasher);
+    let mut collapsed_acc = 0u64;
+    for key in collapsed_groups {
+        collapsed_acc ^= hash_single(key);
+    }
+    collapsed_acc.hash(&mut hasher);
+
+    expanded_items.len().hash(&mut hasher);
+    let mut expanded_acc = 0u64;
+    for key in expanded_items {
+        let mut h = DefaultHasher::new();
+        key.hash(&mut h);
+        if let Some(children) = item_children.get(key) {
+            children.len().hash(&mut h);
+            for child in children {
+                child.key.hash(&mut h);
+                child.item_type.hash(&mut h);
+                child.title.hash(&mut h);
+                child.content_type.hash(&mut h);
+                child.annotation_count.hash(&mut h);
+            }
+        }
+        expanded_acc ^= h.finish();
+    }
+    expanded_acc.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Lightweight, allocation-free content fingerprint over loaded items and group buckets.
+/// Only evaluated when `RowCacheKey` changes (never on scroll frames).
+fn items_content_fingerprint(
+    items: &[ItemSummary],
+    groups: &[zn_ui_state::ItemGroup],
+    total_items: i64,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    items.len().hash(&mut hasher);
+    total_items.hash(&mut hasher);
+    items.first().map(|it| it.key.as_str()).hash(&mut hasher);
+    items.last().map(|it| it.key.as_str()).hash(&mut hasher);
+    for item in items {
+        item.key.hash(&mut hasher);
+        item.item_type.hash(&mut hasher);
+        item.title.hash(&mut hasher);
+        item.creators_summary.hash(&mut hasher);
+        item.year.hash(&mut hasher);
+        item.publication.as_deref().hash(&mut hasher);
+        item.date_added.hash(&mut hasher);
+        field_str_ref(item, "dateModified").hash(&mut hasher);
+        if let Some(ref pa) = item.primary_attachment {
+            1u8.hash(&mut hasher);
+            pa.key.hash(&mut hasher);
+            pa.content_type.hash(&mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+        }
+        item.attachment_count.hash(&mut hasher);
+        item.note_count.hash(&mut hasher);
+        if let Some(ref tags) = item.tags {
+            tags.len().hash(&mut hasher);
+            for t in tags {
+                t.tag.hash(&mut hasher);
+            }
+        } else {
+            0usize.hash(&mut hasher);
+        }
+        has_abstract(item).hash(&mut hasher);
+        has_clean_doi(item).hash(&mut hasher);
+        has_item_citekey(item).hash(&mut hasher);
+        has_webpage(item).hash(&mut hasher);
+    }
+    groups.len().hash(&mut hasher);
+    for g in groups {
+        g.value.as_deref().hash(&mut hasher);
+        g.count.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn card_sync_state(st: &AppState) -> CardListSyncState {
     CardListSyncState {
         base_query_sig: card_base_query_sig(st),
         items_len: st.items.len(),
         first_item_key: st.items.first().map(|it| it.key.clone()),
         last_item_key: st.items.last().map(|it| it.key.clone()),
+        content_fingerprint: items_content_fingerprint(&st.items, &st.groups, st.total_items),
+        structure_sig: card_structure_sig(
+            &st.collapsed_groups,
+            &st.expanded_items,
+            &st.item_children,
+        ),
+        avg_card_h_bits: 0,
+    }
+}
+
+/// True when a background reload arrived mid-scroll for the exact same view/query/sort/group and
+/// expand/collapse state without shrinking or replacing the loaded prefix, so its O(N) row and
+/// `ListState` rebuild can safely defer until scrolling settles.
+fn can_defer_non_structural_reload(
+    is_scrolling: bool,
+    has_rendered_rows: bool,
+    prev: &CardListSyncState,
+    next_query_sig: u64,
+    next_structure_sig: u64,
+    next_items: &[ItemSummary],
+) -> bool {
+    is_scrolling
+        && has_rendered_rows
+        && prev.items_len > 0
+        && prev.base_query_sig == next_query_sig
+        && prev.structure_sig == next_structure_sig
+        && next_items.len() >= prev.items_len
+        && next_items.first().map(|it| it.key.as_str()) == prev.first_item_key.as_deref()
+}
+
+/// Update `card_thumbs` with the PDF attachment keys currently visible (plus a small buffer) in
+/// the card viewport so background decoding and frame-paced GPU promotion prioritize on-screen cards.
+pub(crate) fn sync_visible_thumb_keys(this: &ItemsPaneView, cx: &Context<ItemsPaneView>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (this, cx);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if this.card_rows.is_empty() {
+            this.card_thumbs
+                .set_visible_attachment_keys(std::iter::empty());
+            return;
+        }
+        let st = this.state.read(cx);
+        if matches!(st.card_tile_mode, CardTileMode::Off) {
+            this.card_thumbs
+                .set_visible_attachment_keys(std::iter::empty());
+            return;
+        }
+        let row_count = this.card_rows.len();
+        let top = this.card_list_state.logical_scroll_top();
+        let start_row = top.item_ix.min(row_count);
+        let vh = f32::from(this.card_list_state.viewport_bounds().size.height);
+        let end_row = if vh > 0.0 && this.scrollbar.model.rows() == row_count {
+            let top_y = this
+                .scrollbar
+                .model
+                .offset_of(start_row, f32::from(top.offset_in_item));
+            let (last_vis, _) = this.scrollbar.model.row_at(top_y + vh + 200.0);
+            (last_vis + 2).min(row_count)
+        } else {
+            (start_row + 20).min(row_count)
+        };
+        let vis_start = start_row.saturating_sub(2);
+        let keys = this.card_rows[vis_start..end_row]
+            .iter()
+            .filter_map(|row| {
+                let CardListRow::Item { item_index, .. } = row else {
+                    return None;
+                };
+                let item = st.items.get(*item_index)?;
+                crate::card_thumbs::pdf_attachment_key(item)
+            });
+        this.card_thumbs.set_visible_attachment_keys(keys);
     }
 }
 
@@ -1250,37 +1448,96 @@ pub(crate) fn render_cards_view(
     stretch: f32,
     cx: &mut Context<ItemsPaneView>,
 ) -> gpui::AnyElement {
-    let (row_key, is_empty, empty_msg, cur_sync, rows_rebuilt, splice_plan, all_selected) = {
+    let is_scrolling = this.card_thumbs.is_scrolling();
+    let (
+        row_key,
+        show_loading_skeleton,
+        dim_for_search,
+        compact_density,
+        is_empty,
+        empty_msg,
+        cur_sync,
+        rows_rebuilt,
+        deferred_reload,
+        skipped_identical,
+        splice_plan,
+        all_selected,
+    ) = {
         let st = this.state.read(cx);
         if st.selected_keys.len() <= 1 {
             this.scrollbar.drag_arm.clear();
         }
+        let compact_density = st.card_density == CardDensity::Compact;
+        let show_loading_skeleton = (st.view == LibraryView::Duplicates && st.duplicates_loading)
+            || (st.search_pending && st.items.is_empty());
+        let dim_for_search = st.search_pending && !st.items.is_empty();
         let key = crate::RowCacheKey::from_state(st);
         let mut rows_rebuilt = false;
+        let mut deferred_reload = false;
+        let mut skipped_identical = false;
         let mut cur_sync: Option<CardListSyncState> = None;
         let mut splice_plan: Option<(usize, usize, usize)> = None;
-        if this.card_rows_key != Some(key) {
-            let new_rows = build_card_rows(st);
-            let sync = card_sync_state(st);
+        if !show_loading_skeleton && this.card_rows_key != Some(key) {
+            let has_rendered_rows =
+                !this.card_rows.is_empty() && this.card_list_count == this.card_rows.len();
             let prev = &this.scrollbar.card_sync;
-            let same_prefix = prev.items_len > 0
-                && this.card_list_count == this.card_rows.len()
-                && this.card_list_count > 0
-                && prev.base_query_sig == sync.base_query_sig
-                && st.items.len() >= prev.items_len
-                && st.items.first().map(|it| it.key.as_str()) == prev.first_item_key.as_deref()
-                && st
-                    .items
-                    .get(prev.items_len - 1)
-                    .map(|it| it.key.as_str())
-                    == prev.last_item_key.as_deref();
-            if same_prefix {
-                splice_plan = diff_card_rows(&this.card_rows, &new_rows);
+            let next_query_sig = card_base_query_sig(st);
+            let next_structure_sig = card_structure_sig(
+                &st.collapsed_groups,
+                &st.expanded_items,
+                &st.item_children,
+            );
+            if can_defer_non_structural_reload(
+                is_scrolling,
+                has_rendered_rows,
+                prev,
+                next_query_sig,
+                next_structure_sig,
+                &st.items,
+            ) {
+                deferred_reload = true;
+            } else {
+                let sync = CardListSyncState {
+                    base_query_sig: next_query_sig,
+                    items_len: st.items.len(),
+                    first_item_key: st.items.first().map(|it| it.key.clone()),
+                    last_item_key: st.items.last().map(|it| it.key.clone()),
+                    content_fingerprint: items_content_fingerprint(
+                        &st.items,
+                        &st.groups,
+                        st.total_items,
+                    ),
+                    structure_sig: next_structure_sig,
+                    avg_card_h_bits: prev.avg_card_h_bits,
+                };
+                if has_rendered_rows && prev.same_rows(&sync) {
+                    // Background reload returned identical rows: skip rebuilding `card_rows`,
+                    // `ScrollModel`, and `ListState`.
+                    this.card_rows_key = Some(key);
+                    skipped_identical = true;
+                } else {
+                    let new_rows = build_card_rows(st);
+                    let same_prefix = prev.items_len > 0
+                        && this.card_list_count == this.card_rows.len()
+                        && this.card_list_count > 0
+                        && prev.base_query_sig == sync.base_query_sig
+                        && st.items.len() >= prev.items_len
+                        && st.items.first().map(|it| it.key.as_str())
+                            == prev.first_item_key.as_deref()
+                        && st
+                            .items
+                            .get(prev.items_len - 1)
+                            .map(|it| it.key.as_str())
+                            == prev.last_item_key.as_deref();
+                    if same_prefix {
+                        splice_plan = diff_card_rows(&this.card_rows, &new_rows);
+                    }
+                    this.card_rows = new_rows;
+                    this.card_rows_key = Some(key);
+                    cur_sync = Some(sync);
+                    rows_rebuilt = true;
+                }
             }
-            this.card_rows = new_rows;
-            this.card_rows_key = Some(key);
-            cur_sync = Some(sync);
-            rows_rebuilt = true;
         }
         let is_empty = st.items.is_empty() || this.card_rows.is_empty();
         let empty_msg = match st.view {
@@ -1292,14 +1549,40 @@ pub(crate) fn render_cards_view(
         let all_selected = !is_empty && crate::toolbar::are_all_items_selected(st);
         (
             key,
+            show_loading_skeleton,
+            dim_for_search,
+            compact_density,
             is_empty,
             empty_msg,
             cur_sync,
             rows_rebuilt,
+            deferred_reload,
+            skipped_identical,
             splice_plan,
             all_selected,
         )
     };
+
+    if deferred_reload {
+        this.card_thumbs.request_settle_notify(cx);
+    }
+
+    if show_loading_skeleton {
+        if this.card_list_count != 0 {
+            this.card_list_state.reset(0);
+            this.card_list_count = 0;
+        }
+        this.scrollbar.card_sync = CardListSyncState::default();
+        return div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .size_full()
+            .overflow_hidden()
+            .child(zn_ui_theme::skeleton::list_rows(8, compact_density, theme))
+            .into_any_element();
+    }
 
     let row_count = this.card_rows.len();
 
@@ -1333,52 +1616,53 @@ pub(crate) fn render_cards_view(
     let layout_key = card_layout_key(&cfg, tier, theme.scale);
     let layout_changed = this.card_layout_key != Some(layout_key);
 
-    // Heights of every row (each card's own height, fixed header and child heights) let the
-    // scrollbar size and place its thumb for the whole list, including rows still loading in the
-    // background. Cached across scroll frames so scrolling stays O(1) instead of rebuilding prefix
-    // sums for all rows.
-    let sb_key = (row_key, ViewMode::Cards, theme.scale.to_bits());
+    // Heights of every row (each card's own height, fixed header and child heights) are computed
+    // in a SINGLE pass per rebuild and reused for both `ScrollModel` and `CardListSyncState`.
+    // When a background reload returned identical rows (or was deferred mid-scroll), skip the
+    // height pass completely.
+    let effective_row_key = if deferred_reload {
+        this.card_rows_key.unwrap_or(row_key)
+    } else {
+        row_key
+    };
+    let sb_key = (effective_row_key, ViewMode::Cards, theme.scale.to_bits());
+    if skipped_identical && !layout_changed && this.scrollbar.model.rows() == row_count {
+        this.scrollbar_model_key = Some(sb_key);
+    }
     if layout_changed || this.scrollbar_model_key != Some(sb_key) {
         let st = this.state.read(cx);
         let m = CardMetrics::new(cfg.density == CardDensity::Compact, theme.scale);
         let (header_h, child_h, child_tail) =
             crate::scrollbar::card_heights(cfg.density == CardDensity::Compact, theme.scale);
         let unloaded = (st.total_items.max(0) as usize).saturating_sub(st.items.len());
-        let est_unloaded_h = if unloaded > 0 && !st.items.is_empty() {
-            let sum: f32 = st
-                .items
-                .iter()
-                .map(|item| card_item_height_of_with_metrics(item, &cfg, tier, &m))
-                .sum();
-            sum / st.items.len() as f32
-        } else {
-            0.0
-        };
-        this.scrollbar.model = crate::scrollbar::card_model(
+        let fallback_h = st
+            .items
+            .first()
+            .map(|item| card_item_height_of_with_metrics(item, &cfg, tier, &m))
+            .unwrap_or(96.0);
+        let (model, avg_card_h) = crate::scrollbar::card_model_single_pass(
             &this.card_rows,
             |ix| {
                 st.items
                     .get(ix)
                     .map(|item| card_item_height_of_with_metrics(item, &cfg, tier, &m))
-                    .unwrap_or(est_unloaded_h)
+                    .unwrap_or(fallback_h)
             },
-            est_unloaded_h,
+            fallback_h,
             header_h,
             child_h,
             child_tail,
             unloaded,
         );
+        this.scrollbar.model = model;
+        this.scrollbar.card_sync.avg_card_h_bits = avg_card_h.to_bits();
         this.scrollbar_model_key = Some(sb_key);
     }
 
-    let est_row_h = {
-        let avg = this.scrollbar.model.loaded_height() / row_count.max(1) as f32;
-        if avg.is_finite() && avg > 0.0 {
-            avg.max(24.0)
-        } else {
-            96.0
-        }
-    };
+    let est_row_h = this
+        .scrollbar
+        .card_sync
+        .est_row_height(this.scrollbar.model.loaded_height(), row_count);
 
     let mut did_reset = false;
     let mut did_remeasure = false;
@@ -1403,14 +1687,17 @@ pub(crate) fn render_cards_view(
             did_reset = true;
         }
         this.card_list_count = row_count;
-        if let Some(sync) = cur_sync {
+        if let Some(mut sync) = cur_sync {
+            sync.avg_card_h_bits = this.scrollbar.card_sync.avg_card_h_bits;
             this.scrollbar.card_sync = sync;
         }
-    } else if this.card_list_count != row_count {
+    } else if !deferred_reload && this.card_list_count != row_count {
         this.card_list_state
             .reset_with_uniform_height(row_count, px(est_row_h));
         this.card_list_count = row_count;
-        this.scrollbar.card_sync = card_sync_state(this.state.read(cx));
+        let mut sync = card_sync_state(this.state.read(cx));
+        sync.avg_card_h_bits = this.scrollbar.card_sync.avg_card_h_bits;
+        this.scrollbar.card_sync = sync;
         did_reset = true;
     }
 
@@ -1423,6 +1710,8 @@ pub(crate) fn render_cards_view(
         }
         this.card_layout_key = Some(layout_key);
     }
+
+    sync_visible_thumb_keys(this, cx);
 
     let list_state = this.card_list_state.clone();
     let edge_state = this.card_list_state.clone();
@@ -1451,6 +1740,7 @@ pub(crate) fn render_cards_view(
         .min_h_0()
         .w_full()
         .overflow_hidden()
+        .when(dim_for_search, |d| d.opacity(0.65))
         .on_children_prepainted(move |bounds, _window, cx| {
             let width = bounds
                 .iter()
@@ -3868,5 +4158,68 @@ mod tests {
 
         // Completely disjoint rows signal full reset
         assert_eq!(diff_card_rows(&[hdr("2026", 1)], &[hdr("2020", 1)]), None);
+    }
+
+    #[test]
+    fn content_fingerprint_and_scroll_deferral_distinguish_identical_and_structural_reloads() {
+        let item_a = sample_item("A1", "Paper 1", Some(2026), 1, 0);
+        let item_b = sample_item("B1", "Paper 2", Some(2025), 0, 1);
+        let items = vec![item_a.clone(), item_b.clone()];
+
+        let fp1 = items_content_fingerprint(&items, &[], 2);
+        let fp2 = items_content_fingerprint(&items, &[], 2);
+        assert_eq!(fp1, fp2, "identical reloads produce the same fingerprint");
+
+        // Changing dateModified or primary_attachment must invalidate the fingerprint.
+        let mut modified = items.clone();
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "dateModified".into(),
+            Value::String("2026-06-01T00:00:00Z".into()),
+        );
+        modified[0].fields = Some(fields);
+        assert_ne!(fp1, items_content_fingerprint(&modified, &[], 2));
+
+        let mut with_pdf = items.clone();
+        with_pdf[0].primary_attachment = Some(
+            serde_json::from_value(serde_json::json!({
+                "key": "ATT1",
+                "contentType": "application/pdf"
+            }))
+            .expect("primary attachment"),
+        );
+        assert_ne!(fp1, items_content_fingerprint(&with_pdf, &[], 2));
+
+        // Non-structural hydration append defers while scrolling, but structural or query changes do not.
+        let prev = CardListSyncState {
+            base_query_sig: 42,
+            items_len: 2,
+            first_item_key: Some("A1".into()),
+            last_item_key: Some("B1".into()),
+            content_fingerprint: fp1,
+            structure_sig: 7,
+            avg_card_h_bits: 110.0_f32.to_bits(),
+        };
+        let mut hydrated = items.clone();
+        hydrated.push(sample_item("C1", "Paper 3", Some(2024), 0, 0));
+
+        assert!(can_defer_non_structural_reload(
+            true, true, &prev, 42, 7, &hydrated
+        ));
+        assert!(!can_defer_non_structural_reload(
+            false, true, &prev, 42, 7, &hydrated
+        ));
+        assert!(
+            !can_defer_non_structural_reload(true, true, &prev, 99, 7, &hydrated),
+            "query/sort/view change must never defer"
+        );
+        assert!(
+            !can_defer_non_structural_reload(true, true, &prev, 42, 8, &hydrated),
+            "expand/collapse interaction must never defer"
+        );
+        assert!(
+            !can_defer_non_structural_reload(true, true, &prev, 42, 7, &items[..1]),
+            "shrinking items must never defer"
+        );
     }
 }

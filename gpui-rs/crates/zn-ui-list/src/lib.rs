@@ -12,6 +12,9 @@ pub use crate::menus::{item_context_menu, tools_menu};
 pub use crate::scrollbar::ScrollbarGeometry;
 mod toolbar;
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::mem::discriminant;
+
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::ExternalPaths;
 use gpui::{
@@ -20,11 +23,9 @@ use gpui::{
     ParentElement, Pixels, Point, Render, ScrollStrategy, Styled, Subscription,
     UniformListScrollHandle, Window, div, px,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use zn_ui_state::LibraryView;
 use zn_ui_state::{
-    ActiveTab, AppState, CardDensity, CardTileMode, CitationCopy, GroupBy, MenuAction,
-    QuickSearchMode, ToastKind, ViewMode,
+    ActiveTab, AppState, CardDensity, CardTileMode, CardViewConfig, CitationCopy, GroupBy,
+    LibraryView, MenuAction, QuickSearchMode, SortLevel, TableColumnAction, ToastKind, ViewMode,
 };
 use zn_ui_theme::{ElasticScroll, TextInputEvent, ThemeTokens, ZnTextInput, glass_panel, hot_call};
 
@@ -111,6 +112,224 @@ impl RowCacheKey {
                 .iter()
                 .map(|key| st.item_children.get(key).map_or(0, Vec::len))
                 .sum(),
+        }
+    }
+}
+
+/// Compact snapshot of every `AppState` and `ThemeTokens` field rendered by `ItemsPaneView`
+/// (toolbar, tag filter bar, sort bar, duplicates banner, cards, table, and fulltext hits).
+/// Used in `cx.observe(&state, ...)` to skip full-list repaints on unrelated state updates
+/// (toasts, sync status, background service polls, item-pane detail loads, unrelated settings).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ListObserveSnapshot {
+    rows_key: RowCacheKey,
+    groups_len: usize,
+    items_ptr: usize,
+    selected_len: usize,
+    selected_ptr: usize,
+    selected_hash: u64,
+    primary_selected: Option<String>,
+    focus_index: usize,
+    view: LibraryView,
+    library_id: i64,
+    active_tab: ActiveTab,
+    view_mode: ViewMode,
+    qmode: QuickSearchMode,
+    filter_query: String,
+    search_pending: bool,
+    duplicates_loading: bool,
+    duplicate_count: i64,
+    duplicate_groups_len: usize,
+    tag_filter: Vec<String>,
+    sort_levels: Vec<SortLevel>,
+    card_cfg: CardViewConfig,
+    elastic_scrolling: bool,
+    visible_columns: Vec<String>,
+    column_widths_hash: u64,
+    plugin_columns_hash: u64,
+    pending_table_column_action: Option<u64>,
+    pending_scroll_to_item: Option<String>,
+    pending_title_edit: Option<String>,
+    collapsed_groups_hash: u64,
+    expanded_items_hash: u64,
+    tag_colors_hash: u64,
+    read_keys_len: usize,
+    selected_unread_mask: u16,
+    fulltext_hits_len: usize,
+    fulltext_hits_ptr: usize,
+    fulltext_total: i64,
+    theme_sig: u64,
+    db_path: String,
+}
+
+fn hash_str_set_xor(set: &std::collections::HashSet<String>) -> u64 {
+    let mut acc = 0u64;
+    for s in set {
+        let mut h = DefaultHasher::new();
+        s.hash(&mut h);
+        acc ^= h.finish();
+    }
+    acc
+}
+
+impl ListObserveSnapshot {
+    fn from_state(st: &AppState, theme: Option<&ThemeTokens>) -> Self {
+        let selected_hash = {
+            let mut h = DefaultHasher::new();
+            let len = st.selected_keys.len();
+            len.hash(&mut h);
+            if len <= 16 {
+                for k in &st.selected_keys {
+                    k.hash(&mut h);
+                }
+            } else {
+                st.selected_keys[0].hash(&mut h);
+                st.selected_keys[len / 2].hash(&mut h);
+                st.selected_keys[len - 1].hash(&mut h);
+            }
+            h.finish()
+        };
+
+        let column_widths_hash = {
+            let mut acc = 0u64;
+            for (k, v) in &st.column_widths {
+                let mut h = DefaultHasher::new();
+                k.hash(&mut h);
+                v.to_bits().hash(&mut h);
+                acc ^= h.finish();
+            }
+            acc
+        };
+
+        let plugin_columns_hash = {
+            let mut h = DefaultHasher::new();
+            st.plugins.columns.len().hash(&mut h);
+            for c in &st.plugins.columns {
+                c.plugin_id.hash(&mut h);
+                c.id.hash(&mut h);
+                c.label.hash(&mut h);
+                c.width.to_bits().hash(&mut h);
+            }
+            st.plugins.plugins.len().hash(&mut h);
+            for p in &st.plugins.plugins {
+                p.id.hash(&mut h);
+                p.enabled.hash(&mut h);
+            }
+            h.finish()
+        };
+
+        let pending_table_column_action = st.pending_table_column_action.as_ref().map(|act| {
+            let mut h = DefaultHasher::new();
+            match act {
+                TableColumnAction::AutofitColumn(col) => {
+                    1u8.hash(&mut h);
+                    col.hash(&mut h);
+                }
+                TableColumnAction::AutofitAllColumns => 2u8.hash(&mut h),
+                TableColumnAction::FitColumnsToWindow => 3u8.hash(&mut h),
+            }
+            h.finish()
+        });
+
+        let tag_colors_hash = {
+            let mut acc = 0u64;
+            for (k, tc) in &st.tag_colors {
+                let mut h = DefaultHasher::new();
+                k.hash(&mut h);
+                tc.name.hash(&mut h);
+                tc.color.hash(&mut h);
+                tc.position.hash(&mut h);
+                acc ^= h.finish();
+            }
+            acc
+        };
+
+        let mut selected_unread_mask = 0u16;
+        if let Some(ref pk) = st.primary_selected
+            && st.is_key_unread_in_list(pk)
+        {
+            selected_unread_mask |= 1;
+        }
+        for (idx, key) in st.selected_keys.iter().take(15).enumerate() {
+            if st.is_key_unread_in_list(key) {
+                selected_unread_mask |= 1u16 << (idx + 1);
+            }
+        }
+
+        let theme_sig = {
+            let mut h = DefaultHasher::new();
+            discriminant(&st.theme_mode).hash(&mut h);
+            st.system_dark.hash(&mut h);
+            discriminant(&st.color_scheme).hash(&mut h);
+            st.custom_accent.hash(&mut h);
+            discriminant(&st.font_choice).hash(&mut h);
+            st.base_font_size.to_bits().hash(&mut h);
+            discriminant(&st.title_font).hash(&mut h);
+            discriminant(&st.card_surface).hash(&mut h);
+            discriminant(&st.section_header).hash(&mut h);
+            discriminant(&st.base_palette).hash(&mut h);
+            discriminant(&st.contrast_level).hash(&mut h);
+            discriminant(&st.corner_style).hash(&mut h);
+            discriminant(&st.item_header_style).hash(&mut h);
+            discriminant(&st.journal_color_style).hash(&mut h);
+            st.custom_journal.hash(&mut h);
+            st.custom_theme.is_some().hash(&mut h);
+            if let Some(t) = theme {
+                t.dark.hash(&mut h);
+                t.scale.to_bits().hash(&mut h);
+                t.base_size.to_bits().hash(&mut h);
+                t.primary.h.to_bits().hash(&mut h);
+                t.primary.s.to_bits().hash(&mut h);
+                t.primary.l.to_bits().hash(&mut h);
+                t.background.l.to_bits().hash(&mut h);
+                t.card.l.to_bits().hash(&mut h);
+                t.foreground.l.to_bits().hash(&mut h);
+                t.radius_lg.to_bits().hash(&mut h);
+                t.font_sans.hash(&mut h);
+                t.font_title.hash(&mut h);
+            }
+            h.finish()
+        };
+
+        Self {
+            rows_key: RowCacheKey::from_state(st),
+            groups_len: st.groups.len(),
+            items_ptr: st.items.as_ptr() as usize,
+            selected_len: st.selected_keys.len(),
+            selected_ptr: st.selected_keys.as_ptr() as usize,
+            selected_hash,
+            primary_selected: st.primary_selected.clone(),
+            focus_index: st.focus_index,
+            view: st.view.clone(),
+            library_id: st.library_id,
+            active_tab: st.active_tab.clone(),
+            view_mode: st.view_mode,
+            qmode: st.qmode,
+            filter_query: st.filter_query.clone(),
+            search_pending: st.search_pending,
+            duplicates_loading: st.duplicates_loading,
+            duplicate_count: st.duplicate_count,
+            duplicate_groups_len: st.duplicate_groups.len(),
+            tag_filter: st.tag_filter.clone(),
+            sort_levels: st.sort_levels.clone(),
+            card_cfg: st.card_view_config(),
+            elastic_scrolling: st.elastic_scrolling,
+            visible_columns: st.visible_columns.clone(),
+            column_widths_hash,
+            plugin_columns_hash,
+            pending_table_column_action,
+            pending_scroll_to_item: st.pending_scroll_to_item().map(str::to_owned),
+            pending_title_edit: st.pending_title_edit.clone(),
+            collapsed_groups_hash: hash_str_set_xor(&st.collapsed_groups),
+            expanded_items_hash: hash_str_set_xor(&st.expanded_items),
+            tag_colors_hash,
+            read_keys_len: st.read_keys.len(),
+            selected_unread_mask,
+            fulltext_hits_len: st.fulltext_hits.len(),
+            fulltext_hits_ptr: st.fulltext_hits.as_ptr() as usize,
+            fulltext_total: st.fulltext_total,
+            theme_sig,
+            db_path: st.db_path.clone(),
         }
     }
 }
@@ -224,14 +443,17 @@ impl ItemsPaneView {
 
         let input_for_state = search_input.clone();
         let mut last_is_ft = initial_is_ft;
+        let mut last_snapshot =
+            ListObserveSnapshot::from_state(state.read(cx), cx.try_global::<ThemeTokens>());
 
         let sub_state = cx.observe(&state, move |this, st_entity, cx| {
             hot_call(|| {
-                let (query, is_ft) = {
+                let (query, is_ft, has_prewarms) = {
                     let st = st_entity.read(cx);
                     (
                         st.filter_query.clone(),
                         st.qmode == QuickSearchMode::Fulltext,
+                        st.has_pending_thumb_prewarms(),
                     )
                 };
                 let placeholder_changed = is_ft != last_is_ft;
@@ -239,7 +461,7 @@ impl ItemsPaneView {
 
                 // Render the card thumbnails of just-added PDFs now, even for cards scrolled
                 // off-screen, so they show at once when the user reaches them.
-                if st_entity.read(cx).has_pending_thumb_prewarms() {
+                if has_prewarms {
                     let (att_keys, cfg) = st_entity.update(cx, |st, _| {
                         (st.take_pending_thumb_prewarms(), st.card_view_config())
                     });
@@ -258,22 +480,33 @@ impl ItemsPaneView {
                     }
                 }
 
-                input_for_state.update(cx, |inp, cx| {
-                    if placeholder_changed {
-                        inp.set_placeholder(
-                            if is_ft {
-                                "Search full text…"
-                            } else {
-                                "Search titles, authors, year…"
-                            },
-                            cx,
-                        );
-                    }
-                    if inp.text() != query {
-                        inp.set_text(query, cx);
-                    }
-                });
-                cx.notify();
+                let text_differs = input_for_state.read(cx).text() != query;
+                if placeholder_changed || text_differs {
+                    input_for_state.update(cx, |inp, cx| {
+                        if placeholder_changed {
+                            inp.set_placeholder(
+                                if is_ft {
+                                    "Search full text…"
+                                } else {
+                                    "Search titles, authors, year…"
+                                },
+                                cx,
+                            );
+                        }
+                        if inp.text() != query {
+                            inp.set_text(query, cx);
+                        }
+                    });
+                }
+
+                let next_snapshot = ListObserveSnapshot::from_state(
+                    st_entity.read(cx),
+                    cx.try_global::<ThemeTokens>(),
+                );
+                if next_snapshot != last_snapshot {
+                    last_snapshot = next_snapshot;
+                    cx.notify();
+                }
             })
         });
 
@@ -333,7 +566,7 @@ impl ItemsPaneView {
             ViewMode::Cards => {
                 let cur = self.card_list_state.logical_scroll_top();
                 let prev = self.last_card_scroll_top.replace(cur);
-                if same_rows
+                if (same_rows || self.card_thumbs.is_scrolling())
                     && prev.is_some_and(|p| {
                         p.item_ix != cur.item_ix
                             || (f32::from(p.offset_in_item) - f32::from(cur.offset_in_item)).abs()
@@ -914,6 +1147,8 @@ impl ItemsPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let render_started = std::time::Instant::now();
         let theme = cx.global::<ThemeTokens>().clone();
         let (in_fulltext, view_mode, cur_rows_key) = {
             let st = self.state.read(cx);
@@ -925,11 +1160,14 @@ impl ItemsPaneView {
         };
 
         // Detect scroll offset changes before promoting uploads or rendering cards so active
-        // scroll frames stay free of new background thumbnail work and GPU upload bursts.
+        // scroll frames stay free of UI-side GPU upload bursts.
         self.detect_scroll_activity(in_fulltext, view_mode, cur_rows_key, cx);
-        // Promote up to MAX_GPU_UPLOADS_PER_FRAME newly completed thumbnails/favicons, then drop
-        // evicted/cleared images from GPUI's GPU sprite atlas BEFORE painting so freed tiles can
-        // be reused immediately and never leak.
+        if !in_fulltext && view_mode == ViewMode::Cards {
+            crate::cards::sync_visible_thumb_keys(self, cx);
+        }
+        // Promote up to MAX_GPU_UPLOADS_PER_FRAME newly completed thumbnails/favicons (visible
+        // cards first, bounded to 4 ms/frame), then drop evicted/cleared images from GPUI's GPU
+        // sprite atlas BEFORE painting so freed tiles can be reused immediately and never leak.
         self.card_thumbs.promote_ready_images(window);
         self.card_thumbs.drain_dropped_images(window);
 
@@ -961,6 +1199,27 @@ impl ItemsPaneView {
             window.request_animation_frame();
         }
         self.apply_pending_reveal_scroll(in_fulltext, view_mode, window, cx);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            thread_local! {
+                static LAST_LIST_FRAME: std::cell::Cell<Option<std::time::Instant>> =
+                    const { std::cell::Cell::new(None) };
+            }
+            let now = std::time::Instant::now();
+            let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+            let frame_dt_ms = LAST_LIST_FRAME
+                .with(|cell| cell.replace(Some(now)))
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            let scrolling = self.card_thumbs.is_scrolling();
+            if render_ms >= 24.0 {
+                log::warn!(
+                    "[zinc::scroll] list mode={view_mode:?} render_ms={render_ms:.1} frame_dt_ms={frame_dt_ms:.1} scrolling={scrolling} rows={}",
+                    self.card_rows.len()
+                );
+            }
+        }
 
         let mut root = glass_panel(&theme)
             .flex()

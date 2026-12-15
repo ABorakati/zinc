@@ -1919,11 +1919,12 @@ pub fn render_notes_section(
             for note in notes {
                 let nk = note.key.clone();
                 let is_open = open_note_key.as_deref() == Some(nk.as_str());
-                let note_html = view.load_note_html(&nk, cx);
+                let note_html = view.load_note_html_cached(&nk, "", cx);
+                let preview = view.load_note_preview_cached(&nk, "", &note_html, cx);
                 let display_title = if !note.title.trim().is_empty() {
                     note.title.clone()
                 } else {
-                    first_note_title(&note_html)
+                    preview.fallback_title
                 };
                 let hover_bg = theme.accent;
                 let row_bg = if is_open {
@@ -1953,7 +1954,7 @@ pub fn render_notes_section(
                     None
                 };
 
-                let backlinks = collect_annotation_backlinks(&parse_zotero_note_html(&note_html));
+                let backlinks = preview.backlinks;
                 let backlink_strip = if backlinks.is_empty() {
                     None
                 } else {
@@ -2127,6 +2128,7 @@ pub fn render_notes_section(
                                             this.open_note_key = None;
                                             this.note_view_mode = NoteViewMode::Rich;
                                         }
+                                        this.invalidate_note_cache(&nk);
                                         this.state.update(cx, |s, cx| {
                                             s.set_items_deleted(&[nk.clone()], true, cx);
                                         });
@@ -3606,12 +3608,26 @@ pub fn render_related_section(
     )
 }
 
-struct AnnotationBackLinkInfo {
-    text: String,
-    color: Option<String>,
-    page_label: Option<String>,
-    attachment_key: Option<String>,
-    page_index: usize,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AnnotationBackLinkInfo {
+    pub text: String,
+    pub color: Option<String>,
+    pub page_label: Option<String>,
+    pub attachment_key: Option<String>,
+    pub page_index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedNotePreview {
+    pub fallback_title: String,
+    pub backlinks: Vec<AnnotationBackLinkInfo>,
+}
+
+pub(crate) fn compute_note_preview(note_html: &str) -> CachedNotePreview {
+    CachedNotePreview {
+        fallback_title: first_note_title(note_html),
+        backlinks: collect_annotation_backlinks(&parse_zotero_note_html(note_html)),
+    }
 }
 
 fn collect_annotation_backlinks(blocks: &[NoteBlock]) -> Vec<AnnotationBackLinkInfo> {

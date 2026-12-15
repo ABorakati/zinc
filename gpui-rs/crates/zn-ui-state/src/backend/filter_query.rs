@@ -15,6 +15,12 @@ use gpui::AppContext as _;
 /// How long typing must pause before the list is searched.
 pub const FILTER_QUERY_DEBOUNCE: Duration = Duration::from_millis(180);
 
+/// First page size on `wasm32`, where the remaining pages hydrate cooperatively across frames.
+#[cfg(target_arch = "wasm32")]
+const WASM_FIRST_PAGE_ITEMS: i64 = 200;
+#[cfg(target_arch = "wasm32")]
+const WASM_HYDRATE_PAGE_SIZE: i64 = 400;
+
 /// What one list query needs, copied out of `AppState` so it can run on another thread.
 pub(super) enum ItemsQuery {
     Fulltext {
@@ -23,12 +29,11 @@ pub(super) enum ItemsQuery {
     },
     List {
         opts: ListOptions,
-        /// With more than one tag the database filters on the first and the rest are checked
-        /// here; empty or one tag is left to the database.
-        tags: Vec<String>,
         group_by_key: Option<&'static str>,
         /// Load every page now instead of a first page (the rest follows in the background).
         load_everything: bool,
+        /// Pre-fetch the first row's `ItemDetail` on the worker thread (for view/library switches).
+        fetch_first_detail: bool,
     },
 }
 
@@ -37,8 +42,8 @@ pub(super) enum ItemsQueryResult {
     Fulltext(Option<(i64, Vec<SearchHit>)>),
     List {
         loaded: Option<(Vec<ItemSummary>, i64)>,
-        /// `None` when the several-tags filter ran: the groups are counted from the items.
-        groups: Option<Vec<ItemGroup>>,
+        groups: Vec<ItemGroup>,
+        first_detail: Option<ItemDetail>,
     },
 }
 
@@ -59,36 +64,31 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery) -> ItemsQu
         }
         ItemsQuery::List {
             mut opts,
-            tags,
             group_by_key,
             load_everything,
+            fetch_first_detail,
         } => {
-            let mut loaded = if load_everything {
+            let loaded = if load_everything {
                 list_all_items(db, &mut opts)
             } else {
                 list_items(db, &opts).ok().map(|l| (l.items, l.total))
             };
-            if tags.len() > 1 {
-                if let Some((items, total)) = loaded.as_mut() {
-                    items.retain(|it| {
-                        it.tags.as_ref().is_some_and(|have| {
-                            tags.iter().all(|want| have.iter().any(|t| t.tag == *want))
-                        })
-                    });
-                    *total = items.len() as i64;
-                    return ItemsQueryResult::List {
-                        loaded,
-                        groups: None,
-                    };
-                }
-            }
+            let first_detail = if fetch_first_detail {
+                loaded
+                    .as_ref()
+                    .and_then(|(items, _)| items.first())
+                    .and_then(|first| get_item_detail(db, &first.key).ok().flatten())
+            } else {
+                None
+            };
             let groups = group_by_key
                 .and_then(|by| list_item_groups(db, by, opts.dir.as_deref(), &opts).ok())
                 .map(|g| g.groups)
                 .unwrap_or_default();
             ItemsQueryResult::List {
                 loaded,
-                groups: Some(groups),
+                groups,
+                first_detail,
             }
         }
     }
@@ -97,7 +97,15 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery) -> ItemsQu
 impl AppState {
     /// Can the list be read on a second, read-only connection? (File-backed libraries on the
     /// desktop only.)
-    fn background_reads_ok(&self) -> bool {
+    /// True when interactive UI mutations (view/sort/group switches, duplicate scans,
+    /// import/export) should run off the UI thread. The real desktop app opens via
+    /// `AppState::open_fast` (`fast_boot == true`), while synchronous headless UI tests use
+    /// `AppState::open` (`fast_boot == false`).
+    pub(super) fn async_ui_ops_ok(&self) -> bool {
+        self.fast_boot && self.background_reads_ok()
+    }
+
+    pub(super) fn background_reads_ok(&self) -> bool {
         #[cfg(target_arch = "wasm32")]
         {
             false
@@ -117,27 +125,23 @@ impl AppState {
                 library_id: self.library_id,
             };
         }
-        let needs_client_filter = self.tag_filter.len() > 1;
-        // A small first page keeps the UI responsive; the rest of the view is loaded on a
-        // background connection (file-backed libraries only). Everything else loads fully now.
-        let load_everything = needs_client_filter || !self.background_reads_ok();
-        let opts = self.build_list_options(
-            if load_everything {
-                ITEM_PAGE_SIZE
-            } else {
-                FIRST_PAGE_ITEMS
-            },
-            0,
-        );
+        // A small first page keeps the UI responsive; the rest of the view hydrates in the
+        // background (read-only connection on desktop, yielding timer loop on wasm32).
+        // In-memory / demo libraries load fully right away so synchronous tests see all rows.
+        #[cfg(target_arch = "wasm32")]
+        let (load_everything, first_limit) = (false, WASM_FIRST_PAGE_ITEMS);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (load_everything, first_limit) = if !self.background_reads_ok() {
+            (true, ITEM_PAGE_SIZE)
+        } else {
+            (false, FIRST_PAGE_ITEMS)
+        };
+        let opts = self.build_list_options(first_limit, 0);
         ItemsQuery::List {
             opts,
-            tags: if needs_client_filter {
-                self.tag_filter.clone()
-            } else {
-                Vec::new()
-            },
             group_by_key: self.group_by.api_key(),
             load_everything,
+            fetch_first_detail: self.select_first_after_query,
         }
     }
 
@@ -150,6 +154,8 @@ impl AppState {
         self.cancel_background_hydration();
         self.search_generation = self.search_generation.wrapping_add(1);
         self.search_pending = false;
+        let select_first = std::mem::take(&mut self.select_first_after_query);
+        let mut first_detail_loaded: Option<ItemDetail> = None;
         match result {
             ItemsQueryResult::Fulltext(found) => {
                 if let Some((total, hits)) = found {
@@ -157,32 +163,124 @@ impl AppState {
                     self.fulltext_hits = hits;
                 }
             }
-            ItemsQueryResult::List { loaded, groups } => {
+            ItemsQueryResult::List {
+                loaded,
+                groups,
+                first_detail,
+            } => {
                 self.fulltext_hits.clear();
                 self.fulltext_total = 0;
+                first_detail_loaded = first_detail;
                 if let Some((items, total)) = loaded {
                     self.total_items = total;
                     self.items = items;
                 }
-                match groups {
-                    None => {
-                        self.groups = compute_groups_from_items(&self.items, self.group_by);
-                    }
-                    Some(groups) => {
-                        self.groups = groups;
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            if self.background_reads_ok()
-                                && (self.items.len() as i64) < self.total_items
-                            {
-                                self.spawn_background_hydration();
-                            }
-                        }
+                self.groups = groups;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if self.background_reads_ok()
+                        && (self.items.len() as i64) < self.total_items
+                    {
+                        self.spawn_background_hydration();
                     }
                 }
             }
         }
-        self.reconcile_selection(fulltext);
+        if select_first && !fulltext {
+            if let Some(first) = self.items.first().map(|i| i.key.clone()) {
+                self.selected_keys = vec![first.clone()];
+                self.primary_selected = Some(first);
+                self.focus_index = 0;
+                self.invalidate_selection_cache();
+                if let Some(det) = first_detail_loaded {
+                    self.selected_detail = Some(det);
+                } else {
+                    self.load_selected_detail_sync();
+                }
+            } else {
+                self.selected_keys.clear();
+                self.primary_selected = None;
+                self.focus_index = 0;
+                self.invalidate_selection_cache();
+                self.selected_detail = None;
+            }
+            self.sync_services_selection();
+        } else {
+            self.reconcile_selection(fulltext);
+        }
+    }
+
+    /// Run the active list query off the UI thread on file-backed desktop libraries, or
+    /// synchronously on `:memory:`, demo, and browser libraries (with cooperative page
+    /// hydration on `wasm32`).
+    pub(super) fn reload_items_async_or_sync(&mut self, cx: &mut Context<Self>) {
+        if self.async_ui_ops_ok() {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.cancel_background_hydration();
+            self.search_generation = self.search_generation.wrapping_add(1);
+            self.search_pending = true;
+            self.spawn_filter_query(self.search_generation, Duration::ZERO, cx);
+        } else {
+            self.reload_items_sync();
+            #[cfg(target_arch = "wasm32")]
+            self.spawn_wasm_hydration_if_needed(cx);
+        }
+    }
+
+    /// On `wasm32`, incrementally hydrate pages beyond the first 200 items across yielding
+    /// event-loop turns so large browser libraries never freeze the tab.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn spawn_wasm_hydration_if_needed(&mut self, cx: &mut Context<Self>) {
+        if self.fulltext_results_shown() || (self.items.len() as i64) >= self.total_items {
+            return;
+        }
+        if self.wasm_hydration_gen == self.boot_generation {
+            return;
+        }
+        let search_gen = self.search_generation;
+        let boot_gen = self.boot_generation;
+        let library_id = self.library_id;
+        self.wasm_hydration_gen = boot_gen;
+        let mut opts = self.build_list_options(WASM_HYDRATE_PAGE_SIZE, self.items.len() as i64);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor().timer(Duration::ZERO).await;
+                let keep_going = this
+                    .update(cx, |st, cx| {
+                        if st.search_generation != search_gen
+                            || st.boot_generation != boot_gen
+                            || st.library_id != library_id
+                        {
+                            return false;
+                        }
+                        let offset = st.items.len() as i64;
+                        if offset >= st.total_items {
+                            return false;
+                        }
+                        opts.offset = Some(offset);
+                        match list_items(&*st.db, &opts) {
+                            Ok(page) => {
+                                let n = page.items.len();
+                                st.total_items = page.total;
+                                st.items.extend(page.items);
+                                st.bump_items_revision();
+                                let more = n > 0 && (st.items.len() as i64) < st.total_items;
+                                if !more {
+                                    st.reconcile_selection(false);
+                                }
+                                cx.notify();
+                                more
+                            }
+                            Err(_) => false,
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// The search box changed to `q`. The text is kept at once; the list follows after a pause.
@@ -278,6 +376,7 @@ impl AppState {
         }
         self.filter_query_runs += 1;
         self.reload_items_sync();
+        self.spawn_wasm_hydration_if_needed(cx);
         cx.notify();
         None
     }
@@ -295,7 +394,10 @@ impl AppState {
             return;
         }
         match result {
-            Some(result) => self.apply_items_result(result),
+            Some(result) => {
+                self.apply_items_result(result);
+                self.bump_items_revision();
+            }
             None => self.reload_items_sync(),
         }
         cx.notify();

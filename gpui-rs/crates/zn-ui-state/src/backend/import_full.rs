@@ -1,12 +1,20 @@
 //! Full text and file import flow shared by the desktop import entry points.
 
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{AsyncApp, WeakEntity};
 use gpui::Context;
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
+use zn_base::traits::SqlBackend;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::items::{CreateItemOptions, create_item};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::rusqlite_backend::RusqliteBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ops::{ImportDuplicatePolicy, ImportTextRequest, ImportTextResult, import_text_into_library};
 #[cfg(not(target_arch = "wasm32"))]
@@ -17,6 +25,8 @@ use zn_sync::import::endnote::{EndnoteImportOptions, EndnoteImportReport, import
 use zn_sync::import::mendeley::MendeleyImportResult;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::import::papers3::{Papers3ImportOptions, Papers3ImportReport, import_papers3};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_wasm_runtime::TranslatorCatalog;
 
 use crate::types::ToastKind;
 
@@ -163,7 +173,147 @@ fn format_text_import_toast(result: &ImportTextResult) -> (String, String) {
     (title, detail)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn try_translator_fallback_on_db(
+    db: &dyn SqlBackend,
+    translators: &TranslatorCatalog,
+    library_id: i64,
+    raw: &str,
+) -> Option<usize> {
+    let tr_res = translators.import_text(raw, None).ok()?;
+    if tr_res.items.is_empty() {
+        return None;
+    }
+    let mut count = 0usize;
+    for item in tr_res.items {
+        if let Value::Object(mut map) = item {
+            if !map.contains_key("itemType") {
+                if let Some(Value::Object(inner)) = map.get("data").cloned() {
+                    map = inner;
+                }
+            }
+            map.entry("itemType".to_owned())
+                .or_insert_with(|| Value::String("journalArticle".into()));
+            if create_item(db, &map, Some(library_id), CreateItemOptions::default()).is_ok() {
+                count += 1;
+            }
+        }
+    }
+    (count > 0).then_some(count)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_text_import_on_db(
+    db: &dyn SqlBackend,
+    translators: &TranslatorCatalog,
+    library_id: i64,
+    text: String,
+    base_path: Option<PathBuf>,
+    format: &str,
+    auto_tag: bool,
+    auto_attach_pdfs: bool,
+    import_duplicates: bool,
+) -> Result<TextImportOutcome, String> {
+    let trimmed_fmt = format.trim();
+    let format_opt = (!trimmed_fmt.is_empty() && !trimmed_fmt.eq_ignore_ascii_case("auto"))
+        .then(|| trimmed_fmt.to_owned());
+    let request = ImportTextRequest {
+        text: text.clone(),
+        format: format_opt,
+        base_path,
+        collection_key: None,
+        collection_name: None,
+        auto_tag,
+        auto_attach_pdfs,
+        duplicate_policy: if import_duplicates {
+            ImportDuplicatePolicy::Import
+        } else {
+            ImportDuplicatePolicy::Skip
+        },
+    };
+    match import_text_into_library(db, request) {
+        Ok(result) => {
+            if result.created == 0
+                && result.skipped == 0
+                && result.errors.is_empty()
+                && let Some(count) =
+                    try_translator_fallback_on_db(db, translators, library_id, &text)
+            {
+                return Ok(TextImportOutcome::TranslatorFallback(count));
+            }
+            Ok(TextImportOutcome::Native(result))
+        }
+        Err(error) => {
+            if let Some(count) = try_translator_fallback_on_db(db, translators, library_id, &text) {
+                return Ok(TextImportOutcome::TranslatorFallback(count));
+            }
+            Err(error.to_string())
+        }
+    }
+}
+
 impl AppState {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_async_import(&mut self, label: String, cx: &mut Context<Self>) -> Option<u64> {
+        if self.import_in_progress {
+            self.toast("Import already in progress", None, ToastKind::Info, cx);
+            return None;
+        }
+        self.import_in_progress = true;
+        let toast_id = self.upsert_toast(None, "Importing…", Some(label), ToastKind::Info, cx);
+        Some(toast_id)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_text_import_outcome(
+        &mut self,
+        outcome: Result<TextImportOutcome, String>,
+        auto_attach_pdfs: bool,
+        progress_toast: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            Ok(TextImportOutcome::Native(result)) => {
+                if result.attachments > 0 {
+                    self.queue_missing_file_index(cx);
+                }
+                if auto_attach_pdfs {
+                    for key in &result.item_keys {
+                        self.find_and_attach_pdf_quiet(key.clone(), cx);
+                    }
+                }
+                let (title, detail) = format_text_import_toast(&result);
+                let kind = if result.errors.is_empty() {
+                    ToastKind::Success
+                } else {
+                    ToastKind::Info
+                };
+                if let Some(id) = progress_toast {
+                    self.upsert_toast(Some(id), title, Some(detail), kind, cx);
+                } else {
+                    self.toast(title, Some(detail), kind, cx);
+                }
+            }
+            Ok(TextImportOutcome::TranslatorFallback(count)) => {
+                self.queue_missing_file_index(cx);
+                let title = format!("Imported {count} item(s)");
+                let detail = Some("Imported via translator fallback".to_owned());
+                if let Some(id) = progress_toast {
+                    self.upsert_toast(Some(id), title, detail, ToastKind::Success, cx);
+                } else {
+                    self.toast(title, detail, ToastKind::Success, cx);
+                }
+            }
+            Err(error) => {
+                if let Some(id) = progress_toast {
+                    self.upsert_toast(Some(id), "Import failed", Some(error), ToastKind::Error, cx);
+                } else {
+                    self.toast("Import failed", Some(error), ToastKind::Error, cx);
+                }
+            }
+        }
+    }
+
     /// Imports a text format with the choices from the import dialog.
     pub fn import_from_path_with_options(
         &mut self,
@@ -214,21 +364,8 @@ impl AppState {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let text = match std::fs::read_to_string(path) {
-                Ok(text) => text,
-                Err(error) => {
-                    self.toast(
-                        "Could not read file",
-                        Some(format!("{}: {error}", path.display())),
-                        ToastKind::Error,
-                        cx,
-                    );
-                    return;
-                }
-            };
-            self.import_text_with_options(
-                text,
-                path.parent(),
+            self.import_text_file_with_options(
+                path,
                 format,
                 auto_tag,
                 auto_attach_pdfs,
@@ -236,6 +373,92 @@ impl AppState {
                 cx,
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_text_file_with_options(
+        &mut self,
+        path: &Path,
+        format: &str,
+        auto_tag: bool,
+        auto_attach_pdfs: bool,
+        import_duplicates: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.async_ui_ops_ok() {
+            let path_buf = path.to_path_buf();
+            let Some(progress_toast) =
+                self.begin_async_import(path_buf.display().to_string(), cx)
+            else {
+                return;
+            };
+            let db_path = self.db_path.clone();
+            let library_id = self.library_id;
+            let translators = self.translators.clone();
+            let format_owned = format.to_owned();
+            let db_guard = self.services.begin_db_self_write();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let _db_guard = db_guard;
+                        let text = std::fs::read_to_string(&path_buf).map_err(|error| {
+                            format!("Could not read {}: {error}", path_buf.display())
+                        })?;
+                        let db = RusqliteBackend::open_existing(&db_path)
+                            .map_err(|e| format!("Could not open library: {e}"))?;
+                        let outcome = run_text_import_on_db(
+                            &db,
+                            &translators,
+                            library_id,
+                            text,
+                            path_buf.parent().map(Path::to_path_buf),
+                            &format_owned,
+                            auto_tag,
+                            auto_attach_pdfs,
+                            import_duplicates,
+                        );
+                        drop(db);
+                        outcome
+                    })
+                    .await;
+                let _ = this.update(cx, |st, cx| {
+                    st.import_in_progress = false;
+                    if res.is_ok() {
+                        st.reload_all_async(cx);
+                    }
+                    st.finish_text_import_outcome(
+                        res,
+                        auto_attach_pdfs,
+                        Some(progress_toast),
+                        cx,
+                    );
+                });
+            })
+            .detach();
+            return;
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.toast(
+                    "Could not read file",
+                    Some(format!("{}: {error}", path.display())),
+                    ToastKind::Error,
+                    cx,
+                );
+                return;
+            }
+        };
+        self.import_text_with_options(
+            text,
+            path.parent(),
+            format,
+            auto_tag,
+            auto_attach_pdfs,
+            import_duplicates,
+            cx,
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -262,11 +485,91 @@ impl AppState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_db_import_job<F>(
+        &mut self,
+        label: String,
+        err_title: &'static str,
+        cx: &mut Context<Self>,
+        work: F,
+    ) where
+        F: FnOnce(&RusqliteBackend, &str) -> Result<(String, String, bool), String>
+            + Send
+            + 'static,
+    {
+        let Some(progress_toast) = self.begin_async_import(label, cx) else {
+            return;
+        };
+        let db_path = self.db_path.clone();
+        let db_guard = self.services.begin_db_self_write();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _db_guard = db_guard;
+                    let db = RusqliteBackend::open_existing(&db_path)
+                        .map_err(|e| format!("Could not open library: {e}"))?;
+                    let outcome = work(&db, &db_path);
+                    drop(db);
+                    outcome
+                })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                st.import_in_progress = false;
+                match res {
+                    Ok((title, detail, clean)) => {
+                        st.reload_all_async(cx);
+                        st.queue_missing_file_index(cx);
+                        st.upsert_toast(
+                            Some(progress_toast),
+                            title,
+                            Some(detail),
+                            if clean {
+                                ToastKind::Success
+                            } else {
+                                ToastKind::Info
+                            },
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        st.upsert_toast(
+                            Some(progress_toast),
+                            err_title,
+                            Some(err),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn import_mendeley_path(
         &mut self,
         path: &Path,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if self.async_ui_ops_ok() {
+            let path_str = path.to_string_lossy().into_owned();
+            let label = path.display().to_string();
+            self.spawn_db_import_job(label, "Mendeley Desktop import failed", cx, move |db, db_path| {
+                let opts = zn_sync::import::mendeley::MendeleyImportOptions {
+                    path: path_str,
+                    collection_name: None,
+                    collection_key: None,
+                    link_files: false,
+                };
+                let report =
+                    zn_sync::import::mendeley::import_mendeley(db, Some(db_path), None, &opts)
+                        .map_err(|e| e.to_string())?;
+                let (title, detail) = format_mendeley_import_toast(&report);
+                Ok((title, detail, report.errors.is_empty()))
+            });
+            return Ok(());
+        }
         let report = self.run_mendeley_import_sync(path)?;
         self.queue_missing_file_index(cx);
         let (title, detail) = format_mendeley_import_toast(&report);
@@ -295,6 +598,20 @@ impl AppState {
         path: &Path,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if self.async_ui_ops_ok() {
+            let path_buf = path.to_path_buf();
+            let label = path_buf.display().to_string();
+            self.spawn_db_import_job(label, "EndNote library import failed", cx, move |db, db_path| {
+                let opts = EndnoteImportOptions {
+                    db_file: Some(db_path.to_owned()),
+                    ..Default::default()
+                };
+                let report = import_endnote(db, &path_buf, &opts).map_err(|e| e.to_string())?;
+                let (title, detail) = format_endnote_import_toast(&report);
+                Ok((title, detail, report.errors.is_empty()))
+            });
+            return Ok(());
+        }
         let opts = EndnoteImportOptions {
             db_file: self.active_target_db_file(),
             ..Default::default()
@@ -324,6 +641,20 @@ impl AppState {
         path: &Path,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if self.async_ui_ops_ok() {
+            let path_buf = path.to_path_buf();
+            let label = path_buf.display().to_string();
+            self.spawn_db_import_job(label, "Citavi project import failed", cx, move |db, db_path| {
+                let opts = CitaviImportOptions {
+                    target_db_file: Some(db_path.to_owned()),
+                    ..Default::default()
+                };
+                let report = import_citavi(db, &path_buf, &opts).map_err(|e| e.to_string())?;
+                let (title, detail) = format_citavi_import_toast(&report);
+                Ok((title, detail, report.errors.is_empty()))
+            });
+            return Ok(());
+        }
         let opts = CitaviImportOptions {
             target_db_file: self.active_target_db_file(),
             ..Default::default()
@@ -353,6 +684,20 @@ impl AppState {
         path: &Path,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if self.async_ui_ops_ok() {
+            let path_buf = path.to_path_buf();
+            let label = path_buf.display().to_string();
+            self.spawn_db_import_job(label, "Papers 3 library import failed", cx, move |db, db_path| {
+                let opts = Papers3ImportOptions {
+                    target_db_file: Some(db_path.to_owned()),
+                    ..Default::default()
+                };
+                let report = import_papers3(db, &path_buf, &opts).map_err(|e| e.to_string())?;
+                let (title, detail) = format_papers3_import_toast(&report);
+                Ok((title, detail, report.errors.is_empty()))
+            });
+            return Ok(());
+        }
         let opts = Papers3ImportOptions {
             target_db_file: self.active_target_db_file(),
             ..Default::default()
@@ -377,40 +722,74 @@ impl AppState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn try_translator_fallback_import_sync(&mut self, raw: &str) -> Option<usize> {
-        let tr_res = self.translators.import_text(raw, None).ok()?;
-        if tr_res.items.is_empty() {
-            return None;
-        }
-        let mut count = 0usize;
-        for item in tr_res.items {
-            if let Value::Object(mut map) = item {
-                if !map.contains_key("itemType") {
-                    if let Some(Value::Object(inner)) = map.get("data").cloned() {
-                        map = inner;
+    pub(super) fn import_zotero_sqlite_path(
+        &mut self,
+        path: &Path,
+        allow_mendeley_fallback: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.async_ui_ops_ok() {
+            let path_buf = path.to_path_buf();
+            let label = path_buf.display().to_string();
+            self.spawn_db_import_job(
+                label,
+                "Zotero library import failed",
+                cx,
+                move |db, db_path| match zn_services::import_zotero_sqlite(&path_buf, db) {
+                    Ok(summary) => Ok((
+                        format!("Imported {} Zotero item(s)", summary.items),
+                        format!("{} collections", summary.collections),
+                        true,
+                    )),
+                    Err(zot_err) => {
+                        if allow_mendeley_fallback {
+                            let opts = zn_sync::import::mendeley::MendeleyImportOptions {
+                                path: path_buf.to_string_lossy().into_owned(),
+                                collection_name: None,
+                                collection_key: None,
+                                link_files: false,
+                            };
+                            if let Ok(report) = zn_sync::import::mendeley::import_mendeley(
+                                db,
+                                Some(db_path),
+                                None,
+                                &opts,
+                            ) {
+                                let (title, detail) = format_mendeley_import_toast(&report);
+                                return Ok((title, detail, report.errors.is_empty()));
+                            }
+                        }
+                        Err(zot_err.to_string())
                     }
+                },
+            );
+            return;
+        }
+        match zn_services::import_zotero_sqlite(path, &*self.db) {
+            Ok(summary) => {
+                self.queue_missing_file_index(cx);
+                self.services.acknowledge_db_self_write();
+                self.reload_all_sync();
+                self.load_selected_detail_sync();
+                self.toast(
+                    format!("Imported {} Zotero item(s)", summary.items),
+                    Some(format!("{} collections", summary.collections)),
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(zot_err) => {
+                if allow_mendeley_fallback && self.import_mendeley_path(path, cx).is_ok() {
+                    return;
                 }
-                map.entry("itemType".to_owned())
-                    .or_insert_with(|| Value::String("journalArticle".into()));
-                if create_item(
-                    &*self.db,
-                    &map,
-                    Some(self.library_id),
-                    CreateItemOptions::default(),
-                )
-                .is_ok()
-                {
-                    count += 1;
-                }
+                self.toast(
+                    "Zotero library import failed",
+                    Some(zot_err.to_string()),
+                    ToastKind::Error,
+                    cx,
+                );
             }
         }
-        if count == 0 {
-            return None;
-        }
-        self.services.acknowledge_db_self_write();
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
-        Some(count)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -423,44 +802,21 @@ impl AppState {
         auto_attach_pdfs: bool,
         import_duplicates: bool,
     ) -> Result<TextImportOutcome, String> {
-        let trimmed_fmt = format.trim();
-        let format_opt = (!trimmed_fmt.is_empty() && !trimmed_fmt.eq_ignore_ascii_case("auto"))
-            .then(|| trimmed_fmt.to_owned());
-        let request = ImportTextRequest {
-            text: text.clone(),
-            format: format_opt,
-            base_path: base_path.map(Path::to_path_buf),
-            collection_key: None,
-            collection_name: None,
+        let outcome = run_text_import_on_db(
+            &*self.db,
+            &self.translators,
+            self.library_id,
+            text,
+            base_path.map(Path::to_path_buf),
+            format,
             auto_tag,
             auto_attach_pdfs,
-            duplicate_policy: if import_duplicates {
-                ImportDuplicatePolicy::Import
-            } else {
-                ImportDuplicatePolicy::Skip
-            },
-        };
-        match import_text_into_library(&*self.db, request) {
-            Ok(result) => {
-                if result.created == 0
-                    && result.skipped == 0
-                    && result.errors.is_empty()
-                    && let Some(count) = self.try_translator_fallback_import_sync(&text)
-                {
-                    return Ok(TextImportOutcome::TranslatorFallback(count));
-                }
-                self.services.acknowledge_db_self_write();
-                self.reload_all_sync();
-                self.load_selected_detail_sync();
-                Ok(TextImportOutcome::Native(result))
-            }
-            Err(error) => {
-                if let Some(count) = self.try_translator_fallback_import_sync(&text) {
-                    return Ok(TextImportOutcome::TranslatorFallback(count));
-                }
-                Err(error.to_string())
-            }
-        }
+            import_duplicates,
+        )?;
+        self.services.acknowledge_db_self_write();
+        self.reload_all_sync();
+        self.load_selected_detail_sync();
+        Ok(outcome)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -474,46 +830,61 @@ impl AppState {
         import_duplicates: bool,
         cx: &mut Context<Self>,
     ) {
-        match self.run_text_import_sync(
+        if self.async_ui_ops_ok() {
+            let label = base_path
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format.to_owned());
+            let Some(progress_toast) = self.begin_async_import(label, cx) else {
+                return;
+            };
+            let db_path = self.db_path.clone();
+            let library_id = self.library_id;
+            let translators = self.translators.clone();
+            let base_buf = base_path.map(Path::to_path_buf);
+            let format_owned = format.to_owned();
+            let db_guard = self.services.begin_db_self_write();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let _db_guard = db_guard;
+                        let db = RusqliteBackend::open_existing(&db_path)
+                            .map_err(|e| format!("Could not open library: {e}"))?;
+                        let outcome = run_text_import_on_db(
+                            &db,
+                            &translators,
+                            library_id,
+                            text,
+                            base_buf,
+                            &format_owned,
+                            auto_tag,
+                            auto_attach_pdfs,
+                            import_duplicates,
+                        );
+                        drop(db);
+                        outcome
+                    })
+                    .await;
+                let _ = this.update(cx, |st, cx| {
+                    st.import_in_progress = false;
+                    if res.is_ok() {
+                        st.reload_all_async(cx);
+                    }
+                    st.finish_text_import_outcome(res, auto_attach_pdfs, Some(progress_toast), cx);
+                });
+            })
+            .detach();
+            return;
+        }
+        let outcome = self.run_text_import_sync(
             text,
             base_path,
             format,
             auto_tag,
             auto_attach_pdfs,
             import_duplicates,
-        ) {
-            Ok(TextImportOutcome::Native(result)) => {
-                if result.attachments > 0 {
-                    self.queue_missing_file_index(cx);
-                }
-                if auto_attach_pdfs {
-                    for key in &result.item_keys {
-                        self.find_and_attach_pdf_quiet(key.clone(), cx);
-                    }
-                }
-                let (title, detail) = format_text_import_toast(&result);
-                self.toast(
-                    title,
-                    Some(detail),
-                    if result.errors.is_empty() {
-                        ToastKind::Success
-                    } else {
-                        ToastKind::Info
-                    },
-                    cx,
-                );
-            }
-            Ok(TextImportOutcome::TranslatorFallback(count)) => {
-                self.queue_missing_file_index(cx);
-                self.toast(
-                    format!("Imported {count} item(s)"),
-                    Some("Imported via translator fallback".to_owned()),
-                    ToastKind::Success,
-                    cx,
-                );
-            }
-            Err(error) => self.toast("Import failed", Some(error), ToastKind::Error, cx),
-        }
+        );
+        self.finish_text_import_outcome(outcome, auto_attach_pdfs, None, cx);
     }
 }
 

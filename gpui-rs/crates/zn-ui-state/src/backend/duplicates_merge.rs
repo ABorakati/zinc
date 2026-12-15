@@ -529,8 +529,13 @@ impl AppState {
         match zn_services::mark_set_not_duplicates(&*self.db, &keys) {
             Ok(()) => {
                 self.services.acknowledge_db_self_write();
-                self.refresh_duplicates();
+                let marked: std::collections::HashSet<&str> =
+                    keys.iter().map(String::as_str).collect();
+                self.duplicate_groups
+                    .retain(|g| !g.keys.iter().all(|k| marked.contains(k.as_str())));
+                self.duplicate_count = self.duplicate_groups.len() as i64;
                 self.duplicate_merge = None;
+                self.refresh_duplicates_async(cx);
                 self.toast(
                     "Marked items as not duplicates",
                     None,
@@ -562,27 +567,48 @@ impl AppState {
         };
         let count = session.items.len();
         let (master_key, other_keys, field_choices) = session.merge_input();
+        let trashed_keys = other_keys.clone();
         match zn_services::merge_duplicate_set(&*self.db, master_key, other_keys, field_choices) {
             Ok(detail) => {
                 self.services.acknowledge_db_self_write();
                 self.duplicate_merge = None;
-                self.reload_all_sync();
+                let trashed: std::collections::HashSet<&str> =
+                    trashed_keys.iter().map(String::as_str).collect();
+                for group in &mut self.duplicate_groups {
+                    group.keys.retain(|k| !trashed.contains(k.as_str()));
+                }
+                self.duplicate_groups.retain(|g| g.keys.len() >= 2);
+                self.duplicate_count = self.duplicate_groups.len() as i64;
                 let master = detail
                     .data
                     .get("key")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or_default();
-                if !master.is_empty() {
-                    if let Some(index) = self.items.iter().position(|i| i.key == master) {
-                        self.focus_index = index;
+                if self.async_ui_ops_ok() {
+                    if !master.is_empty() {
+                        self.selected_keys = vec![master.clone()];
+                        self.primary_selected = Some(master);
+                        self.invalidate_selection_cache();
+                        self.sync_services_selection();
                     }
-                    self.selected_keys = vec![master.clone()];
-                    self.primary_selected = Some(master);
-                    self.load_selected_detail_sync();
-                    self.sync_services_selection();
+                    self.reload_all_async(cx);
+                } else {
+                    self.reload_all_sync();
+                    if !master.is_empty() {
+                        if let Some(index) = self.items.iter().position(|i| i.key == master) {
+                            self.focus_index = index;
+                        }
+                        self.selected_keys = vec![master.clone()];
+                        self.primary_selected = Some(master);
+                        self.invalidate_selection_cache();
+                        self.load_selected_detail_sync();
+                        self.sync_services_selection();
+                    }
+                    if !self.duplicates_loaded {
+                        self.refresh_duplicates();
+                    }
                 }
-                self.refresh_duplicates();
                 self.toast(
                     format!("Merged {count} duplicate items"),
                     None,

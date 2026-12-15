@@ -5,6 +5,11 @@
 //! and renders it. The results come from the compiled SQL engine (`saved_search_full`), not
 //! from filtering the loaded page in memory.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{AsyncApp, WeakEntity};
 use gpui::{
     div, px, AnyElement, AppContext, Context, Entity, FontWeight, Hsla, InteractiveElement,
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
@@ -19,6 +24,9 @@ use zn_ui_theme::{
 };
 
 use crate::OverlayHostView;
+
+#[cfg(not(target_arch = "wasm32"))]
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(180);
 
 struct Row {
     field: String,
@@ -36,6 +44,9 @@ pub struct AdvancedSearchState {
     expanded_picker: Option<(usize, bool)>,
     more_fields_open: bool,
     preview: SavedSearchPreview,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    preview_generation: u64,
+    preview_loading: bool,
 }
 
 impl Default for AdvancedSearchState {
@@ -48,6 +59,8 @@ impl Default for AdvancedSearchState {
             expanded_picker: None,
             more_fields_open: false,
             preview: SavedSearchPreview::default(),
+            preview_generation: 0,
+            preview_loading: false,
         }
     }
 }
@@ -67,14 +80,45 @@ impl AdvancedSearchState {
     fn refresh_preview(
         &mut self,
         state: &Entity<AppState>,
-        cx: &Context<OverlayHostView>,
+        cx: &mut Context<OverlayHostView>,
     ) {
+        self.preview_generation = self.preview_generation.wrapping_add(1);
         let conditions = self.conditions(cx);
+        let has_active = conditions.iter().any(|c| !c.value.trim().is_empty());
+        if !has_active {
+            self.preview = SavedSearchPreview::default();
+            self.preview_loading = false;
+            return;
+        }
         let options = self.options;
         let match_all = self.match_all;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if state.read(cx).db_path_for_readonly().is_some() {
+            let generation = self.preview_generation;
+            self.preview_loading = true;
+            cx.spawn(async move |this: WeakEntity<OverlayHostView>, cx: &mut AsyncApp| {
+                cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.advanced_search.preview_generation != generation {
+                        return;
+                    }
+                    view.advanced_search.preview = view
+                        .state
+                        .read(cx)
+                        .preview_saved_search(match_all, &conditions, options, 100);
+                    view.advanced_search.preview_loading = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         self.preview = state
             .read(cx)
             .preview_saved_search(match_all, &conditions, options, 100);
+        self.preview_loading = false;
     }
 
     fn suggested_name(&self, cx: &Context<OverlayHostView>) -> String {
@@ -100,6 +144,8 @@ impl AdvancedSearchState {
         state: &Entity<AppState>,
         cx: &mut Context<OverlayHostView>,
     ) {
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.preview_loading = false;
         let conditions = self.conditions(cx);
         let options = self.options;
         let match_all = self.match_all;
@@ -175,6 +221,8 @@ pub fn open_new(
     st.options = SavedSearchOptions::default();
     st.expanded_picker = None;
     st.more_fields_open = false;
+    st.preview = SavedSearchPreview::default();
+    st.preview_loading = false;
     st.rows = vec![make_row("title", "contains", "", cx)];
     st.refresh_preview(state, cx);
 }
@@ -190,6 +238,8 @@ pub fn open_edit(
     st.edit_key = Some(key.to_owned());
     st.expanded_picker = None;
     st.more_fields_open = false;
+    st.preview = SavedSearchPreview::default();
+    st.preview_loading = false;
     match def {
         Some(def) => {
             st.match_all = def.match_all;
@@ -644,7 +694,9 @@ fn results_block(
     hover_bg: Hsla,
     cx: &mut Context<OverlayHostView>,
 ) -> AnyElement {
-    let headline = if let Some(error) = st.preview.error.as_deref() {
+    let headline = if st.preview_loading && st.preview.items.is_empty() {
+        "Searching…".to_owned()
+    } else if let Some(error) = st.preview.error.as_deref() {
         error.to_owned()
     } else if active_count == 0 {
         "Enter a value to search".to_owned()
@@ -661,7 +713,7 @@ fn results_block(
     } else {
         format!("{} results", st.preview.total)
     };
-    let failed = st.preview.error.is_some();
+    let failed = !st.preview_loading && st.preview.error.is_some();
 
     let mut rows = div()
         .id("ss-results")
@@ -669,61 +721,72 @@ fn results_block(
         .flex()
         .flex_col()
         .max_h(px(150.))
-        .overflow_y_scroll();
-    for (index, item) in st.preview.items.iter().enumerate() {
-        let key = item.key.clone();
-        let title = if item.title.trim().is_empty() {
-            "(untitled)".to_owned()
-        } else {
-            item.title.clone()
-        };
-        let creators = item.creators_summary.clone();
-        let year = item.year.map(|y| y.to_string()).unwrap_or_default();
-        let icon_name = item_type_icon(&item.item_type);
+        .overflow_y_scroll()
+        .when(st.preview_loading && !st.preview.items.is_empty(), |d| {
+            d.opacity(0.55)
+        });
+    if st.preview_loading && st.preview.items.is_empty() {
         rows = rows.child(
             div()
-                .id(("ss-hit", index))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .rounded(px(5.))
-                .px(px(4.))
-                .py(px(2.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    open_result(this, key.clone(), cx);
-                }))
-                .child(icon(icon_name, 13., theme.muted_foreground))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(12.5 * theme.scale))
-                        .text_color(theme.foreground)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .max_w(px(160.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(11. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .child(creators),
-                )
-                .child(
-                    div()
-                        .w(px(36.))
-                        .text_size(px(11. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .child(year),
-                ),
+                .p(px(6.))
+                .child(zn_ui_theme::skeleton::list_rows(4, true, theme)),
         );
+    } else {
+        for (index, item) in st.preview.items.iter().enumerate() {
+            let key = item.key.clone();
+            let title = if item.title.trim().is_empty() {
+                "(untitled)".to_owned()
+            } else {
+                item.title.clone()
+            };
+            let creators = item.creators_summary.clone();
+            let year = item.year.map(|y| y.to_string()).unwrap_or_default();
+            let icon_name = item_type_icon(&item.item_type);
+            rows = rows.child(
+                div()
+                    .id(("ss-hit", index))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(5.))
+                    .px(px(4.))
+                    .py(px(2.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        open_result(this, key.clone(), cx);
+                    }))
+                    .child(icon(icon_name, 13., theme.muted_foreground))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.foreground)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(160.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(creators),
+                    )
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .text_size(px(11. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(year),
+                    ),
+            );
+        }
     }
 
     div()
@@ -916,6 +979,8 @@ pub fn render(
                         .whitespace_nowrap()
                         .child(if active_count == 0 {
                             "Enter a value to preview".to_owned()
+                        } else if st.preview_loading && st.preview.items.is_empty() {
+                            "Searching…".to_owned()
                         } else if st.preview.total == 1 {
                             "1 matching item".to_owned()
                         } else {

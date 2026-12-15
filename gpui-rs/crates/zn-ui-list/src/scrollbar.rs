@@ -184,6 +184,7 @@ impl ScrollModel {
 /// Row model for the card list: group headers and expanded child rows have fixed heights, and
 /// every card its own (`item_h` of the card's item index), so the model's running heights match
 /// the list exactly. Rows still loading count `est_unloaded_h` each.
+#[cfg(test)]
 pub(crate) fn card_model(
     rows: &[CardListRow],
     item_h: impl Fn(usize) -> f32,
@@ -216,6 +217,57 @@ pub(crate) fn card_model(
         headers,
         tail: (unloaded_rows as f32 * est_unloaded_h).max(0.0),
     }
+}
+
+/// Single-pass card list scrollbar model: evaluates `item_h` at most once per visible item row,
+/// computes the average card height in the same pass for unloaded tail estimation, and returns
+/// `(ScrollModel, avg_item_h)` so the caller can reuse both for `CardListSyncState` and list
+/// height hints without measuring every item twice.
+pub(crate) fn card_model_single_pass(
+    rows: &[CardListRow],
+    mut item_h: impl FnMut(usize) -> f32,
+    fallback_unloaded_h: f32,
+    header_h: f32,
+    child_h: f32,
+    last_child_tail: f32,
+    unloaded_rows: usize,
+) -> (ScrollModel, f32) {
+    let mut tops = Vec::with_capacity(rows.len() + 1);
+    let mut headers = Vec::new();
+    let mut y = 0.0f32;
+    let mut item_sum = 0.0f32;
+    let mut item_count = 0usize;
+    tops.push(y);
+    for (i, r) in rows.iter().enumerate() {
+        let h = match r {
+            CardListRow::GroupHeader { .. } => {
+                headers.push(i);
+                header_h
+            }
+            CardListRow::Item { item_index, .. } => {
+                let ih = item_h(*item_index).max(0.0);
+                item_sum += ih;
+                item_count += 1;
+                ih
+            }
+            CardListRow::Child { is_last, .. } => {
+                child_h + if *is_last { last_child_tail } else { 0.0 }
+            }
+        };
+        y += h.max(0.0);
+        tops.push(y);
+    }
+    let avg_item_h = if item_count > 0 {
+        item_sum / item_count as f32
+    } else {
+        fallback_unloaded_h.max(0.0)
+    };
+    let model = ScrollModel {
+        tops,
+        headers,
+        tail: (unloaded_rows as f32 * avg_item_h).max(0.0),
+    };
+    (model, avg_item_h)
 }
 
 /// Row model for the table: every row is the same height.
@@ -1078,5 +1130,33 @@ mod tests {
         assert!(v.chars().count() <= 29, "{v}");
         assert_eq!(sort_value_label(&it, "itemType").unwrap(), "Journal Article");
         assert!(sort_value_label(&it, "doesNotExist").is_none());
+    }
+
+    #[test]
+    fn card_model_single_pass_evaluates_each_item_once_and_estimates_tail() {
+        let heights = [80.0_f32, 120.0, 160.0];
+        let rows = vec![
+            header("2025", 3),
+            CardListRow::Item { item_index: 0, expanded: false },
+            CardListRow::Item { item_index: 1, expanded: false },
+            CardListRow::Item { item_index: 2, expanded: false },
+        ];
+        let mut calls = 0usize;
+        let (model, avg) = card_model_single_pass(
+            &rows,
+            |ix| {
+                calls += 1;
+                heights[ix]
+            },
+            96.0,
+            40.0,
+            36.0,
+            0.0,
+            5,
+        );
+        assert_eq!(calls, 3, "each item height must be computed exactly once");
+        assert!((avg - 120.0).abs() < 0.001);
+        assert!((model.loaded_height() - (40.0 + 80.0 + 120.0 + 160.0)).abs() < 0.001);
+        assert!((model.total_height() - (model.loaded_height() + 5.0 * 120.0)).abs() < 0.001);
     }
 }

@@ -456,10 +456,15 @@ pub fn ensure_font_family_loaded(cx: &mut App, family: &str) {
 }
 
 /// Locate and register all of Zinc's bundled Google Fonts TTFs with GPUI's text system.
-/// Safe to call multiple times: already-registered files are skipped on desktop.
+/// Safe to call multiple times: already-registered files are skipped on desktop and wasm.
 pub fn register_bundled_fonts(cx: &mut App) {
     #[cfg(target_arch = "wasm32")]
     {
+        static WASM_FONTS_REGISTERED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if WASM_FONTS_REGISTERED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
         macro_rules! font {
             ($name:literal) => {
                 Cow::Borrowed(include_bytes!(concat!("../../../assets/fonts/", $name)) as &'static [u8])
@@ -606,5 +611,30 @@ mod tests {
         // Inter startup set should not pull in Literata, IBM Plex Sans, or Source Sans 3.
         let inter = font_files_for_choice(FontChoice::Inter);
         assert!(inter.iter().all(|f| f.starts_with("Inter-")));
+    }
+
+    #[test]
+    fn literata_variable_fonts_are_discoverable() {
+        let files = font_files_for_family("Literata");
+        assert!(
+            files.contains(&"Literata-Variable.ttf"),
+            "expected Literata-Variable.ttf in {files:?}"
+        );
+        assert!(
+            files.contains(&"Literata-Italic-Variable.ttf"),
+            "expected Literata-Italic-Variable.ttf in {files:?}"
+        );
+
+        let dirs = discover_font_dirs();
+        for name in ["Literata-Variable.ttf", "Literata-Italic-Variable.ttf"] {
+            let found = dirs
+                .iter()
+                .map(|d| d.join(name))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| panic!("{name} not discoverable in {dirs:?}"));
+            let bytes = std::fs::read(&found)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", found.display()));
+            assert_eq!(&bytes[..4], &[0, 1, 0, 0], "{name} is not a TrueType font");
+        }
     }
 }

@@ -113,6 +113,7 @@ pub struct ListOptions {
     pub library: Option<i64>,
     pub collection: Option<String>,
     pub tag: Option<String>,
+    pub tags: Option<Vec<String>>,
     pub q: Option<String>,
     pub sort: Option<String>,
     pub dir: Option<String>,
@@ -414,9 +415,29 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
     let mut driver = String::new();
     let mut driver_params: Vec<SqlValue> = Vec::new();
 
+    let mut effective_tags: Vec<&str> = Vec::new();
     if let Some(tag) = opts.tag.as_deref().filter(|s| !s.is_empty()) {
+        effective_tags.push(tag);
+    }
+    if let Some(tags) = opts.tags.as_deref() {
+        for t in tags {
+            if !t.is_empty() && !effective_tags.contains(&t.as_str()) {
+                effective_tags.push(t.as_str());
+            }
+        }
+    }
+    if effective_tags.len() == 1 {
         driver = "(SELECT item_key AS k FROM item_tags WHERE tag = ?)".into();
-        driver_params.push(SqlValue::Text(tag.to_owned()));
+        driver_params.push(SqlValue::Text(effective_tags[0].to_owned()));
+    } else if effective_tags.len() > 1 {
+        let placeholders = vec!["?"; effective_tags.len()].join(", ");
+        driver = format!(
+            "(SELECT item_key AS k FROM item_tags WHERE tag IN ({placeholders}) GROUP BY item_key HAVING COUNT(DISTINCT tag) = ?)"
+        );
+        for t in &effective_tags {
+            driver_params.push(SqlValue::Text((*t).to_owned()));
+        }
+        driver_params.push(SqlValue::Integer(effective_tags.len() as i64));
     }
     if let Some(coll) = opts.collection.as_deref().filter(|s| !s.is_empty()) {
         if driver.is_empty() {
@@ -4249,5 +4270,153 @@ mod tests {
         let pa = b.primary_attachment.as_ref().expect("snapshot primary");
         assert_eq!(pa.key, snap_key);
         assert_eq!(pa.content_type, "text/html");
+    }
+
+    #[test]
+    fn multi_tag_and_filter_exact_total_and_pagination() {
+        let db = open_mem();
+        create_with_key(
+            &db,
+            json!({
+                "itemType": "journalArticle",
+                "title": "Alpha Only A",
+                "date": "2021",
+                "tags": [{ "tag": "A" }]
+            }),
+            "TAGIT001",
+        );
+        create_with_key(
+            &db,
+            json!({
+                "itemType": "journalArticle",
+                "title": "Beta Only B",
+                "date": "2022",
+                "tags": [{ "tag": "B" }]
+            }),
+            "TAGIT002",
+        );
+        create_with_key(
+            &db,
+            json!({
+                "itemType": "journalArticle",
+                "title": "Gamma Both AB",
+                "date": "2023",
+                "tags": [{ "tag": "A" }, { "tag": "B" }]
+            }),
+            "TAGIT003",
+        );
+        create_with_key(
+            &db,
+            json!({
+                "itemType": "journalArticle",
+                "title": "Delta All ABC",
+                "date": "2024",
+                "tags": [{ "tag": "A" }, { "tag": "B" }, { "tag": "C" }]
+            }),
+            "TAGIT004",
+        );
+        create_with_key(
+            &db,
+            json!({
+                "itemType": "journalArticle",
+                "title": "Epsilon Only C",
+                "date": "2025",
+                "tags": [{ "tag": "C" }]
+            }),
+            "TAGIT005",
+        );
+
+        // Multi-tag AND ("A" AND "B") with pagination: exact total = 2, sorted by title asc.
+        let page1 = list_items(
+            &db,
+            &ListOptions {
+                tags: Some(vec!["A".into(), "B".into()]),
+                sort: Some("title".into()),
+                dir: Some("asc".into()),
+                limit: Some(1),
+                offset: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page1.total, 2);
+        assert_eq!(page1.items.len(), 1);
+        assert_eq!(page1.items[0].key, "TAGIT004");
+
+        let page2 = list_items(
+            &db,
+            &ListOptions {
+                tags: Some(vec!["A".into(), "B".into()]),
+                sort: Some("title".into()),
+                dir: Some("asc".into()),
+                limit: Some(1),
+                offset: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page2.total, 2);
+        assert_eq!(page2.items.len(), 1);
+        assert_eq!(page2.items[0].key, "TAGIT003");
+
+        // Duplicate entries in `tags` are deduplicated so `["A", "A"]` behaves like single-tag `"A"`.
+        let only_a = list_items(
+            &db,
+            &ListOptions {
+                tags: Some(vec!["A".into(), "A".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(only_a.total, 3);
+
+        // Three-tag AND narrows to the single item carrying A, B, and C.
+        let all_three = list_items(
+            &db,
+            &ListOptions {
+                tags: Some(vec!["A".into(), "B".into(), "C".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(all_three.total, 1);
+        assert_eq!(all_three.items[0].key, "TAGIT004");
+
+        // Non-matching tag combination returns 0 items and total = 0.
+        let none = list_items(
+            &db,
+            &ListOptions {
+                tags: Some(vec!["A".into(), "MISSING".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(none.total, 0);
+        assert!(none.items.is_empty());
+
+        // Group counts respect multi-tag AND filtering.
+        let grp = list_item_groups(
+            &db,
+            "year",
+            Some("desc"),
+            &ListOptions {
+                tags: Some(vec!["A".into(), "B".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            grp.groups,
+            vec![
+                ItemGroup {
+                    value: Some("2024".into()),
+                    count: 1,
+                },
+                ItemGroup {
+                    value: Some("2023".into()),
+                    count: 1,
+                },
+            ]
+        );
     }
 }

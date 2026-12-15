@@ -12,7 +12,7 @@
 //!   the card view renders crisp document placeholders and publisher plates everywhere.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,12 +22,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, FontWeight, ImageSource, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, RenderImage, StatefulInteractiveElement, Styled,
-    StyledImage, Window, div, img, px, rgb,
+    AnyElement, App, ClickEvent, Context, Entity, FontWeight, Hsla, ImageSource,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, RenderImage,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px, rgb,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use gpui::{AsyncApp, WeakEntity};
+use gpui::{AsyncApp, Priority, WeakEntity};
 #[cfg(not(target_arch = "wasm32"))]
 use image::{Frame, ImageFormat, RgbaImage};
 use quick_cache::{
@@ -42,8 +42,8 @@ use crate::ItemsPaneView;
 use crate::groups::field_str;
 
 /// Estimated number of rasterized PDF page-1 thumbnails kept in memory so scrolling up and down
-/// a large library does not render the same pages again.
-const MAX_PDF_THUMBS: usize = 384;
+/// a large library does not render the same pages again (byte budget governs actual eviction).
+const MAX_PDF_THUMBS: usize = 768;
 /// Maximum decoded RGBA pixel byte budget for in-memory PDF page-1 thumbnails (32 MiB).
 const MAX_PDF_THUMB_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 /// Estimated number of decoded site favicons kept in memory.
@@ -57,33 +57,49 @@ const MAX_GPU_DROPS_PER_FRAME: usize = 64;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_IN_FLIGHT: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_PENDING_QUEUE: usize = 64;
+const MAX_PENDING_QUEUE: usize = 48;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_READY_QUEUE: usize = 48;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_FAILED_KEYS: usize = 512;
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_ATT_PATH_CACHE: usize = 4096;
+const MAX_ATT_PATH_CACHE: usize = 8192;
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PDF_BYTES: u64 = 24 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_FAVICON_BYTES: u64 = 128 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const FAVICON_TIMEOUT_SECS: u64 = 3;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CACHED_IMAGE_DIM: u32 = 1024;
-/// While more thumbnails or favicons wait, the list re-renders at most once per this interval.
+/// All thumbnail/favicon completions coalesce through this timer so repaints never burst.
 #[cfg(not(target_arch = "wasm32"))]
 const NOTIFY_COALESCE: Duration = Duration::from_millis(40);
-/// Window after the last scroll offset change during which new background thumbnail/favicon work
-/// and thumbnail-driven `cx.notify()` wakes are deferred so active scrolling stays smooth.
+/// Minimum inter-event gap counted toward the adaptive gesture cadence (filters same-tick duplicates).
 #[cfg(not(target_arch = "wasm32"))]
-const SCROLL_IDLE_DELAY: Duration = Duration::from_millis(140);
-/// Debounce delay before waking the list once scrolling settles.
+const SCROLL_INTERVAL_MIN_MS: f32 = 20.0;
+/// Gap longer than this starts a fresh scroll gesture and resets the adaptive cadence.
 #[cfg(not(target_arch = "wasm32"))]
-const SCROLL_SETTLE_WAKE: Duration = Duration::from_millis(150);
+const SCROLL_INTERVAL_RESET_MS: f32 = 600.0;
+/// Default idle gate before promoting GPU uploads when no inter-stroke interval is recorded yet.
+#[cfg(not(target_arch = "wasm32"))]
+const SCROLL_IDLE_DEFAULT_MS: u64 = 260;
+/// Lower bound of the adaptive scroll idle gate (bridges rapid hand-repositioning wheel gaps).
+#[cfg(not(target_arch = "wasm32"))]
+const SCROLL_IDLE_MIN_MS: u64 = 240;
+/// Upper bound of the adaptive scroll idle gate (never leaves thumbnails waiting too long).
+#[cfg(not(target_arch = "wasm32"))]
+const SCROLL_IDLE_MAX_MS: u64 = 380;
+/// Multiplier applied to the EMA scroll interval (`clamp(interval * 2.5, 240ms, 380ms)`).
+#[cfg(not(target_arch = "wasm32"))]
+const SCROLL_IDLE_MULTIPLIER: f32 = 2.5;
 /// Maximum number of newly completed thumbnails/favicons promoted into the live caches per paint
-/// frame so a burst of fast disk-cache hits never triggers dozens of synchronous GPU atlas uploads.
+/// frame so bursts of disk-cache hits never stall the UI thread with synchronous GPU atlas uploads.
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_GPU_UPLOADS_PER_FRAME: usize = 6;
+const MAX_GPU_UPLOADS_PER_FRAME: usize = 2;
+/// Per-frame time budget for promoting staged thumbnails/favicons into live caches.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PROMOTE_FRAME_BUDGET: Duration = Duration::from_millis(4);
 
 /// Standard 8-byte PNG file signature.
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -157,49 +173,64 @@ fn card_tile_title(item: &ItemSummary) -> String {
 }
 
 fn is_pdf_content_type(ct: &str) -> bool {
-    ct.to_ascii_lowercase().contains("pdf")
+    let b = ct.as_bytes();
+    b.len() >= 3 && b.windows(3).any(|w| w.eq_ignore_ascii_case(b"pdf"))
 }
 
 fn ends_with_pdf(name: &str) -> bool {
-    name.trim().to_ascii_lowercase().ends_with(".pdf")
+    let b = name.trim().as_bytes();
+    b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".pdf")
 }
 
-fn resolve_pdf_tile(item: &ItemSummary) -> Option<CardTile> {
+/// Zero-allocation lookup of the attachment key used for an item's PDF card thumbnail, if any.
+#[cfg_attr(
+    target_arch = "wasm32",
+    allow(dead_code, reason = "visible thumbnail prioritization is native-only")
+)]
+pub(crate) fn pdf_attachment_key(item: &ItemSummary) -> Option<&str> {
     if let Some(ref pa) = item.primary_attachment
         && is_pdf_content_type(&pa.content_type)
     {
-        return Some(CardTile::Pdf {
-            att_key: pa.key.clone(),
-            title: card_tile_title(item),
-        });
+        return Some(pa.key.as_str());
     }
 
-    // Standalone top-level PDF attachment items carry attachment metadata in `fields`.
     if item.item_type == "attachment" {
+        let field_ref = |name: &str| -> Option<&str> {
+            match item.fields.as_ref()?.get(name)? {
+                serde_json::Value::String(s) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then_some(t)
+                }
+                _ => None,
+            }
+        };
         let is_linked_url =
-            field_str(item, "linkMode").is_some_and(|m| m.eq_ignore_ascii_case("linked_url"));
+            field_ref("linkMode").is_some_and(|m| m.eq_ignore_ascii_case("linked_url"));
         if !is_linked_url {
-            let ct = field_str(item, "contentType");
-            let filename = field_str(item, "filename");
-            let ct_pdf = ct.as_deref().is_some_and(is_pdf_content_type);
-            let fn_pdf = filename.as_deref().is_some_and(ends_with_pdf);
+            let ct = field_ref("contentType");
+            let filename = field_ref("filename");
+            let ct_pdf = ct.is_some_and(is_pdf_content_type);
+            let fn_pdf = filename.is_some_and(ends_with_pdf);
             let title_pdf = ends_with_pdf(&item.title);
-            // Page one of a file type an installed extension opens (DjVu, ...) is drawn the same way.
             let from_plugin = zn_ui_state::plugin_document_format(
-                ct.as_deref().unwrap_or(""),
-                Some(filename.as_deref().unwrap_or(&item.title)),
+                ct.unwrap_or(""),
+                Some(filename.unwrap_or(&item.title)),
             )
             .is_some();
             if ct_pdf || fn_pdf || title_pdf || from_plugin {
-                return Some(CardTile::Pdf {
-                    att_key: item.key.clone(),
-                    title: card_tile_title(item),
-                });
+                return Some(item.key.as_str());
             }
         }
     }
 
     None
+}
+
+fn resolve_pdf_tile(item: &ItemSummary) -> Option<CardTile> {
+    pdf_attachment_key(item).map(|att_key| CardTile::Pdf {
+        att_key: att_key.to_owned(),
+        title: card_tile_title(item),
+    })
 }
 
 fn resolve_site_url_and_host(
@@ -515,6 +546,24 @@ impl Equivalent<PdfThumbKey> for PdfThumbLookup<'_> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type AttPathKey = (String, String);
+
+/// Borrowed lookup key for `att_path_cache` so UI-thread probes do not allocate.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Hash)]
+struct AttPathLookup<'a>(&'a str, &'a str);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Equivalent<AttPathKey> for AttPathLookup<'_> {
+    fn equivalent(&self, key: &AttPathKey) -> bool {
+        self.0 == key.0 && self.1 == key.1
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type AttPathCache = QuickCache<AttPathKey, Option<String>>;
+
 /// Decoded image paired with its immutable RGBA byte footprint so `quick_cache`'s [`Weighter`]
 /// is an O(1) field read and never mutates in place.
 #[derive(Clone)]
@@ -637,9 +686,6 @@ struct CardThumbsInner {
     pending_pdf: VecDeque<PdfThumbJob>,
     /// The keys of `pending_pdf`, so a repeated request is found without scanning the queue.
     pending_pdf_keys: HashSet<PdfThumbKey>,
-    /// Attachment files cached per `(db_path, att_key)` so repeated thumbnail requests do not
-    /// re-query SQLite.
-    att_path_cache: HashMap<(String, String), Option<String>>,
     pdf_in_flight: usize,
     favicon_failed: HashSet<String>,
     favicon_active: HashSet<String>,
@@ -647,6 +693,9 @@ struct CardThumbsInner {
     /// The hosts of `pending_favicons`.
     pending_favicon_keys: HashSet<String>,
     favicon_in_flight: usize,
+    /// Attachment keys currently visible (plus near-viewport buffer) in the card list, used to
+    /// prioritize both background decoding and UI-thread GPU cache promotion.
+    visible_att_keys: HashSet<String>,
     /// Completed PDF thumbnails staged for frame-paced promotion into `pdf_cache` so a burst of
     /// disk-cache hits never forces dozens of synchronous GPU uploads in one frame.
     ready_pdf: VecDeque<(PdfThumbKey, WeightedImage)>,
@@ -658,14 +707,17 @@ struct CardThumbsInner {
     ready_favicon_keys: HashSet<String>,
     /// A coalesced re-render of the list is already waiting on its timer.
     notify_scheduled: bool,
-    /// Timestamp of the most recent scroll offset change; while within `SCROLL_IDLE_DELAY`, new
-    /// background thumbnail/favicon work and mid-scroll `cx.notify()` wakes are deferred.
+    /// Timestamp of the most recent scroll offset change; while within `idle_delay()`, UI-thread
+    /// GPU promotions and mid-scroll `cx.notify()` wakes are deferred.
     last_scroll_at: Option<Instant>,
+    /// Exponential moving average of consecutive wheel/scroll intervals within 600 ms, used to
+    /// adapt the idle gate (`clamp(interval * 2.5, 240ms, 380ms)`) to hand-repositioning cadence.
+    last_scroll_interval_ms: Option<f32>,
     /// Monotonic counter incremented on every scroll event so the settle wake timer knows whether
     /// scrolling continued while it slept.
     scroll_generation: u64,
-    /// True when thumbnail/favicon requests or completions were deferred during active scroll and
-    /// require a repaint once scrolling settles.
+    /// True when UI promotions, favicon requests, or background list reloads were deferred during
+    /// active scroll and require a single repaint once scrolling settles.
     deferred_after_scroll: bool,
     /// A single scroll-settle debounce wake task is already running.
     settle_wake_scheduled: bool,
@@ -680,28 +732,41 @@ impl CardThumbsInner {
             pdf_active: HashSet::new(),
             pending_pdf: VecDeque::new(),
             pending_pdf_keys: HashSet::new(),
-            att_path_cache: HashMap::new(),
             pdf_in_flight: 0,
             favicon_failed: HashSet::new(),
             favicon_active: HashSet::new(),
             pending_favicons: VecDeque::new(),
             pending_favicon_keys: HashSet::new(),
             favicon_in_flight: 0,
+            visible_att_keys: HashSet::new(),
             ready_pdf: VecDeque::new(),
             ready_pdf_keys: HashSet::new(),
             ready_favicons: VecDeque::new(),
             ready_favicon_keys: HashSet::new(),
             notify_scheduled: false,
             last_scroll_at: None,
+            last_scroll_interval_ms: None,
             scroll_generation: 0,
             deferred_after_scroll: false,
             settle_wake_scheduled: false,
         }
     }
 
+    fn idle_delay(&self) -> Duration {
+        let ms = match self.last_scroll_interval_ms {
+            Some(interval_ms) => (interval_ms * SCROLL_IDLE_MULTIPLIER)
+                .round()
+                .clamp(SCROLL_IDLE_MIN_MS as f32, SCROLL_IDLE_MAX_MS as f32)
+                as u64,
+            None => SCROLL_IDLE_DEFAULT_MS,
+        };
+        Duration::from_millis(ms)
+    }
+
     fn is_scrolling_at(&self, now: Instant) -> bool {
+        let delay = self.idle_delay();
         self.last_scroll_at
-            .is_some_and(|at| now.saturating_duration_since(at) < SCROLL_IDLE_DELAY)
+            .is_some_and(|at| now.saturating_duration_since(at) < delay)
     }
 
     fn is_scrolling(&self) -> bool {
@@ -709,9 +774,23 @@ impl CardThumbsInner {
     }
 
     fn record_scroll_at(&mut self, now: Instant) -> bool {
+        if let Some(prev) = self.last_scroll_at {
+            let gap_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
+            if gap_ms > SCROLL_INTERVAL_RESET_MS {
+                self.last_scroll_interval_ms = None;
+            } else if gap_ms >= SCROLL_INTERVAL_MIN_MS {
+                self.last_scroll_interval_ms = Some(match self.last_scroll_interval_ms {
+                    Some(prev_ema) => prev_ema * 0.5 + gap_ms * 0.5,
+                    None => gap_ms,
+                });
+            }
+        }
         self.last_scroll_at = Some(now);
         self.scroll_generation = self.scroll_generation.wrapping_add(1);
-        if self.deferred_after_scroll && !self.settle_wake_scheduled {
+        let needs_wake = self.deferred_after_scroll
+            || !self.ready_pdf.is_empty()
+            || !self.ready_favicons.is_empty();
+        if needs_wake && !self.settle_wake_scheduled {
             self.settle_wake_scheduled = true;
             true
         } else {
@@ -719,11 +798,9 @@ impl CardThumbsInner {
         }
     }
 
-    fn cache_att_path(&mut self, db_path: String, att_key: String, resolved: Option<String>) {
-        if self.att_path_cache.len() >= MAX_ATT_PATH_CACHE {
-            self.att_path_cache.clear();
-        }
-        self.att_path_cache.insert((db_path, att_key), resolved);
+    fn mark_deferred_after_scroll(&mut self) -> bool {
+        self.deferred_after_scroll = true;
+        !std::mem::replace(&mut self.settle_wake_scheduled, true)
     }
 
     /// Move a queued PDF request to the back of the queue, where workers take from first (the
@@ -743,24 +820,46 @@ impl CardThumbsInner {
         true
     }
 
-    /// Queue a PDF request at the back, dropping the oldest requests past `MAX_PENDING_QUEUE`.
-    /// A request already queued only moves to the back.
+    /// Queue a PDF request at the back, dropping the oldest off-screen requests past
+    /// `MAX_PENDING_QUEUE`. A request already queued only moves to the back.
     fn push_pending_pdf(&mut self, job: PdfThumbJob) {
         if self.bump_pending_pdf(&job.key) {
             return;
         }
-        while self.pending_pdf.len() >= MAX_PENDING_QUEUE
-            && let Some(old) = self.pending_pdf.pop_front()
-        {
-            self.pending_pdf_keys.remove(&old.key);
+        while self.pending_pdf.len() >= MAX_PENDING_QUEUE {
+            let evict_pos = if !self.visible_att_keys.is_empty() {
+                self.pending_pdf
+                    .iter()
+                    .position(|queued| !self.visible_att_keys.contains(&queued.key.0))
+            } else {
+                None
+            };
+            let removed = match evict_pos {
+                Some(pos) => self.pending_pdf.remove(pos),
+                None => self.pending_pdf.pop_front(),
+            };
+            if let Some(old) = removed {
+                self.pending_pdf_keys.remove(&old.key);
+            } else {
+                break;
+            }
         }
         self.pending_pdf_keys.insert(job.key.clone());
         self.pending_pdf.push_back(job);
     }
 
-    /// Take the newest queued PDF request.
+    /// Take the newest queued PDF request, preferring currently visible cards first.
     fn pop_pending_pdf(&mut self) -> Option<PdfThumbJob> {
-        let job = self.pending_pdf.pop_back()?;
+        let job = if !self.visible_att_keys.is_empty()
+            && let Some(pos) = self
+                .pending_pdf
+                .iter()
+                .rposition(|job| self.visible_att_keys.contains(&job.key.0))
+        {
+            self.pending_pdf.remove(pos)?
+        } else {
+            self.pending_pdf.pop_back()?
+        };
         self.pending_pdf_keys.remove(&job.key);
         Some(job)
     }
@@ -809,15 +908,47 @@ impl CardThumbsInner {
             }
             return;
         }
-        while self.ready_pdf.len() >= MAX_PENDING_QUEUE
-            && let Some((old_key, _)) = self.ready_pdf.pop_front()
-        {
-            self.ready_pdf_keys.remove(&old_key);
+        while self.ready_pdf.len() >= MAX_READY_QUEUE {
+            let evict_pos = if !self.visible_att_keys.is_empty() {
+                self.ready_pdf
+                    .iter()
+                    .position(|(k, _)| !self.visible_att_keys.contains(&k.0))
+            } else {
+                None
+            };
+            let removed = match evict_pos {
+                Some(pos) => self.ready_pdf.remove(pos),
+                None => self.ready_pdf.pop_front(),
+            };
+            if let Some((old_key, _)) = removed {
+                self.ready_pdf_keys.remove(&old_key);
+            } else {
+                break;
+            }
         }
         self.ready_pdf.push_back((key, image));
     }
 
+    /// Pop the next staged PDF thumbnail for GPU promotion: visible keys first, then newest
+    /// off-screen entries (trimming stale off-screen backlog past half the cap).
     fn pop_ready_pdf(&mut self) -> Option<(PdfThumbKey, WeightedImage)> {
+        if !self.visible_att_keys.is_empty()
+            && let Some(pos) = self
+                .ready_pdf
+                .iter()
+                .rposition(|(k, _)| self.visible_att_keys.contains(&k.0))
+        {
+            let (key, image) = self.ready_pdf.remove(pos)?;
+            self.ready_pdf_keys.remove(&key);
+            return Some((key, image));
+        }
+        if !self.visible_att_keys.is_empty() {
+            while self.ready_pdf.len() > MAX_READY_QUEUE / 2
+                && let Some((stale_key, _)) = self.ready_pdf.pop_front()
+            {
+                self.ready_pdf_keys.remove(&stale_key);
+            }
+        }
         let (key, image) = self.ready_pdf.pop_back()?;
         self.ready_pdf_keys.remove(&key);
         Some((key, image))
@@ -830,7 +961,7 @@ impl CardThumbsInner {
             }
             return;
         }
-        while self.ready_favicons.len() >= MAX_PENDING_QUEUE
+        while self.ready_favicons.len() >= MAX_READY_QUEUE
             && let Some((old_host, _)) = self.ready_favicons.pop_front()
         {
             self.ready_favicon_keys.remove(&old_host);
@@ -863,6 +994,10 @@ impl CardThumbsInner {
 pub(crate) struct CardThumbs {
     pdf_cache: Arc<PdfThumbCache>,
     favicon_cache: Arc<FaviconCache>,
+    /// Bounded S3-FIFO cache of attachment paths per `(db_path, att_key)` so repeated thumbnail
+    /// requests never re-query SQLite or trigger wholesale cache clears.
+    #[cfg(not(target_arch = "wasm32"))]
+    att_path_cache: Arc<AttPathCache>,
     /// Evicted or cleared `RenderImage`s waiting for `window.drop_image(...)` on the UI thread.
     dropped_images: Arc<Mutex<Vec<Arc<RenderImage>>>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -896,6 +1031,8 @@ impl CardThumbs {
                 DefaultHashBuilder::default(),
                 lifecycle,
             )),
+            #[cfg(not(target_arch = "wasm32"))]
+            att_path_cache: Arc::new(QuickCache::new(MAX_ATT_PATH_CACHE)),
             dropped_images,
             #[cfg(not(target_arch = "wasm32"))]
             inner: Arc::new(Mutex::new(CardThumbsInner::new())),
@@ -904,15 +1041,19 @@ impl CardThumbs {
 
     pub(crate) fn clear(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.pdf_failed.clear();
-            guard.pdf_active.clear();
-            guard.att_path_cache.clear();
-            guard.favicon_failed.clear();
-            guard.favicon_active.clear();
-            guard.clear_pending();
-            guard.clear_ready();
+        {
+            self.att_path_cache.clear();
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.pdf_failed.clear();
+                guard.pdf_active.clear();
+                guard.favicon_failed.clear();
+                guard.favicon_active.clear();
+                guard.visible_att_keys.clear();
+                guard.last_scroll_interval_ms = None;
+                guard.clear_pending();
+                guard.clear_ready();
+            }
         }
 
         // Drain every live image into `dropped_images` before clearing the caches so GPUI's GPU
@@ -967,8 +1108,63 @@ impl CardThumbs {
             .is_ok_and(|queue| !queue.is_empty())
     }
 
-    /// Record active scroll motion so new background thumbnail/favicon work and mid-scroll
-    /// repaints wait until scrolling settles.
+    /// True while within the adaptive post-scroll idle window.
+    pub(crate) fn is_scrolling(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner
+                .lock()
+                .is_ok_and(|guard| guard.is_scrolling())
+        }
+    }
+
+    /// Ensure the list receives a single wake once active scrolling settles (used when an O(N)
+    /// background list reload or UI promotion is deferred mid-scroll).
+    pub(crate) fn request_settle_notify(&self, cx: &mut Context<ItemsPaneView>) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cx;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let should_schedule = self
+                .inner
+                .lock()
+                .is_ok_and(|mut guard| guard.mark_deferred_after_scroll());
+            if should_schedule {
+                spawn_scroll_settle_wake_ctx(Arc::clone(&self.inner), cx);
+            }
+        }
+    }
+
+    /// Update the set of currently visible PDF attachment keys so both background decoding and
+    /// UI-thread promotion prioritize cards on screen.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_visible_attachment_keys<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = keys;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.visible_att_keys.clear();
+                for key in keys {
+                    guard.visible_att_keys.insert(key.to_owned());
+                }
+            }
+        }
+    }
+
+    /// Record active scroll motion so UI-side GPU promotions and mid-scroll repaints wait until
+    /// scrolling settles past the adaptive idle gate.
     pub(crate) fn note_scroll_activity(&self, cx: &mut Context<ItemsPaneView>) {
         #[cfg(target_arch = "wasm32")]
         {
@@ -987,48 +1183,50 @@ impl CardThumbs {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn promote_ready_batch(&self, max_uploads: usize) -> bool {
-        let mut pdfs = Vec::new();
-        let mut favicons = Vec::new();
-        let has_more = {
-            let Ok(mut guard) = self.inner.lock() else {
-                return false;
+    fn promote_ready_batch_with_budget(&self, max_uploads: usize, budget: Duration) -> bool {
+        let started = Instant::now();
+        let mut promoted = 0usize;
+        let mut has_more = false;
+        while promoted < max_uploads {
+            if promoted > 0 && started.elapsed() >= budget {
+                return has_more;
+            }
+            let (pdf_entry, fav_entry, remaining_after) = {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return false;
+                };
+                if guard.is_scrolling() {
+                    return false;
+                }
+                let pdf = guard.pop_ready_pdf();
+                let fav = if pdf.is_none() {
+                    guard.pop_ready_favicon()
+                } else {
+                    None
+                };
+                let more = !guard.ready_pdf.is_empty() || !guard.ready_favicons.is_empty();
+                (pdf, fav, more)
             };
-            if guard.is_scrolling() {
+            has_more = remaining_after;
+            if let Some((key, img)) = pdf_entry {
+                self.pdf_cache.insert(key, img);
+                promoted += 1;
+            } else if let Some((host, img)) = fav_entry {
+                self.favicon_cache.insert(host, img);
+                promoted += 1;
+            } else {
                 return false;
             }
-            let mut remaining = max_uploads;
-            while remaining > 0 {
-                let mut moved = false;
-                if let Some(entry) = guard.pop_ready_pdf() {
-                    pdfs.push(entry);
-                    remaining -= 1;
-                    moved = true;
-                }
-                if remaining > 0
-                    && let Some(entry) = guard.pop_ready_favicon()
-                {
-                    favicons.push(entry);
-                    remaining -= 1;
-                    moved = true;
-                }
-                if !moved {
-                    break;
-                }
+            if !has_more {
+                return false;
             }
-            !guard.ready_pdf.is_empty() || !guard.ready_favicons.is_empty()
-        };
-        for (key, img) in pdfs {
-            self.pdf_cache.insert(key, img);
-        }
-        for (host, img) in favicons {
-            self.favicon_cache.insert(host, img);
         }
         has_more
     }
 
-    /// Promote up to `MAX_GPU_UPLOADS_PER_FRAME` newly completed thumbnails/favicons into the
-    /// live caches once scrolling has settled, scheduling another animation frame if more wait.
+    /// Promote up to `MAX_GPU_UPLOADS_PER_FRAME` newly completed thumbnails/favicons (visible
+    /// cards first, stopping early if frame budget exceeds 4 ms) once scrolling has settled,
+    /// scheduling another animation frame if more wait.
     pub(crate) fn promote_ready_images(&self, window: &mut Window) {
         #[cfg(target_arch = "wasm32")]
         {
@@ -1036,7 +1234,10 @@ impl CardThumbs {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.promote_ready_batch(MAX_GPU_UPLOADS_PER_FRAME) {
+            if self.promote_ready_batch_with_budget(
+                MAX_GPU_UPLOADS_PER_FRAME,
+                MAX_PROMOTE_FRAME_BUDGET,
+            ) {
                 window.request_animation_frame();
             }
         }
@@ -1064,47 +1265,30 @@ impl CardThumbs {
             let cache_key = (att_key.to_owned(), w_px);
 
             // Cards on screen ask every frame: a failed, running, staged or queued request returns
-            // here without reading the app state. While actively scrolling, defer new background
-            // work and schedule one settled-scroll wake instead.
-            let (deferred, schedule_settle_wake) = {
+            // immediately without reading AppState. Workers keep decoding at low priority while
+            // scrolling; only UI-side promotion is gated on scroll idle.
+            {
                 let Ok(mut guard) = self.inner.lock() else {
                     return;
                 };
                 if guard.pdf_failed.contains(&cache_key)
                     || guard.pdf_active.contains(&cache_key)
                     || guard.ready_pdf_keys.contains(&cache_key)
+                    || guard.bump_pending_pdf(&cache_key)
                 {
                     return;
                 }
-                if guard.is_scrolling() {
-                    guard.deferred_after_scroll = true;
-                    let schedule = !std::mem::replace(&mut guard.settle_wake_scheduled, true);
-                    (true, schedule)
-                } else if guard.bump_pending_pdf(&cache_key) {
-                    return;
-                } else {
-                    (false, false)
-                }
-            };
-            if deferred {
-                if schedule_settle_wake {
-                    spawn_scroll_settle_wake_ctx(Arc::clone(&self.inner), cx);
-                }
-                return;
             }
 
             let (db_path, attachments_base_dir) = {
                 let st = state.read(cx);
                 (st.db_path.clone(), st.attachments_base_dir.clone())
             };
-            // Check cached attachment path for both in-memory and on-disk libraries so evicted or
-            // resized thumbnails never re-query SQLite.
-            let cached_path = self.inner.lock().ok().and_then(|guard| {
-                guard
-                    .att_path_cache
-                    .get(&(db_path.clone(), att_key.to_owned()))
-                    .cloned()
-            });
+            // Lock-free S3-FIFO lookup of cached attachment path so evicted or resized thumbnails
+            // never re-query SQLite.
+            let cached_path = self
+                .att_path_cache
+                .get(&AttPathLookup(&db_path, att_key));
             let path = match cached_path {
                 Some(Some(path)) => Some(path),
                 Some(None) => {
@@ -1115,12 +1299,13 @@ impl CardThumbs {
                 }
                 None if is_in_memory_db(&db_path) => {
                     let resolved = state.read(cx).resolve_attachment_path(att_key);
-                    if let Ok(mut guard) = self.inner.lock() {
-                        guard.cache_att_path(db_path.clone(), att_key.to_owned(), resolved.clone());
-                        if resolved.is_none() {
+                    self.att_path_cache
+                        .insert((db_path.clone(), att_key.to_owned()), resolved.clone());
+                    if resolved.is_none() {
+                        if let Ok(mut guard) = self.inner.lock() {
                             record_failed(&mut guard.pdf_failed, cache_key);
-                            return;
                         }
+                        return;
                     }
                     resolved
                 }
@@ -1149,33 +1334,35 @@ impl CardThumbs {
             if should_spawn {
                 let inner = Arc::clone(&self.inner);
                 let pdf_cache = Arc::clone(&self.pdf_cache);
+                let att_path_cache = Arc::clone(&self.att_path_cache);
                 cx.spawn(
                     async move |this: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
                         loop {
-                            let (epoch, job) = match pop_next_pdf_job(&inner, &pdf_cache) {
-                                NextJob::Run(epoch, job) => (epoch, job),
-                                NextJob::PausedForScroll {
-                                    schedule_settle_wake,
-                                } => {
-                                    if schedule_settle_wake {
-                                        spawn_scroll_settle_wake_async(
-                                            Arc::clone(&inner),
-                                            this.clone(),
-                                            cx,
-                                        );
-                                    }
-                                    break;
-                                }
-                                NextJob::Empty => break,
+                            let Some((epoch, job)) = pop_next_pdf_job(&inner, &pdf_cache) else {
+                                break;
                             };
                             let key = job.key.clone();
                             let db_path = job.db_path.clone();
                             let rendered = cx
                                 .background_executor()
-                                .spawn(async move { load_or_rasterize_pdf_thumb(&job) })
+                                .spawn_with_priority(Priority::Low, async move {
+                                    load_or_rasterize_pdf_thumb(&job)
+                                })
                                 .await;
-                            let drained = finish_pdf_job(&inner, epoch, db_path, key, rendered);
-                            if !notify_view(&inner, &this, drained, cx) {
+                            let staged = finish_pdf_job(
+                                &inner,
+                                &att_path_cache,
+                                epoch,
+                                db_path,
+                                key,
+                                rendered,
+                            );
+                            if staged {
+                                if !notify_view(&inner, &this, cx) {
+                                    release_pdf_worker(&inner);
+                                    break;
+                                }
+                            } else if this.upgrade().is_none() {
                                 release_pdf_worker(&inner);
                                 break;
                             }
@@ -1220,8 +1407,7 @@ impl CardThumbs {
                     return;
                 }
                 if guard.is_scrolling() {
-                    guard.deferred_after_scroll = true;
-                    let schedule = !std::mem::replace(&mut guard.settle_wake_scheduled, true);
+                    let schedule = guard.mark_deferred_after_scroll();
                     (true, schedule, false)
                 } else {
                     guard.push_pending_favicon(host_norm);
@@ -1267,10 +1453,17 @@ impl CardThumbs {
                             let key = host_job.clone();
                             let fetched = cx
                                 .background_executor()
-                                .spawn(async move { load_or_fetch_favicon(&host_job) })
+                                .spawn_with_priority(Priority::Low, async move {
+                                    load_or_fetch_favicon(&host_job)
+                                })
                                 .await;
-                            let drained = finish_favicon_job(&inner, epoch, key, fetched);
-                            if !notify_view(&inner, &this, drained, cx) {
+                            let staged = finish_favicon_job(&inner, epoch, key, fetched);
+                            if staged {
+                                if !notify_view(&inner, &this, cx) {
+                                    release_favicon_worker(&inner);
+                                    break;
+                                }
+                            } else if this.upgrade().is_none() {
                                 release_favicon_worker(&inner);
                                 break;
                             }
@@ -1320,13 +1513,19 @@ async fn run_scroll_settle_wake(
             }
             return;
         }
-        let seen_gen = {
+        let (seen_gen, wait) = {
             let Ok(guard) = inner.lock() else {
                 return;
             };
-            guard.scroll_generation
+            let delay = guard.idle_delay();
+            let remaining = guard
+                .last_scroll_at
+                .map(|at| delay.saturating_sub(Instant::now().saturating_duration_since(at)))
+                .unwrap_or(delay)
+                .max(Duration::from_millis(16));
+            (guard.scroll_generation, remaining)
         };
-        cx.background_executor().timer(SCROLL_SETTLE_WAKE).await;
+        cx.background_executor().timer(wait).await;
         let should_notify = {
             let Ok(mut guard) = inner.lock() else {
                 return;
@@ -1335,6 +1534,7 @@ async fn run_scroll_settle_wake(
                 continue;
             }
             guard.last_scroll_at = None;
+            guard.last_scroll_interval_ms = None;
             guard.settle_wake_scheduled = false;
             std::mem::take(&mut guard.deferred_after_scroll)
                 || !guard.ready_pdf.is_empty()
@@ -1373,15 +1573,13 @@ fn spawn_scroll_settle_wake_async(
 }
 
 /// Re-render the list after a thumbnail or favicon finished. While the user is actively scrolling,
-/// all `cx.notify()` wakes (including when `drained`) are suppressed and folded into the single
-/// settled-scroll wake so active scroll frames are never interrupted. When idle, the last request
-/// of a queue (`drained`) renders at once; while more requests wait, one render is scheduled
-/// `NOTIFY_COALESCE` later. Returns `false` once the list view is gone.
+/// all `cx.notify()` wakes are suppressed and folded into the single adaptive settled-scroll wake.
+/// When idle, ALL completions route through the `NOTIFY_COALESCE` (40 ms) coalescer so bursts of
+/// completions never trigger uncoalesced repaints. Returns `false` once the list view is gone.
 #[cfg(not(target_arch = "wasm32"))]
 fn notify_view(
     inner: &Arc<Mutex<CardThumbsInner>>,
     this: &WeakEntity<ItemsPaneView>,
-    drained: bool,
     cx: &mut AsyncApp,
 ) -> bool {
     if this.upgrade().is_none() {
@@ -1392,11 +1590,8 @@ fn notify_view(
             return false;
         };
         if guard.is_scrolling() {
-            guard.deferred_after_scroll = true;
-            let schedule_settle = !std::mem::replace(&mut guard.settle_wake_scheduled, true);
+            let schedule_settle = guard.mark_deferred_after_scroll();
             (true, schedule_settle, false)
-        } else if drained {
-            (false, false, false)
         } else {
             let schedule_coalesce = !std::mem::replace(&mut guard.notify_scheduled, true);
             (false, false, schedule_coalesce)
@@ -1407,9 +1602,6 @@ fn notify_view(
             spawn_scroll_settle_wake_async(Arc::clone(inner), this.clone(), cx);
         }
         return true;
-    }
-    if drained {
-        return this.update(cx, |_view, cx| cx.notify()).is_ok();
     }
     if schedule_coalesce {
         let inner = Arc::clone(inner);
@@ -1422,8 +1614,7 @@ fn notify_view(
                 };
                 guard.notify_scheduled = false;
                 if guard.is_scrolling() {
-                    guard.deferred_after_scroll = true;
-                    let schedule = !std::mem::replace(&mut guard.settle_wake_scheduled, true);
+                    let schedule = guard.mark_deferred_after_scroll();
                     (true, schedule)
                 } else {
                     (false, false)
@@ -1442,26 +1633,16 @@ fn notify_view(
     true
 }
 
+/// Pop the next queued PDF job for a low-priority background worker. Workers never drop
+/// `pending_pdf` or pause mid-scroll; UI-side promotion is gated separately on scroll idle.
 #[cfg(not(target_arch = "wasm32"))]
 fn pop_next_pdf_job(
     inner: &Arc<Mutex<CardThumbsInner>>,
     pdf_cache: &PdfThumbCache,
-) -> NextJob<PdfThumbJob> {
+) -> Option<(u64, PdfThumbJob)> {
     let Ok(mut guard) = inner.lock() else {
-        return NextJob::Empty;
+        return None;
     };
-    if guard.is_scrolling() {
-        if !guard.pending_pdf.is_empty() {
-            guard.pending_pdf.clear();
-            guard.pending_pdf_keys.clear();
-        }
-        guard.deferred_after_scroll = true;
-        let schedule_settle_wake = !std::mem::replace(&mut guard.settle_wake_scheduled, true);
-        guard.pdf_in_flight = guard.pdf_in_flight.saturating_sub(1);
-        return NextJob::PausedForScroll {
-            schedule_settle_wake,
-        };
-    }
     while let Some(job) = guard.pop_pending_pdf() {
         if pdf_cache.contains_key(&job.key)
             || guard.pdf_failed.contains(&job.key)
@@ -1471,36 +1652,40 @@ fn pop_next_pdf_job(
             continue;
         }
         guard.pdf_active.insert(job.key.clone());
-        return NextJob::Run(guard.generation, job);
+        return Some((guard.generation, job));
     }
     guard.pdf_in_flight = guard.pdf_in_flight.saturating_sub(1);
-    NextJob::Empty
+    None
 }
 
-/// Stage a finished PDF thumbnail for frame-paced cache insertion. Returns `true` when no PDF
-/// request waits any more.
+/// Stage a finished PDF thumbnail for frame-paced cache insertion. Returns `true` when an image
+/// was staged and warrants a coalesced UI repaint.
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_pdf_job(
     inner: &Arc<Mutex<CardThumbsInner>>,
+    att_path_cache: &AttPathCache,
     epoch: u64,
     db_path: String,
     key: PdfThumbKey,
     result: PdfThumbLoadResult,
 ) -> bool {
+    if let Some(resolved_path) = result.resolved_path {
+        att_path_cache.insert((db_path, key.0.clone()), resolved_path);
+    }
     let Ok(mut guard) = inner.lock() else {
-        return true;
+        return false;
     };
     if guard.generation == epoch {
         guard.pdf_active.remove(&key);
-        if let Some(resolved_path) = result.resolved_path {
-            guard.cache_att_path(db_path, key.0.clone(), resolved_path);
-        }
         match result.image {
-            Some(img) => guard.push_ready_pdf(key, WeightedImage::new(img)),
+            Some(img) => {
+                guard.push_ready_pdf(key, WeightedImage::new(img));
+                return true;
+            }
             None => record_failed(&mut guard.pdf_failed, key),
         }
     }
-    guard.pending_pdf.is_empty()
+    false
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1523,8 +1708,7 @@ fn pop_next_favicon_job(
             guard.pending_favicons.clear();
             guard.pending_favicon_keys.clear();
         }
-        guard.deferred_after_scroll = true;
-        let schedule_settle_wake = !std::mem::replace(&mut guard.settle_wake_scheduled, true);
+        let schedule_settle_wake = guard.mark_deferred_after_scroll();
         guard.favicon_in_flight = guard.favicon_in_flight.saturating_sub(1);
         return NextJob::PausedForScroll {
             schedule_settle_wake,
@@ -1545,8 +1729,8 @@ fn pop_next_favicon_job(
     NextJob::Empty
 }
 
-/// Stage a finished favicon for frame-paced cache insertion. Returns `true` when no favicon
-/// request waits any more.
+/// Stage a finished favicon for frame-paced cache insertion. Returns `true` when an image was
+/// staged and warrants a coalesced UI repaint.
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_favicon_job(
     inner: &Arc<Mutex<CardThumbsInner>>,
@@ -1555,16 +1739,19 @@ fn finish_favicon_job(
     result: Option<Arc<RenderImage>>,
 ) -> bool {
     let Ok(mut guard) = inner.lock() else {
-        return true;
+        return false;
     };
     if guard.generation == epoch {
         guard.favicon_active.remove(&host);
         match result {
-            Some(img) => guard.push_ready_favicon(host, WeightedImage::new(img)),
+            Some(img) => {
+                guard.push_ready_favicon(host, WeightedImage::new(img));
+                return true;
+            }
             None => record_failed(&mut guard.favicon_failed, host),
         }
     }
-    guard.pending_favicons.is_empty()
+    false
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2001,12 +2188,18 @@ pub(crate) fn render_card_tile(
             let title_click = title.clone();
             let item_key_click = item_key.to_owned();
 
+            let has_image = pdf_image.is_some();
             let inner = match pdf_image {
                 Some(img_arc) => img(ImageSource::Render(img_arc))
                     .size_full()
                     .object_fit(ObjectFit::Cover)
                     .into_any_element(),
-                None => render_pdf_skeleton(tile_w),
+                None => render_pdf_skeleton(tile_w, theme),
+            };
+            let tile_bg: Hsla = if has_image {
+                rgb(0xFFFFFF).into()
+            } else {
+                theme.card
             };
 
             div()
@@ -2019,7 +2212,7 @@ pub(crate) fn render_card_tile(
                 .rounded(px(3.))
                 .overflow_hidden()
                 .cursor_pointer()
-                .bg(rgb(0xFFFFFF))
+                .bg(tile_bg)
                 .border_1()
                 .border_color(with_alpha(theme.foreground, 0.16))
                 .shadow(theme.sm_shadow())
@@ -2107,8 +2300,11 @@ pub(crate) fn render_card_tile(
 }
 
 /// Crisp miniature paper document skeleton shown while a PDF thumbnail loads or on wasm32.
-fn render_pdf_skeleton(tile_w: f32) -> AnyElement {
+fn render_pdf_skeleton(tile_w: f32, theme: &ThemeTokens) -> AnyElement {
     let inner_w = (tile_w - 10.0).max(16.0);
+    let bar_strong = with_alpha(theme.muted_foreground, 0.18);
+    let bar_soft = with_alpha(theme.muted_foreground, 0.12);
+    let rule = theme.border_soft;
     div()
         .flex()
         .flex_col()
@@ -2120,29 +2316,29 @@ fn render_pdf_skeleton(tile_w: f32) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(3.))
-                .child(div().w_full().h(px(3.)).rounded(px(1.)).bg(rgb(0xCBD5E1)))
+                .child(div().w_full().h(px(3.)).rounded(px(1.)).bg(bar_strong))
                 .child(
                     div()
                         .w(px((inner_w * 0.68).max(10.0)))
                         .h(px(3.))
                         .rounded(px(1.))
-                        .bg(rgb(0xCBD5E1)),
+                        .bg(bar_strong),
                 )
-                .child(div().w_full().h(px(1.)).my(px(1.)).bg(rgb(0xE2E8F0)))
-                .child(div().w_full().h(px(2.)).rounded(px(1.)).bg(rgb(0xE2E8F0)))
+                .child(div().w_full().h(px(1.)).my(px(1.)).bg(rule))
+                .child(div().w_full().h(px(2.)).rounded(px(1.)).bg(bar_soft))
                 .child(
                     div()
                         .w(px((inner_w * 0.90).max(10.0)))
                         .h(px(2.))
                         .rounded(px(1.))
-                        .bg(rgb(0xE2E8F0)),
+                        .bg(bar_soft),
                 )
                 .child(
                     div()
                         .w(px((inner_w * 0.74).max(10.0)))
                         .h(px(2.))
                         .rounded(px(1.))
-                        .bg(rgb(0xE2E8F0)),
+                        .bg(bar_soft),
                 ),
         )
         .child(
@@ -2151,13 +2347,13 @@ fn render_pdf_skeleton(tile_w: f32) -> AnyElement {
                     .px(px(4.))
                     .py(px(1.))
                     .rounded(px(2.))
-                    .bg(rgb(0xFEF2F2))
+                    .bg(with_alpha(theme.destructive, 0.10))
                     .border_1()
-                    .border_color(rgb(0xFECACA))
+                    .border_color(with_alpha(theme.destructive, 0.24))
                     .text_size(px(7.5))
                     .line_height(px(9.0))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xDC2626))
+                    .text_color(theme.destructive)
                     .child("PDF"),
             ),
         )
@@ -2607,54 +2803,82 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn scroll_idle_gating_suppresses_queue_pop_and_caps_upload_bursts() {
+    fn adaptive_scroll_idle_gate_keeps_pdf_workers_running_and_caps_visible_first_uploads() {
         let thumbs = CardThumbs::new();
         let start = Instant::now();
 
         {
             let mut guard = thumbs.inner.lock().expect("lock thumbs");
             assert!(!guard.is_scrolling_at(start));
+            assert_eq!(guard.idle_delay(), Duration::from_millis(SCROLL_IDLE_DEFAULT_MS));
 
-            // Active scroll marks the scroll window and prevents popping stale queued jobs.
-            guard.push_pending_pdf(pdf_job("STALE_1"));
+            // First scroll event uses the default 260 ms idle window.
+            guard.push_pending_pdf(pdf_job("PDF_OFFSCREEN"));
+            guard.push_pending_pdf(pdf_job("PDF_VISIBLE"));
             guard.push_pending_favicon("stale.example.org".to_owned());
             guard.pdf_in_flight = 1;
             guard.favicon_in_flight = 1;
             assert!(!guard.record_scroll_at(start));
             assert!(guard.is_scrolling_at(start));
-            assert!(guard.is_scrolling_at(start + SCROLL_IDLE_DELAY - Duration::from_millis(1)));
-            assert!(!guard.is_scrolling_at(start + SCROLL_IDLE_DELAY));
+            assert!(guard.is_scrolling_at(
+                start + Duration::from_millis(SCROLL_IDLE_DEFAULT_MS - 1)
+            ));
+            assert!(!guard.is_scrolling_at(
+                start + Duration::from_millis(SCROLL_IDLE_DEFAULT_MS)
+            ));
+
+            // A 120 ms inter-stroke gap adapts idle delay to clamp(120 * 2.5, 240, 380) = 300 ms.
+            let t2 = start + Duration::from_millis(120);
+            guard.record_scroll_at(t2);
+            assert_eq!(guard.idle_delay(), Duration::from_millis(300));
+            // Same-tick duplicate (<20 ms) must not drag the cadence down.
+            guard.record_scroll_at(t2 + Duration::from_millis(3));
+            assert_eq!(guard.idle_delay(), Duration::from_millis(300));
+            // Slow 200 ms stroke clamps to 380 ms; >600 ms gap resets to default 260 ms.
+            let t3 = t2 + Duration::from_millis(200);
+            guard.record_scroll_at(t3);
+            assert_eq!(guard.idle_delay(), Duration::from_millis(380));
+            let t4 = t3 + Duration::from_millis(700);
+            guard.record_scroll_at(t4);
+            assert_eq!(guard.idle_delay(), Duration::from_millis(SCROLL_IDLE_DEFAULT_MS));
+            // Re-anchor to now so `is_scrolling()` is true for the checks below.
+            guard.last_scroll_at = Some(Instant::now());
+            guard.visible_att_keys.insert("PDF_VISIBLE".to_owned());
         }
 
-        // Popping while scrolling pauses the workers, drops stale queued jobs, and requests wake.
-        match pop_next_pdf_job(&thumbs.inner, &thumbs.pdf_cache) {
-            NextJob::PausedForScroll {
-                schedule_settle_wake,
-            } => assert!(schedule_settle_wake),
-            _ => panic!("expected PDF worker to pause while scrolling"),
+        // PDF workers NEVER pause or drop `pending_pdf` mid-scroll, and prefer visible cards.
+        let popped = pop_next_pdf_job(&thumbs.inner, &thumbs.pdf_cache)
+            .expect("PDF worker must continue popping while scrolling");
+        assert_eq!(popped.1.key.0, "PDF_VISIBLE");
+        {
+            let guard = thumbs.inner.lock().expect("lock thumbs");
+            assert_eq!(guard.pending_pdf.len(), 1, "remaining PDF jobs stay queued");
+            assert_eq!(guard.pdf_in_flight, 1);
         }
+
+        // Favicon network fetches still pause while scrolling and schedule a single settle wake.
         match pop_next_favicon_job(&thumbs.inner, &thumbs.favicon_cache) {
             NextJob::PausedForScroll {
                 schedule_settle_wake,
-            } => assert!(!schedule_settle_wake, "only one settle wake should schedule"),
+            } => assert!(schedule_settle_wake),
             _ => panic!("expected favicon worker to pause while scrolling"),
         }
         {
             let guard = thumbs.inner.lock().expect("lock thumbs");
-            assert!(guard.pending_pdf.is_empty());
             assert!(guard.pending_favicons.is_empty());
             assert!(guard.deferred_after_scroll);
             assert!(guard.settle_wake_scheduled);
-            assert_eq!(guard.pdf_in_flight, 0);
             assert_eq!(guard.favicon_in_flight, 0);
         }
 
-        // Stage a burst of 10 completed PDF thumbnails while still scrolling: promotion must hold
-        // off during active scroll and then rate-limit uploads to MAX_GPU_UPLOADS_PER_FRAME once
-        // scrolling settles.
+        // Stage a burst of completed PDF thumbnails while scrolling: promotion must hold off
+        // mid-scroll, then promote visible keys FIRST at MAX_GPU_UPLOADS_PER_FRAME = 2 per frame.
         {
             let mut guard = thumbs.inner.lock().expect("lock thumbs");
-            for i in 0..10u8 {
+            guard.visible_att_keys.clear();
+            guard.visible_att_keys.insert("BURST_1".to_owned());
+            guard.visible_att_keys.insert("BURST_3".to_owned());
+            for i in 0..6u8 {
                 guard.push_ready_pdf(
                     (format!("BURST_{i}"), 96),
                     WeightedImage::new(make_sized_render_image(32, 32, i)),
@@ -2662,27 +2886,74 @@ mod tests {
             }
         }
         assert!(
-            !thumbs.promote_ready_batch(MAX_GPU_UPLOADS_PER_FRAME),
+            !thumbs.promote_ready_batch_with_budget(
+                MAX_GPU_UPLOADS_PER_FRAME,
+                MAX_PROMOTE_FRAME_BUDGET,
+            ),
             "must not promote new GPU uploads mid-scroll"
         );
         assert!(thumbs.pdf_cache.is_empty());
 
-        // Settle scrolling and verify burst promotion is capped per frame.
+        // Settle scrolling: frame 1 promotes the two visible keys first.
         {
             let mut guard = thumbs.inner.lock().expect("lock thumbs");
             guard.last_scroll_at = None;
         }
         assert!(
-            thumbs.promote_ready_batch(MAX_GPU_UPLOADS_PER_FRAME),
+            thumbs.promote_ready_batch_with_budget(
+                MAX_GPU_UPLOADS_PER_FRAME,
+                MAX_PROMOTE_FRAME_BUDGET,
+            ),
             "remaining staged uploads should request another frame"
         );
         assert_eq!(thumbs.pdf_cache.len(), MAX_GPU_UPLOADS_PER_FRAME);
+        assert!(thumbs.cached_pdf_thumb("BURST_1", 48.0).is_some());
+        assert!(thumbs.cached_pdf_thumb("BURST_3", 48.0).is_some());
 
-        assert!(
-            !thumbs.promote_ready_batch(MAX_GPU_UPLOADS_PER_FRAME),
-            "second frame finishes the remaining burst"
+        // Frame 2 promotes 2 more; frame 3 finishes the remaining 2.
+        assert!(thumbs.promote_ready_batch_with_budget(
+            MAX_GPU_UPLOADS_PER_FRAME,
+            MAX_PROMOTE_FRAME_BUDGET,
+        ));
+        assert_eq!(thumbs.pdf_cache.len(), 4);
+        assert!(!thumbs.promote_ready_batch_with_budget(
+            MAX_GPU_UPLOADS_PER_FRAME,
+            MAX_PROMOTE_FRAME_BUDGET,
+        ));
+        assert_eq!(thumbs.pdf_cache.len(), 6);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_pdf_evicts_offscreen_before_visible_and_att_path_cache_is_bounded() {
+        let thumbs = CardThumbs::new();
+        thumbs.set_visible_attachment_keys(["KEEP_ME"]);
+        {
+            let mut guard = thumbs.inner.lock().expect("lock thumbs");
+            guard.push_pending_pdf(pdf_job("KEEP_ME"));
+            for i in 0..(MAX_PENDING_QUEUE + 5) {
+                guard.push_pending_pdf(pdf_job(&format!("OFF_{i}")));
+            }
+            assert_eq!(guard.pending_pdf.len(), MAX_PENDING_QUEUE);
+            assert!(
+                guard.pending_pdf_keys.contains(&("KEEP_ME".to_owned(), 96)),
+                "visible key must survive off-screen queue pressure"
+            );
+            assert_queues_in_sync(&guard);
+        }
+
+        // Bounded S3-FIFO attachment path cache supports zero-alloc lookup and clear().
+        thumbs
+            .att_path_cache
+            .insert(("lib.sqlite".to_owned(), "ATT1".to_owned()), Some("/a.pdf".to_owned()));
+        assert_eq!(
+            thumbs
+                .att_path_cache
+                .get(&AttPathLookup("lib.sqlite", "ATT1")),
+            Some(Some("/a.pdf".to_owned()))
         );
-        assert_eq!(thumbs.pdf_cache.len(), 10);
+        assert_eq!(MAX_PDF_THUMBS, 768);
+        assert_eq!(MAX_PDF_BYTES, 24 * 1024 * 1024);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

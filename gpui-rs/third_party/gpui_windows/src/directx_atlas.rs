@@ -15,16 +15,22 @@ use gpui::{
 
 pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
 
+// Zinc: cap on emptied D3D11 atlas pages kept in `free_pool` for reuse.
+const MAX_POOLED_PAGES: usize = 8;
+
 struct DirectXAtlasTextures {
     device: ID3D11Device,
     device_context: ID3D11DeviceContext,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    // Zinc: bounded pool of emptied texture pages reused before calling CreateTexture2D.
+    free_pool: Vec<DirectXAtlasTexture>,
 }
 
 struct DirectXAtlasTexture {
     id: AtlasTextureId,
+    size: Size<DevicePixels>,
     bytes_per_pixel: u32,
     allocator: BucketedAtlasAllocator,
     texture: ID3D11Texture2D,
@@ -40,6 +46,7 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            free_pool: Vec::new(),
         })))
     }
 
@@ -68,6 +75,7 @@ impl DirectXAtlas {
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            textures.free_pool.clear();
         });
     }
 }
@@ -123,6 +131,13 @@ impl AtlasBackend for DirectXAtlasTextures {
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 textures.free_list.push(texture.id.index as usize);
+                // Zinc: recycle emptied GPU texture pages into a bounded pool so
+                // evicting and reloading images/thumbnails avoids CreateTexture2D on paint.
+                if self.free_pool.len() < MAX_POOLED_PAGES {
+                    texture.allocator.clear();
+                    texture.live_atlas_keys = 0;
+                    self.free_pool.push(texture);
+                }
             } else {
                 *texture_slot = Some(texture);
             }
@@ -172,6 +187,35 @@ impl DirectXAtlasTextures {
             height: DevicePixels(16384),
         };
         let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+
+        // Zinc: reuse a pooled empty texture page of matching kind and dimensions before
+        // allocating a new D3D11 texture and shader resource view.
+        if let Some(pool_idx) = self
+            .free_pool
+            .iter()
+            .rposition(|texture| texture.id.kind == kind && texture.size == size)
+        {
+            let mut atlas_texture = self.free_pool.swap_remove(pool_idx);
+            let texture_list = match kind {
+                AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+                AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+                AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
+            };
+            let index = texture_list.free_list.pop();
+            atlas_texture.id = AtlasTextureId {
+                index: index.unwrap_or(texture_list.textures.len()) as u32,
+                kind,
+            };
+            atlas_texture.live_atlas_keys = 0;
+            return if let Some(ix) = index {
+                texture_list.textures[ix] = Some(atlas_texture);
+                texture_list.textures.get_mut(ix).unwrap().as_mut()
+            } else {
+                texture_list.textures.push(Some(atlas_texture));
+                texture_list.textures.last_mut().unwrap().as_mut()
+            };
+        }
+
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;
@@ -235,6 +279,7 @@ impl DirectXAtlasTextures {
                 index: index.unwrap_or(texture_list.textures.len()) as u32,
                 kind,
             },
+            size,
             bytes_per_pixel,
             allocator: etagere::BucketedAtlasAllocator::new(device_size_to_etagere(size)),
             texture,
@@ -416,5 +461,38 @@ mod tests {
 
         let tile_b = insert_tile(&atlas, big_key_b, big);
         assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
+    }
+
+    #[test]
+    fn test_empty_page_is_pooled_and_reused() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let tile_size = Size {
+            width: DevicePixels(256),
+            height: DevicePixels(256),
+        };
+        let key_a = make_image_key(10);
+        let key_b = make_image_key(11);
+
+        let tile_a = insert_tile(&atlas, key_a.clone(), tile_size);
+        let tex_before = {
+            let lock = atlas.0.lock();
+            lock.backend.texture(tile_a.texture_id).unwrap().texture.clone()
+        };
+
+        atlas.remove(&key_a);
+        assert!(atlas.get_texture_view(tile_a.texture_id).is_none());
+        assert_eq!(atlas.0.lock().backend.free_pool.len(), 1);
+
+        let tile_b = insert_tile(&atlas, key_b, tile_size);
+        {
+            let lock = atlas.0.lock();
+            assert_eq!(lock.backend.free_pool.len(), 0);
+            let reused = lock.backend.texture(tile_b.texture_id).unwrap();
+            assert_eq!(reused.id, tile_b.texture_id);
+            assert_eq!(reused.texture, tex_before);
+        }
     }
 }

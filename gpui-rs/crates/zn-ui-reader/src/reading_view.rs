@@ -5052,7 +5052,7 @@ fn find_inline_pdf_link_spans(
 #[derive(Debug, Clone)]
 struct InlineSpanLayout {
     highlights: Vec<(Range<usize>, HighlightStyle)>,
-    click_targets: Vec<(Range<usize>, InlineClickTarget)>,
+    click_targets: Rc<Vec<(Range<usize>, InlineClickTarget)>>,
     rtl: bool,
 }
 
@@ -5447,7 +5447,7 @@ fn build_inline_text_spans_iter<'a>(
     if text.is_empty() {
         return InlineSpanLayout {
             highlights: Vec::new(),
-            click_targets: Vec::new(),
+            click_targets: Rc::new(Vec::new()),
             rtl,
         };
     }
@@ -5537,7 +5537,7 @@ fn build_inline_text_spans_iter<'a>(
     if click_targets.is_empty() && ann_spans.is_empty() && search_spans.is_empty() {
         return InlineSpanLayout {
             highlights: Vec::new(),
-            click_targets,
+            click_targets: Rc::new(click_targets),
             rtl,
         };
     }
@@ -5666,7 +5666,7 @@ fn build_inline_text_spans_iter<'a>(
 
     InlineSpanLayout {
         highlights,
-        click_targets,
+        click_targets: Rc::new(click_targets),
         rtl,
     }
 }
@@ -5785,7 +5785,7 @@ fn render_rich_inline_text_from_layout(
     element_id: String,
     span_slot: usize,
     page_index: usize,
-    text: &str,
+    text: &SharedString,
     layout: &InlineSpanLayout,
     active_hover_slot: &Rc<Cell<Option<usize>>>,
     dispatch: &Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
@@ -5793,14 +5793,15 @@ fn render_rich_inline_text_from_layout(
 ) -> Div {
     let rtl = layout.rtl;
     let block_idx = span_slot;
-    let shared = SharedString::from(text.to_owned());
+    let text_str: &str = text.as_ref();
+    let shared = text.clone();
     let mut highlights = layout.highlights.clone();
     if let Some((ra_slot, ra_range)) = &select.read_aloud
         && *ra_slot == span_slot
         && ra_range.start < ra_range.end
     {
         highlights =
-            merge_selection_highlight(highlights, ra_range.clone(), select.read_aloud_bg, text);
+            merge_selection_highlight(highlights, ra_range.clone(), select.read_aloud_bg, text_str);
     }
     if let Some((raw_slot, raw_range)) = &select.read_aloud_word
         && *raw_slot == span_slot
@@ -5810,14 +5811,14 @@ fn render_rich_inline_text_from_layout(
             highlights,
             raw_range.clone(),
             select.read_aloud_word_bg,
-            text,
+            text_str,
         );
     }
     if let Some(range) = select
         .selection
-        .and_then(|s| s.range_for_block(block_idx, text.len()))
+        .and_then(|s| s.range_for_block(block_idx, text_str.len()))
     {
-        highlights = merge_selection_highlight(highlights, range, select.selection_bg, text);
+        highlights = merge_selection_highlight(highlights, range, select.selection_bg, text_str);
     }
     let styled = if highlights.is_empty() {
         StyledText::new(shared.clone())
@@ -5825,7 +5826,7 @@ fn render_rich_inline_text_from_layout(
         StyledText::new(shared.clone()).with_highlights(highlights)
     };
     let text_layout = styled.layout().clone();
-    register_block(select.blocks, block_idx, page_index, text, &text_layout);
+    register_block(select.blocks, block_idx, page_index, text_str, &text_layout);
 
     let down_layout = text_layout.clone();
     let down_text = shared.clone();
@@ -5869,11 +5870,9 @@ fn render_rich_inline_text_from_layout(
         let hover_text = shared;
         let ranges: Vec<Range<usize>> =
             layout.click_targets.iter().map(|(r, _)| r.clone()).collect();
-        let targets: Vec<InlineClickTarget> =
-            layout.click_targets.iter().map(|(_, t)| t.clone()).collect();
-        let hover_ranges = ranges.clone();
-        let hover_targets = targets.clone();
-        let right_click_targets = targets.clone();
+        let hover_targets = Rc::clone(&layout.click_targets);
+        let click_targets = Rc::clone(&layout.click_targets);
+        let right_click_targets = Rc::clone(&layout.click_targets);
         let hover_cb = Rc::clone(dispatch);
         let hover_guard = Rc::clone(active_hover_slot);
         let right_cb = Rc::clone(dispatch);
@@ -5881,14 +5880,12 @@ fn render_rich_inline_text_from_layout(
         host.child(
             InteractiveText::new(SharedString::from(element_id), styled)
                 .on_hover(move |ix, ev, window, cx| {
-                    let hit = ix
-                        .and_then(|i| hover_ranges.iter().position(|r| r.contains(&i)))
-                        .and_then(|h| hover_targets.get(h).map(|t| (h, t)));
+                    let hit = ix.and_then(|i| hover_targets.iter().find(|(r, _)| r.contains(&i)));
                     let x = f32::from(ev.position.x);
                     let y = f32::from(ev.position.y);
                     // Dragging a selection across a citation or figure mention never opens its card.
-                    let action = hit.filter(|_| !ev.dragging()).and_then(|(h, target)| {
-                        let raw = hover_text.get(hover_ranges[h].clone()).unwrap_or_default();
+                    let action = hit.filter(|_| !ev.dragging()).and_then(|(range, target)| {
+                        let raw = hover_text.get(range.clone()).unwrap_or_default();
                         resolve_inline_hover_action(target, raw, x, y)
                     });
                     if let Some(action) = action {
@@ -5902,7 +5899,7 @@ fn render_rich_inline_text_from_layout(
                 .on_click(
                     ranges,
                     move |range_idx, window, cx| {
-                        if let Some(target) = targets.get(range_idx) {
+                        if let Some((_, target)) = click_targets.get(range_idx) {
                             match target {
                                 InlineClickTarget::Citation(ref_idx) => {
                                     cb(ReadingViewAction::ClickCitation(*ref_idx), window, cx);
@@ -5958,7 +5955,7 @@ fn render_rich_inline_text_from_layout(
                     let y = f32::from(ev.position.y);
                     if let Some(action) = right_click_targets
                         .get(range_idx)
-                        .and_then(|target| resolve_inline_right_click_action(target, x, y))
+                        .and_then(|(_, target)| resolve_inline_right_click_action(target, x, y))
                     {
                         right_cb(action, window, cx);
                     }
@@ -6314,23 +6311,27 @@ fn hsla_bits(c: Hsla) -> [u32; 4] {
     [c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()]
 }
 
-fn fingerprint_page_links(page_links: &[Vec<PdfLinkHit>]) -> u64 {
+fn fingerprint_page_links(page_links: &[Vec<PdfLinkHit>]) -> (usize, u64) {
     let mut h = DefaultHasher::new();
     page_links.len().hash(&mut h);
-    for links in page_links {
-        links.len().hash(&mut h);
-        for hit in links {
-            hit.page_index.hash(&mut h);
-            hit.target_page.hash(&mut h);
-            hit.target_y.map(f32::to_bits).hash(&mut h);
-            hit.target_url.hash(&mut h);
-            hit.rect.x.to_bits().hash(&mut h);
-            hit.rect.y.to_bits().hash(&mut h);
-            hit.rect.w.to_bits().hash(&mut h);
-            hit.rect.h.to_bits().hash(&mut h);
+    let mut total = 0usize;
+    let mut sampled_first = false;
+    for (page_idx, links) in page_links.iter().enumerate() {
+        let len = links.len();
+        total += len;
+        if len > 0 {
+            page_idx.hash(&mut h);
+            len.hash(&mut h);
+            if !sampled_first
+                && let Some(hit) = links.first()
+            {
+                sampled_first = true;
+                hit.target_page.hash(&mut h);
+                hit.target_url.len().hash(&mut h);
+            }
         }
     }
-    h.finish()
+    (total, h.finish())
 }
 
 fn fingerprint_figures(figures: &[ReadingFigureAsset]) -> (usize, usize, u64) {
@@ -6338,18 +6339,14 @@ fn fingerprint_figures(figures: &[ReadingFigureAsset]) -> (usize, usize, u64) {
     let mut loaded_count = 0usize;
     figures.len().hash(&mut h);
     for asset in figures {
-        asset.label.hash(&mut h);
-        asset.kind.hash(&mut h);
-        asset.number.hash(&mut h);
         asset.page_index.hash(&mut h);
-        asset.caption.hash(&mut h);
-        let img_ptr = asset
-            .image
-            .as_ref()
-            .map_or(0usize, |img| {
-                loaded_count += 1;
-                Arc::as_ptr(img) as usize
-            });
+        asset.number.hash(&mut h);
+        asset.label.len().hash(&mut h);
+        asset.caption.len().hash(&mut h);
+        let img_ptr = asset.image.as_ref().map_or(0usize, |img| {
+            loaded_count += 1;
+            Arc::as_ptr(img) as usize
+        });
         img_ptr.hash(&mut h);
     }
     (figures.len(), loaded_count, h.finish())
@@ -6379,13 +6376,50 @@ fn fingerprint_annotations(annotations: &[ReaderAnnotation]) -> (usize, u64) {
 struct TierAKey {
     doc_ptr: usize,
     doc_pages_len: usize,
-    doc_words_total: usize,
+    doc_words_first_len: usize,
+    doc_words_last_len: usize,
+    doc_bytes_len: usize,
     title: String,
     page_links_len: usize,
+    page_links_total: usize,
     page_links_fingerprint: u64,
     figures_count: usize,
     figures_loaded_count: usize,
     figures_fingerprint: u64,
+}
+
+fn build_tier_a_key(
+    doc_ptr: usize,
+    title: &str,
+    doc: Option<&PdfDocumentData>,
+    figures: &[ReadingFigureAsset],
+    page_links: &[Vec<PdfLinkHit>],
+) -> TierAKey {
+    let (doc_pages_len, doc_words_first_len, doc_words_last_len, doc_bytes_len) =
+        doc.map_or((0, 0, 0, 0), |d| {
+            (
+                d.page_words.len(),
+                d.page_words.first().map_or(0, Vec::len),
+                d.page_words.last().map_or(0, Vec::len),
+                d.bytes.len(),
+            )
+        });
+    let (figures_count, figures_loaded_count, figures_fingerprint) = fingerprint_figures(figures);
+    let (page_links_total, page_links_fingerprint) = fingerprint_page_links(page_links);
+    TierAKey {
+        doc_ptr,
+        doc_pages_len,
+        doc_words_first_len,
+        doc_words_last_len,
+        doc_bytes_len,
+        title: title.to_owned(),
+        page_links_len: page_links.len(),
+        page_links_total,
+        page_links_fingerprint,
+        figures_count,
+        figures_loaded_count,
+        figures_fingerprint,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6427,14 +6461,14 @@ enum CachedReadingItem {
     },
     Paragraph {
         item_idx: usize,
-        text: String,
+        text: SharedString,
         span_slot: usize,
     },
     Figure {
         item_idx: usize,
         page_index: usize,
         label: String,
-        caption: String,
+        caption: SharedString,
         image: Option<Arc<RenderImage>>,
         caption_span_slot: Option<usize>,
     },
@@ -6452,7 +6486,7 @@ enum CachedReadingItem {
         item_idx: usize,
         page_index: usize,
         ref_index: usize,
-        text: String,
+        text: SharedString,
         span_slot: usize,
     },
 }
@@ -6511,6 +6545,28 @@ struct VisibleSlice {
     total_height: f32,
 }
 
+/// Opaque `Send` wrapper holding a prebuilt Tier-A Reading View document model computed
+/// off the UI thread.
+pub(crate) struct PrebuiltReadingModel(ReadingDocModel);
+
+/// Build a Reading View Tier-A document model off the UI thread, sharing `layout_cache` with
+/// Read Aloud so per-page layout analysis is reused across both features.
+pub(crate) fn build_reading_doc_model_off_thread(
+    title: String,
+    doc: Arc<PdfDocumentData>,
+    figures: Vec<ReadingFigureAsset>,
+    page_links: Vec<Vec<PdfLinkHit>>,
+    layout_cache: SharedPageLayoutCache,
+) -> PrebuiltReadingModel {
+    PrebuiltReadingModel(build_reading_doc_model(
+        &title,
+        Some(&doc),
+        &figures,
+        &page_links,
+        &layout_cache,
+    ))
+}
+
 /// Two-tier persistent cache for Reading View (`Tier A`: reflowed document model, anchors, and
 /// figure/link lookups; `Tier B`: inline highlight & click-target spans; plus measured item
 /// heights for viewport virtualization and a shared per-page layout cache reused by Read Aloud).
@@ -6530,6 +6586,10 @@ pub struct ReadingViewCache {
     active_hover_slot: Rc<Cell<Option<usize>>>,
     /// `tier_a_gen` the selectable-text registry was last cleared for.
     selectable_gen: u64,
+    /// Last scroll offset rendered, used to detect large jumps and clamp overscan on that frame.
+    last_render_scroll_y: Cell<f32>,
+    /// Coalesces height-correction / overscan-fill next-frame requests to at most one per frame.
+    scroll_adjust_scheduled: Rc<Cell<bool>>,
 }
 
 impl Default for ReadingViewCache {
@@ -6548,6 +6608,8 @@ impl Default for ReadingViewCache {
             synced_nav: None,
             active_hover_slot: Rc::new(Cell::new(None)),
             selectable_gen: 0,
+            last_render_scroll_y: Cell::new(0.0),
+            scroll_adjust_scheduled: Rc::new(Cell::new(false)),
         }
     }
 }
@@ -6561,6 +6623,38 @@ impl ReadingViewCache {
     /// Monotonic generation of the cached reflowed document model (`0` before first build).
     pub fn tier_a_gen(&self) -> u64 {
         self.tier_a_gen
+    }
+
+    /// Returns `true` when `Tier A` already holds an up-to-date model for these exact inputs.
+    pub(crate) fn has_ready_model_for(
+        &self,
+        title: &str,
+        doc: Option<&PdfDocumentData>,
+        figures: &[ReadingFigureAsset],
+        page_links: &[Vec<PdfLinkHit>],
+    ) -> bool {
+        if self.tier_a.is_none() {
+            return false;
+        }
+        let doc_ptr = doc.map_or(0, |d| d as *const PdfDocumentData as usize);
+        let key = build_tier_a_key(doc_ptr, title, doc, figures, page_links);
+        self.tier_a_key.as_ref() == Some(&key)
+    }
+
+    /// Install a Tier-A model built off the UI thread into the cache without blocking the UI.
+    pub(crate) fn install_prebuilt_model(
+        &mut self,
+        key_doc_ptr: usize,
+        title: &str,
+        doc: &PdfDocumentData,
+        figures: &[ReadingFigureAsset],
+        page_links: &[Vec<PdfLinkHit>],
+        model: PrebuiltReadingModel,
+    ) {
+        let key = build_tier_a_key(key_doc_ptr, title, Some(doc), figures, page_links);
+        self.tier_a = Some(model.0);
+        self.tier_a_key = Some(key);
+        self.tier_a_gen = self.tier_a_gen.wrapping_add(1);
     }
 
     /// Ensure the reflowed document model (`Tier A`) is up to date and return its generation.
@@ -6857,12 +6951,12 @@ impl ReadingViewCache {
         };
         let mut blocks: Vec<ReadingTextBlock> = Vec::new();
         for item in &model.items {
-            let (slot, text, page_index) = match item {
+            let (slot, text, page_index): (usize, &str, usize) = match item {
                 CachedReadingItem::Paragraph {
                     span_slot, text, ..
                 } => (
                     *span_slot,
-                    text.as_str(),
+                    text.as_ref(),
                     model
                         .span_sources
                         .get(*span_slot)
@@ -6873,13 +6967,13 @@ impl ReadingViewCache {
                     text,
                     page_index,
                     ..
-                } => (*span_slot, text.as_str(), *page_index),
+                } => (*span_slot, text.as_ref(), *page_index),
                 CachedReadingItem::Figure {
                     caption,
                     caption_span_slot: Some(slot),
                     page_index,
                     ..
-                } => (*slot, caption.as_str(), *page_index),
+                } => (*slot, caption.as_ref(), *page_index),
                 _ => continue,
             };
             blocks.push(ReadingTextBlock {
@@ -7045,7 +7139,7 @@ fn estimate_item_height(
             }
         }
         CachedReadingItem::Paragraph { text, .. } => {
-            estimate_wrapped_lines(text, effective_text_w, font_size) * line_height
+            estimate_wrapped_lines(text.as_ref(), effective_text_w, font_size) * line_height
         }
         CachedReadingItem::Figure { caption, image, .. } => {
             let mut h = 12.0; // my(6.)
@@ -7108,7 +7202,7 @@ fn estimate_item_height(
             let ref_sz = (font_size - 2.5).max(12.5);
             let ref_lh = (ref_sz * 1.54).round();
             let ref_w = (effective_text_w - 110.0).max(160.0);
-            (estimate_wrapped_lines(text, ref_w, ref_sz) * ref_lh).max(24.0)
+            (estimate_wrapped_lines(text.as_ref(), ref_w, ref_sz) * ref_lh).max(24.0)
         }
     };
     (base + gap_below).max(12.0)
@@ -7265,7 +7359,7 @@ fn build_reading_doc_model(
                         item_idx,
                         page_index: asset.page_index,
                         label: asset.label.clone(),
-                        caption: trimmed_caption,
+                        caption: SharedString::from(trimmed_caption),
                         image: asset.image.clone(),
                         caption_span_slot,
                     });
@@ -7327,7 +7421,7 @@ fn build_reading_doc_model(
                             span_provenance.push(pb_runs);
                             items.push(CachedReadingItem::Paragraph {
                                 item_idx,
-                                text,
+                                text: SharedString::from(text),
                                 span_slot,
                             });
                             item_page_bounds.push(Some((page_index, pb_y_top, pb_y_bottom)));
@@ -7399,7 +7493,7 @@ fn build_reading_doc_model(
                                 item_idx,
                                 page_index,
                                 label,
-                                caption: effective_caption,
+                                caption: SharedString::from(effective_caption),
                                 image: matched_img.and_then(|a| a.image.clone()),
                                 caption_span_slot,
                             });
@@ -7508,7 +7602,7 @@ fn build_reading_doc_model(
                                 item_idx,
                                 page_index,
                                 ref_index: index,
-                                text,
+                                text: SharedString::from(text),
                                 span_slot,
                             });
                             item_page_bounds.push(Some((page_index, pb_y_top, pb_y_bottom)));
@@ -7724,13 +7818,13 @@ fn extend_punctuation_bounds(
 fn span_source_text<'a>(model: &'a ReadingDocModel, src: &SpanSourceRef) -> &'a str {
     match (model.items.get(src.item_vec_idx), src.kind) {
         (Some(CachedReadingItem::Paragraph { text, .. }), SpanSourceKind::Paragraph) => {
-            text.as_str()
+            text.as_ref()
         }
         (Some(CachedReadingItem::Figure { caption, .. }), SpanSourceKind::FigureCaption) => {
-            caption.as_str()
+            caption.as_ref()
         }
         (Some(CachedReadingItem::ReferenceItem { text, .. }), SpanSourceKind::Reference) => {
-            text.as_str()
+            text.as_ref()
         }
         _ => "",
     }
@@ -7898,27 +7992,8 @@ impl ReadingViewCache {
         figures: &[ReadingFigureAsset],
         page_links: &[Vec<PdfLinkHit>],
     ) {
-        let (doc_ptr, doc_pages_len, doc_words_total) = doc.map_or((0, 0, 0), |d| {
-            (
-                d as *const PdfDocumentData as usize,
-                d.page_words.len(),
-                d.page_words.iter().map(Vec::len).sum(),
-            )
-        });
-        let (figures_count, figures_loaded_count, figures_fingerprint) =
-            fingerprint_figures(figures);
-        let page_links_fingerprint = fingerprint_page_links(page_links);
-        let key = TierAKey {
-            doc_ptr,
-            doc_pages_len,
-            doc_words_total,
-            title: title.to_owned(),
-            page_links_len: page_links.len(),
-            page_links_fingerprint,
-            figures_count,
-            figures_loaded_count,
-            figures_fingerprint,
-        };
+        let doc_ptr = doc.map_or(0, |d| d as *const PdfDocumentData as usize);
+        let key = build_tier_a_key(doc_ptr, title, doc, figures, page_links);
         if self.tier_a_key.as_ref() == Some(&key) && self.tier_a.is_some() {
             return;
         }
@@ -8201,9 +8276,70 @@ pub fn render_reading_view(
         scroll_handle,
         options.clamped_max_width() + 96.0,
         &mut local_cache,
+        false,
         overlay,
         on_action,
     )
+}
+
+/// Instant static skeleton rendered while Tier-A document reflow completes off the UI thread.
+fn render_reading_view_skeleton_surface(
+    typography_bar: Div,
+    paper_bg: Hsla,
+    rule_color: Hsla,
+    max_width: f32,
+    full_width: bool,
+    theme: &ThemeTokens,
+) -> Div {
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .when(!full_width, |d| d.max_w(px(max_width + 96.0)))
+        .px(px(48.))
+        .pt(px(ARTICLE_PAD_TOP))
+        .pb(px(72.))
+        .gap(px(22.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(px(10.))
+                .pb(px(20.))
+                .border_b_1()
+                .border_color(rule_color)
+                .child(zn_ui_theme::skeleton::bar(140.0, 11.0, theme))
+                .child(zn_ui_theme::skeleton::bar(380.0, 26.0, theme)),
+        );
+    for lines in [4usize, 5, 4, 5, 3] {
+        column = column.child(zn_ui_theme::skeleton::paragraph_block(lines, theme));
+    }
+
+    div()
+        .relative()
+        .flex()
+        .flex_1()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .min_h_0()
+        .bg(paper_bg)
+        .child(typography_bar)
+        .child(
+            div()
+                .id("reader-reading-canvas")
+                .flex()
+                .flex_1()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_y_scroll()
+                .bg(paper_bg)
+                .items_center()
+                .child(column),
+        )
 }
 
 /// Cached, viewport-virtualized renderer for the Quiet Paper scholarly Reading View.
@@ -8222,6 +8358,7 @@ pub(crate) fn render_reading_view_cached(
     scroll_handle: &ScrollHandle,
     pane_width: f32,
     cache: &mut ReadingViewCache,
+    tier_a_loading: bool,
     overlay: ReadingOverlay<'_>,
     on_action: impl Fn(ReadingViewAction, &mut Window, &mut App) + 'static,
 ) -> Div {
@@ -8241,6 +8378,27 @@ pub(crate) fn render_reading_view_cached(
     let cite_bg = palette.cite_bg;
     let cite_hover_bg = palette.cite_hover_bg;
     let fig_teal = palette.fig_teal;
+
+    let max_width = options.clamped_max_width();
+    let full_width = options.is_full_width();
+    let typography_bar = render_typography_bar(
+        options,
+        current_page,
+        palette,
+        theme.scale,
+        &dispatch,
+    );
+
+    if tier_a_loading && !cache.has_ready_model_for(title, doc, figures, page_links) {
+        return render_reading_view_skeleton_surface(
+            typography_bar,
+            paper_bg,
+            rule_color,
+            max_width,
+            full_width,
+            theme,
+        );
+    }
 
     cache.ensure_tier_a(title, doc, figures, page_links);
     cache.ensure_tier_b(
@@ -8264,18 +8422,8 @@ pub(crate) fn render_reading_view_cached(
     let read_aloud_word_bg = with_alpha(accent, if appearance.is_dark() { 0.34 } else { 0.28 });
 
     let font_size = options.clamped_font_size();
-    let max_width = options.clamped_max_width();
-    let full_width = options.is_full_width();
     let line_height = (font_size * 1.68).round();
     let body_font = SharedString::from(options.font_family.clone());
-
-    let typography_bar = render_typography_bar(
-        options,
-        current_page,
-        palette,
-        theme.scale,
-        &dispatch,
-    );
 
     let owner_ptr = Rc::as_ptr(&overlay.ref_bounds) as usize;
     let need_nav_tier_a = cache
@@ -8373,6 +8521,14 @@ pub(crate) fn render_reading_view_cached(
 
     let scroll_y = (-f32::from(scroll_handle.offset().y)).max(0.0);
     let viewport_h = f32::from(scroll_handle.bounds().size.height);
+    let prev_render_scroll_y = cache.last_render_scroll_y.replace(scroll_y);
+    let jump_threshold = viewport_h.max(300.0);
+    let is_big_jump = viewport_h > 1.0 && (scroll_y - prev_render_scroll_y).abs() > jump_threshold;
+    let (overscan_above, overscan_below) = if is_big_jump {
+        (0.0, 0.0)
+    } else {
+        (READING_OVERSCAN_ABOVE, READING_OVERSCAN_BELOW)
+    };
     let (slice, notes_placeholder_h) = {
         let mut store = cache.heights.borrow_mut();
         let slice = if viewport_h <= 1.0 && store.item_heights.len() <= READING_SMALL_DOC_ITEM_LIMIT
@@ -8388,8 +8544,8 @@ pub(crate) fn render_reading_view_cached(
             let s = store.height_index.visible_slice(
                 scroll_y,
                 viewport_h,
-                READING_OVERSCAN_ABOVE,
-                READING_OVERSCAN_BELOW,
+                overscan_above,
+                overscan_below,
                 READING_FALLBACK_WINDOW_H,
             );
             VisibleSlice {
@@ -8451,7 +8607,7 @@ pub(crate) fn render_reading_view_cached(
     let mut mounted_refs: Vec<(usize, usize)> = Vec::new();
     let empty_layout = InlineSpanLayout {
         highlights: Vec::new(),
-        click_targets: Vec::new(),
+        click_targets: Rc::new(Vec::new()),
         rtl: false,
     };
 
@@ -8878,6 +9034,8 @@ pub(crate) fn render_reading_view_cached(
         &cache.heights,
         &overlay.ref_bounds,
         scroll_handle,
+        is_big_jump,
+        &cache.scroll_adjust_scheduled,
     );
 
     let dismiss_cb = Rc::clone(&dispatch);
@@ -9342,10 +9500,13 @@ fn attach_virtualized_reading_nav_bounds(
     heights: &Rc<RefCell<ReadingHeightStore>>,
     owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     scroll_handle: &ScrollHandle,
+    is_big_jump: bool,
+    scroll_adjust_scheduled: &Rc<Cell<bool>>,
 ) -> Div {
     let heights = Rc::clone(heights);
     let owner = Rc::clone(owner);
     let scroll_handle = scroll_handle.clone();
+    let scroll_adjust_scheduled = Rc::clone(scroll_adjust_scheduled);
     let item_offset = usize::from(has_top_spacer);
 
     article.on_children_prepainted(move |bounds, window, _| {
@@ -9422,7 +9583,7 @@ fn attach_virtualized_reading_nav_bounds(
             .map(|b| f32::from(b.origin.y) - ARTICLE_PAD_TOP)
             .unwrap_or(0.0);
 
-        let needs_refresh = with_reading_nav_slot(&owner, |slot| {
+        let (needs_jump_refresh, needs_next_frame) = with_reading_nav_slot(&owner, |slot| {
             if let Some(tops) = updated_tops {
                 slot.child_tops = tops;
             }
@@ -9442,10 +9603,10 @@ fn attach_virtualized_reading_nav_bounds(
                         if (refined_y - cur_scroll_y).abs() > 2.0 {
                             let off = scroll_handle.offset();
                             scroll_handle.set_offset(gpui::point(off.x, px(-refined_y)));
-                            return true;
+                            return (true, false);
                         }
                     }
-                    return false;
+                    return (false, false);
                 } else if attempts < 2
                     && let Some(&top) = slot.child_tops.get(target_idx)
                 {
@@ -9458,12 +9619,12 @@ fn attach_virtualized_reading_nav_bounds(
                     let off = scroll_handle.offset();
                     scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
                     slot.pending_refine_item = Some((target_idx, attempts + 1, top_margin));
-                    return true;
+                    return (true, false);
                 }
-                return false;
+                return (false, false);
             }
 
-            if above_viewport_delta.abs() > 1.0
+            if above_viewport_delta.abs() > 2.0
                 && slot.pending_jump.is_none()
                 && slot.pending_ref_jump.is_none()
                 && slot.pending_child_jump.is_none()
@@ -9476,16 +9637,26 @@ fn attach_virtualized_reading_nav_bounds(
                     f32::MAX
                 };
                 let adjusted_y = (cur_scroll_y + above_viewport_delta).clamp(0.0, upper);
-                if (adjusted_y - cur_scroll_y).abs() > 1.0 {
+                if (adjusted_y - cur_scroll_y).abs() > 2.0 {
                     scroll_handle.set_offset(gpui::point(off.x, px(-adjusted_y)));
-                    return true;
+                    return (false, true);
                 }
             }
-            false
+            (false, false)
         });
 
-        if needs_refresh {
+        if needs_jump_refresh {
             window.refresh();
+        } else if is_big_jump {
+            // Fill overscan smoothly on the next frame after a viewport-first jump mount.
+            window.request_animation_frame();
+        } else if needs_next_frame && !scroll_adjust_scheduled.replace(true) {
+            let flag = Rc::clone(&scroll_adjust_scheduled);
+            let view_id = window.current_view();
+            window.on_next_frame(move |_window, cx| {
+                flag.set(false);
+                cx.notify(view_id);
+            });
         }
     })
 }
@@ -9495,7 +9666,7 @@ fn render_inline_figure_block(
     item_idx: usize,
     page_index: usize,
     label: &str,
-    caption: &str,
+    caption: &SharedString,
     image: Option<&Arc<RenderImage>>,
     caption_span: Option<(usize, &InlineSpanLayout)>,
     active_hover_slot: &Rc<Cell<Option<usize>>>,
@@ -9685,7 +9856,7 @@ fn render_inline_figure_block(
             format!("reading-fig-cap-{item_idx}"),
             slot,
             page_index,
-            caption.trim(),
+            caption,
             layout,
             active_hover_slot,
             dispatch,
@@ -10834,7 +11005,7 @@ mod tests {
             assert!(!layout.highlights.is_empty());
 
             // Every click target and highlight range must lie on exact UTF-8 char boundaries.
-            for (r, _) in &layout.click_targets {
+            for (r, _) in layout.click_targets.iter() {
                 assert!(r.start < r.end && r.end <= text.len());
                 assert!(text.is_char_boundary(r.start));
                 assert!(text.is_char_boundary(r.end));
@@ -12397,7 +12568,7 @@ mod tests {
             rgb(0xF59E0B).into(),
             PageAppearance::Normal,
         );
-        for (range, _) in &layout.click_targets {
+        for (range, _) in layout.click_targets.iter() {
             let span = &text[range.clone()];
             assert!(
                 !span.contains("illusions") && !span.contains("models"),

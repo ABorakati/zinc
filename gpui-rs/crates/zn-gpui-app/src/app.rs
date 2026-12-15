@@ -223,6 +223,10 @@ fn is_epub_attachment(content_type: &str, file_path: Option<&str>) -> bool {
 /// A window's should-close checks: `true` lets the window close.
 pub type CloseRequest = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 
+/// Maximum number of inactive, still-open PDF tabs kept warm in memory (parsed PDF +
+/// `DocumentIntelligence` + `ReadingViewCache`, with page bitmaps evicted) for instant tab switches.
+const MAX_INACTIVE_PDF_LRU: usize = 3;
+
 pub struct ZincApp {
     state: Entity<AppState>,
     top_bar: Entity<TopBarView>,
@@ -234,6 +238,11 @@ pub struct ZincApp {
     settings_view: Entity<SettingsView>,
     overlay_host: Entity<OverlayHostView>,
     reader_views: HashMap<String, Entity<ReaderView>>,
+    /// 3-entry LRU of inactive open PDF tabs (MRU at back) whose heavy page bitmaps are evicted
+    /// while parsed PDF / `DocumentIntelligence` / `ReadingViewCache` stay warm across tab switches.
+    inactive_reader_lru: Vec<(String, Entity<ReaderView>)>,
+    /// Inactive LRU views that need their evicted page bitmaps dropped from the GPU atlas on next render.
+    evicted_reader_views: Vec<Entity<ReaderView>>,
     retired_reader_views: Vec<Entity<ReaderView>>,
     web_views: HashMap<String, Entity<WebTabView>>,
     image_views: HashMap<String, Entity<ImageViewerView>>,
@@ -857,6 +866,8 @@ impl ZincApp {
             settings_view,
             overlay_host,
             reader_views: HashMap::new(),
+            inactive_reader_lru: Vec::new(),
+            evicted_reader_views: Vec::new(),
             retired_reader_views: Vec::new(),
             web_views: HashMap::new(),
             image_views: HashMap::new(),
@@ -927,6 +938,7 @@ impl ZincApp {
         #[cfg(not(target_arch = "wasm32"))]
         cx.on_app_quit(|this: &mut Self, cx| {
             hot_call(|| {
+                zn_ui_reader::session_and_ops::flush_reader_sessions_now();
                 this.state
                     .update(cx, |st, _| st.flush_standalone_bib_on_quit());
                 this.close_edge_cite_windows(cx);
@@ -1079,8 +1091,27 @@ impl ZincApp {
             });
         }
 
-        // Keep memory lean by releasing inactive PDF reader views (and their decoded page
-        // bitmap caches); active PDF tabs restore their persisted ReaderSession on demand.
+        // Keep up to `MAX_INACTIVE_PDF_LRU` (3) recently visited, still-open PDF tabs warm across
+        // tab switches: evict only their heavy page bitmaps (`evict_inactive_caches`), keeping
+        // parsed `Arc<PdfDocumentData>`, `DocumentIntelligence`, and `ReadingViewCache` intact so
+        // returning to a PDF tab is instant. Closed tabs are removed and fully released.
+        let open_pdf_ids: HashSet<String> = tabs
+            .iter()
+            .filter(|t| !open_web_ids.contains(&t.id) && !open_image_ids.contains(&t.id))
+            .map(|t| t.id.clone())
+            .collect();
+
+        // Release any cached inactive PDF view whose tab has been closed.
+        let mut kept_lru = Vec::with_capacity(self.inactive_reader_lru.len());
+        for (id, rv) in self.inactive_reader_lru.drain(..) {
+            if open_pdf_ids.contains(&id) {
+                kept_lru.push((id, rv));
+            } else {
+                self.retired_reader_views.push(rv);
+            }
+        }
+        self.inactive_reader_lru = kept_lru;
+
         let active_pdf_id = active_reader_id
             .filter(|id| !open_web_ids.contains(*id) && !open_image_ids.contains(*id));
         let retired_ids: Vec<String> = self
@@ -1091,13 +1122,31 @@ impl ZincApp {
             .collect();
         for retired_id in retired_ids {
             if let Some(rv) = self.reader_views.remove(&retired_id) {
-                self.retired_reader_views.push(rv);
+                if open_pdf_ids.contains(&retired_id) {
+                    rv.update(cx, |v, _cx| v.evict_inactive_caches());
+                    self.evicted_reader_views.push(rv.clone());
+                    self.inactive_reader_lru.retain(|(id, _)| id != &retired_id);
+                    self.inactive_reader_lru.push((retired_id, rv));
+                    while self.inactive_reader_lru.len() > MAX_INACTIVE_PDF_LRU {
+                        let (_, oldest) = self.inactive_reader_lru.remove(0);
+                        self.retired_reader_views.push(oldest);
+                    }
+                } else {
+                    self.retired_reader_views.push(rv);
+                }
             }
         }
 
         if let Some(active_id) = active_pdf_id {
             if !self.reader_views.contains_key(active_id) {
-                if let Some(tab) = tabs.into_iter().find(|t| t.id == active_id) {
+                if let Some(pos) = self
+                    .inactive_reader_lru
+                    .iter()
+                    .position(|(id, _)| id == active_id)
+                {
+                    let (id, rv) = self.inactive_reader_lru.remove(pos);
+                    self.reader_views.insert(id, rv);
+                } else if let Some(tab) = tabs.into_iter().find(|t| t.id == active_id) {
                     let st = state.clone();
                     let id = tab.id.clone();
                     let title = tab.title.clone();
@@ -2800,6 +2849,11 @@ impl ZincApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        if !self.evicted_reader_views.is_empty() {
+            for rv in self.evicted_reader_views.drain(..) {
+                rv.update(cx, |v, _cx| v.flush_pending_gpu_drops(window));
+            }
+        }
         if !self.retired_reader_views.is_empty() {
             for rv in self.retired_reader_views.drain(..) {
                 rv.update(cx, |v, cx| v.release_gpu_textures(window, cx));

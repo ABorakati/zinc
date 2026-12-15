@@ -77,9 +77,87 @@ impl FileSink {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+enum LogCommand {
+    Write {
+        line: String,
+        flush_now: bool,
+        level: Level,
+        target: String,
+        safe_msg: String,
+        write_daily: bool,
+    },
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+/// Dedicated background file-writer thread so `Info`/`Warn` writes and disk flushes
+/// (including Windows Defender scans) never block the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+struct AsyncLogWriter {
+    tx: Mutex<std::sync::mpsc::Sender<LogCommand>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AsyncLogWriter {
+    fn spawn(mut sink: Option<FileSink>) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<LogCommand>();
+        let _ = std::thread::Builder::new()
+            .name("zinc-log-writer".into())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        LogCommand::Write {
+                            line,
+                            flush_now,
+                            level,
+                            target,
+                            safe_msg,
+                            write_daily,
+                        } => {
+                            if let Some(sink) = sink.as_mut() {
+                                sink.write_line(&line, flush_now);
+                            }
+                            if write_daily {
+                                crate::daily_log::log_record_pre_redacted(
+                                    level, &target, &safe_msg,
+                                );
+                            }
+                        }
+                        LogCommand::Flush(ack) => {
+                            if let Some(sink) = sink.as_mut() {
+                                sink.flush();
+                            }
+                            crate::daily_log::flush_global();
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+                if let Some(sink) = sink.as_mut() {
+                    sink.flush();
+                }
+                crate::daily_log::flush_global();
+            });
+        Self { tx: Mutex::new(tx) }
+    }
+
+    fn send(&self, cmd: LogCommand) -> bool {
+        self.tx.lock().ok().is_some_and(|tx| tx.send(cmd).is_ok())
+    }
+
+    fn flush_sync(&self) {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if self.send(LogCommand::Flush(ack_tx)) {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
 struct ZincLogger {
     file_level: LevelFilter,
     stderr_level: LevelFilter,
+    #[cfg(not(target_arch = "wasm32"))]
+    writer: Option<AsyncLogWriter>,
+    #[cfg(target_arch = "wasm32")]
     sink: Mutex<Option<FileSink>>,
 }
 
@@ -106,26 +184,57 @@ impl Log for ZincLogger {
             record.level(),
             record.target()
         );
-        if record.level() <= self.file_level {
-            if let Ok(mut guard) = self.sink.lock() {
-                if let Some(sink) = guard.as_mut() {
-                    sink.write_line(&line, flush_now);
-                }
-            }
-            crate::daily_log::log_record_pre_redacted(record.level(), record.target(), &safe_msg);
-        }
         if record.level() <= self.stderr_level {
             eprintln!("[{} {}] {safe_msg}", record.level(), record.target());
+        }
+        if record.level() <= self.file_level {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if let Some(writer) = self.writer.as_ref() {
+                    let is_error = record.level() == Level::Error;
+                    let _ = writer.send(LogCommand::Write {
+                        line,
+                        flush_now,
+                        level: record.level(),
+                        target: record.target().to_owned(),
+                        safe_msg,
+                        write_daily: true,
+                    });
+                    if is_error {
+                        writer.flush_sync();
+                    }
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                if let Ok(mut guard) = self.sink.lock() {
+                    if let Some(sink) = guard.as_mut() {
+                        sink.write_line(&line, flush_now);
+                    }
+                }
+                crate::daily_log::log_record_pre_redacted(record.level(), record.target(), &safe_msg);
+            }
         }
     }
 
     fn flush(&self) {
-        if let Ok(mut guard) = self.sink.lock() {
-            if let Some(sink) = guard.as_mut() {
-                sink.flush();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(writer) = self.writer.as_ref() {
+                writer.flush_sync();
+                return;
             }
+            crate::daily_log::flush_global();
         }
-        crate::daily_log::flush_global();
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Ok(mut guard) = self.sink.lock() {
+                if let Some(sink) = guard.as_mut() {
+                    sink.flush();
+                }
+            }
+            crate::daily_log::flush_global();
+        }
     }
 }
 
@@ -204,6 +313,9 @@ pub fn init_logging() -> Option<PreviousCrash> {
         ZincLogger {
             file_level,
             stderr_level,
+            #[cfg(not(target_arch = "wasm32"))]
+            writer: Some(AsyncLogWriter::spawn(sink)),
+            #[cfg(target_arch = "wasm32")]
             sink: Mutex::new(sink),
         }
     });
@@ -491,16 +603,31 @@ fn install_panic_hook(dir: PathBuf) {
         let _ = fs::create_dir_all(&dir);
         let _ = fs::write(dir.join("last-crash.log"), &report);
         if let Some(logger) = LOGGER.get() {
-            if let Ok(mut guard) = logger.sink.lock() {
-                if let Some(sink) = guard.as_mut() {
-                    sink.write_line(
-                        &format!(
-                            "{ts} ERROR [zinc::panic] thread={thread_name} at {location}: {}",
-                            redact_sensitive(&payload)
-                        ),
-                        true,
-                    );
-                    sink.flush();
+            let panic_line = format!(
+                "{ts} ERROR [zinc::panic] thread={thread_name} at {location}: {}",
+                redact_sensitive(&payload)
+            );
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if let Some(writer) = logger.writer.as_ref() {
+                    let _ = writer.send(LogCommand::Write {
+                        line: panic_line,
+                        flush_now: true,
+                        level: Level::Error,
+                        target: "zinc::panic".to_owned(),
+                        safe_msg: String::new(),
+                        write_daily: false,
+                    });
+                    writer.flush_sync();
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                if let Ok(mut guard) = logger.sink.lock() {
+                    if let Some(sink) = guard.as_mut() {
+                        sink.write_line(&panic_line, true);
+                        sink.flush();
+                    }
                 }
             }
         }
@@ -638,6 +765,9 @@ mod tests {
         let logger = ZincLogger {
             file_level: LevelFilter::Trace,
             stderr_level: LevelFilter::Warn,
+            #[cfg(not(target_arch = "wasm32"))]
+            writer: None,
+            #[cfg(target_arch = "wasm32")]
             sink: Mutex::new(None),
         };
         let meta = |level: Level, target: &'static str| {
@@ -665,5 +795,35 @@ mod tests {
         assert!(ts.ends_with('Z'));
         assert_eq!(&ts[4..5], "-");
         assert_eq!(&ts[10..11], "T");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn async_log_writer_writes_and_flushes_on_background_thread() {
+        let dir = temp_log_dir("async-writer");
+        let sink = FileSink::open(dir.clone()).unwrap();
+        let writer = AsyncLogWriter::spawn(Some(sink));
+        assert!(writer.send(LogCommand::Write {
+            line: "2026-01-01T00:00:00.000Z INFO  [test] async info".to_owned(),
+            flush_now: false,
+            level: Level::Info,
+            target: "test".to_owned(),
+            safe_msg: "async info".to_owned(),
+            write_daily: false,
+        }));
+        assert!(writer.send(LogCommand::Write {
+            line: "2026-01-01T00:00:00.001Z WARN  [test] async warn".to_owned(),
+            flush_now: true,
+            level: Level::Warn,
+            target: "test".to_owned(),
+            safe_msg: "async warn".to_owned(),
+            write_daily: false,
+        }));
+        writer.flush_sync();
+        let tail = read_recent_logs_in(&dir, 10);
+        assert!(tail.contains("async info"));
+        assert!(tail.contains("async warn"));
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

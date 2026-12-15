@@ -9,7 +9,7 @@ use gpui::{
     Styled, Window, div, px, relative,
 };
 use zn_ui_state::{
-    build_collection_rows, palette_hex, ActiveDialog, ActiveTab, AppState, Collection,
+    build_collection_rows, palette_hex, ActiveDialog, AppState, Collection,
     CollectionGroupKey, CollectionHeaderRow, CollectionItemRow, CollectionListRow,
     CollectionSortKey, CollectionStyleStore, DragCollectionPayload, DragItemsPayload, Library,
     LibraryView, MenuAction, PopupMenuItem, SavedSearchInfo, TagColor, TagCount,
@@ -215,10 +215,10 @@ impl SidebarView {
                     self.state.update(cx, |st, cx| match target {
                         SidebarNavTarget::Special(view) => {
                             if st.library_id != 1 {
-                                st.library_id = 1;
-                                st.reload_all_sync();
+                                st.switch_library(1, view, cx);
+                            } else {
+                                st.set_view(view, cx);
                             }
-                            st.set_view(view, cx);
                         }
                         SidebarNavTarget::SavedSearch(key) => {
                             st.set_view(LibraryView::SavedSearch(key), cx);
@@ -227,20 +227,7 @@ impl SidebarView {
                             st.set_view(LibraryView::Collection(key), cx);
                         }
                         SidebarNavTarget::GroupLibrary(lib_id) => {
-                            st.library_id = lib_id;
-                            st.view = LibraryView::MyLibrary;
-                            st.active_tab = ActiveTab::Library;
-                            st.reload_all_sync();
-                            if let Some(first) = st.items.first().map(|i| i.key.clone()) {
-                                st.selected_keys = vec![first.clone()];
-                                st.primary_selected = Some(first);
-                                st.focus_index = 0;
-                            } else {
-                                st.selected_keys.clear();
-                                st.primary_selected = None;
-                            }
-                            st.load_selected_detail_sync();
-                            cx.notify();
+                            st.switch_library(lib_id, LibraryView::MyLibrary, cx);
                         }
                     });
                 }
@@ -586,10 +573,10 @@ impl SidebarView {
                 let view = target_view.clone();
                 this.state.update(cx, |st, cx| {
                     if st.library_id != 1 {
-                        st.library_id = 1;
-                        st.reload_all_sync();
+                        st.switch_library(1, view, cx);
+                    } else {
+                        st.set_view(view, cx);
                     }
-                    st.set_view(view, cx);
                 });
                 window.focus(&this.focus_handle, cx);
             }))
@@ -1584,20 +1571,7 @@ impl SidebarView {
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.state.update(cx, |st, cx| {
-                            st.library_id = lib_id;
-                            st.view = LibraryView::MyLibrary;
-                            st.active_tab = ActiveTab::Library;
-                            st.reload_all_sync();
-                            if let Some(first) = st.items.first().map(|i| i.key.clone()) {
-                                st.selected_keys = vec![first.clone()];
-                                st.primary_selected = Some(first);
-                                st.focus_index = 0;
-                            } else {
-                                st.selected_keys.clear();
-                                st.primary_selected = None;
-                            }
-                            st.load_selected_detail_sync();
-                            cx.notify();
+                            st.switch_library(lib_id, LibraryView::MyLibrary, cx);
                         });
                         window.focus(&this.focus_handle, cx);
                     }))

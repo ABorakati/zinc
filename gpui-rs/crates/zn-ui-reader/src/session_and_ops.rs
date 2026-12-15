@@ -1,9 +1,13 @@
 #[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Condvar, Mutex, OnceLock};
 #[cfg(target_arch = "wasm32")]
 use std::sync::{Mutex, OnceLock};
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -181,6 +185,28 @@ fn read_store_from_path(path: &Path) -> SessionStore {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn write_store_atomic(path: &Path, store: &SessionStore) {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let Ok(json) = serde_json::to_string_pretty(store) else {
+        return;
+    };
+
+    let tmp_path = path.with_extension("json.tmp");
+    if std::fs::write(&tmp_path, &json).is_ok() {
+        if std::fs::rename(&tmp_path, path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    let _ = std::fs::write(path, json);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_reader_session_from_path(path: &Path, doc_id: &str) -> Option<ReaderSession> {
     let key = doc_id.trim();
     if key.is_empty() {
@@ -195,6 +221,7 @@ fn load_reader_session_from_path(path: &Path, doc_id: &str) -> Option<ReaderSess
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn save_reader_session_to_path(path: &Path, doc_id: &str, session: &ReaderSession) {
     let key = doc_id.trim();
     if key.is_empty() {
@@ -215,23 +242,219 @@ fn save_reader_session_to_path(path: &Path, doc_id: &str, session: &ReaderSessio
         store.entries.truncate(MAX_RECENT_SESSIONS);
     }
 
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    let Ok(json) = serde_json::to_string_pretty(&store) else {
-        return;
-    };
+    write_store_atomic(path, &store);
+}
 
-    let tmp_path = path.with_extension("json.tmp");
-    if std::fs::write(&tmp_path, &json).is_ok() {
-        if std::fs::rename(&tmp_path, path).is_ok() {
-            return;
+#[cfg(not(target_arch = "wasm32"))]
+const SESSION_DEBOUNCE: Duration = Duration::from_millis(800);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CachedSessionStore {
+    path: PathBuf,
+    entries: HashMap<String, (u64, ReaderSession)>,
+    dirty: bool,
+    dirty_gen: u64,
+    last_dirty_at: Option<Instant>,
+    flusher_running: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CachedSessionStore {
+    fn load_for(path: &Path) -> Self {
+        let disk = read_store_from_path(path);
+        let mut entries = HashMap::with_capacity(disk.entries.len());
+        for entry in disk.entries {
+            entries
+                .entry(entry.doc_id)
+                .or_insert((entry.updated_ms, entry.session));
         }
-        let _ = std::fs::remove_file(&tmp_path);
+        Self {
+            path: path.to_path_buf(),
+            entries,
+            dirty: false,
+            dirty_gen: 0,
+            last_dirty_at: None,
+            flusher_running: false,
+        }
     }
-    let _ = std::fs::write(path, json);
+
+    fn to_session_store(&self) -> SessionStore {
+        let mut entries: Vec<SessionEntry> = self
+            .entries
+            .iter()
+            .map(|(doc_id, (updated_ms, session))| SessionEntry {
+                doc_id: doc_id.clone(),
+                updated_ms: *updated_ms,
+                session: session.clone(),
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            b.updated_ms
+                .cmp(&a.updated_ms)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        if entries.len() > MAX_RECENT_SESSIONS {
+            entries.truncate(MAX_RECENT_SESSIONS);
+        }
+        SessionStore { entries }
+    }
+
+    fn upsert(&mut self, key: &str, session: &ReaderSession) {
+        let ts = now_epoch_ms();
+        let prev_max = self
+            .entries
+            .values()
+            .map(|(ms, _)| *ms)
+            .max()
+            .unwrap_or(0);
+        let updated_ms = ts.max(prev_max.saturating_add(1));
+        self.entries
+            .insert(key.to_owned(), (updated_ms, session.clone()));
+        if self.entries.len() > MAX_RECENT_SESSIONS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (ms, _))| *ms)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.dirty = true;
+        self.dirty_gen = self.dirty_gen.wrapping_add(1);
+        self.last_dirty_at = Some(Instant::now());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static SESSION_STORE: OnceLock<(Mutex<Option<CachedSessionStore>>, Condvar)> = OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn session_store() -> &'static (Mutex<Option<CachedSessionStore>>, Condvar) {
+    SESSION_STORE.get_or_init(|| (Mutex::new(None), Condvar::new()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_store_loaded_for(path: &Path) {
+    let (lock, _cvar) = session_store();
+    let old_dirty: Option<(PathBuf, SessionStore)> = {
+        let guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        match guard.as_ref() {
+            Some(cache) if cache.path == path => return,
+            Some(cache) if cache.dirty => Some((cache.path.clone(), cache.to_session_store())),
+            _ => None,
+        }
+    };
+    if let Some((old_path, old_store)) = old_dirty {
+        write_store_atomic(&old_path, &old_store);
+    }
+    let loaded = CachedSessionStore::load_for(path);
+    let mut guard = match lock.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if guard.as_ref().is_none_or(|c| c.path != path) {
+        *guard = Some(loaded);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_session_flusher() {
+    let spawned = std::thread::Builder::new()
+        .name("zinc-session-save".into())
+        .spawn(|| {
+            let (lock, cvar) = session_store();
+            loop {
+                let snapshot = {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    let Some(cache) = guard.as_mut() else {
+                        break;
+                    };
+                    if !cache.dirty {
+                        cache.flusher_running = false;
+                        break;
+                    }
+                    let elapsed = cache
+                        .last_dirty_at
+                        .map_or(SESSION_DEBOUNCE, |t| t.elapsed());
+                    if elapsed < SESSION_DEBOUNCE {
+                        let wait = SESSION_DEBOUNCE - elapsed;
+                        let _ = cvar.wait_timeout(guard, wait);
+                        continue;
+                    }
+                    let path = cache.path.clone();
+                    let store = cache.to_session_store();
+                    let dirty_gen = cache.dirty_gen;
+                    (path, store, dirty_gen)
+                };
+                write_store_atomic(&snapshot.0, &snapshot.1);
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if let Some(cache) = guard.as_mut() {
+                    if cache.path == snapshot.0 && cache.dirty_gen == snapshot.2 {
+                        cache.dirty = false;
+                        cache.last_dirty_at = None;
+                        cache.flusher_running = false;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        });
+    if spawned.is_err() {
+        let (lock, _) = session_store();
+        if let Ok(mut guard) = lock.lock()
+            && let Some(cache) = guard.as_mut()
+        {
+            cache.flusher_running = false;
+        }
+        flush_reader_sessions_now();
+    }
+}
+
+/// Immediately flush any pending in-memory reader session changes to disk.
+///
+/// Called on reader release, app shutdown, and tests that verify on-disk persistence.
+pub fn flush_reader_sessions_now() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (lock, cvar) = session_store();
+        let snapshot = {
+            let guard = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let Some(cache) = guard.as_ref() else {
+                return;
+            };
+            if !cache.dirty {
+                return;
+            }
+            (cache.path.clone(), cache.to_session_store(), cache.dirty_gen)
+        };
+        write_store_atomic(&snapshot.0, &snapshot.1);
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(cache) = guard.as_mut()
+            && cache.path == snapshot.0
+            && cache.dirty_gen == snapshot.2
+        {
+            cache.dirty = false;
+            cache.last_dirty_at = None;
+        }
+        cvar.notify_all();
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -240,20 +463,29 @@ fn memory_session_store() -> &'static Mutex<SessionStore> {
     STORE.get_or_init(|| Mutex::new(SessionStore::default()))
 }
 
-/// Load a previously saved reader session for `doc_id` from the user config directory
-/// (or in-memory session cache on `wasm32`).
+/// Load a previously saved reader session for `doc_id` from the process-wide in-memory cache
+/// (lazily hydrated once from `reader_sessions.json` on desktop, or in-memory on `wasm32`).
 pub fn load_reader_session(doc_id: &str) -> Option<ReaderSession> {
+    let key = doc_id.trim();
+    if key.is_empty() {
+        return None;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let path = sessions_file_path()?;
-        load_reader_session_from_path(&path, doc_id)
+        ensure_store_loaded_for(&path);
+        let (lock, _) = session_store();
+        let guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard
+            .as_ref()
+            .and_then(|cache| cache.entries.get(key))
+            .map(|(_, session)| session.clone())
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let key = doc_id.trim();
-        if key.is_empty() {
-            return None;
-        }
         let store = memory_session_store().lock().ok()?;
         store
             .entries
@@ -264,20 +496,44 @@ pub fn load_reader_session(doc_id: &str) -> Option<ReaderSession> {
 }
 
 /// Persist the reader session for `doc_id`, keeping up to `MAX_RECENT_SESSIONS` (200) recent documents.
+///
+/// Updates the in-memory session cache in O(1) and coalesces disk writes onto a background thread
+/// after 800 ms idle so rapid zoom/page/view changes never block the UI thread.
 pub fn save_reader_session(doc_id: &str, session: &ReaderSession) {
+    let key = doc_id.trim();
+    if key.is_empty() {
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let Some(path) = sessions_file_path() else {
             return;
         };
-        save_reader_session_to_path(&path, doc_id, session);
+        ensure_store_loaded_for(&path);
+        let should_spawn = {
+            let (lock, cvar) = session_store();
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let Some(cache) = guard.as_mut() else {
+                return;
+            };
+            cache.upsert(key, session);
+            cvar.notify_all();
+            if !cache.flusher_running {
+                cache.flusher_running = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            spawn_session_flusher();
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let key = doc_id.trim();
-        if key.is_empty() {
-            return;
-        }
         if let Ok(mut store) = memory_session_store().lock() {
             store.entries.retain(|e| e.doc_id != key);
             store.entries.insert(

@@ -2041,6 +2041,7 @@ fn parse_list_options(arg: Option<&Value>) -> ListOptions {
             .and_then(Value::as_i64),
         collection: obj.get("collection").and_then(Value::as_str).map(str::to_owned),
         tag: obj.get("tag").and_then(Value::as_str).map(str::to_owned),
+        tags: None,
         q: obj
             .get("q")
             .or_else(|| obj.get("query"))

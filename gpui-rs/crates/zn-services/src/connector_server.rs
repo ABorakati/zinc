@@ -3542,6 +3542,7 @@ fn build_list_options_from_query(req: &ApiRequest) -> ListOptions {
             .filter(|s| !s.is_empty())
             .cloned(),
         tag: req.query.get("tag").filter(|s| !s.is_empty()).cloned(),
+        tags: None,
         q: req.query.get("q").filter(|s| !s.is_empty()).cloned(),
         qmode: req.query.get("qmode").filter(|s| !s.is_empty()).cloned(),
         sort: req.query.get("sort").filter(|s| !s.is_empty()).cloned(),

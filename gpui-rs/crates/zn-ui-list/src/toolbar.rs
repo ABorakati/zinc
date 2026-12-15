@@ -1057,13 +1057,19 @@ pub fn render_duplicates_banner(
         .len()
         .max(st.duplicate_count.max(0) as usize);
 
-    let title_text = match set_count {
-        0 => "No duplicate sets found".to_owned(),
-        1 => "1 duplicate set found".to_owned(),
-        n => format!("{} duplicate sets found", format_number(n as i64)),
+    let title_text = if st.duplicates_loading {
+        "Scanning for duplicate sets…".to_owned()
+    } else {
+        match set_count {
+            0 => "No duplicate sets found".to_owned(),
+            1 => "1 duplicate set found".to_owned(),
+            n => format!("{} duplicate sets found", format_number(n as i64)),
+        }
     };
 
-    let hint_text = if set_count == 0 {
+    let hint_text = if st.duplicates_loading {
+        "Checking titles, DOIs, and authors across your library."
+    } else if set_count == 0 {
         "Your library currently has no matching duplicate records."
     } else {
         "Choose a master item to keep and merge attachments, notes, and tags into one record."

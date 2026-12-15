@@ -62,7 +62,9 @@ struct DirectWriteState {
     system_font_collection: IDWriteFontCollection1,
     custom_font_collection: IDWriteFontCollection1,
     fonts: Vec<FontInfo>,
-    font_to_font_id: HashMap<Font, FontId>,
+    // Zinc: cache negative font lookups (`None`) so missing families return in O(1)
+    // without reacquiring the write lock or calling DirectWrite again.
+    font_to_font_id: HashMap<Font, Option<FontId>>,
     font_info_cache: HashMap<usize, FontId>,
     layout_line_scratch: Vec<u16>,
 }
@@ -132,8 +134,9 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 
     fn font_id(&self, font: &Font) -> Result<FontId> {
         let lock = self.state.upgradable_read();
-        if let Some(font_id) = lock.font_to_font_id.get(font) {
-            Ok(*font_id)
+        // Zinc: hit both positive and cached negative (`None`) lookups on the read lock.
+        if let Some(&cached) = lock.font_to_font_id.get(font) {
+            cached.with_context(|| format!("Failed to select font: {:?}", font))
         } else {
             RwLockUpgradableReadGuard::upgrade(lock)
                 .select_and_cache_font(&self.components, font)
@@ -204,45 +207,30 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         font: &Font,
     ) -> Option<FontId> {
-        let select_font = |this: &mut DirectWriteState, font: &Font| -> Option<FontId> {
-            let info = [&this.custom_font_collection, &this.system_font_collection]
-                .into_iter()
-                .find_map(|font_collection| unsafe {
-                    DirectWriteState::make_font_from_font_collection(
-                        font,
-                        font_collection,
-                        &components.factory,
-                        &this.system_font_collection,
-                        &components.system_ui_font_name,
-                    )
-                })?;
+        // Zinc: skip the synchronous `GetSystemFontCollection(..., checkForUpdates = true)`
+        // retry on miss (blocks the UI thread scanning Windows font collections) and cache
+        // misses as `None` until `add_fonts` clears negative entries.
+        let info = [&self.custom_font_collection, &self.system_font_collection]
+            .into_iter()
+            .find_map(|font_collection| unsafe {
+                DirectWriteState::make_font_from_font_collection(
+                    font,
+                    font_collection,
+                    &components.factory,
+                    &self.system_font_collection,
+                    &components.system_ui_font_name,
+                )
+            });
 
-            let font_id = FontId(this.fonts.len());
+        let font_id = info.map(|info| {
+            let font_id = FontId(self.fonts.len());
             let font_face_key = info.font_face.cast::<IUnknown>().unwrap().as_raw().addr();
-            this.fonts.push(info);
-            this.font_info_cache.insert(font_face_key, font_id);
-            Some(font_id)
-        };
-
-        let mut font_id = select_font(self, font);
-        if font_id.is_none() {
-            // try updating system fonts and reselect
-            let mut collection = None;
-            let font_collection_updated = unsafe {
-                components
-                    .factory
-                    .GetSystemFontCollection(false, &mut collection, true)
-            }
-            .log_err()
-            .is_some();
-            if font_collection_updated && let Some(collection) = collection {
-                self.system_font_collection = collection;
-            }
-            font_id = select_font(self, font);
-        };
-        let font_id = font_id?;
+            self.fonts.push(info);
+            self.font_info_cache.insert(font_face_key, font_id);
+            font_id
+        });
         self.font_to_font_id.insert(font.clone(), font_id);
-        Some(font_id)
+        font_id
     }
 
     fn add_fonts(
@@ -279,6 +267,8 @@ impl DirectWriteState {
         let set = unsafe { components.builder.CreateFontSet()? };
         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
         self.custom_font_collection = collection;
+        // Zinc: clear cached negative font lookups so newly registered fonts can resolve.
+        self.font_to_font_id.retain(|_, font_id| font_id.is_some());
 
         Ok(())
     }
@@ -1384,12 +1374,12 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     let font = font_face_to_font(font_face, &self.locale)
                         .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
                     let font_id = match context.text_system.font_to_font_id.get(&font) {
-                        Some(&font_id) => font_id,
+                        Some(&cached) => cached,
                         None => context
                             .text_system
-                            .select_and_cache_font(context.components, &font)
-                            .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
-                    };
+                            .select_and_cache_font(context.components, &font),
+                    }
+                    .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
                     context
                         .text_system
                         .font_info_cache
@@ -2200,5 +2190,34 @@ mod tests {
         assert_eq!(next, Some((5, 1)));
         let next = analyzer.next();
         assert_eq!(next, None);
+    }
+
+    #[test]
+    fn missing_font_lookup_is_cached_and_cleared_on_add_fonts() -> Result<()> {
+        let platform_text_system = DirectWriteTextSystem::new()?;
+        let present = Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        };
+        let missing = Font {
+            family: "__ZincNonExistentFontFamily_Test__".into(),
+            ..Default::default()
+        };
+
+        let present_id = platform_text_system.font_id(&present)?;
+        assert!(platform_text_system.font_id(&missing).is_err());
+        assert_eq!(
+            platform_text_system.state.read().font_to_font_id.get(&missing),
+            Some(&None)
+        );
+        assert!(platform_text_system.font_id(&missing).is_err());
+
+        platform_text_system.add_fonts(Vec::new())?;
+        {
+            let state = platform_text_system.state.read();
+            assert!(!state.font_to_font_id.contains_key(&missing));
+            assert_eq!(state.font_to_font_id.get(&present), Some(&Some(present_id)));
+        }
+        Ok(())
     }
 }

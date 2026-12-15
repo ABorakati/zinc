@@ -11,18 +11,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use gpui::{AsyncApp, Context, WeakEntity};
 use serde_json::{Map, Value};
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_bbt::export_bibtex::{BbtExportItem, BibOptions};
 use zn_bbt::types::BbtExportFormat;
+use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::resolve_stored_path_with_base;
 use zn_io::export::{
     ExportItemInput, ExportOptionsInput, RdfAttachmentInput, RdfCollectionInput,
     export_items_direct,
 };
+use zn_wasm_runtime::TranslatorCatalog;
 use zn_zport::bbt_rpc::export_better_format;
 
 use super::AppState;
+use crate::types::ToastKind;
 
 /// What an export covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,239 +91,345 @@ struct AttachmentRow {
 impl AppState {
     /// Export `req.scope` to `req.dest_path` in `req.format`.
     ///
-    /// Runs on the caller's thread so a test can assert the written file; the UI calls it
-    /// from the dialog listener and shows the returned count in a toast.
+    /// Runs on the caller's thread so a test can assert the written file; interactive desktop
+    /// callers should prefer [`Self::export_full_to_path_async`].
     pub fn export_full_to_path(&self, req: &ExportFullRequest) -> Result<ExportFullResult, String> {
-        let gathered = self.gather_full_export(req)?;
-        if gathered.items.is_empty() {
-            return Err("No items to export".to_owned());
-        }
-
-        if let Some(translator_id) = req.translator_id.as_deref() {
-            let values: Vec<Value> = gathered
-                .items
-                .iter()
-                .map(|item| Value::Object(item.data.clone()))
-                .collect();
-            let mut display_options = Map::new();
-            display_options.insert("exportNotes".to_owned(), Value::Bool(req.include_notes));
-            if req.include_files {
-                display_options.insert("exportFileData".to_owned(), Value::Bool(true));
-            }
-            if let Some(ascii) = req.ascii {
-                display_options.insert(
-                    "exportCharset".to_owned(),
-                    Value::String(if ascii { "US-ASCII" } else { "UTF-8" }.to_owned()),
-                );
-            }
-            let out = self
-                .translators
-                .export_with_translator(translator_id, &values, display_options)
-                .map_err(|e| format!("Export translator failed: {e}"))?;
-            return write_export(&req.dest_path, &out.output, 0, gathered.items.len());
-        }
-
-        let format = req.format.as_str();
-        let content = if let Some(bbt_format) = BbtExportFormat::from_str_name(format) {
-            let items: Vec<BbtExportItem> = gathered
-                .items
-                .iter()
-                .map(|item| BbtExportItem {
-                    data: Value::Object(item.data.clone()),
-                    tags: item.tags.clone(),
-                    note_html: non_empty(item.note_html.clone()),
-                    files: non_empty(item.files.clone()),
-                })
-                .collect();
-            let opts = BibOptions {
-                ascii: req.ascii,
-                include_notes: Some(req.include_notes),
-            };
-            export_better_format(&*self.db, bbt_format, &items, &opts)
-                .map_err(|e| format!("Better BibTeX export failed: {e}"))?
-        } else {
-            let items: Vec<ExportItemInput> = gathered
-                .items
-                .iter()
-                .enumerate()
-                .map(|(index, item)| ExportItemInput {
-                    data: item.data.clone(),
-                    tags: item.tags.clone(),
-                    notes: item.notes.clone(),
-                    files: item.files.clone(),
-                    links: item.links.clone(),
-                    auto_tags: item.auto_tags.clone(),
-                    note_html: non_empty(item.note_html.clone()),
-                    attachments: rdf_attachments(item, index, req),
-                })
-                .collect();
-            let opts = ExportOptionsInput {
-                collections: Some(gathered.collections.clone()),
-                include_notes: Some(req.include_notes),
-            };
-            export_items_direct(format, &items, &opts).map_err(|e| format!("Export failed: {e}"))?
-        };
-
-        let files = if format == "rdf" && req.include_files {
-            copy_rdf_files(&gathered, req)?
-        } else {
-            0
-        };
-        write_export(&req.dest_path, &content, files, gathered.items.len())
+        export_full_with_db(
+            &*self.db,
+            self.attachments_base_dir.as_ref(),
+            &self.translators,
+            req,
+        )
     }
 
-    fn gather_full_export(&self, req: &ExportFullRequest) -> Result<Gathered, String> {
-        let keys = select_export_keys(&*self.db, &req.scope)?;
-        if keys.is_empty() {
-            return Ok(Gathered {
-                items: Vec::new(),
-                collections: Vec::new(),
-            });
+    /// Export `req.scope` to `req.dest_path` off the UI thread on file-backed desktop libraries,
+    /// falling back to synchronous export for `:memory:` and demo libraries.
+    pub fn export_full_to_path_async(&mut self, req: ExportFullRequest, cx: &mut Context<Self>) {
+        if self.async_ui_ops_ok() {
+            if self.export_in_progress {
+                self.toast("Export already in progress", None, ToastKind::Info, cx);
+                return;
+            }
+            self.export_in_progress = true;
+            self.open_dialog = None;
+            let progress_toast = self.upsert_toast(
+                None,
+                "Exporting…",
+                Some(req.dest_path.display().to_string()),
+                ToastKind::Info,
+                cx,
+            );
+            let db_path = self.db_path.clone();
+            let attachments_base_dir = self.attachments_base_dir.clone();
+            let translators = self.translators.clone();
+            let db_guard = self.services.begin_db_self_write();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let _db_guard = db_guard;
+                        let db = RusqliteBackend::open_existing(&db_path)
+                            .map_err(|e| format!("Could not open library: {e}"))?;
+                        let outcome = export_full_with_db(
+                            &db,
+                            attachments_base_dir.as_ref(),
+                            &translators,
+                            &req,
+                        );
+                        drop(db);
+                        outcome
+                    })
+                    .await;
+                let _ = this.update(cx, |st, cx| {
+                    st.export_in_progress = false;
+                    match res {
+                        Ok(result) => {
+                            let description = if result.files > 0 {
+                                format!("{} (+{} files)", result.path.display(), result.files)
+                            } else {
+                                result.path.display().to_string()
+                            };
+                            st.upsert_toast(
+                                Some(progress_toast),
+                                format!("Exported {} item(s)", result.count),
+                                Some(description),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }
+                        Err(error) => {
+                            st.upsert_toast(
+                                Some(progress_toast),
+                                "Export failed",
+                                Some(error),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
         }
-        let keys_json =
-            serde_json::to_string(&keys).map_err(|e| format!("Could not encode item keys: {e}"))?;
-
-        let mut data_by_item: HashMap<String, Map<String, Value>> =
-            HashMap::with_capacity(keys.len());
-        for row in self
-            .db
-            .query_rows(
-                "SELECT key, data FROM items WHERE key IN (SELECT value FROM json_each(?))",
-                &[SqlValue::Text(keys_json.clone())],
-            )
-            .map_err(|e| format!("Could not read items: {e}"))?
-        {
-            if let (Some(key), Some(raw)) = (row.get_str("key"), row.get_str("data"))
-                && let Ok(Value::Object(data)) = serde_json::from_str::<Value>(raw)
-            {
-                data_by_item.insert(key.to_owned(), data);
+        let result = self.export_full_to_path(&req);
+        self.open_dialog = None;
+        match result {
+            Ok(result) => {
+                let description = if result.files > 0 {
+                    format!("{} (+{} files)", result.path.display(), result.files)
+                } else {
+                    result.path.display().to_string()
+                };
+                self.toast(
+                    format!("Exported {} item(s)", result.count),
+                    Some(description),
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.toast("Export failed", Some(error), ToastKind::Error, cx);
             }
         }
+        cx.notify();
+    }
+}
 
-        let mut tags_by_item: HashMap<String, Vec<String>> = HashMap::new();
-        let mut auto_tags_by_item: HashMap<String, Vec<String>> = HashMap::new();
-        for row in self
-            .db
-            .query_rows(
-                "SELECT item_key, tag, type FROM item_tags
-                 WHERE item_key IN (SELECT value FROM json_each(?))
-                 ORDER BY item_key, tag COLLATE NOCASE",
-                &[SqlValue::Text(keys_json.clone())],
-            )
-            .map_err(|e| format!("Could not read tags: {e}"))?
+fn export_full_with_db(
+    db: &dyn SqlBackend,
+    attachments_base_dir: Option<&String>,
+    translators: &TranslatorCatalog,
+    req: &ExportFullRequest,
+) -> Result<ExportFullResult, String> {
+    let gathered = gather_full_export(db, attachments_base_dir, req)?;
+    if gathered.items.is_empty() {
+        return Err("No items to export".to_owned());
+    }
+
+    if let Some(translator_id) = req.translator_id.as_deref() {
+        let values: Vec<Value> = gathered
+            .items
+            .iter()
+            .map(|item| Value::Object(item.data.clone()))
+            .collect();
+        let mut display_options = Map::new();
+        display_options.insert("exportNotes".to_owned(), Value::Bool(req.include_notes));
+        if req.include_files {
+            display_options.insert("exportFileData".to_owned(), Value::Bool(true));
+        }
+        if let Some(ascii) = req.ascii {
+            display_options.insert(
+                "exportCharset".to_owned(),
+                Value::String(if ascii { "US-ASCII" } else { "UTF-8" }.to_owned()),
+            );
+        }
+        let out = translators
+            .export_with_translator(translator_id, &values, display_options)
+            .map_err(|e| format!("Export translator failed: {e}"))?;
+        return write_export(&req.dest_path, &out.output, 0, gathered.items.len());
+    }
+
+    let format = req.format.as_str();
+    let content = if let Some(bbt_format) = BbtExportFormat::from_str_name(format) {
+        let items: Vec<BbtExportItem> = gathered
+            .items
+            .iter()
+            .map(|item| BbtExportItem {
+                data: Value::Object(item.data.clone()),
+                tags: item.tags.clone(),
+                note_html: non_empty(item.note_html.clone()),
+                files: non_empty(item.files.clone()),
+            })
+            .collect();
+        let opts = BibOptions {
+            ascii: req.ascii,
+            include_notes: Some(req.include_notes),
+        };
+        export_better_format(db, bbt_format, &items, &opts)
+            .map_err(|e| format!("Better BibTeX export failed: {e}"))?
+    } else {
+        let items: Vec<ExportItemInput> = gathered
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| ExportItemInput {
+                data: item.data.clone(),
+                tags: item.tags.clone(),
+                notes: item.notes.clone(),
+                files: item.files.clone(),
+                links: item.links.clone(),
+                auto_tags: item.auto_tags.clone(),
+                note_html: non_empty(item.note_html.clone()),
+                attachments: rdf_attachments(item, index, req),
+            })
+            .collect();
+        let opts = ExportOptionsInput {
+            collections: Some(gathered.collections.clone()),
+            include_notes: Some(req.include_notes),
+        };
+        export_items_direct(format, &items, &opts).map_err(|e| format!("Export failed: {e}"))?
+    };
+
+    let files = if format == "rdf" && req.include_files {
+        copy_rdf_files(&gathered, req)?
+    } else {
+        0
+    };
+    write_export(&req.dest_path, &content, files, gathered.items.len())
+}
+
+fn gather_full_export(
+    db: &dyn SqlBackend,
+    attachments_base_dir: Option<&String>,
+    req: &ExportFullRequest,
+) -> Result<Gathered, String> {
+    let keys = select_export_keys(db, &req.scope)?;
+    if keys.is_empty() {
+        return Ok(Gathered {
+            items: Vec::new(),
+            collections: Vec::new(),
+        });
+    }
+    let keys_json =
+        serde_json::to_string(&keys).map_err(|e| format!("Could not encode item keys: {e}"))?;
+
+    let mut data_by_item: HashMap<String, Map<String, Value>> = HashMap::with_capacity(keys.len());
+    for row in db
+        .query_rows(
+            "SELECT key, data FROM items WHERE key IN (SELECT value FROM json_each(?))",
+            &[SqlValue::Text(keys_json.clone())],
+        )
+        .map_err(|e| format!("Could not read items: {e}"))?
+    {
+        if let (Some(key), Some(raw)) = (row.get_str("key"), row.get_str("data"))
+            && let Ok(Value::Object(data)) = serde_json::from_str::<Value>(raw)
         {
-            if let (Some(item_key), Some(tag)) = (row.get_str("item_key"), row.get_str("tag")) {
-                tags_by_item
+            data_by_item.insert(key.to_owned(), data);
+        }
+    }
+
+    let mut tags_by_item: HashMap<String, Vec<String>> = HashMap::new();
+    let mut auto_tags_by_item: HashMap<String, Vec<String>> = HashMap::new();
+    for row in db
+        .query_rows(
+            "SELECT item_key, tag, type FROM item_tags
+             WHERE item_key IN (SELECT value FROM json_each(?))
+             ORDER BY item_key, tag COLLATE NOCASE",
+            &[SqlValue::Text(keys_json.clone())],
+        )
+        .map_err(|e| format!("Could not read tags: {e}"))?
+    {
+        if let (Some(item_key), Some(tag)) = (row.get_str("item_key"), row.get_str("tag")) {
+            tags_by_item
+                .entry(item_key.to_owned())
+                .or_default()
+                .push(tag.to_owned());
+            if row.get_i64("type") == Some(1) {
+                auto_tags_by_item
                     .entry(item_key.to_owned())
                     .or_default()
                     .push(tag.to_owned());
-                if row.get_i64("type") == Some(1) {
-                    auto_tags_by_item
-                        .entry(item_key.to_owned())
-                        .or_default()
-                        .push(tag.to_owned());
-                }
             }
         }
-
-        let mut notes_by_item: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
-        if req.include_notes {
-            for row in self
-                .db
-                .query_rows(
-                    "SELECT parent_key, data FROM items
-                     WHERE parent_key IN (SELECT value FROM json_each(?))
-                       AND item_type = 'note' AND deleted = 0
-                     ORDER BY parent_key, date_added, key",
-                    &[SqlValue::Text(keys_json.clone())],
-                )
-                .map_err(|e| format!("Could not read notes: {e}"))?
-            {
-                if let (Some(parent), Some(raw)) = (row.get_str("parent_key"), row.get_str("data"))
-                    && let Ok(Value::Object(data)) = serde_json::from_str::<Value>(raw)
-                {
-                    let html = data
-                        .get("note")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    if html.is_empty() {
-                        continue;
-                    }
-                    let plain = zn_base::html::strip_html(&html);
-                    let entry = notes_by_item.entry(parent.to_owned()).or_default();
-                    entry.1.push(html);
-                    if !plain.is_empty() {
-                        entry.0.push(plain);
-                    }
-                }
-            }
-        }
-
-        let mut attachments_by_item: HashMap<String, Vec<AttachmentRow>> = HashMap::new();
-        for row in self
-            .db
-            .query_rows(
-                "SELECT i.parent_key AS parent_key, a.link_mode, a.path, a.url
-                 FROM attachments a JOIN items i ON i.key = a.item_key
-                 WHERE i.parent_key IN (SELECT value FROM json_each(?)) AND i.deleted = 0
-                 ORDER BY i.parent_key, i.date_added, i.key",
-                &[SqlValue::Text(keys_json)],
-            )
-            .map_err(|e| format!("Could not read attachments: {e}"))?
-        {
-            if let Some(parent) = row.get_str("parent_key") {
-                attachments_by_item
-                    .entry(parent.to_owned())
-                    .or_default()
-                    .push(AttachmentRow {
-                        link_mode: row.get_str("link_mode").unwrap_or("").to_owned(),
-                        path: row.get_str("path").map(str::to_owned),
-                        url: row.get_str("url").map(str::to_owned),
-                    });
-            }
-        }
-
-        let mut items = Vec::with_capacity(keys.len());
-        for key in &keys {
-            let Some(data) = data_by_item.remove(key) else {
-                continue;
-            };
-            let rows = attachments_by_item.remove(key).unwrap_or_default();
-            let files = rows
-                .iter()
-                .filter(|a| a.link_mode != "linked_url")
-                .filter_map(|a| {
-                    a.path.as_deref().and_then(|p| {
-                        resolve_attachment_path(p, self.attachments_base_dir.as_ref())
-                    })
-                })
-                .collect();
-            let links = rows
-                .iter()
-                .filter(|a| a.link_mode == "linked_url")
-                .filter_map(|a| a.url.clone().filter(|u| !u.is_empty()))
-                .collect();
-            let (notes, note_html) = notes_by_item.remove(key).unwrap_or_default();
-            items.push(GatheredItem {
-                data,
-                tags: tags_by_item.remove(key).unwrap_or_default(),
-                auto_tags: auto_tags_by_item.remove(key).unwrap_or_default(),
-                notes,
-                note_html,
-                files,
-                links,
-            });
-        }
-
-        let collections = if req.format == "rdf" {
-            rdf_collections(&*self.db, req, &keys)?
-        } else {
-            Vec::new()
-        };
-
-        Ok(Gathered { items, collections })
     }
+
+    let mut notes_by_item: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+    if req.include_notes {
+        for row in db
+            .query_rows(
+                "SELECT parent_key, data FROM items
+                 WHERE parent_key IN (SELECT value FROM json_each(?))
+                   AND item_type = 'note' AND deleted = 0
+                 ORDER BY parent_key, date_added, key",
+                &[SqlValue::Text(keys_json.clone())],
+            )
+            .map_err(|e| format!("Could not read notes: {e}"))?
+        {
+            if let (Some(parent), Some(raw)) = (row.get_str("parent_key"), row.get_str("data"))
+                && let Ok(Value::Object(data)) = serde_json::from_str::<Value>(raw)
+            {
+                let html = data
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if html.is_empty() {
+                    continue;
+                }
+                let plain = zn_base::html::strip_html(&html);
+                let entry = notes_by_item.entry(parent.to_owned()).or_default();
+                entry.1.push(html);
+                if !plain.is_empty() {
+                    entry.0.push(plain);
+                }
+            }
+        }
+    }
+
+    let mut attachments_by_item: HashMap<String, Vec<AttachmentRow>> = HashMap::new();
+    for row in db
+        .query_rows(
+            "SELECT i.parent_key AS parent_key, a.link_mode, a.path, a.url
+             FROM attachments a JOIN items i ON i.key = a.item_key
+             WHERE i.parent_key IN (SELECT value FROM json_each(?)) AND i.deleted = 0
+             ORDER BY i.parent_key, i.date_added, i.key",
+            &[SqlValue::Text(keys_json)],
+        )
+        .map_err(|e| format!("Could not read attachments: {e}"))?
+    {
+        if let Some(parent) = row.get_str("parent_key") {
+            attachments_by_item
+                .entry(parent.to_owned())
+                .or_default()
+                .push(AttachmentRow {
+                    link_mode: row.get_str("link_mode").unwrap_or("").to_owned(),
+                    path: row.get_str("path").map(str::to_owned),
+                    url: row.get_str("url").map(str::to_owned),
+                });
+        }
+    }
+
+    let mut items = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let Some(data) = data_by_item.remove(key) else {
+            continue;
+        };
+        let rows = attachments_by_item.remove(key).unwrap_or_default();
+        let files = rows
+            .iter()
+            .filter(|a| a.link_mode != "linked_url")
+            .filter_map(|a| {
+                a.path
+                    .as_deref()
+                    .and_then(|p| resolve_attachment_path(p, attachments_base_dir))
+            })
+            .collect();
+        let links = rows
+            .iter()
+            .filter(|a| a.link_mode == "linked_url")
+            .filter_map(|a| a.url.clone().filter(|u| !u.is_empty()))
+            .collect();
+        let (notes, note_html) = notes_by_item.remove(key).unwrap_or_default();
+        items.push(GatheredItem {
+            data,
+            tags: tags_by_item.remove(key).unwrap_or_default(),
+            auto_tags: auto_tags_by_item.remove(key).unwrap_or_default(),
+            notes,
+            note_html,
+            files,
+            links,
+        });
+    }
+
+    let collections = if req.format == "rdf" {
+        rdf_collections(db, req, &keys)?
+    } else {
+        Vec::new()
+    };
+
+    Ok(Gathered { items, collections })
 }
 
 fn select_export_keys(db: &dyn SqlBackend, scope: &ExportScope) -> Result<Vec<String>, String> {

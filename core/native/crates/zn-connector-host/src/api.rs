@@ -1052,6 +1052,7 @@ fn build_list_options(db: &dyn SqlBackend, req: &ApiRequest, include_limits: boo
         library: lib_param(db, req)?,
         collection: opt_str_param(req, "collection"),
         tag: opt_str_param(req, "tag"),
+        tags: None,
         q: opt_str_param(req, "q"),
         sort: opt_str_param(req, "sort"),
         dir: opt_str_param(req, "dir"),

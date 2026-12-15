@@ -17,6 +17,7 @@ pub use native_note::NoteSaveOutcome;
 pub use sections::{CitekeyRowWidths, citekey_row_widths, meta_value_width};
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -50,6 +51,8 @@ use crate::util::{
 use crate::views::{
     render_empty_state, render_multi_select, render_note_pane, render_section_panel_hint,
 };
+
+const NOTE_CACHE_CAP: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoteViewMode {
@@ -158,6 +161,10 @@ pub struct ItemPaneView {
     pub(crate) scroll_spy_jump_pending: Rc<Cell<bool>>,
     /// Previews of the selected item's attachments (drawn lazily, see `previews.rs`).
     pub(crate) attachment_previews: previews::AttachmentPreviews,
+    /// Per-pane cache of note HTML (`note_key -> (cache_stamp, html)`), capped at `NOTE_CACHE_CAP`.
+    pub(crate) note_html_cache: RefCell<HashMap<String, (String, String)>>,
+    /// Per-pane cache of parsed note title/backlinks (`note_key -> (cache_stamp, preview)`).
+    pub(crate) note_preview_cache: RefCell<HashMap<String, (String, sections::CachedNotePreview)>>,
     last_item_key: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -311,6 +318,8 @@ impl ItemPaneView {
             scroll_spy_last_y: Rc::new(Cell::new(None)),
             scroll_spy_jump_pending: Rc::new(Cell::new(false)),
             attachment_previews: previews::AttachmentPreviews::default(),
+            note_html_cache: RefCell::new(HashMap::new()),
+            note_preview_cache: RefCell::new(HashMap::new()),
             last_item_key: initial_key,
             _subscriptions: vec![
                 sub_creator_first,
@@ -358,6 +367,7 @@ impl ItemPaneView {
             self.drop_native_editor(cx);
             self.last_item_key = cur_key;
             self.attachment_previews.on_item_switch();
+            self.clear_note_caches();
             self.open_note_key = None;
             self.note_view_mode = NoteViewMode::Rich;
             self.note_color_panel = NoteColorPanel::None;
@@ -399,7 +409,8 @@ impl ItemPaneView {
         };
         if let Some(nk) = editing_note.filter(|_| shows_notes) {
             if self.open_note_key.as_deref() != Some(nk.as_str()) {
-                let html = self.load_note_html(&nk, cx);
+                let dm = self.note_date_modified_for(&nk, cx);
+                let html = self.load_note_html_cached(&nk, &dm, cx);
                 let src = Self::note_editable_source(&html);
                 self.open_note_key = Some(nk.clone());
                 self.note_view_mode = NoteViewMode::Split;
@@ -1214,7 +1225,7 @@ impl ItemPaneView {
         }
     }
 
-    pub(crate) fn load_note_html(&self, note_key: &str, cx: &Context<Self>) -> String {
+    pub(crate) fn load_note_html(&self, note_key: &str, cx: &gpui::App) -> String {
         let s = self.state.read(cx);
         zn_db::db::items::get_item_detail(s.db(), note_key)
             .ok()
@@ -1226,6 +1237,53 @@ impl ItemPaneView {
                     .map(str::to_owned)
             })
             .unwrap_or_default()
+    }
+
+    pub(crate) fn note_date_modified_for(&self, note_key: &str, cx: &gpui::App) -> String {
+        let s = self.state.read(cx);
+        if let Some(det) = s.selected_detail.as_ref() {
+            if data_str(det, "key") == note_key {
+                return data_str(det, "dateModified").to_owned();
+            }
+        }
+        String::new()
+    }
+
+    pub(crate) fn load_note_html_cached(
+        &self,
+        note_key: &str,
+        date_modified: &str,
+        cx: &gpui::App,
+    ) -> String {
+        let items_revision = self.state.read(cx).items_revision;
+        let stamp = note_cache_stamp(date_modified, items_revision);
+        load_note_html_from_cache(&self.note_html_cache, note_key, &stamp, || {
+            self.load_note_html(note_key, cx)
+        })
+    }
+
+    pub(crate) fn load_note_preview_cached(
+        &self,
+        note_key: &str,
+        date_modified: &str,
+        note_html: &str,
+        cx: &gpui::App,
+    ) -> sections::CachedNotePreview {
+        let items_revision = self.state.read(cx).items_revision;
+        let stamp = note_cache_stamp(date_modified, items_revision);
+        load_note_preview_from_cache(&self.note_preview_cache, note_key, &stamp, || {
+            sections::compute_note_preview(note_html)
+        })
+    }
+
+    pub(crate) fn invalidate_note_cache(&self, note_key: &str) {
+        self.note_html_cache.borrow_mut().remove(note_key);
+        self.note_preview_cache.borrow_mut().remove(note_key);
+    }
+
+    pub(crate) fn clear_note_caches(&self) {
+        self.note_html_cache.borrow_mut().clear();
+        self.note_preview_cache.borrow_mut().clear();
     }
 
     pub(crate) fn note_editable_source(html: &str) -> String {
@@ -1363,6 +1421,7 @@ impl ItemPaneView {
             let source = self.note_input.read(cx).text().to_owned();
             let blocks = parse_note_source(&source);
             let html = serialize_zotero_note_html(&blocks);
+            self.invalidate_note_cache(&nk);
             self.state.update(cx, |s, cx| {
                 s.patch_item_field(&nk, "note", Value::String(html), cx);
                 s.editing_note_key = None;
@@ -1985,6 +2044,55 @@ fn section_at_scroll_top(handle: &ScrollHandle, order: &[ItemSection]) -> Option
     Some(active)
 }
 
+pub(crate) fn note_cache_stamp(date_modified: &str, items_revision: u64) -> String {
+    let trimmed = date_modified.trim();
+    if trimmed.is_empty() {
+        format!("rev:{items_revision}")
+    } else {
+        format!("{trimmed}#{items_revision}")
+    }
+}
+
+fn load_note_html_from_cache(
+    cache: &RefCell<HashMap<String, (String, String)>>,
+    note_key: &str,
+    stamp: &str,
+    load: impl FnOnce() -> String,
+) -> String {
+    if let Some((cached_stamp, html)) = cache.borrow().get(note_key) {
+        if cached_stamp == stamp {
+            return html.clone();
+        }
+    }
+    let html = load();
+    let mut map = cache.borrow_mut();
+    if !map.contains_key(note_key) && map.len() >= NOTE_CACHE_CAP {
+        map.clear();
+    }
+    map.insert(note_key.to_owned(), (stamp.to_owned(), html.clone()));
+    html
+}
+
+fn load_note_preview_from_cache(
+    cache: &RefCell<HashMap<String, (String, sections::CachedNotePreview)>>,
+    note_key: &str,
+    stamp: &str,
+    compute: impl FnOnce() -> sections::CachedNotePreview,
+) -> sections::CachedNotePreview {
+    if let Some((cached_stamp, preview)) = cache.borrow().get(note_key) {
+        if cached_stamp == stamp {
+            return preview.clone();
+        }
+    }
+    let preview = compute();
+    let mut map = cache.borrow_mut();
+    if !map.contains_key(note_key) && map.len() >= NOTE_CACHE_CAP {
+        map.clear();
+    }
+    map.insert(note_key.to_owned(), (stamp.to_owned(), preview.clone()));
+    preview
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2010,5 +2118,79 @@ mod tests {
         // A creator edit with no recorded starting point is never auto-saved.
         assert!(!should_autosave_snapshot("creator:0", before, ""));
         assert!(should_autosave_snapshot("title", "New", "Old"));
+    }
+
+    #[test]
+    fn note_html_cache_hits_invalidates_and_caps() {
+        let cache = RefCell::new(HashMap::new());
+        let mut loads = 0usize;
+
+        let stamp1 = note_cache_stamp("2026-01-01T00:00:00Z", 1);
+        let first = load_note_html_from_cache(&cache, "NOTE1", &stamp1, || {
+            loads += 1;
+            "<p>v1</p>".to_owned()
+        });
+        assert_eq!(first, "<p>v1</p>");
+        assert_eq!(loads, 1);
+
+        // Steady frame with the same stamp hits the cache without calling the loader.
+        let second = load_note_html_from_cache(&cache, "NOTE1", &stamp1, || {
+            loads += 1;
+            "<p>should not load</p>".to_owned()
+        });
+        assert_eq!(second, "<p>v1</p>");
+        assert_eq!(loads, 1);
+
+        // Changing date_modified or items_revision reloads once.
+        let stamp2 = note_cache_stamp("2026-01-02T00:00:00Z", 1);
+        let third = load_note_html_from_cache(&cache, "NOTE1", &stamp2, || {
+            loads += 1;
+            "<p>v2</p>".to_owned()
+        });
+        assert_eq!(third, "<p>v2</p>");
+        assert_eq!(loads, 2);
+
+        // Explicit key invalidation forces a reload even with the same stamp.
+        cache.borrow_mut().remove("NOTE1");
+        let fourth = load_note_html_from_cache(&cache, "NOTE1", &stamp2, || {
+            loads += 1;
+            "<p>v3</p>".to_owned()
+        });
+        assert_eq!(fourth, "<p>v3</p>");
+        assert_eq!(loads, 3);
+
+        // Empty date_modified falls back to items_revision.
+        let rev_a = note_cache_stamp("", 7);
+        let rev_b = note_cache_stamp("", 8);
+        assert_ne!(rev_a, rev_b);
+
+        // Cache stays bounded at NOTE_CACHE_CAP entries.
+        for i in 0..(NOTE_CACHE_CAP + 10) {
+            let key = format!("K{i:04}");
+            let _ = load_note_html_from_cache(&cache, &key, &rev_a, || format!("<p>{i}</p>"));
+        }
+        assert!(cache.borrow().len() <= NOTE_CACHE_CAP);
+    }
+
+    #[test]
+    fn note_preview_cache_avoids_reparsing_on_steady_frames() {
+        let cache = RefCell::new(HashMap::new());
+        let mut parses = 0usize;
+        let stamp = note_cache_stamp("", 3);
+        let html = "<p>First line title</p><p>Body</p>";
+
+        let p1 = load_note_preview_from_cache(&cache, "NOTE1", &stamp, || {
+            parses += 1;
+            sections::compute_note_preview(html)
+        });
+        assert_eq!(p1.fallback_title, "First line title");
+        assert_eq!(parses, 1);
+
+        let p2 = load_note_preview_from_cache(&cache, "NOTE1", &stamp, || {
+            parses += 1;
+            sections::compute_note_preview("<p>Other</p>")
+        });
+        assert_eq!(p2, p1);
+        assert_eq!(parses, 1);
     }
 }

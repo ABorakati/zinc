@@ -296,13 +296,24 @@ impl TextSystem {
 
     /// Add a font's data to the text system.
     ///
-    /// Cached font resolution and line layouts are invalidated after installation.
+    /// Cached missing/fallback font resolutions are invalidated after installation,
+    /// and line layouts are invalidated when any such entry was cached.
     /// Layouts already in progress may complete against the previous font set.
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.platform_text_system.add_fonts(fonts)?;
-        self.font_ids_by_font.write().clear();
+        // Zinc: retain already-resolved `Direct` fonts and only bump `font_generation`
+        // when at least one missing or fallback entry is removed, so lazy font loading
+        // does not flush shaped line caches across every window.
+        let invalidated_any = {
+            let mut font_ids = self.font_ids_by_font.write();
+            let before = font_ids.len();
+            font_ids.retain(|_, entry| matches!(entry, CachedFont::Direct(_)));
+            font_ids.len() != before
+        };
         self.missing_glyph_reporter.reset();
-        self.font_generation.fetch_add(1, Ordering::Release);
+        if invalidated_any {
+            self.font_generation.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -1316,6 +1327,50 @@ mod font_resolution_tests {
 
         text_system.fallback_font_stack.clear();
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
+    }
+
+    #[test]
+    fn add_fonts_retains_direct_entries_and_only_bumps_generation_when_needed() {
+        let text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
+        let direct = font("Inter");
+        let fallback = font("Literata");
+        let missing = font("NoSuchFont");
+
+        {
+            let mut font_ids = text_system.font_ids_by_font.write();
+            font_ids.insert(direct.clone(), CachedFont::Direct(FontId(7)));
+        }
+        let gen_before = text_system.font_generation.load(Ordering::Acquire);
+        text_system.add_fonts(Vec::new()).unwrap();
+        assert_eq!(
+            text_system.font_generation.load(Ordering::Acquire),
+            gen_before
+        );
+        assert!(matches!(
+            text_system.font_ids_by_font.read().get(&direct),
+            Some(CachedFont::Direct(FontId(7)))
+        ));
+
+        {
+            let mut font_ids = text_system.font_ids_by_font.write();
+            font_ids.insert(fallback.clone(), CachedFont::Fallback(FontId(7)));
+            font_ids.insert(
+                missing.clone(),
+                CachedFont::Missing(Arc::new(anyhow::anyhow!("missing"))),
+            );
+        }
+        text_system.add_fonts(Vec::new()).unwrap();
+        assert_eq!(
+            text_system.font_generation.load(Ordering::Acquire),
+            gen_before + 1
+        );
+        let font_ids = text_system.font_ids_by_font.read();
+        assert!(matches!(
+            font_ids.get(&direct),
+            Some(CachedFont::Direct(FontId(7)))
+        ));
+        assert!(!font_ids.contains_key(&fallback));
+        assert!(!font_ids.contains_key(&missing));
     }
 }
 
