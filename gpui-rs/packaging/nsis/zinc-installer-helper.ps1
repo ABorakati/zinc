@@ -294,6 +294,98 @@ function Remove-EmptyDirectory {
     }
 }
 
+# Windows 11's XAML taskbar / Start Menu icon host runs in an LPAC AppContainer sandbox that
+# has read access to %LOCALAPPDATA%\Programs (FOLDERID_UserProgramFiles), %ProgramFiles%, and
+# %SystemRoot%, but NOT to raw %LOCALAPPDATA%\Zinc where Velopack installs. Mirror vendor\icon.ico
+# into %LOCALAPPDATA%\Programs\Zinc\icon.ico and point Start Menu / Desktop Zinc.lnk IconLocation
+# there (preserving Velopack's AppUserModelID) so Windows 11 always displays Zinc's icon.
+function Sync-WindowsShortcutIcon {
+    param([string]$Dir)
+    if ($TestHive -or $AppDataOverride) {
+        return
+    }
+    $srcIcon = Join-Path $Dir "vendor\icon.ico"
+    if (-not (Test-Path -LiteralPath $srcIcon -PathType Leaf)) {
+        return
+    }
+    $localAppData = $env:LOCALAPPDATA
+    $roamingAppData = $env:APPDATA
+    if (-not $localAppData) {
+        return
+    }
+    try {
+        $progIconDir = Join-Path $localAppData "Programs\Zinc"
+        if (-not (Test-Path -LiteralPath $progIconDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $progIconDir -Force | Out-Null
+        }
+        $dstIcon = Join-Path $progIconDir "icon.ico"
+        Copy-Item -LiteralPath $srcIcon -Destination $dstIcon -Force
+
+        $lnkCandidates = @()
+        if ($roamingAppData) {
+            $lnkCandidates += (Join-Path $roamingAppData "Microsoft\Windows\Start Menu\Programs\Zinc.lnk")
+        }
+        if ($env:USERPROFILE) {
+            $lnkCandidates += (Join-Path $env:USERPROFILE "Desktop\Zinc.lnk")
+        }
+
+        $ws = $null
+        $updatedAny = $false
+        foreach ($lnk in $lnkCandidates) {
+            if (-not (Test-Path -LiteralPath $lnk -PathType Leaf)) {
+                continue
+            }
+            if (-not $ws) {
+                $ws = New-Object -ComObject WScript.Shell
+            }
+            $sc = $ws.CreateShortcut($lnk)
+            $desired = "$dstIcon,0"
+            if ($sc.IconLocation -ne $desired) {
+                $sc.IconLocation = $desired
+                $sc.Save()
+            }
+            $updatedAny = $true
+        }
+
+        if ($updatedAny) {
+            if (-not ('ZincShellIconNotify' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ZincShellIconNotify {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern void SHChangeNotify(int wEventId, uint uFlags, string dwItem1, string dwItem2);
+}
+'@
+            }
+            foreach ($lnk in $lnkCandidates) {
+                if (Test-Path -LiteralPath $lnk -PathType Leaf) {
+                    [ZincShellIconNotify]::SHChangeNotify(0x00002000, 0x0005, $lnk, $null)
+                }
+            }
+            [ZincShellIconNotify]::SHChangeNotify(0x08000000, 0x0000, $null, $null)
+        }
+        Write-Host "[zinc-installer] Synced Windows 11 shortcut icon to $dstIcon"
+    } catch {
+        Write-Host "[zinc-installer] Warning: could not sync Windows shortcut icon: $($_.Exception.Message)"
+    }
+}
+
+function Remove-WindowsShortcutIcon {
+    if ($TestHive -or $AppDataOverride) {
+        return
+    }
+    $localAppData = $env:LOCALAPPDATA
+    if (-not $localAppData) {
+        return
+    }
+    $progIconDir = Join-Path $localAppData "Programs\Zinc"
+    if (Test-PlainDirectory -Path $progIconDir) {
+        Remove-KnownFile -Path (Join-Path $progIconDir "icon.ico")
+        Remove-EmptyDirectory -Path $progIconDir
+    }
+}
+
 function Remove-ZincSettingsSafely {
     param([string]$BaseAppData)
     $settingsDir = Join-Path $BaseAppData "zotero-next-gpui"
@@ -365,6 +457,7 @@ switch ($Action) {
 
     "PostInstall" {
         $exitCode = 0
+        Sync-WindowsShortcutIcon -Dir $InstallDir
         if (-not $SkipConnector) {
             $connRc = Invoke-ConnectorScript -ScriptName "install.ps1"
             if ($connRc -ne 0) {
@@ -447,6 +540,7 @@ switch ($Action) {
                 Remove-ZincSettingsSafely -BaseAppData $baseAppData
             }
         }
+        Remove-WindowsShortcutIcon
     }
 
     "PostUninstall" {

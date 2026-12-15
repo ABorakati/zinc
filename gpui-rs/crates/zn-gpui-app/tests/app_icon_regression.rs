@@ -383,6 +383,25 @@ fn packaging_scripts_preserve_cross_platform_icon_wiring() {
             && linux_standalone.contains("org.zinc.app.png"),
         "package-linux.sh must bundle org.zinc.app.desktop and org.zinc.app.png"
     );
+
+    // Windows 11's LPAC XAML taskbar cannot read shortcut icons under raw %LOCALAPPDATA%\Zinc;
+    // zinc-installer-helper.ps1 must mirror vendor\icon.ico into %LOCALAPPDATA%\Programs\Zinc\icon.ico
+    // and point Start Menu Zinc.lnk there (cleaning it up on PreUninstall).
+    let win_helper = std::fs::read_to_string(
+        gpui_rs_dir()
+            .join("packaging")
+            .join("nsis")
+            .join("zinc-installer-helper.ps1"),
+    )
+    .expect("zinc-installer-helper.ps1 must exist");
+    assert!(
+        win_helper.contains("Sync-WindowsShortcutIcon")
+            && win_helper.contains("Programs\\Zinc")
+            && win_helper.contains("Start Menu\\Programs\\Zinc.lnk")
+            && win_helper.contains("SHChangeNotify")
+            && win_helper.contains("Remove-WindowsShortcutIcon"),
+        "zinc-installer-helper.ps1 must mirror icon.ico to Programs\\Zinc\\icon.ico for Windows 11 LPAC taskbar and clean it up on uninstall"
+    );
 }
 
 #[cfg(target_os = "windows")]
