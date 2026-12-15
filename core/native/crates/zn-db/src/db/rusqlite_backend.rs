@@ -64,13 +64,28 @@ impl RusqliteBackend {
     }
 
     /// Refresh planner statistics on close when this long-lived file-backed connection ran queries.
-    /// Deliberately does NOT run `PRAGMA optimize;` on open so opening a library never writes
-    /// `sqlite_stat1` into `-wal` and trips file watchers.
+    ///
+    /// Bootstraps `sqlite_stat1` / `sqlite_stat4` once on brand-new libraries that do not have
+    /// `sqlite_stat1` yet: creating those system tables for the first time later (during another
+    /// connection's `Drop` `PRAGMA optimize;`) bumps the SQLite schema cookie and triggers a
+    /// SQLite 3.50 schema-reload error (`no such table: items`) on concurrent connections running
+    /// statements with FTS5 triggers. Already-initialized libraries take the read-only fast path
+    /// and never write to `-wal` on open.
     fn enable_optimize(&mut self) -> CoreResult<()> {
         if self.path == ":memory:" {
             return Ok(());
         }
-        self.execute_batch("PRAGMA analysis_limit = 400;")?;
+        let has_stat1 = !self
+            .query_rows(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'",
+                &[],
+            )?
+            .is_empty();
+        if !has_stat1 {
+            self.execute_batch("PRAGMA analysis_limit = 400; ANALYZE;")?;
+        } else {
+            self.execute_batch("PRAGMA analysis_limit = 400;")?;
+        }
         self.optimize_on_close = true;
         Ok(())
     }
@@ -755,6 +770,35 @@ mod tests {
         let rows = db.query_rows("SELECT count(*) AS n FROM items", &[]).unwrap();
         assert_eq!(rows[0].get_i64("n"), Some(1));
         drop(db);
+        remove_db_files(&path);
+    }
+
+    #[test]
+    fn concurrent_connection_update_survives_other_connection_optimize_on_close() {
+        let path = temp_db_path("optimize-concurrent");
+        let path_str = path.to_str().unwrap();
+        let db0 = RusqliteBackend::open_library(path_str).unwrap();
+        insert_snapshot_item(&db0, "PAPER001", "Original Title", "10.1000/paper.1");
+        let db1 = RusqliteBackend::open_library(path_str).unwrap();
+        let _ = db1.query_rows("SELECT count(*) AS n FROM items", &[]).unwrap();
+        {
+            let db2 = RusqliteBackend::open_library(path_str).unwrap();
+            let _ = db2
+                .query_rows("SELECT * FROM items WHERE key = 'PAPER001'", &[])
+                .unwrap();
+            db2.execute_batch("PRAGMA optimize(0x10002);").unwrap();
+        }
+        db1.execute(
+            "UPDATE items SET title = ?, data = json_set(data, '$.title', ?) WHERE key = ?",
+            &[
+                SqlValue::Text("Edited Title".to_owned()),
+                SqlValue::Text("Edited Title".to_owned()),
+                SqlValue::Text("PAPER001".to_owned()),
+            ],
+        )
+        .unwrap();
+        drop(db1);
+        drop(db0);
         remove_db_files(&path);
     }
 }
