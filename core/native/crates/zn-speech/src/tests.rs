@@ -446,3 +446,427 @@ fn prose_with_a_formula_is_not_spelled_out() {
     assert_eq!(doc.sentences[0].kind, SentenceKind::Text, "{said:?}");
     assert!(said[0].starts_with("We can now set m J equals"), "{said:?}");
 }
+
+fn push_words(out: &mut Vec<W>, x0: f32, y: f32, width: f32, line: u32, text: &str) -> Vec<usize> {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    let step = width / parts.len().max(1) as f32;
+    let mut indices = Vec::with_capacity(parts.len());
+    for (i, word) in parts.iter().enumerate() {
+        indices.push(out.len());
+        out.push(W {
+            text: (*word).to_owned(),
+            x: x0 + step * i as f32,
+            y,
+            w: step * 0.9,
+            h: 0.012,
+            line,
+        });
+    }
+    indices
+}
+
+#[test]
+fn build_analyzed_reorders_interleaved_two_column_words_and_stitches_wrap() {
+    // Raw PDF extraction order interleaves left and right columns row-by-row.
+    let mut words = Vec::new();
+    let l0 = push_words(&mut words, 0.08, 0.12, 0.38, 0, "Left column starts here.");
+    let r0 = push_words(&mut words, 0.54, 0.12, 0.38, 0, "continues into right.");
+    let l1 = push_words(&mut words, 0.08, 0.14, 0.38, 1, "This wrapping sentence");
+    let r1 = push_words(&mut words, 0.54, 0.14, 0.38, 1, "Right column ends.");
+
+    // XY-Cut++ layout lines place the entire left column before the right column.
+    let lines = vec![
+        LayoutLine {
+            word_indices: l0.clone(),
+            x0: 0.08,
+            y0: 0.12,
+            x1: 0.46,
+            y1: 0.132,
+            text: "Left column starts here.".to_owned(),
+            force_break: false,
+        },
+        LayoutLine {
+            word_indices: l1.clone(),
+            x0: 0.08,
+            y0: 0.14,
+            x1: 0.46,
+            y1: 0.152,
+            // Empty text exercises joining from `word_indices`.
+            text: String::new(),
+            force_break: false,
+        },
+        // Empty word_indices line is ignored.
+        LayoutLine {
+            word_indices: Vec::new(),
+            x0: 0.08,
+            y0: 0.16,
+            x1: 0.46,
+            y1: 0.172,
+            text: "Ignored empty line.".to_owned(),
+            force_break: false,
+        },
+        LayoutLine {
+            // Includes an out-of-bounds index that must be filtered cleanly.
+            word_indices: vec![r0[0], 999, r0[1], r0[2]],
+            x0: 0.54,
+            y0: 0.12,
+            x1: 0.92,
+            y1: 0.132,
+            text: "continues into right.".to_owned(),
+            force_break: false,
+        },
+        LayoutLine {
+            word_indices: r1.clone(),
+            x0: 0.54,
+            y0: 0.14,
+            x1: 0.92,
+            y1: 0.152,
+            text: "Right column ends.".to_owned(),
+            force_break: false,
+        },
+    ];
+
+    let doc = SpeechDocument::build_analyzed(
+        [(0usize, words.as_slice(), lines.as_slice())],
+        &SpeechOptions::default(),
+    );
+    assert_eq!(
+        spoken(&doc),
+        vec![
+            "Left column starts here.",
+            "This wrapping sentence continues into right.",
+            "Right column ends.",
+        ]
+    );
+    assert_eq!(
+        doc.sentences[0].words,
+        l0.iter()
+            .map(|&word| WordRef { page: 0, word })
+            .collect::<Vec<_>>()
+    );
+    let expected_wrap: Vec<WordRef> = l1
+        .iter()
+        .chain(r0.iter())
+        .map(|&word| WordRef { page: 0, word })
+        .collect();
+    assert_eq!(doc.sentences[1].words, expected_wrap);
+    assert_eq!(
+        doc.sentences[2].words,
+        r1.iter()
+            .map(|&word| WordRef { page: 0, word })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(doc.sentences[1].paragraph, doc.sentences[0].paragraph);
+}
+
+#[test]
+fn sentence_from_and_cut_at_handle_non_monotonic_word_refs() {
+    let mut words = Vec::new();
+    let c1_0 = push_words(&mut words, 0.08, 0.12, 0.38, 0, "First sentence.");
+    let c2_0 = push_words(&mut words, 0.54, 0.12, 0.38, 0, "finishes cleanly.");
+    let c2_eq = push_words(&mut words, 0.60, 0.16, 0.25, 1, "E = mc² (1)");
+    let c1_1 = push_words(&mut words, 0.08, 0.14, 0.38, 2, "Second part");
+    let c2_1 = push_words(&mut words, 0.54, 0.20, 0.38, 3, "Fourth sentence ends.");
+
+    let lines = vec![
+        LayoutLine {
+            word_indices: c1_0,
+            x0: 0.08,
+            y0: 0.12,
+            x1: 0.46,
+            y1: 0.132,
+            text: "First sentence.".to_owned(),
+            force_break: false,
+        },
+        LayoutLine {
+            word_indices: c1_1.clone(),
+            x0: 0.08,
+            y0: 0.14,
+            x1: 0.46,
+            y1: 0.152,
+            text: "Second part".to_owned(),
+            force_break: false,
+        },
+        LayoutLine {
+            word_indices: c2_0.clone(),
+            x0: 0.54,
+            y0: 0.12,
+            x1: 0.92,
+            y1: 0.132,
+            text: "finishes cleanly.".to_owned(),
+            force_break: false,
+        },
+        LayoutLine {
+            word_indices: c2_eq.clone(),
+            x0: 0.60,
+            y0: 0.16,
+            x1: 0.85,
+            y1: 0.172,
+            text: "E = mc² (1)".to_owned(),
+            force_break: false,
+        },
+        LayoutLine {
+            word_indices: c2_1.clone(),
+            x0: 0.54,
+            y0: 0.20,
+            x1: 0.92,
+            y1: 0.212,
+            text: "Fourth sentence ends.".to_owned(),
+            force_break: false,
+        },
+    ];
+
+    let options = SpeechOptions {
+        math: MathReading::Skip,
+        ..SpeechOptions::default()
+    };
+    let doc = SpeechDocument::build_analyzed(
+        [(0usize, words.as_slice(), lines.as_slice())],
+        &options,
+    );
+    assert_eq!(
+        spoken(&doc),
+        vec![
+            "First sentence.",
+            "Second part finishes cleanly.",
+            "Fourth sentence ends.",
+        ]
+    );
+
+    // Sentence 1 has non-monotonic word indices (`c1_1` > `c2_0`).
+    let wrapped = &doc.sentences[1];
+    assert_eq!(wrapped.cut_at(WordRef { page: 0, word: c1_1[0] }), None);
+    let (offset, word_idx) = wrapped
+        .cut_at(WordRef {
+            page: 0,
+            word: c2_0[0],
+        })
+        .unwrap_or_default();
+    assert_eq!(word_idx, 2);
+    assert_eq!(&wrapped.spoken[offset..], "finishes cleanly.");
+
+    // Direct lookup for words in col 1 and col 2.
+    assert_eq!(
+        doc.sentence_from(WordRef {
+            page: 0,
+            word: c1_1[0],
+        }),
+        Some(1)
+    );
+    assert_eq!(
+        doc.sentence_from(WordRef {
+            page: 0,
+            word: c2_0[0],
+        }),
+        Some(1)
+    );
+    // Skipped equation word in col 2 has a LOWER raw word index than `c1_1[0]`,
+    // yet comes AFTER sentence 1 in reading order and must resolve to sentence 2.
+    assert!(c2_eq[1] < c1_1[0]);
+    assert_eq!(
+        doc.sentence_from(WordRef {
+            page: 0,
+            word: c2_eq[1],
+        }),
+        Some(2)
+    );
+    assert_eq!(
+        doc.sentence_from(WordRef {
+            page: 0,
+            word: c2_1[0],
+        }),
+        Some(2)
+    );
+}
+
+#[test]
+fn stream_push_analyzed_page_strips_repeated_header_via_nearby_lines() {
+    let make_page = |body: &str| {
+        let mut words = Vec::new();
+        let hdr = push_words(&mut words, 0.10, 0.03, 0.50, 0, "Journal of Testing 42 (2026)");
+        let bdy = push_words(&mut words, 0.10, 0.20, 0.80, 1, body);
+        let lines = vec![
+            LayoutLine {
+                word_indices: hdr,
+                x0: 0.10,
+                y0: 0.03,
+                x1: 0.60,
+                y1: 0.042,
+                text: "Journal of Testing 42 (2026)".to_owned(),
+                force_break: false,
+            },
+            LayoutLine {
+                word_indices: bdy,
+                x0: 0.10,
+                y0: 0.20,
+                x1: 0.90,
+                y1: 0.212,
+                text: body.to_owned(),
+                force_break: false,
+            },
+        ];
+        (words, lines)
+    };
+
+    let (words0, lines0) = make_page("First page sentence. Carried over");
+    let (words1, lines1) = make_page("onto page two. Final sentence.");
+
+    let mut stream = SpeechStream::new(&SpeechOptions::default());
+    stream.push_analyzed_page(0, &words0, &lines0, &[lines1.as_slice()]);
+    let mut doc = stream.take();
+    assert!(doc.has_page(0) && !doc.has_page(1));
+    assert_eq!(spoken(&doc), vec!["First page sentence."]);
+
+    stream.push_analyzed_page(1, &words1, &lines1, &[lines0.as_slice()]);
+    doc.append(stream.take());
+    stream.finish();
+    doc.append(stream.take());
+
+    assert!(doc.has_page(1));
+    assert_eq!(
+        spoken(&doc),
+        vec![
+            "First page sentence.",
+            "Carried over onto page two.",
+            "Final sentence.",
+        ]
+    );
+}
+
+#[test]
+fn vertical_words_are_skipped_on_push_page() {
+    #[derive(Debug, Clone)]
+    struct VertW {
+        text: String,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        line: u32,
+        vertical: bool,
+    }
+
+    impl PlacedWord for VertW {
+        fn text(&self) -> &str {
+            &self.text
+        }
+        fn rect(&self) -> (f32, f32, f32, f32) {
+            (self.x, self.y, self.w, self.h)
+        }
+        fn line(&self) -> u32 {
+            self.line
+        }
+        fn is_vertical(&self) -> bool {
+            self.vertical
+        }
+    }
+
+    let words = vec![
+        VertW {
+            text: "MARGIN".to_owned(),
+            x: 0.02,
+            y: 0.40,
+            w: 0.012,
+            h: 0.06,
+            line: 0,
+            vertical: true,
+        },
+        VertW {
+            text: "STAMP".to_owned(),
+            x: 0.02,
+            y: 0.47,
+            w: 0.012,
+            h: 0.06,
+            line: 1,
+            vertical: true,
+        },
+        VertW {
+            text: "Hello".to_owned(),
+            x: 0.15,
+            y: 0.20,
+            w: 0.08,
+            h: 0.012,
+            line: 2,
+            vertical: false,
+        },
+        VertW {
+            text: "ROTATED".to_owned(),
+            x: 0.96,
+            y: 0.50,
+            w: 0.012,
+            h: 0.06,
+            line: 3,
+            vertical: true,
+        },
+        VertW {
+            text: "world.".to_owned(),
+            x: 0.24,
+            y: 0.20,
+            w: 0.08,
+            h: 0.012,
+            line: 2,
+            vertical: false,
+        },
+    ];
+
+    let mut stream = SpeechStream::new(&SpeechOptions::default());
+    stream.push_page(0, &words, &[]);
+    stream.finish();
+    let doc = stream.take();
+    assert_eq!(spoken(&doc), vec!["Hello world."]);
+    assert_eq!(
+        doc.sentences[0].words,
+        vec![WordRef { page: 0, word: 2 }, WordRef { page: 0, word: 4 }]
+    );
+}
+
+#[test]
+fn layout_line_force_break_starts_new_paragraph() {
+    let mut words = Vec::new();
+    let l0 = push_words(&mut words, 0.10, 0.20, 0.80, 0, "Main body text continues");
+    let l1 = push_words(&mut words, 0.10, 0.215, 0.80, 1, "Sidebar note starts here.");
+
+    let mut lines = vec![
+        LayoutLine {
+            word_indices: l0,
+            x0: 0.10,
+            y0: 0.20,
+            x1: 0.90,
+            y1: 0.212,
+            text: "Main body text continues".to_owned(),
+            force_break: false,
+        },
+        LayoutLine {
+            word_indices: l1,
+            x0: 0.10,
+            y0: 0.215,
+            x1: 0.90,
+            y1: 0.227,
+            text: "Sidebar note starts here.".to_owned(),
+            force_break: true,
+        },
+    ];
+
+    let doc = SpeechDocument::build_analyzed(
+        [(0usize, words.as_slice(), lines.as_slice())],
+        &SpeechOptions::default(),
+    );
+    assert_eq!(
+        spoken(&doc),
+        vec!["Main body text continues", "Sidebar note starts here."]
+    );
+    assert_eq!(doc.sentences.len(), 2);
+    assert!(doc.sentences[1].paragraph > doc.sentences[0].paragraph);
+
+    // Without force_break on the same geometry, the two lines stay in one sentence/paragraph.
+    lines[1].force_break = false;
+    let merged = SpeechDocument::build_analyzed(
+        [(0usize, words.as_slice(), lines.as_slice())],
+        &SpeechOptions::default(),
+    );
+    assert_eq!(
+        spoken(&merged),
+        vec!["Main body text continues Sidebar note starts here."]
+    );
+    assert_eq!(merged.sentences.len(), 1);
+}

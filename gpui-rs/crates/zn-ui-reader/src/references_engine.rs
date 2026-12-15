@@ -1909,6 +1909,7 @@ mod tests {
                     w,
                     h: 0.016,
                     line: line_idx as u32,
+                    vertical: false,
                 });
                 x += w + 0.008;
             }
@@ -2046,6 +2047,7 @@ mod tests {
                     w,
                     h,
                     line,
+                    vertical: false,
                 });
                 x += w + 0.008;
             }

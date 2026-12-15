@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use gpui::{
     Anchor, App, Bounds, Div, FontWeight, HighlightStyle, Hsla, InteractiveElement,
@@ -19,7 +19,9 @@ use crate::citations_overlay::{
     ActiveReaderPopover, InternalLinkCard, PdfLinkHit, PopoverAction, PopoverRefView,
     render_citation_popover, render_internal_link_card,
 };
-use crate::pdf_engine::{PageAppearance, PdfDocumentData, ReaderAnnotation, TextWord};
+use crate::pdf_engine::{
+    NormalizedRect, PageAppearance, PdfDocumentData, ReaderAnnotation, TextWord,
+};
 use crate::reading_selection::{
     ReadingBlockRegistry, ReadingSelection, ReadingTextBlock, merge_selection_highlight,
     register_block, snap_to_char_boundary,
@@ -275,6 +277,8 @@ pub struct ReadingOverlay<'a> {
     pub floating_bar_anchor: Option<(f32, f32)>,
     /// Active Read Aloud sentence highlight `(span_slot, byte_range)` painted over matching text.
     pub read_aloud_highlight: Option<(usize, Range<usize>)>,
+    /// Active Read Aloud spoken-word highlight `(span_slot, byte_range)` painted over the sentence highlight.
+    pub read_aloud_word_highlight: Option<(usize, Range<usize>)>,
 }
 
 const ARTICLE_PAD_TOP: f32 = 32.0;
@@ -945,11 +949,82 @@ pub(crate) fn last_reading_outline_match(
 const TOP_FURNITURE_MAX_Y: f32 = 0.065;
 const BOTTOM_FURNITURE_MIN_Y: f32 = 0.93;
 
+/// Compact 16-byte mapping from a UTF-8 byte range in reflowed Reading View text back to the
+/// originating PDF `(page_index, word_index)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WordByteRun {
+    pub byte_start: u32,
+    pub byte_end: u32,
+    pub page_index: u32,
+    pub word_index: u32,
+}
+
+/// Cached per-page geometric layout analysis shared between Reading View and Read Aloud.
+#[derive(Debug, Clone)]
+pub(crate) struct AnalyzedPageLayout {
+    flow_lines: Vec<FlowLine>,
+    speech_lines: Vec<zn_speech::LayoutLine>,
+    has_two_col: bool,
+    #[allow(dead_code)]
+    multi_region: bool,
+}
+
+impl AnalyzedPageLayout {
+    pub(crate) fn speech_lines(&self) -> &[zn_speech::LayoutLine] {
+        &self.speech_lines
+    }
+
+    pub(crate) fn has_two_col(&self) -> bool {
+        self.has_two_col
+    }
+}
+
+/// Thread-safe shared per-page PDF layout analysis cache reused by both Reading View and
+/// Read Aloud so XY-Cut++ multi-column, sidebar, gutter, and rotated-margin analysis runs at
+/// most once per page.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SharedPageLayoutCache(
+    Arc<RwLock<HashMap<usize, (usize, Arc<AnalyzedPageLayout>)>>>,
+);
+
+impl SharedPageLayoutCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.0.write() {
+            guard.clear();
+        }
+    }
+}
+
+/// Analyze a PDF page's layout once and cache the result keyed by `page_index` with `words.len()`
+/// validation (lock-free computation on cache miss).
+pub(crate) fn analyze_page_layout_cached(
+    cache: &SharedPageLayoutCache,
+    page_index: usize,
+    words: &[TextWord],
+) -> Arc<AnalyzedPageLayout> {
+    let words_len = words.len();
+    if let Ok(guard) = cache.0.read()
+        && let Some((cached_len, layout)) = guard.get(&page_index)
+        && *cached_len == words_len
+    {
+        return Arc::clone(layout);
+    }
+    let analyzed = Arc::new(analyze_page_layout(page_index, words));
+    if let Ok(mut guard) = cache.0.write() {
+        guard.insert(page_index, (words_len, Arc::clone(&analyzed)));
+    }
+    analyzed
+}
+
 #[derive(Debug, Clone)]
 struct VisualRow<'a> {
     y: f32,
     h: f32,
-    words: Vec<&'a TextWord>,
+    words: Vec<(usize, &'a TextWord)>,
 }
 
 #[derive(Debug, Clone)]
@@ -961,7 +1036,7 @@ struct LineSegment<'a> {
     cy: f32,
     /// Robust line font height (lower median of normal non-superscript word heights).
     h: f32,
-    words: Vec<&'a TextWord>,
+    words: Vec<(usize, &'a TextWord)>,
 }
 
 #[derive(Debug, Clone)]
@@ -980,6 +1055,8 @@ struct FlowLine {
     x_end: f32,
     force_break: bool,
     cells: Vec<TableCellSpan>,
+    word_indices: Vec<usize>,
+    word_runs: Vec<WordByteRun>,
 }
 
 fn median_f32(values: &mut [f32]) -> Option<f32> {
@@ -1017,16 +1094,25 @@ fn weighted_median_f32(pairs: &mut [(f32, usize)]) -> Option<f32> {
 
 /// Filter out 90°/270°-rotated vertical margin stamps (e.g., publisher download timestamps like
 /// `"5 M a r ... 1 5 : 0 3 : 5 8"` or arXiv vertical margin IDs) and vertically stacked 1-char
-/// rotated runs before geometric layout segmentation.
-fn filter_rotated_vertical_runs<'a>(words: &'a [TextWord]) -> Vec<&'a TextWord> {
+/// rotated runs before geometric layout segmentation, preserving original indices into `words`.
+fn filter_rotated_vertical_runs<'a>(words: &'a [TextWord]) -> Vec<(usize, &'a TextWord)> {
     if words.len() < 5 {
-        return words.iter().collect();
+        return words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.vertical)
+            .collect();
     }
 
     let mut excluded = vec![false; words.len()];
 
-    // Pass 1: tall single-word rotated boxes along the extreme left/right margins.
+    // Pass 1: explicit PDF text-matrix vertical flag or tall single-word rotated boxes along the
+    // extreme left/right margins.
     for (idx, w) in words.iter().enumerate() {
+        if w.vertical {
+            excluded[idx] = true;
+            continue;
+        }
         let cx = w.x + w.w * 0.5;
         let char_count = w.text.trim().chars().count();
         if (cx < 0.075 || cx > 0.925) && char_count >= 4 && w.h > w.w * 2.2 {
@@ -1277,33 +1363,33 @@ fn filter_rotated_vertical_runs<'a>(words: &'a [TextWord]) -> Vec<&'a TextWord> 
     words
         .iter()
         .enumerate()
-        .filter_map(|(i, w)| (!excluded[i]).then_some(w))
+        .filter_map(|(i, w)| (!excluded[i]).then_some((i, w)))
         .collect()
 }
 
-fn estimate_page_body_height(words: &[&TextWord]) -> f32 {
+fn estimate_page_body_height(words: &[(usize, &TextWord)]) -> f32 {
     let mut hs: Vec<f32> = words
         .iter()
-        .filter(|w| w.h.is_finite() && w.h > 0.004 && w.text.trim().chars().count() >= 2)
-        .map(|w| w.h)
+        .filter(|(_, w)| w.h.is_finite() && w.h > 0.004 && w.text.trim().chars().count() >= 2)
+        .map(|(_, w)| w.h)
         .collect();
     if hs.is_empty() {
         hs = words
             .iter()
-            .filter(|w| w.h.is_finite() && w.h > 0.002)
-            .map(|w| w.h)
+            .filter(|(_, w)| w.h.is_finite() && w.h > 0.002)
+            .map(|(_, w)| w.h)
             .collect();
     }
     median_f32(&mut hs).unwrap_or(0.014).clamp(0.006, 0.060)
 }
 
-fn group_word_refs_into_visual_rows<'a>(words: &[&'a TextWord]) -> Vec<VisualRow<'a>> {
+fn group_word_refs_into_visual_rows<'a>(words: &[(usize, &'a TextWord)]) -> Vec<VisualRow<'a>> {
     if words.is_empty() {
         return Vec::new();
     }
     let est_body_h = estimate_page_body_height(words);
-    let mut ordered: Vec<&'a TextWord> = words.to_vec();
-    ordered.sort_by(|a, b| {
+    let mut ordered: Vec<(usize, &'a TextWord)> = words.to_vec();
+    ordered.sort_by(|(_, a), (_, b)| {
         let ca = a.y + a.h * 0.5;
         let cb = b.y + b.h * 0.5;
         ca.total_cmp(&cb).then_with(|| a.x.total_cmp(&b.x))
@@ -1314,11 +1400,11 @@ fn group_word_refs_into_visual_rows<'a>(words: &[&'a TextWord]) -> Vec<VisualRow
         ref_h: f32,
         y0: f32,
         y1: f32,
-        words: Vec<&'a TextWord>,
+        words: Vec<(usize, &'a TextWord)>,
     }
 
     let mut bands: Vec<Band<'a>> = Vec::new();
-    for w in ordered {
+    for (orig_idx, w) in ordered {
         let wh = w.h.max(0.006);
         let wy0 = w.y;
         let wy1 = w.y + wh;
@@ -1335,7 +1421,7 @@ fn group_word_refs_into_visual_rows<'a>(words: &[&'a TextWord]) -> Vec<VisualRow
             let belongs = (w_cy - band_cy).abs() <= eff_h * 0.52
                 || (overlap >= min_h * 0.45 && (w_cy - band_cy).abs() <= eff_h * 0.72);
             if belongs {
-                last.words.push(w);
+                last.words.push((orig_idx, w));
                 last.sum_cy += w_cy;
                 if wh >= last.ref_h * 0.65 && wh <= est_body_h * 2.4 {
                     last.y0 = last.y0.min(wy0);
@@ -1350,24 +1436,24 @@ fn group_word_refs_into_visual_rows<'a>(words: &[&'a TextWord]) -> Vec<VisualRow
             ref_h: wh,
             y0: wy0,
             y1: wy1,
-            words: vec![w],
+            words: vec![(orig_idx, w)],
         });
     }
 
     let mut rows = Vec::with_capacity(bands.len());
     for mut b in bands {
-        b.words.sort_by(|a, b| a.x.total_cmp(&b.x));
+        b.words.sort_by(|(_, a), (_, b)| a.x.total_cmp(&b.x));
         let h = robust_row_height(&b.words).unwrap_or(b.ref_h);
         // Use the median top-Y of normal-height words so a single glued-superscript word
         // protruding upward does not pull `row.y` up and mask its own protrusion.
         let mut normal_ys: Vec<f32> = b
             .words
             .iter()
-            .filter(|w| w.h >= h * 0.75 && w.h <= h * 1.15)
-            .map(|w| w.y)
+            .filter(|(_, w)| w.h >= h * 0.75 && w.h <= h * 1.15)
+            .map(|(_, w)| w.y)
             .collect();
         if normal_ys.is_empty() {
-            normal_ys = b.words.iter().map(|w| w.y).collect();
+            normal_ys = b.words.iter().map(|(_, w)| w.y).collect();
         }
         let row_y = median_f32(&mut normal_ys).unwrap_or(b.y0);
         rows.push(VisualRow {
@@ -1379,30 +1465,25 @@ fn group_word_refs_into_visual_rows<'a>(words: &[&'a TextWord]) -> Vec<VisualRow
     rows
 }
 
-fn group_words_into_visual_rows<'a>(words: &'a [TextWord]) -> Vec<VisualRow<'a>> {
-    let filtered = filter_rotated_vertical_runs(words);
-    group_word_refs_into_visual_rows(&filtered)
-}
-
 /// Compute a robust font height for a line/segment, immune to a single superscript-inflated word
 /// or tiny standalone superscript glyph.
-fn robust_row_height(words: &[&TextWord]) -> Option<f32> {
+fn robust_row_height(words: &[(usize, &TextWord)]) -> Option<f32> {
     if words.is_empty() {
         return None;
     }
     let max_h = words
         .iter()
-        .map(|w| w.h.max(0.005))
+        .map(|(_, w)| w.h.max(0.005))
         .fold(0.005f32, f32::max);
     let mut normal_hs: Vec<f32> = words
         .iter()
-        .filter(|w| w.text.trim().chars().count() >= 2 && w.h >= max_h * 0.58)
-        .map(|w| w.h.max(0.006))
+        .filter(|(_, w)| w.text.trim().chars().count() >= 2 && w.h >= max_h * 0.58)
+        .map(|(_, w)| w.h.max(0.006))
         .collect();
     if !normal_hs.is_empty() {
         return lower_median_f32(&mut normal_hs);
     }
-    let mut all_hs: Vec<f32> = words.iter().map(|w| w.h.max(0.006)).collect();
+    let mut all_hs: Vec<f32> = words.iter().map(|(_, w)| w.h.max(0.006)).collect();
     lower_median_f32(&mut all_hs)
 }
 
@@ -1758,21 +1839,21 @@ fn split_glued_superscript_word(
 /// Detect whether the page uses superscript numeric citations (via standalone elevated small
 /// citation tokens, punctuation-glued citations like `"vision,16"`, or upward-protruding glued
 /// words).
-fn page_has_superscript_citation_evidence(words: &[&TextWord], body_h: f32) -> bool {
+fn page_has_superscript_citation_evidence(words: &[(usize, &TextWord)], body_h: f32) -> bool {
     let rows = group_word_refs_into_visual_rows(words);
     for row in &rows {
         let line_h = row.h.max(body_h * 0.75);
         let line_y0 = row
             .words
             .iter()
-            .filter(|w| w.h >= line_h * 0.75 && w.h <= line_h * 1.15)
-            .map(|w| w.y)
+            .filter(|(_, w)| w.h >= line_h * 0.75 && w.h <= line_h * 1.15)
+            .map(|(_, w)| w.y)
             .fold(f32::INFINITY, f32::min);
         let line_y0 = if line_y0.is_finite() { line_y0 } else { row.y };
         let line_y1 = line_y0 + line_h;
         let line_cy = line_y0 + line_h * 0.5;
 
-        for (idx, w) in row.words.iter().enumerate() {
+        for (idx, (_, w)) in row.words.iter().enumerate() {
             let trimmed = w.text.trim();
             if idx > 0 {
                 let w_cy = w.y + w.h * 0.5;
@@ -1781,7 +1862,7 @@ fn page_has_superscript_citation_evidence(words: &[&TextWord], body_h: f32) -> b
                     && (w_cy < line_cy - line_h * 0.12 || w_y1 < line_y1 - line_h * 0.22);
                 if is_small_elevated
                     && is_superscript_citation_token(trimmed)
-                    && preceding_word_allows_superscript_citation(&row.words[idx - 1].text)
+                    && preceding_word_allows_superscript_citation(&row.words[idx - 1].1.text)
                 {
                     return true;
                 }
@@ -1796,21 +1877,25 @@ fn page_has_superscript_citation_evidence(words: &[&TextWord], body_h: f32) -> b
 }
 
 /// Format a sorted line of words, separating standalone and glued superscript citation numbers
-/// into clean bracketed citations (`"models [15]"`, `"years, [41–44]"`).
+/// into clean bracketed citations (`"models [15]"`, `"years, [41–44]"`), while recording exact
+/// PDF word indices and UTF-8 `WordByteRun`s in the formatted string.
 fn format_line_words_with_superscripts(
-    words: &[&TextWord],
+    page_index: usize,
+    words: &[(usize, &TextWord)],
     line_h: f32,
     line_y0: f32,
     page_has_sup_cites: bool,
-) -> String {
+) -> (String, Vec<usize>, Vec<WordByteRun>) {
     let line_y1 = line_y0 + line_h;
     let line_cy = line_y0 + line_h * 0.5;
     let mut out = String::new();
+    let mut word_indices: Vec<usize> = Vec::with_capacity(words.len());
+    let mut word_runs: Vec<WordByteRun> = Vec::with_capacity(words.len());
     let mut prev_emitted_raw: Option<&str> = None;
     let mut i = 0usize;
 
     while i < words.len() {
-        let w = words[i];
+        let (orig_idx, w) = words[i];
         let trimmed = w.text.trim();
         if trimmed.is_empty() {
             i += 1;
@@ -1833,7 +1918,7 @@ fn format_line_words_with_superscripts(
             let mut end_idx = i + 1;
             let mut last_x1 = w.x + w.w;
             while end_idx < words.len() {
-                let nw = words[end_idx];
+                let (_, nw) = words[end_idx];
                 let ntrim = nw.text.trim();
                 let nw_cy = nw.y + nw.h * 0.5;
                 let nw_y1 = nw.y + nw.h;
@@ -1857,9 +1942,25 @@ fn format_line_words_with_superscripts(
                 if !out.is_empty() {
                     out.push(' ');
                 }
+                let bracket_start = out.len();
                 out.push('[');
-                out.push_str(&combined);
-                out.push(']');
+                let count = end_idx - i;
+                for (k, &(w_idx, nw)) in words[i..end_idx].iter().enumerate() {
+                    let ntrim = nw.text.trim();
+                    let run_start = if k == 0 { bracket_start } else { out.len() };
+                    out.push_str(ntrim);
+                    if k + 1 == count {
+                        out.push(']');
+                    }
+                    let run_end = out.len();
+                    word_indices.push(w_idx);
+                    word_runs.push(WordByteRun {
+                        byte_start: run_start as u32,
+                        byte_end: run_end as u32,
+                        page_index: page_index as u32,
+                        word_index: w_idx as u32,
+                    });
+                }
                 prev_emitted_raw = None;
                 i = end_idx;
                 continue;
@@ -1875,10 +1976,19 @@ fn format_line_words_with_superscripts(
             if !out.is_empty() {
                 out.push(' ');
             }
+            let run_start = out.len();
             out.push_str(stem);
             out.push_str(" [");
             out.push_str(cite);
             out.push(']');
+            let run_end = out.len();
+            word_indices.push(orig_idx);
+            word_runs.push(WordByteRun {
+                byte_start: run_start as u32,
+                byte_end: run_end as u32,
+                page_index: page_index as u32,
+                word_index: orig_idx as u32,
+            });
             prev_emitted_raw = None;
             i += 1;
             continue;
@@ -1887,15 +1997,24 @@ fn format_line_words_with_superscripts(
         if !out.is_empty() {
             out.push(' ');
         }
+        let run_start = out.len();
         out.push_str(trimmed);
+        let run_end = out.len();
+        word_indices.push(orig_idx);
+        word_runs.push(WordByteRun {
+            byte_start: run_start as u32,
+            byte_end: run_end as u32,
+            page_index: page_index as u32,
+            word_index: orig_idx as u32,
+        });
         prev_emitted_raw = Some(trimmed);
         i += 1;
     }
 
-    out
+    (out, word_indices, word_runs)
 }
 
-fn segment_row_into_cells(words: &[&TextWord], row_h: f32) -> Vec<TableCellSpan> {
+fn segment_row_into_cells(words: &[(usize, &TextWord)], row_h: f32) -> Vec<TableCellSpan> {
     if words.is_empty() {
         return Vec::new();
     }
@@ -1903,7 +2022,7 @@ fn segment_row_into_cells(words: &[&TextWord], row_h: f32) -> Vec<TableCellSpan>
     let col_gap_threshold = (row_h * 1.55).max(0.024);
     let mut cells: Vec<TableCellSpan> = Vec::new();
 
-    for w in words {
+    for &(_, w) in words {
         let tok = w.text.trim();
         if tok.is_empty() {
             continue;
@@ -1930,7 +2049,7 @@ fn segment_row_into_cells(words: &[&TextWord], row_h: f32) -> Vec<TableCellSpan>
 // Step B & C: Gutter-aware LineSegment splitting + Recursive XY-Cut++ with cross-layout pre-masking
 // ------------------------------------------------------------------------------------------------
 
-fn build_line_segments<'a>(words: &[&'a TextWord]) -> (Vec<LineSegment<'a>>, f32) {
+fn build_line_segments<'a>(words: &[(usize, &'a TextWord)]) -> (Vec<LineSegment<'a>>, f32) {
     if words.is_empty() {
         return (Vec::new(), 0.014);
     }
@@ -1940,25 +2059,25 @@ fn build_line_segments<'a>(words: &[&'a TextWord]) -> (Vec<LineSegment<'a>>, f32
 
     for row in rows {
         let gutter_thresh = (row.h * 1.25).clamp(0.015, 0.042);
-        let mut cur_words: Vec<&'a TextWord> = Vec::new();
+        let mut cur_words: Vec<(usize, &'a TextWord)> = Vec::new();
         let mut cur_x1 = 0.0f32;
 
-        let flush_seg = |seg_words: Vec<&'a TextWord>, out: &mut Vec<LineSegment<'a>>| {
+        let flush_seg = |seg_words: Vec<(usize, &'a TextWord)>, out: &mut Vec<LineSegment<'a>>| {
             if seg_words.is_empty() {
                 return;
             }
             let h = robust_row_height(&seg_words).unwrap_or(est_body_h);
             let x0 = seg_words
                 .iter()
-                .map(|w| w.x)
+                .map(|(_, w)| w.x)
                 .fold(f32::INFINITY, f32::min);
             let x1 = seg_words
                 .iter()
-                .map(|w| w.x + w.w)
+                .map(|(_, w)| w.x + w.w)
                 .fold(f32::NEG_INFINITY, f32::max);
             let mut y0 = f32::INFINITY;
             let mut y1 = f32::NEG_INFINITY;
-            for w in &seg_words {
+            for &(_, w) in &seg_words {
                 if w.h >= h * 0.72 && w.h <= h * 1.30 {
                     y0 = y0.min(w.y);
                     y1 = y1.max(w.y + w.h.max(0.006));
@@ -1967,11 +2086,11 @@ fn build_line_segments<'a>(words: &[&'a TextWord]) -> (Vec<LineSegment<'a>>, f32
             if !y0.is_finite() || !y1.is_finite() {
                 y0 = seg_words
                     .iter()
-                    .map(|w| w.y)
+                    .map(|(_, w)| w.y)
                     .fold(f32::INFINITY, f32::min);
                 y1 = seg_words
                     .iter()
-                    .map(|w| w.y + w.h.max(0.006))
+                    .map(|(_, w)| w.y + w.h.max(0.006))
                     .fold(f32::NEG_INFINITY, f32::max);
             }
             let cy = (y0 + y1) * 0.5;
@@ -1986,7 +2105,7 @@ fn build_line_segments<'a>(words: &[&'a TextWord]) -> (Vec<LineSegment<'a>>, f32
             });
         };
 
-        for w in row.words {
+        for (orig_idx, w) in row.words {
             if w.text.trim().is_empty() {
                 continue;
             }
@@ -1998,7 +2117,7 @@ fn build_line_segments<'a>(words: &[&'a TextWord]) -> (Vec<LineSegment<'a>>, f32
             } else {
                 cur_x1.max(w.x + w.w)
             };
-            cur_words.push(w);
+            cur_words.push((orig_idx, w));
         }
         flush_seg(cur_words, &mut segments);
     }
@@ -2189,7 +2308,7 @@ fn is_true_spanning_segment(seg: &LineSegment<'_>, cut_x: f32) -> bool {
 fn segments_have_sidebar_metadata_cues(segs: &[&LineSegment<'_>]) -> bool {
     let mut joined = String::new();
     for s in segs {
-        for w in &s.words {
+        for &(_, w) in &s.words {
             if !joined.is_empty() {
                 joined.push(' ');
             }
@@ -2223,7 +2342,7 @@ fn segments_have_sidebar_metadata_cues(segs: &[&LineSegment<'_>]) -> bool {
 fn is_rtl_segments(segs: &[&LineSegment<'_>]) -> bool {
     let mut sample = String::new();
     for s in segs.iter().take(6) {
-        for w in &s.words {
+        for &(_, w) in &s.words {
             if !sample.is_empty() {
                 sample.push(' ');
             }
@@ -2255,12 +2374,12 @@ fn is_asymmetric_left_sidebar(
     let left_chars: usize = left
         .iter()
         .flat_map(|s| s.words.iter())
-        .map(|w| w.text.chars().count())
+        .map(|(_, w)| w.text.chars().count())
         .sum();
     let right_chars: usize = right
         .iter()
         .flat_map(|s| s.words.iter())
-        .map(|w| w.text.chars().count())
+        .map(|(_, w)| w.text.chars().count())
         .sum();
     let mut l_hs: Vec<f32> = left.iter().map(|s| s.h).collect();
     let mut r_hs: Vec<f32> = right.iter().map(|s| s.h).collect();
@@ -2656,6 +2775,25 @@ fn xy_cut_segments<'s, 'w>(
     vec![segs.to_vec()]
 }
 
+fn detect_two_column_from_segments(seg_refs: &[&LineSegment<'_>], body_h: f32) -> bool {
+    if seg_refs.len() < 4 {
+        return false;
+    }
+    if let Some(cut) = find_zero_crossing_vertical_cut(seg_refs, body_h) {
+        let lw = cut.left_x1 - cut.left_x0;
+        let rw = cut.right_x1 - cut.right_x0;
+        let min_w = lw.min(rw);
+        let max_w = lw.max(rw).max(0.001);
+        if (0.38..=0.62).contains(&cut.cut_x) && min_w >= 0.20 && (min_w / max_w) >= 0.55 {
+            return true;
+        }
+    }
+    if let Some(plan) = find_premasked_vertical_split(seg_refs, body_h) {
+        return plan.is_symmetric_two_col;
+    }
+    false
+}
+
 /// Detect whether a page's extracted words follow a balanced 2-column academic layout
 /// (distinct from single-column prose, narrow metadata sidebars, and 3+ column tables).
 pub fn detect_two_column_layout(words: &[TextWord]) -> bool {
@@ -2668,24 +2806,12 @@ pub fn detect_two_column_layout(words: &[TextWord]) -> bool {
         return false;
     }
     let seg_refs: Vec<&LineSegment<'_>> = segments.iter().collect();
-
-    if let Some(cut) = find_zero_crossing_vertical_cut(&seg_refs, body_h) {
-        let lw = cut.left_x1 - cut.left_x0;
-        let rw = cut.right_x1 - cut.right_x0;
-        let min_w = lw.min(rw);
-        let max_w = lw.max(rw).max(0.001);
-        if (0.38..=0.62).contains(&cut.cut_x) && min_w >= 0.20 && (min_w / max_w) >= 0.55 {
-            return true;
-        }
-    }
-    if let Some(plan) = find_premasked_vertical_split(&seg_refs, body_h) {
-        return plan.is_symmetric_two_col;
-    }
-    false
+    detect_two_column_from_segments(&seg_refs, body_h)
 }
 
 fn words_subset_to_flow_lines(
-    words: &[&TextWord],
+    page_index: usize,
+    words: &[(usize, &TextWord)],
     first_force_break: bool,
     page_has_sup_cites: bool,
 ) -> Vec<FlowLine> {
@@ -2696,66 +2822,193 @@ fn words_subset_to_flow_lines(
     let mut lines = Vec::with_capacity(rows.len());
 
     for (idx, row) in rows.into_iter().enumerate() {
-        let x_start = row.words.first().map_or(0.0, |w| w.x);
+        let x_start = row.words.first().map_or(0.0, |(_, w)| w.x);
         let x_end = row
             .words
             .iter()
-            .map(|w| w.x + w.w)
+            .map(|(_, w)| w.x + w.w)
             .fold(0.0f32, f32::max);
         let cells = segment_row_into_cells(&row.words, row.h);
-        let text = format_line_words_with_superscripts(
+        let (text, word_indices, word_runs) = format_line_words_with_superscripts(
+            page_index,
             &row.words,
             row.h,
             row.y,
             page_has_sup_cites,
         );
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if text.is_empty() {
             continue;
         }
         lines.push(FlowLine {
-            text: trimmed.to_owned(),
+            text,
             y: row.y,
             h: row.h,
             x_start,
             x_end,
             force_break: idx == 0 && first_force_break,
             cells,
+            word_indices,
+            word_runs,
         });
     }
     lines
 }
 
-fn build_ordered_flow_lines(words: &[TextWord]) -> (Vec<FlowLine>, bool) {
+fn line_ends_sentence(text: &str) -> bool {
+    let mut s = text.trim_end();
+    // Strip trailing bracketed numeric citations like `[12]` or `[1–3]` before checking punctuation.
+    while let Some(without_close) = s.strip_suffix(']') {
+        if let Some(open) = without_close.rfind('[') {
+            let inner = &without_close[open + 1..];
+            if !inner.is_empty()
+                && inner.len() <= 24
+                && parse_citation_bracket_contents(inner).is_some()
+            {
+                s = without_close[..open].trim_end();
+                continue;
+            }
+        }
+        break;
+    }
+    let s = s.trim_end_matches(['"', '\'', '”', '’', ')']);
+    s.ends_with(['.', '?', '!', ':', '…', '。', '！', '？'])
+}
+
+/// True when transitioning from `prev_line` (end of one XY-Cut leaf) to `cur_line` (start of the
+/// next leaf) is a mid-sentence multi-column continuation rather than a structural header, footer,
+/// or narrow sidebar boundary, so `zn_speech` can stitch the sentence seamlessly across columns.
+fn is_column_continuation_for_speech(
+    prev_line: &FlowLine,
+    prev_leaf_x: (f32, f32),
+    cur_line: &FlowLine,
+    cur_leaf_x: (f32, f32),
+    body_h: f32,
+    page_index: usize,
+) -> bool {
+    if line_ends_sentence(&prev_line.text) {
+        return false;
+    }
+    // Jumping from bottom of one column to top of the next column moves upward.
+    if cur_line.y >= prev_line.y - body_h * 0.5 {
+        return false;
+    }
+    let (px0, px1) = prev_leaf_x;
+    let (cx0, cx1) = cur_leaf_x;
+    let disjoint = px1 <= cx0 + 0.02 || cx1 <= px0 + 0.02;
+    if !disjoint {
+        return false;
+    }
+    let pw = (px1 - px0).max(0.0);
+    let cw = (cx1 - cx0).max(0.0);
+    let min_w = pw.min(cw);
+    let max_w = pw.max(cw).max(0.001);
+    if min_w < 0.20 || (min_w / max_w) < 0.55 {
+        return false;
+    }
+    let h_ratio = cur_line.h.max(0.004) / prev_line.h.max(0.004);
+    if !(0.78..=1.28).contains(&h_ratio) {
+        return false;
+    }
+    if detect_heading_level(&prev_line.text, prev_line.h, body_h, page_index, false).is_some()
+        || detect_heading_level(&cur_line.text, cur_line.h, body_h, page_index, false).is_some()
+        || parse_figure_callout(&cur_line.text).is_some()
+    {
+        return false;
+    }
+    true
+}
+
+fn analyze_page_layout(page_index: usize, words: &[TextWord]) -> AnalyzedPageLayout {
     if words.is_empty() {
-        return (Vec::new(), false);
+        return AnalyzedPageLayout {
+            flow_lines: Vec::new(),
+            speech_lines: Vec::new(),
+            has_two_col: false,
+            multi_region: false,
+        };
     }
     let filtered = filter_rotated_vertical_runs(words);
     if filtered.is_empty() {
-        return (Vec::new(), false);
+        return AnalyzedPageLayout {
+            flow_lines: Vec::new(),
+            speech_lines: Vec::new(),
+            has_two_col: false,
+            multi_region: false,
+        };
     }
     let (segments, body_h) = build_line_segments(&filtered);
     if segments.is_empty() {
-        return (Vec::new(), false);
+        return AnalyzedPageLayout {
+            flow_lines: Vec::new(),
+            speech_lines: Vec::new(),
+            has_two_col: false,
+            multi_region: false,
+        };
     }
 
     let page_has_sup_cites = page_has_superscript_citation_evidence(&filtered, body_h);
     let seg_refs: Vec<&LineSegment<'_>> = segments.iter().collect();
+    let has_two_col = detect_two_column_from_segments(&seg_refs, body_h);
     let leaves = xy_cut_segments(&seg_refs, body_h, 0);
     let multi_region = leaves.len() > 1;
 
-    let mut out_lines: Vec<FlowLine> = Vec::new();
+    let mut flow_lines: Vec<FlowLine> = Vec::new();
+    let mut speech_lines: Vec<zn_speech::LayoutLine> = Vec::new();
+    let mut prev_leaf_x: Option<(f32, f32)> = None;
+
     for leaf in leaves {
-        let leaf_words: Vec<&TextWord> = leaf
+        let leaf_x = x_bounds(&leaf);
+        let leaf_words: Vec<(usize, &TextWord)> = leaf
             .iter()
             .flat_map(|s| s.words.iter().copied())
             .collect();
-        let mut leaf_lines =
-            words_subset_to_flow_lines(&leaf_words, !out_lines.is_empty(), page_has_sup_cites);
-        out_lines.append(&mut leaf_lines);
+        let leaf_lines = words_subset_to_flow_lines(
+            page_index,
+            &leaf_words,
+            !flow_lines.is_empty(),
+            page_has_sup_cites,
+        );
+        if leaf_lines.is_empty() {
+            continue;
+        }
+
+        let first_speech_force_break = if let (Some(prev_line), Some(prev_x)) =
+            (flow_lines.last(), prev_leaf_x)
+        {
+            !is_column_continuation_for_speech(
+                prev_line,
+                prev_x,
+                &leaf_lines[0],
+                leaf_x,
+                body_h,
+                page_index,
+            )
+        } else {
+            false
+        };
+
+        for (li, line) in leaf_lines.iter().enumerate() {
+            speech_lines.push(zn_speech::LayoutLine {
+                word_indices: line.word_indices.clone(),
+                x0: line.x_start,
+                y0: line.y,
+                x1: line.x_end,
+                y1: line.y + line.h,
+                text: line.text.clone(),
+                force_break: li == 0 && first_speech_force_break,
+            });
+        }
+
+        flow_lines.extend(leaf_lines);
+        prev_leaf_x = Some(leaf_x);
     }
 
-    (out_lines, multi_region)
+    AnalyzedPageLayout {
+        flow_lines,
+        speech_lines,
+        has_two_col,
+        multi_region,
+    }
 }
 
 fn normalize_furniture_key(text: &str) -> String {
@@ -2766,34 +3019,26 @@ fn normalize_furniture_key(text: &str) -> String {
         .join(" ")
 }
 
-fn collect_repeated_margin_furniture(doc: &PdfDocumentData) -> (HashSet<String>, HashSet<String>) {
-    if doc.page_count() < 2 {
+fn collect_repeated_margin_furniture(
+    pages: &[Option<Arc<AnalyzedPageLayout>>],
+) -> (HashSet<String>, HashSet<String>) {
+    if pages.len() < 2 {
         return (HashSet::new(), HashSet::new());
     }
     let mut top_counts: HashMap<String, usize> = HashMap::new();
     let mut bot_counts: HashMap<String, usize> = HashMap::new();
 
-    for words in &doc.page_words {
-        if words.is_empty() {
-            continue;
-        }
-        let rows = group_words_into_visual_rows(words);
+    for layout in pages.iter().flatten() {
         let mut seen_top = HashSet::new();
         let mut seen_bot = HashSet::new();
-        for row in rows {
-            let text = row
-                .words
-                .iter()
-                .map(|w| w.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let key = normalize_furniture_key(&text);
+        for line in &layout.flow_lines {
+            let key = normalize_furniture_key(&line.text);
             if key.len() < 3 || key.len() > 96 {
                 continue;
             }
-            if row.y < TOP_FURNITURE_MAX_Y && seen_top.insert(key.clone()) {
+            if line.y < TOP_FURNITURE_MAX_Y && seen_top.insert(key.clone()) {
                 *top_counts.entry(key).or_insert(0) += 1;
-            } else if row.y > BOTTOM_FURNITURE_MIN_Y && seen_bot.insert(key.clone()) {
+            } else if line.y > BOTTOM_FURNITURE_MIN_Y && seen_bot.insert(key.clone()) {
                 *bot_counts.entry(key).or_insert(0) += 1;
             }
         }
@@ -3141,8 +3386,9 @@ fn detect_heading_level(
     None
 }
 
-/// Parse `"Figure N. ..."`, `"Fig. N: ..."`, or `"Table N. ..."` captions into `(label, caption)`.
-pub fn parse_figure_callout(text: &str) -> Option<(String, String)> {
+/// Parse `"Figure N. ..."`, `"Fig. N: ..."`, or `"Table N. ..."` captions into
+/// `(label, caption, caption_byte_offset_in_trimmed_text)`.
+fn parse_figure_callout_with_offset(text: &str) -> Option<(String, String, usize)> {
     let trimmed = text.trim();
     let lower = trimmed.to_ascii_lowercase();
 
@@ -3200,20 +3446,26 @@ pub fn parse_figure_callout(text: &str) -> Option<(String, String)> {
         .trim_start()
         .starts_with(|c: char| matches!(c, '.' | ':' | '-' | '–' | '—' | '|'));
 
-    let caption = if has_explicit_delim {
-        remainder
+    let (caption, caption_rel_offset) = if has_explicit_delim {
+        let cap_slice = remainder
             .trim_start()
             .trim_start_matches(|c: char| matches!(c, '.' | ':' | '-' | '–' | '—' | '|'))
-            .trim()
-            .to_owned()
+            .trim();
+        let off = if cap_slice.is_empty() {
+            trimmed.len()
+        } else {
+            cap_slice.as_ptr() as usize - trimmed.as_ptr() as usize
+        };
+        (cap_slice.to_owned(), off)
     } else if remainder.is_empty() {
-        String::new()
+        (String::new(), trimmed.len())
     } else if remainder.starts_with(' ') {
         let cap = remainder.trim();
         // Avoid misclassifying running prose like `"Figure 1 shows that..."`.
         let starts_title_like = cap.chars().next().is_some_and(|c| c.is_uppercase());
         if starts_title_like && trimmed.len() <= 320 {
-            cap.to_owned()
+            let off = cap.as_ptr() as usize - trimmed.as_ptr() as usize;
+            (cap.to_owned(), off)
         } else {
             return None;
         }
@@ -3221,10 +3473,15 @@ pub fn parse_figure_callout(text: &str) -> Option<(String, String)> {
         return None;
     };
 
-    Some((format!("{canonical_kind} {number}"), caption))
+    Some((format!("{canonical_kind} {number}"), caption, caption_rel_offset))
 }
 
-fn parse_explicit_reference_prefix(text: &str) -> Option<(usize, String)> {
+/// Parse `"Figure N. ..."`, `"Fig. N: ..."`, or `"Table N. ..."` captions into `(label, caption)`.
+pub fn parse_figure_callout(text: &str) -> Option<(String, String)> {
+    parse_figure_callout_with_offset(text).map(|(label, caption, _)| (label, caption))
+}
+
+fn parse_explicit_reference_prefix_with_offset(text: &str) -> Option<(usize, String, usize)> {
     let trimmed = text.trim();
     // `[12] Author...`
     if let Some(rest) = trimmed.strip_prefix('[') {
@@ -3238,7 +3495,8 @@ fn parse_explicit_reference_prefix(text: &str) -> Option<(usize, String)> {
                     if idx >= 1 {
                         let body = rest[close + 1..].trim();
                         if !body.is_empty() {
-                            return Some((idx, body.to_owned()));
+                            let off = body.as_ptr() as usize - trimmed.as_ptr() as usize;
+                            return Some((idx, body.to_owned(), off));
                         }
                     }
                 }
@@ -3257,7 +3515,8 @@ fn parse_explicit_reference_prefix(text: &str) -> Option<(usize, String)> {
                     if idx >= 1 {
                         let body = rest[close + 1..].trim();
                         if !body.is_empty() {
-                            return Some((idx, body.to_owned()));
+                            let off = body.as_ptr() as usize - trimmed.as_ptr() as usize;
+                            return Some((idx, body.to_owned(), off));
                         }
                     }
                 }
@@ -3278,11 +3537,16 @@ fn parse_explicit_reference_prefix(text: &str) -> Option<(usize, String)> {
         if let Ok(idx) = trimmed[..digits].parse::<usize>() {
             let body = trimmed[digits + 2..].trim();
             if idx >= 1 && !body.is_empty() {
-                return Some((idx, body.to_owned()));
+                let off = body.as_ptr() as usize - trimmed.as_ptr() as usize;
+                return Some((idx, body.to_owned(), off));
             }
         }
     }
     None
+}
+
+fn parse_explicit_reference_prefix(text: &str) -> Option<(usize, String)> {
+    parse_explicit_reference_prefix_with_offset(text).map(|(idx, body, _)| (idx, body))
 }
 
 /// Extract numeric bracketed inline citations (`[1]`, `[3, 5]`, `[2-4]`) in first-appearance order.
@@ -3362,11 +3626,19 @@ fn parse_citation_number(s: &str) -> Option<usize> {
     }
 }
 
-fn join_hyphenated_line(target: &mut String, next_line: &str) {
+fn join_hyphenated_line_with_runs(
+    target: &mut String,
+    target_runs: &mut Vec<WordByteRun>,
+    next_line: &str,
+    next_runs: &[WordByteRun],
+) {
+    let lead_trim = next_line.len() - next_line.trim_start().len();
     let next_trimmed = next_line.trim();
     if next_trimmed.is_empty() {
         return;
     }
+    let next_trimmed_end = lead_trim + next_trimmed.len();
+
     if !target.is_empty() {
         if target.ends_with('-') && !target.ends_with("--") {
             let next_starts_lower = next_trimmed
@@ -3375,6 +3647,15 @@ fn join_hyphenated_line(target: &mut String, next_line: &str) {
                 .is_some_and(|c| c.is_lowercase());
             if next_starts_lower {
                 target.pop();
+                let new_len = target.len() as u32;
+                while let Some(last) = target_runs.last_mut() {
+                    if last.byte_start >= new_len {
+                        target_runs.pop();
+                    } else {
+                        last.byte_end = last.byte_end.min(new_len);
+                        break;
+                    }
+                }
             } else {
                 target.push(' ');
             }
@@ -3382,7 +3663,63 @@ fn join_hyphenated_line(target: &mut String, next_line: &str) {
             target.push(' ');
         }
     }
+
+    let base_offset = target.len();
     target.push_str(next_trimmed);
+    let max_len = target.len() as u32;
+
+    for run in next_runs {
+        let rs = (run.byte_start as usize).max(lead_trim).min(next_trimmed_end);
+        let re = (run.byte_end as usize).max(lead_trim).min(next_trimmed_end);
+        if rs >= re {
+            continue;
+        }
+        let s = (base_offset + (rs - lead_trim)) as u32;
+        let e = ((base_offset + (re - lead_trim)) as u32).min(max_len);
+        if s < e {
+            target_runs.push(WordByteRun {
+                byte_start: s,
+                byte_end: e,
+                page_index: run.page_index,
+                word_index: run.word_index,
+            });
+        }
+    }
+}
+
+fn shift_and_clip_runs(
+    runs: &[WordByteRun],
+    sub_start: usize,
+    sub_end: usize,
+    target_text: &str,
+) -> Vec<WordByteRun> {
+    let mut out = Vec::with_capacity(runs.len());
+    for r in runs {
+        let rs = (r.byte_start as usize).max(sub_start).min(sub_end);
+        let re = (r.byte_end as usize).max(sub_start).min(sub_end);
+        if rs >= re {
+            continue;
+        }
+        let s = snap_to_char_boundary(target_text, rs - sub_start);
+        let e = snap_to_char_boundary(target_text, re - sub_start);
+        if s < e {
+            out.push(WordByteRun {
+                byte_start: s as u32,
+                byte_end: e as u32,
+                page_index: r.page_index,
+                word_index: r.word_index,
+            });
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct ProvenancedBlock {
+    block: ReflowBlock,
+    runs: Vec<WordByteRun>,
+    y_top: f32,
+    y_bottom: f32,
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3528,114 +3865,177 @@ fn try_consume_table_rows(
     Some((idx, headers, rows))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_classified_block(
     page_index: usize,
     text: String,
+    runs: Vec<WordByteRun>,
+    y_top: f32,
+    y_bottom: f32,
     heading_level: Option<u8>,
     in_references: &mut bool,
     next_ref_index: &mut usize,
-    out: &mut Vec<ReflowBlock>,
+    out: &mut Vec<ProvenancedBlock>,
 ) {
+    let lead_trim = text.len() - text.trim_start().len();
     let clean = text.trim();
     if clean.is_empty() {
         return;
     }
+    let clean_end = lead_trim + clean.len();
 
     if let Some(level) = heading_level {
+        let shifted = shift_and_clip_runs(&runs, lead_trim, clean_end, clean);
         if is_references_heading(clean) {
             *in_references = true;
-            out.push(ReflowBlock::Heading {
-                page_index,
-                level: 1,
-                text: clean.to_owned(),
+            out.push(ProvenancedBlock {
+                block: ReflowBlock::Heading {
+                    page_index,
+                    level: 1,
+                    text: clean.to_owned(),
+                },
+                runs: shifted,
+                y_top,
+                y_bottom,
             });
             return;
         }
         if *in_references && is_post_references_heading(clean) {
             *in_references = false;
         }
-        out.push(ReflowBlock::Heading {
-            page_index,
-            level,
-            text: clean.to_owned(),
+        out.push(ProvenancedBlock {
+            block: ReflowBlock::Heading {
+                page_index,
+                level,
+                text: clean.to_owned(),
+            },
+            runs: shifted,
+            y_top,
+            y_bottom,
         });
         return;
     }
 
     if is_references_heading(clean) {
         *in_references = true;
-        out.push(ReflowBlock::Heading {
-            page_index,
-            level: 1,
-            text: clean.to_owned(),
+        let shifted = shift_and_clip_runs(&runs, lead_trim, clean_end, clean);
+        out.push(ProvenancedBlock {
+            block: ReflowBlock::Heading {
+                page_index,
+                level: 1,
+                text: clean.to_owned(),
+            },
+            runs: shifted,
+            y_top,
+            y_bottom,
         });
         return;
     }
 
-    if let Some((label, caption)) = parse_figure_callout(clean) {
+    if let Some((label, caption, cap_rel_offset)) = parse_figure_callout_with_offset(clean) {
         // If a standalone Table block immediately preceded this `Table N` caption on the same page,
         // attach the caption directly to that Table block rather than emitting a duplicate callout.
         if label.to_ascii_lowercase().starts_with("table") {
-            if let Some(ReflowBlock::Table {
-                page_index: tbl_page,
-                label: tbl_label,
-                caption: tbl_caption,
-                ..
-            }) = out.last_mut()
-            {
-                if *tbl_page == page_index && tbl_label.is_none() {
-                    *tbl_label = Some(label);
-                    if !caption.is_empty() {
-                        *tbl_caption = Some(caption);
+            if let Some(prev) = out.last_mut() {
+                if let ReflowBlock::Table {
+                    page_index: tbl_page,
+                    label: tbl_label,
+                    caption: tbl_caption,
+                    ..
+                } = &mut prev.block
+                {
+                    if *tbl_page == page_index && tbl_label.is_none() {
+                        *tbl_label = Some(label);
+                        if !caption.is_empty() {
+                            *tbl_caption = Some(caption);
+                        }
+                        prev.y_top = prev.y_top.min(y_top);
+                        prev.y_bottom = prev.y_bottom.max(y_bottom);
+                        return;
                     }
-                    return;
                 }
             }
         }
-        out.push(ReflowBlock::FigureCallout {
-            page_index,
-            label,
-            caption,
+        let cap_runs = if caption.is_empty() {
+            Vec::new()
+        } else {
+            let sub_start = lead_trim + cap_rel_offset;
+            let sub_end = (sub_start + caption.len()).min(clean_end);
+            shift_and_clip_runs(&runs, sub_start, sub_end, &caption)
+        };
+        out.push(ProvenancedBlock {
+            block: ReflowBlock::FigureCallout {
+                page_index,
+                label,
+                caption,
+            },
+            runs: cap_runs,
+            y_top,
+            y_bottom,
         });
         return;
     }
 
     if *in_references {
-        if let Some((idx, body)) = parse_explicit_reference_prefix(clean) {
+        if let Some((idx, body, body_rel_offset)) =
+            parse_explicit_reference_prefix_with_offset(clean)
+        {
             *next_ref_index = idx + 1;
-            out.push(ReflowBlock::ReferenceListItem {
-                page_index,
-                index: idx,
-                text: body,
+            let sub_start = lead_trim + body_rel_offset;
+            let sub_end = (sub_start + body.len()).min(clean_end);
+            let shifted = shift_and_clip_runs(&runs, sub_start, sub_end, &body);
+            out.push(ProvenancedBlock {
+                block: ReflowBlock::ReferenceListItem {
+                    page_index,
+                    index: idx,
+                    text: body,
+                },
+                runs: shifted,
+                y_top,
+                y_bottom,
             });
         } else {
             let idx = *next_ref_index;
             *next_ref_index += 1;
-            out.push(ReflowBlock::ReferenceListItem {
-                page_index,
-                index: idx,
-                text: clean.to_owned(),
+            let shifted = shift_and_clip_runs(&runs, lead_trim, clean_end, clean);
+            out.push(ProvenancedBlock {
+                block: ReflowBlock::ReferenceListItem {
+                    page_index,
+                    index: idx,
+                    text: clean.to_owned(),
+                },
+                runs: shifted,
+                y_top,
+                y_bottom,
             });
         }
         return;
     }
 
     let inline_citations = extract_inline_citations(clean);
-    out.push(ReflowBlock::Paragraph {
-        page_index,
-        text: clean.to_owned(),
-        inline_citations,
+    let shifted = shift_and_clip_runs(&runs, lead_trim, clean_end, clean);
+    out.push(ProvenancedBlock {
+        block: ReflowBlock::Paragraph {
+            page_index,
+            text: clean.to_owned(),
+            inline_citations,
+        },
+        runs: shifted,
+        y_top,
+        y_bottom,
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_blocks_for_page_internal(
     doc: &PdfDocumentData,
     page_index: usize,
+    cached_layout: Option<&AnalyzedPageLayout>,
     in_references: &mut bool,
     next_ref_index: &mut usize,
     repeated_top: &HashSet<String>,
     repeated_bottom: &HashSet<String>,
-    out: &mut Vec<ReflowBlock>,
+    out: &mut Vec<ProvenancedBlock>,
 ) {
     let words = doc
         .page_words
@@ -3661,6 +4061,9 @@ fn build_blocks_for_page_internal(
                         push_classified_block(
                             page_index,
                             l.to_owned(),
+                            Vec::new(),
+                            0.0,
+                            1.0,
                             None,
                             in_references,
                             next_ref_index,
@@ -3684,6 +4087,9 @@ fn build_blocks_for_page_internal(
                 push_classified_block(
                     page_index,
                     normalized,
+                    Vec::new(),
+                    0.0,
+                    1.0,
                     heading,
                     in_references,
                     next_ref_index,
@@ -3694,7 +4100,15 @@ fn build_blocks_for_page_internal(
         return;
     }
 
-    let (flow_lines, _) = build_ordered_flow_lines(words);
+    let owned_layout;
+    let layout = match cached_layout {
+        Some(l) => l,
+        None => {
+            owned_layout = analyze_page_layout(page_index, words);
+            &owned_layout
+        }
+    };
+    let flow_lines = &layout.flow_lines;
     if flow_lines.is_empty() {
         return;
     }
@@ -3727,6 +4141,9 @@ fn build_blocks_for_page_internal(
         .max(0.008);
 
     let mut cur_text = String::new();
+    let mut cur_runs: Vec<WordByteRun> = Vec::new();
+    let mut cur_y_top = 0.0f32;
+    let mut cur_y_bottom = 0.0f32;
     let mut cur_heading_level: Option<u8> = None;
     let mut prev_bottom = 0.0f32;
     let mut prev_x_start = 0.0f32;
@@ -3745,7 +4162,7 @@ fn build_blocks_for_page_internal(
             if let Some((label, caption)) = parse_figure_callout(&line.text) {
                 if label.to_ascii_lowercase().starts_with("table") {
                     if let Some((next_idx, headers, rows)) = try_consume_table_rows(
-                        &flow_lines,
+                        flow_lines,
                         i + 1,
                         body_h,
                         page_index,
@@ -3755,26 +4172,41 @@ fn build_blocks_for_page_internal(
                     ) {
                         if !cur_text.trim().is_empty() {
                             let text = std::mem::take(&mut cur_text);
+                            let runs = std::mem::take(&mut cur_runs);
                             let h_lvl = cur_heading_level.take();
                             push_classified_block(
                                 page_index,
                                 text,
+                                runs,
+                                cur_y_top,
+                                cur_y_bottom,
                                 h_lvl,
                                 in_references,
                                 next_ref_index,
                                 out,
                             );
                         }
-                        out.push(ReflowBlock::Table {
-                            page_index,
-                            label: Some(label),
-                            caption: if caption.is_empty() {
-                                None
-                            } else {
-                                Some(caption)
+                        let mut tbl_y_top = line.y;
+                        let mut tbl_y_bottom = line.y + line.h;
+                        for l in &flow_lines[i + 1..next_idx] {
+                            tbl_y_top = tbl_y_top.min(l.y);
+                            tbl_y_bottom = tbl_y_bottom.max(l.y + l.h);
+                        }
+                        out.push(ProvenancedBlock {
+                            block: ReflowBlock::Table {
+                                page_index,
+                                label: Some(label),
+                                caption: if caption.is_empty() {
+                                    None
+                                } else {
+                                    Some(caption)
+                                },
+                                headers,
+                                rows,
                             },
-                            headers,
-                            rows,
+                            runs: Vec::new(),
+                            y_top: tbl_y_top,
+                            y_bottom: tbl_y_bottom,
                         });
                         if let Some(last_tbl) = flow_lines.get(next_idx.saturating_sub(1)) {
                             prev_bottom = last_tbl.y + last_tbl.h;
@@ -3790,7 +4222,7 @@ fn build_blocks_for_page_internal(
             // Case 2: Standalone aligned multi-column table block (>= 3 rows, e.g. caption below).
             if line_looks_tabular_candidate(line, body_h, page_index) {
                 if let Some((next_idx, headers, rows)) = try_consume_table_rows(
-                    &flow_lines,
+                    flow_lines,
                     i,
                     body_h,
                     page_index,
@@ -3800,22 +4232,37 @@ fn build_blocks_for_page_internal(
                 ) {
                     if !cur_text.trim().is_empty() {
                         let text = std::mem::take(&mut cur_text);
+                        let runs = std::mem::take(&mut cur_runs);
                         let h_lvl = cur_heading_level.take();
                         push_classified_block(
                             page_index,
                             text,
+                            runs,
+                            cur_y_top,
+                            cur_y_bottom,
                             h_lvl,
                             in_references,
                             next_ref_index,
                             out,
                         );
                     }
-                    out.push(ReflowBlock::Table {
-                        page_index,
-                        label: None,
-                        caption: None,
-                        headers,
-                        rows,
+                    let mut tbl_y_top = line.y;
+                    let mut tbl_y_bottom = line.y + line.h;
+                    for l in &flow_lines[i..next_idx] {
+                        tbl_y_top = tbl_y_top.min(l.y);
+                        tbl_y_bottom = tbl_y_bottom.max(l.y + l.h);
+                    }
+                    out.push(ProvenancedBlock {
+                        block: ReflowBlock::Table {
+                            page_index,
+                            label: None,
+                            caption: None,
+                            headers,
+                            rows,
+                        },
+                        runs: Vec::new(),
+                        y_top: tbl_y_top,
+                        y_bottom: tbl_y_bottom,
                     });
                     if let Some(last_tbl) = flow_lines.get(next_idx.saturating_sub(1)) {
                         prev_bottom = last_tbl.y + last_tbl.h;
@@ -3855,10 +4302,14 @@ fn build_blocks_for_page_internal(
 
         if should_flush {
             let text = std::mem::take(&mut cur_text);
+            let runs = std::mem::take(&mut cur_runs);
             let h_lvl = cur_heading_level.take();
             push_classified_block(
                 page_index,
                 text,
+                runs,
+                cur_y_top,
+                cur_y_bottom,
                 h_lvl,
                 in_references,
                 next_ref_index,
@@ -3868,8 +4319,13 @@ fn build_blocks_for_page_internal(
 
         if cur_text.is_empty() {
             cur_heading_level = line_heading;
+            cur_y_top = line.y;
+            cur_y_bottom = line.y + line.h;
+        } else {
+            cur_y_top = cur_y_top.min(line.y);
+            cur_y_bottom = cur_y_bottom.max(line.y + line.h);
         }
-        join_hyphenated_line(&mut cur_text, &line.text);
+        join_hyphenated_line_with_runs(&mut cur_text, &mut cur_runs, &line.text, &line.word_runs);
         prev_bottom = line.y + line.h;
         prev_x_start = line.x_start;
         prev_x_end = line.x_end;
@@ -3880,6 +4336,9 @@ fn build_blocks_for_page_internal(
         push_classified_block(
             page_index,
             cur_text,
+            cur_runs,
+            cur_y_top,
+            cur_y_bottom,
             cur_heading_level,
             in_references,
             next_ref_index,
@@ -3912,18 +4371,19 @@ fn paragraph_continues_across_page(prev_text: &str, next_text: &str) -> bool {
     !matches!(last_ch, '.' | '?' | '!' | ':' | '”' | '"')
 }
 
-/// Merge split paragraphs across page breaks into continuous prose (rejoining hyphenated words).
-fn stitch_cross_page_paragraphs(blocks: Vec<ReflowBlock>) -> Vec<ReflowBlock> {
-    let mut stitched: Vec<ReflowBlock> = Vec::with_capacity(blocks.len());
-    for block in blocks {
+/// Merge split paragraphs across page breaks into continuous prose (rejoining hyphenated words
+/// and preserving exact `WordByteRun` provenance across the stitched boundary).
+fn stitch_cross_page_paragraphs(blocks: Vec<ProvenancedBlock>) -> Vec<ProvenancedBlock> {
+    let mut stitched: Vec<ProvenancedBlock> = Vec::with_capacity(blocks.len());
+    for pb in blocks {
         if let ReflowBlock::Paragraph {
             page_index: next_page,
             text: next_text,
             inline_citations: next_cites,
-        } = block
+        } = pb.block
         {
             let should_merge = matches!(
-                stitched.last(),
+                stitched.last().map(|p| &p.block),
                 Some(ReflowBlock::Paragraph {
                     page_index: prev_page,
                     text: prev_text,
@@ -3931,42 +4391,76 @@ fn stitch_cross_page_paragraphs(blocks: Vec<ReflowBlock>) -> Vec<ReflowBlock> {
                 }) if next_page > *prev_page && paragraph_continues_across_page(prev_text, &next_text)
             );
             if should_merge {
-                if let Some(ReflowBlock::Paragraph {
-                    text: prev_text,
-                    inline_citations: prev_cites,
-                    ..
-                }) = stitched.last_mut()
-                {
-                    join_hyphenated_line(prev_text, &next_text);
-                    *prev_cites = extract_inline_citations(prev_text);
-                    continue;
+                if let Some(prev_pb) = stitched.last_mut() {
+                    if let ReflowBlock::Paragraph {
+                        text: prev_text,
+                        inline_citations: prev_cites,
+                        ..
+                    } = &mut prev_pb.block
+                    {
+                        join_hyphenated_line_with_runs(
+                            prev_text,
+                            &mut prev_pb.runs,
+                            &next_text,
+                            &pb.runs,
+                        );
+                        *prev_cites = extract_inline_citations(prev_text);
+                        continue;
+                    }
                 }
             }
-            stitched.push(ReflowBlock::Paragraph {
-                page_index: next_page,
-                text: next_text,
-                inline_citations: next_cites,
+            stitched.push(ProvenancedBlock {
+                block: ReflowBlock::Paragraph {
+                    page_index: next_page,
+                    text: next_text,
+                    inline_citations: next_cites,
+                },
+                runs: pb.runs,
+                y_top: pb.y_top,
+                y_bottom: pb.y_bottom,
             });
         } else {
-            stitched.push(block);
+            stitched.push(pb);
         }
     }
     stitched
 }
 
-/// Extract structured scholarly reflow blocks across every page of `doc`,
-/// automatically detecting 2-column pages, extracting inline tables, stripping running
-/// headers/footers, and stitching unfinished paragraphs seamlessly across page breaks.
-pub fn build_structured_blocks(doc: &PdfDocumentData) -> Vec<ReflowBlock> {
+fn build_provenanced_blocks_cached(
+    doc: &PdfDocumentData,
+    layout_cache: &SharedPageLayoutCache,
+) -> (Vec<ProvenancedBlock>, bool) {
+    let page_count = doc.page_count();
+    let mut layouts: Vec<Option<Arc<AnalyzedPageLayout>>> = Vec::with_capacity(page_count);
+    let mut has_two_col = false;
+    for page_index in 0..page_count {
+        let words = doc
+            .page_words
+            .get(page_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if words.is_empty() {
+            layouts.push(None);
+        } else {
+            let analyzed = analyze_page_layout_cached(layout_cache, page_index, words);
+            if analyzed.has_two_col() {
+                has_two_col = true;
+            }
+            layouts.push(Some(analyzed));
+        }
+    }
+
+    let (repeated_top, repeated_bottom) = collect_repeated_margin_furniture(&layouts);
     let mut out = Vec::new();
     let mut in_references = false;
     let mut next_ref_index = 1usize;
-    let (repeated_top, repeated_bottom) = collect_repeated_margin_furniture(doc);
 
-    for page_index in 0..doc.page_count() {
+    for page_index in 0..page_count {
+        let layout_ref = layouts.get(page_index).and_then(|o| o.as_deref());
         build_blocks_for_page_internal(
             doc,
             page_index,
+            layout_ref,
             &mut in_references,
             &mut next_ref_index,
             &repeated_top,
@@ -3974,7 +4468,19 @@ pub fn build_structured_blocks(doc: &PdfDocumentData) -> Vec<ReflowBlock> {
             &mut out,
         );
     }
-    stitch_cross_page_paragraphs(out)
+    (stitch_cross_page_paragraphs(out), has_two_col)
+}
+
+/// Extract structured scholarly reflow blocks across every page of `doc`,
+/// automatically detecting 2-column pages, extracting inline tables, stripping running
+/// headers/footers, and stitching unfinished paragraphs seamlessly across page breaks.
+pub fn build_structured_blocks(doc: &PdfDocumentData) -> Vec<ReflowBlock> {
+    let cache = SharedPageLayoutCache::new();
+    build_provenanced_blocks_cached(doc, &cache)
+        .0
+        .into_iter()
+        .map(|pb| pb.block)
+        .collect()
 }
 
 /// Extract structured scholarly reflow blocks for a single page of `doc`.
@@ -3992,13 +4498,14 @@ pub fn build_structured_blocks_for_page(
     build_blocks_for_page_internal(
         doc,
         page_index,
+        None,
         &mut in_references,
         &mut next_ref_index,
         &empty,
         &empty,
         &mut out,
     );
-    out
+    out.into_iter().map(|pb| pb.block).collect()
 }
 
 /// Public alias for [`build_structured_blocks_for_page`].
@@ -4907,6 +5414,7 @@ fn build_inline_text_spans(
         text,
         page_index,
         find_query,
+        &[],
         annotations
             .iter()
             .filter(|ann| ann.page_index == page_index || ann.page_index == page_index + 1),
@@ -4925,6 +5433,7 @@ fn build_inline_text_spans_iter<'a>(
     text: &str,
     page_index: usize,
     find_query: &str,
+    precomputed_ann_spans: &[(Range<usize>, Hsla, bool)],
     page_annotations: impl Iterator<Item = &'a ReaderAnnotation>,
     figure_page_lookup: &HashMap<String, usize>,
     ref_lookup: &[(usize, String)],
@@ -4985,10 +5494,20 @@ fn build_inline_text_spans_iter<'a>(
         }
     }
 
-    // 2. Collect matching user annotations on `page_index` or `page_index + 1` (for cross-page
+    // 2. Collect matching user annotations: start with exact geometric provenance spans (if any),
+    //    then text-match fallback annotations on `page_index` or `page_index + 1` (for cross-page
     //    stitched paragraphs) reusing a single lazily constructed case-folded paragraph buffer.
     let mut case_folded: Option<CaseFoldedText> = None;
-    let mut ann_spans: Vec<(Range<usize>, Hsla, bool)> = Vec::new();
+    let mut ann_spans: Vec<(Range<usize>, Hsla, bool)> = precomputed_ann_spans
+        .iter()
+        .filter(|(r, _, _)| {
+            r.start < r.end
+                && r.end <= text.len()
+                && text.is_char_boundary(r.start)
+                && text.is_char_boundary(r.end)
+        })
+        .cloned()
+        .collect();
     for ann in page_annotations {
         if ann.page_index != page_index && ann.page_index != page_index + 1 {
             continue;
@@ -5237,6 +5756,8 @@ struct SelectionPaint<'a> {
     selection_bg: Hsla,
     read_aloud: Option<(usize, Range<usize>)>,
     read_aloud_bg: Hsla,
+    read_aloud_word: Option<(usize, Range<usize>)>,
+    read_aloud_word_bg: Hsla,
 }
 
 /// Byte offset of the character boundary nearest to a pointer `position` inside a painted block.
@@ -5280,6 +5801,17 @@ fn render_rich_inline_text_from_layout(
     {
         highlights =
             merge_selection_highlight(highlights, ra_range.clone(), select.read_aloud_bg, text);
+    }
+    if let Some((raw_slot, raw_range)) = &select.read_aloud_word
+        && *raw_slot == span_slot
+        && raw_range.start < raw_range.end
+    {
+        highlights = merge_selection_highlight(
+            highlights,
+            raw_range.clone(),
+            select.read_aloud_word_bg,
+            text,
+        );
     }
     if let Some(range) = select
         .selection
@@ -5471,25 +6003,57 @@ fn match_figure_asset_index(
     None
 }
 
+#[cfg(test)]
 enum RenderItem<'a> {
     Block(ReflowBlock),
     InjectedAsset(&'a ReadingFigureAsset),
 }
 
-/// Merge extracted `ReflowBlock`s with any unmatched `ReadingFigureAsset`s so that every
-/// detected figure/table appears inline on its page even if its caption wasn't emitted separately.
+enum ProvenancedRenderItem<'a> {
+    Block(ProvenancedBlock),
+    InjectedAsset(&'a ReadingFigureAsset),
+}
+
+#[cfg(test)]
 fn interleave_unmatched_figures<'a>(
     blocks: Vec<ReflowBlock>,
     figures: &'a [ReadingFigureAsset],
 ) -> Vec<RenderItem<'a>> {
+    let prov: Vec<ProvenancedBlock> = blocks
+        .into_iter()
+        .map(|block| ProvenancedBlock {
+            block,
+            runs: Vec::new(),
+            y_top: 0.0,
+            y_bottom: 1.0,
+        })
+        .collect();
+    interleave_unmatched_figures_provenanced(prov, figures)
+        .into_iter()
+        .map(|item| match item {
+            ProvenancedRenderItem::Block(pb) => RenderItem::Block(pb.block),
+            ProvenancedRenderItem::InjectedAsset(a) => RenderItem::InjectedAsset(a),
+        })
+        .collect()
+}
+
+/// Merge extracted `ProvenancedBlock`s with any unmatched `ReadingFigureAsset`s so that every
+/// detected figure/table appears inline on its page even if its caption wasn't emitted separately.
+fn interleave_unmatched_figures_provenanced<'a>(
+    blocks: Vec<ProvenancedBlock>,
+    figures: &'a [ReadingFigureAsset],
+) -> Vec<ProvenancedRenderItem<'a>> {
     if figures.is_empty() {
-        return blocks.into_iter().map(RenderItem::Block).collect();
+        return blocks
+            .into_iter()
+            .map(ProvenancedRenderItem::Block)
+            .collect();
     }
 
     // Pre-mark assets that already match a `FigureCallout` or `Table` block.
     let mut matched_assets: HashSet<usize> = HashSet::new();
-    for block in &blocks {
-        match block {
+    for pb in &blocks {
+        match &pb.block {
             ReflowBlock::FigureCallout {
                 page_index, label, ..
             } => {
@@ -5535,13 +6099,16 @@ fn interleave_unmatched_figures<'a>(
         }
     }
     if orphans_by_page.is_empty() {
-        return blocks.into_iter().map(RenderItem::Block).collect();
+        return blocks
+            .into_iter()
+            .map(ProvenancedRenderItem::Block)
+            .collect();
     }
 
     // Determine the last non-reference block index on each page to place page-level orphans cleanly.
     let mut last_body_idx_on_page: HashMap<usize, usize> = HashMap::new();
-    for (i, b) in blocks.iter().enumerate() {
-        match b {
+    for (i, pb) in blocks.iter().enumerate() {
+        match &pb.block {
             ReflowBlock::Heading { page_index, text, .. } if !is_references_heading(text) => {
                 last_body_idx_on_page.insert(*page_index, i);
             }
@@ -5554,15 +6121,16 @@ fn interleave_unmatched_figures<'a>(
         }
     }
 
-    let mut items: Vec<RenderItem<'a>> = Vec::with_capacity(blocks.len() + figures.len());
+    let mut items: Vec<ProvenancedRenderItem<'a>> =
+        Vec::with_capacity(blocks.len() + figures.len());
     let mut inserted_pages: HashSet<usize> = HashSet::new();
 
-    for (i, block) in blocks.into_iter().enumerate() {
+    for (i, pb) in blocks.into_iter().enumerate() {
         let is_refs_boundary = matches!(
-            &block,
+            &pb.block,
             ReflowBlock::ReferenceListItem { .. }
         ) || matches!(
-            &block,
+            &pb.block,
             ReflowBlock::Heading { text, .. } if is_references_heading(text)
         );
         if is_refs_boundary {
@@ -5577,28 +6145,22 @@ fn interleave_unmatched_figures<'a>(
                 if let Some(assets) = orphans_by_page.remove(&pg) {
                     inserted_pages.insert(pg);
                     for a in assets {
-                        items.push(RenderItem::InjectedAsset(a));
+                        items.push(ProvenancedRenderItem::InjectedAsset(a));
                     }
                 }
             }
         }
 
-        let block_page = match &block {
-            ReflowBlock::Heading { page_index, .. }
-            | ReflowBlock::Paragraph { page_index, .. }
-            | ReflowBlock::FigureCallout { page_index, .. }
-            | ReflowBlock::Table { page_index, .. }
-            | ReflowBlock::ReferenceListItem { page_index, .. } => *page_index,
-        };
+        let block_page = block_page_index(&pb.block);
 
-        items.push(RenderItem::Block(block));
+        items.push(ProvenancedRenderItem::Block(pb));
 
         if last_body_idx_on_page.get(&block_page) == Some(&i) && !inserted_pages.contains(&block_page)
         {
             if let Some(assets) = orphans_by_page.remove(&block_page) {
                 inserted_pages.insert(block_page);
                 for a in assets {
-                    items.push(RenderItem::InjectedAsset(a));
+                    items.push(ProvenancedRenderItem::InjectedAsset(a));
                 }
             }
         }
@@ -5610,7 +6172,7 @@ fn interleave_unmatched_figures<'a>(
     for pg in leftover_pages {
         if let Some(assets) = orphans_by_page.remove(&pg) {
             for a in assets {
-                items.push(RenderItem::InjectedAsset(a));
+                items.push(ProvenancedRenderItem::InjectedAsset(a));
             }
         }
     }
@@ -5802,6 +6364,13 @@ fn fingerprint_annotations(annotations: &[ReaderAnnotation]) -> (usize, u64) {
         ann.page_index.hash(&mut h);
         ann.color.hash(&mut h);
         ann.text.hash(&mut h);
+        ann.rects.len().hash(&mut h);
+        for r in &ann.rects {
+            r.x.to_bits().hash(&mut h);
+            r.y.to_bits().hash(&mut h);
+            r.w.to_bits().hash(&mut h);
+            r.h.to_bits().hash(&mut h);
+        }
     }
     (annotations.len(), h.finish())
 }
@@ -5906,6 +6475,12 @@ struct SpanSourceRef {
 struct ReadingDocModel {
     items: Vec<CachedReadingItem>,
     span_sources: Vec<SpanSourceRef>,
+    /// Per-span sorted, non-overlapping UTF-8 byte -> PDF `(page_index, word_index)` runs (1:1 with `span_sources`).
+    span_provenance: Vec<Vec<WordByteRun>>,
+    /// Inverted O(1) index from PDF `(page_index, word_index)` -> `(span_slot, byte_start, byte_end)`.
+    word_to_span: HashMap<(u32, u32), (u32, u32, u32)>,
+    /// Per-item PDF `(page_index, y_top, y_bottom)` normalized bounds (1:1 with `items`).
+    item_page_bounds: Vec<Option<(usize, f32, f32)>>,
     /// Span slot indices grouped by 0-based PDF page for O(blocks-on-page) Read Aloud lookup.
     spans_by_page: HashMap<usize, Vec<usize>>,
     link_candidates: Vec<Vec<ReadingLinkCandidate>>,
@@ -5938,8 +6513,9 @@ struct VisibleSlice {
 
 /// Two-tier persistent cache for Reading View (`Tier A`: reflowed document model, anchors, and
 /// figure/link lookups; `Tier B`: inline highlight & click-target spans; plus measured item
-/// heights for viewport virtualization).
+/// heights for viewport virtualization and a shared per-page layout cache reused by Read Aloud).
 pub struct ReadingViewCache {
+    layout_cache: SharedPageLayoutCache,
     tier_a_key: Option<TierAKey>,
     tier_a: Option<ReadingDocModel>,
     tier_a_gen: u64,
@@ -5959,6 +6535,7 @@ pub struct ReadingViewCache {
 impl Default for ReadingViewCache {
     fn default() -> Self {
         Self {
+            layout_cache: SharedPageLayoutCache::new(),
             tier_a_key: None,
             tier_a: None,
             tier_a_gen: 0,
@@ -5976,6 +6553,11 @@ impl Default for ReadingViewCache {
 }
 
 impl ReadingViewCache {
+    /// Handle to the thread-safe per-page layout cache shared between Reading View and Read Aloud.
+    pub(crate) fn layout_cache(&self) -> SharedPageLayoutCache {
+        self.layout_cache.clone()
+    }
+
     /// Monotonic generation of the cached reflowed document model (`0` before first build).
     pub fn tier_a_gen(&self) -> u64 {
         self.tier_a_gen
@@ -5991,6 +6573,272 @@ impl ReadingViewCache {
     ) -> u64 {
         self.ensure_tier_a(title, doc, figures, page_links);
         self.tier_a_gen
+    }
+
+    /// Forward coordinate provenance: map a Reading View text selection in O(log W) per block to
+    /// exact PDF `(primary_page, per_line_rects, matched_(page_index, word_index)_pairs)`.
+    pub(crate) fn pdf_provenance_for_selection<'a>(
+        &self,
+        sel: &ReadingSelection,
+        blocks: &[ReadingTextBlock],
+        words_of: impl Fn(usize) -> Option<&'a [TextWord]>,
+    ) -> Option<(usize, Vec<NormalizedRect>, Vec<(usize, usize)>)> {
+        if sel.is_empty() {
+            return None;
+        }
+        let model = self.tier_a.as_ref()?;
+        let ((first_block, _), (last_block, _)) = sel.ordered();
+        if first_block >= model.span_provenance.len() {
+            return None;
+        }
+        let clamped_last = last_block.min(model.span_provenance.len() - 1);
+
+        let mut matched_words: Vec<(usize, usize)> = Vec::new();
+        for block_idx in first_block..=clamped_last {
+            let text_len = blocks
+                .iter()
+                .find(|b| b.block_idx == block_idx)
+                .map(|b| b.text.len())
+                .or_else(|| {
+                    model
+                        .span_sources
+                        .get(block_idx)
+                        .map(|src| span_source_text(model, src).len())
+                });
+            let Some(text_len) = text_len else {
+                continue;
+            };
+            let Some(range) = sel.range_for_block(block_idx, text_len) else {
+                continue;
+            };
+            let Some(runs) = model.span_provenance.get(block_idx) else {
+                continue;
+            };
+            if runs.is_empty() {
+                continue;
+            }
+            let sel_start = range.start as u32;
+            let sel_end = range.end as u32;
+            let first_hit = runs.partition_point(|r| r.byte_end <= sel_start);
+            for run in &runs[first_hit..] {
+                if run.byte_start >= sel_end {
+                    break;
+                }
+                let pair = (run.page_index as usize, run.word_index as usize);
+                if matched_words.last() != Some(&pair) {
+                    matched_words.push(pair);
+                }
+            }
+        }
+
+        if matched_words.is_empty() {
+            return None;
+        }
+
+        let primary_page = matched_words[0].0;
+        let page_words = words_of(primary_page)?;
+        let mut picked_words: Vec<&TextWord> = Vec::new();
+        for &(pg, w_idx) in &matched_words {
+            if pg == primary_page
+                && let Some(w) = page_words.get(w_idx)
+            {
+                picked_words.push(w);
+            }
+        }
+        let rects = crate::reading_selection::words_to_line_rects(&picked_words);
+        if rects.is_empty() {
+            return None;
+        }
+        Some((primary_page, rects, matched_words))
+    }
+
+    /// Reverse Read Aloud provenance: map PDF `(page_index, word_index)` pairs for the active
+    /// sentence and active spoken word in O(1) per word to exact Reading View
+    /// `(child_index, span_slot, sentence_byte_range, optional_active_word_byte_range)`.
+    pub(crate) fn match_read_aloud_words(
+        &self,
+        sentence_words: &[(usize, usize)],
+        active_words: &[(usize, usize)],
+    ) -> Option<(usize, usize, Range<usize>, Option<Range<usize>>)> {
+        let model = self.tier_a.as_ref()?;
+        if sentence_words.is_empty() {
+            return None;
+        }
+
+        // Group matched sentence words by `span_slot`: `(count, min_byte_start, max_byte_end)`.
+        let mut per_span: HashMap<usize, (usize, usize, usize)> = HashMap::new();
+        for &(page, word) in sentence_words {
+            if let Some(&(slot, bs, be)) = model.word_to_span.get(&(page as u32, word as u32)) {
+                let slot = slot as usize;
+                let bs = bs as usize;
+                let be = be as usize;
+                per_span
+                    .entry(slot)
+                    .and_modify(|(count, min_s, max_e)| {
+                        *count += 1;
+                        *min_s = (*min_s).min(bs);
+                        *max_e = (*max_e).max(be);
+                    })
+                    .or_insert((1, bs, be));
+            }
+        }
+
+        let (best_slot, (_, raw_sent_start, raw_sent_end)) = per_span.into_iter().max_by(
+            |(slot_a, (cnt_a, _, _)), (slot_b, (cnt_b, _, _))| {
+                cnt_a.cmp(cnt_b).then_with(|| slot_b.cmp(slot_a))
+            },
+        )?;
+
+        let src = model.span_sources.get(best_slot)?;
+        let raw_text = span_source_text(model, src);
+        if raw_text.is_empty() {
+            return None;
+        }
+        let sent_start = snap_to_char_boundary(raw_text, raw_sent_start);
+        let sent_end = snap_to_char_boundary(raw_text, raw_sent_end);
+        if sent_start >= sent_end {
+            return None;
+        }
+        let sentence_range = sent_start..sent_end;
+
+        let mut active_min = usize::MAX;
+        let mut active_max = 0usize;
+        for &(page, word) in active_words {
+            if let Some(&(slot, bs, be)) = model.word_to_span.get(&(page as u32, word as u32))
+                && slot as usize == best_slot
+            {
+                active_min = active_min.min(bs as usize);
+                active_max = active_max.max(be as usize);
+            }
+        }
+        let word_range = if active_min < active_max {
+            let ws = snap_to_char_boundary(raw_text, active_min);
+            let we = snap_to_char_boundary(raw_text, active_max);
+            (ws < we).then_some(ws..we)
+        } else {
+            None
+        };
+
+        Some((src.item_vec_idx, best_slot, sentence_range, word_range))
+    }
+
+    /// Map a PDF page position `(page_index, y_frac)` to the best-matching Reading View
+    /// `article` child index using exact per-item `(page_index, y_top, y_bottom)` bounds.
+    pub(crate) fn child_for_pdf_position(&self, page_index: usize, y_frac: f32) -> Option<usize> {
+        let model = self.tier_a.as_ref()?;
+        if model.item_page_bounds.is_empty() {
+            return None;
+        }
+        let y = if y_frac.is_finite() {
+            y_frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // 1. Prefer an item on `page_index` whose vertical bounds contain `y`, else nearest on `page_index`.
+        let mut best_on_page: Option<(f32, usize)> = None;
+        for (idx, bounds) in model.item_page_bounds.iter().enumerate() {
+            let Some((p, y_top, y_bottom)) = *bounds else {
+                continue;
+            };
+            if p != page_index {
+                continue;
+            }
+            if y >= y_top && y <= y_bottom {
+                return Some(idx);
+            }
+            let dist = if y < y_top {
+                y_top - y
+            } else {
+                y - y_bottom
+            };
+            if best_on_page.is_none_or(|(bd, _)| dist < bd) {
+                best_on_page = Some((dist, idx));
+            }
+        }
+        if let Some((_, idx)) = best_on_page {
+            return Some(idx);
+        }
+
+        // 2. If `page_index` was completely stitched into a previous page's paragraph, locate that span.
+        let target_page_u32 = page_index as u32;
+        for (slot, runs) in model.span_provenance.iter().enumerate() {
+            if runs.iter().any(|r| r.page_index == target_page_u32)
+                && let Some(src) = model.span_sources.get(slot)
+            {
+                return Some(src.item_vec_idx);
+            }
+        }
+
+        // 3. Fallback: anchor on `page_index` (e.g., figure-only page) or nearest page with bounds.
+        if let Some(a) = model.anchors.iter().find(|a| a.page_index == page_index) {
+            return Some(a.child_index);
+        }
+        let mut nearest: Option<(usize, usize)> = None;
+        for (idx, bounds) in model.item_page_bounds.iter().enumerate() {
+            let Some((p, _, _)) = *bounds else {
+                continue;
+            };
+            let dist = p.abs_diff(page_index);
+            if nearest.is_none_or(|(bd, _)| dist < bd) {
+                nearest = Some((dist, idx));
+            }
+        }
+        nearest.map(|(_, idx)| idx)
+    }
+
+    /// Map a Reading View scroll offset `scroll_y` (px) back to its corresponding PDF
+    /// `(page_index, y_frac)` position in O(log N) via `BlockHeightIndex`.
+    pub(crate) fn pdf_position_for_scroll_y(&self, scroll_y: f32) -> Option<(usize, f32)> {
+        let model = self.tier_a.as_ref()?;
+        if model.item_page_bounds.is_empty() {
+            return None;
+        }
+        let store = self.heights.borrow();
+        let n = store.height_index.len();
+        if n == 0 {
+            return None;
+        }
+        let clamped_y = if scroll_y.is_finite() {
+            scroll_y.max(0.0)
+        } else {
+            0.0
+        };
+        let pad_top = store.height_index.pad_top();
+        let gap = store.height_index.gap();
+        let prefix = store.height_index.prefix_tops();
+        let idx = prefix[1..n]
+            .partition_point(|&next_top| pad_top + next_top <= clamped_y + gap)
+            .min(model.item_page_bounds.len().saturating_sub(1));
+
+        if let Some((page, y_top, y_bottom)) = model.item_page_bounds[idx] {
+            let top = store.height_index.block_top(idx).unwrap_or(0.0);
+            let h = store.height_index.block_height(idx).unwrap_or(0.0);
+            let frac = if h > 1.0 {
+                ((clamped_y - top) / h).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let y_pos = (y_top + (y_bottom - y_top).max(0.0) * frac).clamp(0.0, 1.0);
+            return Some((page, y_pos));
+        }
+
+        // Landed on a synthetic/non-PDF item (TitleHeader, SynthesizedReferencesHeader, InjectedAsset).
+        if idx == 0 {
+            return model
+                .item_page_bounds
+                .iter()
+                .flatten()
+                .next()
+                .map(|&(page, _, _)| (page, 0.0));
+        }
+        for b in model.item_page_bounds[idx + 1..].iter().flatten() {
+            return Some((b.0, b.1.clamp(0.0, 1.0)));
+        }
+        for b in model.item_page_bounds[..idx].iter().rev().flatten() {
+            return Some((b.0, b.2.clamp(0.0, 1.0)));
+        }
+        None
     }
 
     /// Every selectable text block (paragraphs, reference entries, figure captions) of the
@@ -6271,17 +7119,15 @@ fn build_reading_doc_model(
     doc: Option<&PdfDocumentData>,
     figures: &[ReadingFigureAsset],
     page_links: &[Vec<PdfLinkHit>],
+    layout_cache: &SharedPageLayoutCache,
 ) -> ReadingDocModel {
-    let blocks = doc.map(build_structured_blocks).unwrap_or_default();
+    let (blocks, has_two_col) = doc
+        .map(|d| build_provenanced_blocks_cached(d, layout_cache))
+        .unwrap_or_else(|| (Vec::new(), false));
     let link_candidates = doc
         .map(|d| build_reading_link_candidates(d, page_links))
         .unwrap_or_default();
     let page_count = doc.map_or(0, PdfDocumentData::page_count);
-    let has_two_col = doc.is_some_and(|d| {
-        d.page_words
-            .iter()
-            .any(|words| detect_two_column_layout(words))
-    });
 
     // Build lookups for inline figure mentions and author-year citation resolution.
     let mut figure_page_lookup: HashMap<String, usize> = HashMap::new();
@@ -6289,8 +7135,8 @@ fn build_reading_doc_model(
         figure_page_lookup.insert(figure_asset_key(asset), asset.page_index);
     }
     let mut ref_lookup: Vec<(usize, String)> = Vec::new();
-    for b in &blocks {
-        match b {
+    for pb in &blocks {
+        match &pb.block {
             ReflowBlock::FigureCallout {
                 page_index, label, ..
             } => {
@@ -6329,16 +7175,20 @@ fn build_reading_doc_model(
     };
     let (display_title, title_rtl) = format_bidi_display(title);
 
-    let mut render_items = interleave_unmatched_figures(blocks, figures);
+    let mut render_items = interleave_unmatched_figures_provenanced(blocks, figures);
 
     // Avoid duplicating the document title banner when page 1 starts with the same title lines.
     let norm_title = normalize_outline_title(title);
     if norm_title.len() >= 12 {
         let mut skip_leading = 0usize;
         for item in &render_items {
-            if let RenderItem::Block(ReflowBlock::Heading {
-                page_index: 0,
-                text,
+            if let ProvenancedRenderItem::Block(ProvenancedBlock {
+                block:
+                    ReflowBlock::Heading {
+                        page_index: 0,
+                        text,
+                        ..
+                    },
                 ..
             }) = item
             {
@@ -6356,7 +7206,11 @@ fn build_reading_doc_model(
     }
 
     let mut items: Vec<CachedReadingItem> = Vec::with_capacity(render_items.len() + 2);
+    let mut item_page_bounds: Vec<Option<(usize, f32, f32)>> =
+        Vec::with_capacity(render_items.len() + 2);
     let mut span_sources: Vec<SpanSourceRef> = Vec::new();
+    let mut span_provenance: Vec<Vec<WordByteRun>> = Vec::new();
+    let mut word_to_span: HashMap<(u32, u32), (u32, u32, u32)> = HashMap::new();
     let mut anchors: Vec<ReadingBlockAnchor> = Vec::with_capacity(render_items.len() + 2);
     let mut block_texts: Vec<String> = Vec::with_capacity(render_items.len() + 2);
     let mut ref_index_to_item_idx: HashMap<usize, usize> = HashMap::new();
@@ -6366,6 +7220,7 @@ fn build_reading_doc_model(
         display_title,
         title_rtl,
     });
+    item_page_bounds.push(None);
     anchors.push(ReadingBlockAnchor {
         child_index: 0,
         page_index: 0,
@@ -6375,13 +7230,14 @@ fn build_reading_doc_model(
 
     if render_items.is_empty() {
         items.push(CachedReadingItem::EmptyNotice);
+        item_page_bounds.push(None);
     } else {
         let mut references_section_started = false;
         let mut used_assets: HashSet<usize> = HashSet::new();
 
         for (item_idx, item) in render_items.into_iter().enumerate() {
             match item {
-                RenderItem::InjectedAsset(asset) => {
+                ProvenancedRenderItem::InjectedAsset(asset) => {
                     let child_index = items.len();
                     anchors.push(ReadingBlockAnchor {
                         child_index,
@@ -6402,6 +7258,7 @@ fn build_reading_doc_model(
                             page_index: asset.page_index,
                             kind: SpanSourceKind::FigureCaption,
                         });
+                        span_provenance.push(Vec::new());
                         Some(slot)
                     };
                     items.push(CachedReadingItem::Figure {
@@ -6412,209 +7269,252 @@ fn build_reading_doc_model(
                         image: asset.image.clone(),
                         caption_span_slot,
                     });
+                    item_page_bounds.push(None);
                 }
-                RenderItem::Block(block) => match block {
-                    ReflowBlock::Heading {
-                        page_index,
-                        level,
-                        text,
-                    } => {
-                        let child_index = items.len();
-                        let is_refs = is_references_heading(&text);
-                        if is_refs {
-                            references_section_started = true;
-                        }
-                        anchors.push(ReadingBlockAnchor {
-                            child_index,
+                ProvenancedRenderItem::Block(pb) => {
+                    let pb_runs = pb.runs;
+                    let pb_y_top = pb.y_top;
+                    let pb_y_bottom = pb.y_bottom;
+                    match pb.block {
+                        ReflowBlock::Heading {
                             page_index,
-                            heading: Some(text.clone()),
-                        });
-                        block_texts.push(normalize_outline_title(&text));
-                        let (display_text, rtl) = format_bidi_display(&text);
-                        items.push(CachedReadingItem::Heading {
                             level,
-                            display_text,
-                            rtl,
-                            is_references: is_refs,
-                        });
-                    }
-                    ReflowBlock::Paragraph {
-                        page_index,
-                        text,
-                        inline_citations: _,
-                    } => {
-                        let child_index = items.len();
-                        anchors.push(ReadingBlockAnchor {
-                            child_index,
-                            page_index,
-                            heading: None,
-                        });
-                        block_texts.push(normalize_outline_title(&text));
-                        let span_slot = span_sources.len();
-                        span_sources.push(SpanSourceRef {
-                            item_vec_idx: child_index,
-                            page_index,
-                            kind: SpanSourceKind::Paragraph,
-                        });
-                        items.push(CachedReadingItem::Paragraph {
-                            item_idx,
                             text,
-                            span_slot,
-                        });
-                    }
-                    ReflowBlock::FigureCallout {
-                        page_index,
-                        label,
-                        caption,
-                    } => {
-                        let child_index = items.len();
-                        anchors.push(ReadingBlockAnchor {
-                            child_index,
+                        } => {
+                            let child_index = items.len();
+                            let is_refs = is_references_heading(&text);
+                            if is_refs {
+                                references_section_started = true;
+                            }
+                            anchors.push(ReadingBlockAnchor {
+                                child_index,
+                                page_index,
+                                heading: Some(text.clone()),
+                            });
+                            block_texts.push(normalize_outline_title(&text));
+                            let (display_text, rtl) = format_bidi_display(&text);
+                            items.push(CachedReadingItem::Heading {
+                                level,
+                                display_text,
+                                rtl,
+                                is_references: is_refs,
+                            });
+                            item_page_bounds.push(Some((page_index, pb_y_top, pb_y_bottom)));
+                        }
+                        ReflowBlock::Paragraph {
                             page_index,
-                            heading: None,
-                        });
-                        block_texts.push(normalize_outline_title(&format!("{label} {caption}")));
-                        let kind = if label.to_ascii_lowercase().starts_with("table") {
-                            "table"
-                        } else {
-                            "figure"
-                        };
-                        let matched_img = match_figure_asset_index(
-                            Some(&label),
-                            Some(kind),
-                            page_index,
-                            figures,
-                            &used_assets,
-                        )
-                        .and_then(|idx| {
-                            used_assets.insert(idx);
-                            figures.get(idx)
-                        });
-                        let effective_caption = if caption.trim().is_empty() {
-                            matched_img
-                                .map(|a| a.caption.trim().to_owned())
-                                .unwrap_or_default()
-                        } else {
-                            caption.trim().to_owned()
-                        };
-                        let caption_span_slot = if effective_caption.is_empty() {
-                            None
-                        } else {
-                            let slot = span_sources.len();
+                            text,
+                            inline_citations: _,
+                        } => {
+                            let child_index = items.len();
+                            anchors.push(ReadingBlockAnchor {
+                                child_index,
+                                page_index,
+                                heading: None,
+                            });
+                            block_texts.push(normalize_outline_title(&text));
+                            let span_slot = span_sources.len();
                             span_sources.push(SpanSourceRef {
                                 item_vec_idx: child_index,
                                 page_index,
-                                kind: SpanSourceKind::FigureCaption,
+                                kind: SpanSourceKind::Paragraph,
                             });
-                            Some(slot)
-                        };
-                        items.push(CachedReadingItem::Figure {
-                            item_idx,
+                            for run in &pb_runs {
+                                word_to_span
+                                    .entry((run.page_index, run.word_index))
+                                    .or_insert((span_slot as u32, run.byte_start, run.byte_end));
+                            }
+                            span_provenance.push(pb_runs);
+                            items.push(CachedReadingItem::Paragraph {
+                                item_idx,
+                                text,
+                                span_slot,
+                            });
+                            item_page_bounds.push(Some((page_index, pb_y_top, pb_y_bottom)));
+                        }
+                        ReflowBlock::FigureCallout {
                             page_index,
                             label,
-                            caption: effective_caption,
-                            image: matched_img.and_then(|a| a.image.clone()),
-                            caption_span_slot,
-                        });
-                    }
-                    ReflowBlock::Table {
-                        page_index,
-                        label,
-                        caption,
-                        headers,
-                        rows,
-                    } => {
-                        let child_index = items.len();
-                        anchors.push(ReadingBlockAnchor {
-                            child_index,
-                            page_index,
-                            heading: None,
-                        });
-                        block_texts.push(normalize_outline_title(&format!(
-                            "{} {}",
-                            label.as_deref().unwrap_or(""),
-                            caption.as_deref().unwrap_or("")
-                        )));
-                        let matched_asset = match_figure_asset_index(
-                            label.as_deref(),
-                            Some("table"),
-                            page_index,
-                            figures,
-                            &used_assets,
-                        )
-                        .and_then(|idx| {
-                            used_assets.insert(idx);
-                            figures.get(idx)
-                        });
-                        let eff_label = label.or_else(|| matched_asset.map(|a| a.label.clone()));
-                        let eff_caption = caption
-                            .or_else(|| matched_asset.map(|a| a.caption.clone()))
-                            .filter(|c| !c.trim().is_empty());
-                        let display_caption = eff_caption
-                            .as_deref()
-                            .map(|c| format_bidi_display(c.trim()));
-                        let fmt_headers: Vec<(String, bool)> =
-                            headers.iter().map(|h| format_bidi_display(h)).collect();
-                        let fmt_rows: Vec<Vec<(String, bool)>> = rows
-                            .iter()
-                            .map(|r| {
-                                (0..headers.len())
-                                    .map(|c_idx| {
-                                        let cell = r.get(c_idx).map(String::as_str).unwrap_or("");
-                                        format_bidi_display(cell)
-                                    })
-                                    .collect()
-                            })
-                            .collect();
-                        items.push(CachedReadingItem::Table {
-                            item_idx,
-                            page_index,
-                            label: eff_label,
-                            display_caption,
-                            headers: fmt_headers,
-                            rows: fmt_rows,
-                            fallback_image: matched_asset.and_then(|a| a.image.clone()),
-                        });
-                    }
-                    ReflowBlock::ReferenceListItem {
-                        page_index,
-                        index,
-                        text,
-                    } => {
-                        if !references_section_started {
-                            references_section_started = true;
-                            let hdr_idx = items.len();
+                            caption,
+                        } => {
+                            let child_index = items.len();
                             anchors.push(ReadingBlockAnchor {
-                                child_index: hdr_idx,
+                                child_index,
                                 page_index,
-                                heading: Some("References".to_owned()),
+                                heading: None,
                             });
-                            block_texts.push("references".to_owned());
-                            items.push(CachedReadingItem::SynthesizedReferencesHeader);
+                            block_texts.push(normalize_outline_title(&format!("{label} {caption}")));
+                            let kind = if label.to_ascii_lowercase().starts_with("table") {
+                                "table"
+                            } else {
+                                "figure"
+                            };
+                            let matched_img = match_figure_asset_index(
+                                Some(&label),
+                                Some(kind),
+                                page_index,
+                                figures,
+                                &used_assets,
+                            )
+                            .and_then(|idx| {
+                                used_assets.insert(idx);
+                                figures.get(idx)
+                            });
+                            let (effective_caption, effective_runs) = if caption.trim().is_empty() {
+                                (
+                                    matched_img
+                                        .map(|a| a.caption.trim().to_owned())
+                                        .unwrap_or_default(),
+                                    Vec::new(),
+                                )
+                            } else {
+                                let lead = caption.len() - caption.trim_start().len();
+                                let trimmed = caption.trim();
+                                let shifted = shift_and_clip_runs(
+                                    &pb_runs,
+                                    lead,
+                                    lead + trimmed.len(),
+                                    trimmed,
+                                );
+                                (trimmed.to_owned(), shifted)
+                            };
+                            let caption_span_slot = if effective_caption.is_empty() {
+                                None
+                            } else {
+                                let slot = span_sources.len();
+                                span_sources.push(SpanSourceRef {
+                                    item_vec_idx: child_index,
+                                    page_index,
+                                    kind: SpanSourceKind::FigureCaption,
+                                });
+                                for run in &effective_runs {
+                                    word_to_span
+                                        .entry((run.page_index, run.word_index))
+                                        .or_insert((slot as u32, run.byte_start, run.byte_end));
+                                }
+                                span_provenance.push(effective_runs);
+                                Some(slot)
+                            };
+                            items.push(CachedReadingItem::Figure {
+                                item_idx,
+                                page_index,
+                                label,
+                                caption: effective_caption,
+                                image: matched_img.and_then(|a| a.image.clone()),
+                                caption_span_slot,
+                            });
+                            item_page_bounds.push(Some((page_index, pb_y_top, pb_y_bottom)));
                         }
-                        let child_index = items.len();
-                        ref_index_to_item_idx.entry(index).or_insert(child_index);
-                        anchors.push(ReadingBlockAnchor {
-                            child_index,
+                        ReflowBlock::Table {
                             page_index,
-                            heading: None,
-                        });
-                        block_texts.push(normalize_outline_title(&text));
-                        let span_slot = span_sources.len();
-                        span_sources.push(SpanSourceRef {
-                            item_vec_idx: child_index,
+                            label,
+                            caption,
+                            headers,
+                            rows,
+                        } => {
+                            let child_index = items.len();
+                            anchors.push(ReadingBlockAnchor {
+                                child_index,
+                                page_index,
+                                heading: None,
+                            });
+                            block_texts.push(normalize_outline_title(&format!(
+                                "{} {}",
+                                label.as_deref().unwrap_or(""),
+                                caption.as_deref().unwrap_or("")
+                            )));
+                            let matched_asset = match_figure_asset_index(
+                                label.as_deref(),
+                                Some("table"),
+                                page_index,
+                                figures,
+                                &used_assets,
+                            )
+                            .and_then(|idx| {
+                                used_assets.insert(idx);
+                                figures.get(idx)
+                            });
+                            let eff_label =
+                                label.or_else(|| matched_asset.map(|a| a.label.clone()));
+                            let eff_caption = caption
+                                .or_else(|| matched_asset.map(|a| a.caption.clone()))
+                                .filter(|c| !c.trim().is_empty());
+                            let display_caption = eff_caption
+                                .as_deref()
+                                .map(|c| format_bidi_display(c.trim()));
+                            let fmt_headers: Vec<(String, bool)> =
+                                headers.iter().map(|h| format_bidi_display(h)).collect();
+                            let fmt_rows: Vec<Vec<(String, bool)>> = rows
+                                .iter()
+                                .map(|r| {
+                                    (0..headers.len())
+                                        .map(|c_idx| {
+                                            let cell =
+                                                r.get(c_idx).map(String::as_str).unwrap_or("");
+                                            format_bidi_display(cell)
+                                        })
+                                        .collect()
+                                })
+                                .collect();
+                            items.push(CachedReadingItem::Table {
+                                item_idx,
+                                page_index,
+                                label: eff_label,
+                                display_caption,
+                                headers: fmt_headers,
+                                rows: fmt_rows,
+                                fallback_image: matched_asset.and_then(|a| a.image.clone()),
+                            });
+                            item_page_bounds.push(Some((page_index, pb_y_top, pb_y_bottom)));
+                        }
+                        ReflowBlock::ReferenceListItem {
                             page_index,
-                            kind: SpanSourceKind::Reference,
-                        });
-                        items.push(CachedReadingItem::ReferenceItem {
-                            item_idx,
-                            page_index,
-                            ref_index: index,
+                            index,
                             text,
-                            span_slot,
-                        });
+                        } => {
+                            if !references_section_started {
+                                references_section_started = true;
+                                let hdr_idx = items.len();
+                                anchors.push(ReadingBlockAnchor {
+                                    child_index: hdr_idx,
+                                    page_index,
+                                    heading: Some("References".to_owned()),
+                                });
+                                block_texts.push("references".to_owned());
+                                items.push(CachedReadingItem::SynthesizedReferencesHeader);
+                                item_page_bounds.push(None);
+                            }
+                            let child_index = items.len();
+                            ref_index_to_item_idx.entry(index).or_insert(child_index);
+                            anchors.push(ReadingBlockAnchor {
+                                child_index,
+                                page_index,
+                                heading: None,
+                            });
+                            block_texts.push(normalize_outline_title(&text));
+                            let span_slot = span_sources.len();
+                            span_sources.push(SpanSourceRef {
+                                item_vec_idx: child_index,
+                                page_index,
+                                kind: SpanSourceKind::Reference,
+                            });
+                            for run in &pb_runs {
+                                word_to_span
+                                    .entry((run.page_index, run.word_index))
+                                    .or_insert((span_slot as u32, run.byte_start, run.byte_end));
+                            }
+                            span_provenance.push(pb_runs);
+                            items.push(CachedReadingItem::ReferenceItem {
+                                item_idx,
+                                page_index,
+                                ref_index: index,
+                                text,
+                                span_slot,
+                            });
+                            item_page_bounds.push(Some((page_index, pb_y_top, pb_y_bottom)));
+                        }
                     }
-                },
+                }
             }
         }
     }
@@ -6627,6 +7527,9 @@ fn build_reading_doc_model(
     ReadingDocModel {
         items,
         span_sources,
+        span_provenance,
+        word_to_span,
+        item_page_bounds,
         spans_by_page,
         link_candidates,
         figure_page_lookup,
@@ -7019,7 +7922,16 @@ impl ReadingViewCache {
         if self.tier_a_key.as_ref() == Some(&key) && self.tier_a.is_some() {
             return;
         }
-        self.tier_a = Some(build_reading_doc_model(title, doc, figures, page_links));
+        if self.tier_a_key.as_ref().map(|k| k.doc_ptr) != Some(doc_ptr) {
+            self.layout_cache.clear();
+        }
+        self.tier_a = Some(build_reading_doc_model(
+            title,
+            doc,
+            figures,
+            page_links,
+            &self.layout_cache,
+        ));
         self.tier_a_key = Some(key);
         self.tier_a_gen = self.tier_a_gen.wrapping_add(1);
     }
@@ -7027,6 +7939,7 @@ impl ReadingViewCache {
     #[allow(clippy::too_many_arguments)]
     fn ensure_tier_b(
         &mut self,
+        doc: Option<&PdfDocumentData>,
         annotations: &[ReaderAnnotation],
         find_query: &str,
         appearance: PageAppearance,
@@ -7054,39 +7967,121 @@ impl ReadingViewCache {
             return;
         };
 
-        // Pre-index annotations by page so each block only scans annotations on its page or the
-        // immediately following page (for cross-page stitched paragraphs).
-        let mut anns_by_page: HashMap<usize, Vec<&ReaderAnnotation>> = HashMap::new();
+        // 1. Geometric annotation provenance: for annotations with PDF rects, map covered words
+        //    directly through `model.word_to_span` to exact Reading View byte spans (avoids false
+        //    duplicate-phrase highlights and works on hyphenated or rect-only `text: None` annotations).
+        let mut geo_spans_by_slot: HashMap<usize, Vec<(Range<usize>, Hsla, bool)>> = HashMap::new();
+        let mut fallback_anns_by_page: HashMap<usize, Vec<&ReaderAnnotation>> = HashMap::new();
+        const RECT_TOL: f32 = 0.002;
+
         for ann in annotations {
-            if ann
-                .text
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| s.len() >= 3)
+            let color = parse_hex_color(&ann.color).unwrap_or(fallback_ann_color);
+            let is_underline = ann.annotation_type.eq_ignore_ascii_case("underline");
+            let mut matched_geo = false;
+
+            if !ann.rects.is_empty()
+                && let Some(page_words) = doc.and_then(|d| d.page_words.get(ann.page_index))
             {
-                anns_by_page.entry(ann.page_index).or_default().push(ann);
+                let mut per_slot: HashMap<usize, Vec<Range<usize>>> = HashMap::new();
+                for (w_idx, w) in page_words.iter().enumerate() {
+                    if !w.x.is_finite()
+                        || !w.y.is_finite()
+                        || !w.w.is_finite()
+                        || !w.h.is_finite()
+                    {
+                        continue;
+                    }
+                    let cx = w.x + w.w * 0.5;
+                    let cy = w.y + w.h * 0.5;
+                    let inside = ann.rects.iter().any(|r| {
+                        cx >= r.x - RECT_TOL
+                            && cx <= r.x + r.w + RECT_TOL
+                            && cy >= r.y - RECT_TOL
+                            && cy <= r.y + r.h + RECT_TOL
+                    });
+                    if inside
+                        && let Some(&(slot, bs, be)) =
+                            model.word_to_span.get(&(ann.page_index as u32, w_idx as u32))
+                    {
+                        let s = bs as usize;
+                        let e = be as usize;
+                        if s < e {
+                            per_slot.entry(slot as usize).or_default().push(s..e);
+                        }
+                    }
+                }
+
+                for (slot, mut ranges) in per_slot {
+                    let Some(src) = model.span_sources.get(slot) else {
+                        continue;
+                    };
+                    let raw_text = span_source_text(model, src);
+                    if raw_text.is_empty() {
+                        continue;
+                    }
+                    ranges.sort_by_key(|r| (r.start, r.end));
+                    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+                    for r in ranges {
+                        let s = snap_to_char_boundary(raw_text, r.start);
+                        let e = snap_to_char_boundary(raw_text, r.end);
+                        if s >= e {
+                            continue;
+                        }
+                        if let Some(last) = merged.last_mut() {
+                            let gap_ok = if s <= last.end {
+                                true
+                            } else if s - last.end <= 3 {
+                                raw_text
+                                    .get(last.end..s)
+                                    .is_some_and(|gap| !gap.chars().any(char::is_alphanumeric))
+                            } else {
+                                false
+                            };
+                            if gap_ok {
+                                last.end = last.end.max(e);
+                                continue;
+                            }
+                        }
+                        merged.push(s..e);
+                    }
+                    if !merged.is_empty() {
+                        matched_geo = true;
+                        let entry = geo_spans_by_slot.entry(slot).or_default();
+                        for r in merged {
+                            entry.push((r, color, is_underline));
+                        }
+                    }
+                }
+            }
+
+            // Fall back to text-based matching ONLY when `ann.rects` is empty or geometric
+            // provenance matched zero words.
+            if !matched_geo
+                && ann
+                    .text
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| s.len() >= 3)
+            {
+                fallback_anns_by_page
+                    .entry(ann.page_index)
+                    .or_default()
+                    .push(ann);
             }
         }
 
         let mut spans = Vec::with_capacity(model.span_sources.len());
-        for src in &model.span_sources {
-            let text = match (&model.items[src.item_vec_idx], src.kind) {
-                (CachedReadingItem::Paragraph { text, .. }, SpanSourceKind::Paragraph) => {
-                    text.as_str()
-                }
-                (CachedReadingItem::Figure { caption, .. }, SpanSourceKind::FigureCaption) => {
-                    caption.as_str()
-                }
-                (CachedReadingItem::ReferenceItem { text, .. }, SpanSourceKind::Reference) => {
-                    text.as_str()
-                }
-                _ => "",
-            };
-            let cur_page_anns = anns_by_page
+        for (slot_idx, src) in model.span_sources.iter().enumerate() {
+            let text = span_source_text(model, src);
+            let geo_spans = geo_spans_by_slot
+                .get(&slot_idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let cur_page_anns = fallback_anns_by_page
                 .get(&src.page_index)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let next_page_anns = anns_by_page
+            let next_page_anns = fallback_anns_by_page
                 .get(&(src.page_index + 1))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
@@ -7094,6 +8089,7 @@ impl ReadingViewCache {
                 text,
                 src.page_index,
                 find_query,
+                geo_spans,
                 cur_page_anns.iter().chain(next_page_anns.iter()).copied(),
                 &model.figure_page_lookup,
                 &model.ref_lookup,
@@ -7248,6 +8244,7 @@ pub(crate) fn render_reading_view_cached(
 
     cache.ensure_tier_a(title, doc, figures, page_links);
     cache.ensure_tier_b(
+        doc,
         annotations,
         find_query,
         appearance,
@@ -7263,7 +8260,8 @@ pub(crate) fn render_reading_view_cached(
         cache.selectable_gen = cache.tier_a_gen;
     }
     let selection_bg = with_alpha(theme.primary, 0.28);
-    let read_aloud_bg = with_alpha(theme.primary, 0.22);
+    let read_aloud_bg = with_alpha(accent, if appearance.is_dark() { 0.18 } else { 0.14 });
+    let read_aloud_word_bg = with_alpha(accent, if appearance.is_dark() { 0.34 } else { 0.28 });
 
     let font_size = options.clamped_font_size();
     let max_width = options.clamped_max_width();
@@ -7447,6 +8445,8 @@ pub(crate) fn render_reading_view_cached(
         selection_bg,
         read_aloud: overlay.read_aloud_highlight.clone(),
         read_aloud_bg,
+        read_aloud_word: overlay.read_aloud_word_highlight.clone(),
+        read_aloud_word_bg,
     };
     let mut mounted_refs: Vec<(usize, usize)> = Vec::new();
     let empty_layout = InlineSpanLayout {
@@ -7972,6 +8972,7 @@ pub(crate) fn render_reading_view_cached(
         floating_bar,
         floating_bar_anchor,
         read_aloud_highlight: _,
+        read_aloud_word_highlight: _,
     } = overlay;
     if let (Some(pop), Some((ax, ay))) = (popover, popover_anchor) {
         let action_dispatch = Rc::clone(&dispatch);
@@ -9374,6 +10375,7 @@ mod tests {
             w,
             h,
             line,
+            vertical: false,
         }
     }
 
@@ -10051,6 +11053,7 @@ mod tests {
             w,
             h: 0.015,
             line,
+            vertical: false,
         };
         let page0_words = vec![
             mk_word("After", 0.10, 0.20, 0.06, 0),
@@ -10249,20 +11252,20 @@ mod tests {
 
         let mut cache = ReadingViewCache::default();
         cache.ensure_tier_a("Demo Paper", Some(&doc), &figures, &links);
-        cache.ensure_tier_b(&[], "", PageAppearance::Normal, accent, fig_teal, amber);
+        cache.ensure_tier_b(Some(&doc), &[], "", PageAppearance::Normal, accent, fig_teal, amber);
         cache.ensure_layout(&opts, 1100.0, 1.0);
         let (a0, b0, l0) = (cache.tier_a_gen, cache.tier_b_gen, cache.layout_gen);
         assert_eq!((a0, b0, l0), (1, 1, 1));
 
         // Identical inputs reuse all three tiers with zero rebuilds.
         cache.ensure_tier_a("Demo Paper", Some(&doc), &figures, &links);
-        cache.ensure_tier_b(&[], "", PageAppearance::Normal, accent, fig_teal, amber);
+        cache.ensure_tier_b(Some(&doc), &[], "", PageAppearance::Normal, accent, fig_teal, amber);
         cache.ensure_layout(&opts, 1100.0, 1.0);
         assert_eq!((cache.tier_a_gen, cache.tier_b_gen, cache.layout_gen), (a0, b0, l0));
 
         // Changing find_query or annotations invalidates Tier B only (Tier A & layout stay cached).
         cache.ensure_tier_a("Demo Paper", Some(&doc), &figures, &links);
-        cache.ensure_tier_b(&[], "neural", PageAppearance::Normal, accent, fig_teal, amber);
+        cache.ensure_tier_b(Some(&doc), &[], "neural", PageAppearance::Normal, accent, fig_teal, amber);
         cache.ensure_layout(&opts, 1100.0, 1.0);
         assert_eq!(cache.tier_a_gen, a0);
         assert_eq!(cache.tier_b_gen, b0 + 1);
@@ -10281,7 +11284,7 @@ mod tests {
             tags: Vec::new(),
             ink_paths: Vec::new(),
         };
-        cache.ensure_tier_b(&[ann], "neural", PageAppearance::Dark, accent, fig_teal, amber);
+        cache.ensure_tier_b(Some(&doc), &[ann], "neural", PageAppearance::Dark, accent, fig_teal, amber);
         assert_eq!(cache.tier_a_gen, a0);
         assert_eq!(cache.tier_b_gen, b1 + 1);
 
@@ -10297,7 +11300,7 @@ mod tests {
         let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(rgba)]));
         figures[0].image = Some(img);
         cache.ensure_tier_a("Demo Paper", Some(&doc), &figures, &links);
-        cache.ensure_tier_b(&[], "neural", PageAppearance::Dark, accent, fig_teal, amber);
+        cache.ensure_tier_b(Some(&doc), &[], "neural", PageAppearance::Dark, accent, fig_teal, amber);
         cache.ensure_layout(&larger_opts, 1100.0, 1.0);
         assert_eq!(cache.tier_a_gen, a0 + 1);
         assert_eq!(cache.tier_b_gen, b1 + 2);
@@ -10593,7 +11596,7 @@ mod tests {
 
         let mut demo_cache = ReadingViewCache::default();
         demo_cache.ensure_tier_a("Demo Paper", Some(&demo_doc), &[], &demo_links);
-        demo_cache.ensure_tier_b(&demo_anns, "", PageAppearance::Normal, accent, fig_teal, amber);
+        demo_cache.ensure_tier_b(Some(&demo_doc), &demo_anns, "", PageAppearance::Normal, accent, fig_teal, amber);
         demo_cache.ensure_layout(&opts, 1100.0, 1.0);
         let demo_total_items = demo_cache.tier_a.as_ref().map_or(0, |m| m.items.len());
 
@@ -10602,7 +11605,7 @@ mod tests {
         let t1 = Instant::now();
         for i in 0..scroll_iters {
             demo_cache.ensure_tier_a("Demo Paper", Some(&demo_doc), &[], &demo_links);
-            demo_cache.ensure_tier_b(&demo_anns, "", PageAppearance::Normal, accent, fig_teal, amber);
+            demo_cache.ensure_tier_b(Some(&demo_doc), &demo_anns, "", PageAppearance::Normal, accent, fig_teal, amber);
             demo_cache.ensure_layout(&opts, 1100.0, 1.0);
             let heights = demo_cache.heights.borrow();
             let slice = compute_visible_slice(
@@ -10732,7 +11735,7 @@ mod tests {
         let mut big_cache = ReadingViewCache::default();
         let t_cold = Instant::now();
         big_cache.ensure_tier_a("20-Page Paper", Some(&big_doc), &[], &big_links);
-        big_cache.ensure_tier_b(&big_anns, "", PageAppearance::Normal, accent, fig_teal, amber);
+        big_cache.ensure_tier_b(Some(&big_doc), &big_anns, "", PageAppearance::Normal, accent, fig_teal, amber);
         big_cache.ensure_layout(&opts, 1100.0, 1.0);
         let big_cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
         let big_total_items = big_cache.tier_a.as_ref().map_or(0, |m| m.items.len());
@@ -10741,7 +11744,7 @@ mod tests {
         let t3 = Instant::now();
         for i in 0..scroll_iters {
             big_cache.ensure_tier_a("20-Page Paper", Some(&big_doc), &[], &big_links);
-            big_cache.ensure_tier_b(&big_anns, "", PageAppearance::Normal, accent, fig_teal, amber);
+            big_cache.ensure_tier_b(Some(&big_doc), &big_anns, "", PageAppearance::Normal, accent, fig_teal, amber);
             big_cache.ensure_layout(&opts, 1100.0, 1.0);
             let heights = big_cache.heights.borrow();
             let slice = compute_visible_slice(
@@ -11477,5 +12480,375 @@ mod tests {
             all_text.contains("Right column prose continues Right second sentence ends."),
             "right column must stay cleanly grouped: {all_text}"
         );
+    }
+
+    #[test]
+    fn shared_page_layout_cache_reuses_invalidates_filters_vertical_and_sets_speech_breaks() {
+        let cache = SharedPageLayoutCache::new();
+
+        // Two-column page where left column ends mid-sentence and continues at top of right column,
+        // plus an explicit `vertical: true` margin word that must be excluded immediately.
+        let mut p0 = vec![
+            mk_word("Left", 0.08, 0.20, 0.06, 0.014, 1),
+            mk_word("column", 0.15, 0.20, 0.09, 0.014, 1),
+            mk_word("introduces", 0.25, 0.20, 0.12, 0.014, 1),
+            mk_word("the", 0.38, 0.20, 0.05, 0.014, 1),
+            mk_word("Left", 0.08, 0.225, 0.06, 0.014, 2),
+            mk_word("bottom", 0.15, 0.225, 0.09, 0.014, 2),
+            mk_word("clause", 0.25, 0.225, 0.09, 0.014, 2),
+            mk_word("without", 0.35, 0.225, 0.09, 0.014, 2),
+            // Right column continues mid-sentence at top of column
+            mk_word("stopping", 0.54, 0.20, 0.10, 0.014, 1),
+            mk_word("before", 0.65, 0.20, 0.08, 0.014, 1),
+            mk_word("the", 0.74, 0.20, 0.05, 0.014, 1),
+            mk_word("column", 0.80, 0.20, 0.09, 0.014, 1),
+            mk_word("break", 0.54, 0.225, 0.08, 0.014, 2),
+            mk_word("finishes", 0.63, 0.225, 0.10, 0.014, 2),
+            mk_word("cleanly.", 0.74, 0.225, 0.10, 0.014, 2),
+        ];
+        // Add an explicitly flagged vertical word inside the margin.
+        let mut vert = mk_word("ARXIV:2501.00001", 0.02, 0.40, 0.015, 0.12, 99);
+        vert.vertical = true;
+        p0.push(vert);
+
+        let first = analyze_page_layout_cached(&cache, 0, &p0);
+        let second = analyze_page_layout_cached(&cache, 0, &p0);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "cache hit must return the exact same Arc<AnalyzedPageLayout>"
+        );
+        assert!(first.has_two_col(), "2-column page should set has_two_col");
+        assert!(
+            first
+                .speech_lines()
+                .iter()
+                .all(|l| !l.text.contains("ARXIV")),
+            "vertical: true words must be excluded from speech_lines"
+        );
+        assert_eq!(first.speech_lines().len(), 4);
+        assert_eq!(first.speech_lines()[0].text, "Left column introduces the");
+        assert_eq!(first.speech_lines()[1].text, "Left bottom clause without");
+        assert_eq!(first.speech_lines()[2].text, "stopping before the column");
+        assert!(
+            !first.speech_lines()[2].force_break,
+            "mid-sentence left->right column continuation must NOT force_break for zn_speech"
+        );
+
+        // Changing words.len() invalidates that page entry cleanly.
+        let mut p0_extended = p0.clone();
+        p0_extended.push(mk_word("Extra.", 0.54, 0.25, 0.08, 0.014, 3));
+        let third = analyze_page_layout_cached(&cache, 0, &p0_extended);
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "words.len() change must recompute and replace cached layout"
+        );
+
+        // clear() purges all entries.
+        cache.clear();
+        let fourth = analyze_page_layout_cached(&cache, 0, &p0_extended);
+        assert!(
+            !Arc::ptr_eq(&third, &fourth),
+            "clear() must evict cached layout"
+        );
+    }
+
+    #[test]
+    fn forward_selection_provenance_handles_duplicates_hyphenation_and_cross_page_stitch() {
+        // Page 0: paragraph with duplicate phrase "neural models" and a hyphenated cross-page tail.
+        let p0 = vec![
+            mk_word("Early", 0.10, 0.18, 0.06, 0.015, 1),
+            mk_word("neural", 0.17, 0.18, 0.08, 0.015, 1),
+            mk_word("models", 0.26, 0.18, 0.08, 0.015, 1),
+            mk_word("outperform", 0.35, 0.18, 0.12, 0.015, 1),
+            mk_word("older", 0.48, 0.18, 0.06, 0.015, 1),
+            mk_word("neural", 0.10, 0.205, 0.08, 0.015, 2),
+            mk_word("models", 0.19, 0.205, 0.08, 0.015, 2),
+            mk_word("and", 0.28, 0.205, 0.04, 0.015, 2),
+            mk_word("conti-", 0.33, 0.205, 0.08, 0.015, 2),
+        ];
+        // Page 1: continuation of the hyphenated word.
+        let p1 = vec![
+            mk_word("nues", 0.10, 0.12, 0.06, 0.015, 1),
+            mk_word("improving", 0.17, 0.12, 0.11, 0.015, 1),
+            mk_word("accuracy.", 0.29, 0.12, 0.10, 0.015, 1),
+        ];
+
+        let doc = mk_doc(vec![p0, p1]);
+        let mut cache = ReadingViewCache::default();
+        let blocks = cache.selectable_blocks("Study", Some(&doc), &[], &[]);
+        assert_eq!(blocks.len(), 1);
+        let para_text = &blocks[0].text;
+        assert_eq!(
+            para_text,
+            "Early neural models outperform older neural models and continues improving accuracy."
+        );
+
+        // 1. Select the SECOND occurrence of "neural models" -> must map ONLY to words (0, 5) and (0, 6).
+        let second_start = para_text
+            .rfind("neural models")
+            .expect("second occurrence present");
+        let second_end = second_start + "neural models".len();
+        let sel_second = ReadingSelection {
+            anchor_block: 0,
+            anchor_offset: second_start,
+            focus_block: 0,
+            focus_offset: second_end,
+            dragging: false,
+            anchor_window_pos: (0.0, 0.0),
+        };
+        let (page, rects, words) = cache
+            .pdf_provenance_for_selection(&sel_second, &blocks, |pg| {
+                doc.page_words.get(pg).map(Vec::as_slice)
+            })
+            .expect("provenance must resolve for 2nd occurrence");
+        assert_eq!(page, 0);
+        assert_eq!(words, vec![(0, 5), (0, 6)]);
+        assert_eq!(rects.len(), 1);
+        assert!(
+            (rects[0].y - 0.205).abs() < 0.002,
+            "rect must be on line 2 (y=0.205), not line 1 (y=0.18): {rects:?}"
+        );
+
+        // 2. Select the cross-page hyphenated word "continues" -> must include BOTH (0, 8) and (1, 0).
+        let cont_start = para_text.find("continues").expect("continues present");
+        let cont_end = cont_start + "continues".len();
+        let sel_hyphen = ReadingSelection {
+            anchor_block: 0,
+            anchor_offset: cont_start,
+            focus_block: 0,
+            focus_offset: cont_end,
+            dragging: false,
+            anchor_window_pos: (0.0, 0.0),
+        };
+        let (h_page, h_rects, h_words) = cache
+            .pdf_provenance_for_selection(&sel_hyphen, &blocks, |pg| {
+                doc.page_words.get(pg).map(Vec::as_slice)
+            })
+            .expect("hyphenated cross-page word must resolve");
+        assert_eq!(h_page, 0);
+        assert_eq!(h_words, vec![(0, 8), (1, 0)]);
+        assert_eq!(h_rects.len(), 1);
+
+        // 3. Select exclusively on the stitched page-1 continuation ("improving accuracy.") -> primary_page == 1.
+        let p1_start = para_text.find("improving").expect("improving present");
+        let sel_p1 = ReadingSelection {
+            anchor_block: 0,
+            anchor_offset: p1_start,
+            focus_block: 0,
+            focus_offset: para_text.len(),
+            dragging: false,
+            anchor_window_pos: (0.0, 0.0),
+        };
+        let (p1_page, p1_rects, p1_words) = cache
+            .pdf_provenance_for_selection(&sel_p1, &blocks, |pg| {
+                doc.page_words.get(pg).map(Vec::as_slice)
+            })
+            .expect("page-1 stitched selection must resolve to page 1");
+        assert_eq!(p1_page, 1);
+        assert_eq!(p1_words, vec![(1, 1), (1, 2)]);
+        assert_eq!(p1_rects.len(), 1);
+        assert!((p1_rects[0].y - 0.12).abs() < 0.002);
+    }
+
+    #[test]
+    fn geometric_annotation_provenance_disambiguates_duplicates_and_supports_rect_only_annotations() {
+        let p0 = vec![
+            mk_word("Alpha", 0.10, 0.20, 0.07, 0.015, 1),
+            mk_word("beta", 0.18, 0.20, 0.06, 0.015, 1),
+            mk_word("gamma", 0.25, 0.20, 0.08, 0.015, 1),
+            mk_word("versus", 0.34, 0.20, 0.07, 0.015, 1),
+            mk_word("Alpha", 0.10, 0.23, 0.07, 0.015, 2),
+            mk_word("beta", 0.18, 0.23, 0.06, 0.015, 2),
+            mk_word("delta", 0.25, 0.23, 0.07, 0.015, 2),
+            mk_word("AI", 0.33, 0.23, 0.03, 0.015, 2),
+            mk_word("end.", 0.37, 0.23, 0.05, 0.015, 2),
+        ];
+        let doc = mk_doc(vec![p0]);
+        let mut cache = ReadingViewCache::default();
+        cache.ensure_tier_a("Geo Study", Some(&doc), &[], &[]);
+
+        // Annotation 1: duplicate phrase "Alpha beta" with rects ONLY over the 2nd occurrence (y=0.23).
+        let ann_dup = ReaderAnnotation {
+            id: "GEO_DUP".into(),
+            annotation_type: "highlight".into(),
+            text: Some("Alpha beta".into()),
+            comment: String::new(),
+            color: "#ffd400".into(),
+            page_index: 0,
+            rects: vec![NormalizedRect {
+                x: 0.10,
+                y: 0.23,
+                w: 0.145,
+                h: 0.016,
+            }],
+            author_name: String::new(),
+            tags: Vec::new(),
+            ink_paths: Vec::new(),
+        };
+        // Annotation 2: rect-only annotation (`text: None`) over "AI" (even though < 3 chars & no text!).
+        let ann_rect_only = ReaderAnnotation {
+            id: "GEO_RECT_ONLY".into(),
+            annotation_type: "underline".into(),
+            text: None,
+            comment: String::new(),
+            color: "#2ea8e5".into(),
+            page_index: 0,
+            rects: vec![NormalizedRect {
+                x: 0.33,
+                y: 0.23,
+                w: 0.032,
+                h: 0.016,
+            }],
+            author_name: String::new(),
+            tags: Vec::new(),
+            ink_paths: Vec::new(),
+        };
+
+        cache.ensure_tier_b(
+            Some(&doc),
+            &[ann_dup, ann_rect_only],
+            "",
+            PageAppearance::Normal,
+            rgb(0x2563EB).into(),
+            rgb(0x0D9488).into(),
+            rgb(0xF59E0B).into(),
+        );
+
+        let model = cache.tier_a.as_ref().expect("tier_a built");
+        let para_text = span_source_text(model, &model.span_sources[0]);
+        assert_eq!(para_text, "Alpha beta gamma versus Alpha beta delta AI end.");
+        let layout = &cache.tier_b_spans[0];
+
+        let highlighted: Vec<(Range<usize>, &str)> = layout
+            .highlights
+            .iter()
+            .map(|(r, _)| (r.clone(), &para_text[r.clone()]))
+            .collect();
+
+        // Exactly 2 highlights: ONLY the 2nd "Alpha beta" (not the 1st at byte 0!) and rect-only "AI".
+        assert_eq!(highlighted.len(), 2, "expected 2 geometric spans, got {highlighted:?}");
+        let second_alpha_start = para_text.rfind("Alpha beta").unwrap();
+        assert_eq!(
+            highlighted[0],
+            (
+                second_alpha_start..second_alpha_start + "Alpha beta".len(),
+                "Alpha beta"
+            )
+        );
+        let ai_start = para_text.find("AI").unwrap();
+        assert_eq!(highlighted[1], (ai_start..ai_start + 2, "AI"));
+    }
+
+    #[test]
+    fn match_read_aloud_words_returns_exact_sentence_and_active_word_spans() {
+        let p0 = vec![
+            mk_word("First", 0.10, 0.20, 0.06, 0.015, 1),
+            mk_word("sentence", 0.17, 0.20, 0.10, 0.015, 1),
+            mk_word("ends.", 0.28, 0.20, 0.06, 0.015, 1),
+            mk_word("Second", 0.35, 0.20, 0.08, 0.015, 1),
+            mk_word("sentence", 0.44, 0.20, 0.10, 0.015, 1),
+            mk_word("conti-", 0.55, 0.20, 0.08, 0.015, 1),
+        ];
+        let p1 = vec![
+            mk_word("nues", 0.10, 0.12, 0.06, 0.015, 1),
+            mk_word("here.", 0.17, 0.12, 0.06, 0.015, 1),
+        ];
+
+        let doc = mk_doc(vec![p0, p1]);
+        let mut cache = ReadingViewCache::default();
+        cache.ensure_tier_a("Read Aloud Study", Some(&doc), &[], &[]);
+
+        // Match second sentence spanning page 0 and page 1, with active word on hyphenated "continues".
+        let sentence_words = [(0, 3), (0, 4), (0, 5), (1, 0), (1, 1)];
+        let active_words = [(0, 5), (1, 0)];
+        let (child_idx, span_slot, sent_range, word_range) = cache
+            .match_read_aloud_words(&sentence_words, &active_words)
+            .expect("Read Aloud words should resolve via word_to_span");
+
+        let model = cache.tier_a.as_ref().expect("tier_a built");
+        assert_eq!(model.span_sources[span_slot].item_vec_idx, child_idx);
+        let para_text = span_source_text(model, &model.span_sources[span_slot]);
+        assert_eq!(&para_text[sent_range], "Second sentence continues here.");
+        let wr = word_range.expect("active word range must be present");
+        assert_eq!(&para_text[wr], "continues");
+
+        // Empty active_words still resolves sentence_range with `None` word_range.
+        let (_, _, sent_range2, word_range2) = cache
+            .match_read_aloud_words(&[(0, 0), (0, 1), (0, 2)], &[])
+            .expect("first sentence must resolve");
+        assert_eq!(&para_text[sent_range2], "First sentence ends.");
+        assert_eq!(word_range2, None);
+    }
+
+    #[test]
+    fn bidirectional_scroll_sync_maps_pdf_positions_and_scroll_y_accurately() {
+        let p0 = vec![
+            mk_word("1.", 0.10, 0.12, 0.03, 0.022, 0),
+            mk_word("Intro", 0.14, 0.12, 0.08, 0.022, 0),
+            mk_word("Upper", 0.10, 0.24, 0.07, 0.015, 1),
+            mk_word("paragraph", 0.18, 0.24, 0.11, 0.015, 1),
+            mk_word("text.", 0.30, 0.24, 0.06, 0.015, 1),
+            mk_word("Lower", 0.10, 0.62, 0.07, 0.015, 2),
+            mk_word("paragraph", 0.18, 0.62, 0.11, 0.015, 2),
+            mk_word("text.", 0.30, 0.62, 0.06, 0.015, 2),
+        ];
+        let p1 = vec![
+            mk_word("2.", 0.10, 0.14, 0.03, 0.022, 0),
+            mk_word("Results", 0.14, 0.14, 0.10, 0.022, 0),
+            mk_word("Second", 0.10, 0.45, 0.08, 0.015, 1),
+            mk_word("page", 0.19, 0.45, 0.06, 0.015, 1),
+            mk_word("body.", 0.26, 0.45, 0.06, 0.015, 1),
+        ];
+
+        let doc = mk_doc(vec![p0, p1]);
+        let mut cache = ReadingViewCache::default();
+        cache.ensure_tier_a("Scroll Sync Study", Some(&doc), &[], &[]);
+        cache.ensure_layout(&ReadingViewOptions::default(), 960.0, 1.0);
+
+        let model = cache.tier_a.as_ref().expect("tier_a built");
+        assert_eq!(model.item_page_bounds.len(), model.items.len());
+
+        // Forward: PDF (page, y_frac) -> Reading View child_index
+        let c_p0_upper = cache.child_for_pdf_position(0, 0.245).expect("p0 upper");
+        let c_p0_lower = cache.child_for_pdf_position(0, 0.625).expect("p0 lower");
+        let c_p1_heading = cache.child_for_pdf_position(1, 0.15).expect("p1 heading");
+        let c_p1_body = cache.child_for_pdf_position(1, 0.46).expect("p1 body");
+        assert!(
+            c_p0_upper < c_p0_lower && c_p0_lower < c_p1_heading && c_p1_heading < c_p1_body,
+            "child indices must strictly increase in reading order: {:?}",
+            (c_p0_upper, c_p0_lower, c_p1_heading, c_p1_body)
+        );
+
+        // Reverse: scroll_y = 0.0 (TitleHeader) maps to (0, 0.0).
+        assert_eq!(cache.pdf_position_for_scroll_y(0.0), Some((0, 0.0)));
+
+        // Round-trip: scrolling to the midpoint of each block maps back to the same page and child.
+        let midpoints: Vec<(usize, usize, f32)> = {
+            let store = cache.heights.borrow();
+            [
+                (c_p0_upper, 0usize),
+                (c_p0_lower, 0usize),
+                (c_p1_heading, 1usize),
+                (c_p1_body, 1usize),
+            ]
+            .into_iter()
+            .map(|(child, page)| {
+                let top = store.height_index.block_top(child).unwrap();
+                let h = store.height_index.block_height(child).unwrap();
+                (child, page, top + h * 0.5)
+            })
+            .collect()
+        };
+        for (expected_child, expected_page, mid_scroll_y) in midpoints {
+            let (got_page, got_y) = cache
+                .pdf_position_for_scroll_y(mid_scroll_y)
+                .expect("scroll_y should resolve to PDF position");
+            assert_eq!(got_page, expected_page);
+            assert_eq!(
+                cache.child_for_pdf_position(got_page, got_y),
+                Some(expected_child),
+                "round-trip child_for_pdf_position({got_page}, {got_y}) must land back on child {expected_child}"
+            );
+        }
     }
 }

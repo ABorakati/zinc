@@ -2,6 +2,7 @@
 //! margin stamps, and find headings, displayed equations and paragraph breaks.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use crate::symbols::{is_math_char, is_relation_or_big_operator};
 
@@ -13,6 +14,25 @@ pub trait PlacedWord {
     fn rect(&self) -> (f32, f32, f32, f32);
     /// Line number on its page (words on one line share it).
     fn line(&self) -> u32;
+    /// True when the word came from rotated vertical text (e.g., 90/270-degree margin stamp).
+    fn is_vertical(&self) -> bool {
+        false
+    }
+}
+
+/// A line of words produced by external layout analysis (e.g. XY-Cut++).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutLine {
+    /// Original indices into the page's `words: &[W]` slice, in reading order.
+    pub word_indices: Vec<usize>,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    /// Optional pre-assembled line text; if empty, joined from `word_indices`.
+    pub text: String,
+    /// True when layout analysis detected a structural region/sidebar break before this line.
+    pub force_break: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,9 +47,8 @@ pub(crate) enum LineKind {
 #[derive(Debug, Clone)]
 pub(crate) struct Line {
     pub page: usize,
-    /// Word indexes on the page, `start..end`.
-    pub start: usize,
-    pub end: usize,
+    /// Original word indices on the page, in reading order (may be non-contiguous).
+    pub words: Vec<usize>,
     pub x0: f32,
     pub y0: f32,
     pub x1: f32,
@@ -40,6 +59,8 @@ pub(crate) struct Line {
     pub label: Option<String>,
     /// A new paragraph starts with this line.
     pub para_before: bool,
+    /// Layout analysis detected a structural region/sidebar break before this line.
+    pub force_break: bool,
 }
 
 impl Line {
@@ -65,17 +86,24 @@ fn continues_line(l: &Line, x: f32, y: f32, h: f32) -> bool {
     overlap >= shorter * 0.3 && x >= l.x0 && x - l.x1 <= 0.02
 }
 
-/// Group a page's words into lines.
+/// Group a page's non-vertical words into lines.
 fn page_lines<W: PlacedWord>(page: usize, words: &[W]) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     for (i, w) in words.iter().enumerate() {
+        if w.is_vertical() {
+            continue;
+        }
         let (x, y, ww, hh) = w.rect();
         let same = lines.last().is_some_and(|l| {
-            l.end == i && (words[l.start].line() == w.line() || continues_line(l, x, y, hh))
+            l.words
+                .first()
+                .and_then(|&first| words.get(first))
+                .is_some_and(|fw| fw.line() == w.line())
+                || continues_line(l, x, y, hh)
         });
         if same {
             if let Some(l) = lines.last_mut() {
-                l.end = i + 1;
+                l.words.push(i);
                 l.x0 = l.x0.min(x);
                 l.y0 = l.y0.min(y);
                 l.x1 = l.x1.max(x + ww);
@@ -86,8 +114,7 @@ fn page_lines<W: PlacedWord>(page: usize, words: &[W]) -> Vec<Line> {
         } else {
             lines.push(Line {
                 page,
-                start: i,
-                end: i + 1,
+                words: vec![i],
                 x0: x,
                 y0: y,
                 x1: x + ww,
@@ -96,6 +123,7 @@ fn page_lines<W: PlacedWord>(page: usize, words: &[W]) -> Vec<Line> {
                 kind: LineKind::Body,
                 label: None,
                 para_before: false,
+                force_break: false,
             });
         }
     }
@@ -147,8 +175,40 @@ fn in_margin_zone(l: &Line) -> bool {
     l.y1 < TOP_ZONE || l.y0 > BOTTOM_ZONE
 }
 
-/// Mark running headers and footers, page numbers, line numbers and margin stamps.
-fn mark_furniture(lines: &mut [Line], page_count: usize) {
+pub(crate) fn layout_line_in_margin_zone(l: &LayoutLine) -> bool {
+    l.y1 < TOP_ZONE || l.y0 > BOTTOM_ZONE
+}
+
+pub(crate) fn join_layout_line_text<W: PlacedWord>(words: &[W], indices: &[usize]) -> String {
+    let mut cap = 0usize;
+    let mut count = 0usize;
+    for &idx in indices {
+        if let Some(w) = words.get(idx) {
+            cap += w.text().len();
+            count += 1;
+        }
+    }
+    if count > 1 {
+        cap += count - 1;
+    }
+    let mut joined = String::with_capacity(cap);
+    let mut first = true;
+    for &idx in indices {
+        if let Some(w) = words.get(idx) {
+            if !first {
+                joined.push(' ');
+            }
+            joined.push_str(w.text());
+            first = false;
+        }
+    }
+    joined
+}
+
+/// Mark running headers and footers, page numbers, line numbers and margin stamps
+/// on `lines[..own]`, using all `lines` (which may include nearby margin lines) to detect
+/// repeating headers and footers.
+fn mark_furniture(lines: &mut [Line], own: usize, page_count: usize) {
     let mut pages_with_key: HashMap<String, HashSet<usize>> = HashMap::new();
     for l in lines.iter().filter(|l| in_margin_zone(l)) {
         pages_with_key
@@ -156,20 +216,24 @@ fn mark_furniture(lines: &mut [Line], page_count: usize) {
             .or_default()
             .insert(l.page);
     }
-    for l in lines.iter_mut() {
-        let lower = l.text.to_lowercase();
+    for l in &mut lines[..own] {
+        let in_margin = in_margin_zone(l);
         let digits_only = l.text.chars().all(|c| c.is_ascii_digit() || c.is_whitespace());
         let repeated = page_count >= 2
-            && in_margin_zone(l)
+            && in_margin
             && pages_with_key
                 .get(&furniture_key(&l.text))
                 .is_some_and(|p| p.len() >= 2);
-        let page_number = in_margin_zone(l) && is_page_number(&l.text);
-        let stamp = lower.starts_with("arxiv:")
-            || (in_margin_zone(l) && lower.contains("downloaded from"));
-        // Review copies number their lines in the margin.
+        let page_number = in_margin && is_page_number(&l.text);
         let line_number = digits_only && (l.x1 < 0.1 || l.x0 > 0.9);
-        if repeated || page_number || stamp || line_number {
+        if repeated || page_number || line_number {
+            l.kind = LineKind::Furniture;
+            continue;
+        }
+        let lower = l.text.to_lowercase();
+        let stamp = lower.starts_with("arxiv:")
+            || (in_margin && lower.contains("downloaded from"));
+        if stamp {
             l.kind = LineKind::Furniture;
         }
     }
@@ -310,17 +374,36 @@ fn median(mut v: Vec<f32>) -> Option<f32> {
     Some(v[v.len() / 2])
 }
 
+/// Local window of up to 6 lines on each side of `i`, bounded by `force_break` region boundaries.
+fn region_window(lines: &[Line], i: usize) -> Range<usize> {
+    let min_lo = i.saturating_sub(6);
+    let mut lo = i;
+    while lo > min_lo && !lines[lo].force_break {
+        lo -= 1;
+    }
+    let max_hi = (i + 7).min(lines.len());
+    let mut hi = i + 1;
+    while hi < max_hi && !lines[hi].force_break {
+        hi += 1;
+    }
+    lo..hi
+}
+
 /// Classify lines on one page and mark paragraph starts.
 fn mark_structure(lines: &mut [Line]) {
     let body_heights: Vec<f32> = lines
         .iter()
-        .filter(|l| l.kind == LineKind::Body && l.end - l.start >= 3)
+        .filter(|l| l.kind == LineKind::Body && l.words.len() >= 3)
         .map(Line::height)
         .collect();
     let lh = median(body_heights).unwrap_or(0.012).max(0.004);
     let steps: Vec<f32> = lines
         .windows(2)
-        .filter(|w| w[0].kind == LineKind::Body && w[1].kind == LineKind::Body)
+        .filter(|w| {
+            w[0].kind == LineKind::Body
+                && w[1].kind == LineKind::Body
+                && !w[1].force_break
+        })
         .map(|w| w[1].y0 - w[0].y0)
         .filter(|d| *d > lh * 0.5 && *d < lh * 3.0)
         .collect();
@@ -332,22 +415,46 @@ fn mark_structure(lines: &mut [Line]) {
         .fold(0.0f32, f32::max)
         .max(0.05);
 
-    for l in lines.iter_mut().filter(|l| l.kind == LineKind::Body) {
+    // Local column width per line (bounded by region breaks and column x0), falling back to `widest`
+    // for isolated/centered lines so multi-column and sidebar headings use their column's width.
+    let n = lines.len();
+    let col_widths: Vec<f32> = (0..n)
+        .map(|i| {
+            let win = region_window(lines, i);
+            let x0 = lines[i].x0;
+            let other_max = (win.start..win.end)
+                .filter(|&j| {
+                    j != i
+                        && lines[j].kind == LineKind::Body
+                        && (lines[j].x0 - x0).abs() < 0.12
+                })
+                .map(|j| lines[j].x1 - lines[j].x0)
+                .fold(0.0f32, f32::max);
+            if other_max > 0.0 {
+                other_max.max(lines[i].x1 - x0).max(0.05)
+            } else {
+                widest
+            }
+        })
+        .collect();
+
+    for (l, &col_w) in lines.iter_mut().zip(&col_widths) {
+        if l.kind != LineKind::Body {
+            continue;
+        }
         if let Some(label) = equation_line(&l.text) {
             l.kind = LineKind::Equation;
             l.label = label;
-        } else if heading_line(&l.text, (l.x1 - l.x0) / widest) {
+        } else if heading_line(&l.text, (l.x1 - l.x0) / col_w) {
             l.kind = LineKind::Heading;
         }
     }
 
-    // Right edge of the column each line sits in, from full-looking lines nearby.
-    let n = lines.len();
+    // Right edge of the column each line sits in, from full-looking lines nearby in the same region.
     let right_edges: Vec<f32> = (0..n)
         .map(|i| {
-            let lo = i.saturating_sub(6);
-            let hi = (i + 7).min(n);
-            lines[lo..hi]
+            let win = region_window(lines, i);
+            lines[win]
                 .iter()
                 .filter(|o| o.kind == LineKind::Body && (o.x0 - lines[i].x0).abs() < 0.12)
                 .map(|o| o.x1)
@@ -356,11 +463,17 @@ fn mark_structure(lines: &mut [Line]) {
         .collect();
 
     let mut prev: Option<usize> = None;
+    let mut pending_force_break = false;
     for i in 0..n {
+        if lines[i].force_break {
+            pending_force_break = true;
+        }
         if lines[i].kind == LineKind::Furniture {
             continue;
         }
+        let force_break = std::mem::take(&mut pending_force_break);
         let Some(p) = prev else {
+            lines[i].para_before = force_break;
             prev = Some(i);
             continue;
         };
@@ -383,7 +496,8 @@ fn mark_structure(lines: &mut [Line]) {
         let column_jump = gap < -lh;
         let short = right_edges[p] - a.x1 > 0.06;
         let indented = b.x0 > a.x0 + 0.012 && !column_jump;
-        let para = new_block
+        let para = force_break
+            || new_block
             || (a.ends_sentence() && (short || indented || big_gap))
             || (big_gap && !column_jump && !a.text.ends_with(['-', ',']));
         lines[i].para_before = para;
@@ -401,21 +515,101 @@ pub(crate) fn analyse_page<W: PlacedWord>(page: usize, words: &[W], nearby: &[&[
         let stand_in = usize::MAX - k;
         all.extend(page_lines(stand_in, other).into_iter().filter(in_margin_zone));
     }
-    mark_furniture(&mut all, 1 + nearby.len());
+    mark_furniture(&mut all, own, 1 + nearby.len());
+    all.truncate(own);
+    mark_structure(&mut all);
+    all
+}
+
+/// Classify pre-analyzed layout lines (e.g. from XY-Cut++) on one page.
+/// `nearby_lines` are the layout lines of pages around it, used only to recognise running headers
+/// and footers that repeat from page to page.
+pub(crate) fn analyse_analyzed_page<W: PlacedWord>(
+    page: usize,
+    words: &[W],
+    lines: &[LayoutLine],
+    nearby_lines: &[&[LayoutLine]],
+) -> Vec<Line> {
+    let mut all = Vec::with_capacity(lines.len());
+    for l in lines {
+        if l.word_indices.is_empty() {
+            continue;
+        }
+        let mut valid_words = Vec::with_capacity(l.word_indices.len());
+        for &idx in &l.word_indices {
+            if idx < words.len() {
+                valid_words.push(idx);
+            }
+        }
+        if valid_words.is_empty() {
+            continue;
+        }
+        let text = if !l.text.is_empty() {
+            l.text.clone()
+        } else {
+            join_layout_line_text(words, &valid_words)
+        };
+        all.push(Line {
+            page,
+            words: valid_words,
+            x0: l.x0,
+            y0: l.y0,
+            x1: l.x1,
+            y1: l.y1,
+            text,
+            kind: LineKind::Body,
+            label: None,
+            para_before: false,
+            force_break: l.force_break,
+        });
+    }
+    let own = all.len();
+    for (k, other) in nearby_lines.iter().enumerate() {
+        let stand_in = usize::MAX - k;
+        for l in *other {
+            if layout_line_in_margin_zone(l) && !l.text.is_empty() {
+                all.push(Line {
+                    page: stand_in,
+                    words: Vec::new(),
+                    x0: l.x0,
+                    y0: l.y0,
+                    x1: l.x1,
+                    y1: l.y1,
+                    text: l.text.clone(),
+                    kind: LineKind::Body,
+                    label: None,
+                    para_before: false,
+                    force_break: false,
+                });
+            }
+        }
+    }
+    mark_furniture(&mut all, own, 1 + nearby_lines.len());
     all.truncate(own);
     mark_structure(&mut all);
     all
 }
 
 /// Whether the first line of a page starts a new paragraph, given the last line read before
-/// it: a page turn starts one only when the last line closed one.
+/// it: a page turn starts one only when the last line closed one (or the new page begins with a
+/// structural region break).
 pub(crate) fn mark_page_turn(last: Option<&Line>, lines: &mut [Line]) {
-    if let (Some(last), Some(first)) = (
-        last,
-        lines.iter_mut().find(|l| l.kind != LineKind::Furniture),
-    ) {
-        let short_end = last.x1 < 0.6 && last.ends_sentence();
-        first.para_before = first.kind != LineKind::Body || last.kind != LineKind::Body || short_end;
+    if let Some(last) = last {
+        let mut saw_force_break = false;
+        for first in lines.iter_mut() {
+            if first.force_break {
+                saw_force_break = true;
+            }
+            if first.kind == LineKind::Furniture {
+                continue;
+            }
+            let short_end = last.x1 < 0.6 && last.ends_sentence();
+            first.para_before = saw_force_break
+                || first.kind != LineKind::Body
+                || last.kind != LineKind::Body
+                || short_end;
+            break;
+        }
     }
 }
 

@@ -590,6 +590,7 @@ mod tests {
             w,
             h,
             line,
+            vertical: false,
         }
     }
 

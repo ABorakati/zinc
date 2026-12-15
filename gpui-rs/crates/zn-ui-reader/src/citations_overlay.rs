@@ -2969,6 +2969,7 @@ mod tests {
                 w,
                 h: 0.015,
                 line,
+                vertical: false,
             });
             x += w + 0.008;
         }

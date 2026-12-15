@@ -7,7 +7,10 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{analyse_page, mark_page_turn, Line, LineKind, PlacedWord};
+use crate::layout::{
+    analyse_analyzed_page, analyse_page, join_layout_line_text, layout_line_in_margin_zone,
+    mark_page_turn, LayoutLine, Line, LineKind, PlacedWord,
+};
 use crate::replace::{compile_all, CompiledReplacement, Replacement};
 use crate::verbalize::{is_formula, speak_word, WordContext};
 
@@ -139,6 +142,9 @@ pub struct SpeechDocument {
     pub sentences: Vec<Sentence>,
     /// Position of each page in reading order.
     page_rank: HashMap<usize, usize>,
+    /// Per-page dense reading-order index (`0, 1, 2, ...`) for words on pages reordered by
+    /// layout analysis (e.g. XY-Cut++ multi-column PDFs).
+    word_order: HashMap<WordRef, usize>,
 }
 
 impl SpeechDocument {
@@ -149,12 +155,69 @@ impl SpeechDocument {
     ) -> Self {
         let pages: Vec<(usize, &'a [W])> = pages.into_iter().collect();
         let mut stream = SpeechStream::new(options);
+        let mut nearby: Vec<&[W]> = Vec::with_capacity(NEARBY * 2);
         for (k, (page, words)) in pages.iter().enumerate() {
-            let nearby: Vec<&[W]> = (k.saturating_sub(NEARBY)..(k + NEARBY + 1).min(pages.len()))
-                .filter(|&j| j != k)
-                .map(|j| pages[j].1)
-                .collect();
+            nearby.clear();
+            let lo = k.saturating_sub(NEARBY);
+            let hi = (k + NEARBY + 1).min(pages.len());
+            for (j, (_, other_words)) in pages.iter().enumerate().take(hi).skip(lo) {
+                if j != k {
+                    nearby.push(*other_words);
+                }
+            }
             stream.push_page(*page, words, &nearby);
+        }
+        stream.finish();
+        stream.take()
+    }
+
+    /// Build the sentences from each page's words and pre-computed layout lines (e.g. from
+    /// XY-Cut++), pages in reading order.
+    pub fn build_analyzed<'a, W: PlacedWord + 'a>(
+        pages: impl IntoIterator<Item = (usize, &'a [W], &'a [LayoutLine])>,
+        options: &SpeechOptions,
+    ) -> Self {
+        let pages: Vec<(usize, &'a [W], &'a [LayoutLine])> = pages.into_iter().collect();
+        // If any page has margin-zone LayoutLines with empty pre-assembled text, materialize
+        // their text once so nearby-page furniture detection can match repeated headers/footers.
+        let nearby_overrides: Vec<Option<Vec<LayoutLine>>> = pages
+            .iter()
+            .map(|(_, words, lines)| {
+                let needs_text = lines
+                    .iter()
+                    .any(|l| l.text.is_empty() && layout_line_in_margin_zone(l));
+                if !needs_text {
+                    return None;
+                }
+                let margin_lines = lines
+                    .iter()
+                    .filter(|l| layout_line_in_margin_zone(l))
+                    .map(|l| {
+                        let mut c = l.clone();
+                        if c.text.is_empty() {
+                            c.text = join_layout_line_text(words, &l.word_indices);
+                        }
+                        c
+                    })
+                    .collect();
+                Some(margin_lines)
+            })
+            .collect();
+
+        let mut stream = SpeechStream::new(options);
+        let mut nearby: Vec<&[LayoutLine]> = Vec::with_capacity(NEARBY * 2);
+        for (k, (page, words, lines)) in pages.iter().enumerate() {
+            nearby.clear();
+            let lo = k.saturating_sub(NEARBY);
+            let hi = (k + NEARBY + 1).min(pages.len());
+            for j in lo..hi {
+                if j == k {
+                    continue;
+                }
+                let slice = nearby_overrides[j].as_deref().unwrap_or(pages[j].2);
+                nearby.push(slice);
+            }
+            stream.push_analyzed_page(*page, words, lines, &nearby);
         }
         stream.finish();
         stream.take()
@@ -164,6 +227,7 @@ impl SpeechDocument {
     pub fn append(&mut self, more: SpeechDocument) {
         self.sentences.extend(more.sentences);
         self.page_rank.extend(more.page_rank);
+        self.word_order.extend(more.word_order);
     }
 
     /// The page has been turned into sentences.
@@ -172,7 +236,10 @@ impl SpeechDocument {
     }
 
     fn rank(&self, w: WordRef) -> (usize, usize) {
-        (self.page_rank.get(&w.page).copied().unwrap_or(usize::MAX), w.word)
+        (
+            self.page_rank.get(&w.page).copied().unwrap_or(usize::MAX),
+            self.word_order.get(&w).copied().unwrap_or(w.word),
+        )
     }
 
     /// The sentence holding this word, if it is read at all.
@@ -232,6 +299,8 @@ pub struct SpeechStream {
     sentences: Vec<Sentence>,
     /// Pages pushed since the last [`Self::take`], with their place in reading order.
     page_rank: HashMap<usize, usize>,
+    /// Per-page reading-order index for words pushed since the last [`Self::take`] on reordered pages.
+    word_order: HashMap<WordRef, usize>,
     pages_pushed: usize,
     paragraph: usize,
     /// Something has been read in paragraph number `paragraph`.
@@ -252,6 +321,7 @@ impl SpeechStream {
             rules: compile_all(&options.replacements),
             sentences: Vec::new(),
             page_rank: HashMap::new(),
+            word_order: HashMap::new(),
             pages_pushed: 0,
             paragraph: 0,
             para_has_content: false,
@@ -265,15 +335,71 @@ impl SpeechStream {
     /// Add the next page in reading order. `nearby` are the words of up to [`NEARBY`] pages on
     /// each side, used only to recognise running headers and footers.
     pub fn push_page<W: PlacedWord>(&mut self, page: usize, words: &[W], nearby: &[&[W]]) {
+        let lines = analyse_page(page, words, nearby);
+        self.push_lines(page, words, lines);
+    }
+
+    /// Add the next page in reading order using pre-computed layout lines (e.g. from XY-Cut++).
+    /// `nearby_lines` are the layout lines of up to [`NEARBY`] pages on each side, used only to
+    /// recognise running headers and footers.
+    pub fn push_analyzed_page<W: PlacedWord>(
+        &mut self,
+        page: usize,
+        words: &[W],
+        lines: &[LayoutLine],
+        nearby_lines: &[&[LayoutLine]],
+    ) {
+        let lines = analyse_analyzed_page(page, words, lines, nearby_lines);
+        self.push_lines(page, words, lines);
+    }
+
+    fn push_lines<W: PlacedWord>(&mut self, page: usize, words: &[W], mut lines: Vec<Line>) {
         self.page_rank.insert(page, self.pages_pushed);
         self.pages_pushed += 1;
-        let mut lines = analyse_page(page, words, nearby);
+        self.record_word_order(&lines);
         mark_page_turn(self.last_line.as_ref(), &mut lines);
         if let Some(last) = lines.iter().rev().find(|l| l.kind != LineKind::Furniture) {
             self.last_line = Some(last.clone());
         }
         self.run(&lines, words);
         self.make_finished_sentences();
+    }
+
+    fn record_word_order(&mut self, lines: &[Line]) {
+        let mut prev: Option<usize> = None;
+        let mut total = 0usize;
+        let mut monotonic = true;
+        for line in lines {
+            total += line.words.len();
+            if monotonic {
+                for &w in &line.words {
+                    if prev.is_some_and(|p| w <= p) {
+                        monotonic = false;
+                        break;
+                    }
+                    prev = Some(w);
+                }
+            }
+        }
+        if monotonic {
+            return;
+        }
+        self.word_order.reserve(total);
+        let mut ord = 0usize;
+        for line in lines {
+            for &word in &line.words {
+                self.word_order
+                    .entry(WordRef {
+                        page: line.page,
+                        word,
+                    })
+                    .or_insert_with(|| {
+                        let idx = ord;
+                        ord += 1;
+                        idx
+                    });
+            }
+        }
     }
 
     /// No more pages: the last paragraph is complete.
@@ -286,6 +412,7 @@ impl SpeechStream {
         SpeechDocument {
             sentences: std::mem::take(&mut self.sentences),
             page_rank: std::mem::take(&mut self.page_rank),
+            word_order: std::mem::take(&mut self.word_order),
         }
     }
 }
@@ -565,28 +692,29 @@ fn tokens_of<W: PlacedWord>(lines: &[&Line], words: &[W]) -> Vec<Token> {
 
 /// Add a line's words, joining a word hyphenated across the line break.
 fn append_line<W: PlacedWord>(tokens: &mut Vec<Token>, line: &Line, words: &[W]) {
-    for (k, i) in (line.start..line.end).enumerate() {
-        let text = words.get(i).map(|w| w.text()).unwrap_or("").to_owned();
-        if text.is_empty() {
+    let mut first = true;
+    for &i in &line.words {
+        let Some(text) = words.get(i).map(PlacedWord::text).filter(|t| !t.is_empty()) else {
             continue;
-        }
+        };
         let w = WordRef {
             page: line.page,
             word: i,
         };
-        if k == 0
-            && let Some(prev) = tokens.last_mut().filter(|t| ends_with_hyphen(&t.text))
-        {
-            let next_lower = text.chars().next().is_some_and(char::is_lowercase);
-            if next_lower || prev.text.ends_with('\u{00AD}') {
-                prev.text.pop();
+        if first {
+            first = false;
+            if let Some(prev) = tokens.last_mut().filter(|t| ends_with_hyphen(&t.text)) {
+                let next_lower = text.chars().next().is_some_and(char::is_lowercase);
+                if next_lower || prev.text.ends_with('\u{00AD}') {
+                    prev.text.pop();
+                }
+                prev.text.push_str(text);
+                prev.words.push(w);
+                continue;
             }
-            prev.text.push_str(&text);
-            prev.words.push(w);
-            continue;
         }
         tokens.push(Token {
-            text,
+            text: text.to_owned(),
             words: vec![w],
         });
     }

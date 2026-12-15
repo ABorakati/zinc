@@ -324,6 +324,7 @@ mod native {
                 w: w.width,
                 h: w.height,
                 line: w.line,
+                vertical: false,
             })
             .collect()
     }

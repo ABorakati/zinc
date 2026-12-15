@@ -476,7 +476,7 @@ fn find_word_run(words: &[String], needle: &str, from: usize) -> Option<(usize, 
 }
 
 /// Boxes for `words`, one per line, with the same line grouping the PDF view uses for selections.
-fn words_to_line_rects(words: &[&TextWord]) -> Vec<NormalizedRect> {
+pub(crate) fn words_to_line_rects(words: &[&TextWord]) -> Vec<NormalizedRect> {
     let mut rects: Vec<NormalizedRect> = Vec::new();
     let mut current: Option<(u32, NormalizedRect)> = None;
     for w in words {
@@ -654,6 +654,7 @@ mod tests {
             w: 0.05,
             h: 0.012,
             line,
+            vertical: false,
         }
     }
 

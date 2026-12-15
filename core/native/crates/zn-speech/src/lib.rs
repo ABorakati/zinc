@@ -30,7 +30,7 @@ pub use document::{
     MathReading, Sentence, SentenceKind, SpeechDocument, SpeechOptions, SpeechStream, SpokenSpan,
     WordRef, NEARBY,
 };
-pub use layout::PlacedWord;
+pub use layout::{LayoutLine, PlacedWord};
 pub use replace::{compile_all, CompiledReplacement, Replacement};
 pub use verbalize::{speak_word, WordContext};
 

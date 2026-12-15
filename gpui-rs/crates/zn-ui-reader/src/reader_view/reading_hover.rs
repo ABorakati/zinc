@@ -356,8 +356,16 @@ impl ReaderView {
             return;
         };
 
+        let provenance = {
+            let blocks = self.reading_text_blocks.borrow();
+            let cache = self.reading_cache.borrow();
+            cache
+                .pdf_provenance_for_selection(&sel, &blocks, |p| self.read_aloud_words(p))
+                .filter(|(_, prov_rects, _)| !prov_rects.is_empty())
+                .map(|(prov_page, prov_rects, _)| (prov_page, prov_rects))
+        };
         // A paragraph that continues onto the next page may have its text there.
-        let (page_index, rects) = {
+        let (page_index, rects) = provenance.unwrap_or_else(|| {
             let pages = self
                 .doc
                 .as_deref()
@@ -374,7 +382,7 @@ impl ReaderView {
                         .map(|rects| (page_index + 1, rects))
                 })
                 .unwrap_or_else(|| (page_index, fallback_selection_rects()))
-        };
+        });
         self.selection = Some(TextSelection {
             page_index,
             anchor: (0.0, 0.0),
@@ -710,9 +718,18 @@ impl ReaderView {
             .and_then(|layout| {
                 self.build_internal_link_card(layout, render_scale, link_card_section)
             });
-        let read_aloud_highlight = if self.state.read(cx).read_aloud.highlight_sentence {
+        let (highlight_sentence, highlight_word) = {
+            let ra = &self.state.read(cx).read_aloud;
+            (ra.highlight_sentence, ra.highlight_word)
+        };
+        let read_aloud_highlight = if highlight_sentence {
             self.reading_view_read_aloud_match()
                 .map(|(_, span_slot, range)| (span_slot, range))
+        } else {
+            None
+        };
+        let read_aloud_word_highlight = if highlight_word {
+            self.reading_view_read_aloud_word_match()
         } else {
             None
         };
@@ -731,6 +748,7 @@ impl ReaderView {
             floating_bar: self.reading_floating_bar(theme, cx),
             floating_bar_anchor: self.reading_floating_anchor,
             read_aloud_highlight,
+            read_aloud_word_highlight,
         }
     }
 

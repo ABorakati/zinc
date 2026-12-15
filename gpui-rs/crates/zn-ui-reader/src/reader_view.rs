@@ -51,6 +51,7 @@ use crate::pdf_engine::{
 use crate::reading_view::{
     ReadingFigureAsset, ReadingLightbox, ReadingLightboxTable, ReadingViewAction, ReadingViewCache,
     ReadingViewOptions, canonical_figure_key, render_reading_view_cached,
+    request_reading_child_jump,
 };
 use crate::references_engine::{
     CitedByEntry, ExtractedReference, ReaderDocumentAnalysis, demo_cited_by_for_title,
@@ -2337,6 +2338,57 @@ impl ReaderView {
         if self.reading_view != on {
             self.close_popover(cx);
             self.reading_view = on;
+            if on {
+                let raw_page = self.raw_page_index(self.current_page);
+                let y_frac = {
+                    let page = self.page_bounds.borrow().get(&raw_page).copied();
+                    let pane = *self.pane_bounds.borrow();
+                    match (page, pane) {
+                        (Some(page), Some(pane)) => {
+                            let page_h = f32::from(page.size.height);
+                            if page_h > 0.0 {
+                                ((f32::from(pane.origin.y) - f32::from(page.origin.y)) / page_h)
+                                    .clamp(0.0, 0.98)
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => 0.0,
+                    }
+                };
+                self.ensure_reading_figures();
+                self.reading_cache.borrow_mut().ensure_model(
+                    &self.title,
+                    self.doc.as_deref(),
+                    &self.reading_figures_cache,
+                    self.doc_intel.links_by_page.as_slice(),
+                );
+                if !(raw_page == 0 && y_frac <= 0.02) {
+                    let child_idx = self
+                        .reading_cache
+                        .borrow()
+                        .child_for_pdf_position(raw_page, y_frac);
+                    if let Some(child_idx) = child_idx
+                        && let Some(new_y) = request_reading_child_jump(
+                            &self.reading_ref_bounds,
+                            &self.reading_scroll,
+                            child_idx,
+                            false,
+                        )
+                    {
+                        self.last_scroll_y = new_y;
+                    }
+                }
+            } else {
+                let scroll_y = (-f32::from(self.reading_scroll.offset().y)).max(0.0);
+                let target = self
+                    .reading_cache
+                    .borrow()
+                    .pdf_position_for_scroll_y(scroll_y);
+                if let Some((raw_page, y_top)) = target {
+                    self.go_to_page_at(raw_page, (y_top - 0.06).clamp(0.0, 0.95), cx);
+                }
+            }
             self.sync_read_aloud_on_view_switch(cx);
             self.persist_session();
             cx.notify();

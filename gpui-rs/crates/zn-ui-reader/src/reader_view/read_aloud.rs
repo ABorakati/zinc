@@ -42,6 +42,10 @@ impl PlacedWord for TextWord {
     fn line(&self) -> u32 {
         self.line
     }
+
+    fn is_vertical(&self) -> bool {
+        self.vertical
+    }
 }
 
 /// Where reading goes once the pages it needs have been made into sentences.
@@ -60,6 +64,9 @@ enum Target {
     /// The paragraph after the one holding this word.
     ParagraphAfter(WordRef),
 }
+
+type ReadingWordMatchKey = (u64, u64, usize, Option<Range<usize>>);
+type ReadingWordMatchCache = RefCell<Option<(ReadingWordMatchKey, Option<(usize, Range<usize>)>)>>;
 
 /// The Read Aloud state of one reader tab, while its bar is open.
 ///
@@ -121,6 +128,9 @@ pub(super) struct ReadAloud {
     /// Cached Reading View highlight match for the active sentence:
     /// `((ra_generation, reading_tier_a_gen, sentence_index), Option<(child_index, span_slot, byte_range)>)`.
     reading_match_cache: RefCell<Option<((u64, u64, usize), Option<(usize, usize, Range<usize>)>)>>,
+    /// Cached Reading View active word/line highlight match:
+    /// `((ra_generation, reading_tier_a_gen, sentence_index, word_range), Option<(span_slot, byte_range)>)`.
+    reading_word_match_cache: ReadingWordMatchCache,
     /// Last Reading View `child_index` autoscrolled to, avoiding redundant jumps within one block.
     last_followed_reading_child: Option<usize>,
     _poll: Task<()>,
@@ -532,25 +542,41 @@ impl ReaderView {
         }
     }
 
-    /// Read from the current Reading View text selection: resolve the selected phrase & page
-    /// against `zn_speech`, open the Read Aloud bar if closed, and start playback from that sentence.
+    /// Read from the current Reading View text selection: prefer exact PDF word provenance so
+    /// playback starts at the selected word, falling back to phrase matching against `zn_speech`.
     pub(super) fn read_aloud_from_reading_selection(&mut self, cx: &mut Context<Self>) {
-        let picked = self
-            .selection
-            .as_ref()
-            .filter(|s| !s.is_note_pin && !s.text.trim().is_empty())
-            .map(|s| (s.page_index, s.text.clone()))
-            .or_else(|| {
-                self.reading_selection
-                    .as_ref()
-                    .and_then(|sel| sel.extract_text(&self.reading_text_blocks.borrow()))
-                    .filter(|(_, text)| !text.trim().is_empty())
-            });
-        let Some((page, text)) = picked else {
-            return;
+        let exact_word = self.reading_selection.as_ref().and_then(|sel| {
+            let blocks = self.reading_text_blocks.borrow();
+            let cache = self.reading_cache.borrow();
+            cache
+                .pdf_provenance_for_selection(sel, &blocks, |p| self.read_aloud_words(p))
+                .and_then(|(_, _, matched_words)| {
+                    matched_words
+                        .first()
+                        .copied()
+                        .map(|(page, word)| WordRef { page, word })
+                })
+        });
+        let target = if let Some(word) = exact_word {
+            Target::Word { word, cut: true }
+        } else {
+            let picked = self
+                .selection
+                .as_ref()
+                .filter(|s| !s.is_note_pin && !s.text.trim().is_empty())
+                .map(|s| (s.page_index, s.text.clone()))
+                .or_else(|| {
+                    self.reading_selection
+                        .as_ref()
+                        .and_then(|sel| sel.extract_text(&self.reading_text_blocks.borrow()))
+                        .filter(|(_, text)| !text.trim().is_empty())
+                });
+            let Some((page, text)) = picked else {
+                return;
+            };
+            Target::Phrase { page, text }
         };
         self.clear_selection(cx);
-        let target = Target::Phrase { page, text };
         if self.read_aloud.is_some() {
             self.jump_read_aloud_to(target, cx);
         } else {
@@ -620,7 +646,7 @@ impl ReaderView {
     }
 
     /// A page's words: from the PDF as opened, or pulled out later for reading.
-    fn read_aloud_words(&self, page: usize) -> Option<&[TextWord]> {
+    pub(super) fn read_aloud_words(&self, page: usize) -> Option<&[TextWord]> {
         let pdf = self.doc.as_ref()?;
         if let Some(words) = pdf.page_words.get(page).filter(|w| !w.is_empty()) {
             return Some(words);
@@ -685,6 +711,7 @@ impl ReaderView {
             error: None,
             voice_menu: None,
             reading_match_cache: RefCell::new(None),
+            reading_word_match_cache: RefCell::new(None),
             last_followed_reading_child: None,
             _poll: poll,
         });
@@ -741,6 +768,7 @@ impl ReaderView {
         ra.reached_end = false;
         ra.error = None;
         ra.reading_match_cache.borrow_mut().take();
+        ra.reading_word_match_cache.borrow_mut().take();
         ra.last_followed_reading_child = None;
         ra::player(cx).release(me);
         self.prepare_read_aloud_pages(cx);
@@ -767,6 +795,7 @@ impl ReaderView {
         let lo = from.saturating_sub(NEARBY);
         let hi = (to + NEARBY).min(count);
         let raw: Vec<usize> = (lo..hi).map(|d| self.raw_page_index(d)).collect();
+        let layout_cache = self.reading_cache.borrow().layout_cache();
         let Some(ra) = self.read_aloud.as_mut() else {
             return;
         };
@@ -800,16 +829,31 @@ impl ReaderView {
                             known.get(&p).map(|w| w.as_slice()).unwrap_or(&[])
                         }
                     };
+                    let analyzed: Vec<Arc<crate::reading_view::AnalyzedPageLayout>> = raw
+                        .iter()
+                        .map(|&page| {
+                            crate::reading_view::analyze_page_layout_cached(
+                                &layout_cache,
+                                page,
+                                words_of(page),
+                            )
+                        })
+                        .collect();
                     let mut saw_words = false;
                     for d in from..to {
                         let page = raw[d - lo];
                         let words = words_of(page);
                         saw_words |= !words.is_empty();
-                        let nearby: Vec<&[TextWord]> = (lo..hi)
+                        let nearby_line_slices: Vec<&[zn_speech::LayoutLine]> = (lo..hi)
                             .filter(|&e| e != d && e.abs_diff(d) <= NEARBY)
-                            .map(|e| words_of(raw[e - lo]))
+                            .map(|e| analyzed[e - lo].speech_lines())
                             .collect();
-                        stream.push_page(page, words, &nearby);
+                        stream.push_analyzed_page(
+                            page,
+                            words,
+                            analyzed[d - lo].speech_lines(),
+                            &nearby_line_slices,
+                        );
                     }
                     if to >= count {
                         stream.finish();
@@ -1391,46 +1435,92 @@ impl ReaderView {
         }
     }
 
+    fn reading_view_tier_a_gen(&self) -> u64 {
+        let current_gen = self.reading_cache.borrow().tier_a_gen();
+        if current_gen > 0 {
+            current_gen
+        } else {
+            self.reading_cache.borrow_mut().ensure_model(
+                &self.title,
+                self.doc.as_deref(),
+                &self.reading_figures_cache,
+                self.doc_intel.links_by_page.as_slice(),
+            )
+        }
+    }
+
     /// Cached Reading View match `(child_index, span_slot, byte_range)` for the active spoken
     /// sentence. Returns in O(1) across scroll/paint frames while the sentence is unchanged.
     pub(super) fn reading_view_read_aloud_match(&self) -> Option<(usize, usize, Range<usize>)> {
         let ra = self.read_aloud.as_ref()?;
         let doc = ra.document()?;
         let sentence = doc.sentences.get(ra.sentence)?;
-        let tier_a_gen = {
-            let current_gen = self.reading_cache.borrow().tier_a_gen();
-            if current_gen > 0 {
-                current_gen
-            } else {
-                self.reading_cache.borrow_mut().ensure_model(
-                    &self.title,
-                    self.doc.as_deref(),
-                    &self.reading_figures_cache,
-                    self.doc_intel.links_by_page.as_slice(),
-                )
-            }
-        };
+        let tier_a_gen = self.reading_view_tier_a_gen();
         let key = (ra.generation, tier_a_gen, ra.sentence);
         if let Some((cached_key, cached_val)) = ra.reading_match_cache.borrow().as_ref()
             && *cached_key == key
         {
             return cached_val.clone();
         }
-        let page_index = ra
-            .start_word()
-            .or_else(|| sentence.words.first().copied())
-            .map(|w| w.page)?;
-        let text = if sentence.text.trim().is_empty() {
-            sentence.spoken.as_str()
-        } else {
-            sentence.text.as_str()
+        let sent_words: Vec<(usize, usize)> =
+            sentence.words.iter().map(|w| (w.page, w.word)).collect();
+        let matched = {
+            let cache = self.reading_cache.borrow();
+            cache
+                .match_read_aloud_words(&sent_words, &[])
+                .map(|(child_idx, span_slot, range, _)| (child_idx, span_slot, range))
+                .or_else(|| {
+                    let page_index = ra
+                        .start_word()
+                        .or_else(|| sentence.words.first().copied())
+                        .map(|w| w.page)?;
+                    let text = if sentence.text.trim().is_empty() {
+                        sentence.spoken.as_str()
+                    } else {
+                        sentence.text.as_str()
+                    };
+                    crate::reading_view::find_reading_view_sentence_match(&cache, page_index, text)
+                })
         };
-        let matched = crate::reading_view::find_reading_view_sentence_match(
-            &self.reading_cache.borrow(),
-            page_index,
-            text,
-        );
         *ra.reading_match_cache.borrow_mut() = Some((key, matched.clone()));
+        matched
+    }
+
+    /// Cached Reading View active word (or line, for estimated word timings) highlight
+    /// `(span_slot, byte_range)`. Returns in O(1) across paint frames while unchanged.
+    pub(super) fn reading_view_read_aloud_word_match(&self) -> Option<(usize, Range<usize>)> {
+        let ra = self.read_aloud.as_ref()?;
+        let range = ra.word.as_ref()?;
+        let doc = ra.document()?;
+        let sentence = doc.sentences.get(ra.sentence)?;
+        let tier_a_gen = self.reading_view_tier_a_gen();
+        let key = (ra.generation, tier_a_gen, ra.sentence, ra.word.clone());
+        if let Some((cached_key, cached_val)) = ra.reading_word_match_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return cached_val.clone();
+        }
+        let spoken = sentence.words_at(range.start);
+        let matched = if spoken.is_empty() {
+            None
+        } else {
+            let sent_words: Vec<(usize, usize)> =
+                sentence.words.iter().map(|w| (w.page, w.word)).collect();
+            let active_refs: Vec<WordRef> = match spoken.first() {
+                Some(&at) if !ra.exact_words => {
+                    let from = ra.cut.map_or(0, |c| c.1).min(sentence.words.len());
+                    self.read_aloud_line_of(&sentence.words[from..], at)
+                }
+                _ => spoken.to_vec(),
+            };
+            let active_words: Vec<(usize, usize)> =
+                active_refs.iter().map(|w| (w.page, w.word)).collect();
+            self.reading_cache
+                .borrow()
+                .match_read_aloud_words(&sent_words, &active_words)
+                .and_then(|(_, span_slot, _, word_range)| word_range.map(|r| (span_slot, r)))
+        };
+        *ra.reading_word_match_cache.borrow_mut() = Some((key, matched.clone()));
         matched
     }
 
@@ -2218,6 +2308,7 @@ mod tests {
             w: 0.05,
             h: 0.012,
             line,
+            vertical: false,
         };
         let page = vec![w("Water,", 0.1, 0), w("H2O,", 0.17, 0), w("boils.", 0.24, 0)];
         let doc = SpeechDocument::build([(0usize, page.as_slice())], &SpeechOptions::default());
@@ -2235,6 +2326,7 @@ mod tests {
             w: 0.06,
             h: 0.012,
             line,
+            vertical: false,
         };
         let page0 = vec![
             w("First", 0.10, 0),

@@ -148,6 +148,8 @@ pub struct TextWord {
     pub w: f32,
     pub h: f32,
     pub line: u32,
+    /// True when extracted from 90°/270°-rotated vertical glyphs (e.g. margin stamps).
+    pub vertical: bool,
 }
 
 /// Document outline (table of contents) entry.
@@ -1989,6 +1991,7 @@ fn extract_page_words<'a>(
         x1: f32,
         y1: f32,
         line: u32,
+        vertical: bool,
     }
 
     let mut raw_words: Vec<RawWord> = Vec::new();
@@ -2051,6 +2054,7 @@ fn extract_page_words<'a>(
                     x1: g.x1,
                     y1: g.y1,
                     line,
+                    vertical: g.vertical,
                 })
             }
         }
@@ -2069,6 +2073,7 @@ fn extract_page_words<'a>(
             w: unit((w.x1 - w.x0) / pw),
             h: unit((w.y1 - w.y0) / ph),
             line: w.line,
+            vertical: w.vertical,
         })
         .collect()
 }
@@ -3524,6 +3529,7 @@ mod tests {
             w,
             h: 0.012,
             line: 0,
+            vertical: false,
         }
     }
 
