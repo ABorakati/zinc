@@ -102,18 +102,38 @@ use crate::*;
 
 pub(crate) mod debug;
 
-use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
+use crate::{App, Bounds, FocusId, Pixels, SharedString, Task, Window};
 use accesskit::{Action, NodeId, TreeUpdate};
 use collections::{FxHashMap, FxHashSet};
+use scheduler::Instant;
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 /// The fixed AccessKit node ID used for the root of every window's a11y tree.
 pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
+
+/// Minimum interval between non-focus platform accessibility tree pushes
+/// (e.g. during 60–120 Hz scrolling or animations). Focus or tree-root changes
+/// bypass this throttle immediately, and any deferred update is flushed once
+/// the interval elapses.
+pub(crate) const A11Y_PLATFORM_THROTTLE: Duration = Duration::from_millis(80);
+
+/// Outcome of deciding whether to push a finalized [`TreeUpdate`] to the
+/// platform accessibility adapter.
+pub(crate) enum A11yPushDecision {
+    /// Identical to the last update pushed to the platform adapter; skip push.
+    Unchanged,
+    /// Push immediately to the platform adapter.
+    PushNow(TreeUpdate),
+    /// Throttled non-focus update stored as pending; `Some(delay)` means the
+    /// caller should schedule a trailing flush after `delay`.
+    Deferred(Option<Duration>),
+}
 
 /// A listener for an accessibility action on a specific node.
 pub(crate) type A11yActionListener =
@@ -158,6 +178,15 @@ pub(crate) struct A11y {
     /// Retains the last tree update (and, in debug builds, per-node provenance)
     /// so it can be dumped via [`crate::Window::debug_a11y_tree_json`].
     debug: debug::A11yDebug,
+    /// Last tree update pushed to the platform accessibility adapter, used to
+    /// skip redundant pushes on frames where nothing changed.
+    last_pushed_update: Option<TreeUpdate>,
+    /// Monotonic timestamp of the most recent push to the platform adapter.
+    last_push_at: Option<Instant>,
+    /// Latest tree update deferred while throttling rapid non-focus frames.
+    pending_update: Option<TreeUpdate>,
+    /// Scheduled trailing-edge flush task for [`Self::pending_update`].
+    flush_task: Option<Task<()>>,
     /// Maps a view's [`EntityId`] to its `Render` type name
     #[cfg(debug_assertions)]
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
@@ -180,6 +209,10 @@ impl A11y {
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
+            last_pushed_update: None,
+            last_push_at: None,
+            pending_update: None,
+            flush_task: None,
             #[cfg(debug_assertions)]
             view_type_names: FxHashMap::default(),
         }
@@ -210,7 +243,20 @@ impl A11y {
     /// See the docs for [`Self::active_flag`] and [`Self::active_this_frame`]
     /// for more commentary.
     pub(crate) fn sync_active_flag(&mut self) {
-        self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
+        let active = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
+        if !active {
+            self.reset_platform_sync_state();
+        }
+        self.active_this_frame = active;
+    }
+
+    /// Clear cached platform push state so a subsequent re-activation always
+    /// pushes a fresh full tree immediately.
+    pub(crate) fn reset_platform_sync_state(&mut self) {
+        self.last_pushed_update = None;
+        self.last_push_at = None;
+        self.pending_update = None;
+        self.flush_task = None;
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -282,16 +328,87 @@ impl A11y {
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
     pub(crate) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
         let update = self.nodes.finalize();
-        self.debug.capture(
-            &update,
-            self.nodes.focus,
-            self.nodes.active_descendant,
-            self.window_title.as_ref(),
-            frame,
-        );
-        #[cfg(debug_assertions)]
-        self.debug.capture_node_info(&self.nodes.node_info);
+        if self.debug.is_recording() {
+            self.debug.capture(
+                &update,
+                self.nodes.focus,
+                self.nodes.active_descendant,
+                self.window_title.as_ref(),
+                frame,
+            );
+            #[cfg(debug_assertions)]
+            self.debug.capture_node_info(&self.nodes.node_info);
+        }
         update
+    }
+
+    #[inline]
+    pub(crate) fn is_debug_recording(&self) -> bool {
+        self.debug.is_recording()
+    }
+
+    pub(crate) fn set_debug_recording(&mut self, recording: bool) {
+        self.debug.set_recording(recording);
+    }
+
+    /// Deduplicate and throttle platform accessibility updates so high-rate
+    /// scroll or animation frames do not flood UIA / NSAccessibility / AT-SPI
+    /// while focus changes still propagate immediately.
+    pub(crate) fn prepare_platform_push(
+        &mut self,
+        update: TreeUpdate,
+        now: Instant,
+        bypass_throttle: bool,
+    ) -> A11yPushDecision {
+        if self.last_pushed_update.as_ref() == Some(&update) {
+            self.pending_update = None;
+            self.flush_task = None;
+            return A11yPushDecision::Unchanged;
+        }
+
+        let focus_or_tree_changed = match self.last_pushed_update.as_ref() {
+            None => true,
+            Some(prev) => {
+                prev.focus != update.focus
+                    || prev.tree != update.tree
+                    || prev.tree_id != update.tree_id
+            }
+        };
+
+        let elapsed = self
+            .last_push_at
+            .map_or(A11Y_PLATFORM_THROTTLE, |t| now.saturating_duration_since(t));
+
+        if bypass_throttle || focus_or_tree_changed || elapsed >= A11Y_PLATFORM_THROTTLE {
+            self.last_pushed_update = Some(update.clone());
+            self.last_push_at = Some(now);
+            self.pending_update = None;
+            self.flush_task = None;
+            return A11yPushDecision::PushNow(update);
+        }
+
+        self.pending_update = Some(update);
+        let schedule_delay = if self.flush_task.is_none() {
+            Some(A11Y_PLATFORM_THROTTLE.saturating_sub(elapsed))
+        } else {
+            None
+        };
+        A11yPushDecision::Deferred(schedule_delay)
+    }
+
+    pub(crate) fn set_flush_task(&mut self, task: Task<()>) {
+        self.flush_task = Some(task);
+    }
+
+    pub(crate) fn take_pending_push(&mut self, now: Instant) -> Option<TreeUpdate> {
+        self.flush_task = None;
+        let update = self.pending_update.take()?;
+        if self.last_pushed_update.as_ref() == Some(&update) {
+            return None;
+        }
+        self.last_pushed_update = Some(update.clone());
+        self.last_push_at = Some(now);
+        Some(update)
     }
 
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
@@ -901,5 +1018,92 @@ mod tests {
 
         let update = a11y.end_frame(Default::default());
         assert_eq!(update.focus, a);
+    }
+
+    #[test]
+    fn platform_push_deduplicates_identical_updates() {
+        let mut a11y = new_a11y();
+        let node = NodeId(1);
+        assert!(a11y.nodes.push(node, test_node()));
+        a11y.nodes.pop();
+        let first = a11y.end_frame(Default::default());
+        let now = scheduler::Instant::now();
+
+        assert!(matches!(
+            a11y.prepare_platform_push(first.clone(), now, false),
+            super::A11yPushDecision::PushNow(_)
+        ));
+        assert!(matches!(
+            a11y.prepare_platform_push(first, now + std::time::Duration::from_secs(1), false),
+            super::A11yPushDecision::Unchanged
+        ));
+    }
+
+    #[test]
+    fn platform_push_throttles_rapid_non_focus_updates_and_flushes_latest() {
+        let mut a11y = new_a11y();
+        let make_update = |label: &str, focus: NodeId| {
+            let mut n = test_node();
+            n.set_label(label);
+            accesskit::TreeUpdate {
+                nodes: vec![
+                    (NodeId(1), n),
+                    (ROOT_NODE_ID, {
+                        let mut root = accesskit::Node::new(Role::Window);
+                        root.set_children(vec![NodeId(1)]);
+                        root
+                    }),
+                ],
+                tree: Some(accesskit::Tree::new(ROOT_NODE_ID)),
+                tree_id: accesskit::TreeId::ROOT,
+                focus,
+            }
+        };
+
+        let t0 = scheduler::Instant::now();
+        let u1 = make_update("row-0", ROOT_NODE_ID);
+        assert!(matches!(
+            a11y.prepare_platform_push(u1, t0, false),
+            super::A11yPushDecision::PushNow(_)
+        ));
+
+        // Rapid scroll frame (< 80ms) with unchanged focus is deferred.
+        let u2 = make_update("row-1", ROOT_NODE_ID);
+        let t1 = t0 + std::time::Duration::from_millis(16);
+        assert!(matches!(
+            a11y.prepare_platform_push(u2, t1, false),
+            super::A11yPushDecision::Deferred(Some(_))
+        ));
+
+        // Trailing flush delivers the latest deferred update.
+        let t2 = t0 + super::A11Y_PLATFORM_THROTTLE;
+        let flushed = a11y.take_pending_push(t2).expect("deferred update flushed");
+        assert_eq!(flushed.nodes[0].1.label(), Some("row-1"));
+
+        // Focus change within throttle window bypasses throttle immediately.
+        let u3 = make_update("row-2", NodeId(1));
+        let t3 = t2 + std::time::Duration::from_millis(8);
+        assert!(matches!(
+            a11y.prepare_platform_push(u3, t3, false),
+            super::A11yPushDecision::PushNow(_)
+        ));
+
+        // Resetting sync state forces immediate push even for an identical update.
+        let u4 = make_update("row-2", NodeId(1));
+        a11y.reset_platform_sync_state();
+        assert!(matches!(
+            a11y.prepare_platform_push(u4, t3, false),
+            super::A11yPushDecision::PushNow(_)
+        ));
+    }
+
+    #[test]
+    fn debug_recording_can_be_disabled_without_capturing_tree() {
+        let mut a11y = new_a11y();
+        a11y.set_debug_recording(false);
+        assert!(a11y.nodes.push(NodeId(1), test_node()));
+        a11y.nodes.pop();
+        let _ = a11y.end_frame(Default::default());
+        assert!(a11y.debug_tree_json().is_none());
     }
 }

@@ -193,17 +193,29 @@ pub(crate) fn card_model(
     last_child_tail: f32,
     unloaded_rows: usize,
 ) -> ScrollModel {
+    let mut tops = Vec::with_capacity(rows.len() + 1);
     let mut headers = Vec::new();
-    let heights = rows.iter().enumerate().map(|(i, r)| match r {
-        CardListRow::GroupHeader { .. } => {
-            headers.push(i);
-            header_h
-        }
-        CardListRow::Item { item_index, .. } => item_h(*item_index),
-        CardListRow::Child { is_last, .. } => child_h + if *is_last { last_child_tail } else { 0.0 },
-    });
-    let loaded: Vec<f32> = heights.collect();
-    ScrollModel::new(loaded, headers, unloaded_rows as f32 * est_unloaded_h)
+    let mut y = 0.0f32;
+    tops.push(y);
+    for (i, r) in rows.iter().enumerate() {
+        let h = match r {
+            CardListRow::GroupHeader { .. } => {
+                headers.push(i);
+                header_h
+            }
+            CardListRow::Item { item_index, .. } => item_h(*item_index),
+            CardListRow::Child { is_last, .. } => {
+                child_h + if *is_last { last_child_tail } else { 0.0 }
+            }
+        };
+        y += h.max(0.0);
+        tops.push(y);
+    }
+    ScrollModel {
+        tops,
+        headers,
+        tail: (unloaded_rows as f32 * est_unloaded_h).max(0.0),
+    }
 }
 
 /// Row model for the table: every row is the same height.
@@ -335,6 +347,8 @@ pub(crate) fn scroll_label<'a>(
 pub(crate) struct ScrollbarState {
     pub(crate) mode: ViewMode,
     pub(crate) model: ScrollModel,
+    pub(crate) card_sync: crate::cards::CardListSyncState,
+    pub(crate) drag_arm: crate::drag::MultiDragArm,
     /// Distance from the top of the thumb to where it was grabbed, while dragging.
     drag_grab: Option<f32>,
     hovered: bool,
@@ -350,6 +364,8 @@ impl Default for ScrollbarState {
         Self {
             mode: ViewMode::Cards,
             model: ScrollModel::default(),
+            card_sync: crate::cards::CardListSyncState::default(),
+            drag_arm: crate::drag::MultiDragArm::default(),
             drag_grab: None,
             hovered: false,
             label_visible: false,

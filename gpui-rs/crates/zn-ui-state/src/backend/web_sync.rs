@@ -307,7 +307,8 @@ mod native {
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_db::files::storage::now_iso_utc;
     use zn_services::{
-        FullSyncSummary, UreqHttpBackend, ZoteroSyncConfig, run_full_zotero_sync_with_http,
+        DbSelfWriteGuard, FullSyncSummary, UreqHttpBackend, ZoteroSyncConfig,
+        run_full_zotero_sync_with_http,
     };
 
     use super::{
@@ -611,11 +612,16 @@ mod native {
         run_sync(job, &db, http, tx)
     }
 
-    fn spawn(job: Job, hook: Option<WebSyncHttpHook>) -> Result<mpsc::Receiver<Msg>, WebSyncError> {
+    fn spawn(
+        job: Job,
+        hook: Option<WebSyncHttpHook>,
+        db_guard: DbSelfWriteGuard,
+    ) -> Result<mpsc::Receiver<Msg>, WebSyncError> {
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("zinc-web-sync".to_owned())
             .spawn(move || {
+                let _db_guard = db_guard;
                 let outcome = execute(&job, hook.as_deref(), &tx);
                 let _ = tx.send(Msg::Done(outcome));
             })
@@ -636,7 +642,8 @@ mod native {
                 cancel: Arc::clone(&cancel),
             };
             let db_path = job.db_path.clone();
-            let rx = match spawn(job, self.web_sync.http_hook.clone()) {
+            let db_guard = self.services.begin_db_self_write();
+            let rx = match spawn(job, self.web_sync.http_hook.clone(), db_guard) {
                 Ok(rx) => rx,
                 Err(error) => {
                     self.report_web_sync_problem(error, cx);

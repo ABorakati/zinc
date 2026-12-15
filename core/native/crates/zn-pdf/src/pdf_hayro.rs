@@ -38,6 +38,7 @@ struct GlyphBox {
     x1: f32,
     y1: f32,
     space: bool,
+    vertical: bool,
     font: u128,
     adv: f32,
     run: u32,
@@ -87,6 +88,10 @@ impl TextCollector {
         let adv = raw_adv.filter(|a| *a > 0.0).map(f64::from);
         let adv_em = adv.map_or(0.0, |a| (a / UNITS_PER_EM) as f32);
 
+        let origin = m * Point::new(0.0, 0.0);
+        let x_tip = m * Point::new(1.0, 0.0);
+        let vertical = (x_tip.y - origin.y).abs() > (x_tip.x - origin.x).abs() * 1.5;
+
         if text.chars().all(char::is_whitespace) {
             let p = m.translation();
             if p.x.is_finite() && p.y.is_finite() {
@@ -97,6 +102,7 @@ impl TextCollector {
                     x1: p.x as f32,
                     y1: p.y as f32,
                     space: true,
+                    vertical,
                     font,
                     adv: adv_em,
                     run: self.run,
@@ -134,6 +140,7 @@ impl TextCollector {
             x1,
             y1,
             space: false,
+            vertical,
             font,
             adv: adv_em,
             run: self.run,
@@ -221,7 +228,7 @@ fn group_words(glyphs: &[GlyphBox]) -> Vec<Word> {
 
     let mut words: Vec<Word> = Vec::new();
     let mut cur: Option<Word> = None;
-    let mut prev: Option<(f32, f32, f32, f32)> = None;
+    let mut prev: Option<(f32, f32, f32, f32, bool)> = None;
     let mut seq = 0usize;
 
     for g in glyphs {
@@ -233,10 +240,16 @@ fn group_words(glyphs: &[GlyphBox]) -> Vec<Word> {
         }
         let h = (g.y1 - g.y0).max(0.5);
         let mut brk = false;
-        if let Some((px0, py0, px1, py1)) = prev {
+        if let Some((px0, py0, px1, py1, p_vert)) = prev {
             let ph_ = (py1 - py0).max(0.5);
             let lh = h.max(ph_);
-            let new_line = ((g.y0 + g.y1) / 2.0 - (py0 + py1) / 2.0).abs() > lh * 0.6;
+            let cy_diff = ((g.y0 + g.y1) * 0.5 - (py0 + py1) * 0.5).abs();
+            let new_line = cy_diff > lh * 0.6;
+            // Split superscript/subscript spans (smaller glyph shifted off the line baseline)
+            // while keeping same-baseline small-caps intact.
+            let size_jump = h < ph_ * 0.78 || ph_ < h * 0.78;
+            let script_break =
+                size_jump && (cy_diff >= lh * 0.18 || (py1 - g.y1).abs() >= lh * 0.22);
             let gap = g.x0 - px1;
             let base = thr.get(&g.font).copied().unwrap_or(DEFAULT_THR);
             let track = tracking
@@ -244,7 +257,12 @@ fn group_words(glyphs: &[GlyphBox]) -> Vec<Word> {
                 .copied()
                 .filter(|t| *t > base * 0.6)
                 .unwrap_or(0.0);
-            if new_line || gap > lh * (base + track) || g.x0 < px0 - lh * 0.1 {
+            if new_line
+                || g.vertical != p_vert
+                || script_break
+                || gap > lh * (base + track)
+                || g.x0 < px0 - lh * 0.1
+            {
                 brk = true;
             }
         }
@@ -273,7 +291,7 @@ fn group_words(glyphs: &[GlyphBox]) -> Vec<Word> {
                 seq += 1;
             }
         }
-        prev = Some((g.x0, g.y0, g.x1, g.y1));
+        prev = Some((g.x0, g.y0, g.x1, g.y1, g.vertical));
     }
     if let Some(w) = cur.take() {
         words.push(w);
@@ -348,38 +366,94 @@ fn build_lines(mut words: Vec<Word>) -> Vec<Line> {
     lines
 }
 
-/// Find a clean vertical column gutter near the horizontal midpoint if `words`
-/// form a multi-column block. Returns `Some(split_x)` when a contiguous band of
-/// lines has words separated on both sides of `split_x` with no crossing word.
+/// Find a clean vertical column or sidebar gutter across `[0.18..0.82] * page_width`.
+/// Supports both symmetric 2-column articles and asymmetric 1-column + sidebar layouts.
 fn detect_column_split(words: &[Word], page_width: f32) -> Option<f32> {
-    if words.len() < 16 || !page_width.is_finite() || page_width <= 0.0 {
+    if words.len() < 12 || !page_width.is_finite() || page_width <= 0.0 {
         return None;
     }
+    let mut hs: Vec<f32> = words.iter().map(Word::h).collect();
+    let body_h = median(&mut hs).unwrap_or(10.0).max(4.0);
+    let min_gap = (body_h * 1.25).max(page_width * 0.018);
     let mid = page_width * 0.5;
-    let margin = page_width * 0.08;
-    // Candidate split around the horizontal center: pick a point in [0.42..0.58]*pw
-    // with the fewest word crossings.
-    let mut best_x = mid;
-    let mut best_crossings = usize::MAX;
-    for step in 0..=8 {
-        let candidate = page_width * (0.42 + step as f32 * 0.02);
+
+    // Group words into approximate Y-rows to verify a real horizontal whitespace gutter exists
+    // on rows where both left and right sides have content.
+    let mut by_y: Vec<&Word> = words.iter().collect();
+    by_y.sort_by(|a, b| a.cy().total_cmp(&b.cy()).then_with(|| a.x0.total_cmp(&b.x0)));
+    let mut rows: Vec<(f32, Vec<&Word>)> = Vec::new();
+    for w in by_y {
+        if let Some((rcy, rwords)) = rows.last_mut() {
+            if (w.cy() - *rcy).abs() <= body_h * 0.65 {
+                rwords.push(w);
+                continue;
+            }
+        }
+        rows.push((w.cy(), vec![w]));
+    }
+
+    let mut best: Option<(usize, f32, f32)> = None; // (crossings, score, x)
+    for step in 0..=32 {
+        let candidate = page_width * (0.18 + step as f32 * 0.02);
         let crossings = words
             .iter()
             .filter(|w| w.x0 < candidate && w.x1 > candidate)
             .count();
-        if crossings < best_crossings
-            || (crossings == best_crossings && (candidate - mid).abs() < (best_x - mid).abs())
-        {
-            best_crossings = crossings;
-            best_x = candidate;
+        let mut left_count = 0usize;
+        let mut right_count = 0usize;
+        for w in words {
+            if w.x1 <= candidate {
+                left_count += 1;
+            } else if w.x0 >= candidate {
+                right_count += 1;
+            }
+        }
+        if left_count < 4 || right_count < 4 {
+            continue;
+        }
+        let mut dual_gaps: Vec<f32> = Vec::new();
+        for (_, rwords) in &rows {
+            if rwords.iter().any(|w| w.x0 < candidate && w.x1 > candidate) {
+                continue;
+            }
+            let max_l = rwords
+                .iter()
+                .filter(|w| w.x1 <= candidate)
+                .map(|w| w.x1)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let min_r = rwords
+                .iter()
+                .filter(|w| w.x0 >= candidate)
+                .map(|w| w.x0)
+                .fold(f32::INFINITY, f32::min);
+            if max_l.is_finite() && min_r.is_finite() {
+                dual_gaps.push(min_r - max_l);
+            }
+        }
+        if dual_gaps.len() < 3 {
+            continue;
+        }
+        let clean_duals = dual_gaps.iter().filter(|&&g| g >= min_gap).count();
+        if clean_duals * 10 < dual_gaps.len() * 8 {
+            continue;
+        }
+        let med_gap = median(&mut dual_gaps).unwrap_or(0.0);
+        if med_gap < min_gap {
+            continue;
+        }
+        let center_bias = 1.0 - ((candidate - mid).abs() / page_width).min(0.4);
+        let score = (clean_duals as f32) * med_gap.min(page_width * 0.12) * center_bias;
+        let better = match best {
+            None => true,
+            Some((b_cross, b_score, _)) => {
+                crossings < b_cross || (crossings == b_cross && score > b_score)
+            }
+        };
+        if better {
+            best = Some((crossings, score, candidate));
         }
     }
-    let left_count = words.iter().filter(|w| w.x1 <= best_x - margin * 0.1).count();
-    let right_count = words.iter().filter(|w| w.x0 >= best_x + margin * 0.1).count();
-    if left_count < 6 || right_count < 6 {
-        return None;
-    }
-    Some(best_x)
+    best.map(|(_, _, x)| x)
 }
 
 /// Emit lines into `out`, handling line-break de-hyphenation and whitespace.
@@ -455,7 +529,7 @@ fn format_page_words(words: Vec<Word>, page_width: f32) -> String {
             words.into_iter().partition(|w| (w.x0 + w.x1) * 0.5 < split_x);
         let left_lines = build_lines(left);
         let right_lines = build_lines(right);
-        if left_lines.len() >= 4 && right_lines.len() >= 4 {
+        if left_lines.len() >= 3 && right_lines.len() >= 3 {
             let mut out = String::new();
             append_lines(&left_lines, &mut out);
             if !out.is_empty() && !right_lines.is_empty() {
@@ -492,7 +566,7 @@ fn format_page_words(words: Vec<Word>, page_width: f32) -> String {
             if !out.is_empty() {
                 out.push('\n');
             }
-            if left_lines.len() >= 4 && right_lines.len() >= 4 {
+            if left_lines.len() >= 3 && right_lines.len() >= 3 {
                 append_lines(&left_lines, &mut out);
                 if !out.is_empty() {
                     out.push('\n');
@@ -541,6 +615,14 @@ fn extract_page_text<'a>(page: &Page<'a>, cache: &InterpreterCache<'a>) -> Strin
         run: 0,
     };
     interpret_page(page, &mut ctx, &mut collector);
+    // Drop 90°/270°-rotated vertical margin stamps (e.g. publisher download timestamps).
+    collector.glyphs.retain(|g| {
+        if !g.vertical {
+            return true;
+        }
+        let cx = (g.x0 + g.x1) * 0.5;
+        cx >= pw * 0.085 && cx <= pw * 0.915
+    });
     let words = group_words(&collector.glyphs);
     format_page_words(words, pw)
 }
@@ -885,5 +967,50 @@ mod tests {
         let left_last = res.text.find("Left col line 4").unwrap();
         let right_first = res.text.find("Right col line 0").unwrap();
         assert!(left_last < right_first, "expected left column before right column, got:\n{}", res.text);
+    }
+
+    #[test]
+    fn excludes_rotated_vertical_margin_stamp_from_body_text() {
+        // Horizontal body line + 90-degree rotated download stamp in right margin (x = 590 of 612).
+        let stream = b"BT /F1 12 Tf 1 0 0 1 72 700 Tm (Main license line stays clean.) Tj \
+                       /F1 8 Tf 0 1 -1 0 592 200 Tm (5Mar2025 15:03:58) Tj ET";
+        let pdf = custom_stream_pdf(stream, false);
+        let res = extract_pdf_text(&pdf, None, None).unwrap();
+        assert!(res.text.contains("Main license line stays clean."), "got: {:?}", res.text);
+        assert!(!res.text.contains("15:03:58"), "rotated margin stamp should be excluded: {:?}", res.text);
+        assert!(!res.text.contains("Mar2025"), "rotated margin stamp should be excluded: {:?}", res.text);
+    }
+
+    #[test]
+    fn separates_superscript_citation_numbers_from_preceding_word() {
+        // 12pt "models" at y=700 followed immediately by 7pt superscript "15" raised +5pt at y=705.
+        let stream = b"BT /F1 12 Tf 1 0 0 1 72 700 Tm (models) Tj \
+                       /F1 7 Tf 1 0 0 1 112 705 Tm (15) Tj \
+                       /F1 12 Tf 1 0 0 1 124 700 Tm (perform well.) Tj ET";
+        let pdf = custom_stream_pdf(stream, false);
+        let res = extract_pdf_text(&pdf, None, None).unwrap();
+        assert!(!res.text.contains("models15"), "superscript should split from word: {:?}", res.text);
+        assert!(res.text.contains("models 15"), "got: {:?}", res.text);
+    }
+
+    #[test]
+    fn separates_asymmetric_sidebar_from_main_column() {
+        let mut s = String::from("BT /F1 10 Tf ");
+        for i in 0..5 {
+            let y = 680 - i * 16;
+            s.push_str(&format!(
+                "1 0 0 1 40 {y} Tm (Sidebar note {i}) Tj 1 0 0 1 180 {y} Tm (Main body paragraph line {i} continues here) Tj "
+            ));
+        }
+        s.push_str("ET");
+        let pdf = custom_stream_pdf(s.as_bytes(), false);
+        let res = extract_pdf_text(&pdf, None, None).unwrap();
+        let sb_last = res.text.find("Sidebar note 4").unwrap();
+        let body_first = res.text.find("Main body paragraph line 0").unwrap();
+        assert!(
+            sb_last < body_first,
+            "sidebar and main body must not be interleaved line-by-line:\n{}",
+            res.text
+        );
     }
 }

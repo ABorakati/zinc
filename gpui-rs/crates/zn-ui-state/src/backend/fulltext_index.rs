@@ -81,7 +81,7 @@ pub(super) use native::{IndexProgress, index_attachment};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -94,6 +94,14 @@ mod native {
     use super::*;
 
     static INDEX_WRITES: Mutex<()> = Mutex::new(());
+
+    struct ResetFlagGuard(Arc<AtomicBool>);
+
+    impl Drop for ResetFlagGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
 
     #[derive(Default)]
     pub(in crate::backend) struct IndexProgress {
@@ -186,20 +194,42 @@ mod native {
             cx: &mut Context<Self>,
         ) {
             if !keys.is_empty() {
-                self.queue_file_index(Some(keys), cx);
+                self.queue_file_index(Some(keys), None, cx);
             }
         }
 
         pub(in crate::backend) fn queue_missing_file_index(&self, cx: &mut Context<Self>) {
-            self.queue_file_index(None, cx);
+            if self.db_path.is_empty() || self.db_path == ":memory:" {
+                return;
+            }
+            if self.fulltext_index_progress.is_some() {
+                return;
+            }
+            if self
+                .fulltext_missing_scan_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let guard = ResetFlagGuard(Arc::clone(&self.fulltext_missing_scan_in_flight));
+            self.queue_file_index(None, Some(guard), cx);
         }
 
-        fn queue_file_index(&self, keys: Option<Vec<String>>, cx: &mut Context<Self>) {
+        fn queue_file_index(
+            &self,
+            keys: Option<Vec<String>>,
+            in_flight_guard: Option<ResetFlagGuard>,
+            cx: &mut Context<Self>,
+        ) {
             if self.db_path.is_empty() || self.db_path == ":memory:" {
                 return;
             }
             let db_path = self.db_path.clone();
+            let db_guard = self.services.begin_db_self_write();
             let job = cx.background_executor().spawn(async move {
+                let _in_flight_guard = in_flight_guard;
+                let _db_guard = db_guard;
                 let db = RusqliteBackend::open_existing(&db_path)?;
                 if let Some(keys) = keys {
                     for key in keys {
@@ -208,14 +238,14 @@ mod native {
                 } else {
                     scan_files(&db, &db_path, false, &IndexProgress::default())?;
                 }
+                drop(db);
                 Ok::<_, CoreError>(())
             });
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 if job.await.is_ok() {
                     let _ = this.update(cx, |state, cx| {
                         state.services.acknowledge_db_self_write();
-                        state.reload_items_sync();
-                        cx.notify();
+                        state.reload_all_async(cx);
                     });
                 }
             }).detach();
@@ -234,9 +264,13 @@ mod native {
             self.fulltext_index_progress = Some(progress.clone());
             let displayed_progress = progress.clone();
             let db_path = self.db_path.clone();
+            let db_guard = self.services.begin_db_self_write();
             let job = cx.background_executor().spawn(async move {
+                let _db_guard = db_guard;
                 let db = RusqliteBackend::open_existing(&db_path)?;
-                scan_files(&db, &db_path, rebuild, &progress)
+                let report = scan_files(&db, &db_path, rebuild, &progress)?;
+                drop(db);
+                Ok::<_, CoreError>(report)
             });
             let title = if rebuild { "Rebuilding search index" } else { "Indexing missing files" };
             let toast = self.upsert_toast(
@@ -276,7 +310,7 @@ mod native {
                 let _ = this.update(cx, |state, cx| {
                     state.fulltext_index_progress = None;
                     state.services.acknowledge_db_self_write();
-                    state.reload_items_sync();
+                    state.reload_all_async(cx);
                     state.dismiss_notification(toast, cx);
                     match result {
                         Ok(report) => state.toast(

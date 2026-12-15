@@ -1363,6 +1363,94 @@ pub fn rasterize_page_with_password(
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
 }
 
+fn thumb_scale_for_dims(pt_w: f32, pt_h: f32, target_w: u32, target_h: u32) -> f32 {
+    let w = target_w.max(1) as f32;
+    let h = target_h.max(1) as f32;
+    let pw = if pt_w.is_finite() { pt_w.max(1.0) } else { 612.0 };
+    let ph = if pt_h.is_finite() { pt_h.max(1.0) } else { 792.0 };
+    let min_scale = (w / pw).max(h / ph);
+    let max_side_scale = 512.0 / pw.max(ph);
+    min_scale.min(max_side_scale).clamp(0.05, 4.0)
+}
+
+/// Parse `bytes` once, inspect page 0 dimensions, compute a cover-fit thumbnail scale for
+/// `(target_w, target_h)` (capped to at most 512 px on the longer side), and rasterize page 0
+/// directly into a GPUI [`RenderImage`] (BGRA8, [`PageAppearance::Normal`]).
+///
+/// Works for both PDF files and plugin-rendered document formats (e.g. DjVu) without parsing the
+/// document a second time.
+pub fn rasterize_first_page_thumb(
+    bytes: &Arc<Vec<u8>>,
+    target_w: u32,
+    target_h: u32,
+) -> Option<Arc<RenderImage>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(session) = crate::plugin_pages::session_for(bytes) {
+        let sizes = crate::plugin_pages::page_sizes(&session);
+        let (pt_w, pt_h) = sizes.first().copied()?;
+        let scale = thumb_scale_for_dims(pt_w, pt_h, target_w, target_h);
+        let (w, h, bgra) =
+            crate::plugin_pages::rasterize(&session, 0, scale, 0, PageAppearance::Normal)?;
+        let rgba_img = RgbaImage::from_raw(w, h, bgra)?;
+        return Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])));
+    }
+
+    let bytes_clone = Arc::clone(bytes);
+    let resolved_pw = resolve_password(bytes, None).map(Cow::into_owned);
+    let (w, h, bgra) = catch_unwind(AssertUnwindSafe(move || {
+        let pdf = parse_pdf(bytes_clone, resolved_pw.as_deref()).ok()?;
+        let pages = pdf.pages();
+        let page = pages.first()?;
+        let (pw, ph) = page.render_dimensions();
+        let scale = thumb_scale_for_dims(pw, ph, target_w, target_h);
+        let eff_scale = clamp_scale(pw, ph, scale);
+        let fw = ((pw * eff_scale) as u16).max(1) as u32;
+        let fh = ((ph * eff_scale) as u16).max(1) as u32;
+
+        let transform =
+            Affine::scale(eff_scale as f64) * page.initial_transform(true).to_kurbo();
+
+        let cache = RenderCache::new();
+        let interp_settings = InterpreterSettings::default();
+        let render_settings = RenderSettings::default();
+        let mut ctx = RenderContext::new(fw as u16, fh as u16);
+        render_into(
+            page,
+            &cache,
+            &interp_settings,
+            &render_settings,
+            &mut ctx,
+            transform,
+        );
+        ctx.flush();
+
+        let mut pm = Pixmap::new(ctx.width(), ctx.height());
+        ctx.render_with(
+            &mut pm,
+            &mut Resources::default(),
+            RasterizerSettings {
+                target_init: TargetInit::Clear(WHITE),
+                ..Default::default()
+            },
+        );
+        drop(ctx);
+
+        let w = pm.width() as u32;
+        let h = pm.height() as u32;
+        let mut buf = pm.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied);
+        recolor_rgba_to_bgra(&mut buf, PageAppearance::Normal);
+        Some((w, h, buf))
+    }))
+    .ok()
+    .flatten()?;
+
+    let rgba_img = RgbaImage::from_raw(w, h, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
+}
+
 /// Width and height (in points) of every page, read without extracting text or notes, so a
 /// preview can lay out all of a long PDF cheaply. `None` when the file cannot be read.
 pub fn pdf_page_sizes(bytes: &Arc<Vec<u8>>) -> Option<Vec<(f32, f32)>> {
@@ -1709,6 +1797,7 @@ struct GlyphBox {
     font: u128,
     adv: f32,
     run: u32,
+    vertical: bool,
 }
 
 struct TextCollector {
@@ -1753,6 +1842,10 @@ impl TextCollector {
         let adv = raw_adv.filter(|a| *a > 0.0).map(f64::from);
         let adv_em = adv.map_or(0.0, |a| (a / UNITS_PER_EM) as f32);
 
+        let origin = m * Point::new(0.0, 0.0);
+        let axis_x = m * Point::new(1.0, 0.0);
+        let vertical = (axis_x.y - origin.y).abs() > (axis_x.x - origin.x).abs() * 1.5;
+
         if text.chars().all(char::is_whitespace) {
             let p = m.translation();
             if p.x.is_finite() && p.y.is_finite() {
@@ -1766,6 +1859,7 @@ impl TextCollector {
                     font,
                     adv: adv_em,
                     run: self.run,
+                    vertical,
                 });
             }
             return;
@@ -1803,6 +1897,7 @@ impl TextCollector {
             font,
             adv: adv_em,
             run: self.run,
+            vertical,
         });
     }
 }
@@ -1898,7 +1993,7 @@ fn extract_page_words<'a>(
 
     let mut raw_words: Vec<RawWord> = Vec::new();
     let mut cur: Option<RawWord> = None;
-    let mut prev: Option<(f32, f32, f32, f32)> = None;
+    let mut prev: Option<(f32, f32, f32, f32, bool)> = None;
     let mut line = 0u32;
 
     for g in &col.glyphs {
@@ -1910,10 +2005,11 @@ fn extract_page_words<'a>(
         }
         let h = (g.y1 - g.y0).max(0.5);
         let mut brk = false;
-        if let Some((px0, py0, px1, py1)) = prev {
+        if let Some((px0, py0, px1, py1, p_vert)) = prev {
             let ph_ = (py1 - py0).max(0.5);
             let lh = h.max(ph_);
-            let new_line = ((g.y0 + g.y1) / 2.0 - (py0 + py1) / 2.0).abs() > lh * 0.6;
+            let cy_diff = ((g.y0 + g.y1) / 2.0 - (py0 + py1) / 2.0).abs();
+            let new_line = cy_diff > lh * 0.6;
             let gap = g.x0 - px1;
             let base = thr.get(&g.font).copied().unwrap_or(DEFAULT_THR);
             let track = tracking
@@ -1921,10 +2017,16 @@ fn extract_page_words<'a>(
                 .copied()
                 .filter(|t| *t > base * 0.6)
                 .unwrap_or(0.0);
+            let size_jump = h < ph_ * 0.78 || ph_ < h * 0.78;
+            let script_shift = size_jump && (cy_diff >= lh * 0.18 || (py1 - g.y1).abs() >= lh * 0.22);
             if new_line {
                 line += 1;
                 brk = true;
-            } else if gap > lh * (base + track) || g.x0 < px0 - lh * 0.1 {
+            } else if g.vertical != p_vert
+                || script_shift
+                || gap > lh * (base + track)
+                || g.x0 < px0 - lh * 0.1
+            {
                 brk = true;
             }
         }
@@ -1952,7 +2054,7 @@ fn extract_page_words<'a>(
                 })
             }
         }
-        prev = Some((g.x0, g.y0, g.x1, g.y1));
+        prev = Some((g.x0, g.y0, g.x1, g.y1, g.vertical));
     }
     if let Some(w) = cur.take() {
         raw_words.push(w);

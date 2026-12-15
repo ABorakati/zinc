@@ -7,8 +7,14 @@
 
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{AsyncApp, WeakEntity};
 use gpui::Context;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::traits::SqlBackend;
@@ -41,6 +47,16 @@ struct SavedMainLibrary {
     is_demo: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct ResetFlagGuard(Arc<AtomicBool>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ResetFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Live `.bib` session & bidirectional auto-export poll state owned by [`AppState`].
 #[derive(Default)]
 pub struct LiveBibAppState {
@@ -55,7 +71,11 @@ pub struct LiveBibAppState {
     #[cfg(not(target_arch = "wasm32"))]
     last_poll: Option<Instant>,
     #[cfg(not(target_arch = "wasm32"))]
-    bidirectional_scheduler: AutoExportScheduler,
+    bidirectional_scheduler: Arc<Mutex<AutoExportScheduler>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cached_has_bidirectional: Option<bool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    poll_in_flight: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) pending_open_bib_picker: bool,
 }
@@ -69,10 +89,15 @@ impl LiveBibAppState {
         }
     }
 
+    pub(crate) fn invalidate_bidirectional_cache(&mut self) {
+        self.cached_has_bidirectional = None;
+    }
+
     fn reset_session_ui(&mut self) {
         self.last_status.clear();
         self.dirty = false;
         self.last_poll = None;
+        self.cached_has_bidirectional = None;
     }
 }
 
@@ -361,6 +386,7 @@ impl AppState {
         {
             match bbt_service::set_auto_export_bidirectional(&*self.db, id, bidirectional) {
                 Ok(true) => {
+                    self.live_bib.invalidate_bidirectional_cache();
                     self.services.acknowledge_db_self_write();
                     self.toast(
                         if bidirectional {
@@ -433,6 +459,7 @@ impl AppState {
                         cx,
                     );
                 } else {
+                    self.live_bib.invalidate_bidirectional_cache();
                     self.services.acknowledge_db_self_write();
                     cx.notify();
                 }
@@ -444,7 +471,11 @@ impl AppState {
     }
 
     /// Run live `.bib` sync (standalone file OR bidirectional auto-exports) if at least 1 s has
-    /// elapsed since the previous check. Returns `true` when UI state changed and needs `cx.notify`.
+    /// elapsed since the previous check. Returns `true` when UI state changed synchronously.
+    ///
+    /// For file-backed desktop SQLite libraries, checks a cached flag first (zero SQLite work when
+    /// no bidirectional auto-exports exist) and dispatches any SQLite + disk polling off the UI
+    /// thread so the 1 s timer never blocks scrolling.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn poll_live_bib_if_due(&mut self, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
@@ -454,7 +485,108 @@ impl AppState {
             return false;
         }
         self.live_bib.last_poll = Some(now);
-        self.poll_live_bib_now(cx)
+
+        let local_sync_busy = {
+            let status = self.zotero_local_view().status;
+            status.busy || status.state == super::zotero_local_sync::ZoteroLocalState::Starting
+        };
+        if self.web_sync.is_running() || local_sync_busy || self.bbt_refreshing_keys() {
+            return false;
+        }
+
+        // Standalone `.bib` sessions use an in-memory DB; poll directly.
+        if self.live_bib.session.is_some() {
+            return self.poll_live_bib_now(cx);
+        }
+
+        // Fast zero-SQLite steady-state guard when we already know no bidirectional auto-export exists.
+        if self.live_bib.cached_has_bidirectional == Some(false) {
+            return false;
+        }
+
+        if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
+            return self.poll_live_bib_now(cx);
+        }
+
+        if self
+            .live_bib
+            .poll_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+
+        let db_path = self.db_path.clone();
+        let scheduler = Arc::clone(&self.live_bib.bidirectional_scheduler);
+        let in_flight_guard = ResetFlagGuard(Arc::clone(&self.live_bib.poll_in_flight));
+        let db_guard = self.services.begin_db_self_write();
+
+        let job = cx.background_executor().spawn(async move {
+            let _in_flight_guard = in_flight_guard;
+            let _db_guard = db_guard;
+            let Ok(db) = super::bbt_app::open_bbt_worker_db(&db_path) else {
+                return None;
+            };
+            let has_bidir = has_any_bidirectional_auto_export(&db);
+            if !has_bidir {
+                drop(db);
+                return Some((db_path, false, None));
+            }
+            let outcomes = scheduler
+                .lock()
+                .ok()
+                .and_then(|mut sched| sched.poll_bidirectional_imports(&db).ok())
+                .unwrap_or_default();
+            drop(db);
+
+            let mut reloaded_any = false;
+            let mut total_added = 0usize;
+            let mut total_updated = 0usize;
+            let mut total_removed = 0usize;
+            for (_id, outcome) in outcomes {
+                if let LiveBibSyncOutcome::ReloadedFromDisk {
+                    added,
+                    updated,
+                    removed,
+                } = outcome
+                {
+                    reloaded_any = true;
+                    total_added += added;
+                    total_updated += updated;
+                    total_removed += removed;
+                }
+            }
+            let summary = reloaded_any.then_some((total_added, total_updated, total_removed));
+            Some((db_path, true, summary))
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let Some((db_path, has_bidir, summary)) = job.await else {
+                return;
+            };
+            let _ = this.update(cx, |st, cx| {
+                if st.db_path != db_path || st.is_standalone_bib() {
+                    return;
+                }
+                st.live_bib.cached_has_bidirectional = Some(has_bidir);
+                if let Some((total_added, total_updated, total_removed)) = summary {
+                    st.services.acknowledge_db_self_write();
+                    st.reload_all_async(cx);
+                    st.toast(
+                        "Synced linked .bib file",
+                        Some(format!(
+                            "Reloaded from disk (+{total_added} ~{total_updated} -{total_removed})"
+                        )),
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+
+        false
     }
 
     /// Immediately run one live `.bib` sync pass (unthrottled; used by tests and by the 1 s poll).
@@ -503,15 +635,20 @@ impl AppState {
 
             // Normal SQLite library mode: fast guard so zero work is done when no bidirectional
             // auto-exports exist.
-            if !has_any_bidirectional_auto_export(&*self.db) {
+            let has_bidir = has_any_bidirectional_auto_export(&*self.db);
+            self.live_bib.cached_has_bidirectional = Some(has_bidir);
+            if !has_bidir {
                 return false;
             }
 
-            let mut scheduler = std::mem::take(&mut self.live_bib.bidirectional_scheduler);
-            let results = scheduler.poll_bidirectional_imports(&*self.db);
-            self.live_bib.bidirectional_scheduler = scheduler;
+            let results = self
+                .live_bib
+                .bidirectional_scheduler
+                .lock()
+                .ok()
+                .map(|mut sched| sched.poll_bidirectional_imports(&*self.db));
 
-            let Ok(outcomes) = results else {
+            let Some(Ok(outcomes)) = results else {
                 return false;
             };
             let mut reloaded_any = false;

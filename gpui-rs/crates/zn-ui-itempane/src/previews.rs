@@ -683,7 +683,11 @@ pub(crate) fn render_preview_card(
                         tab_title.clone(),
                         parent_key.to_owned(),
                     )))
-                    .child(icon("book-open", 11., theme.primary_foreground))
+                    .child(icon(
+                        crate::util::reader_button_icon(att),
+                        11.,
+                        theme.primary_foreground,
+                    ))
                     .child(
                         div()
                             .text_size(px(11. * theme.scale))

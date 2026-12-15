@@ -4,7 +4,7 @@ use std::path::Path;
 use gpui::{rgb, rgba, Hsla};
 use serde_json::Value;
 use zn_ui_state::{ChildSummary, Collection, ItemDetail};
-use zn_ui_theme::parse_hex_color;
+use zn_ui_theme::{is_web_snapshot_content_type, parse_hex_color};
 
 pub const MAX_HEADER_AUTHORS: usize = 6;
 
@@ -391,8 +391,12 @@ pub fn venue_rest_parts(detail: &ItemDetail) -> Vec<String> {
 }
 
 fn is_reader_content_type(ct: Option<&str>) -> bool {
-    let lower = ct.unwrap_or("").to_ascii_lowercase();
-    lower.contains("pdf") || lower.contains("epub") || lower.contains("html")
+    let raw = ct.unwrap_or("");
+    if is_web_snapshot_content_type(raw) {
+        return true;
+    }
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("pdf") || lower.contains("epub")
 }
 
 pub fn primary_attachment(children: &[ChildSummary]) -> Option<&ChildSummary> {
@@ -440,11 +444,11 @@ pub fn has_pdf_attachment(children: &[ChildSummary]) -> bool {
 }
 
 pub fn reader_button_label(att: &ChildSummary) -> &'static str {
-    let ct = att
-        .content_type
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let raw = att.content_type.as_deref().unwrap_or("");
+    if is_web_snapshot_content_type(raw) {
+        return "Open snapshot";
+    }
+    let ct = raw.to_ascii_lowercase();
     if ct.contains("pdf") {
         "Open PDF"
     } else if ct.contains("epub") {
@@ -454,23 +458,30 @@ pub fn reader_button_label(att: &ChildSummary) -> &'static str {
     }
 }
 
+pub fn reader_button_icon(att: &ChildSummary) -> &'static str {
+    let raw = att.content_type.as_deref().unwrap_or("");
+    if is_web_snapshot_content_type(raw) {
+        "globe"
+    } else {
+        "book-open"
+    }
+}
+
 pub fn attachment_icon_and_color(att: &ChildSummary, muted: Hsla) -> (&'static str, Hsla) {
     if att.link_mode.as_deref() == Some("linked_url") {
         return ("link", rgb(0x0EA5E9).into());
     }
-    let ct = att
-        .content_type
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let raw = att.content_type.as_deref().unwrap_or("");
+    if is_web_snapshot_content_type(raw) {
+        return ("globe", rgb(0x0EA5E9).into());
+    }
+    let ct = raw.to_ascii_lowercase();
     if ct.contains("pdf") {
         ("file-text", rgb(0xEF4444).into())
     } else if ct.contains("epub") {
         ("book-open", rgb(0x10B981).into())
     } else if ct.starts_with("image/") {
         ("image", rgb(0x8B5CF6).into())
-    } else if ct.contains("html") {
-        ("globe", rgb(0x0EA5E9).into())
     } else {
         ("paperclip", muted)
     }

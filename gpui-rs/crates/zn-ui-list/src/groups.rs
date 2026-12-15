@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use gpui::{Hsla, rgb};
 use serde_json::Value;
 use zn_ui_state::{AppState, ChildSummary, GroupBy, ItemSummary};
-use zn_ui_theme::{ThemeTokens, attachment_icon, item_type_label};
+use zn_ui_theme::{ThemeTokens, attachment_icon, is_web_snapshot_content_type, item_type_label};
 
 pub const STAR_TAG: &str = "Starred";
 
@@ -194,14 +194,33 @@ pub fn is_starred(item: &ItemSummary) -> bool {
         .unwrap_or(false)
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 pub fn open_label(content_type: &str) -> &'static str {
-    let lower = content_type.to_ascii_lowercase();
-    if lower.contains("epub") {
+    if contains_ascii_ci(content_type, "epub") {
         "Open EPUB"
-    } else if lower.contains("html") {
+    } else if is_web_snapshot_content_type(content_type) {
         "Open snapshot"
     } else {
         "Open PDF"
+    }
+}
+
+pub fn open_icon(content_type: &str) -> &'static str {
+    if contains_ascii_ci(content_type, "epub") {
+        "book-open"
+    } else if is_web_snapshot_content_type(content_type) {
+        "globe"
+    } else {
+        "file-text"
     }
 }
 
@@ -270,14 +289,18 @@ pub fn child_look(child: &ChildSummary, theme: &ThemeTokens) -> (&'static str, H
     if child.item_type == "note" {
         return ("sticky-note", rgb(0xD4A017).into());
     }
+    let ct = child.content_type.as_deref().unwrap_or("");
     let ic = attachment_icon(child.content_type.as_deref(), child.link_mode.as_deref());
-    let ct = child.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
-    let color = if child.link_mode.as_deref() == Some("linked_url") || ct.contains("html") {
+    let color = if child.link_mode.as_deref() == Some("linked_url")
+        || is_web_snapshot_content_type(ct)
+    {
         rgb(0x0EA5E9).into()
-    } else if ct.contains("pdf") {
+    } else if contains_ascii_ci(ct, "pdf") {
         rgb(0xEF4444).into()
-    } else if ct.contains("epub") {
+    } else if contains_ascii_ci(ct, "epub") {
         rgb(0x10B981).into()
+    } else if ct.len() >= 6 && ct.as_bytes()[..6].eq_ignore_ascii_case(b"image/") {
+        rgb(0x8B5CF6).into()
     } else {
         theme.muted_foreground
     };
@@ -292,12 +315,12 @@ pub fn child_label(child: &ChildSummary) -> String {
     if child.item_type == "note" {
         return "Untitled note".to_owned();
     }
-    let ct = child.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
-    if ct.contains("pdf") {
+    let ct = child.content_type.as_deref().unwrap_or("");
+    if contains_ascii_ci(ct, "pdf") {
         "PDF Attachment".to_owned()
-    } else if ct.contains("epub") {
+    } else if contains_ascii_ci(ct, "epub") {
         "EPUB Attachment".to_owned()
-    } else if ct.contains("html") {
+    } else if is_web_snapshot_content_type(ct) {
         "Snapshot".to_owned()
     } else {
         "Attachment".to_owned()

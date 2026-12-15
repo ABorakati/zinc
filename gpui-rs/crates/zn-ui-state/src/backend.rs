@@ -1,5 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
 #[cfg(target_arch = "wasm32")]
 use std::sync::atomic::{AtomicI64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -198,8 +201,11 @@ fn trace_mark(_phase: &'static str, _detail: &str) {}
 pub struct AppState {
     db: Box<dyn SqlBackend>,
     pub db_path: String,
+    fast_boot: bool,
     #[cfg(not(target_arch = "wasm32"))]
     fulltext_index_progress: Option<Arc<fulltext_index::IndexProgress>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    fulltext_missing_scan_in_flight: Arc<AtomicBool>,
     pub attachments_base_dir: Option<String>,
     pub is_demo: bool,
     cite_runtime: Arc<CiteRuntime>,
@@ -296,6 +302,7 @@ pub struct AppState {
     pub fulltext_hits: Vec<SearchHit>,
     pub fulltext_total: i64,
     pub selected_keys: Vec<String>,
+    selection_set_cache: RefCell<SelectionSetCache>,
     pub primary_selected: Option<String>,
     pub focus_index: usize,
     pub expanded_items: HashSet<String>,
@@ -447,6 +454,12 @@ pub struct AppState {
     /// Dialog ID currently being relayed from a `--serve` daemon still finishing an active
     /// word-processor transaction on the preferred API port.
     remote_daemon_dialog_id: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_daemon_poll_in_flight: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_daemon_next_poll_at: Option<std::time::Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_daemon_backoff_ms: u64,
     pub duplicate_groups: Vec<DuplicateGroupUi>,
     /// The set loaded in the Duplicate Merge pane (master, differing fields, choices).
     pub duplicate_merge: Option<DuplicateMergeSession>,
@@ -544,6 +557,71 @@ pub struct AppState {
 
 /// Stand-in for opening a file with the operating system's default app (tests only).
 pub type ExternalOpenHook = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+
+/// Self-validating O(1) lookup cache for `AppState::selected_keys`.
+///
+/// External UI crates and tests mutate `pub selected_keys: Vec<String>` directly; recording
+/// the backing slice pointer, length, and boundary samples guarantees the cached `HashSet`
+/// automatically rebuilds whenever `selected_keys` is reassigned or modified externally.
+#[derive(Default)]
+struct SelectionSetCache {
+    ptr: usize,
+    len: usize,
+    first: Option<String>,
+    mid: Option<String>,
+    last: Option<String>,
+    keys: HashSet<String>,
+}
+
+impl SelectionSetCache {
+    fn matches(&self, selected: &[String]) -> bool {
+        let len = selected.len();
+        if self.len != len || self.ptr != selected.as_ptr() as usize {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        self.first.as_deref() == Some(selected[0].as_str())
+            && self.last.as_deref() == Some(selected[len - 1].as_str())
+            && self.mid.as_deref() == Some(selected[len / 2].as_str())
+    }
+
+    fn rebuild(&mut self, selected: &[String]) {
+        self.ptr = selected.as_ptr() as usize;
+        self.len = selected.len();
+        if selected.is_empty() {
+            self.first = None;
+            self.mid = None;
+            self.last = None;
+            self.keys.clear();
+        } else {
+            self.first = Some(selected[0].clone());
+            self.mid = Some(selected[selected.len() / 2].clone());
+            self.last = Some(selected[selected.len() - 1].clone());
+            self.keys.clear();
+            self.keys.reserve(selected.len());
+            for k in selected {
+                self.keys.insert(k.clone());
+            }
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.ptr = 0;
+        self.len = usize::MAX;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct AtomicBoolResetGuard(Arc<AtomicBool>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for AtomicBoolResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 enum BgHydrateMsg {
@@ -879,8 +957,11 @@ impl AppState {
         let mut state = Self {
             db,
             db_path,
+            fast_boot,
             #[cfg(not(target_arch = "wasm32"))]
             fulltext_index_progress: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            fulltext_missing_scan_in_flight: Arc::new(AtomicBool::new(false)),
             attachments_base_dir,
             is_demo,
             cite_runtime,
@@ -960,6 +1041,7 @@ impl AppState {
             fulltext_hits: Vec::new(),
             fulltext_total: 0,
             selected_keys: Vec::new(),
+            selection_set_cache: RefCell::new(SelectionSetCache::default()),
             primary_selected: None,
             focus_index: 0,
             expanded_items: HashSet::new(),
@@ -1097,6 +1179,12 @@ impl AppState {
             connector_setup_notice: None,
             connector_probe_started: false,
             remote_daemon_dialog_id: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            remote_daemon_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(target_arch = "wasm32"))]
+            remote_daemon_next_poll_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            remote_daemon_backoff_ms: 0,
             duplicate_groups: Vec::new(),
             duplicate_merge: None,
             reference_updates: None,
@@ -2576,6 +2664,7 @@ impl AppState {
         let attachments_base_dir = self.attachments_base_dir.clone();
         let cite_runtime = Arc::clone(&self.cite_runtime);
         let initial_theme_json = self.build_theme_tokens().to_extension_theme_json();
+        let db_self_write_state = self.services.share_db_self_write_state();
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("zn-bg-services".into())
@@ -2594,6 +2683,7 @@ impl AppState {
                 ph.publish_document_formats();
                 let plugin_host = Arc::new(Mutex::new(ph));
                 let mut services = ServicesManager::new();
+                services.attach_db_self_write_state(db_self_write_state);
                 services
                     .set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&plugin_host))));
                 services.set_cite_runtime(Arc::clone(&cite_runtime));
@@ -2930,6 +3020,7 @@ impl AppState {
             self.selected_keys.clear();
             self.primary_selected = None;
         }
+        self.invalidate_selection_cache();
         self.load_selected_detail_sync();
         self.sync_services_selection();
         cx.notify();
@@ -2962,6 +3053,7 @@ impl AppState {
             self.selected_keys = vec![key.clone()];
             self.primary_selected = Some(key);
         }
+        self.invalidate_selection_cache();
         self.focus_index = index;
         self.editing_field = None;
         self.editing_note_key = None;
@@ -2985,8 +3077,9 @@ impl AppState {
         if shift && !self.items.is_empty() {
             let lo = self.focus_index.min(index);
             let hi = self.focus_index.max(index).min(self.items.len() - 1);
+            let mut existing: HashSet<String> = self.selected_keys.iter().cloned().collect();
             for item in &self.items[lo..=hi] {
-                if !self.selected_keys.iter().any(|k| k == &item.key) {
+                if existing.insert(item.key.clone()) {
                     self.selected_keys.push(item.key.clone());
                 }
             }
@@ -3000,6 +3093,7 @@ impl AppState {
             self.selected_keys.push(key.clone());
             self.primary_selected = Some(key);
         }
+        self.invalidate_selection_cache();
         self.focus_index = index;
         self.editing_field = None;
         self.editing_note_key = None;
@@ -3016,18 +3110,14 @@ impl AppState {
         if self.items.is_empty() {
             return;
         }
-        let all_selected = self.selected_keys.len() >= self.items.len()
-            && self
-                .items
-                .iter()
-                .all(|it| self.selected_keys.iter().any(|k| k == &it.key));
-        if all_selected {
+        if self.all_items_selected() {
             self.selected_keys.clear();
             self.primary_selected = None;
         } else {
             self.selected_keys = self.items.iter().map(|it| it.key.clone()).collect();
             self.primary_selected = self.selected_keys.first().cloned();
         }
+        self.invalidate_selection_cache();
         self.editing_field = None;
         self.editing_note_key = None;
         self.load_selected_detail_sync();
@@ -3044,6 +3134,7 @@ impl AppState {
             return;
         }
         self.selected_keys.clear();
+        self.invalidate_selection_cache();
         self.primary_selected = None;
         self.editing_field = None;
         self.editing_note_key = None;
@@ -3154,6 +3245,7 @@ impl AppState {
             self.bump_items_revision();
         }
         self.selected_keys = vec![key.to_owned()];
+        self.invalidate_selection_cache();
         self.primary_selected = Some(key.to_owned());
         self.pending_scroll_to_item = Some(key.to_owned());
         self.focus_index = idx;
@@ -3304,8 +3396,44 @@ impl AppState {
         std::mem::take(&mut self.pending_reveal_activate)
     }
 
+    fn invalidate_selection_cache(&self) {
+        self.selection_set_cache.borrow_mut().invalidate();
+    }
+
+    /// O(1) membership check against [`Self::selected_keys`].
     pub fn is_selected(&self, key: &str) -> bool {
-        self.selected_keys.iter().any(|k| k == key)
+        let len = self.selected_keys.len();
+        if len == 0 {
+            return false;
+        }
+        if len == 1 {
+            return self.selected_keys[0] == key;
+        }
+        if len <= 16 {
+            return self.selected_keys.iter().any(|k| k == key);
+        }
+        let mut cache = self.selection_set_cache.borrow_mut();
+        if !cache.matches(&self.selected_keys) {
+            cache.rebuild(&self.selected_keys);
+        }
+        cache.keys.contains(key)
+    }
+
+    /// Returns `true` when [`Self::items`] is non-empty and every loaded item is selected.
+    /// O(1) whenever fewer than all items are selected, and O(N) via a `HashSet` otherwise.
+    pub fn all_items_selected(&self) -> bool {
+        if self.items.is_empty() || self.selected_keys.len() < self.items.len() {
+            return false;
+        }
+        if self.selected_keys.len() <= 16 {
+            let selected: HashSet<&str> = self.selected_keys.iter().map(String::as_str).collect();
+            return self.items.iter().all(|it| selected.contains(it.key.as_str()));
+        }
+        let mut cache = self.selection_set_cache.borrow_mut();
+        if !cache.matches(&self.selected_keys) {
+            cache.rebuild(&self.selected_keys);
+        }
+        self.items.iter().all(|it| cache.keys.contains(it.key.as_str()))
     }
 
     pub fn is_unread(&self, item: &ItemSummary) -> bool {
@@ -4693,15 +4821,42 @@ impl AppState {
             Some(row) => (row.path, row.url, row.link_mode != "linked_url"),
             None => (None, None, false),
         };
-        if (path.is_none() || url.is_none())
+        let storage_prefix_name = path
+            .as_deref()
+            .and_then(|p| p.strip_prefix("storage:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        #[cfg(not(target_arch = "wasm32"))]
+        let path_needs_storage_lookup = stored_candidate
+            && (path.is_none()
+                || storage_prefix_name.is_some()
+                || path.as_deref().is_some_and(|p| !Path::new(p).exists()));
+        #[cfg(target_arch = "wasm32")]
+        let path_needs_storage_lookup = {
+            let _ = stored_candidate;
+            false
+        };
+
+        if (path.is_none() || url.is_none() || path_needs_storage_lookup)
             && let Ok(Some(detail)) = get_item_detail(self.db(), att_key)
         {
-            if path.is_none() && stored_candidate {
-                path = locate_stored_attachment_file(
+            if path_needs_storage_lookup {
+                let filename_hint = detail
+                    .data
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or(storage_prefix_name);
+                if let Some(found) = locate_stored_attachment_file(
                     &self.db_path,
                     att_key,
-                    detail.data.get("filename").and_then(Value::as_str),
-                );
+                    filename_hint.as_deref(),
+                ) {
+                    path = Some(found);
+                }
             }
             let field = |name: &str| {
                 detail
@@ -4715,6 +4870,33 @@ impl AppState {
             url = url.or_else(|| field("url"));
         }
         (path, url)
+    }
+
+    /// Resolve the best HTTP(S) web address for a snapshot attachment: the attachment's own
+    /// recorded `url` first, falling back to its parent item's `url` when absent.
+    pub fn resolve_snapshot_url(&self, att_key: &str, parent_item_key: &str) -> Option<String> {
+        let valid_http = |raw: Option<String>| -> Option<String> {
+            let trimmed = raw?.trim().to_owned();
+            let lower = trimmed.to_ascii_lowercase();
+            (lower.starts_with("http://") || lower.starts_with("https://")).then_some(trimmed)
+        };
+        let (_, att_url) = self.resolve_attachment_path_and_url(att_key);
+        if let Some(u) = valid_http(att_url) {
+            return Some(u);
+        }
+        if !parent_item_key.is_empty() && parent_item_key != att_key {
+            if let Ok(Some(parent)) = get_item_detail(self.db(), parent_item_key) {
+                let parent_url = parent
+                    .data
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(u) = valid_http(parent_url) {
+                    return Some(u);
+                }
+            }
+        }
+        None
     }
 
     pub fn open_attachment_tab(
@@ -4740,14 +4922,21 @@ impl AppState {
             .as_ref()
             .and_then(|a| a.path.clone())
             .filter(|p| !p.trim().is_empty());
+        let storage_prefix_name = file_path
+            .as_deref()
+            .and_then(|p| p.strip_prefix("storage:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         // Saved web pages (and files brought in from other managers) often have no path in the
-        // database: their file lives in this library's own `storage/<key>/` folder.
+        // database: their file lives in this library's own `storage/<key>/` folder (or Zotero's
+        // `storage/<key>/` folder when synced from Zotero).
         let file_missing = file_path
             .as_deref()
             .map_or(true, |p| !Path::new(p).exists());
         // The recorded file name tells the type apart when the row has neither a path nor a
         // content type.
-        let mut filename_hint: Option<String> = None;
+        let mut filename_hint: Option<String> = storage_prefix_name.clone();
         if file_missing {
             let filename = get_item_detail(&*self.db, att_key)
                 .ok()
@@ -4758,7 +4947,8 @@ impl AppState {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
-                });
+                })
+                .or(storage_prefix_name);
             if let Some(found) =
                 locate_stored_attachment_file(&self.db_path, att_key, filename.as_deref())
             {
@@ -4807,6 +4997,12 @@ impl AppState {
                 return;
             }
         }
+        // When a web snapshot has no local file on disk (e.g. unsynced or stale `storage:` path),
+        // clear the dead path so the web tab falls back to its recorded URL instead of asking the
+        // local reader endpoint to serve a missing file.
+        if kind == crate::attachment_kind::AttachmentKind::Web && !file_exists {
+            file_path = None;
+        }
         if kind == crate::attachment_kind::AttachmentKind::External {
             if let Some(path) = file_path.as_deref() {
                 self.open_with_default_app(Path::new(path), cx);
@@ -4821,13 +5017,14 @@ impl AppState {
             Some(stored_type.clone())
                 .filter(|c| !c.trim().is_empty())
                 .or_else(|| {
-                    file_path
+                    type_hint_path
                         .as_deref()
                         .and_then(|p| Path::new(p).extension())
                         .and_then(|e| e.to_str())
                         .and_then(|e| match e.to_ascii_lowercase().as_str() {
                             "html" | "htm" => Some("text/html".to_owned()),
                             "xhtml" | "xht" => Some("application/xhtml+xml".to_owned()),
+                            "mhtml" | "mht" => Some("multipart/related".to_owned()),
                             "epub" => Some("application/epub+zip".to_owned()),
                             _ => None,
                         })
@@ -5505,6 +5702,118 @@ impl AppState {
         self.poll_service_events(cx);
     }
 
+    /// Polls any `--serve` daemon holding the preferred API port for pending word-processor
+    /// dialogs, and attempts to reclaim the preferred API port once free — strictly off the UI
+    /// thread with an in-flight guard and exponential backoff so synchronous HTTP / TCP bind
+    /// retries never freeze painting or scrolling.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_remote_daemon_and_rebind_async(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        if let Some(next_at) = self.remote_daemon_next_poll_at
+            && now < next_at
+        {
+            return;
+        }
+        if self
+            .remote_daemon_poll_in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+
+        let preferred_port = zn_services::configured_api_port();
+        let rebind_req = self.services.prepare_api_port_rebind();
+        let in_flight = Arc::clone(&self.remote_daemon_poll_in_flight);
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let _in_flight_guard = AtomicBoolResetGuard(in_flight);
+            let (remote_dlg, rebound) = cx
+                .background_executor()
+                .spawn(async move {
+                    let remote_dlg = zn_services::poll_remote_daemon_dialog(preferred_port);
+                    let rebound = if remote_dlg.is_none() {
+                        rebind_req.and_then(zn_services::ApiRebindRequest::try_bind)
+                    } else {
+                        None
+                    };
+                    (remote_dlg, rebound)
+                })
+                .await;
+
+            let mut handle_to_stop = None;
+            let _ = this.update(cx, |st, cx| {
+                let is_local_universal_picker = matches!(
+                    &st.open_dialog,
+                    Some(ActiveDialog::IntegrationDialog(d)) if d.kind == UNIVERSAL_CITE_DIALOG_KIND
+                );
+                let mut should_notify = false;
+                if let Some(remote_dlg) = remote_dlg {
+                    st.remote_daemon_backoff_ms = 0;
+                    st.remote_daemon_next_poll_at = None;
+                    if !is_local_universal_picker {
+                        let already_showing = matches!(
+                            &st.open_dialog,
+                            Some(ActiveDialog::IntegrationDialog(cur)) if cur.id == remote_dlg.id
+                        );
+                        st.remote_daemon_dialog_id = Some(remote_dlg.id.clone());
+                        if !already_showing {
+                            st.open_dialog = Some(ActiveDialog::IntegrationDialog(remote_dlg));
+                            st.pending_window_activate = true;
+                            should_notify = true;
+                        }
+                    }
+                    if let Some(unused_handle) = rebound {
+                        handle_to_stop = Some(unused_handle);
+                    }
+                } else {
+                    if !is_local_universal_picker
+                        && st.remote_daemon_dialog_id.is_some()
+                        && matches!(st.open_dialog, Some(ActiveDialog::IntegrationDialog(_)))
+                    {
+                        st.open_dialog = None;
+                        st.remote_daemon_dialog_id = None;
+                        should_notify = true;
+                    }
+                    if let Some(new_handle) = rebound {
+                        handle_to_stop = st.services.install_rebound_api_server(new_handle);
+                        st.remote_daemon_backoff_ms = 0;
+                        st.remote_daemon_next_poll_at = None;
+                        if st.refresh_service_status() {
+                            should_notify = true;
+                        }
+                    } else {
+                        let next_ms = if st.remote_daemon_backoff_ms == 0 {
+                            1_000
+                        } else {
+                            (st.remote_daemon_backoff_ms * 2).min(15_000)
+                        };
+                        st.remote_daemon_backoff_ms = next_ms;
+                        st.remote_daemon_next_poll_at =
+                            Some(std::time::Instant::now() + Duration::from_millis(next_ms));
+                    }
+                }
+                if should_notify {
+                    cx.notify();
+                }
+            });
+
+            if let Some(mut old_handle) = handle_to_stop {
+                cx.background_executor()
+                    .spawn(async move {
+                        old_handle.stop();
+                    })
+                    .detach();
+            }
+        })
+        .detach();
+    }
+
     pub fn poll_service_events(&mut self, cx: &mut Context<Self>) {
         #[cfg(not(target_arch = "wasm32"))]
         self.apply_plugin_toast_actions(cx);
@@ -5549,9 +5858,43 @@ impl AppState {
                         }
                     }
                     self.services.acknowledge_db_self_write();
-                    self.reload_all_sync();
-                    self.load_selected_detail_sync();
-                    self.reindex_items(&keys);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.bbt.invalidate_caches();
+                        self.live_bib.invalidate_bidirectional_cache();
+                    }
+                    if self.fast_boot {
+                        self.reload_all_async(cx);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if !keys.is_empty()
+                            && !self.is_demo
+                            && !self.db_path.trim().is_empty()
+                            && self.db_path != ":memory:"
+                        {
+                            let db_path = self.db_path.clone();
+                            let keys_bg = keys.clone();
+                            let db_guard = self.services.begin_db_self_write();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _db_guard = db_guard;
+                                    if let Ok(db) = RusqliteBackend::open_existing(&db_path) {
+                                        let key_refs: Vec<&str> =
+                                            keys_bg.iter().map(String::as_str).collect();
+                                        let _ = zn_search::search::fts::index_items(&db, &key_refs);
+                                        drop(db);
+                                    }
+                                })
+                                .detach();
+                        } else {
+                            self.reindex_items(&keys);
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        self.reindex_items(&keys);
+                    } else {
+                        self.reload_all_sync();
+                        self.load_selected_detail_sync();
+                        self.reindex_items(&keys);
+                    }
                     let label = titles
                         .first()
                         .cloned()
@@ -5623,6 +5966,11 @@ impl AppState {
         );
         if let Some(pending_dlg) = self.services.poll_pending_integration_dialog() {
             self.remote_daemon_dialog_id = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.remote_daemon_backoff_ms = 0;
+                self.remote_daemon_next_poll_at = None;
+            }
             let already_showing = matches!(
                 &self.open_dialog,
                 Some(ActiveDialog::IntegrationDialog(cur)) if cur.id == pending_dlg.id
@@ -5639,30 +5987,8 @@ impl AppState {
             && self.service_status.api_port != 0
             && self.service_status.api_port != zn_services::configured_api_port()
         {
-            if let Some(remote_dlg) =
-                zn_services::poll_remote_daemon_dialog(zn_services::configured_api_port())
-            {
-                let already_showing = matches!(
-                    &self.open_dialog,
-                    Some(ActiveDialog::IntegrationDialog(cur)) if cur.id == remote_dlg.id
-                );
-                self.remote_daemon_dialog_id = Some(remote_dlg.id.clone());
-                if !already_showing {
-                    self.open_dialog = Some(ActiveDialog::IntegrationDialog(remote_dlg));
-                    self.pending_window_activate = true;
-                    should_notify = true;
-                }
-            } else {
-                if matches!(self.open_dialog, Some(ActiveDialog::IntegrationDialog(_))) {
-                    self.open_dialog = None;
-                    self.remote_daemon_dialog_id = None;
-                    should_notify = true;
-                }
-                self.services.rebind_api_port_if_needed();
-                if self.refresh_service_status() {
-                    should_notify = true;
-                }
-            }
+            #[cfg(not(target_arch = "wasm32"))]
+            self.poll_remote_daemon_and_rebind_async(cx);
         } else if !is_local_universal_picker
             && matches!(self.open_dialog, Some(ActiveDialog::IntegrationDialog(_)))
         {
@@ -5689,9 +6015,12 @@ impl AppState {
         // 2. Check outside-DB-change file watcher.
         if !self.is_standalone_bib() && self.services.external_db_changed() {
             #[cfg(not(target_arch = "wasm32"))]
-            self.queue_missing_file_index(cx);
-            self.reload_all_sync();
-            self.load_selected_detail_sync();
+            {
+                self.bbt.invalidate_caches();
+                self.live_bib.invalidate_bidirectional_cache();
+                self.queue_missing_file_index(cx);
+            }
+            self.reload_all_async(cx);
             self.toast("Library updated externally", None, ToastKind::Info, cx);
         }
 
@@ -7269,21 +7598,18 @@ pub fn locate_stored_attachment_file(
     None
 }
 
-/// Finds an attachment's file inside this library's own `storage/<key>/` folder (next to the
-/// library database). Tries the recorded file name first, then the only web page, e-book or PDF
-/// in that folder.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn locate_stored_attachment_file(
-    db_path: &str,
+fn locate_file_in_storage_dir(
+    storage_dir: &Path,
     key: &str,
     filename: Option<&str>,
 ) -> Option<String> {
-    let db_path = db_path.trim();
-    if db_path.is_empty() || db_path == ":memory:" || key.is_empty() {
-        return None;
-    }
-    let dir = Path::new(db_path).parent()?.join("storage").join(key);
-    if let Some(name) = filename.map(str::trim).filter(|n| !n.is_empty()) {
+    let dir = storage_dir.join(key);
+    if let Some(name) = filename
+        .map(str::trim)
+        .map(|n| n.strip_prefix("storage:").unwrap_or(n).trim())
+        .filter(|n| !n.is_empty())
+    {
         let candidate = dir.join(name);
         if candidate.is_file() {
             return Some(candidate.to_string_lossy().into_owned());
@@ -7314,6 +7640,56 @@ pub fn locate_stored_attachment_file(
     Some(pick.to_string_lossy().into_owned())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn zotero_storage_dir_for(db_path: &str) -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("ZN_ZOTERO_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("storage"));
+        }
+    }
+    if let Some(dir) = zn_db::files::storage::read_config(Some(db_path))
+        .zotero_data_dir
+        .filter(|d| !d.trim().is_empty())
+    {
+        return Some(PathBuf::from(dir).join("storage"));
+    }
+    static AUTO_ZOTERO_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let auto = AUTO_ZOTERO_DIR
+        .get_or_init(|| zn_sync::zotero_db::names::find_zotero_data_dir(None));
+    if auto.trim().is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(auto).join("storage"))
+}
+
+/// Finds an attachment's file inside this library's own `storage/<key>/` folder (next to the
+/// library database), falling back to Zotero's `storage/<key>/` folder when synced from Zotero.
+/// Tries the recorded file name first, then the first web page, e-book, or PDF in that folder.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn locate_stored_attachment_file(
+    db_path: &str,
+    key: &str,
+    filename: Option<&str>,
+) -> Option<String> {
+    let db_path = db_path.trim();
+    if db_path.is_empty() || db_path == ":memory:" || key.is_empty() {
+        return None;
+    }
+    let own_storage = Path::new(db_path).parent()?.join("storage");
+    if let Some(found) = locate_file_in_storage_dir(&own_storage, key, filename) {
+        return Some(found);
+    }
+    if let Some(zotero_storage) = zotero_storage_dir_for(db_path) {
+        if zotero_storage != own_storage {
+            if let Some(found) = locate_file_in_storage_dir(&zotero_storage, key, filename) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// The local file of attachment `att_key` in `db`: the recorded path, else the file in this
 /// library's own `storage/<key>/` folder, else the item's `path` field. The item's fields are
 /// read only when the attachment row records no path.
@@ -7327,21 +7703,31 @@ fn resolve_attachment_path_in(
         .ok()
         .flatten();
     let stored_candidate = row.as_ref().is_some_and(|r| r.link_mode != "linked_url");
-    if let Some(path) = row.and_then(|r| r.path) {
-        return Some(path);
+    let row_path = row.and_then(|r| r.path);
+    let storage_prefix_name = row_path
+        .as_deref()
+        .and_then(|p| p.strip_prefix("storage:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if row_path.is_some() && storage_prefix_name.is_none() {
+        return row_path;
     }
-    let detail = get_item_detail(db, att_key).ok().flatten()?;
+    let detail = get_item_detail(db, att_key).ok().flatten();
     let stored = if stored_candidate {
-        locate_stored_attachment_file(
-            db_path,
-            att_key,
-            detail.data.get("filename").and_then(Value::as_str),
-        )
+        let filename_hint = detail
+            .as_ref()
+            .and_then(|d| d.data.get("filename").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(storage_prefix_name);
+        locate_stored_attachment_file(db_path, att_key, filename_hint.as_deref())
     } else {
         None
     };
-    stored.or_else(|| {
-        detail
+    stored.or(row_path).or_else(|| {
+        detail?
             .data
             .get("path")
             .and_then(Value::as_str)
@@ -9076,5 +9462,45 @@ mod tests {
         let restored =
             db_set_items_deleted(&*st.db, std::slice::from_ref(&standalone_key), false).unwrap();
         assert!(st.apply_deleted_changes_in_memory(&restored, false));
+    }
+
+    #[test]
+    fn selection_cache_handles_large_selections_and_direct_mutations() {
+        let mut st = AppState::open(None, true).expect("demo state");
+        assert!(!st.items.is_empty());
+
+        // Single / empty checks
+        st.selected_keys.clear();
+        assert!(!st.all_items_selected());
+        assert!(!st.is_selected(&st.items[0].key));
+
+        // Select all loaded items
+        let all: Vec<String> = st.items.iter().map(|it| it.key.clone()).collect();
+        st.selected_keys = all.clone();
+        assert!(st.all_items_selected());
+        for k in &all {
+            assert!(st.is_selected(k));
+        }
+
+        // Large selection (> 16) exercises the cached HashSet path and direct external mutation detection.
+        let mut many: Vec<String> = (0..32).map(|i| format!("FAKEKEY{i:02}")).collect();
+        st.selected_keys = many.clone();
+        assert!(st.is_selected("FAKEKEY00"));
+        assert!(st.is_selected("FAKEKEY16"));
+        assert!(st.is_selected("FAKEKEY31"));
+        assert!(!st.is_selected("NOTHERE"));
+        assert!(!st.all_items_selected());
+
+        // Direct external mutation of pub selected_keys must never observe stale cache entries.
+        many[0] = "REPLACED00".to_owned();
+        st.selected_keys = many;
+        assert!(st.is_selected("REPLACED00"));
+        assert!(!st.is_selected("FAKEKEY00"));
+
+        // Direct in-place mutation (push/clear) also refreshes cleanly.
+        st.selected_keys.push("ADDED32".to_owned());
+        assert!(st.is_selected("ADDED32"));
+        st.selected_keys.clear();
+        assert!(!st.is_selected("ADDED32"));
     }
 }

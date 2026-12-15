@@ -921,6 +921,9 @@ where
                     return;
                 }
                 let delta = event.delta.pixel_delta(window.line_height());
+                if delta.y != px(0.) || delta.x != px(0.) {
+                    crate::glass::notify_scroll_activity();
+                }
                 // A phase change (the fingers lifting) arrives as a step with no movement.
                 let ends = matches!(event.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled);
                 if !follows_scroll(&event.delta)

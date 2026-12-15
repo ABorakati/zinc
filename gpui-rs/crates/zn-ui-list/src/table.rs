@@ -23,7 +23,7 @@ use zn_ui_theme::{
 };
 
 use crate::ItemsPaneView;
-use crate::drag::{DragGhostView, build_drag_payload};
+use crate::drag::{DragGhostView, MultiDragArm, build_row_drag_payload};
 use crate::groups::{
     STAR_TAG, child_label, child_look, compute_groups, date10, field_str, webpage_of,
 };
@@ -1240,15 +1240,14 @@ pub(crate) fn render_table_view(
             this.table_rows = build_table_rows(st);
             this.table_rows_key = Some(key);
         }
+        if st.selected_keys.len() <= 1 {
+            this.scrollbar.drag_arm.clear();
+        }
         let is_empty = st.items.is_empty() || this.table_rows.is_empty();
-        let loaded_count = st.items.len();
-        let all_selected = loaded_count > 0
-            && st.selected_keys.len() >= loaded_count
-            && st
-                .items
-                .iter()
-                .all(|it| st.selected_keys.iter().any(|k| k == &it.key));
-        let some_selected = !st.selected_keys.is_empty() && !all_selected;
+        let all_selected =
+            st.show_list_checkboxes && crate::toolbar::are_all_items_selected(st);
+        let some_selected =
+            st.show_list_checkboxes && !st.selected_keys.is_empty() && !all_selected;
         let empty_msg = match st.view {
             LibraryView::Publications => "No items in My Publications",
             LibraryView::Trash => "Trash is empty",
@@ -1459,6 +1458,9 @@ fn render_table_range(
     let theme = cx.global::<ThemeTokens>().clone();
     let st = this.state.read(cx);
     let total_width = this.table_total_width;
+    let selected_set: Option<HashSet<&str>> = (st.selected_keys.len() > 16)
+        .then(|| st.selected_keys.iter().map(String::as_str).collect());
+    let drag_arm = &this.scrollbar.drag_arm;
     let mut out = Vec::with_capacity(range.len());
 
     for row_idx in range {
@@ -1484,12 +1486,18 @@ fn render_table_range(
             .into_any_element(),
             TableRow::Item(item_idx) => {
                 if let Some(item) = st.items.get(*item_idx) {
+                    let selected = match selected_set.as_ref() {
+                        Some(set) => set.contains(item.key.as_str()),
+                        None => st.is_selected(&item.key),
+                    };
                     render_table_row(
                         &this.state,
                         st,
                         item,
                         *item_idx,
                         row_idx,
+                        selected,
+                        drag_arm,
                         &this.table_cols,
                         total_width,
                         &this.focus_handle,
@@ -1962,13 +1970,14 @@ fn render_table_row(
     item: &ItemSummary,
     item_index: usize,
     row_idx: usize,
+    selected: bool,
+    drag_arm: &MultiDragArm,
     cols: &[TableCol],
     total_width: f32,
     focus_handle: &FocusHandle,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
     let key = item.key.clone();
-    let selected = st.is_selected(&item.key);
     let unread = st.is_unread(item);
     let has_children = (item.attachment_count + item.note_count) > 0;
     let expanded = has_children && st.expanded_items.contains(&item.key);
@@ -1978,8 +1987,6 @@ fn render_table_row(
     } else {
         item.title.clone()
     };
-    let primary_att = item.primary_attachment.clone();
-    let webpage_opt = webpage_of(item);
 
     let hover_bg = theme.glass.row_hover;
     let selected_bg = theme.glass.row_selected;
@@ -1987,15 +1994,18 @@ fn render_table_row(
 
     let state_click = state.clone();
     let key_click = key.clone();
-    let title_dbl = title_str.clone();
     let focus_click = focus_handle.clone();
+    let drag_arm_click = drag_arm.clone();
 
     let state_ctx = state.clone();
-    let item_ctx = item.clone();
+    let key_ctx = key.clone();
     let focus_ctx = focus_handle.clone();
 
-    let drag_payload = build_drag_payload(st, item);
+    let multi_selected = selected && st.selected_keys.len() > 1;
+    let drag_payload = build_row_drag_payload(st, &item.key, selected, drag_arm);
     let state_drag = state.clone();
+    let key_drag = key.clone();
+    let drag_arm_on_drag = drag_arm.clone();
 
     let mut row = div()
         .id(("table-row", row_idx))
@@ -2010,9 +2020,27 @@ fn render_table_row(
         .cursor_pointer()
         .when(selected, |d| d.bg(selected_bg))
         .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+        .when(multi_selected, |d| {
+            let arm_hover = drag_arm.clone();
+            let key_hover = key.clone();
+            let arm_press = drag_arm.clone();
+            let key_press = key.clone();
+            d.on_hover(move |hovered: &bool, window: &mut Window, _cx: &mut App| {
+                if arm_hover.set_hovered(&key_hover, *hovered) {
+                    window.refresh();
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                move |_ev: &MouseDownEvent, _window: &mut Window, _cx: &mut App| {
+                    arm_press.set_pressed(&key_press);
+                },
+            )
+        })
         .on_drag(
             drag_payload,
             move |payload: &DragItemsPayload, _pos: Point<Pixels>, window: &mut Window, cx: &mut App| {
+                drag_arm_on_drag.clear_pressed();
                 let quick_copy = window.modifiers().shift;
                 if quick_copy {
                     let keys = payload.keys.clone();
@@ -2020,11 +2048,15 @@ fn render_table_row(
                         st.trigger_quick_copy_drag(&keys, cx);
                     });
                 }
-                let ghost = DragGhostView::new(payload, quick_copy);
+                let ghost = {
+                    let st = state_drag.read(cx);
+                    DragGhostView::for_drag(payload, st, item_index, &key_drag, quick_copy)
+                };
                 cx.new(|_| ghost)
             },
         )
         .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
+            drag_arm_click.clear_pressed();
             focus_click.focus(window, cx);
             let mods = ev.modifiers();
             let ctrl = mods.control || mods.platform;
@@ -2033,10 +2065,27 @@ fn render_table_row(
             state_click.update(cx, |st, cx| {
                 st.select_item(key_click.clone(), item_index, shift, ctrl, cx);
                 if ev.click_count() >= 2 && !shift && !ctrl {
-                    if let Some(ref pa) = primary_att {
-                        st.open_attachment_tab(&pa.key, &title_dbl, &key_click, cx);
-                    } else if let Some(ref url) = webpage_opt {
-                        open_url = Some(url.clone());
+                    let action = st
+                        .items
+                        .get(item_index)
+                        .filter(|it| it.key == key_click)
+                        .or_else(|| st.items.iter().find(|it| it.key == key_click))
+                        .map(|it| {
+                            if let Some(ref pa) = it.primary_attachment {
+                                let title = if it.title.trim().is_empty() {
+                                    "(untitled)".to_owned()
+                                } else {
+                                    it.title.clone()
+                                };
+                                (Some((pa.key.clone(), title)), None)
+                            } else {
+                                (None, webpage_of(it))
+                            }
+                        });
+                    if let Some((Some((pa_key, title)), _)) = action {
+                        st.open_attachment_tab(&pa_key, &title, &key_click, cx);
+                    } else if let Some((None, Some(url))) = action {
+                        open_url = Some(url);
                     }
                 }
             });
@@ -2050,8 +2099,23 @@ fn render_table_row(
                 cx.stop_propagation();
                 focus_ctx.focus(window, cx);
                 state_ctx.update(cx, |st, cx| {
+                    let found = st
+                        .items
+                        .get(item_index)
+                        .filter(|it| it.key == key_ctx)
+                        .map(|it| (item_index, it.clone()))
+                        .or_else(|| {
+                            st.items
+                                .iter()
+                                .enumerate()
+                                .find(|(_, it)| it.key == key_ctx)
+                                .map(|(i, it)| (i, it.clone()))
+                        });
+                    let Some((idx, item_ctx)) = found else {
+                        return;
+                    };
                     if !st.is_selected(&item_ctx.key) {
-                        st.select_item(item_ctx.key.clone(), item_index, false, false, cx);
+                        st.select_item(item_ctx.key.clone(), idx, false, false, cx);
                     }
                     let menu = item_context_menu(st, &item_ctx);
                     st.open_popup_menu(ev.position, 236., menu, cx);

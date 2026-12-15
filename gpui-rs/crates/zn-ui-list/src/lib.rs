@@ -17,8 +17,8 @@ use gpui::ExternalPaths;
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, ScrollStrategy, Styled, Subscription, UniformListScrollHandle, Window,
-    div, px,
+    ParentElement, Pixels, Point, Render, ScrollStrategy, Styled, Subscription,
+    UniformListScrollHandle, Window, div, px,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::LibraryView;
@@ -148,6 +148,10 @@ pub struct ItemsPaneView {
     pub(crate) card_layout_key: Option<u64>,
     /// PDF first-page thumbnails and site favicons for the cards' tiles.
     pub(crate) card_thumbs: crate::card_thumbs::CardThumbs,
+    /// Previous frame's card list scroll position, used to detect scroll activity automatically.
+    last_card_scroll_top: Option<ListOffset>,
+    /// Previous frame's table scroll offset, used to detect scroll activity automatically.
+    last_table_scroll_offset: Option<Point<Pixels>>,
     /// Rubber-band stretch when the list is scrolled past its first or last row.
     pub(crate) elastic: ElasticScroll,
     _subscriptions: Vec<Subscription>,
@@ -164,6 +168,12 @@ impl ItemsPaneView {
         let focus_handle = cx.focus_handle();
         // Keep ~180px overdraw (~2 cards above/below viewport) to stay snappy during fast scroll.
         let card_list_state = ListState::new(0, ListAlignment::Top, px(180.));
+        let weak_for_scroll = cx.weak_entity();
+        card_list_state.set_scroll_handler(move |_ev, _window, cx| {
+            let _ = weak_for_scroll.update(cx, |this, cx| {
+                this.note_scroll_activity(cx);
+            });
+        });
         let table_scroll_handle = UniformListScrollHandle::new();
 
         let (initial_query, initial_is_ft) = {
@@ -291,8 +301,57 @@ impl ItemsPaneView {
             scrollbar_model_key: None,
             card_layout_key: None,
             card_thumbs: crate::card_thumbs::CardThumbs::new(),
+            last_card_scroll_top: None,
+            last_table_scroll_offset: None,
             elastic: ElasticScroll::new(),
             _subscriptions: vec![sub_input, sub_state],
+        }
+    }
+
+    /// Record active scroll motion so thumbnail/favicon background work, hover glow animations,
+    /// and mid-scroll repaints defer until scrolling settles.
+    pub(crate) fn note_scroll_activity(&self, cx: &mut Context<Self>) {
+        zn_ui_theme::notify_scroll_activity();
+        self.card_thumbs.note_scroll_activity(cx);
+    }
+
+    fn detect_scroll_activity(
+        &mut self,
+        in_fulltext: bool,
+        view_mode: ViewMode,
+        cur_rows_key: RowCacheKey,
+        cx: &mut Context<Self>,
+    ) {
+        if in_fulltext {
+            return;
+        }
+        let same_rows = match view_mode {
+            ViewMode::Cards => self.card_rows_key == Some(cur_rows_key),
+            ViewMode::Table => self.table_rows_key == Some(cur_rows_key),
+        };
+        match view_mode {
+            ViewMode::Cards => {
+                let cur = self.card_list_state.logical_scroll_top();
+                let prev = self.last_card_scroll_top.replace(cur);
+                if same_rows
+                    && prev.is_some_and(|p| {
+                        p.item_ix != cur.item_ix
+                            || (f32::from(p.offset_in_item) - f32::from(cur.offset_in_item)).abs()
+                                > 0.5
+                    })
+                {
+                    self.note_scroll_activity(cx);
+                }
+            }
+            ViewMode::Table => {
+                let cur = self.table_scroll_handle.0.borrow().base_handle.offset();
+                let prev = self.last_table_scroll_offset.replace(cur);
+                if same_rows
+                    && prev.is_some_and(|p| (f32::from(p.y) - f32::from(cur.y)).abs() > 0.5)
+                {
+                    self.note_scroll_activity(cx);
+                }
+            }
         }
     }
 
@@ -856,13 +915,23 @@ impl ItemsPaneView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.global::<ThemeTokens>().clone();
-        let (in_fulltext, view_mode) = {
+        let (in_fulltext, view_mode, cur_rows_key) = {
             let st = self.state.read(cx);
             (
                 st.qmode == QuickSearchMode::Fulltext && !st.filter_query.trim().is_empty(),
                 st.view_mode,
+                RowCacheKey::from_state(st),
             )
         };
+
+        // Detect scroll offset changes before promoting uploads or rendering cards so active
+        // scroll frames stay free of new background thumbnail work and GPU upload bursts.
+        self.detect_scroll_activity(in_fulltext, view_mode, cur_rows_key, cx);
+        // Promote up to MAX_GPU_UPLOADS_PER_FRAME newly completed thumbnails/favicons, then drop
+        // evicted/cleared images from GPUI's GPU sprite atlas BEFORE painting so freed tiles can
+        // be reused immediately and never leak.
+        self.card_thumbs.promote_ready_images(window);
+        self.card_thumbs.drain_dropped_images(window);
 
         let toolbar = render_toolbar(self, &theme, window, cx);
         let tag_filter_bar = render_tag_filter_bar(self, &theme, cx);
@@ -888,6 +957,9 @@ impl ItemsPaneView {
                 ViewMode::Table => render_table_view(self, &theme, window, stretch, cx),
             }
         };
+        if self.card_thumbs.has_pending_dropped_images() {
+            window.request_animation_frame();
+        }
         self.apply_pending_reveal_scroll(in_fulltext, view_mode, window, cx);
 
         let mut root = glass_panel(&theme)

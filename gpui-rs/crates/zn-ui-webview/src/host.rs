@@ -375,6 +375,10 @@ impl NativeWebViewHost {
                 return false;
             }
             let Some(url) = self.initial_url.clone() else {
+                log::warn!(
+                    "zn-ui-webview: no document or web address to open for tab {}",
+                    self.tab_id
+                );
                 self.init_error = Some(
                     "There is no document or web address to open for this item.".to_owned(),
                 );

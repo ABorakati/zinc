@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
@@ -65,17 +65,129 @@ fn snapshot_db(db_path: &Path, wal_path: &Path) -> DbStamp {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct DbWatcherShared {
+    db_path: PathBuf,
+    wal_path: PathBuf,
+    last_stamp: Mutex<DbStamp>,
+    changed: AtomicBool,
+    leases: Arc<AtomicUsize>,
+    epoch: Arc<AtomicU64>,
+}
+
+/// Shared in-process self-write lease state that can be held by [`crate::ServicesManager`] even
+/// before a [`DbChangeWatcher`] starts (e.g. during fast boot) and bound to the watcher later.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct DbSelfWriteState {
+    leases: Arc<AtomicUsize>,
+    epoch: Arc<AtomicU64>,
+    watcher: Arc<Mutex<Option<Arc<DbWatcherShared>>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for DbSelfWriteState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DbSelfWriteState {
+    /// Creates a fresh self-write lease tracker with zero active writers.
+    pub fn new() -> Self {
+        Self {
+            leases: Arc::new(AtomicUsize::new(0)),
+            epoch: Arc::new(AtomicU64::new(0)),
+            watcher: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Acquires an RAII self-write lease guard that suppresses external-change alerts until dropped.
+    pub fn begin(&self) -> DbSelfWriteGuard {
+        self.leases.fetch_add(1, Ordering::AcqRel);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        DbSelfWriteGuard {
+            inner: Some(DbSelfWriteGuardInner {
+                leases: Arc::clone(&self.leases),
+                epoch: Arc::clone(&self.epoch),
+                shared: None,
+                shared_slot: Some(Arc::clone(&self.watcher)),
+            }),
+        }
+    }
+
+    pub(crate) fn bind_watcher(&self, shared: Option<Arc<DbWatcherShared>>) {
+        if let Ok(mut slot) = self.watcher.lock() {
+            *slot = shared;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DbSelfWriteGuardInner {
+    leases: Arc<AtomicUsize>,
+    epoch: Arc<AtomicU64>,
+    shared: Option<Arc<DbWatcherShared>>,
+    shared_slot: Option<Arc<Mutex<Option<Arc<DbWatcherShared>>>>>,
+}
+
+/// RAII lease suppressing [`DbChangeWatcher`] external-change alerts while an in-process
+/// background writer modifies SQLite. Dropping the last active guard refreshes the watcher's
+/// baseline file stamp so Zinc's own background writes never trigger a false reload.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct DbSelfWriteGuard {
+    inner: Option<DbSelfWriteGuardInner>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DbSelfWriteGuard {
+    /// Returns a no-op guard for libraries without a file-backed watcher.
+    pub fn noop() -> Self {
+        Self { inner: None }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DbSelfWriteGuard {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        let shared = inner.shared.or_else(|| {
+            inner
+                .shared_slot
+                .as_ref()
+                .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()))
+        });
+        if let Some(shared) = shared {
+            if let Ok(mut last) = shared.last_stamp.lock() {
+                let prev = inner.leases.fetch_sub(1, Ordering::AcqRel);
+                inner.epoch.fetch_add(1, Ordering::AcqRel);
+                if prev == 1 {
+                    *last = snapshot_db(&shared.db_path, &shared.wal_path);
+                    shared.changed.store(false, Ordering::Release);
+                }
+            } else {
+                inner.leases.fetch_sub(1, Ordering::AcqRel);
+                inner.epoch.fetch_add(1, Ordering::AcqRel);
+            }
+        } else {
+            inner.leases.fetch_sub(1, Ordering::AcqRel);
+            inner.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Polls a SQLite database file and its `-wal` companion on a lightweight daemon thread.
 ///
-/// Call [`Self::acknowledge_self_write`] immediately after Zinc performs its own write so that
+/// Call [`Self::acknowledge_self_write`] immediately after Zinc performs its own write (or hold a
+/// [`DbSelfWriteGuard`] from [`Self::begin_self_write`] across background DB writes) so that
 /// self-modifications are ignored, and poll [`Self::take_changed`] from the UI loop to reload
 /// when another process modifies the database.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct DbChangeWatcher {
-    db_path: PathBuf,
-    wal_path: PathBuf,
-    last_stamp: Arc<Mutex<DbStamp>>,
-    changed: Arc<AtomicBool>,
+    shared: Arc<DbWatcherShared>,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
@@ -89,16 +201,49 @@ impl DbChangeWatcher {
 
     /// Starts watching `db_path` (and `<db_path>-wal`) with an explicit polling interval.
     pub fn start_with_interval(db_path: PathBuf, interval: Duration) -> Self {
+        Self::start_with_leases(
+            db_path,
+            interval,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    /// Starts watching `db_path` bound to an existing [`DbSelfWriteState`].
+    pub(crate) fn start_with_state(
+        db_path: PathBuf,
+        interval: Duration,
+        state: &DbSelfWriteState,
+    ) -> Self {
+        let watcher = Self::start_with_leases(
+            db_path,
+            interval,
+            Arc::clone(&state.leases),
+            Arc::clone(&state.epoch),
+        );
+        state.bind_watcher(Some(Arc::clone(&watcher.shared)));
+        watcher
+    }
+
+    fn start_with_leases(
+        db_path: PathBuf,
+        interval: Duration,
+        leases: Arc<AtomicUsize>,
+        epoch: Arc<AtomicU64>,
+    ) -> Self {
         let wal_path = wal_path_for(&db_path);
         let initial = snapshot_db(&db_path, &wal_path);
-        let last_stamp = Arc::new(Mutex::new(initial));
-        let changed = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(DbWatcherShared {
+            db_path,
+            wal_path,
+            last_stamp: Mutex::new(initial),
+            changed: AtomicBool::new(false),
+            leases,
+            epoch,
+        });
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
 
-        let db_bg = db_path.clone();
-        let wal_bg = wal_path.clone();
-        let stamp_bg = Arc::clone(&last_stamp);
-        let changed_bg = Arc::clone(&changed);
+        let shared_bg = Arc::clone(&shared);
         let stop_bg = Arc::clone(&stop_signal);
 
         let thread = thread::Builder::new()
@@ -122,11 +267,20 @@ impl DbChangeWatcher {
                     }
                     drop(guard);
 
-                    let current = snapshot_db(&db_bg, &wal_bg);
-                    if let Ok(mut last) = stamp_bg.lock() {
+                    let epoch_before = shared_bg.epoch.load(Ordering::Acquire);
+                    if shared_bg.leases.load(Ordering::Acquire) > 0 {
+                        continue;
+                    }
+                    let current = snapshot_db(&shared_bg.db_path, &shared_bg.wal_path);
+                    if let Ok(mut last) = shared_bg.last_stamp.lock() {
+                        if shared_bg.leases.load(Ordering::Acquire) > 0
+                            || shared_bg.epoch.load(Ordering::Acquire) != epoch_before
+                        {
+                            continue;
+                        }
                         if *last != current {
                             *last = current;
-                            changed_bg.store(true, Ordering::Release);
+                            shared_bg.changed.store(true, Ordering::Release);
                         }
                     }
                 }
@@ -134,33 +288,55 @@ impl DbChangeWatcher {
             .ok();
 
         Self {
-            db_path,
-            wal_path,
-            last_stamp,
-            changed,
+            shared,
             stop_signal,
             thread,
         }
     }
 
+    pub(crate) fn shared_handle(&self) -> Arc<DbWatcherShared> {
+        Arc::clone(&self.shared)
+    }
+
     /// Path to the watched SQLite database file.
     pub fn db_path(&self) -> &Path {
-        &self.db_path
+        &self.shared.db_path
+    }
+
+    /// Acquires a thread-safe RAII lease that suppresses external-change alerts while an
+    /// in-process background writer touches SQLite.
+    pub fn begin_self_write(&self) -> DbSelfWriteGuard {
+        self.shared.leases.fetch_add(1, Ordering::AcqRel);
+        self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+        DbSelfWriteGuard {
+            inner: Some(DbSelfWriteGuardInner {
+                leases: Arc::clone(&self.shared.leases),
+                epoch: Arc::clone(&self.shared.epoch),
+                shared: Some(Arc::clone(&self.shared)),
+                shared_slot: None,
+            }),
+        }
     }
 
     /// Returns `true` if an external process modified the database since the last call,
     /// resetting the dirty flag.
     pub fn take_changed(&self) -> bool {
-        self.changed.swap(false, Ordering::AcqRel)
+        if self.shared.leases.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        self.shared.changed.swap(false, Ordering::AcqRel)
     }
 
     /// Records Zinc's own write so the watcher treats the current file state as already known.
     pub fn acknowledge_self_write(&self) {
-        let current = snapshot_db(&self.db_path, &self.wal_path);
-        if let Ok(mut last) = self.last_stamp.lock() {
-            *last = current;
+        if let Ok(mut last) = self.shared.last_stamp.lock() {
+            self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+            *last = snapshot_db(&self.shared.db_path, &self.shared.wal_path);
+            self.shared.changed.store(false, Ordering::Release);
+        } else {
+            self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+            self.shared.changed.store(false, Ordering::Release);
         }
-        self.changed.store(false, Ordering::Release);
     }
 
     /// Stops the background polling thread cleanly.
@@ -180,6 +356,19 @@ impl DbChangeWatcher {
 impl Drop for DbChangeWatcher {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// No-op self-write lease guard on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Default)]
+pub struct DbSelfWriteGuard;
+
+#[cfg(target_arch = "wasm32")]
+impl DbSelfWriteGuard {
+    /// Returns a no-op guard on `wasm32`.
+    pub fn noop() -> Self {
+        Self
     }
 }
 
@@ -204,6 +393,11 @@ impl DbChangeWatcher {
     /// Path to the watched SQLite database file.
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// No-op self-write guard on `wasm32`.
+    pub fn begin_self_write(&self) -> DbSelfWriteGuard {
+        DbSelfWriteGuard::noop()
     }
 
     /// Always returns `false` on `wasm32`.
@@ -284,6 +478,60 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         assert!(wal_detected, "expected watcher to detect -wal modification");
+
+        watcher.stop();
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn self_write_lease_guards_suppress_watcher_until_last_guard_drops() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "zn-db-watcher-lease-test-{}-{nanos}.sqlite",
+            std::process::id()
+        ));
+        let wal_path = wal_path_for(&db_path);
+        fs::write(&db_path, b"initial-sqlite-state").expect("seed temp db file");
+
+        let mut watcher =
+            DbChangeWatcher::start_with_interval(db_path.clone(), Duration::from_millis(20));
+
+        let g1 = watcher.begin_self_write();
+        let g2 = watcher.begin_self_write();
+
+        fs::write(&db_path, b"bg-writer-1-payload").expect("write db under lease");
+        thread::sleep(Duration::from_millis(70));
+        assert!(!watcher.take_changed(), "must suppress change while leases > 0");
+
+        drop(g1);
+        fs::write(&wal_path, b"bg-writer-2-wal-frames").expect("write wal under second lease");
+        thread::sleep(Duration::from_millis(70));
+        assert!(!watcher.take_changed(), "must still suppress while one lease remains");
+
+        // Last guard drops and refreshes the baseline stamp -> still no false change.
+        drop(g2);
+        thread::sleep(Duration::from_millis(70));
+        assert!(
+            !watcher.take_changed(),
+            "dropping last self-write guard must refresh baseline and suppress reload"
+        );
+
+        // Subsequent external write must still be detected normally.
+        fs::write(&wal_path, b"external-process-wal-frames-after-lease")
+            .expect("write external wal");
+        let mut detected = false;
+        for _ in 0..30 {
+            if watcher.take_changed() {
+                detected = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(detected, "external write after lease drop must be detected");
 
         watcher.stop();
         let _ = fs::remove_file(&db_path);

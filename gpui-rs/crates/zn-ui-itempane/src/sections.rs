@@ -6,8 +6,7 @@ use gpui::{
     SharedString, Stateful, WeakEntity, Window, div, point, prelude::*, px,
 };
 use serde_json::Value;
-use zn_db::db::attachments::{get_attachment_with_base, update_attachment_fields};
-use zn_db::db::items::get_item_detail;
+use zn_db::db::attachments::update_attachment_fields;
 use zn_db::db::tags::TagCount;
 use zn_ui_state::{
     ChildSummary, DragSectionPayload, ItemDetail, ItemSection, ItemTag, LibraryView, MenuAction,
@@ -27,7 +26,7 @@ use crate::rich_note::{NoteBlock, NoteInline, parse_zotero_note_html};
 use crate::util::{
     attachment_icon_and_color, canonical_attachment_filename, collection_path,
     data_str, file_manager_button_label, file_manager_name, first_note_title, fmt_timestamp,
-    open_external_url_in_app, parse_css_color, reveal_in_file_manager,
+    open_external_url_in_app, parse_css_color, reader_button_icon, reveal_in_file_manager,
 };
 use crate::schema_fields::{
     FieldEditor, InfoField, TypeChangePlan, date_parts_hint, field_link, info_fields,
@@ -2154,41 +2153,7 @@ pub(crate) fn resolve_attachment_path_and_url(
     att_key: &str,
     cx: &Context<ItemPaneView>,
 ) -> (Option<String>, Option<String>) {
-    let st = view.state.read(cx);
-    let row = get_attachment_with_base(st.db(), att_key, st.attachments_base_dir.as_deref())
-        .ok()
-        .flatten();
-    let mut path = row.as_ref().and_then(|r| r.path.clone());
-    let mut url = row.as_ref().and_then(|r| r.url.clone());
-
-    if path.is_none() || url.is_none() {
-        if let Ok(Some(det)) = get_item_detail(st.db(), att_key) {
-            if path.is_none() && row.as_ref().is_some_and(|r| r.link_mode != "linked_url") {
-                path = zn_ui_state::backend::locate_stored_attachment_file(
-                    &st.db_path,
-                    att_key,
-                    det.data.get("filename").and_then(Value::as_str),
-                );
-            }
-            if path.is_none() {
-                path = det
-                    .data
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-            }
-            if url.is_none() {
-                url = det
-                    .data
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-            }
-        }
-    }
-    (path, url)
+    view.state.read(cx).resolve_attachment_path_and_url(att_key)
 }
 
 pub fn render_attachments_section(
@@ -2671,7 +2636,11 @@ pub fn render_attachments_section(
                                 .child(
                                     render_compact_att_action(
                                         SharedString::from(format!("ip-att-act-open-{att_key}")),
-                                        if is_url { "external-link" } else { "book-open" },
+                                        if is_url {
+                                            "external-link"
+                                        } else {
+                                            reader_button_icon(att)
+                                        },
                                         "Open",
                                         theme,
                                     )

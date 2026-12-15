@@ -942,15 +942,24 @@ pub(crate) fn last_reading_outline_match(
 // Multi-column layout detection, table extraction & scholarly reflow block building
 // ------------------------------------------------------------------------------------------------
 
-const LEFT_COL_MAX_X: f32 = 0.48;
-const RIGHT_COL_MIN_X: f32 = 0.52;
-const MIN_GUTTER_GAP: f32 = 0.025;
 const TOP_FURNITURE_MAX_Y: f32 = 0.065;
 const BOTTOM_FURNITURE_MIN_Y: f32 = 0.93;
 
 #[derive(Debug, Clone)]
 struct VisualRow<'a> {
     y: f32,
+    h: f32,
+    words: Vec<&'a TextWord>,
+}
+
+#[derive(Debug, Clone)]
+struct LineSegment<'a> {
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    cy: f32,
+    /// Robust line font height (lower median of normal non-superscript word heights).
     h: f32,
     words: Vec<&'a TextWord>,
 }
@@ -981,36 +990,909 @@ fn median_f32(values: &mut [f32]) -> Option<f32> {
     Some(values[values.len() / 2])
 }
 
-fn group_words_into_visual_rows<'a>(words: &'a [TextWord]) -> Vec<VisualRow<'a>> {
+fn lower_median_f32(values: &mut [f32]) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    Some(values[(values.len() - 1) / 2])
+}
+
+fn weighted_median_f32(pairs: &mut [(f32, usize)]) -> Option<f32> {
+    if pairs.is_empty() {
+        return None;
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: usize = pairs.iter().map(|(_, w)| (*w).max(1)).sum();
+    let half = total / 2;
+    let mut acc = 0usize;
+    for &(val, w) in pairs.iter() {
+        acc += w.max(1);
+        if acc > half {
+            return Some(val);
+        }
+    }
+    pairs.last().map(|&(val, _)| val)
+}
+
+/// Filter out 90°/270°-rotated vertical margin stamps (e.g., publisher download timestamps like
+/// `"5 M a r ... 1 5 : 0 3 : 5 8"` or arXiv vertical margin IDs) and vertically stacked 1-char
+/// rotated runs before geometric layout segmentation.
+fn filter_rotated_vertical_runs<'a>(words: &'a [TextWord]) -> Vec<&'a TextWord> {
+    if words.len() < 5 {
+        return words.iter().collect();
+    }
+
+    let mut excluded = vec![false; words.len()];
+
+    // Pass 1: tall single-word rotated boxes along the extreme left/right margins.
+    for (idx, w) in words.iter().enumerate() {
+        let cx = w.x + w.w * 0.5;
+        let char_count = w.text.trim().chars().count();
+        if (cx < 0.075 || cx > 0.925) && char_count >= 4 && w.h > w.w * 2.2 {
+            excluded[idx] = true;
+        }
+    }
+
+    // Estimate the horizontal span of normal body words inside the page interior.
+    let mut body_x0 = f32::INFINITY;
+    let mut body_x1 = f32::NEG_INFINITY;
+    for (idx, w) in words.iter().enumerate() {
+        if excluded[idx] {
+            continue;
+        }
+        let cx = w.x + w.w * 0.5;
+        if (0.085..=0.915).contains(&cx) && w.text.trim().chars().count() >= 3 {
+            body_x0 = body_x0.min(w.x);
+            body_x1 = body_x1.max(w.x + w.w);
+        }
+    }
+
+    // Pass 2: narrow vertical strips of short (1–2 char) tokens stacked along left/right margins.
+    for is_left in [true, false] {
+        let mut side_idxs: Vec<usize> = words
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| {
+                if excluded[i] {
+                    return None;
+                }
+                let cx = w.x + w.w * 0.5;
+                let in_side = if is_left { cx < 0.085 } else { cx > 0.915 };
+                in_side.then_some(i)
+            })
+            .collect();
+        if side_idxs.len() < 5 {
+            continue;
+        }
+        side_idxs.sort_by(|&a, &b| {
+            let ca = words[a].x + words[a].w * 0.5;
+            let cb = words[b].x + words[b].w * 0.5;
+            ca.total_cmp(&cb)
+        });
+
+        let mut strips: Vec<(f32, f32, f32, Vec<usize>)> = Vec::new(); // (min_x0, max_x1, sum_cx, idxs)
+        for idx in side_idxs {
+            let w = &words[idx];
+            let wx0 = w.x;
+            let wx1 = w.x + w.w;
+            let wcx = (wx0 + wx1) * 0.5;
+            let joined = if let Some(last) = strips.last_mut() {
+                let mean_cx = last.2 / last.3.len() as f32;
+                let new_min = last.0.min(wx0);
+                let new_max = last.1.max(wx1);
+                if (wcx - mean_cx).abs() <= 0.025 && (new_max - new_min) <= 0.048 {
+                    last.0 = new_min;
+                    last.1 = new_max;
+                    last.2 += wcx;
+                    last.3.push(idx);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !joined {
+                strips.push((wx0, wx1, wcx, vec![idx]));
+            }
+        }
+
+        for (min_x0, max_x1, _, strip) in strips {
+            if strip.len() < 5 {
+                continue;
+            }
+            let strip_w = max_x1 - min_x0;
+            if strip_w > 0.050 {
+                continue;
+            }
+            let mut min_y0 = f32::INFINITY;
+            let mut max_y1 = f32::NEG_INFINITY;
+            let mut short_count = 0usize;
+            let mut alpha_count = 0usize;
+            let mut ys: Vec<f32> = Vec::with_capacity(strip.len());
+            for &i in &strip {
+                let w = &words[i];
+                let trimmed = w.text.trim();
+                min_y0 = min_y0.min(w.y);
+                max_y1 = max_y1.max(w.y + w.h.max(0.004));
+                if trimmed.chars().count() <= 2 {
+                    short_count += 1;
+                }
+                if trimmed.chars().any(char::is_alphabetic) {
+                    alpha_count += 1;
+                }
+                ys.push(w.y + w.h * 0.5);
+            }
+            ys.sort_by(|a, b| a.total_cmp(b));
+            let mut distinct_y = 1usize;
+            for win in ys.windows(2) {
+                if win[1] - win[0] > 0.0025 {
+                    distinct_y += 1;
+                }
+            }
+            let y_span = max_y1 - min_y0;
+            let strip_cx = (min_x0 + max_x1) * 0.5;
+            let extreme_edge = strip_cx < 0.062 || strip_cx > 0.938;
+            let separated_from_body = if is_left {
+                body_x0.is_finite() && (body_x0 - max_x1) >= 0.012
+            } else {
+                body_x1.is_finite() && (min_x0 - body_x1) >= 0.012
+            };
+            if y_span >= 0.045
+                && distinct_y >= 5
+                && short_count * 10 >= strip.len() * 6
+                && (extreme_edge || (separated_from_body && alpha_count >= 2))
+            {
+                for &i in &strip {
+                    excluded[i] = true;
+                }
+            }
+        }
+    }
+
+    // Pass 3: interior vertically-stacked 1-char rotated runs (e.g., inset vertical download
+    // stamp or rotated chart Y-axis label) that contain alphabetic characters.
+    let mut by_cy: Vec<(f32, usize)> = words
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| (!excluded[i]).then_some((w.y + w.h * 0.5, i)))
+        .collect();
+    by_cy.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut isolated_single_chars: Vec<usize> = Vec::new();
+    for (pos, &(cy, idx)) in by_cy.iter().enumerate() {
+        let w = &words[idx];
+        if w.text.trim().chars().count() != 1 {
+            continue;
+        }
+        let wh = w.h.max(0.006);
+        let wx0 = w.x;
+        let wx1 = w.x + w.w;
+        let mut has_horiz_neighbor = false;
+
+        // Scan backward and forward within the local Y window only (O(1) amortized).
+        let mut back = pos;
+        while back > 0 {
+            back -= 1;
+            let (ocy, oidx) = by_cy[back];
+            if (cy - ocy) > 0.032 {
+                break;
+            }
+            let ow = &words[oidx];
+            let tol = wh.max(ow.h.max(0.006)) * 0.55;
+            if (cy - ocy).abs() <= tol {
+                let h_gap = (ow.x - wx1).max(wx0 - (ow.x + ow.w));
+                if h_gap <= 0.025 {
+                    has_horiz_neighbor = true;
+                    break;
+                }
+            }
+        }
+        if !has_horiz_neighbor {
+            for &(ocy, oidx) in &by_cy[pos + 1..] {
+                if (ocy - cy) > 0.032 {
+                    break;
+                }
+                let ow = &words[oidx];
+                let tol = wh.max(ow.h.max(0.006)) * 0.55;
+                if (cy - ocy).abs() <= tol {
+                    let h_gap = (ow.x - wx1).max(wx0 - (ow.x + ow.w));
+                    if h_gap <= 0.025 {
+                        has_horiz_neighbor = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !has_horiz_neighbor {
+            isolated_single_chars.push(idx);
+        }
+    }
+
+    if isolated_single_chars.len() >= 6 {
+        isolated_single_chars.sort_by(|&a, &b| {
+            let ca = words[a].x + words[a].w * 0.5;
+            let cb = words[b].x + words[b].w * 0.5;
+            ca.total_cmp(&cb)
+        });
+        let mut v_clusters: Vec<(f32, f32, f32, Vec<usize>)> = Vec::new();
+        for idx in isolated_single_chars {
+            let w = &words[idx];
+            let wx0 = w.x;
+            let wx1 = w.x + w.w;
+            let wcx = (wx0 + wx1) * 0.5;
+            let joined = if let Some(last) = v_clusters.last_mut() {
+                let mean_cx = last.2 / last.3.len() as f32;
+                let new_min = last.0.min(wx0);
+                let new_max = last.1.max(wx1);
+                if (wcx - mean_cx).abs() <= 0.018 && (new_max - new_min) <= 0.032 {
+                    last.0 = new_min;
+                    last.1 = new_max;
+                    last.2 += wcx;
+                    last.3.push(idx);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !joined {
+                v_clusters.push((wx0, wx1, wcx, vec![idx]));
+            }
+        }
+        for (_, _, _, mut cl) in v_clusters {
+            if cl.len() < 6 {
+                continue;
+            }
+            cl.sort_by(|&a, &b| words[a].y.total_cmp(&words[b].y));
+            let alpha_count = cl
+                .iter()
+                .filter(|&&i| words[i].text.chars().any(char::is_alphabetic))
+                .count();
+            if alpha_count < 3 {
+                continue;
+            }
+            let first = &words[cl[0]];
+            let last = &words[*cl.last().unwrap()];
+            let y_span = (last.y + last.h) - first.y;
+            let mut dys: Vec<f32> = cl
+                .windows(2)
+                .map(|win| {
+                    let cy0 = words[win[0]].y + words[win[0]].h * 0.5;
+                    let cy1 = words[win[1]].y + words[win[1]].h * 0.5;
+                    (cy1 - cy0).max(0.0)
+                })
+                .collect();
+            let med_dy = median_f32(&mut dys).unwrap_or(1.0);
+            if y_span >= 0.05 && med_dy <= 0.022 {
+                for &i in &cl {
+                    excluded[i] = true;
+                }
+            }
+        }
+    }
+
+    words
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| (!excluded[i]).then_some(w))
+        .collect()
+}
+
+fn estimate_page_body_height(words: &[&TextWord]) -> f32 {
+    let mut hs: Vec<f32> = words
+        .iter()
+        .filter(|w| w.h.is_finite() && w.h > 0.004 && w.text.trim().chars().count() >= 2)
+        .map(|w| w.h)
+        .collect();
+    if hs.is_empty() {
+        hs = words
+            .iter()
+            .filter(|w| w.h.is_finite() && w.h > 0.002)
+            .map(|w| w.h)
+            .collect();
+    }
+    median_f32(&mut hs).unwrap_or(0.014).clamp(0.006, 0.060)
+}
+
+fn group_word_refs_into_visual_rows<'a>(words: &[&'a TextWord]) -> Vec<VisualRow<'a>> {
     if words.is_empty() {
         return Vec::new();
     }
+    let est_body_h = estimate_page_body_height(words);
+    let mut ordered: Vec<&'a TextWord> = words.to_vec();
+    ordered.sort_by(|a, b| {
+        let ca = a.y + a.h * 0.5;
+        let cb = b.y + b.h * 0.5;
+        ca.total_cmp(&cb).then_with(|| a.x.total_cmp(&b.x))
+    });
 
-    let mut ordered: Vec<&'a TextWord> = words.iter().collect();
-    ordered.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+    struct Band<'a> {
+        sum_cy: f32,
+        ref_h: f32,
+        y0: f32,
+        y1: f32,
+        words: Vec<&'a TextWord>,
+    }
 
-    let mut rows: Vec<VisualRow<'a>> = Vec::new();
+    let mut bands: Vec<Band<'a>> = Vec::new();
     for w in ordered {
-        let wh = w.h.max(0.008);
-        if let Some(last) = rows.last_mut() {
-            let tol = last.h.max(wh) * 0.55;
-            if (w.y - last.y).abs() <= tol {
+        let wh = w.h.max(0.006);
+        let wy0 = w.y;
+        let wy1 = w.y + wh;
+        let w_cy = (wy0 + wy1) * 0.5;
+        if let Some(last) = bands.last_mut() {
+            let band_cy = last.sum_cy / last.words.len() as f32;
+            let eff_h = if wh > last.ref_h * 1.8 || last.ref_h > wh * 1.8 {
+                last.ref_h.min(wh).max(est_body_h)
+            } else {
+                last.ref_h.max(wh)
+            };
+            let overlap = (last.y1.min(wy1) - last.y0.max(wy0)).max(0.0);
+            let min_h = last.ref_h.min(wh).max(0.005);
+            let belongs = (w_cy - band_cy).abs() <= eff_h * 0.52
+                || (overlap >= min_h * 0.45 && (w_cy - band_cy).abs() <= eff_h * 0.72);
+            if belongs {
                 last.words.push(w);
-                last.h = last.h.max(wh);
+                last.sum_cy += w_cy;
+                if wh >= last.ref_h * 0.65 && wh <= est_body_h * 2.4 {
+                    last.y0 = last.y0.min(wy0);
+                    last.y1 = last.y1.max(wy1);
+                    last.ref_h = last.ref_h.max(wh);
+                }
                 continue;
             }
         }
-        rows.push(VisualRow {
-            y: w.y,
-            h: wh,
+        bands.push(Band {
+            sum_cy: w_cy,
+            ref_h: wh,
+            y0: wy0,
+            y1: wy1,
             words: vec![w],
         });
     }
 
-    for row in &mut rows {
-        row.words.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let mut rows = Vec::with_capacity(bands.len());
+    for mut b in bands {
+        b.words.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let h = robust_row_height(&b.words).unwrap_or(b.ref_h);
+        // Use the median top-Y of normal-height words so a single glued-superscript word
+        // protruding upward does not pull `row.y` up and mask its own protrusion.
+        let mut normal_ys: Vec<f32> = b
+            .words
+            .iter()
+            .filter(|w| w.h >= h * 0.75 && w.h <= h * 1.15)
+            .map(|w| w.y)
+            .collect();
+        if normal_ys.is_empty() {
+            normal_ys = b.words.iter().map(|w| w.y).collect();
+        }
+        let row_y = median_f32(&mut normal_ys).unwrap_or(b.y0);
+        rows.push(VisualRow {
+            y: row_y,
+            h,
+            words: b.words,
+        });
     }
     rows
+}
+
+fn group_words_into_visual_rows<'a>(words: &'a [TextWord]) -> Vec<VisualRow<'a>> {
+    let filtered = filter_rotated_vertical_runs(words);
+    group_word_refs_into_visual_rows(&filtered)
+}
+
+/// Compute a robust font height for a line/segment, immune to a single superscript-inflated word
+/// or tiny standalone superscript glyph.
+fn robust_row_height(words: &[&TextWord]) -> Option<f32> {
+    if words.is_empty() {
+        return None;
+    }
+    let max_h = words
+        .iter()
+        .map(|w| w.h.max(0.005))
+        .fold(0.005f32, f32::max);
+    let mut normal_hs: Vec<f32> = words
+        .iter()
+        .filter(|w| w.text.trim().chars().count() >= 2 && w.h >= max_h * 0.58)
+        .map(|w| w.h.max(0.006))
+        .collect();
+    if !normal_hs.is_empty() {
+        return lower_median_f32(&mut normal_hs);
+    }
+    let mut all_hs: Vec<f32> = words.iter().map(|w| w.h.max(0.006)).collect();
+    lower_median_f32(&mut all_hs)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Superscript numeric citation detection & clean separation
+// ------------------------------------------------------------------------------------------------
+
+fn is_superscript_citation_token(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 24 {
+        return false;
+    }
+    let first = s.chars().next();
+    let last = s.chars().next_back();
+    if !first.is_some_and(|c| c.is_ascii_digit() && c != '0')
+        || !last.is_some_and(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-' | '–' | '—' | ' '))
+    {
+        return false;
+    }
+    // Reject degenerate leading zeros inside parts or equal range endpoints (e.g. `05`, `5-5`).
+    for part in s.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            return false;
+        }
+        if let Some((a_str, b_str)) = split_range_token(tok) {
+            if a_str.starts_with('0') || b_str.starts_with('0') {
+                return false;
+            }
+            let (Some(a), Some(b)) = (parse_citation_number(a_str), parse_citation_number(b_str))
+            else {
+                return false;
+            };
+            if b <= a || (b - a) > 20 {
+                return false;
+            }
+        } else {
+            if tok.starts_with('0') || parse_citation_number(tok).is_none() {
+                return false;
+            }
+        }
+    }
+    parse_citation_bracket_contents(s).is_some()
+}
+
+fn is_abbreviation_before_period(stem: &str) -> bool {
+    let word = stem
+        .rsplit(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    word.len() <= 1
+        || matches!(
+            word.as_str(),
+            "fig"
+                | "figs"
+                | "tab"
+                | "tbl"
+                | "sec"
+                | "secs"
+                | "eq"
+                | "eqs"
+                | "no"
+                | "nos"
+                | "vol"
+                | "vols"
+                | "pp"
+                | "ch"
+                | "art"
+                | "ref"
+                | "refs"
+                | "app"
+                | "et"
+                | "al"
+                | "st"
+                | "dr"
+                | "mr"
+                | "mrs"
+                | "ms"
+                | "vs"
+                | "ver"
+                | "rev"
+                | "pt"
+                | "pts"
+                | "ed"
+                | "eds"
+                | "jan"
+                | "feb"
+                | "mar"
+                | "apr"
+                | "jun"
+                | "jul"
+                | "aug"
+                | "sep"
+                | "sept"
+                | "oct"
+                | "nov"
+                | "dec"
+        )
+}
+
+fn is_si_or_math_unit(clean: &str) -> bool {
+    let lower = clean.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "cm" | "mm"
+            | "km"
+            | "dm"
+            | "nm"
+            | "um"
+            | "pm"
+            | "fm"
+            | "kg"
+            | "mg"
+            | "ug"
+            | "ng"
+            | "ml"
+            | "ul"
+            | "ms"
+            | "ns"
+            | "us"
+            | "hz"
+            | "khz"
+            | "mhz"
+            | "ghz"
+            | "pa"
+            | "kpa"
+            | "mpa"
+            | "gpa"
+            | "mol"
+            | "deg"
+            | "rad"
+            | "sec"
+            | "min"
+            | "hr"
+            | "px"
+            | "pt"
+            | "db"
+            | "ev"
+            | "kev"
+            | "mev"
+            | "gev"
+            | "tev"
+            | "kda"
+            | "ppm"
+            | "ppb"
+            | "log"
+            | "exp"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "max"
+            | "lim"
+            | "mod"
+            | "co"
+            | "no"
+            | "so"
+            | "ch"
+            | "nh"
+            | "oh"
+            | "h2o"
+            | "co2"
+            | "utf"
+            | "sha"
+            | "md"
+            | "base"
+            | "html"
+            | "http"
+            | "ipv"
+            | "arm"
+            | "aarch"
+            | "riscv"
+            | "uint"
+            | "int"
+            | "float"
+            | "bfloat"
+            | "ieee"
+            | "cuda"
+            | "win"
+            | "fig"
+            | "tab"
+            | "tbl"
+            | "eq"
+            | "vol"
+            | "ref"
+            | "python"
+            | "llama"
+            | "web"
+    )
+}
+
+fn preceding_word_allows_superscript_citation(prev: &str) -> bool {
+    let trimmed = prev.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.to_ascii_lowercase().starts_with("doi:")
+    {
+        return false;
+    }
+    let Some(last_ch) = trimmed.chars().next_back() else {
+        return false;
+    };
+    if matches!(
+        last_ch,
+        ',' | '.' | '?' | '!' | ';' | ')' | '”' | '’' | '"' | '\''
+    ) {
+        let before_punct = trimmed.trim_end_matches(|c: char| {
+            matches!(
+                c,
+                ',' | '.' | '?' | '!' | ';' | ')' | '”' | '’' | '"' | '\''
+            )
+        });
+        let Some(prev_ch) = before_punct.chars().next_back() else {
+            return false;
+        };
+        if !prev_ch.is_alphabetic() {
+            return false;
+        }
+        if last_ch == '.' && is_abbreviation_before_period(before_punct) {
+            return false;
+        }
+        return true;
+    }
+    if last_ch.is_alphabetic() {
+        let core = trimmed.trim_start_matches(|c: char| {
+            matches!(c, '(' | '"' | '“' | '‘' | '\'' | '[' | '{')
+        });
+        let alpha_count = core.chars().filter(|c| c.is_alphabetic()).count();
+        if alpha_count < 2 || is_si_or_math_unit(core) {
+            return false;
+        }
+        // Reject 2-letter lowercase variables/units unless well-known uppercase acronyms like "AI".
+        if alpha_count == 2 && !core.chars().all(|c| c.is_ascii_uppercase()) {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+/// Split a single `TextWord` that had a superscript citation glued onto it (e.g., `"vision,16"`,
+/// `"years,41–44"`, `"politics?10–12"`, `"models15"`, `"illusions22"`).
+fn split_glued_superscript_word(
+    raw: &str,
+    geom_upward_protrusion: bool,
+    page_has_sup_cites: bool,
+) -> Option<(&str, &str)> {
+    let s = raw.trim();
+    if s.len() < 4
+        || s.contains('[')
+        || s.contains(']')
+        || s.contains("://")
+        || s.contains('/')
+        || s.to_ascii_lowercase().starts_with("doi:")
+    {
+        return None;
+    }
+    if !s.chars().next_back().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+
+    // Walk backwards across trailing citation characters (digits, comma, hyphen/en-dash/em-dash).
+    let mut split_idx = s.len();
+    for (idx, ch) in s.char_indices().rev() {
+        if ch.is_ascii_digit() || matches!(ch, ',' | '-' | '–' | '—') {
+            split_idx = idx;
+        } else {
+            break;
+        }
+    }
+    // Trim any leading separator off the citation suffix so `vision,16` keeps `,` on the stem
+    // and `COVID-19` keeps `-` on the stem (which is then rejected below).
+    while split_idx < s.len() {
+        let Some(ch) = s[split_idx..].chars().next() else {
+            break;
+        };
+        if matches!(ch, ',' | '-' | '–' | '—') {
+            split_idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if split_idx == 0 || split_idx >= s.len() {
+        return None;
+    }
+    let stem = &s[..split_idx];
+    let suffix = &s[split_idx..];
+    if !is_superscript_citation_token(suffix) {
+        return None;
+    }
+
+    let last_stem_ch = stem.chars().next_back()?;
+
+    // Case 1: punctuation directly followed by glued citation digits (`vision,16`, `years,41–44`,
+    // `politics?10–12`, `worlds.17–21`).
+    if matches!(
+        last_stem_ch,
+        ',' | '.' | '?' | '!' | ';' | ')' | '”' | '’' | '"'
+    ) {
+        let before_punct = stem.trim_end_matches(|c: char| {
+            matches!(c, ',' | '.' | '?' | '!' | ';' | ')' | '”' | '’' | '"')
+        });
+        let prev_ch = before_punct.chars().next_back()?;
+        if !prev_ch.is_alphabetic() {
+            return None;
+        }
+        if last_stem_ch == '.' && is_abbreviation_before_period(before_punct) {
+            return None;
+        }
+        return Some((stem, suffix));
+    }
+
+    // Case 2: prose word directly followed by glued citation digits (`models15`, `illusions22`).
+    if last_stem_ch.is_alphabetic() {
+        let has_range_or_list =
+            suffix.contains('–') || suffix.contains('—') || suffix.contains(',');
+        let core = stem.trim_start_matches(|c: char| {
+            matches!(c, '(' | '"' | '“' | '‘' | '\'' | '[' | '{')
+        });
+        let core_len = core.chars().count();
+        if core_len < 3
+            || !core
+                .chars()
+                .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
+        {
+            return None;
+        }
+        if is_si_or_math_unit(core) {
+            return None;
+        }
+        let mut chars = core.chars();
+        let first_ch = chars.next()?;
+        let rest_all_lower = chars.all(|c| !c.is_alphabetic() || c.is_lowercase());
+        let is_all_lower = first_ch.is_lowercase() && rest_all_lower;
+        let is_title_case = first_ch.is_uppercase() && rest_all_lower;
+        if !(is_all_lower || is_title_case) {
+            return None;
+        }
+        if geom_upward_protrusion || has_range_or_list || (page_has_sup_cites && is_all_lower && core_len >= 4)
+        {
+            return Some((stem, suffix));
+        }
+    }
+    None
+}
+
+/// Detect whether the page uses superscript numeric citations (via standalone elevated small
+/// citation tokens, punctuation-glued citations like `"vision,16"`, or upward-protruding glued
+/// words).
+fn page_has_superscript_citation_evidence(words: &[&TextWord], body_h: f32) -> bool {
+    let rows = group_word_refs_into_visual_rows(words);
+    for row in &rows {
+        let line_h = row.h.max(body_h * 0.75);
+        let line_y0 = row
+            .words
+            .iter()
+            .filter(|w| w.h >= line_h * 0.75 && w.h <= line_h * 1.15)
+            .map(|w| w.y)
+            .fold(f32::INFINITY, f32::min);
+        let line_y0 = if line_y0.is_finite() { line_y0 } else { row.y };
+        let line_y1 = line_y0 + line_h;
+        let line_cy = line_y0 + line_h * 0.5;
+
+        for (idx, w) in row.words.iter().enumerate() {
+            let trimmed = w.text.trim();
+            if idx > 0 {
+                let w_cy = w.y + w.h * 0.5;
+                let w_y1 = w.y + w.h;
+                let is_small_elevated = w.h <= line_h * 0.85
+                    && (w_cy < line_cy - line_h * 0.12 || w_y1 < line_y1 - line_h * 0.22);
+                if is_small_elevated
+                    && is_superscript_citation_token(trimmed)
+                    && preceding_word_allows_superscript_citation(&row.words[idx - 1].text)
+                {
+                    return true;
+                }
+            }
+            let geom_protrudes = w.h > line_h * 1.06 && w.y < line_y0 - line_h * 0.03;
+            if split_glued_superscript_word(trimmed, geom_protrudes, false).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Format a sorted line of words, separating standalone and glued superscript citation numbers
+/// into clean bracketed citations (`"models [15]"`, `"years, [41–44]"`).
+fn format_line_words_with_superscripts(
+    words: &[&TextWord],
+    line_h: f32,
+    line_y0: f32,
+    page_has_sup_cites: bool,
+) -> String {
+    let line_y1 = line_y0 + line_h;
+    let line_cy = line_y0 + line_h * 0.5;
+    let mut out = String::new();
+    let mut prev_emitted_raw: Option<&str> = None;
+    let mut i = 0usize;
+
+    while i < words.len() {
+        let w = words[i];
+        let trimmed = w.text.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        // Path E1: standalone geometrically-elevated smaller superscript word(s), e.g.,
+        // `"models"` + superscript `"15"` or `"years,"` + `"41"`, `"–"`, `"44"`.
+        let w_cy = w.y + w.h * 0.5;
+        let w_y1 = w.y + w.h;
+        let is_elevated_small = w.h <= line_h * 0.85
+            && (w_cy < line_cy - line_h * 0.12 || w_y1 < line_y1 - line_h * 0.22);
+        if is_elevated_small
+            && prev_emitted_raw.is_some_and(preceding_word_allows_superscript_citation)
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-' | '–' | '—'))
+        {
+            let mut combined = trimmed.to_owned();
+            let mut end_idx = i + 1;
+            let mut last_x1 = w.x + w.w;
+            while end_idx < words.len() {
+                let nw = words[end_idx];
+                let ntrim = nw.text.trim();
+                let nw_cy = nw.y + nw.h * 0.5;
+                let nw_y1 = nw.y + nw.h;
+                let n_elevated = nw.h <= line_h * 0.85
+                    && (nw_cy < line_cy - line_h * 0.12 || nw_y1 < line_y1 - line_h * 0.22);
+                if n_elevated
+                    && (nw.x - last_x1) <= (line_h * 0.9).max(0.014)
+                    && !ntrim.is_empty()
+                    && ntrim
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-' | '–' | '—'))
+                {
+                    combined.push_str(ntrim);
+                    last_x1 = nw.x + nw.w;
+                    end_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if is_superscript_citation_token(&combined) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push('[');
+                out.push_str(&combined);
+                out.push(']');
+                prev_emitted_raw = None;
+                i = end_idx;
+                continue;
+            }
+        }
+
+        // Path E2: glued superscript citation inside a single word (`"models15"`, `"vision,16"`,
+        // `"years,41–44"`, `"politics?10–12"`).
+        let geom_protrudes = w.h > line_h * 1.06 && w.y < line_y0 - line_h * 0.03;
+        if let Some((stem, cite)) =
+            split_glued_superscript_word(trimmed, geom_protrudes, page_has_sup_cites)
+        {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(stem);
+            out.push_str(" [");
+            out.push_str(cite);
+            out.push(']');
+            prev_emitted_raw = None;
+            i += 1;
+            continue;
+        }
+
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(trimmed);
+        prev_emitted_raw = Some(trimmed);
+        i += 1;
+    }
+
+    out
 }
 
 fn segment_row_into_cells(words: &[&TextWord], row_h: f32) -> Vec<TableCellSpan> {
@@ -1044,156 +1926,789 @@ fn segment_row_into_cells(words: &[&TextWord], row_h: f32) -> Vec<TableCellSpan>
     cells
 }
 
-fn word_crosses_gutter(w: &TextWord) -> bool {
-    let x0 = w.x;
-    let x1 = w.x + w.w;
-    x0 < RIGHT_COL_MIN_X && x1 > LEFT_COL_MAX_X
+// ------------------------------------------------------------------------------------------------
+// Step B & C: Gutter-aware LineSegment splitting + Recursive XY-Cut++ with cross-layout pre-masking
+// ------------------------------------------------------------------------------------------------
+
+fn build_line_segments<'a>(words: &[&'a TextWord]) -> (Vec<LineSegment<'a>>, f32) {
+    if words.is_empty() {
+        return (Vec::new(), 0.014);
+    }
+    let est_body_h = estimate_page_body_height(words);
+    let rows = group_word_refs_into_visual_rows(words);
+    let mut segments: Vec<LineSegment<'a>> = Vec::with_capacity(rows.len());
+
+    for row in rows {
+        let gutter_thresh = (row.h * 1.25).clamp(0.015, 0.042);
+        let mut cur_words: Vec<&'a TextWord> = Vec::new();
+        let mut cur_x1 = 0.0f32;
+
+        let flush_seg = |seg_words: Vec<&'a TextWord>, out: &mut Vec<LineSegment<'a>>| {
+            if seg_words.is_empty() {
+                return;
+            }
+            let h = robust_row_height(&seg_words).unwrap_or(est_body_h);
+            let x0 = seg_words
+                .iter()
+                .map(|w| w.x)
+                .fold(f32::INFINITY, f32::min);
+            let x1 = seg_words
+                .iter()
+                .map(|w| w.x + w.w)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut y0 = f32::INFINITY;
+            let mut y1 = f32::NEG_INFINITY;
+            for w in &seg_words {
+                if w.h >= h * 0.72 && w.h <= h * 1.30 {
+                    y0 = y0.min(w.y);
+                    y1 = y1.max(w.y + w.h.max(0.006));
+                }
+            }
+            if !y0.is_finite() || !y1.is_finite() {
+                y0 = seg_words
+                    .iter()
+                    .map(|w| w.y)
+                    .fold(f32::INFINITY, f32::min);
+                y1 = seg_words
+                    .iter()
+                    .map(|w| w.y + w.h.max(0.006))
+                    .fold(f32::NEG_INFINITY, f32::max);
+            }
+            let cy = (y0 + y1) * 0.5;
+            out.push(LineSegment {
+                x0,
+                x1,
+                y0,
+                y1,
+                cy,
+                h,
+                words: seg_words,
+            });
+        };
+
+        for w in row.words {
+            if w.text.trim().is_empty() {
+                continue;
+            }
+            if !cur_words.is_empty() && (w.x - cur_x1) > gutter_thresh {
+                flush_seg(std::mem::take(&mut cur_words), &mut segments);
+            }
+            cur_x1 = if cur_words.is_empty() {
+                w.x + w.w
+            } else {
+                cur_x1.max(w.x + w.w)
+            };
+            cur_words.push(w);
+        }
+        flush_seg(cur_words, &mut segments);
+    }
+
+    (segments, est_body_h)
 }
 
-fn row_is_full_width_across_gutter(row: &VisualRow<'_>) -> bool {
-    if row.words.iter().any(|w| word_crosses_gutter(w)) {
+#[derive(Debug, Clone, Copy)]
+struct VerticalCut {
+    cut_x: f32,
+    left_x0: f32,
+    left_x1: f32,
+    right_x0: f32,
+    right_x1: f32,
+}
+
+fn count_distinct_y_rows(segs: &[&LineSegment<'_>], body_h: f32) -> usize {
+    if segs.is_empty() {
+        return 0;
+    }
+    let mut cys: Vec<f32> = segs.iter().map(|s| s.cy).collect();
+    cys.sort_by(|a, b| a.total_cmp(b));
+    let tol = body_h * 0.65;
+    let mut rows = 1usize;
+    let mut last = cys[0];
+    for &cy in &cys[1..] {
+        if cy - last > tol {
+            rows += 1;
+            last = cy;
+        }
+    }
+    rows
+}
+
+fn y_bounds(segs: &[&LineSegment<'_>]) -> (f32, f32) {
+    let mut y0 = f32::INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    for s in segs {
+        y0 = y0.min(s.y0);
+        y1 = y1.max(s.y1);
+    }
+    (y0, y1)
+}
+
+fn x_bounds(segs: &[&LineSegment<'_>]) -> (f32, f32) {
+    let mut x0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    for s in segs {
+        x0 = x0.min(s.x0);
+        x1 = x1.max(s.x1);
+    }
+    (x0, x1)
+}
+
+/// Group segments into visual Y-rows for tabular vs. multi-column prose classification.
+fn group_segments_by_y_row<'s, 'w>(
+    segs: &[&'s LineSegment<'w>],
+    body_h: f32,
+) -> Vec<(f32, Vec<&'s LineSegment<'w>>)> {
+    let mut sorted: Vec<&'s LineSegment<'w>> = segs.to_vec();
+    sorted.sort_by(|a, b| a.cy.total_cmp(&b.cy).then_with(|| a.x0.total_cmp(&b.x0)));
+    let tol = body_h * 0.65;
+    let mut rows: Vec<(f32, Vec<&'s LineSegment<'w>>)> = Vec::new();
+    for s in sorted {
+        if let Some((rcy, rsegs)) = rows.last_mut() {
+            if (s.cy - *rcy).abs() <= tol {
+                rsegs.push(s);
+                continue;
+            }
+        }
+        rows.push((s.cy, vec![s]));
+    }
+    rows
+}
+
+/// Returns `true` when `segs` form a multi-column data table (3+ narrow columns or compact 2-column
+/// key-value table) that should stay intact for `try_consume_table_rows` rather than being sliced
+/// vertically by XY-Cut++.
+fn region_looks_tabular(segs: &[&LineSegment<'_>], body_h: f32) -> bool {
+    let rows = group_segments_by_y_row(segs, body_h);
+    if rows.len() < 2 {
+        return false;
+    }
+    let mut multi_rows = 0usize;
+    let mut three_plus_rows = 0usize;
+    let mut total_words = 0usize;
+    let mut total_segs = 0usize;
+    let mut max_seg_w = 0.0f32;
+
+    for (_, rsegs) in &rows {
+        if rsegs.len() >= 2 {
+            multi_rows += 1;
+            if rsegs.len() >= 3 {
+                three_plus_rows += 1;
+            }
+            for s in rsegs {
+                total_words += s.words.len();
+                total_segs += 1;
+                max_seg_w = max_seg_w.max(s.x1 - s.x0);
+            }
+        }
+    }
+    if multi_rows < 2 || total_segs == 0 {
+        return false;
+    }
+    let avg_words = total_words as f32 / total_segs as f32;
+
+    // 3+ column data table (e.g., 4x4 Table 1 in demo PDF, 3-col Benchmark Results).
+    if three_plus_rows >= 2
+        && three_plus_rows * 2 >= multi_rows
+        && avg_words <= 4.5
+        && max_seg_w <= 0.34
+    {
         return true;
     }
-    let max_left_end = row
-        .words
-        .iter()
-        .filter(|w| w.x < LEFT_COL_MAX_X)
-        .map(|w| w.x + w.w)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let min_right_start = row
-        .words
-        .iter()
-        .filter(|w| w.x >= LEFT_COL_MAX_X)
-        .map(|w| w.x)
-        .fold(f32::INFINITY, f32::min);
-
-    if max_left_end.is_finite() && min_right_start.is_finite() {
-        (min_right_start - max_left_end) < MIN_GUTTER_GAP
-    } else {
-        false
+    // Compact 2-column key-value / parameter table (short cells, narrow columns).
+    if three_plus_rows == 0 && avg_words <= 2.4 && max_seg_w <= 0.24 {
+        return true;
     }
+    false
 }
 
-fn row_has_left_words(row: &VisualRow<'_>) -> bool {
-    row.words
+/// Find the strongest zero-crossing vertical whitespace gutter in `segs` (O(N log N) interval sweep).
+fn find_zero_crossing_vertical_cut(
+    segs: &[&LineSegment<'_>],
+    body_h: f32,
+) -> Option<VerticalCut> {
+    if segs.len() < 4 || region_looks_tabular(segs, body_h) {
+        return None;
+    }
+    let min_gutter_w = (body_h * 1.20).clamp(0.014, 0.038);
+    let mut intervals: Vec<(f32, f32)> = segs.iter().map(|s| (s.x0, s.x1)).collect();
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    let mut running_max_x1 = intervals[0].1;
+    let mut best: Option<(f32, VerticalCut)> = None;
+
+    for &(x0, x1) in &intervals[1..] {
+        let gap_w = x0 - running_max_x1;
+        if gap_w >= min_gutter_w {
+            let cut_x = (running_max_x1 + x0) * 0.5;
+            let mut left: Vec<&LineSegment<'_>> = Vec::new();
+            let mut right: Vec<&LineSegment<'_>> = Vec::new();
+            for &s in segs {
+                if s.x1 <= cut_x {
+                    left.push(s);
+                } else {
+                    right.push(s);
+                }
+            }
+            let left_rows = count_distinct_y_rows(&left, body_h);
+            let right_rows = count_distinct_y_rows(&right, body_h);
+            if left_rows >= 2 && right_rows >= 2 {
+                let (ly0, ly1) = y_bounds(&left);
+                let (ry0, ry1) = y_bounds(&right);
+                let y_overlap = ly1.min(ry1) - ly0.max(ry0);
+                if y_overlap > 0.0 {
+                    let (left_x0, left_x1) = x_bounds(&left);
+                    let (right_x0, right_x1) = x_bounds(&right);
+                    let score = y_overlap
+                        * gap_w.min(0.12)
+                        * (left_rows.min(right_rows) as f32).sqrt();
+                    let cand = VerticalCut {
+                        cut_x,
+                        left_x0,
+                        left_x1,
+                        right_x0,
+                        right_x1,
+                    };
+                    if best.is_none_or(|(bs, _)| score > bs) {
+                        best = Some((score, cand));
+                    }
+                }
+            }
+        }
+        running_max_x1 = running_max_x1.max(x1);
+    }
+
+    best.map(|(_, cut)| cut)
+}
+
+/// True when `seg` meaningfully spans both sides of `cut_x` (a full-width title, abstract, figure
+/// caption, or footer rather than a single-column line poking slightly into the gutter).
+fn is_true_spanning_segment(seg: &LineSegment<'_>, cut_x: f32) -> bool {
+    seg.x0 < cut_x - 0.030 && seg.x1 > cut_x + 0.030
+}
+
+fn segments_have_sidebar_metadata_cues(segs: &[&LineSegment<'_>]) -> bool {
+    let mut joined = String::new();
+    for s in segs {
+        for w in &s.words {
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(w.text.trim());
+        }
+    }
+    let lower = joined.to_ascii_lowercase();
+    const CUES: &[&str] = &[
+        "correspondence",
+        "competing interest",
+        "conflict of interest",
+        "funding",
+        "copyright",
+        "creative commons",
+        "attribution license",
+        "reviewing editor",
+        "senior editor",
+        "orcid",
+        "open access",
+        "author contribution",
+        "data availability",
+        "received:",
+        "accepted:",
+        "published:",
+        "citation:",
+        "doi:",
+    ];
+    CUES.iter().any(|cue| lower.contains(cue))
+}
+
+fn is_rtl_segments(segs: &[&LineSegment<'_>]) -> bool {
+    let mut sample = String::new();
+    for s in segs.iter().take(6) {
+        for w in &s.words {
+            if !sample.is_empty() {
+                sample.push(' ');
+            }
+            sample.push_str(&w.text);
+        }
+    }
+    is_rtl(&sample)
+}
+
+/// Detect an asymmetric narrow left metadata sidebar beside a wide main body column (e.g., eLife,
+/// Nature, PLOS page 1), so Reader Mode places the main body prose before the aside metadata.
+fn is_asymmetric_left_sidebar(
+    left: &[&LineSegment<'_>],
+    right: &[&LineSegment<'_>],
+) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let (lx0, lx1) = x_bounds(left);
+    let (rx0, rx1) = x_bounds(right);
+    let left_w = lx1 - lx0;
+    let right_w = rx1 - rx0;
+    if left_w > 0.30 || right_w < 0.42 || right_w < left_w * 1.75 {
+        return false;
+    }
+    if segments_have_sidebar_metadata_cues(left) {
+        return true;
+    }
+    let left_chars: usize = left
         .iter()
-        .any(|w| w.x < LEFT_COL_MAX_X && (w.x + w.w) <= 0.51)
+        .flat_map(|s| s.words.iter())
+        .map(|w| w.text.chars().count())
+        .sum();
+    let right_chars: usize = right
+        .iter()
+        .flat_map(|s| s.words.iter())
+        .map(|w| w.text.chars().count())
+        .sum();
+    let mut l_hs: Vec<f32> = left.iter().map(|s| s.h).collect();
+    let mut r_hs: Vec<f32> = right.iter().map(|s| s.h).collect();
+    let left_h = median_f32(&mut l_hs).unwrap_or(0.014);
+    let right_h = median_f32(&mut r_hs).unwrap_or(0.014);
+
+    (left_h <= right_h * 0.94 && right_chars >= left_chars)
+        || (right_w >= left_w * 2.2 && right_chars >= left_chars * 2)
 }
 
-fn row_has_right_words(row: &VisualRow<'_>) -> bool {
-    row.words.iter().any(|w| w.x > RIGHT_COL_MIN_X)
+/// If a region mixes a 3+-column tabular band with multi-column prose separated by a clear
+/// horizontal whitespace gap, split horizontally so the table stays intact while the prose splits.
+fn try_split_horizontal_table_boundary<'s, 'w>(
+    segs: &[&'s LineSegment<'w>],
+    body_h: f32,
+) -> Option<(Vec<&'s LineSegment<'w>>, Vec<&'s LineSegment<'w>>)> {
+    let rows = group_segments_by_y_row(segs, body_h);
+    if rows.len() < 4 {
+        return None;
+    }
+    let has_three_plus = rows.iter().any(|(_, r)| r.len() >= 3);
+    let has_two_col_prose = rows
+        .iter()
+        .any(|(_, r)| r.len() == 2 && r.iter().any(|s| s.words.len() >= 4));
+    if !has_three_plus || !has_two_col_prose {
+        return None;
+    }
+
+    let row_bounds: Vec<(f32, f32, bool)> = rows
+        .iter()
+        .map(|(_, r)| {
+            let (y0, y1) = y_bounds(r);
+            (y0, y1, r.len() >= 3)
+        })
+        .collect();
+
+    let mut best_split: Option<(f32, usize)> = None;
+    for idx in 1..rows.len() {
+        if row_bounds[idx - 1].2 == row_bounds[idx].2 {
+            continue;
+        }
+        let gap = row_bounds[idx].0 - row_bounds[idx - 1].1;
+        if gap >= body_h * 1.35 && best_split.is_none_or(|(bg, _)| gap > bg) {
+            best_split = Some((gap, idx));
+        }
+    }
+    let (_, split_row) = best_split?;
+    let mut top = Vec::new();
+    let mut bot = Vec::new();
+    for (i, (_, r)) in rows.into_iter().enumerate() {
+        if i < split_row {
+            top.extend(r);
+        } else {
+            bot.extend(r);
+        }
+    }
+    if top.is_empty() || bot.is_empty() {
+        return None;
+    }
+    Some((top, bot))
 }
 
-/// Detect whether a page's extracted words follow a 2-column academic layout
-/// (words split across left half `x < 0.48` and right half `x > 0.52` with a clean vertical gutter).
+#[derive(Debug)]
+struct PremaskedPlan<'s, 'w> {
+    cut_x: f32,
+    bands: Vec<(bool, Vec<&'s LineSegment<'w>>)>, // (is_spanning, segs)
+    is_symmetric_two_col: bool,
+}
+
+/// XY-Cut++ cross-layout pre-masking: locate a vertical column/sidebar gutter even when full-width
+/// titles, abstracts, figures, or footers span across the gutter, and partition into horizontal
+/// bands around those spanning elements.
+fn find_premasked_vertical_split<'s, 'w>(
+    segs: &[&'s LineSegment<'w>],
+    body_h: f32,
+) -> Option<PremaskedPlan<'s, 'w>> {
+    if segs.len() < 4 {
+        return None;
+    }
+    let min_gutter_w = (body_h * 1.20).clamp(0.014, 0.038);
+
+    // 96-bin X projection across [0.14, 0.86] to discover candidate gutter positions (both
+    // symmetric 2-col around 0.50 and asymmetric sidebars near 0.22–0.34 or 0.66–0.78).
+    const BINS: usize = 96;
+    let x_min = 0.14f32;
+    let x_max = 0.86f32;
+    let step = (x_max - x_min) / BINS as f32;
+
+    let mut bin_scores: Vec<(f32, usize, usize, usize)> = Vec::with_capacity(BINS);
+    for b in 0..BINS {
+        let cx = x_min + (b as f32 + 0.5) * step;
+        let mut spanning = 0usize;
+        let mut left = 0usize;
+        let mut right = 0usize;
+        for s in segs {
+            if is_true_spanning_segment(s, cx) {
+                spanning += 1;
+            } else if (s.x0 + s.x1) * 0.5 < cx {
+                left += 1;
+            } else {
+                right += 1;
+            }
+        }
+        if left >= 2 && right >= 2 && spanning < segs.len() {
+            bin_scores.push((cx, spanning, left, right));
+        }
+    }
+    if bin_scores.is_empty() {
+        return None;
+    }
+
+    // Pick up to 8 distinct well-separated candidate X positions with fewest spanning crossings.
+    bin_scores.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| (b.2.min(b.3)).cmp(&(a.2.min(a.3))))
+    });
+    let mut candidates: Vec<f32> = Vec::new();
+    for (cx, _, _, _) in bin_scores {
+        if candidates.iter().all(|&prev| (prev - cx).abs() >= 0.04) {
+            candidates.push(cx);
+            if candidates.len() >= 8 {
+                break;
+            }
+        }
+    }
+
+    let mut best: Option<(f32, PremaskedPlan<'s, 'w>)> = None;
+
+    for approx_x in candidates {
+        // Identify true spanning segments and collect their merged Y intervals.
+        let mut span_intervals: Vec<(f32, f32)> = segs
+            .iter()
+            .filter(|s| is_true_spanning_segment(s, approx_x))
+            .map(|s| (s.y0, s.y1))
+            .collect();
+        span_intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut merged_spans: Vec<(f32, f32)> = Vec::new();
+        for (y0, y1) in span_intervals {
+            if let Some(last) = merged_spans.last_mut() {
+                if y0 <= last.1 + body_h * 0.25 {
+                    last.1 = last.1.max(y1);
+                    continue;
+                }
+            }
+            merged_spans.push((y0, y1));
+        }
+
+        // Partition all segments into alternating (non-spanning, spanning) horizontal bands.
+        let mut bands: Vec<(bool, Vec<&'s LineSegment<'w>>)> = Vec::new();
+        let mut prev_y = f32::NEG_INFINITY;
+        for &(sy0, sy1) in &merged_spans {
+            let between: Vec<&'s LineSegment<'w>> = segs
+                .iter()
+                .copied()
+                .filter(|s| s.cy > prev_y && s.cy < sy0 && !is_true_spanning_segment(s, approx_x))
+                .collect();
+            if !between.is_empty() {
+                bands.push((false, between));
+            }
+            let on_span: Vec<&'s LineSegment<'w>> = segs
+                .iter()
+                .copied()
+                .filter(|s| {
+                    (s.cy >= sy0 && s.cy <= sy1)
+                        || (is_true_spanning_segment(s, approx_x)
+                            && s.y0 <= sy1
+                            && s.y1 >= sy0)
+                })
+                .collect();
+            if !on_span.is_empty() {
+                bands.push((true, on_span));
+            }
+            prev_y = sy1;
+        }
+        let trailing: Vec<&'s LineSegment<'w>> = segs
+            .iter()
+            .copied()
+            .filter(|s| s.cy > prev_y && !is_true_spanning_segment(s, approx_x))
+            .collect();
+        if !trailing.is_empty() {
+            bands.push((false, trailing));
+        }
+
+        // Verify at least one non-spanning band genuinely splits into Y-overlapping columns with a
+        // clean whitespace gutter and is not a table.
+        let mut total_score = 0.0f32;
+        let mut refined_x_sum = 0.0f32;
+        let mut refined_x_weight = 0.0f32;
+        let mut any_symmetric_two_col = false;
+
+        for (is_span, band) in &bands {
+            if *is_span || band.len() < 4 || region_looks_tabular(band, body_h) {
+                continue;
+            }
+            let left: Vec<&LineSegment<'_>> = band
+                .iter()
+                .copied()
+                .filter(|s| (s.x0 + s.x1) * 0.5 < approx_x)
+                .collect();
+            let right: Vec<&LineSegment<'_>> = band
+                .iter()
+                .copied()
+                .filter(|s| (s.x0 + s.x1) * 0.5 >= approx_x)
+                .collect();
+            let left_rows = count_distinct_y_rows(&left, body_h);
+            let right_rows = count_distinct_y_rows(&right, body_h);
+            if left_rows < 2 || right_rows < 2 {
+                continue;
+            }
+            let (ly0, ly1) = y_bounds(&left);
+            let (ry0, ry1) = y_bounds(&right);
+            let y_overlap = ly1.min(ry1) - ly0.max(ry0);
+            if y_overlap <= 0.0 {
+                continue;
+            }
+
+            // Verify actual horizontal whitespace gap on rows where left and right co-occur.
+            let y_rows = group_segments_by_y_row(band, body_h);
+            let mut dual_gaps: Vec<f32> = Vec::new();
+            let mut dual_mids: Vec<f32> = Vec::new();
+            for (_, rsegs) in &y_rows {
+                let max_l = rsegs
+                    .iter()
+                    .filter(|s| (s.x0 + s.x1) * 0.5 < approx_x)
+                    .map(|s| s.x1)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let min_r = rsegs
+                    .iter()
+                    .filter(|s| (s.x0 + s.x1) * 0.5 >= approx_x)
+                    .map(|s| s.x0)
+                    .fold(f32::INFINITY, f32::min);
+                if max_l.is_finite() && min_r.is_finite() {
+                    dual_gaps.push(min_r - max_l);
+                    dual_mids.push((max_l + min_r) * 0.5);
+                }
+            }
+            let (med_gap, band_cut_x) = if !dual_gaps.is_empty() {
+                let clean = dual_gaps
+                    .iter()
+                    .filter(|&&g| g >= min_gutter_w * 0.85)
+                    .count();
+                if clean * 10 < dual_gaps.len() * 8 {
+                    continue;
+                }
+                let mg = median_f32(&mut dual_gaps).unwrap_or(0.0);
+                let mx = median_f32(&mut dual_mids).unwrap_or(approx_x);
+                (mg, mx)
+            } else {
+                // Non-dual overlapping Y-ranges (e.g., staggered lines across columns): check
+                // bounding gap between 90th-percentile left x1 and 10th-percentile right x0.
+                let (_, lx1) = x_bounds(&left);
+                let (rx0, _) = x_bounds(&right);
+                (rx0 - lx1, (lx1 + rx0) * 0.5)
+            };
+            if med_gap < min_gutter_w {
+                continue;
+            }
+
+            let (lx0, lx1) = x_bounds(&left);
+            let (rx0, rx1) = x_bounds(&right);
+            let lw = lx1 - lx0;
+            let rw = rx1 - rx0;
+            let min_w = lw.min(rw);
+            let max_w = lw.max(rw).max(0.001);
+            if (0.38..=0.62).contains(&band_cut_x) && min_w >= 0.20 && (min_w / max_w) >= 0.55 {
+                any_symmetric_two_col = true;
+            }
+
+            let w_band = y_overlap * med_gap.min(0.12) * (left_rows.min(right_rows) as f32).sqrt();
+            total_score += w_band;
+            refined_x_sum += band_cut_x * w_band;
+            refined_x_weight += w_band;
+        }
+
+        if total_score > 0.0 && best.as_ref().is_none_or(|(bs, _)| total_score > *bs) {
+            let cut_x = if refined_x_weight > 0.0 {
+                refined_x_sum / refined_x_weight
+            } else {
+                approx_x
+            };
+            best = Some((
+                total_score,
+                PremaskedPlan {
+                    cut_x,
+                    bands,
+                    is_symmetric_two_col: any_symmetric_two_col,
+                },
+            ));
+        }
+    }
+
+    best.map(|(_, plan)| plan)
+}
+
+/// Recursive XY-Cut++ layout segmentation returning leaf regions in reading order.
+fn xy_cut_segments<'s, 'w>(
+    segs: &[&'s LineSegment<'w>],
+    body_h: f32,
+    depth: usize,
+) -> Vec<Vec<&'s LineSegment<'w>>> {
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    if segs.len() < 4 || depth >= 8 {
+        return vec![segs.to_vec()];
+    }
+
+    // Isolate a full-width 3+-column table from adjacent multi-column prose before vertical cuts.
+    if let Some((top, bot)) = try_split_horizontal_table_boundary(segs, body_h) {
+        let mut out = xy_cut_segments(&top, body_h, depth + 1);
+        out.extend(xy_cut_segments(&bot, body_h, depth + 1));
+        return out;
+    }
+
+    // 1. Direct zero-crossing vertical gutter cut.
+    if let Some(cut) = find_zero_crossing_vertical_cut(segs, body_h) {
+        let left: Vec<&'s LineSegment<'w>> = segs
+            .iter()
+            .copied()
+            .filter(|s| s.x1 <= cut.cut_x)
+            .collect();
+        let right: Vec<&'s LineSegment<'w>> = segs
+            .iter()
+            .copied()
+            .filter(|s| s.x0 >= cut.cut_x)
+            .collect();
+        if !left.is_empty() && !right.is_empty() {
+            let right_first = is_asymmetric_left_sidebar(&left, &right)
+                || (is_rtl_segments(&left) && is_rtl_segments(&right));
+            let (first, second) = if right_first {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            let mut out = xy_cut_segments(&first, body_h, depth + 1);
+            out.extend(xy_cut_segments(&second, body_h, depth + 1));
+            return out;
+        }
+    }
+
+    // 2. Cross-layout pre-masking for pages mixing full-width spans with multi-column / sidebar bands.
+    if let Some(plan) = find_premasked_vertical_split(segs, body_h) {
+        let mut out: Vec<Vec<&'s LineSegment<'w>>> = Vec::new();
+        for (is_span, band) in plan.bands {
+            if band.is_empty() {
+                continue;
+            }
+            if is_span || band.len() < 4 || region_looks_tabular(&band, body_h) {
+                out.push(band);
+                continue;
+            }
+            let left: Vec<&'s LineSegment<'w>> = band
+                .iter()
+                .copied()
+                .filter(|s| (s.x0 + s.x1) * 0.5 < plan.cut_x)
+                .collect();
+            let right: Vec<&'s LineSegment<'w>> = band
+                .iter()
+                .copied()
+                .filter(|s| (s.x0 + s.x1) * 0.5 >= plan.cut_x)
+                .collect();
+            let left_rows = count_distinct_y_rows(&left, body_h);
+            let right_rows = count_distinct_y_rows(&right, body_h);
+            let y_overlap = if !left.is_empty() && !right.is_empty() {
+                let (ly0, ly1) = y_bounds(&left);
+                let (ry0, ry1) = y_bounds(&right);
+                ly1.min(ry1) - ly0.max(ry0)
+            } else {
+                0.0
+            };
+            if left_rows >= 2 && right_rows >= 2 && y_overlap > 0.0 {
+                let right_first = is_asymmetric_left_sidebar(&left, &right)
+                    || (is_rtl_segments(&left) && is_rtl_segments(&right));
+                let (first, second) = if right_first {
+                    (right, left)
+                } else {
+                    (left, right)
+                };
+                out.extend(xy_cut_segments(&first, body_h, depth + 1));
+                out.extend(xy_cut_segments(&second, body_h, depth + 1));
+            } else if band.len() < segs.len() {
+                out.extend(xy_cut_segments(&band, body_h, depth + 1));
+            } else {
+                out.push(band);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    vec![segs.to_vec()]
+}
+
+/// Detect whether a page's extracted words follow a balanced 2-column academic layout
+/// (distinct from single-column prose, narrow metadata sidebars, and 3+ column tables).
 pub fn detect_two_column_layout(words: &[TextWord]) -> bool {
     if words.len() < 4 {
         return false;
     }
-    let rows = group_words_into_visual_rows(words);
-    if rows.len() < 2 {
+    let filtered = filter_rotated_vertical_runs(words);
+    let (segments, body_h) = build_line_segments(&filtered);
+    if segments.len() < 4 {
         return false;
     }
+    let seg_refs: Vec<&LineSegment<'_>> = segments.iter().collect();
 
-    // Find the body band bounded by the first and last non-crossing column-candidate rows.
-    let first_col_row = rows.iter().position(|r| !row_is_full_width_across_gutter(r));
-    let last_col_row = rows
-        .iter()
-        .rposition(|r| !row_is_full_width_across_gutter(r));
-    let (Some(start), Some(end)) = (first_col_row, last_col_row) else {
-        return false;
-    };
-    if end <= start {
-        return false;
-    }
-
-    let body_rows = &rows[start..=end];
-    let mut left_words = 0usize;
-    let mut right_words = 0usize;
-    let mut left_rows = 0usize;
-    let mut right_rows = 0usize;
-    let mut dual_rows = 0usize;
-    let mut clean_rows = 0usize;
-    let mut crossing_rows = 0usize;
-    let mut tabular_three_plus_rows = 0usize;
-
-    for row in body_rows {
-        if row_is_full_width_across_gutter(row) {
-            crossing_rows += 1;
-            continue;
-        }
-        clean_rows += 1;
-        if segment_row_into_cells(&row.words, row.h).len() >= 3 {
-            tabular_three_plus_rows += 1;
-        }
-        let has_l = row_has_left_words(row);
-        let has_r = row_has_right_words(row);
-        if has_l {
-            left_rows += 1;
-        }
-        if has_r {
-            right_rows += 1;
-        }
-        if has_l && has_r {
-            dual_rows += 1;
-        }
-        for w in &row.words {
-            if w.x < LEFT_COL_MAX_X && (w.x + w.w) <= 0.51 {
-                left_words += 1;
-            } else if w.x > RIGHT_COL_MIN_X {
-                right_words += 1;
-            }
+    if let Some(cut) = find_zero_crossing_vertical_cut(&seg_refs, body_h) {
+        let lw = cut.left_x1 - cut.left_x0;
+        let rw = cut.right_x1 - cut.right_x0;
+        let min_w = lw.min(rw);
+        let max_w = lw.max(rw).max(0.001);
+        if (0.38..=0.62).contains(&cut.cut_x) && min_w >= 0.20 && (min_w / max_w) >= 0.55 {
+            return true;
         }
     }
-
-    // A 3+ column table naturally leaves an empty gap near x=0.50; don't split it as 2-column prose.
-    if dual_rows > 0 && tabular_three_plus_rows * 2 >= dual_rows {
-        return false;
+    if let Some(plan) = find_premasked_vertical_split(&seg_refs, body_h) {
+        return plan.is_symmetric_two_col;
     }
-
-    left_words >= 2
-        && right_words >= 2
-        && clean_rows >= 2
-        && crossing_rows * 4 <= body_rows.len()
-        && (dual_rows >= 1 || (left_rows >= 2 && right_rows >= 2))
+    false
 }
 
-fn words_subset_to_flow_lines(words: &[&TextWord], first_force_break: bool) -> Vec<FlowLine> {
+fn words_subset_to_flow_lines(
+    words: &[&TextWord],
+    first_force_break: bool,
+    page_has_sup_cites: bool,
+) -> Vec<FlowLine> {
     if words.is_empty() {
         return Vec::new();
     }
-    let mut sorted: Vec<&TextWord> = words.to_vec();
-    sorted.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
-
-    let mut rows: Vec<VisualRow<'_>> = Vec::new();
-    for w in sorted {
-        let wh = w.h.max(0.008);
-        if let Some(last) = rows.last_mut() {
-            if (w.y - last.y).abs() <= last.h.max(wh) * 0.55 {
-                last.words.push(w);
-                last.h = last.h.max(wh);
-                continue;
-            }
-        }
-        rows.push(VisualRow {
-            y: w.y,
-            h: wh,
-            words: vec![w],
-        });
-    }
-
+    let rows = group_word_refs_into_visual_rows(words);
     let mut lines = Vec::with_capacity(rows.len());
-    for (idx, mut row) in rows.into_iter().enumerate() {
-        row.words.sort_by(|a, b| a.x.total_cmp(&b.x));
+
+    for (idx, row) in rows.into_iter().enumerate() {
         let x_start = row.words.first().map_or(0.0, |w| w.x);
-        let x_end = row.words.last().map_or(0.0, |w| w.x + w.w);
-        let cells = segment_row_into_cells(&row.words, row.h);
-        let text = row
+        let x_end = row
             .words
             .iter()
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
+            .map(|w| w.x + w.w)
+            .fold(0.0f32, f32::max);
+        let cells = segment_row_into_cells(&row.words, row.h);
+        let text = format_line_words_with_superscripts(
+            &row.words,
+            row.h,
+            row.y,
+            page_has_sup_cites,
+        );
         let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
@@ -1215,52 +2730,32 @@ fn build_ordered_flow_lines(words: &[TextWord]) -> (Vec<FlowLine>, bool) {
     if words.is_empty() {
         return (Vec::new(), false);
     }
-
-    let is_two_col = detect_two_column_layout(words);
-    if !is_two_col {
-        let refs: Vec<&TextWord> = words.iter().collect();
-        return (words_subset_to_flow_lines(&refs, false), false);
+    let filtered = filter_rotated_vertical_runs(words);
+    if filtered.is_empty() {
+        return (Vec::new(), false);
+    }
+    let (segments, body_h) = build_line_segments(&filtered);
+    if segments.is_empty() {
+        return (Vec::new(), false);
     }
 
-    let rows = group_words_into_visual_rows(words);
+    let page_has_sup_cites = page_has_superscript_citation_evidence(&filtered, body_h);
+    let seg_refs: Vec<&LineSegment<'_>> = segments.iter().collect();
+    let leaves = xy_cut_segments(&seg_refs, body_h, 0);
+    let multi_region = leaves.len() > 1;
+
     let mut out_lines: Vec<FlowLine> = Vec::new();
-    let mut left_buf: Vec<&TextWord> = Vec::new();
-    let mut right_buf: Vec<&TextWord> = Vec::new();
-
-    let flush_columns = |left_buf: &mut Vec<&TextWord>,
-                         right_buf: &mut Vec<&TextWord>,
-                         out: &mut Vec<FlowLine>| {
-        if !left_buf.is_empty() {
-            let mut left_lines = words_subset_to_flow_lines(left_buf, !out.is_empty());
-            out.append(&mut left_lines);
-            left_buf.clear();
-        }
-        if !right_buf.is_empty() {
-            let mut right_lines = words_subset_to_flow_lines(right_buf, !out.is_empty());
-            out.append(&mut right_lines);
-            right_buf.clear();
-        }
-    };
-
-    for row in rows {
-        if row_is_full_width_across_gutter(&row) {
-            flush_columns(&mut left_buf, &mut right_buf, &mut out_lines);
-            let mut span_lines = words_subset_to_flow_lines(&row.words, !out_lines.is_empty());
-            out_lines.append(&mut span_lines);
-        } else {
-            for w in row.words {
-                let center_x = w.x + w.w * 0.5;
-                if w.x < LEFT_COL_MAX_X && center_x <= 0.50 {
-                    left_buf.push(w);
-                } else {
-                    right_buf.push(w);
-                }
-            }
-        }
+    for leaf in leaves {
+        let leaf_words: Vec<&TextWord> = leaf
+            .iter()
+            .flat_map(|s| s.words.iter().copied())
+            .collect();
+        let mut leaf_lines =
+            words_subset_to_flow_lines(&leaf_words, !out_lines.is_empty(), page_has_sup_cites);
+        out_lines.append(&mut leaf_lines);
     }
-    flush_columns(&mut left_buf, &mut right_buf, &mut out_lines);
 
-    (out_lines, true)
+    (out_lines, multi_region)
 }
 
 fn normalize_furniture_key(text: &str) -> String {
@@ -1431,6 +2926,85 @@ fn strip_leading_section_number(text: &str) -> Option<&str> {
     Some(text[i..].trim_start())
 }
 
+fn strip_leading_roman_section(text: &str) -> Option<&str> {
+    let (prefix, rest) = text.split_once(' ')?;
+    let p = prefix.strip_suffix('.')?;
+    if matches!(
+        p,
+        "I" | "II" | "III" | "IV" | "V" | "VI" | "VII" | "VIII" | "IX" | "X" | "XI" | "XII"
+    ) {
+        let trimmed = rest.trim_start();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+fn strip_leading_letter_subsection(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0].is_ascii_uppercase()
+        && bytes[1] == b'.'
+        && bytes[2] == b' '
+    {
+        let rest = text[3..].trim_start();
+        if !rest.is_empty() {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn looks_like_prose_not_heading(trimmed: &str, ratio: f32) -> bool {
+    let Some(first_ch) = trimmed.chars().next() else {
+        return true;
+    };
+    // Mid-sentence continuation fragments starting with lowercase or closing/mid-sentence
+    // punctuation are never headings (unless huge page-0 display title, e.g. ratio >= 1.65).
+    if first_ch.is_lowercase() && ratio < 1.65 {
+        return true;
+    }
+    if matches!(
+        first_ch,
+        ',' | ';' | ':' | ')' | ']' | '.' | '?' | '!' | '–' | '—'
+    ) {
+        return true;
+    }
+    let word_count = trimmed.split_whitespace().count();
+    if ratio < 1.45 {
+        // Headings don't end with commas, semicolons, or trailing hyphens, and don't carry inline
+        // numeric citations like `[10–12]`.
+        if trimmed.ends_with([',', ';']) {
+            return true;
+        }
+        if !extract_inline_citations(trimmed).is_empty() {
+            return true;
+        }
+        // Sentence-internal `? ` / `! ` / `. ` followed by lowercase prose marks body text
+        // (e.g., `"politics? [10–12] natural environments..."`).
+        for sep in ["? ", "! ", ". "] {
+            if let Some((_, after)) = trimmed.split_once(sep) {
+                if after
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_lowercase)
+                {
+                    return true;
+                }
+            }
+        }
+        if word_count > 16 {
+            return true;
+        }
+        if trimmed.ends_with('.') && word_count >= 7 {
+            return true;
+        }
+    }
+    false
+}
+
 fn detect_heading_level(
     text: &str,
     h: f32,
@@ -1458,11 +3032,17 @@ fn detect_heading_level(
 
     let ratio = if body_h > 0.0 { h / body_h } else { 1.0 };
 
+    if looks_like_prose_not_heading(trimmed, ratio) {
+        return None;
+    }
+
     // Explicit canonical section headings even when font size matches body text (e.g., bold same-size).
     let lower_core = strip_leading_section_number(trimmed)
+        .or_else(|| strip_leading_roman_section(trimmed))
         .unwrap_or(trimmed)
         .trim()
         .trim_end_matches(':')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     let is_canonical_section = matches!(
         lower_core.as_str(),
@@ -1504,6 +3084,32 @@ fn detect_heading_level(
         } else {
             None
         }
+    } else if let Some(rest) = strip_leading_roman_section(trimmed) {
+        let looks_like_title = !rest.is_empty()
+            && rest.chars().count() <= 96
+            && !rest.ends_with('.')
+            && rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_uppercase() || is_rtl(rest));
+        looks_like_title.then_some(1)
+    } else if let Some(rest) = strip_leading_letter_subsection(trimmed) {
+        let word_count = rest.split_whitespace().count();
+        // Avoid misclassifying author lists like `"A. Smith and B. Jones"` as subsection headings.
+        let looks_like_author_initials = rest.split_whitespace().any(|tok| {
+            let b = tok.as_bytes();
+            b.len() == 2 && b[0].is_ascii_uppercase() && b[1] == b'.'
+        });
+        let looks_like_title = !rest.is_empty()
+            && rest.chars().count() <= 96
+            && word_count <= 14
+            && !rest.ends_with('.')
+            && !looks_like_author_initials
+            && rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_uppercase() || is_rtl(rest));
+        looks_like_title.then_some(2)
     } else {
         None
     };
@@ -1525,7 +3131,10 @@ fn detect_heading_level(
         return Some(numbered_depth.unwrap_or(1));
     }
     if let Some(depth) = numbered_depth {
-        if ratio >= 1.05 {
+        if ratio >= 1.04
+            || strip_leading_roman_section(trimmed).is_some()
+            || strip_leading_letter_subsection(trimmed).is_some()
+        {
             return Some(depth);
         }
     }
@@ -2090,15 +3699,32 @@ fn build_blocks_for_page_internal(
         return;
     }
 
-    let mut heights: Vec<f32> = flow_lines
+    // Character-weighted median over prose lines prevents small-font sidebars, footnotes, or
+    // short labels from pulling `body_h` down and causing normal body lines to look like headings.
+    let mut weighted_prose: Vec<(f32, usize)> = flow_lines
         .iter()
-        .filter(|l| !is_running_furniture(l, repeated_top, repeated_bottom))
-        .map(|l| l.h)
+        .filter(|l| {
+            !is_running_furniture(l, repeated_top, repeated_bottom)
+                && l.text.split_whitespace().count() >= 4
+        })
+        .map(|l| (l.h, l.text.chars().count().max(1)))
         .collect();
-    if heights.is_empty() {
-        heights = flow_lines.iter().map(|l| l.h).collect();
+    if weighted_prose.is_empty() {
+        weighted_prose = flow_lines
+            .iter()
+            .filter(|l| !is_running_furniture(l, repeated_top, repeated_bottom))
+            .map(|l| (l.h, l.text.chars().count().max(1)))
+            .collect();
     }
-    let body_h = median_f32(&mut heights).unwrap_or(0.015).max(0.008);
+    if weighted_prose.is_empty() {
+        weighted_prose = flow_lines
+            .iter()
+            .map(|l| (l.h, l.text.chars().count().max(1)))
+            .collect();
+    }
+    let body_h = weighted_median_f32(&mut weighted_prose)
+        .unwrap_or(0.015)
+        .max(0.008);
 
     let mut cur_text = String::new();
     let mut cur_heading_level: Option<u8> = None;
@@ -2268,6 +3894,16 @@ fn paragraph_continues_across_page(prev_text: &str, next_text: &str) -> bool {
     let p = prev_text.trim_end();
     let n = next_text.trim_start();
     if p.is_empty() || n.is_empty() {
+        return false;
+    }
+    let lower_p = p.to_ascii_lowercase();
+    if lower_p.starts_with("*for correspondence")
+        || lower_p.starts_with("for correspondence")
+        || lower_p.starts_with("competing interests")
+        || lower_p.starts_with("funding:")
+        || lower_p.starts_with("copyright")
+        || lower_p.starts_with("doi:")
+    {
         return false;
     }
     let Some(last_ch) = p.chars().last() else {
@@ -2474,13 +4110,34 @@ pub(crate) fn build_reading_link_candidates(
             let (link_text, prefix_words, suffix_words) = if !matched_positions.is_empty() {
                 let first_pos = matched_positions[0];
                 let last_pos = *matched_positions.last().unwrap_or(&first_pos);
-                let joined = matched_positions
-                    .iter()
-                    .map(|&p| words[ordered[p]].text.trim())
-                    .filter(|t| !t.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let mut extra_prefix: Option<String> = None;
+                let joined = if matched_positions.len() == 1 {
+                    let mw = &words[ordered[first_pos]];
+                    let raw = mw.text.trim();
+                    let link_over_trailing_edge = hit.rect.x >= mw.x + mw.w * 0.35;
+                    if link_over_trailing_edge
+                        && let Some((stem, cite)) = split_glued_superscript_word(raw, true, true)
+                    {
+                        let tok = normalize_context_token(stem);
+                        if !tok.is_empty() {
+                            extra_prefix = Some(tok);
+                        }
+                        format!("[{cite}]")
+                    } else {
+                        raw.to_owned()
+                    }
+                } else {
+                    matched_positions
+                        .iter()
+                        .map(|&p| words[ordered[p]].text.trim())
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
                 let mut prefix: Vec<String> = Vec::new();
+                if let Some(ep) = extra_prefix {
+                    prefix.push(ep);
+                }
                 let mut p = first_pos;
                 while p > 0 && prefix.len() < 3 {
                     p -= 1;
@@ -9372,5 +11029,453 @@ mod tests {
         );
         assert_eq!(find_reading_view_sentence_match(&cache, 0, "   "), None);
         assert_eq!(find_reading_view_sentence_match(&cache, 0, "—...!?"), None);
+    }
+
+    #[test]
+    fn two_column_tight_gutter_keeps_columns_separate_with_roman_and_letter_headings() {
+        // Simulates an APL Machine Learning two-column page where justified left-column text
+        // reaches x = 0.488 and right-column text starts at x = 0.512 (gap = 0.024).
+        let mk_row = |tokens: &[&str], x0: f32, x1: f32, y: f32, h: f32, line: u32| -> Vec<TextWord> {
+            let n = tokens.len().max(1);
+            let gap = 0.008f32;
+            let total_gaps = gap * (n.saturating_sub(1)) as f32;
+            let each_w = ((x1 - x0 - total_gaps) / n as f32).max(0.015);
+            tokens
+                .iter()
+                .enumerate()
+                .map(|(i, t)| mk_word(t, x0 + i as f32 * (each_w + gap), y, each_w, h, line))
+                .collect()
+        };
+
+        let mut words = Vec::new();
+        // Same-Y headings in left and right columns
+        words.extend(mk_row(&["I.", "INTRODUCTION"], 0.06, 0.28, 0.14, 0.014, 1));
+        words.extend(mk_row(
+            &["B.", "AI,", "psychology,", "and", "quantum", "mechanics"],
+            0.512,
+            0.92,
+            0.14,
+            0.014,
+            1,
+        ));
+        // Left & right column body rows at identical Y across the tight 0.488..0.512 gutter
+        words.extend(mk_row(
+            &["Can", "a", "robot", "differentiate", "lie", "from", "truth", "in", "media,", "social", "networks,", "and"],
+            0.06,
+            0.488,
+            0.175,
+            0.012,
+            2,
+        ));
+        words.extend(mk_row(
+            &["In", "recent", "years,41–44", "the", "impact", "of", "artificial", "intelligence", "on", "cognition"],
+            0.512,
+            0.94,
+            0.175,
+            0.012,
+            2,
+        ));
+        words.extend(mk_row(
+            &["public", "discourse", "across", "digital", "platforms", "worldwide?"],
+            0.06,
+            0.46,
+            0.195,
+            0.012,
+            3,
+        ));
+        words.extend(mk_row(
+            &["has", "prompted", "deep", "comparisons", "with", "human", "perception."],
+            0.512,
+            0.91,
+            0.195,
+            0.012,
+            3,
+        ));
+
+        assert!(
+            detect_two_column_layout(&words),
+            "tight-gutter 2-column page must be detected as 2-column"
+        );
+
+        let doc = mk_doc(vec![words]);
+        let blocks = build_structured_blocks(&doc);
+
+        let intro_pos = blocks
+            .iter()
+            .position(|b| matches!(b, ReflowBlock::Heading { text, .. } if text == "I. INTRODUCTION"))
+            .expect("expected standalone I. INTRODUCTION heading");
+        let sub_pos = blocks
+            .iter()
+            .position(|b| {
+                matches!(b, ReflowBlock::Heading { text, .. } if text == "B. AI, psychology, and quantum mechanics")
+            })
+            .expect("expected standalone B. AI, psychology, and quantum mechanics heading");
+        assert!(
+            intro_pos < sub_pos,
+            "left column heading must precede right column heading: {blocks:?}"
+        );
+
+        let left_para_pos = blocks
+            .iter()
+            .position(|b| {
+                matches!(b, ReflowBlock::Paragraph { text, .. }
+                    if text.contains("social networks, and public discourse")
+                        && !text.contains("recent years"))
+            })
+            .expect("expected uninterrupted left-column paragraph");
+        let right_para_pos = blocks
+            .iter()
+            .position(|b| {
+                matches!(b, ReflowBlock::Paragraph { text, inline_citations, .. }
+                    if text.contains("In recent years, [41–44] the impact")
+                        && !text.contains("social networks")
+                        && inline_citations == &[41, 42, 43, 44])
+            })
+            .expect("expected uninterrupted right-column paragraph with separated citation");
+
+        assert!(
+            intro_pos < left_para_pos && left_para_pos < sub_pos && sub_pos < right_para_pos,
+            "left column must finish completely before right column starts: {blocks:?}"
+        );
+    }
+
+    #[test]
+    fn asymmetric_elife_left_sidebar_is_not_woven_into_abstract_or_introduction() {
+        let mk_row = |tokens: &[&str], x0: f32, x1: f32, y: f32, h: f32, line: u32| -> Vec<TextWord> {
+            let n = tokens.len().max(1);
+            let gap = 0.007f32;
+            let total_gaps = gap * (n.saturating_sub(1)) as f32;
+            let each_w = ((x1 - x0 - total_gaps) / n as f32).max(0.015);
+            tokens
+                .iter()
+                .enumerate()
+                .map(|(i, t)| mk_word(t, x0 + i as f32 * (each_w + gap), y, each_w, h, line))
+                .collect()
+        };
+
+        let mut words = Vec::new();
+        // Full-width top title spanning across sidebar and main column
+        words.extend(mk_row(
+            &["Neural", "Population", "Dynamics", "in", "Motor", "Cortex"],
+            0.06,
+            0.86,
+            0.10,
+            0.026,
+            0,
+        ));
+        // Left metadata sidebar (x = 0.06..0.23, h = 0.010) alongside wide main column (x = 0.28..0.92, h = 0.014)
+        words.extend(mk_row(&["*For", "correspondence:"], 0.06, 0.22, 0.20, 0.010, 1));
+        words.extend(mk_row(&["Abstract"], 0.28, 0.40, 0.20, 0.016, 1));
+
+        words.extend(mk_row(&["Competing", "interests:"], 0.06, 0.22, 0.23, 0.010, 2));
+        words.extend(mk_row(
+            &["Understanding", "neural", "activity", "across", "cortical", "ensembles"],
+            0.28,
+            0.90,
+            0.23,
+            0.014,
+            2,
+        ));
+
+        words.extend(mk_row(&["declare", "that", "no", "competing"], 0.06, 0.23, 0.255, 0.010, 3));
+        words.extend(mk_row(
+            &["reveals", "structured", "low-dimensional", "motor", "trajectories."],
+            0.28,
+            0.88,
+            0.255,
+            0.014,
+            3,
+        ));
+
+        words.extend(mk_row(&["interests", "exist."], 0.06, 0.19, 0.28, 0.010, 4));
+        words.extend(mk_row(&["Introduction"], 0.28, 0.44, 0.31, 0.016, 5));
+
+        words.extend(mk_row(&["Copyright", "2024", "Authors."], 0.06, 0.22, 0.34, 0.010, 6));
+        words.extend(mk_row(
+            &["Latent", "factor", "models", "capture", "neural", "population", "states", "(Cunningham"],
+            0.28,
+            0.92,
+            0.34,
+            0.014,
+            6,
+        ));
+
+        words.extend(mk_row(
+            &["under", "the", "Creative", "Commons", "License,"],
+            0.06,
+            0.235,
+            0.365,
+            0.010,
+            7,
+        ));
+        words.extend(mk_row(
+            &["and", "Yu,", "2014)", "across", "reaching", "tasks."],
+            0.28,
+            0.78,
+            0.365,
+            0.014,
+            7,
+        ));
+
+        assert!(
+            !detect_two_column_layout(&words),
+            "asymmetric sidebar + 1-col body is not a balanced 2-column layout"
+        );
+
+        let doc = mk_doc(vec![words]);
+        let blocks = build_structured_blocks(&doc);
+
+        let abs_pos = blocks
+            .iter()
+            .position(|b| matches!(b, ReflowBlock::Heading { text, .. } if text == "Abstract"))
+            .expect("expected Abstract heading");
+        let abs_body_pos = blocks
+            .iter()
+            .position(|b| {
+                matches!(b, ReflowBlock::Paragraph { text, .. }
+                    if text.contains("Understanding neural activity across cortical ensembles reveals structured low-dimensional motor trajectories.")
+                        && !text.contains("competing"))
+            })
+            .expect("expected clean uninterrupted Abstract paragraph");
+        let intro_body_pos = blocks
+            .iter()
+            .position(|b| {
+                matches!(b, ReflowBlock::Paragraph { text, .. }
+                    if text.contains("(Cunningham and Yu, 2014)")
+                        && !text.contains("Creative Commons"))
+            })
+            .expect("expected clean uninterrupted Introduction paragraph");
+        let sidebar_pos = blocks
+            .iter()
+            .position(|b| {
+                matches!(b, ReflowBlock::Paragraph { text, .. }
+                    if text.contains("Competing interests:") || text.contains("Creative Commons"))
+            })
+            .expect("expected separate metadata sidebar block");
+
+        assert!(
+            abs_pos < abs_body_pos && abs_body_pos < intro_body_pos && intro_body_pos < sidebar_pos,
+            "main body must appear cleanly before deferred metadata sidebar: {blocks:?}"
+        );
+    }
+
+    #[test]
+    fn body_sentences_with_superscripts_or_lowercase_starts_are_not_headings() {
+        let p0 = vec![
+            // Real section heading
+            mk_word("1.", 0.10, 0.10, 0.03, 0.018, 0),
+            mk_word("Introduction", 0.14, 0.10, 0.14, 0.018, 0),
+            // Body line where one glued-superscript word has inflated height (0.019 vs body 0.013)
+            mk_word("politics?10–12", 0.10, 0.16, 0.14, 0.019, 1),
+            mk_word("natural", 0.25, 0.16, 0.08, 0.013, 1),
+            mk_word("environments", 0.34, 0.16, 0.13, 0.013, 1),
+            mk_word("on", 0.48, 0.16, 0.03, 0.013, 1),
+            mk_word("the", 0.52, 0.16, 0.04, 0.013, 1),
+            mk_word("ability", 0.57, 0.16, 0.07, 0.013, 1),
+            mk_word("of", 0.65, 0.16, 0.03, 0.013, 1),
+            mk_word("AI", 0.69, 0.16, 0.03, 0.013, 1),
+            mk_word("to", 0.73, 0.16, 0.03, 0.013, 1),
+            mk_word("see", 0.77, 0.16, 0.04, 0.013, 1),
+            // Second body line (normal height)
+            mk_word("like", 0.10, 0.185, 0.05, 0.013, 2),
+            mk_word("a", 0.16, 0.185, 0.02, 0.013, 2),
+            mk_word("human", 0.19, 0.185, 0.07, 0.013, 2),
+            mk_word("has", 0.27, 0.185, 0.04, 0.013, 2),
+            mk_word("grown", 0.32, 0.185, 0.06, 0.013, 2),
+            mk_word("rapidly.", 0.39, 0.185, 0.08, 0.013, 2),
+            // Footnote lines in smaller font must not drag body_h down
+            mk_word("a", 0.10, 0.80, 0.01, 0.009, 3),
+            mk_word("Footnote", 0.12, 0.80, 0.08, 0.009, 3),
+            mk_word("one.", 0.21, 0.80, 0.04, 0.009, 3),
+            mk_word("b", 0.10, 0.82, 0.01, 0.009, 4),
+            mk_word("Footnote", 0.12, 0.82, 0.08, 0.009, 4),
+            mk_word("two.", 0.21, 0.82, 0.04, 0.009, 4),
+        ];
+
+        let doc = mk_doc(vec![p0]);
+        let blocks = build_structured_blocks(&doc);
+
+        let headings: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                ReflowBlock::Heading { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            headings,
+            vec!["1. Introduction"],
+            "only real section headings should be classified as Heading, got: {blocks:?}"
+        );
+
+        let has_body_para = blocks.iter().any(|b| {
+            matches!(b, ReflowBlock::Paragraph { text, inline_citations, .. }
+                if text.contains("politics? [10–12] natural environments")
+                    && inline_citations == &[10, 11, 12])
+        });
+        assert!(has_body_para, "expected body paragraph with separated citation: {blocks:?}");
+    }
+
+    #[test]
+    fn superscript_citation_numbers_separate_cleanly_without_gluing_to_words() {
+        use crate::pdf_engine::NormalizedRect;
+
+        let p0 = vec![
+            // Line 1: separate elevated small superscript word "15" after "models", plus glued "vision,16"
+            mk_word("Modern", 0.10, 0.20, 0.08, 0.014, 0),
+            mk_word("models", 0.19, 0.20, 0.07, 0.014, 0),
+            mk_word("15", 0.262, 0.196, 0.018, 0.009, 0),
+            mk_word("study", 0.29, 0.20, 0.06, 0.014, 0),
+            mk_word("vision,16", 0.36, 0.20, 0.09, 0.014, 0),
+            mk_word("and", 0.46, 0.20, 0.04, 0.014, 0),
+            mk_word("illusions22", 0.51, 0.197, 0.11, 0.017, 0),
+            // Line 2: coalesced elevated range ("41", "–", "44") + non-citations that must stay intact
+            mk_word("over", 0.10, 0.225, 0.05, 0.014, 1),
+            mk_word("years,", 0.16, 0.225, 0.06, 0.014, 1),
+            mk_word("41", 0.222, 0.221, 0.016, 0.009, 1),
+            mk_word("–", 0.239, 0.221, 0.008, 0.009, 1),
+            mk_word("44", 0.248, 0.221, 0.016, 0.009, 1),
+            mk_word("using", 0.275, 0.225, 0.06, 0.014, 1),
+            mk_word("ResNet50", 0.345, 0.225, 0.09, 0.014, 1),
+            mk_word("and", 0.445, 0.225, 0.04, 0.014, 1),
+            mk_word("3.14", 0.495, 0.225, 0.04, 0.014, 1),
+            mk_word("in", 0.545, 0.225, 0.02, 0.014, 1),
+            mk_word("COVID-19", 0.575, 0.225, 0.09, 0.014, 1),
+            mk_word("trials.", 0.675, 0.225, 0.06, 0.014, 1),
+        ];
+
+        let doc = mk_doc(vec![p0]);
+        let blocks = build_structured_blocks(&doc);
+        assert_eq!(blocks.len(), 1, "expected 1 paragraph, got: {blocks:?}");
+        let ReflowBlock::Paragraph {
+            text,
+            inline_citations,
+            ..
+        } = &blocks[0]
+        else {
+            panic!("expected Paragraph, got: {blocks:?}");
+        };
+
+        assert!(text.contains("models [15]"), "got: {text}");
+        assert!(text.contains("vision, [16]"), "got: {text}");
+        assert!(text.contains("illusions [22]"), "got: {text}");
+        assert!(text.contains("years, [41–44]"), "got: {text}");
+        assert!(text.contains("ResNet50"), "must not split model name: {text}");
+        assert!(text.contains("3.14"), "must not split decimal: {text}");
+        assert!(text.contains("COVID-19"), "must not split hyphenated name: {text}");
+        assert_eq!(inline_citations, &[15, 16, 22, 41, 42, 43, 44]);
+
+        // Native PDF link overlapping the trailing superscript of glued "illusions22" must link
+        // only "[22]", never "illusions22".
+        let links = vec![vec![PdfLinkHit {
+            page_index: 0,
+            rect: NormalizedRect {
+                x: 0.59,
+                y: 0.196,
+                w: 0.03,
+                h: 0.012,
+            },
+            target_url: "page:2".to_owned(),
+            target_page: Some(1),
+            target_y: Some(0.10),
+        }]];
+        let candidates = build_reading_link_candidates(&doc, &links);
+        assert_eq!(candidates[0][0].link_text, "[22]");
+        let layout = build_inline_text_spans(
+            text,
+            0,
+            "",
+            &[],
+            &HashMap::new(),
+            &[],
+            &candidates,
+            rgb(0x2563EB).into(),
+            rgb(0x0D9488).into(),
+            rgb(0xF59E0B).into(),
+            PageAppearance::Normal,
+        );
+        for (range, _) in &layout.click_targets {
+            let span = &text[range.clone()];
+            assert!(
+                !span.contains("illusions") && !span.contains("models"),
+                "word stem must never be included in citation link span: {span:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rotated_vertical_margin_stamp_is_excluded_from_body_and_licence_line() {
+        let mut words = vec![
+            // Two-column body lines
+            mk_word("Left", 0.08, 0.20, 0.06, 0.014, 1),
+            mk_word("column", 0.15, 0.20, 0.08, 0.014, 1),
+            mk_word("prose", 0.24, 0.20, 0.07, 0.014, 1),
+            mk_word("continues", 0.32, 0.20, 0.11, 0.014, 1),
+            mk_word("Right", 0.54, 0.20, 0.06, 0.014, 1),
+            mk_word("column", 0.61, 0.20, 0.08, 0.014, 1),
+            mk_word("prose", 0.70, 0.20, 0.07, 0.014, 1),
+            mk_word("continues", 0.78, 0.20, 0.11, 0.014, 1),
+            mk_word("Left", 0.08, 0.225, 0.06, 0.014, 2),
+            mk_word("second", 0.15, 0.225, 0.08, 0.014, 2),
+            mk_word("sentence", 0.24, 0.225, 0.10, 0.014, 2),
+            mk_word("ends.", 0.35, 0.225, 0.06, 0.014, 2),
+            mk_word("Right", 0.54, 0.225, 0.06, 0.014, 2),
+            mk_word("second", 0.61, 0.225, 0.08, 0.014, 2),
+            mk_word("sentence", 0.70, 0.225, 0.10, 0.014, 2),
+            mk_word("ends.", 0.81, 0.225, 0.06, 0.014, 2),
+            // Licence line near bottom
+            mk_word("Licensed", 0.08, 0.88, 0.09, 0.012, 3),
+            mk_word("under", 0.18, 0.88, 0.06, 0.012, 3),
+            mk_word("Creative", 0.25, 0.88, 0.09, 0.012, 3),
+            mk_word("Commons", 0.35, 0.88, 0.10, 0.012, 3),
+            mk_word("Attribution", 0.46, 0.88, 0.11, 0.012, 3),
+            mk_word("4.0.", 0.58, 0.88, 0.04, 0.012, 3),
+        ];
+
+        // Vertical download stamp stacked letter-by-letter along the right margin (x = 0.96).
+        let stamp_chars = [
+            "5", "M", "a", "r", "2", "0", "2", "5", "1", "5", ":", "0", "3", ":", "5", "8",
+        ];
+        for (idx, ch) in stamp_chars.iter().enumerate() {
+            let y = 0.20 + idx as f32 * 0.011;
+            words.push(mk_word(ch, 0.96, y, 0.012, 0.008, 100 + idx as u32));
+        }
+
+        // The vertical margin stamp must NOT break 2-column detection.
+        assert!(
+            detect_two_column_layout(&words),
+            "2-column page with right-margin vertical stamp must still detect as 2-column"
+        );
+
+        let doc = mk_doc(vec![words]);
+        let blocks = build_structured_blocks(&doc);
+        let all_text: String = blocks
+            .iter()
+            .map(|b| match b {
+                ReflowBlock::Heading { text, .. }
+                | ReflowBlock::Paragraph { text, .. }
+                | ReflowBlock::ReferenceListItem { text, .. } => text.as_str(),
+                ReflowBlock::FigureCallout { caption, .. } => caption.as_str(),
+                ReflowBlock::Table { .. } => "",
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            all_text.contains("Licensed under Creative Commons Attribution 4.0."),
+            "licence line must stay intact: {all_text}"
+        );
+        assert!(
+            !all_text.contains("5 M a r") && !all_text.contains("1 5 : 0 3 : 5 8"),
+            "vertical margin stamp must be excluded from reflowed text: {all_text}"
+        );
+        assert!(
+            all_text.contains("Left column prose continues Left second sentence ends."),
+            "left column must stay cleanly grouped: {all_text}"
+        );
+        assert!(
+            all_text.contains("Right column prose continues Right second sentence ends."),
+            "right column must stay cleanly grouped: {all_text}"
+        );
     }
 }

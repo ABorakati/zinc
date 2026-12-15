@@ -19,8 +19,9 @@ pub use bidi::{
     field_direction, is_rtl, is_rtl_language, language_to_iso6391, safe_truncate_chars,
 };
 pub use glass::{
-    GLOW_FADE_IN_SECS, GLOW_FADE_OUT_SECS, GlassTokens, GlowState, PRESS_OFFSET, glass_panel,
-    glow_layer, glow_layer_rounded, sidebar_glow_layer, pressable,
+    GLOW_FADE_IN_SECS, GLOW_FADE_OUT_SECS, GlassTokens, GlowState, PRESS_OFFSET,
+    SCROLL_ACTIVITY_SUPPRESS_MS, glass_panel, glow_layer, glow_layer_rounded, is_scroll_active,
+    notify_scroll_activity, pressable, sidebar_glow_layer,
 };
 pub use gpui;
 pub use overscroll::{
@@ -36,8 +37,8 @@ pub use tokens::{
     BasePalette, CardSurfaceStyle, ColorSchemeId, ContrastLevel, CornerStyle, CustomThemeOverrides,
     FontChoice, ItemHeaderStyle, JournalColorStyle, ModeColorOverrides, SectionHeaderStyle,
     ThemeAppearance, ThemeMode, ThemeTokens, TintedPillColors, TitleFontChoice, attachment_icon,
-    collection_folder_color, default_custom_journal, item_type_icon, item_type_label, mix_hsla,
-    parse_hex_color, with_alpha,
+    collection_folder_color, default_custom_journal, is_web_snapshot_content_type, item_type_icon,
+    item_type_label, mix_hsla, parse_hex_color, with_alpha,
 };
 pub use window_chrome::{
     CloseWindow, WindowDragState, client_decorations, window_control_buttons, window_drag_area,

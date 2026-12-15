@@ -28,6 +28,15 @@ pub const PLUGIN_EVENT_PUMP_BUSY_MS: u64 = 25;
 /// Longest a plugin event pump step waits for the host lock in tests and diagnostics.
 pub const PLUGIN_TIMER_DEADLINE_MS: u64 = 5_000;
 
+fn delay_ms_until(now_ms: u64, next_due_ms: Option<u64>) -> u64 {
+    match next_due_ms {
+        Some(due) => due
+            .saturating_sub(now_ms)
+            .clamp(1, PLUGIN_EVENT_PUMP_BUSY_MS),
+        None => PLUGIN_EVENT_PUMP_IDLE_MS,
+    }
+}
+
 impl AppState {
     /// Wires the plugin lifecycle to the window and the app and starts the timer pump.
     /// Called once, after the main window exists.
@@ -185,12 +194,7 @@ impl AppState {
             .lock()
             .ok()
             .and_then(|ph| ph.next_plugin_timer_due_ms());
-        match next {
-            Some(due) => due
-                .saturating_sub(now)
-                .clamp(1, PLUGIN_EVENT_PUMP_BUSY_MS),
-            None => PLUGIN_EVENT_PUMP_IDLE_MS,
-        }
+        delay_ms_until(now, next)
     }
 
     /// Handles the reports of event and lifecycle calls: a failed plugin is already disabled
@@ -229,8 +233,9 @@ impl AppState {
         cx.notify();
     }
 
-    /// Starts the pump on GPUI's background executor. It waits for the next plugin timer and
-    /// stops when the window is gone.
+    /// Starts the pump on GPUI's background executor. It runs timer ticks and queued plugin
+    /// events strictly off the UI thread (only locking `plugin_host` on the background executor)
+    /// and delivers any resulting failure reports back to the UI thread.
     fn spawn_plugin_event_pump(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_arch = "wasm32")]
         {
@@ -240,26 +245,78 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let mut next_due_ms: Option<u64> = None;
+                let mut first_pass = true;
                 loop {
-                    let Ok(delay) = this.update(cx, |st, _| {
-                        zn_ui_theme::hot_call(|| st.plugin_event_pump_delay_ms())
+                    let Ok((host, wired)) = this.update(cx, |st, _| {
+                        (Arc::clone(&st.plugin_host), st.plugin_lifecycle_wired())
                     }) else {
                         break;
                     };
+                    if !wired {
+                        break;
+                    }
+
+                    if first_pass {
+                        first_pass = false;
+                        let host_for_delay = Arc::clone(&host);
+                        next_due_ms = cx
+                            .background_executor()
+                            .spawn(async move {
+                                host_for_delay
+                                    .lock()
+                                    .ok()
+                                    .and_then(|ph| ph.next_plugin_timer_due_ms())
+                            })
+                            .await;
+                    }
+
+                    let delay = delay_ms_until(monotonic_now_ms(), next_due_ms);
                     cx.background_executor()
                         .timer(Duration::from_millis(delay))
                         .await;
-                    // The pump stops when the app quit already cleared the wiring.
-                    let Ok(keep) = this.update(cx, |st, cx| {
-                        zn_ui_theme::hot_call(|| {
-                            st.pump_plugin_events(st.plugin_clock_ms(), cx);
-                            st.plugin_lifecycle_wired()
-                        })
+
+                    // Re-read the current `plugin_host` Arc (in case deferred background services
+                    // replaced it) and stop if app quit already cleared the wiring.
+                    let Ok((host, wired)) = this.update(cx, |st, _| {
+                        (Arc::clone(&st.plugin_host), st.plugin_lifecycle_wired())
                     }) else {
                         break;
                     };
-                    if !keep {
+                    if !wired {
                         break;
+                    }
+
+                    let (reports, due_after) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let now_ms = monotonic_now_ms();
+                            let Ok(mut ph) = host.lock() else {
+                                return (Vec::new(), None);
+                            };
+                            let mut reports = ph.tick_plugin_timers(now_ms);
+                            reports.extend(ph.drain_queued_plugin_events());
+                            let next_due = ph.next_plugin_timer_due_ms();
+                            (reports, next_due)
+                        })
+                        .await;
+                    next_due_ms = due_after;
+
+                    if !reports.is_empty() {
+                        let mut reports = Some(reports);
+                        let Ok(keep) = this.update(cx, |st, cx| {
+                            zn_ui_theme::hot_call(|| {
+                                if let Some(reports) = reports.take() {
+                                    st.apply_plugin_event_reports(reports, cx);
+                                }
+                                st.plugin_lifecycle_wired()
+                            })
+                        }) else {
+                            break;
+                        };
+                        if !keep {
+                            break;
+                        }
                     }
                 }
             },

@@ -7,9 +7,11 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, WeakEntity};
@@ -32,6 +34,21 @@ use super::AppState;
 
 /// Items given a key per poll while the library is being filled in after opening.
 const BACKFILL_CHUNK: usize = 200;
+
+/// Minimum interval between idle background BBT checks when no auto-exports or auto-pin delay
+/// are configured and no items have changed, keeping steady-state scrolling at zero SQLite work.
+#[cfg(not(target_arch = "wasm32"))]
+const BBT_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ResetFlagGuard(Arc<AtomicBool>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ResetFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 enum BbtRefreshMsg {
@@ -63,11 +80,30 @@ pub struct BbtAppState {
     #[cfg(not(target_arch = "wasm32"))]
     refresh_job: Option<BbtRefreshJob>,
     #[cfg(not(target_arch = "wasm32"))]
-    scheduler: bbt_service::AutoExportScheduler,
+    scheduler: Arc<Mutex<bbt_service::AutoExportScheduler>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    tick_in_flight: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cached_has_auto_exports: Option<bool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cached_auto_pin_enabled: Option<bool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_bg_tick: Option<Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_seen_items_revision: u64,
     published_selection: Vec<String>,
     published_style: String,
     #[cfg(not(target_arch = "wasm32"))]
     reported_errors: HashMap<i64, String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BbtAppState {
+    pub(crate) fn invalidate_caches(&mut self) {
+        self.cached_has_auto_exports = None;
+        self.cached_auto_pin_enabled = None;
+        self.last_bg_tick = None;
+    }
 }
 
 fn message_of(e: &CoreError) -> String {
@@ -83,7 +119,7 @@ fn message_of(e: &CoreError) -> String {
 /// SQLite's 256 MiB per-connection mmap / 64 MiB page cache so startup backfill does not
 /// double-map `library.sqlite` and spike process `VmHWM`.
 #[cfg(not(target_arch = "wasm32"))]
-fn open_bbt_worker_db(path: &str) -> Result<RusqliteBackend, CoreError> {
+pub(super) fn open_bbt_worker_db(path: &str) -> Result<RusqliteBackend, CoreError> {
     let db = if path == ":memory:" {
         RusqliteBackend::open_in_memory()?
     } else {
@@ -116,7 +152,7 @@ impl AppState {
         self.bbt_tick_impl(now_ms, false, cx);
     }
 
-    fn bbt_tick_impl(&mut self, now_ms: u64, allow_bg_backfill: bool, cx: &mut Context<Self>) {
+    fn bbt_tick_impl(&mut self, now_ms: u64, allow_bg: bool, cx: &mut Context<Self>) {
         #[cfg(not(target_arch = "wasm32"))]
         if self.bbt.refreshing_keys {
             self.poll_bbt_refresh_keys(cx);
@@ -134,33 +170,47 @@ impl AppState {
             return;
         }
 
-        let mut keys_changed = false;
-        if let Ok(n) = bbt_service::flush_keys(&*self.db)
-            && n > 0
+        if self.bbt.published_selection != self.selected_keys
+            || self.bbt.published_style != self.cite_style
         {
-            keys_changed = true;
+            self.services
+                .set_bbt_hints(&self.selected_keys, &self.cite_style);
+            self.bbt.published_selection = self.selected_keys.clone();
+            self.bbt.published_style = self.cite_style.clone();
         }
+        if let Some(text) = self.services.take_bbt_clipboard() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
-        let use_bg_backfill = allow_bg_backfill
+        let use_bg = allow_bg
             && !self.is_demo
             && !self.db_path.trim().is_empty()
             && self.db_path != ":memory:";
         #[cfg(target_arch = "wasm32")]
-        let use_bg_backfill = {
-            let _ = allow_bg_backfill;
+        let use_bg = {
+            let _ = allow_bg;
             false
         };
 
-        if !self.bbt.backfill_done {
-            #[cfg(not(target_arch = "wasm32"))]
-            if use_bg_backfill {
+        #[cfg(not(target_arch = "wasm32"))]
+        if use_bg {
+            if !self.bbt.backfill_done {
                 if let Some(rx) = self.bbt.backfill_rx.as_ref() {
                     match rx.try_recv() {
                         Ok(made) => {
                             self.bbt.backfill_rx = None;
                             self.bbt.backfill_made += made;
                             self.bbt.backfill_done = true;
-                            keys_changed |= self.bbt.backfill_made > 0;
+                            if self.bbt.backfill_made > 0 {
+                                self.services.acknowledge_db_self_write();
+                                if self.visible_columns.iter().any(|c| c == "citationKey")
+                                    || self.show_card_citekey
+                                {
+                                    self.reload_all_async(cx);
+                                }
+                                cx.notify();
+                            }
                         }
                         Err(mpsc::TryRecvError::Disconnected) => {
                             self.bbt.backfill_rx = None;
@@ -171,10 +221,12 @@ impl AppState {
                 } else if !self.bbt.backfill_started {
                     self.bbt.backfill_started = true;
                     let db_path = self.db_path.clone();
+                    let db_guard = self.services.begin_db_self_write();
                     let (tx, rx) = mpsc::channel();
                     let spawned = std::thread::Builder::new()
                         .name("zn-bbt-backfill".into())
                         .spawn(move || {
+                            let _db_guard = db_guard;
                             let Ok(db) = open_bbt_worker_db(&db_path) else {
                                 let _ = tx.send(0);
                                 return;
@@ -193,6 +245,7 @@ impl AppState {
                                     Err(_) => break,
                                 }
                             }
+                            drop(db);
                             let _ = tx.send(total_made);
                         });
                     if spawned.is_ok() {
@@ -201,33 +254,134 @@ impl AppState {
                         self.bbt.backfill_done = true;
                     }
                 }
-            } else {
-                match bbt_service::backfill_keys_step(&*self.db, BACKFILL_CHUNK) {
-                    Ok(step) => {
-                        self.bbt.backfill_made += step.made;
-                        if step.done {
-                            self.bbt.backfill_done = true;
-                            // show the new keys in the list once, when all of them exist
-                            keys_changed |= self.bbt.backfill_made > 0;
-                        }
-                    }
-                    // do not retry a failing step on every poll
-                    Err(_) => self.bbt.backfill_done = true,
-                }
             }
-            #[cfg(target_arch = "wasm32")]
+
+            // Throttle idle checks when no auto-exports or auto-pin delay are configured and
+            // nothing in the list changed, so steady-state scrolling does zero SQLite work.
+            let cur_rev = self.list_rows_revision();
+            let rev_changed = cur_rev != self.bbt.last_seen_items_revision;
+            let idle_only = self.bbt.cached_has_auto_exports == Some(false)
+                && self.bbt.cached_auto_pin_enabled == Some(false)
+                && !rev_changed;
+            let due = match self.bbt.last_bg_tick {
+                None => true,
+                Some(last) if idle_only => last.elapsed() >= BBT_IDLE_POLL_INTERVAL,
+                Some(_) => true,
+            };
+            if due
+                && self
+                    .bbt
+                    .tick_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
             {
-                let _ = use_bg_backfill;
-                match bbt_service::backfill_keys_step(&*self.db, BACKFILL_CHUNK) {
-                    Ok(step) => {
-                        self.bbt.backfill_made += step.made;
-                        if step.done {
-                            self.bbt.backfill_done = true;
-                            keys_changed |= self.bbt.backfill_made > 0;
+                self.bbt.last_bg_tick = Some(Instant::now());
+                self.bbt.last_seen_items_revision = cur_rev;
+                let db_path = self.db_path.clone();
+                let base_dir = self.attachment_base_dir().effective;
+                let scheduler = Arc::clone(&self.bbt.scheduler);
+                let in_flight_guard = ResetFlagGuard(Arc::clone(&self.bbt.tick_in_flight));
+                let db_guard = self.services.begin_db_self_write();
+
+                let job = cx.background_executor().spawn(async move {
+                    let _in_flight_guard = in_flight_guard;
+                    let _db_guard = db_guard;
+                    let Ok(db) = open_bbt_worker_db(&db_path) else {
+                        return None;
+                    };
+                    let mut keys_changed = false;
+                    if let Ok(n) = bbt_service::flush_keys(&db)
+                        && n > 0
+                    {
+                        keys_changed = true;
+                    }
+                    let auto_pin_enabled = bbt_service::settings_of(&db).auto_pin_delay > 0.0;
+                    if auto_pin_enabled {
+                        match bbt_service::auto_pin_due(&db) {
+                            Ok(n) => keys_changed |= n > 0,
+                            Err(err) => {
+                                eprintln!(
+                                    "Warning: could not automatically pin citation keys: {err}"
+                                );
+                            }
                         }
                     }
-                    Err(_) => self.bbt.backfill_done = true,
+                    let has_auto_exports = db
+                        .query_rows("SELECT 1 FROM bbt_autoexport LIMIT 1", &[])
+                        .map(|r| !r.is_empty())
+                        .unwrap_or(false);
+                    let ran = if has_auto_exports {
+                        let base = move || base_dir.clone();
+                        scheduler
+                            .lock()
+                            .map(|mut sched| sched.tick(&db, now_ms, &base, 1))
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    drop(db);
+                    Some((
+                        db_path,
+                        keys_changed,
+                        has_auto_exports,
+                        auto_pin_enabled,
+                        ran,
+                    ))
+                });
+
+                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                    let Some((db_path, keys_changed, has_auto_exports, auto_pin_enabled, ran)) =
+                        job.await
+                    else {
+                        return;
+                    };
+                    let _ = this.update(cx, |st, cx| {
+                        if st.db_path != db_path {
+                            return;
+                        }
+                        st.bbt.cached_has_auto_exports = Some(has_auto_exports);
+                        st.bbt.cached_auto_pin_enabled = Some(auto_pin_enabled);
+                        if keys_changed {
+                            st.services.acknowledge_db_self_write();
+                            if st.visible_columns.iter().any(|c| c == "citationKey")
+                                || st.show_card_citekey
+                            {
+                                st.reload_all_async(cx);
+                            }
+                            cx.notify();
+                        }
+                        if !ran.is_empty() {
+                            st.services.acknowledge_db_self_write();
+                            st.report_auto_export_runs(&ran, cx);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            return;
+        }
+
+        // Synchronous path for `:memory:`, demo, `wasm32`, and deterministic `bbt_tick_at` tests.
+        let _ = use_bg;
+        let mut keys_changed = false;
+        if let Ok(n) = bbt_service::flush_keys(&*self.db)
+            && n > 0
+        {
+            keys_changed = true;
+        }
+        if !self.bbt.backfill_done {
+            match bbt_service::backfill_keys_step(&*self.db, BACKFILL_CHUNK) {
+                Ok(step) => {
+                    self.bbt.backfill_made += step.made;
+                    if step.done {
+                        self.bbt.backfill_done = true;
+                        // show the new keys in the list once, when all of them exist
+                        keys_changed |= self.bbt.backfill_made > 0;
+                    }
                 }
+                // do not retry a failing step on every poll
+                Err(_) => self.bbt.backfill_done = true,
             }
         }
         match bbt_service::auto_pin_due(&*self.db) {
@@ -242,18 +396,6 @@ impl AppState {
             cx.notify();
         }
 
-        if self.bbt.published_selection != self.selected_keys
-            || self.bbt.published_style != self.cite_style
-        {
-            self.services
-                .set_bbt_hints(&self.selected_keys, &self.cite_style);
-            self.bbt.published_selection = self.selected_keys.clone();
-            self.bbt.published_style = self.cite_style.clone();
-        }
-        if let Some(text) = self.services.take_bbt_clipboard() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
-
         #[cfg(not(target_arch = "wasm32"))]
         self.bbt_run_due_exports(now_ms, cx);
         #[cfg(target_arch = "wasm32")]
@@ -265,14 +407,23 @@ impl AppState {
         let base_dir = self.attachment_base_dir().effective;
         let base = move || base_dir.clone();
         // one export per poll, so a large library never holds the window for long
-        let mut scheduler = std::mem::take(&mut self.bbt.scheduler);
-        let ran = scheduler.tick(&*self.db, now_ms, &base, 1);
-        self.bbt.scheduler = scheduler;
+        let ran = self
+            .bbt
+            .scheduler
+            .lock()
+            .map(|mut sched| sched.tick(&*self.db, now_ms, &base, 1))
+            .unwrap_or_default();
         if ran.is_empty() {
             return;
         }
         self.services.acknowledge_db_self_write();
-        for e in &ran {
+        self.report_auto_export_runs(&ran, cx);
+        cx.notify();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn report_auto_export_runs(&mut self, ran: &[AutoExport], cx: &mut Context<Self>) {
+        for e in ran {
             match (&e.status, &e.error) {
                 (AutoExportStatus::Error, Some(msg)) => {
                     if self.bbt.reported_errors.get(&e.id) != Some(msg) {
@@ -290,7 +441,6 @@ impl AppState {
                 }
             }
         }
-        cx.notify();
     }
 
     // ----------------------------------------------------------------- keys
@@ -442,16 +592,20 @@ impl AppState {
 
         let db_path = self.db_path.clone();
         let worker_path = db_path.clone();
+        let db_guard = self.services.begin_db_self_write();
         let (tx, rx) = mpsc::channel::<BbtRefreshMsg>();
         if let Err(err) = std::thread::Builder::new()
             .name("zinc-bbt-refresh".to_owned())
             .spawn(move || {
+                let _db_guard = db_guard;
                 let outcome = (|| -> Result<usize, String> {
                     let db = open_bbt_worker_db(&worker_path).map_err(|e| message_of(&e))?;
-                    bbt_service::refresh_citation_keys_with_progress(&db, None, |done, total| {
+                    let res = bbt_service::refresh_citation_keys_with_progress(&db, None, |done, total| {
                         let _ = tx.send(BbtRefreshMsg::Progress(done, total));
                     })
-                    .map_err(|e| message_of(&e))
+                    .map_err(|e| message_of(&e));
+                    drop(db);
+                    res
                 })();
                 let _ = tx.send(BbtRefreshMsg::Done(outcome));
             })
@@ -672,6 +826,8 @@ impl AppState {
     ) -> Result<BbtSettings, String> {
         match bbt_service::set_bbt_settings(&*self.db, &patch) {
             Ok(s) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.bbt.invalidate_caches();
                 self.services.acknowledge_db_self_write();
                 cx.notify();
                 Ok(s)
@@ -747,7 +903,13 @@ impl AppState {
         match bbt_service::add_auto_export(&*self.db, new, base.as_deref()) {
             Ok(created) => {
                 #[cfg(not(target_arch = "wasm32"))]
-                self.bbt.scheduler.note_ran(&*self.db, created.id);
+                {
+                    if let Ok(mut sched) = self.bbt.scheduler.lock() {
+                        sched.note_ran(&*self.db, created.id);
+                    }
+                    self.bbt.invalidate_caches();
+                    self.live_bib.invalidate_bidirectional_cache();
+                }
                 self.services.acknowledge_db_self_write();
                 if created.status == AutoExportStatus::Error {
                     self.toast(
@@ -778,6 +940,11 @@ impl AppState {
     pub fn bbt_remove_auto_export(&mut self, id: i64, cx: &mut Context<Self>) {
         match bbt_service::remove_auto_export(&*self.db, id) {
             Ok(_) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.bbt.invalidate_caches();
+                    self.live_bib.invalidate_bidirectional_cache();
+                }
                 self.services.acknowledge_db_self_write();
                 cx.notify();
             }
@@ -794,7 +961,9 @@ impl AppState {
         match bbt_service::run_auto_export(&*self.db, id, base.as_deref()) {
             Ok(out) => {
                 #[cfg(not(target_arch = "wasm32"))]
-                self.bbt.scheduler.note_ran(&*self.db, id);
+                if let Ok(mut sched) = self.bbt.scheduler.lock() {
+                    sched.note_ran(&*self.db, id);
+                }
                 self.services.acknowledge_db_self_write();
                 if out.status == AutoExportStatus::Error {
                     self.toast("Export failed", out.error.clone(), ToastKind::Error, cx);

@@ -3,7 +3,7 @@ use zn_ui_state::{
     PopupMenuItem, QuickSearchMode, SortLevel,
 };
 
-use crate::groups::{field_str, is_regular, is_starred, open_label};
+use crate::groups::{field_str, is_regular, is_starred, open_icon, open_label};
 
 pub const SORT_OPTION_KEYS: &[&str] = &[
     "title",
@@ -516,7 +516,7 @@ fn item_menu_entry_items(
             if let Some(ref pa) = item.primary_attachment {
                 out.push(action_item(
                     open_label(&pa.content_type),
-                    Some("file-text"),
+                    Some(open_icon(&pa.content_type)),
                     None,
                     false,
                     false,

@@ -478,7 +478,7 @@ impl WebTabView {
                     .as_deref()
                     .and_then(extract_display_host)
                     .unwrap_or_else(|| "Saved snapshot".to_owned());
-                (heading, subtitle, "file-text")
+                (heading, subtitle, "globe")
             }
             WebTabKind::Epub { title, .. } => {
                 let heading = if !title.trim().is_empty() {

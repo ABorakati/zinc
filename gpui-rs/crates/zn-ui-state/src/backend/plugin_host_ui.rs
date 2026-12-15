@@ -52,13 +52,13 @@ impl AppState {
     }
 
     /// Applies queued toast actions while leaving every other UI action for its owning surface.
+    /// Uses `try_lock()` so a background plugin invocation holding `plugin_host` never blocks
+    /// UI rendering or scroll; any queued toasts will be picked up on the next tick.
     pub fn apply_plugin_toast_actions(&mut self, cx: &mut Context<Self>) {
-        let actions = self
-            .plugin_host
-            .lock()
-            .ok()
-            .map(|host| host.plugin_ui_host().drain_toast_actions())
-            .unwrap_or_default();
+        let actions = match self.plugin_host.try_lock() {
+            Ok(host) => host.plugin_ui_host().drain_toast_actions(),
+            Err(_) => return,
+        };
         for action in actions {
             match action {
                 UiAction::ShowToast {

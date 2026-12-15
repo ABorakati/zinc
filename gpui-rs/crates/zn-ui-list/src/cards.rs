@@ -19,10 +19,11 @@ use zn_ui_theme::{
 };
 
 use crate::card_thumbs::{render_card_tile, resolve_card_tile, CardTile};
-use crate::drag::{build_drag_payload, DragGhostView};
+use crate::drag::{build_row_drag_payload, DragGhostView, MultiDragArm};
 use crate::groups::{
     authors_text, child_label, child_look, compute_groups, extra_attachments, field_str,
-    is_regular, is_starred, needs_full_text, open_label, webpage_of, DisplayGroup, STAR_TAG,
+    is_regular, is_starred, needs_full_text, open_icon, open_label, webpage_of, DisplayGroup,
+    STAR_TAG,
 };
 use crate::menus::item_context_menu;
 use crate::ItemsPaneView;
@@ -300,17 +301,254 @@ fn venue_of(item: &ItemSummary) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// The item's DOI without its `https://doi.org/` or `doi:` prefix.
-fn clean_doi(item: &ItemSummary) -> Option<String> {
-    let doi = field_str(item, "DOI")?;
-    let clean = doi
+fn field_str_ref<'a>(item: &'a ItemSummary, field: &str) -> Option<&'a str> {
+    let map = item.fields.as_ref()?;
+    match map.get(field)? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        _ => None,
+    }
+}
+
+fn clean_doi_str(raw: &str) -> Option<&str> {
+    let clean = raw
         .trim()
         .trim_start_matches("https://doi.org/")
         .trim_start_matches("http://doi.org/")
         .trim_start_matches("doi:")
         .trim_start_matches("DOI:")
         .trim();
-    (!clean.is_empty()).then(|| clean.to_owned())
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// The item's DOI without its `https://doi.org/` or `doi:` prefix.
+fn clean_doi(item: &ItemSummary) -> Option<String> {
+    if let Some(doi) = field_str_ref(item, "DOI") {
+        return clean_doi_str(doi).map(str::to_owned);
+    }
+    let doi = field_str(item, "DOI")?;
+    clean_doi_str(&doi).map(str::to_owned)
+}
+
+fn has_clean_doi(item: &ItemSummary) -> bool {
+    let Some(val) = item.fields.as_ref().and_then(|m| m.get("DOI")) else {
+        return false;
+    };
+    match val {
+        Value::String(s) => clean_doi_str(s).is_some(),
+        Value::Number(_) => true,
+        _ => false,
+    }
+}
+
+fn citekey_from_extra(extra: &str) -> Option<&str> {
+    for line in extra.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Citation Key:")
+            .or_else(|| trimmed.strip_prefix("citation key:"))
+        {
+            let val = rest.trim();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn has_item_citekey(item: &ItemSummary) -> bool {
+    let Some(map) = item.fields.as_ref() else {
+        return false;
+    };
+    match map.get("citationKey") {
+        Some(Value::String(s)) if !s.trim().is_empty() => return true,
+        Some(Value::Number(_)) => return true,
+        _ => {}
+    }
+    if let Some(Value::String(extra)) = map.get("extra") {
+        return citekey_from_extra(extra).is_some();
+    }
+    false
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    h.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+#[inline]
+fn ends_with_pdf_ci(name: &str) -> bool {
+    let b = name.trim().as_bytes();
+    b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".pdf")
+}
+
+#[inline]
+fn starts_with_http_scheme(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
+        || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
+}
+
+fn clean_doi_for_url(raw: &str) -> Option<&str> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("https://doi.org/")
+        .trim_start_matches("http://doi.org/")
+        .trim_start_matches("https://dx.doi.org/")
+        .trim_start_matches("http://dx.doi.org/")
+        .trim_start_matches("doi:")
+        .trim_start_matches("DOI:")
+        .trim();
+    if cleaned.starts_with("10.") && !cleaned.contains(char::is_whitespace) {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation equivalent of `webpage_of(item).is_some()`.
+fn has_webpage(item: &ItemSummary) -> bool {
+    if !is_regular(item) {
+        return false;
+    }
+    if let Some(u) = field_str_ref(item, "url")
+        && starts_with_http_scheme(u)
+    {
+        return true;
+    }
+    if let Some(d) = field_str_ref(item, "DOI")
+        && clean_doi_for_url(d).is_some()
+    {
+        return true;
+    }
+    false
+}
+
+/// Zero-allocation equivalent of `card_thumbs::extract_host(raw).is_some()`.
+fn has_valid_host(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let after_scheme = if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return false;
+        }
+        &trimmed[idx + 3..]
+    } else if let Some(rest) = trimmed.strip_prefix("//") {
+        rest
+    } else if let Some((before_colon, _)) = trimmed.split_once(':')
+        && !before_colon.is_empty()
+        && before_colon.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return false;
+    } else {
+        trimmed
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty() {
+        return false;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.starts_with('[') {
+        return false;
+    }
+    let host_raw = host_port.split(':').next().unwrap_or("");
+    let host = host_raw.trim_end_matches('.');
+    !host.is_empty()
+        && host.contains('.')
+        && !host.starts_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+fn has_normalized_doi_for_tile(item: &ItemSummary) -> bool {
+    let Some(raw) = field_str_ref(item, "DOI") else {
+        return false;
+    };
+    let mut s = raw.trim();
+    for prefix in [
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+        "doi:",
+        "DOI:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    s.starts_with("10.") && !s.contains(char::is_whitespace) && s.contains('/')
+}
+
+/// Zero-allocation equivalent of `resolve_card_tile(item, mode, webpage.as_deref()).is_some()`.
+fn has_card_tile(item: &ItemSummary, mode: CardTileMode) -> bool {
+    if matches!(mode, CardTileMode::Off) {
+        return false;
+    }
+    if let Some(ref pa) = item.primary_attachment
+        && contains_ascii_ci(&pa.content_type, b"pdf")
+    {
+        return true;
+    }
+    if item.item_type == "attachment" {
+        let is_linked_url = field_str_ref(item, "linkMode")
+            .is_some_and(|m| m.eq_ignore_ascii_case("linked_url"));
+        if !is_linked_url {
+            let ct = field_str_ref(item, "contentType");
+            let filename = field_str_ref(item, "filename");
+            let ct_pdf = ct.is_some_and(|s| contains_ascii_ci(s, b"pdf"));
+            let fn_pdf = filename.is_some_and(ends_with_pdf_ci);
+            let title_pdf = ends_with_pdf_ci(&item.title);
+            let from_plugin = zn_ui_state::plugin_document_format(
+                ct.unwrap_or(""),
+                Some(filename.unwrap_or(&item.title)),
+            )
+            .is_some();
+            if ct_pdf || fn_pdf || title_pdf || from_plugin {
+                return true;
+            }
+        }
+    }
+    if matches!(mode, CardTileMode::PdfOnly) {
+        return false;
+    }
+    if is_regular(item) {
+        if let Some(u) = field_str_ref(item, "url")
+            && starts_with_http_scheme(u)
+        {
+            if has_valid_host(u) {
+                return true;
+            }
+        } else if let Some(d) = field_str_ref(item, "DOI")
+            && clean_doi_for_url(d).is_some()
+        {
+            return true;
+        }
+    }
+    if let Some(raw_url) = field_str_ref(item, "url")
+        && has_valid_host(raw_url)
+    {
+        return true;
+    }
+    has_normalized_doi_for_tile(item)
 }
 
 /// The website's host name (without `www.`) for the source line's host cue.
@@ -336,7 +574,7 @@ fn has_source_line(item: &ItemSummary, cfg: &CardViewConfig) -> bool {
 
 /// Whether the card draws its optional full-width identifier pill row (DOI and/or citekey).
 fn has_ident_row(item: &ItemSummary, cfg: &CardViewConfig) -> bool {
-    (cfg.show_doi && clean_doi(item).is_some()) || (cfg.show_citekey && item_citekey(item).is_some())
+    (cfg.show_doi && has_clean_doi(item)) || (cfg.show_citekey && has_item_citekey(item))
 }
 
 /// Attachments the mark row's paperclip chip counts: the ones besides the primary attachment, or
@@ -409,18 +647,14 @@ fn card_actions(
     [primary, webpage, cite, quick_copy].into_iter().flatten()
 }
 
-/// Height of one collapsed card row. Only the parts the card draws take space: the authors and
-/// source lines, the abstract, the tags row and the narrow footer each add height only when the
-/// item has something to show there, so no card carries an empty row.
-pub(crate) fn card_item_height(
+fn card_item_height_with_metrics(
     item: &ItemSummary,
     cfg: &CardViewConfig,
     tier: CardTier,
     tile_present: bool,
     has_any_action: bool,
-    scale: f32,
+    m: &CardMetrics,
 ) -> f32 {
-    let m = CardMetrics::new(cfg.density == CardDensity::Compact, scale);
     let mark = has_mark(item, cfg);
 
     let mut head_h = m.title_lh;
@@ -465,23 +699,45 @@ pub(crate) fn card_item_height(
     (CARD_OUTER_PAD_Y + CARD_BORDER_Y + m.pad_t + m.pad_b + body_h + CARD_SLACK_Y).ceil()
 }
 
+/// Height of one collapsed card row. Only the parts the card draws take space: the authors and
+/// source lines, the abstract, the tags row and the narrow footer each add height only when the
+/// item has something to show there, so no card carries an empty row.
+#[cfg(test)]
+pub(crate) fn card_item_height(
+    item: &ItemSummary,
+    cfg: &CardViewConfig,
+    tier: CardTier,
+    tile_present: bool,
+    has_any_action: bool,
+    scale: f32,
+) -> f32 {
+    let m = CardMetrics::new(cfg.density == CardDensity::Compact, scale);
+    card_item_height_with_metrics(item, cfg, tier, tile_present, has_any_action, &m)
+}
+
+fn card_item_height_of_with_metrics(
+    item: &ItemSummary,
+    cfg: &CardViewConfig,
+    tier: CardTier,
+    m: &CardMetrics,
+) -> f32 {
+    let tile_present = has_card_tile(item, cfg.tile);
+    let webpage_present = cfg.show_actions && cfg.actions.webpage && has_webpage(item);
+    let has_any_action = card_actions(item, cfg, webpage_present).next().is_some();
+    card_item_height_with_metrics(item, cfg, tier, tile_present, has_any_action, m)
+}
+
 /// [`card_item_height`] for an item as the list renders it: resolves its tile and actions the way
-/// the card does.
+/// the card does, without heap-allocating per item.
+#[allow(dead_code)]
 pub(crate) fn card_item_height_of(
     item: &ItemSummary,
     cfg: &CardViewConfig,
     tier: CardTier,
     scale: f32,
 ) -> f32 {
-    let tiles_on = !matches!(cfg.tile, CardTileMode::Off);
-    let webpage = if tiles_on || (cfg.show_actions && cfg.actions.webpage) {
-        webpage_of(item)
-    } else {
-        None
-    };
-    let tile_present = tiles_on && resolve_card_tile(item, cfg.tile, webpage.as_deref()).is_some();
-    let has_any_action = card_actions(item, cfg, webpage.is_some()).next().is_some();
-    card_item_height(item, cfg, tier, tile_present, has_any_action, scale)
+    let m = CardMetrics::new(cfg.density == CardDensity::Compact, scale);
+    card_item_height_of_with_metrics(item, cfg, tier, &m)
 }
 
 /// Hash of everything a card's height depends on besides the item: the card options, the
@@ -782,25 +1038,16 @@ pub(crate) fn tag_tooltip(
 }
 
 fn item_citekey(item: &ItemSummary) -> Option<String> {
-    if let Some(ck) = field_str(item, "citationKey") {
-        let trimmed = ck.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
+    if let Some(ck) = field_str_ref(item, "citationKey") {
+        return Some(ck.to_owned());
     }
-    if let Some(extra) = field_str(item, "extra") {
-        for line in extra.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed
-                .strip_prefix("Citation Key:")
-                .or_else(|| trimmed.strip_prefix("citation key:"))
-            {
-                let val = rest.trim();
-                if !val.is_empty() {
-                    return Some(val.to_owned());
-                }
-            }
-        }
+    if let Some(Value::Number(n)) = item.fields.as_ref().and_then(|m| m.get("citationKey")) {
+        return Some(n.to_string());
+    }
+    if let Some(extra) = field_str_ref(item, "extra")
+        && let Some(val) = citekey_from_extra(extra)
+    {
+        return Some(val.to_owned());
     }
     None
 }
@@ -921,18 +1168,119 @@ fn card_list_edges(state: &gpui::ListState) -> ScrollEdges {
     ScrollEdges { top, bottom }
 }
 
+/// Snapshot of the last query and item prefix synced into `card_list_state`, used to
+/// distinguish progressive hydration appends and local expand/collapse edits (which can
+/// `splice` without resetting scroll or dropping wheel events) from view/filter/sort resets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CardListSyncState {
+    pub(crate) base_query_sig: u64,
+    pub(crate) items_len: usize,
+    pub(crate) first_item_key: Option<String>,
+    pub(crate) last_item_key: Option<String>,
+}
+
+fn card_base_query_sig(st: &AppState) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    match &st.view {
+        LibraryView::MyLibrary => 0u8.hash(&mut hasher),
+        LibraryView::Unfiled => 1u8.hash(&mut hasher),
+        LibraryView::Publications => 2u8.hash(&mut hasher),
+        LibraryView::Trash => 3u8.hash(&mut hasher),
+        LibraryView::Duplicates => 4u8.hash(&mut hasher),
+        LibraryView::Collection(k) => {
+            5u8.hash(&mut hasher);
+            k.hash(&mut hasher);
+        }
+        LibraryView::SavedSearch(k) => {
+            6u8.hash(&mut hasher);
+            k.hash(&mut hasher);
+        }
+    }
+    st.group_by.label().hash(&mut hasher);
+    st.sort_levels.len().hash(&mut hasher);
+    for level in &st.sort_levels {
+        level.key.hash(&mut hasher);
+        level.dir.as_str().hash(&mut hasher);
+    }
+    st.filter_query.hash(&mut hasher);
+    st.qmode.label().hash(&mut hasher);
+    st.tag_filter.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn card_sync_state(st: &AppState) -> CardListSyncState {
+    CardListSyncState {
+        base_query_sig: card_base_query_sig(st),
+        items_len: st.items.len(),
+        first_item_key: st.items.first().map(|it| it.key.clone()),
+        last_item_key: st.items.last().map(|it| it.key.clone()),
+    }
+}
+
+/// Compute a minimal `(old_start, old_end, new_count)` splice transforming `old` into `new`
+/// while preserving unchanged leading and trailing rows. Returns `None` if no leading or
+/// trailing row is shared.
+fn diff_card_rows(old: &[CardListRow], new: &[CardListRow]) -> Option<(usize, usize, usize)> {
+    let max_prefix = old.len().min(new.len());
+    let prefix = old[..max_prefix]
+        .iter()
+        .zip(&new[..max_prefix])
+        .take_while(|(a, b)| a == b)
+        .count();
+    let rem_old = old.len() - prefix;
+    let rem_new = new.len() - prefix;
+    let max_suffix = rem_old.min(rem_new);
+    let suffix = old[old.len() - max_suffix..]
+        .iter()
+        .rev()
+        .zip(new[new.len() - max_suffix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if prefix == 0 && suffix == 0 {
+        return None;
+    }
+    let old_end = old.len() - suffix;
+    let new_mid = new.len() - prefix - suffix;
+    Some((prefix, old_end, new_mid))
+}
+
 pub(crate) fn render_cards_view(
     this: &mut ItemsPaneView,
     theme: &ThemeTokens,
     stretch: f32,
     cx: &mut Context<ItemsPaneView>,
 ) -> gpui::AnyElement {
-    let (row_key, is_empty, empty_msg) = {
+    let (row_key, is_empty, empty_msg, cur_sync, rows_rebuilt, splice_plan, all_selected) = {
         let st = this.state.read(cx);
+        if st.selected_keys.len() <= 1 {
+            this.scrollbar.drag_arm.clear();
+        }
         let key = crate::RowCacheKey::from_state(st);
+        let mut rows_rebuilt = false;
+        let mut cur_sync: Option<CardListSyncState> = None;
+        let mut splice_plan: Option<(usize, usize, usize)> = None;
         if this.card_rows_key != Some(key) {
-            this.card_rows = build_card_rows(st);
+            let new_rows = build_card_rows(st);
+            let sync = card_sync_state(st);
+            let prev = &this.scrollbar.card_sync;
+            let same_prefix = prev.items_len > 0
+                && this.card_list_count == this.card_rows.len()
+                && this.card_list_count > 0
+                && prev.base_query_sig == sync.base_query_sig
+                && st.items.len() >= prev.items_len
+                && st.items.first().map(|it| it.key.as_str()) == prev.first_item_key.as_deref()
+                && st
+                    .items
+                    .get(prev.items_len - 1)
+                    .map(|it| it.key.as_str())
+                    == prev.last_item_key.as_deref();
+            if same_prefix {
+                splice_plan = diff_card_rows(&this.card_rows, &new_rows);
+            }
+            this.card_rows = new_rows;
             this.card_rows_key = Some(key);
+            cur_sync = Some(sync);
+            rows_rebuilt = true;
         }
         let is_empty = st.items.is_empty() || this.card_rows.is_empty();
         let empty_msg = match st.view {
@@ -941,12 +1289,26 @@ pub(crate) fn render_cards_view(
             LibraryView::Duplicates => "No duplicate items",
             _ => "No items",
         };
-        (key, is_empty, empty_msg)
+        let all_selected = !is_empty && crate::toolbar::are_all_items_selected(st);
+        (
+            key,
+            is_empty,
+            empty_msg,
+            cur_sync,
+            rows_rebuilt,
+            splice_plan,
+            all_selected,
+        )
     };
 
     let row_count = this.card_rows.len();
 
     if is_empty {
+        if this.card_list_count != 0 {
+            this.card_list_state.reset(0);
+            this.card_list_count = 0;
+        }
+        this.scrollbar.card_sync = CardListSyncState::default();
         return div()
             .flex()
             .flex_1()
@@ -963,11 +1325,6 @@ pub(crate) fn render_cards_view(
             .into_any_element();
     }
 
-    if this.card_list_count != row_count {
-        this.card_list_state.reset(row_count);
-        this.card_list_count = row_count;
-    }
-
     // A card's height follows its content, the card options, the layout tier and the UI scale.
     // When any of the last three change, every row is measured again (the list keeps its scroll
     // position) and the scrollbar's model of the row heights is rebuilt.
@@ -975,13 +1332,6 @@ pub(crate) fn render_cards_view(
     let cfg = this.state.read(cx).card_view_config();
     let layout_key = card_layout_key(&cfg, tier, theme.scale);
     let layout_changed = this.card_layout_key != Some(layout_key);
-    if layout_changed {
-        this.card_list_state.remeasure();
-        if matches!(cfg.tile, CardTileMode::Off) {
-            this.card_thumbs.clear();
-        }
-        this.card_layout_key = Some(layout_key);
-    }
 
     // Heights of every row (each card's own height, fixed header and child heights) let the
     // scrollbar size and place its thumb for the whole list, including rows still loading in the
@@ -990,18 +1340,28 @@ pub(crate) fn render_cards_view(
     let sb_key = (row_key, ViewMode::Cards, theme.scale.to_bits());
     if layout_changed || this.scrollbar_model_key != Some(sb_key) {
         let st = this.state.read(cx);
-        let heights: Vec<f32> = st
-            .items
-            .iter()
-            .map(|item| card_item_height_of(item, &cfg, tier, theme.scale))
-            .collect();
-        let est_unloaded_h = heights.iter().sum::<f32>() / heights.len().max(1) as f32;
+        let m = CardMetrics::new(cfg.density == CardDensity::Compact, theme.scale);
         let (header_h, child_h, child_tail) =
             crate::scrollbar::card_heights(cfg.density == CardDensity::Compact, theme.scale);
         let unloaded = (st.total_items.max(0) as usize).saturating_sub(st.items.len());
+        let est_unloaded_h = if unloaded > 0 && !st.items.is_empty() {
+            let sum: f32 = st
+                .items
+                .iter()
+                .map(|item| card_item_height_of_with_metrics(item, &cfg, tier, &m))
+                .sum();
+            sum / st.items.len() as f32
+        } else {
+            0.0
+        };
         this.scrollbar.model = crate::scrollbar::card_model(
             &this.card_rows,
-            |ix| heights.get(ix).copied().unwrap_or(est_unloaded_h),
+            |ix| {
+                st.items
+                    .get(ix)
+                    .map(|item| card_item_height_of_with_metrics(item, &cfg, tier, &m))
+                    .unwrap_or(est_unloaded_h)
+            },
             est_unloaded_h,
             header_h,
             child_h,
@@ -1011,6 +1371,59 @@ pub(crate) fn render_cards_view(
         this.scrollbar_model_key = Some(sb_key);
     }
 
+    let est_row_h = {
+        let avg = this.scrollbar.model.loaded_height() / row_count.max(1) as f32;
+        if avg.is_finite() && avg > 0.0 {
+            avg.max(24.0)
+        } else {
+            96.0
+        }
+    };
+
+    let mut did_reset = false;
+    let mut did_remeasure = false;
+    if rows_rebuilt {
+        if let Some((old_start, old_end, new_mid)) = splice_plan {
+            if old_start != old_end || new_mid != 0 {
+                this.card_list_state.splice(old_start..old_end, new_mid);
+                // Populate uniform height hints on newly spliced unmeasured items without
+                // setting `reset` or clearing `scroll_anchor`, so wheel events are never
+                // dropped and fast flicks >180px never clamp to zero-height tails.
+                let _ = this
+                    .card_list_state
+                    .clone()
+                    .with_uniform_item_height(px(est_row_h));
+            } else {
+                this.card_list_state.remeasure();
+                did_remeasure = true;
+            }
+        } else {
+            this.card_list_state
+                .reset_with_uniform_height(row_count, px(est_row_h));
+            did_reset = true;
+        }
+        this.card_list_count = row_count;
+        if let Some(sync) = cur_sync {
+            this.scrollbar.card_sync = sync;
+        }
+    } else if this.card_list_count != row_count {
+        this.card_list_state
+            .reset_with_uniform_height(row_count, px(est_row_h));
+        this.card_list_count = row_count;
+        this.scrollbar.card_sync = card_sync_state(this.state.read(cx));
+        did_reset = true;
+    }
+
+    if layout_changed {
+        if !did_reset && !did_remeasure {
+            this.card_list_state.remeasure();
+        }
+        if matches!(cfg.tile, CardTileMode::Off) {
+            this.card_thumbs.clear();
+        }
+        this.card_layout_key = Some(layout_key);
+    }
+
     let list_state = this.card_list_state.clone();
     let edge_state = this.card_list_state.clone();
     let wheel = elastic_listener(&this.elastic, move || card_list_edges(&edge_state));
@@ -1018,7 +1431,9 @@ pub(crate) fn render_cards_view(
     let row_theme = std::rc::Rc::new(theme.clone());
     let vlist = list(list_state, move |row_idx, _window, cx| {
         let row_theme = row_theme.clone();
-        entity.update(cx, |this, cx| render_card_list_row(this, row_idx, &row_theme, cx))
+        entity.update(cx, |this, cx| {
+            render_card_list_row(this, row_idx, all_selected, &row_theme, cx)
+        })
     })
     .size_full();
     let scrollbar = crate::scrollbar::render_scrollbar(this, ViewMode::Cards, theme, cx);
@@ -1055,6 +1470,7 @@ pub(crate) fn render_cards_view(
 fn render_card_list_row(
     this: &mut ItemsPaneView,
     row_idx: usize,
+    all_selected: bool,
     theme: &ThemeTokens,
     cx: &mut Context<ItemsPaneView>,
 ) -> AnyElement {
@@ -1067,7 +1483,7 @@ fn render_card_list_row(
         None => return div().into_any_element(),
     };
     if let Some((item_index, expanded)) = item_row {
-        return render_card_item_row(this, row_idx, item_index, expanded, theme, cx);
+        return render_card_item_row(this, row_idx, item_index, expanded, all_selected, theme, cx);
     }
 
     let compact = this.state.read(cx).card_view_config().density == CardDensity::Compact;
@@ -1118,6 +1534,7 @@ fn render_card_item_row(
     row_idx: usize,
     item_index: usize,
     expanded: bool,
+    all_selected: bool,
     theme: &ThemeTokens,
     cx: &mut Context<ItemsPaneView>,
 ) -> AnyElement {
@@ -1182,6 +1599,8 @@ fn render_card_item_row(
         focus_handle: &this.focus_handle,
         theme,
         card_width: this.card_pane_width.get(),
+        all_selected,
+        drag_arm: &this.scrollbar.drag_arm,
     };
     render_card_row(&ctx, item, item_index, row_idx, expanded, webpage, tile_el)
 }
@@ -1294,6 +1713,8 @@ struct CardRowCtx<'a> {
     theme: &'a ThemeTokens,
     /// Measured width of the list rows (0 until the first layout).
     card_width: f32,
+    all_selected: bool,
+    drag_arm: &'a MultiDragArm,
 }
 
 /// One card in the Folio Split layout:
@@ -1326,6 +1747,8 @@ fn render_card_row(
         focus_handle,
         theme,
         card_width,
+        all_selected,
+        drag_arm,
     } = *ctx;
     let key = item.key.clone();
     let title_str = if item.title.trim().is_empty() {
@@ -1333,14 +1756,14 @@ fn render_card_row(
     } else {
         item.title.clone()
     };
-    let selected = st.is_selected(&item.key);
+    let selected = all_selected || st.is_selected(&item.key);
     let unread = cfg.show_unread && st.is_unread(item);
     let has_children = card_has_children(item);
     let lead_column = lead_column_shown(cfg, has_children);
     let mark = has_mark(item, cfg);
     let actions: Vec<CardAction> = card_actions(item, cfg, webpage.is_some()).collect();
     let tile_present = tile_el.is_some();
-    let row_h = card_item_height(item, cfg, tier, tile_present, !actions.is_empty(), m.scale);
+    let row_h = card_item_height_with_metrics(item, cfg, tier, tile_present, !actions.is_empty(), &m);
     let hover_card_bg = theme.glass.row_hover;
     let hover_btn_bg = with_alpha(theme.foreground, 0.08);
     let item_lang = field_str(item, "language");
@@ -1632,16 +2055,19 @@ fn render_card_row(
     // Card surface + click / double-click / right-click / drag handlers
     let state_click = state.clone();
     let key_click = key.clone();
-    let primary_att = item.primary_attachment.clone();
     let title_dbl = title_str;
     let focus_click = focus_handle.clone();
+    let drag_arm_click = drag_arm.clone();
 
     let state_ctx = state.clone();
-    let item_ctx = item.clone();
+    let key_ctx = key.clone();
     let focus_ctx = focus_handle.clone();
 
-    let drag_payload = build_drag_payload(st, item);
+    let multi_selected = selected && st.selected_keys.len() > 1;
+    let drag_payload = build_row_drag_payload(st, &item.key, selected, drag_arm);
     let state_drag = state.clone();
+    let key_drag = key.clone();
+    let drag_arm_on_drag = drag_arm.clone();
 
     let card = div()
         .id(("card-item", row_idx))
@@ -1668,12 +2094,30 @@ fn render_card_row(
         .border_1()
         .border_color(theme.card_surface_border(selected))
         .when(!selected, |d| d.hover(move |s| s.bg(hover_card_bg)))
+        .when(multi_selected, |d| {
+            let arm_hover = drag_arm.clone();
+            let key_hover = key.clone();
+            let arm_press = drag_arm.clone();
+            let key_press = key.clone();
+            d.on_hover(move |hovered: &bool, window: &mut Window, _cx: &mut App| {
+                if arm_hover.set_hovered(&key_hover, *hovered) {
+                    window.refresh();
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                move |_ev: &MouseDownEvent, _window: &mut Window, _cx: &mut App| {
+                    arm_press.set_pressed(&key_press);
+                },
+            )
+        })
         .on_drag(
             drag_payload,
             move |payload: &DragItemsPayload,
                   _pos: Point<Pixels>,
                   window: &mut Window,
                   cx: &mut App| {
+                drag_arm_on_drag.clear_pressed();
                 let quick_copy = window.modifiers().shift;
                 if quick_copy {
                     let keys = payload.keys.clone();
@@ -1681,11 +2125,15 @@ fn render_card_row(
                         st.trigger_quick_copy_drag(&keys, cx);
                     });
                 }
-                let ghost = DragGhostView::new(payload, quick_copy);
+                let ghost = {
+                    let st = state_drag.read(cx);
+                    DragGhostView::for_drag(payload, st, index, &key_drag, quick_copy)
+                };
                 cx.new(|_| ghost)
             },
         )
         .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
+            drag_arm_click.clear_pressed();
             focus_click.focus(window, cx);
             let mods = ev.modifiers();
             let ctrl = mods.control || mods.platform;
@@ -1694,8 +2142,15 @@ fn render_card_row(
             state_click.update(cx, |st, cx| {
                 st.select_item(key_click.clone(), index, shift, ctrl, cx);
                 if ev.click_count() >= 2 && !shift && !ctrl {
-                    if let Some(pa) = &primary_att {
-                        st.open_attachment_tab(&pa.key, &title_dbl, &key_click, cx);
+                    let pa_key = st
+                        .items
+                        .get(index)
+                        .filter(|it| it.key == key_click)
+                        .or_else(|| st.items.iter().find(|it| it.key == key_click))
+                        .and_then(|it| it.primary_attachment.as_ref())
+                        .map(|pa| pa.key.clone());
+                    if let Some(pa_key) = pa_key {
+                        st.open_attachment_tab(&pa_key, &title_dbl, &key_click, cx);
                     } else if let Some(url) = &webpage {
                         open_url = Some(url.clone());
                     }
@@ -1711,8 +2166,23 @@ fn render_card_row(
                 cx.stop_propagation();
                 focus_ctx.focus(window, cx);
                 state_ctx.update(cx, |st, cx| {
+                    let found = st
+                        .items
+                        .get(index)
+                        .filter(|it| it.key == key_ctx)
+                        .map(|it| (index, it.clone()))
+                        .or_else(|| {
+                            st.items
+                                .iter()
+                                .enumerate()
+                                .find(|(_, it)| it.key == key_ctx)
+                                .map(|(i, it)| (i, it.clone()))
+                        });
+                    let Some((item_idx, item_ctx)) = found else {
+                        return;
+                    };
                     if !st.is_selected(&item_ctx.key) {
-                        st.select_item(item_ctx.key.clone(), index, false, false, cx);
+                        st.select_item(item_ctx.key.clone(), item_idx, false, false, cx);
                     }
                     let menu = item_context_menu(st, &item_ctx);
                     st.open_popup_menu(ev.position, 236., menu, cx);
@@ -1995,7 +2465,7 @@ fn render_action_strip(
                 let it_title = title.to_owned();
                 strip = strip.child(card_action_btn(
                     ("card-open-pdf", row_idx),
-                    "file-text",
+                    open_icon(&pa.content_type),
                     label,
                     label,
                     ActionTint::Orange,
@@ -2614,7 +3084,7 @@ fn render_card_child_row(
                     });
                 })
                 .child(icon(
-                    "file-text",
+                    open_icon(child.content_type.as_deref().unwrap_or("")),
                     13.,
                     mix_hsla(theme.orange, 0.72, theme.foreground),
                 ))
@@ -3274,5 +3744,129 @@ mod tests {
             card_chrome_w(&cfg, true),
             CARD_TAGS_CHROME_W + CARD_CHECKBOX_W + CARD_COL_GAP
         );
+    }
+
+    #[test]
+    fn zero_alloc_height_predicates_match_full_resolvers() {
+        let mut pdf_item = sample_item("P1", "PDF Paper", Some(2025), 1, 0);
+        pdf_item.primary_attachment = Some(
+            serde_json::from_value(serde_json::json!({
+                "key": "ATT1",
+                "contentType": "application/pdf"
+            }))
+            .expect("primary attachment"),
+        );
+
+        let mut url_item = sample_item("U1", "Web Paper", Some(2024), 0, 0);
+        let mut url_fields = serde_json::Map::new();
+        url_fields.insert("url".into(), Value::String("https://arxiv.org/abs/2401.00001".into()));
+        url_fields.insert("DOI".into(), Value::String("https://doi.org/10.1000/xyz".into()));
+        url_fields.insert("extra".into(), Value::String("Citation Key: smith2024".into()));
+        url_item.fields = Some(url_fields);
+
+        let mut tricky_item = sample_item("T1", "Localhost + Bare DOI", Some(2023), 0, 0);
+        let mut tricky_fields = serde_json::Map::new();
+        tricky_fields.insert("url".into(), Value::String("https://localhost/doc".into()));
+        tricky_fields.insert("DOI".into(), Value::String("10.1234".into()));
+        tricky_item.fields = Some(tricky_fields);
+
+        let mut standalone_pdf = sample_item("S1", "manual.PDF", None, 0, 0);
+        standalone_pdf.item_type = "attachment".into();
+
+        let mut linked_att = sample_item("L1", "link.pdf", None, 0, 0);
+        linked_att.item_type = "attachment".into();
+        let mut linked_fields = serde_json::Map::new();
+        linked_fields.insert("linkMode".into(), Value::String("linked_url".into()));
+        linked_att.fields = Some(linked_fields);
+
+        for item in [&pdf_item, &url_item, &tricky_item, &standalone_pdf, &linked_att] {
+            let wp = webpage_of(item);
+            assert_eq!(has_webpage(item), wp.is_some(), "has_webpage for {}", item.key);
+            assert_eq!(
+                has_clean_doi(item),
+                clean_doi(item).is_some(),
+                "has_clean_doi for {}",
+                item.key
+            );
+            assert_eq!(
+                has_item_citekey(item),
+                item_citekey(item).is_some(),
+                "has_item_citekey for {}",
+                item.key
+            );
+            for tile_mode in [CardTileMode::Off, CardTileMode::PdfOnly, CardTileMode::PdfOrSite] {
+                let mut cfg = config(CardDensity::Comfortable);
+                cfg.tile = tile_mode;
+                cfg.show_doi = true;
+                cfg.show_citekey = true;
+                let expected_tile = resolve_card_tile(item, tile_mode, wp.as_deref()).is_some();
+                assert_eq!(
+                    has_card_tile(item, tile_mode),
+                    expected_tile,
+                    "has_card_tile for {} in {:?}",
+                    item.key,
+                    tile_mode
+                );
+                let expected_actions = card_actions(item, &cfg, wp.is_some()).next().is_some();
+                let expected_h =
+                    card_item_height(item, &cfg, CardTier::Wide, expected_tile, expected_actions, 1.0);
+                assert_eq!(
+                    card_item_height_of(item, &cfg, CardTier::Wide, 1.0),
+                    expected_h,
+                    "card_item_height_of for {} in {:?}",
+                    item.key,
+                    tile_mode
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diff_card_rows_computes_minimal_splices() {
+        let row = |i| CardListRow::Item {
+            item_index: i,
+            expanded: false,
+        };
+        let hdr = |k: &str, c: i64| CardListRow::GroupHeader {
+            label: k.into(),
+            count: c,
+            group_key: k.into(),
+            collapsed: false,
+        };
+
+        // Pure ungrouped hydration append
+        let old = vec![row(0), row(1), row(2)];
+        let new = vec![row(0), row(1), row(2), row(3), row(4)];
+        assert_eq!(diff_card_rows(&old, &new), Some((3, 3, 2)));
+
+        // Grouped hydration inserting into an earlier group while trailing headers match
+        let old_g = vec![hdr("2026", 2), row(0), hdr("2025", 1)];
+        let new_g = vec![hdr("2026", 2), row(0), row(1), hdr("2025", 1)];
+        assert_eq!(diff_card_rows(&old_g, &new_g), Some((2, 2, 1)));
+
+        // Local expand toggling one row and inserting a child
+        let old_exp = vec![row(0), row(1), row(2)];
+        let new_exp = vec![
+            row(0),
+            CardListRow::Item {
+                item_index: 1,
+                expanded: true,
+            },
+            CardListRow::Child {
+                parent_index: 1,
+                parent_key: "B".into(),
+                child: sample_child("C1", "note", "N"),
+                child_index: 0,
+                is_last: true,
+            },
+            row(2),
+        ];
+        assert_eq!(diff_card_rows(&old_exp, &new_exp), Some((1, 2, 2)));
+
+        // Identical rows produce a zero-width no-op splice
+        assert_eq!(diff_card_rows(&old, &old), Some((3, 3, 0)));
+
+        // Completely disjoint rows signal full reset
+        assert_eq!(diff_card_rows(&[hdr("2026", 1)], &[hdr("2020", 1)]), None);
     }
 }

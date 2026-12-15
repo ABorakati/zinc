@@ -53,8 +53,12 @@ pub(crate) struct NodeCreator {
     pub source_location: Option<&'static core::panic::Location<'static>>,
 }
 
-#[derive(Default)]
 pub(crate) struct A11yDebug {
+    /// Whether per-frame tree capture is active. Enabled by default in debug
+    /// and test builds, and off by default in release builds so scrolling does
+    /// not clone the entire `TreeUpdate` or query local wall-clock time on
+    /// every frame.
+    recording: bool,
     last_tree_update: Option<TreeUpdate>,
     last_gpui_focus: Option<NodeId>,
     last_active_descendant: Option<NodeId>,
@@ -67,7 +71,31 @@ pub(crate) struct A11yDebug {
     last_node_info: FxHashMap<NodeId, NodeDebugInfo>,
 }
 
+impl Default for A11yDebug {
+    fn default() -> Self {
+        Self {
+            recording: cfg!(any(debug_assertions, test, feature = "test-support")),
+            last_tree_update: None,
+            last_gpui_focus: None,
+            last_active_descendant: None,
+            frame_number: 0,
+            last_frame: None,
+            #[cfg(debug_assertions)]
+            last_node_info: FxHashMap::default(),
+        }
+    }
+}
+
 impl A11yDebug {
+    #[inline]
+    pub(crate) fn is_recording(&self) -> bool {
+        self.recording
+    }
+
+    pub(crate) fn set_recording(&mut self, recording: bool) {
+        self.recording = recording;
+    }
+
     pub(crate) fn capture(
         &mut self,
         update: &TreeUpdate,
@@ -76,6 +104,9 @@ impl A11yDebug {
         window_title: Option<&SharedString>,
         frame: FrameDebugInfo,
     ) {
+        if !self.recording {
+            return;
+        }
         self.last_tree_update = Some(update.clone());
         self.last_gpui_focus = gpui_focus;
         self.last_active_descendant = active_descendant;

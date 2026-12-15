@@ -1711,14 +1711,38 @@ pub fn item_type_label(item_type: &str) -> &'static str {
     }
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Returns `true` when `content_type` represents a saved web snapshot (HTML, XHTML, or MHTML).
+#[inline]
+pub fn is_web_snapshot_content_type(content_type: &str) -> bool {
+    contains_ascii_ci(content_type, "html")
+        || contains_ascii_ci(content_type, "mimearchive")
+        || contains_ascii_ci(content_type, "multipart/related")
+        || contains_ascii_ci(content_type, "message/rfc822")
+}
+
 pub fn attachment_icon(content_type: Option<&str>, link_mode: Option<&str>) -> &'static str {
+    if link_mode == Some("linked_url") {
+        return "link";
+    }
     let ct = content_type.unwrap_or("");
-    if ct.to_ascii_lowercase().contains("pdf") {
+    if contains_ascii_ci(ct, "pdf") {
         "file-text"
-    } else if ct.to_ascii_lowercase().contains("epub") {
+    } else if contains_ascii_ci(ct, "epub") {
         "book-open"
-    } else if link_mode == Some("linked_url") {
-        "link"
+    } else if is_web_snapshot_content_type(ct) {
+        "globe"
+    } else if ct.len() >= 6 && ct.as_bytes()[..6].eq_ignore_ascii_case(b"image/") {
+        "image"
     } else {
         "paperclip"
     }

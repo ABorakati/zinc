@@ -33,6 +33,76 @@ pub const GLOW_FADE_OUT_SECS: f32 = 0.28;
 const MAX_FRAME_SECS: f32 = 0.05;
 /// How far a pressed button moves down, in pixels.
 pub const PRESS_OFFSET: f32 = 1.0;
+/// Duration after the latest scroll event during which per-row hover glow
+/// animations and shadow-blur quads are suppressed.
+pub const SCROLL_ACTIVITY_SUPPRESS_MS: u64 = 150;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod scroll_activity {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    use super::SCROLL_ACTIVITY_SUPPRESS_MS;
+
+    static SCROLL_CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
+    /// Monotonic milliseconds since `SCROLL_CLOCK_EPOCH` + 1 (`0` means never scrolled).
+    static LAST_SCROLL_MS: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    fn monotonic_ms_nonzero() -> u64 {
+        let epoch = SCROLL_CLOCK_EPOCH.get_or_init(Instant::now);
+        (epoch.elapsed().as_millis() as u64).saturating_add(1)
+    }
+
+    #[inline]
+    pub(super) fn is_active_at(now_ms: u64, last_ms: u64) -> bool {
+        last_ms != 0 && now_ms.saturating_sub(last_ms) < SCROLL_ACTIVITY_SUPPRESS_MS
+    }
+
+    #[inline]
+    pub fn notify() {
+        LAST_SCROLL_MS.store(monotonic_ms_nonzero(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn is_active() -> bool {
+        let last = LAST_SCROLL_MS.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        is_active_at(monotonic_ms_nonzero(), last)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod scroll_activity {
+    #[inline]
+    pub fn notify() {}
+
+    #[inline]
+    pub fn is_active() -> bool {
+        false
+    }
+}
+
+/// Record that a scroll event just occurred.
+///
+/// While scroll activity is recent (within [`SCROLL_ACTIVITY_SUPPRESS_MS`]),
+/// [`glow_layer`] / [`glow_layer_rounded`] suppress hover fade-ins, animation
+/// frame requests, and shadow-blur glow quads as rows scroll past a stationary
+/// pointer.
+#[inline]
+pub fn notify_scroll_activity() {
+    scroll_activity::notify();
+}
+
+/// Returns `true` while a scroll event occurred within the last
+/// [`SCROLL_ACTIVITY_SUPPRESS_MS`] milliseconds (always `false` on `wasm32`).
+#[inline]
+pub fn is_scroll_active() -> bool {
+    scroll_activity::is_active()
+}
 
 /// Every colour and number of the glass look. Built once per theme by [`GlassTokens::build`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -526,6 +596,32 @@ fn paint_glow(
 ) {
     let view = window.current_view();
     let on = !cx.reduce_motion();
+    let scrolling = is_scroll_active();
+
+    if scrolling {
+        // While rows are actively scrolling past a stationary cursor, do not
+        // start hover fade-ins, request animation frames, or paint the 3
+        // shadow-blur glow quads.
+        {
+            let mut s = shared.borrow_mut();
+            s.state.strength = 0.0;
+            s.last_frame = None;
+        }
+        if on {
+            let shared = shared.clone();
+            let hitbox = hitbox.clone();
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture
+                    && !is_scroll_active()
+                    && (hitbox.is_hovered(window) || shared.borrow().state.strength > 0.0)
+                {
+                    cx.notify(view);
+                }
+            });
+        }
+        return;
+    }
+
     let hovered = on && hitbox.is_hovered(window);
 
     let (strength, at, moving) = {
@@ -565,6 +661,7 @@ fn paint_glow(
         let hitbox = hitbox.clone();
         window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture
+                && !is_scroll_active()
                 && (hitbox.is_hovered(window) || shared.borrow().state.strength > 0.0)
             {
                 cx.notify(view);
@@ -890,5 +987,22 @@ mod tests {
         let dark = GlassTokens::build(true);
         assert!(light.panel.l > 0.9 && light.panel.a > 0.6);
         assert!(dark.panel.l < 0.15 && dark.panel.a > 0.6);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn scroll_activity_window_suppresses_glow_during_scroll() {
+        assert!(!scroll_activity::is_active_at(100, 0));
+        assert!(scroll_activity::is_active_at(100, 100));
+        assert!(scroll_activity::is_active_at(
+            100 + SCROLL_ACTIVITY_SUPPRESS_MS - 1,
+            100
+        ));
+        assert!(!scroll_activity::is_active_at(
+            100 + SCROLL_ACTIVITY_SUPPRESS_MS,
+            100
+        ));
+        notify_scroll_activity();
+        assert!(is_scroll_active());
     }
 }

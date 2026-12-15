@@ -5,8 +5,9 @@ use gpui::{
 };
 use zn_ui_state::{ActiveTab, AppState, MenuAction, PopupMenuItem, ReaderTabInfo, ViewMode};
 use zn_ui_theme::{
-    client_decorations, hot_call, icon, icon_button, window_control_buttons, window_drag_area,
-    with_alpha, ThemeMode, ThemeTokens, WhenExt, WindowDragState,
+    client_decorations, hot_call, icon, icon_button, is_web_snapshot_content_type,
+    window_control_buttons, window_drag_area, with_alpha, ThemeMode, ThemeTokens, WhenExt,
+    WindowDragState,
 };
 
 pub struct TopBarView {
@@ -1066,11 +1067,16 @@ impl Render for TopBarView {
 }
 
 fn reader_tab_icon(content_type: &str) -> &'static str {
+    if is_web_snapshot_content_type(content_type) {
+        return "globe";
+    }
     let ct = content_type.to_ascii_lowercase();
     if ct.contains("epub") {
         "book-open"
-    } else if ct.contains("html") || ct.contains("web") {
+    } else if ct.contains("web") {
         "globe"
+    } else if ct.starts_with("image/") {
+        "image"
     } else {
         "file-text"
     }

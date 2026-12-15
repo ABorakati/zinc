@@ -21,9 +21,9 @@ use zn_cite_runtime::{
 #[cfg(not(target_arch = "wasm32"))]
 use zn_services::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{
-    ActiveDialog, AppState, CardDensity, CardTileMode, CardViewConfig, Chord, CiteEngine,
-    CommandDef, GroupBy, InstalledPluginInfo, MenuAction, QuickSearchMode, ServiceStatus,
-    SyncState, ToastKind, ViewMode,
+    ActiveDialog, ActiveTab, AppState, CardDensity, CardTileMode, CardViewConfig, Chord,
+    CiteEngine, CommandDef, GroupBy, InstalledPluginInfo, MenuAction, QuickSearchMode,
+    ServiceStatus, SyncState, ToastKind, ViewMode,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{BaseDirInfo, BaseDirMode, StoragePatch, StorageView};
@@ -1043,15 +1043,20 @@ impl SettingsView {
         };
 
         let state_obs = cx.observe(&state, |_, state, cx| hot_call(|| {
-            // Keep the citation preview in step with the selected item (and its edits) while the
-            // Citations section is showing. A no-op when the preview is already current.
-            let (open, section) = {
+            // Skip work and re-renders while the Settings tab is hidden.
+            let (visible, open, section) = {
                 let s = state.read(cx);
                 (
+                    s.active_tab == ActiveTab::Settings,
                     s.settings_open,
                     SectionId::from_str_or_default(&s.settings_section),
                 )
             };
+            if !visible {
+                return;
+            }
+            // Keep the citation preview in step with the selected item (and its edits) while the
+            // Citations section is showing. A no-op when the preview is already current.
             if open && section == SectionId::Cite {
                 state.update(cx, |s, cx| s.ensure_cite_preview(cx));
             }

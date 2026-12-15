@@ -4137,22 +4137,48 @@ impl Window {
         let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
 
         if a11y_active_start_of_frame {
-            // Harvest frame metadata for the debug dump while the live window
-            // and frame are still in scope.
-            let frame_info = crate::window::a11y::debug::FrameDebugInfo {
-                viewport_size: self.viewport_size,
-                scale_factor: self.scale_factor,
-                tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
+            // Harvest frame metadata for the debug dump only when debug recording is active.
+            let frame_info = if self.a11y.is_debug_recording() {
+                crate::window::a11y::debug::FrameDebugInfo {
+                    viewport_size: self.viewport_size,
+                    scale_factor: self.scale_factor,
+                    tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
+                }
+            } else {
+                crate::window::a11y::debug::FrameDebugInfo::default()
             };
             // clear the builder state regardless
             let tree_update = self.a11y.end_frame(frame_info);
 
             if should_send_a11y_update {
-                log::debug!(
-                    "Sending a11y tree update: {} nodes",
-                    tree_update.nodes.len()
-                );
-                self.platform_window.a11y_tree_update(tree_update);
+                #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+                let bypass_throttle = self.platform_window.as_test().is_some();
+                #[cfg(not(any(test, feature = "test-support", feature = "bench-support")))]
+                let bypass_throttle = false;
+
+                let now = cx.background_executor().now();
+                match self
+                    .a11y
+                    .prepare_platform_push(tree_update, now, bypass_throttle)
+                {
+                    self::a11y::A11yPushDecision::Unchanged => {}
+                    self::a11y::A11yPushDecision::PushNow(update) => {
+                        log::debug!("Sending a11y tree update: {} nodes", update.nodes.len());
+                        self.platform_window.a11y_tree_update(update);
+                    }
+                    self::a11y::A11yPushDecision::Deferred(Some(delay)) => {
+                        let task = self.spawn(cx, async move |cx| {
+                            cx.background_executor.timer(delay).await;
+                            let _ = cx.update(|window, cx| {
+                                window.flush_pending_a11y_update(cx);
+                            });
+                        });
+                        self.a11y.set_flush_task(task);
+                    }
+                    self::a11y::A11yPushDecision::Deferred(None) => {}
+                }
+            } else {
+                self.a11y.reset_platform_sync_state();
             }
         }
     }
@@ -7492,6 +7518,28 @@ impl Window {
     /// Debug representation of the last frame's accessibility information.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()
+    }
+
+    /// Enable or disable retaining the last frame's accessibility tree for
+    /// [`Self::debug_a11y_tree_json`]. Enabled by default in debug and test
+    /// builds; disabled by default in release builds to avoid per-frame clones.
+    pub fn set_a11y_debug_recording(&mut self, recording: bool) {
+        self.a11y.set_debug_recording(recording);
+    }
+
+    fn flush_pending_a11y_update(&mut self, cx: &mut App) {
+        self.a11y.sync_active_flag();
+        if !self.a11y.is_active() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        if let Some(update) = self.a11y.take_pending_push(now) {
+            log::debug!(
+                "Flushing deferred a11y tree update: {} nodes",
+                update.nodes.len()
+            );
+            self.platform_window.a11y_tree_update(update);
+        }
     }
 
     /// Register a listener for an accessibility action on a specific node.

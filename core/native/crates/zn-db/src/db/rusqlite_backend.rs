@@ -1,5 +1,5 @@
 #[cfg(not(target_arch = "wasm32"))]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
@@ -18,8 +18,10 @@ use zn_base::traits::{SqlBackend, SqlRow, SqlValue};
 pub struct RusqliteBackend {
     conn: RefCell<Connection>,
     path: String,
-    /// Run `PRAGMA optimize` when the connection closes (file-backed library connections).
+    /// Run `PRAGMA optimize` when the connection closes (long-lived file-backed library connections).
     optimize_on_close: bool,
+    /// Tracks whether any query/statement actually ran after opening so idle closes never touch `-wal`.
+    had_queries: Cell<bool>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,17 +36,21 @@ impl RusqliteBackend {
             conn: RefCell::new(conn),
             path: path.to_owned(),
             optimize_on_close: false,
+            had_queries: Cell::new(false),
         })
     }
 
     pub fn open_readonly(path: &str) -> CoreResult<Self> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| CoreError::Sql(e.to_string()))?;
-        Ok(Self {
+        let db = Self {
             conn: RefCell::new(conn),
             path: path.to_owned(),
             optimize_on_close: false,
-        })
+            had_queries: Cell::new(false),
+        };
+        db.execute_batch("PRAGMA busy_timeout = 2000; PRAGMA cache_size = -8192;")?;
+        Ok(db)
     }
 
     pub fn open_in_memory() -> CoreResult<Self> {
@@ -53,15 +59,18 @@ impl RusqliteBackend {
             conn: RefCell::new(conn),
             path: ":memory:".to_owned(),
             optimize_on_close: false,
+            had_queries: Cell::new(false),
         })
     }
 
-    /// Refresh planner statistics now and again when this file-backed connection closes.
+    /// Refresh planner statistics on close when this long-lived file-backed connection ran queries.
+    /// Deliberately does NOT run `PRAGMA optimize;` on open so opening a library never writes
+    /// `sqlite_stat1` into `-wal` and trips file watchers.
     fn enable_optimize(&mut self) -> CoreResult<()> {
         if self.path == ":memory:" {
             return Ok(());
         }
-        self.execute_batch("PRAGMA analysis_limit = 400; PRAGMA optimize;")?;
+        self.execute_batch("PRAGMA analysis_limit = 400;")?;
         self.optimize_on_close = true;
         Ok(())
     }
@@ -79,20 +88,22 @@ impl RusqliteBackend {
             "PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456;",
         )?;
         db.enable_optimize()?;
+        db.had_queries.set(false);
         Ok(db)
     }
 
     /// Opens an already-migrated Zinc library database without re-running migrations or WAL mode switches.
+    /// Does not run `PRAGMA optimize` on open or close so short-lived background connections never
+    /// write `sqlite_stat1` into `-wal` and trigger false external-change reloads.
     pub fn open_existing(path: &str) -> CoreResult<Self> {
-        let mut db = if path == ":memory:" {
+        let db = if path == ":memory:" {
             Self::open_in_memory()?
         } else {
             Self::open_file(path)?
         };
         db.execute_batch(
-            "PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456;",
+            "PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456; PRAGMA analysis_limit = 400;",
         )?;
-        db.enable_optimize()?;
         Ok(db)
     }
 
@@ -374,7 +385,7 @@ fn pragma_columns(backend: &dyn SqlBackend, schema: &str, table: &str) -> CoreRe
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for RusqliteBackend {
     fn drop(&mut self) {
-        if self.optimize_on_close {
+        if self.optimize_on_close && self.had_queries.get() {
             // Best effort: never wait for a lock or fail a close over refreshed query statistics.
             let _ = self.conn.get_mut().execute_batch(
                 "PRAGMA busy_timeout = 0; PRAGMA analysis_limit = 400; PRAGMA optimize;",
@@ -414,6 +425,7 @@ fn from_value_ref(v: ValueRef<'_>) -> SqlValue {
 #[cfg(not(target_arch = "wasm32"))]
 impl SqlBackend for RusqliteBackend {
     fn query_rows(&self, sql: &str, params: &[SqlValue]) -> CoreResult<Vec<SqlRow>> {
+        self.had_queries.set(true);
         let conn = self.conn.borrow();
         let mut stmt = conn
             .prepare_cached(sql)
@@ -441,6 +453,7 @@ impl SqlBackend for RusqliteBackend {
     }
 
     fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
+        self.had_queries.set(true);
         let conn = self.conn.borrow();
         let mut stmt = conn
             .prepare_cached(sql)

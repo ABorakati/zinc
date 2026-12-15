@@ -306,6 +306,10 @@ mod imp {
     // 1. DWM Frame Theme (Windows 10/11 titlebar + border colors)
     // -------------------------------------------------------------------------
 
+    /// Last `(hwnd, dark, caption_rgb, text_rgb, border_rgb)` applied via DWM so repeated
+    /// sync calls with unchanged theme tokens avoid 4 synchronous `DwmSetWindowAttribute` LPCs.
+    static LAST_DWM_THEME: Mutex<Option<(usize, bool, u32, u32, u32)>> = Mutex::new(None);
+
     pub fn apply_dwm_frame_theme(dark: bool, caption_rgb: u32, text_rgb: u32, border_rgb: u32) {
         // SAFETY: Called on the GUI thread; `find_zinc_hwnd` returns null or a valid top-level
         // HWND on this thread, and every `DwmSetWindowAttribute` pointer points to a live `u32`.
@@ -313,6 +317,12 @@ mod imp {
             let hwnd = find_zinc_hwnd();
             if hwnd.is_null() {
                 return;
+            }
+            let key = (hwnd as usize, dark, caption_rgb, text_rgb, border_rgb);
+            if let Ok(guard) = LAST_DWM_THEME.lock() {
+                if *guard == Some(key) {
+                    return;
+                }
             }
             let put = |attr: u32, val: u32| {
                 let _ = DwmSetWindowAttribute(
@@ -326,6 +336,9 @@ mod imp {
             put(DWMWA_CAPTION_COLOR, rgb_to_colorref(caption_rgb));
             put(DWMWA_TEXT_COLOR, rgb_to_colorref(text_rgb));
             put(DWMWA_BORDER_COLOR, rgb_to_colorref(border_rgb));
+            if let Ok(mut guard) = LAST_DWM_THEME.lock() {
+                *guard = Some(key);
+            }
         }
     }
 

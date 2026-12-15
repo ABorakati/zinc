@@ -57,7 +57,9 @@ pub use connector_server::{
     DEFAULT_CONNECTOR_PORT, RevealRequest, UiSelectionSnapshot, UiSelectionState,
     configured_api_port,
 };
-pub use db_watcher::{DEFAULT_POLL_INTERVAL, DbChangeWatcher};
+#[cfg(not(target_arch = "wasm32"))]
+pub use db_watcher::DbSelfWriteState;
+pub use db_watcher::{DEFAULT_POLL_INTERVAL, DbChangeWatcher, DbSelfWriteGuard};
 #[cfg(not(target_arch = "wasm32"))]
 pub use doc_watch_service::{atomic_write_bytes, has_office_lock_file, stat_and_hash_file};
 pub use doc_watch_service::{
@@ -218,6 +220,8 @@ pub struct ServicesManager {
     db_path: Option<String>,
     fulltext_progress: Arc<Mutex<FullTextJobProgress>>,
     sync_conflicts: Arc<Mutex<Vec<SyncConflict>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    db_self_write_state: DbSelfWriteState,
     db_watcher: Option<DbChangeWatcher>,
     watched_folder: Option<WatchedFolderService>,
 }
@@ -236,9 +240,41 @@ impl Default for ServicesManager {
             db_path: None,
             fulltext_progress: Arc::new(Mutex::new(FullTextJobProgress::default())),
             sync_conflicts: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(not(target_arch = "wasm32"))]
+            db_self_write_state: DbSelfWriteState::new(),
             db_watcher: None,
             watched_folder: None,
         }
+    }
+}
+
+/// Snapshot of shared server handles needed to attempt reclaiming the preferred API port off the
+/// UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct ApiRebindRequest {
+    preferred_api: u16,
+    db_path: Option<String>,
+    events: Arc<Mutex<Vec<ConnectorEvent>>>,
+    ui_selection: Arc<UiSelectionState>,
+    sessions: Arc<SessionManager>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ApiRebindRequest {
+    /// Blocking TCP bind + server startup on the preferred API port; call off the UI thread.
+    pub fn try_bind(self) -> Option<ConnectorServerHandle> {
+        ConnectorServerHandle::start_with_shared(
+            ConnectorServerConfig {
+                port: self.preferred_api,
+                fallback_ephemeral: false,
+                retry_preferred: false,
+                db_path: self.db_path,
+            },
+            self.events,
+            self.ui_selection,
+            self.sessions,
+        )
+        .ok()
     }
 }
 
@@ -491,6 +527,52 @@ impl ServicesManager {
         }
     }
 
+    /// Prepares a background rebind request when `api_server` is running on a fallback port so
+    /// TCP bind + listener setup can execute off the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare_api_port_rebind(&self) -> Option<ApiRebindRequest> {
+        let preferred_api = configured_api_port();
+        if preferred_api == 0 {
+            return None;
+        }
+        let needs_rebind = self
+            .api_server
+            .as_ref()
+            .is_some_and(|handle| handle.is_running() && handle.port() != preferred_api);
+        if !needs_rebind {
+            return None;
+        }
+        Some(ApiRebindRequest {
+            preferred_api,
+            db_path: self.db_path.clone(),
+            events: Arc::clone(&self.events),
+            ui_selection: Arc::clone(&self.ui_selection),
+            sessions: Arc::clone(&self.sessions),
+        })
+    }
+
+    /// Installs an API server handle bound off the UI thread and returns the replaced fallback
+    /// handle so the caller can stop it off the UI thread as well.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn install_rebound_api_server(
+        &mut self,
+        new_handle: ConnectorServerHandle,
+    ) -> Option<ConnectorServerHandle> {
+        let preferred_api = configured_api_port();
+        let still_needs_rebind = self
+            .api_server
+            .as_ref()
+            .is_some_and(|handle| handle.is_running() && handle.port() != preferred_api);
+        if !still_needs_rebind {
+            return Some(new_handle);
+        }
+        log::info!(
+            "zn-services: reclaimed preferred API port {}",
+            new_handle.port()
+        );
+        self.api_server.replace(new_handle)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn rebind_api_port_to(&mut self, preferred_api: u16) {
         if preferred_api == 0 {
@@ -651,11 +733,24 @@ impl ServicesManager {
     /// Start watching an on-disk SQLite library file (and its `-wal` companion) for external edits.
     pub fn start_db_watcher(&mut self, db_path: impl Into<PathBuf>) {
         self.stop_db_watcher();
-        self.db_watcher = Some(DbChangeWatcher::start(db_path.into()));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.db_watcher = Some(DbChangeWatcher::start_with_state(
+                db_path.into(),
+                DEFAULT_POLL_INTERVAL,
+                &self.db_self_write_state,
+            ));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.db_watcher = Some(DbChangeWatcher::start(db_path.into()));
+        }
     }
 
     /// Stop the external SQLite database file watcher if running.
     pub fn stop_db_watcher(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.db_self_write_state.bind_watcher(None);
         if let Some(mut watcher) = self.db_watcher.take() {
             watcher.stop();
         }
@@ -672,6 +767,42 @@ impl ServicesManager {
     pub fn acknowledge_db_self_write(&self) {
         if let Some(ref watcher) = self.db_watcher {
             watcher.acknowledge_self_write();
+        }
+    }
+
+    /// Acquires a thread-safe RAII self-write lease suppressing external DB reload alerts while an
+    /// in-process background writer touches SQLite. Dropping the last active guard refreshes the
+    /// watcher's baseline stamp.
+    pub fn begin_db_self_write(&self) -> DbSelfWriteGuard {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.db_self_write_state.begin()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            DbSelfWriteGuard::noop()
+        }
+    }
+
+    /// Alias for [`Self::begin_db_self_write`].
+    pub fn db_self_write_guard(&self) -> DbSelfWriteGuard {
+        self.begin_db_self_write()
+    }
+
+    /// Returns a shareable handle to this manager's DB self-write lease state so a background
+    /// bootstrap `ServicesManager` inherits active leases across fast-boot handoff.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn share_db_self_write_state(&self) -> DbSelfWriteState {
+        self.db_self_write_state.clone()
+    }
+
+    /// Attaches an existing DB self-write lease state (call before starting `db_watcher`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn attach_db_self_write_state(&mut self, state: DbSelfWriteState) {
+        self.db_self_write_state = state;
+        if let Some(ref watcher) = self.db_watcher {
+            self.db_self_write_state
+                .bind_watcher(Some(watcher.shared_handle()));
         }
     }
 

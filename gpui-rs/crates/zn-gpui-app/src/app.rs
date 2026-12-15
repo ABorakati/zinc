@@ -250,6 +250,9 @@ pub struct ZincApp {
     narrow_open_pane: Option<PaneSlot>,
     /// `AppState::shortcuts_revision` the key bindings were last built for.
     applied_shortcuts_revision: u64,
+    /// Last `(dark, canvas, foreground, border)` tuple pushed to `sync_native_window_theme`,
+    /// so unrelated `AppState` notifications skip `EnumThreadWindows` and DWM LPC calls.
+    last_synced_theme_key: Option<(bool, gpui::Hsla, gpui::Hsla, gpui::Hsla)>,
     /// Active OS system tray controller (`BackgroundServiceMode::SystemTray` or `--tray`).
     #[cfg(not(target_arch = "wasm32"))]
     tray: Option<crate::tray::SystemTrayHandle>,
@@ -818,12 +821,21 @@ impl ZincApp {
                 if !state.read(cx).pending_section_moves.is_empty() {
                     this.sync_section_state(cx);
                 }
-                crate::sync_native_window_theme(cx.global::<ThemeTokens>());
+                let theme = cx.global::<ThemeTokens>();
+                let theme_key = (theme.dark, theme.canvas, theme.foreground, theme.border);
+                if this.last_synced_theme_key != Some(theme_key) {
+                    this.last_synced_theme_key = Some(theme_key);
+                    crate::sync_native_window_theme(theme);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if state.update(cx, |st, _| st.take_pending_open_bib_picker()) {
                     this.open_bib_file_picker(cx);
                 }
-                let drag = state.update(cx, |st, _| st.pending_drag_out.take());
+                let drag = if state.read(cx).pending_drag_out.is_some() {
+                    state.update(cx, |st, _| st.pending_drag_out.take())
+                } else {
+                    None
+                };
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some((plain, html)) = drag {
                     let _ = crate::win_native::begin_ole_quick_copy_drag(&plain, &html);
@@ -860,6 +872,7 @@ impl ZincApp {
             last_viewport_narrow: false,
             narrow_open_pane: None,
             applied_shortcuts_revision: shortcuts_revision,
+            last_synced_theme_key: None,
             #[cfg(not(target_arch = "wasm32"))]
             tray: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1025,10 +1038,11 @@ impl ZincApp {
                         file_path: tab.file_path.clone().unwrap_or_default(),
                     }
                 } else {
+                    let url = state.read(cx).resolve_snapshot_url(&tab.id, &tab.item_key);
                     WebTabKind::Snapshot {
                         title: tab.title.clone(),
                         file_path: tab.file_path.clone(),
-                        url: None,
+                        url,
                     }
                 };
                 let id = tab.id.clone();
@@ -3774,8 +3788,10 @@ impl ZincApp {
                 }
                 if let Some(ref hk) = self.global_hotkey {
                     let status_text = hk.status().summary();
-                    self.state
-                        .update(cx, |s, cx| s.set_universal_hotkey_status(status_text, cx));
+                    if self.state.read(cx).universal_hotkey_status != status_text {
+                        self.state
+                            .update(cx, |s, cx| s.set_universal_hotkey_status(status_text, cx));
+                    }
                     if hk.take_triggered() {
                         // Open ONLY the floating citation picker without lifting the main library window.
                         self.state
@@ -3786,17 +3802,21 @@ impl ZincApp {
                 if self.global_hotkey.is_some() {
                     self.stop_global_hotkey();
                 }
-                self.state
-                    .update(cx, |s, cx| s.set_universal_hotkey_status("Disabled".into(), cx));
+                if self.state.read(cx).universal_hotkey_status != "Disabled" {
+                    self.state
+                        .update(cx, |s, cx| s.set_universal_hotkey_status("Disabled".into(), cx));
+                }
             }
         }
 
         // Interactive word-processor dialogs are hosted in their own compact floating OS window
         // by `sync_integration_dialog_window` (invoked outside `window.update` so `cx.open_window`
         // never re-enters an active main-window borrow), keeping the main library hidden/behind.
-        let _ = self
-            .state
-            .update(cx, |s, _| s.take_pending_window_activate());
+        if self.state.read(cx).pending_window_activate {
+            let _ = self
+                .state
+                .update(cx, |s, _| s.take_pending_window_activate());
+        }
 
         // "Open in Zinc" (browser connector, Word, a local API client) brings the library
         // window to the front, where the list already shows the revealed item.

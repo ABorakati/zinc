@@ -10,7 +10,7 @@ use zn_ui_theme::{icon, item_type_icon, item_type_label, with_alpha, ThemeTokens
 
 use crate::util::{
     container_venue, data_str, has_pdf_attachment, header_authors, primary_attachment,
-    reader_button_label, venue_rest_parts, MAX_HEADER_AUTHORS,
+    reader_button_icon, reader_button_label, venue_rest_parts, MAX_HEADER_AUTHORS,
 };
 use crate::ItemPaneView;
 
@@ -500,7 +500,7 @@ pub fn render_header(
                     s.open_attachment_tab(&att_key, &tab_title, &parent_key, cx);
                 });
             }))
-            .child(icon("book-open", 13., theme.primary_foreground))
+            .child(icon(reader_button_icon(&att), 13., theme.primary_foreground))
             .child(
                 div()
                     .text_size(px(12. * theme.scale))

@@ -757,7 +757,9 @@ impl AppState {
             .to_owned();
         let short_folder = abbreviate_folder_path(&candidate.folder_path);
 
+        let db_guard = self.services.begin_db_self_write();
         let import_job = cx.background_executor().spawn(async move {
+            let _db_guard = db_guard;
             import_watched_file_blocking(&db_path, library_id, base_dir.as_deref(), &cand_bg)
         });
 
@@ -778,7 +780,7 @@ impl AppState {
                         .services
                         .mark_watched_file_processed(&candidate, ProcessedStatus::Imported);
                     state.services.acknowledge_db_self_write();
-                    state.reload_all_sync();
+                    state.reload_all_async(cx);
 
                     if candidate.auto_retrieve_metadata && outcome.is_pdf {
                         let inputs =
@@ -855,8 +857,7 @@ impl AppState {
                         } else {
                             parent_title
                         };
-                        state.reload_all_sync();
-                        state.load_selected_detail_sync();
+                        state.reload_all_async(cx);
                         state.auto_organize_new_attachments(vec![parent_key.clone()], cx);
                         state.watched_folders_rt.push_activity(WatchedImportActivity {
                             file_name: file_name.clone(),
