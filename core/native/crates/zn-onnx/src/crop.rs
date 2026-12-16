@@ -741,7 +741,7 @@ mod tests {
             let expected_ink = val < INK_THRESHOLD;
             assert_eq!(expected_ink, val <= 244);
             for channel in 0..3usize {
-                for &alpha in &alpha_vals {
+                for &alpha in alpha_vals {
                     let mut px = [255u8, 255, 255, alpha];
                     px[channel] = val;
                     for lane in 0..lane_count {
@@ -756,7 +756,7 @@ mod tests {
         }
 
         // Explicitly confirm white & threshold-245 pixels with alpha=0 never register as ink.
-        for &alpha in &alpha_vals {
+        for &alpha in alpha_vals {
             for px in backing[align_off..end].chunks_exact_mut(4) {
                 px.copy_from_slice(&[245, 245, 245, alpha]);
             }
