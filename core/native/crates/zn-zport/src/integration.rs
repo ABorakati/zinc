@@ -2269,6 +2269,7 @@ pub enum GetFieldsTextMode {
     AllEditable,
 }
 
+#[derive(Debug)]
 pub enum StepOutput {
     ClientCommand(ClientCommand),
     WaitingForDialog(PendingDialogInfo),

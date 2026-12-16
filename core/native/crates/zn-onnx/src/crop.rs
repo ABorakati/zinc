@@ -631,10 +631,23 @@ mod tests {
         // 1. Every byte alignment offset 0..32 with 0x00 (ink) canary bytes before and after
         //    proves unaligned loads stay strictly within slice bounds (Miri Tree Borrows).
         let canary_pad = 32usize;
-        for w in [1usize, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 64, 73] {
+        let align_widths: &[usize] = if cfg!(miri) {
+            &[1, 7, 8, 9, 16, 17, 33]
+        } else {
+            &[1, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 64, 73]
+        };
+        let align_offsets: &[usize] = if cfg!(miri) {
+            &[0, 1, 3, 4, 7, 15, 16, 31]
+        } else {
+            &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31,
+            ]
+        };
+        for &w in align_widths {
             let row_bytes = w * 4;
             let mut backing = vec![0u8; canary_pad + row_bytes + canary_pad];
-            for align_off in 0..32usize {
+            for &align_off in align_offsets {
                 backing.fill(0u8);
                 let end = align_off + row_bytes;
                 fill_white_zero_alpha(&mut backing[align_off..end]);
@@ -667,8 +680,14 @@ mod tests {
             }
         }
 
-        // 2. Exhaustive widths 1..=73: blank, every single-ink column, and multi-ink pairs.
-        for w in 1..=73usize {
+        // 2. Exhaustive widths 1..=73 on native (representative SIMD boundary widths under Miri):
+        //    blank, single-ink columns, and multi-ink pairs.
+        let sweep_widths: Vec<usize> = if cfg!(miri) {
+            vec![1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33]
+        } else {
+            (1..=73).collect()
+        };
+        for w in sweep_widths {
             let align_off = w % 32;
             let row_bytes = w * 4;
             let mut backing = vec![0u8; align_off + row_bytes + 32];
@@ -707,7 +726,11 @@ mod tests {
         // 3. Exhaustive threshold boundary values in each BGR channel x adversarial alpha
         //    across all 8 SIMD lanes and 3 scalar tail lanes (width = 11, unaligned offset = 3).
         let boundary_vals = [0u8, 1, 243, 244, 245, 246, 254, 255];
-        let alpha_vals = [0u8, 1, 127, 244, 245, 255];
+        let alpha_vals: &[u8] = if cfg!(miri) {
+            &[0, 244, 255]
+        } else {
+            &[0, 1, 127, 244, 245, 255]
+        };
         let lane_count = 11usize;
         let align_off = 3usize;
         let mut backing = vec![0u8; align_off + lane_count * 4 + 32];
@@ -741,7 +764,8 @@ mod tests {
         }
 
         // 4. Multi-row full-image crop_and_trim_bgra equivalence at every column x in 0..w.
-        for w in [9u32, 16, 25, 33] {
+        let multi_widths: &[u32] = if cfg!(miri) { &[9, 17] } else { &[9, 16, 25, 33] };
+        for &w in multi_widths {
             let h = 5u32;
             let mut img = vec![0u8; (w as usize) * (h as usize) * 4];
             fill_white_zero_alpha(&mut img);
@@ -788,7 +812,12 @@ mod tests {
             px.copy_from_slice(&[0, 0, 0, 255]);
         }
         for ly in 0..crop_h {
-            for lx in 0..crop_w {
+            let subrect_cols: Vec<u32> = if cfg!(miri) {
+            vec![0, 1, 7, 8, 15, 16, 31, 32]
+        } else {
+            (0..crop_w).collect()
+        };
+        for lx in subrect_cols {
                 set_px(&mut img, img_w, crop_x + lx, crop_y + ly, [255, 255, 255, 0]);
             }
         }
@@ -801,7 +830,12 @@ mod tests {
             [245, 245, 245, 0],
         );
 
-        for lx in 0..crop_w {
+        let subrect_cols: Vec<u32> = if cfg!(miri) {
+            vec![0, 1, 7, 8, 15, 16, 31, 32]
+        } else {
+            (0..crop_w).collect()
+        };
+        for lx in subrect_cols {
             // Single ink pixel inside sub-rect at local (lx, 3)
             set_px(&mut img, img_w, crop_x + lx, crop_y + 3, [255, 244, 255, 0]);
             let sub = extract_subrect(&img, img_w, crop_x, crop_y, crop_w, crop_h);
