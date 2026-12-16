@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 gpui.workspace = true
 hayro.workspace = true
+pic-scale.workspace = true
 image.workspace = true
 smallvec.workspace = true
 serde.workspace = true

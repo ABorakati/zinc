@@ -1588,16 +1588,40 @@ fn downscale_figure_render_image(img: Arc<RenderImage>) -> Arc<RenderImage> {
     let Some(bytes) = img.as_bytes(0) else {
         return img;
     };
-    let Some(src) = image::RgbaImage::from_raw(w, h, bytes.to_vec()) else {
-        return img;
-    };
     let scale = (MAX_READING_FIGURE_PX as f32 / w.max(h) as f32).min(1.0);
     let nw = ((w as f32 * scale).round() as u32).clamp(1, MAX_READING_FIGURE_PX);
     let nh = ((h as f32 * scale).round() as u32).clamp(1, MAX_READING_FIGURE_PX);
-    // `RenderImage` holds BGRA8 pixels in an `RgbaImage` buffer; bilinear resampling treats each
-    // channel independently so BGRA8 byte order is preserved.
-    let resized = image::imageops::resize(&src, nw, nh, image::imageops::FilterType::Triangle);
-    Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(resized)]))
+    // `RenderImage` holds BGRA8 pixels in an `RgbaImage` buffer; bilinear resampling with
+    // `premultiply_alpha = false` treats each channel independently so BGRA8 byte order is
+    // preserved without cloning the source buffer.
+    let scaler = pic_scale::Scaler::new(pic_scale::ResamplingFunction::Bilinear)
+        .set_threading_policy(pic_scale::ThreadingPolicy::Single);
+    if let Ok(src_store) =
+        pic_scale::ImageStore::<u8, 4>::from_slice(bytes, w as usize, h as usize)
+    {
+        let mut dst_buf = vec![0u8; (nw as usize) * (nh as usize) * 4];
+        let resampled = {
+            if let Ok(mut dst_store) = pic_scale::ImageStoreMut::<u8, 4>::from_slice(
+                &mut dst_buf,
+                nw as usize,
+                nh as usize,
+            ) && let Ok(plan) =
+                scaler.plan_rgba_resampling(src_store.size(), dst_store.size(), false)
+            {
+                plan.resample(&src_store, &mut dst_store).is_ok()
+            } else {
+                false
+            }
+        };
+        if resampled
+            && let Some(resized) = image::RgbaImage::from_raw(nw, nh, dst_buf)
+        {
+            return Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+                resized
+            )]));
+        }
+    }
+    img
 }
 
 /// Slim library entry snapshot passed to background threads for off-thread reference matching.
@@ -10933,5 +10957,57 @@ mod tests {
         )
         .expect("exact thumb");
         assert!(Arc::ptr_eq(&pick_exact, &exact_thumb));
+    }
+
+    #[test]
+    fn proof_downscale_figure_render_image_bounds_and_preserves_bgra_channels() {
+        let make_solid_bgra = |w: u32, h: u32, bgra: [u8; 4]| -> Arc<RenderImage> {
+            let pixel_count = (w as usize) * (h as usize);
+            let mut raw = Vec::with_capacity(pixel_count * 4);
+            for _ in 0..pixel_count {
+                raw.extend_from_slice(&bgra);
+            }
+            let rgba = image::RgbaImage::from_raw(w, h, raw).expect("valid rgba dimensions");
+            Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(rgba)]))
+        };
+
+        // Images at or below 1400x1400 must be returned untouched without reallocation.
+        for (w, h) in [(640, 480), (1400, 900), (1400, 1400)] {
+            let src = make_solid_bgra(w, h, [24, 137, 211, 255]);
+            let out = downscale_figure_render_image(Arc::clone(&src));
+            assert!(
+                Arc::ptr_eq(&out, &src),
+                "image {w}x{h} <= {MAX_READING_FIGURE_PX} must be returned untouched"
+            );
+        }
+
+        // Oversized landscape and portrait BGRA8 images must downscale into <= 1400 max dim
+        // while preserving distinct [B, G, R, A] channels without channel swapping.
+        let color = [24u8, 137, 211, 255];
+        for (src_w, src_h, exp_w, exp_h) in [
+            (2800u32, 1400u32, 1400i32, 700i32),
+            (1600u32, 2400u32, 933i32, 1400i32),
+        ] {
+            let src = make_solid_bgra(src_w, src_h, color);
+            let out = downscale_figure_render_image(Arc::clone(&src));
+            assert!(!Arc::ptr_eq(&out, &src));
+            let sz = out.size(0);
+            assert_eq!(sz.width.0, exp_w);
+            assert_eq!(sz.height.0, exp_h);
+            assert!(sz.width.0 <= MAX_READING_FIGURE_PX as i32);
+            assert!(sz.height.0 <= MAX_READING_FIGURE_PX as i32);
+
+            let bytes = out.as_bytes(0).expect("downscaled BGRA bytes");
+            assert_eq!(bytes.len(), (exp_w as usize) * (exp_h as usize) * 4);
+            for (idx, px) in bytes.chunks_exact(4).enumerate() {
+                assert!(
+                    px[0].abs_diff(color[0]) <= 1
+                        && px[1].abs_diff(color[1]) <= 1
+                        && px[2].abs_diff(color[2]) <= 1
+                        && px[3].abs_diff(color[3]) <= 1,
+                    "BGRA channel mismatch at pixel {idx} for {src_w}x{src_h}: got {px:?}, expected {color:?}"
+                );
+            }
+        }
     }
 }

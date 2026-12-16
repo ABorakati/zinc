@@ -731,6 +731,7 @@ pub fn system_now_ms() -> i64 {
 struct Ctx<'a> {
     db: Option<&'a dyn SqlBackend>,
     has_quick_all: bool,
+    has_zn_funcs: bool,
     opts: SearchOptions,
     now_ms: i64,
     ps: Vec<SqlValue>,
@@ -795,6 +796,10 @@ fn json_prefilter(c: &mut Ctx<'_>, a: &str, v: &str) -> String {
             if c.has_quick_all && a == "i" && token.is_ascii() && token.len() >= 3 {
                 let p = c.push_text(fts5_escape_trigram(token));
                 return format!("i.rowid IN (SELECT rowid FROM quick_all WHERE quick_all MATCH {p}) AND ");
+            }
+            if c.has_zn_funcs && token.is_ascii() {
+                let p = c.push_text(token.to_ascii_lowercase());
+                return format!("zn_icontains({a}.data, {p}) AND ");
             }
             let p = c.push_text(format!("%{}%", like_esc(token)));
             format!("{a}.data LIKE {p} {ESC} AND ")
@@ -867,7 +872,13 @@ fn year_pred(c: &mut Ctx<'_>, a: &str, op: Operator, v: &str) -> CoreResult<Stri
     Ok(format!("{a}.year {sym} {p}"))
 }
 
-fn norm_date(raw: &str, year_expr: Option<&str>) -> String {
+fn norm_date(c: &Ctx<'_>, raw: &str, year_expr: Option<&str>) -> String {
+    if c.has_zn_funcs {
+        return match year_expr {
+            Some(ye) => format!("zn_iso_date_fb({raw}, {ye})"),
+            None => format!("zn_iso_date({raw})"),
+        };
+    }
     let tail = match year_expr {
         Some(ye) => format!("CAST({ye} AS TEXT)"),
         None => format!("CASE WHEN {raw} GLOB '[0-9][0-9][0-9][0-9]' THEN {raw} END"),
@@ -900,7 +911,7 @@ fn date_pred(
         } else {
             None
         };
-        norm_date(&spec.expr(a), year_expr.as_deref())
+        norm_date(c, &spec.expr(a), year_expr.as_deref())
     };
     if op == Operator::IsInTheLast {
         let cutoff = parse_in_the_last(v, c.now_ms)?;
@@ -959,12 +970,12 @@ fn any_field_pred(c: &mut Ctx<'_>, a: &str, op: Operator, v: &str) -> CoreResult
     );
     let creators = creator_pred_inner(c, a, op, v, false)?;
     let tags = tag_pred(c, a, op, v)?;
-    // Keep `tags` outside `quick_all` since `quick_all` indexes `items.data` fields & creators,
-    // whereas `item_tags` can contain tags not mirrored in `items.data`.
-    if pre.contains("quick_all") {
+    // Keep `tags` outside any `items.data` prefilter (`quick_all`, `zn_icontains`, or `LIKE`),
+    // because `item_tags` can contain tags not mirrored in `items.data`.
+    if !pre.is_empty() {
         Ok(format!("(({pre}({fields} OR {creators})) OR {tags})"))
     } else {
-        Ok(format!("({pre}({fields} OR {creators} OR {tags}))"))
+        Ok(format!("({fields} OR {creators} OR {tags})"))
     }
 }
 
@@ -973,6 +984,7 @@ pub fn compile_any_field_contains(v: &str, params: &mut Vec<SqlValue>) -> CoreRe
     let mut ctx = Ctx {
         db: None,
         has_quick_all: false,
+        has_zn_funcs: false,
         opts: DEFAULT_OPTIONS,
         now_ms: 0,
         ps: std::mem::take(params),
@@ -1057,9 +1069,13 @@ fn note_pred(c: &mut Ctx<'_>, v: &str) -> String {
     } else {
         format!("{} OR ", fts_pred(c, "notes", v))
     };
-    let p = c.push_text(format!("%{}%", like_esc(v)));
-    let standalone =
-        format!("(i.item_type = 'note' AND json_extract(i.data, '$.note') LIKE {p} {ESC})");
+    let standalone = if c.has_zn_funcs && v.is_ascii() && !v.contains('\0') {
+        let p = c.push_text(v.to_ascii_lowercase());
+        format!("(i.item_type = 'note' AND zn_icontains(json_extract(i.data, '$.note'), {p}))")
+    } else {
+        let p = c.push_text(format!("%{}%", like_esc(v)));
+        format!("(i.item_type = 'note' AND json_extract(i.data, '$.note') LIKE {p} {ESC})")
+    };
     format!("({fts}{standalone})")
 }
 
@@ -1234,11 +1250,11 @@ fn condition_clause(c: &mut Ctx<'_>, cond: &SearchCondition) -> CoreResult<Strin
     }
 }
 
-/// Compile a `SearchDefinition` at explicit UTC timestamp `now_ms` (wasm32-safe).
-pub fn compile_search(
+fn compile_search_inner(
     db: &dyn SqlBackend,
     def: &SearchDefinition,
     now_ms: i64,
+    has_zn_funcs_override: Option<bool>,
 ) -> CoreResult<CompiledSearch> {
     let val = serde_json::to_value(def)?;
     let normalized = normalize_search(&val)?;
@@ -1256,9 +1272,12 @@ pub fn compile_search(
         });
     }
     let has_quick_all = zn_db::migrations::has_quick_all(db).unwrap_or(false);
+    let has_zn_funcs = has_zn_funcs_override
+        .unwrap_or_else(|| db.query_rows("SELECT zn_icontains('', '')", &[]).is_ok());
     let mut c = Ctx {
         db: Some(db),
         has_quick_all,
+        has_zn_funcs,
         opts: normalized.options,
         now_ms,
         ps: Vec::new(),
@@ -1278,6 +1297,15 @@ pub fn compile_search(
         include_trash: c.opts.include_trash,
         empty: false,
     })
+}
+
+/// Compile a `SearchDefinition` at explicit UTC timestamp `now_ms` (wasm32-safe).
+pub fn compile_search(
+    db: &dyn SqlBackend,
+    def: &SearchDefinition,
+    now_ms: i64,
+) -> CoreResult<CompiledSearch> {
+    compile_search_inner(db, def, now_ms, None)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2924,5 +2952,303 @@ mod tests {
             DEFAULT_OPTIONS
         )
         .is_empty());
+    }
+
+    #[test]
+    fn proof_compile_search_zn_funcs_vs_pure_sql_exact_result_equivalence() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let recent_iso = format_iso_utc_secs(NOW_MS - 2 * 86_400_000);
+        let recent_day = &recent_iso[..10];
+
+        // 1. Standard item with 2-char tokens, full ISO date, creators, and child items
+        insert_item(
+            &db,
+            json!({
+                "key": "EQ000001",
+                "itemType": "journalArticle",
+                "title": "Deep learning in AI & CT imaging",
+                "creators": [
+                    { "creatorType": "author", "firstName": "Bo", "lastName": "Li" },
+                    { "creatorType": "author", "firstName": "Renée", "lastName": "Müller" }
+                ],
+                "date": "2020-05-01T10:30:00Z",
+                "abstractNote": "100% accuracy on lung_scan benchmarks with path\\v1.",
+                "tags": [{ "tag": "ai" }],
+                "dateAdded": "2024-03-01T00:00:00Z",
+            }),
+            None,
+            0,
+        );
+        // Child attachment & child note to exercise alias `ch` with includeParentsAndChildren
+        insert_attachment(&db, "EQATT001", "EQ000001", "application/pdf");
+        insert_item(
+            &db,
+            json!({
+                "key": "EQNOTE01",
+                "itemType": "note",
+                "note": "<p>Child note with 2-char token ML and 50% gain</p>",
+                "parentItem": "EQ000001",
+            }),
+            Some("EQ000001"),
+            0,
+        );
+
+        // 2. Item with 2-char tag "ml" ONLY in `item_tags` (NOT mirrored in `items.data`!)
+        insert_item(
+            &db,
+            json!({
+                "key": "EQ000002",
+                "itemType": "book",
+                "title": "Classical anatomy atlas",
+                "creators": [{ "creatorType": "author", "firstName": "Ada", "lastName": "Vance" }],
+                "date": "2019",
+                "dateAdded": "2023-06-01T00:00:00Z",
+            }),
+            None,
+            0,
+        );
+        db.execute(
+            "INSERT INTO item_tags(item_key, tag, type) VALUES('EQ000002', 'ml', 0)",
+            &[],
+        )
+        .unwrap();
+
+        // 3. Item with non-ISO date string (falls back to `i.year`) and Unicode title/creator
+        insert_item(
+            &db,
+            json!({
+                "key": "EQ000003",
+                "itemType": "journalArticle",
+                "title": "Café 東京 ΘΕΜΑ がん study",
+                "creators": [{ "creatorType": "author", "firstName": "Søren", "lastName": "Kierkegaard" }],
+                "date": "March 2022",
+                "dateAdded": "2024-04-01T00:00:00Z",
+            }),
+            None,
+            0,
+        );
+
+        // 4. Patent items exercising `filingDate` (year_fallback = false) across valid/partial/invalid dates
+        insert_item(
+            &db,
+            json!({
+                "key": "EQ000004",
+                "itemType": "patent",
+                "title": "Sensor array X",
+                "filingDate": "2021-07",
+                "date": recent_day,
+                "dateAdded": recent_iso,
+            }),
+            None,
+            0,
+        );
+        insert_item(
+            &db,
+            json!({
+                "key": "EQ000005",
+                "itemType": "patent",
+                "title": "Unparseable date patent",
+                "filingDate": "Foo",
+                "date": "someday",
+                "dateAdded": "2022-01-01T00:00:00Z",
+            }),
+            None,
+            0,
+        );
+        insert_item(
+            &db,
+            json!({
+                "key": "EQ000006",
+                "itemType": "patent",
+                "title": "Exact four digit filing year",
+                "filingDate": "2020",
+                "date": "2020",
+                "dateAdded": "2022-06-15T00:00:00Z",
+            }),
+            None,
+            0,
+        );
+
+        // 5. Standalone notes with ASCII, wildcards, and Unicode
+        insert_item(
+            &db,
+            json!({
+                "key": "EQ000007",
+                "itemType": "note",
+                "note": "<p>Standalone ML note with 100% and a_b and path\\x and Café</p>",
+                "dateAdded": "2023-01-01T00:00:00Z",
+            }),
+            None,
+            0,
+        );
+        insert_item(
+            &db,
+            json!({
+                "key": "EQ000008",
+                "itemType": "journalArticle",
+                "title": "Literal wildcard 100% and a_b",
+                "date": "2024-05-17",
+                "dateAdded": "2024-05-17T00:00:00Z",
+            }),
+            None,
+            0,
+        );
+
+        rebuild_search_index(&db).unwrap();
+
+        let lift_opts = SearchOptions {
+            include_parents_and_children: true,
+            ..DEFAULT_OPTIONS
+        };
+        let top_opts = SearchOptions {
+            top_level_only: true,
+            ..DEFAULT_OPTIONS
+        };
+        let any_opts = SearchOptions {
+            match_mode: MatchMode::Any,
+            ..DEFAULT_OPTIONS
+        };
+
+        let exec_compiled = |compiled: &CompiledSearch| -> Vec<String> {
+            let trash_sql = if compiled.include_trash {
+                "1"
+            } else {
+                "i.deleted = 0"
+            };
+            let sql = format!(
+                "SELECT i.key FROM items i WHERE i.parent_key IS NULL AND i.item_type <> 'annotation' AND {trash_sql} AND i.library_id = 1 AND ({}) ORDER BY i.key",
+                compiled.sql
+            );
+            db.query_rows(&sql, &compiled.params)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.get_str("key").unwrap().to_owned())
+                .collect()
+        };
+
+        let queries: Vec<(Vec<SearchCondition>, SearchOptions)> = vec![
+            // 1-char & 2-char tokens (bypass quick_all -> hit zn_icontains vs LIKE)
+            (vec![cond("anyField", Operator::Contains, "ml")], DEFAULT_OPTIONS),
+            (vec![cond("anyField", Operator::Contains, "ai")], DEFAULT_OPTIONS),
+            (vec![cond("anyField", Operator::Contains, "x")], DEFAULT_OPTIONS),
+            (vec![cond("anyField", Operator::DoesNotContain, "ml")], DEFAULT_OPTIONS),
+            (vec![cond("anyField", Operator::Is, "ml")], DEFAULT_OPTIONS),
+            (vec![cond("anyField", Operator::BeginsWith, "ct")], DEFAULT_OPTIONS),
+            // Wildcards `%`, `_`, `\`
+            (vec![cond("anyField", Operator::Contains, "100%")], DEFAULT_OPTIONS),
+            (vec![cond("anyField", Operator::Contains, "lung_scan")], DEFAULT_OPTIONS),
+            (vec![cond("anyField", Operator::Contains, "a_b")], DEFAULT_OPTIONS),
+            (vec![cond("anyField", Operator::Contains, "path\\v1")], DEFAULT_OPTIONS),
+            // Unicode
+            (vec![cond("anyField", Operator::Contains, "Café")], DEFAULT_OPTIONS),
+            (vec![cond("anyField", Operator::Contains, "東京")], DEFAULT_OPTIONS),
+            (vec![cond("anyField", Operator::Contains, "Müller")], DEFAULT_OPTIONS),
+            (vec![cond("anyField", Operator::Contains, "がん")], DEFAULT_OPTIONS),
+            (vec![cond("anyField", Operator::Contains, "かん")], DEFAULT_OPTIONS),
+            // Creators (2-char + Unicode)
+            (vec![cond("creator", Operator::Contains, "li")], DEFAULT_OPTIONS),
+            (vec![cond("creator", Operator::Is, "Bo Li")], DEFAULT_OPTIONS),
+            (vec![cond("creator", Operator::DoesNotContain, "li")], DEFAULT_OPTIONS),
+            (vec![cond("creator", Operator::Contains, "Müller")], DEFAULT_OPTIONS),
+            // Child-item alias `ch` prefilter under includeParentsAndChildren
+            (vec![cond("anyField", Operator::Contains, "EQATT001")], lift_opts),
+            (vec![cond("anyField", Operator::Contains, "50%")], lift_opts),
+            (vec![cond("anyField", Operator::Contains, "ml")], lift_opts),
+            // Standalone notes (`note_pred`)
+            (vec![cond("note", Operator::Contains, "ml")], DEFAULT_OPTIONS),
+            (vec![cond("note", Operator::Contains, "ml")], top_opts),
+            (vec![cond("note", Operator::Contains, "100%")], top_opts),
+            (vec![cond("note", Operator::Contains, "a_b")], top_opts),
+            (vec![cond("note", Operator::Contains, "Café")], top_opts),
+            (vec![cond("note", Operator::DoesNotContain, "ml")], top_opts),
+            // Date operators on `date` (year_fallback = true -> zn_iso_date_fb)
+            (vec![cond("date", Operator::Is, "2020-05-01")], DEFAULT_OPTIONS),
+            (vec![cond("date", Operator::Is, "2020")], DEFAULT_OPTIONS),
+            (vec![cond("date", Operator::IsNot, "2020")], DEFAULT_OPTIONS),
+            (vec![cond("date", Operator::IsBefore, "2021-01-01")], DEFAULT_OPTIONS),
+            (vec![cond("date", Operator::IsAfter, "2021-06")], DEFAULT_OPTIONS),
+            (vec![cond("date", Operator::IsInTheLast, "7 days")], DEFAULT_OPTIONS),
+            // Date operators on `filingDate` (year_fallback = false -> zn_iso_date)
+            (vec![cond("filingDate", Operator::Is, "2020")], DEFAULT_OPTIONS),
+            (vec![cond("filingDate", Operator::Is, "2021-07")], DEFAULT_OPTIONS),
+            (vec![cond("filingDate", Operator::IsNot, "2020")], DEFAULT_OPTIONS),
+            (vec![cond("filingDate", Operator::IsBefore, "2021")], DEFAULT_OPTIONS),
+            (vec![cond("filingDate", Operator::IsAfter, "2020-12-31")], DEFAULT_OPTIONS),
+            (vec![cond("filingDate", Operator::IsInTheLast, "10 years")], DEFAULT_OPTIONS),
+            // Compound ANY/ALL combining zn_icontains + zn_iso_date_fb
+            (
+                vec![
+                    cond("anyField", Operator::Contains, "ml"),
+                    cond("date", Operator::IsAfter, "2021-01-01"),
+                ],
+                any_opts,
+            ),
+        ];
+
+        // Pass 1: with `quick_all` present; Pass 2: after `DROP TABLE quick_all` (unindexed DB).
+        for phase in ["with_quick_all", "without_quick_all"] {
+            if phase == "without_quick_all" {
+                db.execute_batch("DROP TABLE IF EXISTS quick_all;").unwrap();
+            }
+            for (conditions, options) in &queries {
+                let def = SearchDefinition {
+                    conditions: conditions.clone(),
+                    options: *options,
+                };
+                let fast = compile_search_inner(&db, &def, NOW_MS, Some(true)).unwrap();
+                let pure = compile_search_inner(&db, &def, NOW_MS, Some(false)).unwrap();
+                assert!(
+                    !pure.sql.contains("zn_icontains") && !pure.sql.contains("zn_iso_date"),
+                    "pure SQL path leaked custom function on {phase} {conditions:?}: {}",
+                    pure.sql
+                );
+                let fast_keys = exec_compiled(&fast);
+                let pure_keys = exec_compiled(&pure);
+                assert_eq!(
+                    fast_keys, pure_keys,
+                    "result mismatch ({phase}) for {conditions:?} {options:?}\nfast={}\npure={}",
+                    fast.sql, pure.sql
+                );
+            }
+
+            // Specifically verify `item_tags`-only 2-char tag "ml" is found on EQ000002 in BOTH paths
+            // and auto-detected `compile_search` emits `zn_icontains`.
+            let ml_def = SearchDefinition {
+                conditions: vec![cond("anyField", Operator::Contains, "ml")],
+                options: DEFAULT_OPTIONS,
+            };
+            let auto_ml = compile_search(&db, &ml_def, NOW_MS).unwrap();
+            assert!(
+                auto_ml.sql.contains("zn_icontains("),
+                "expected auto-detected zn_icontains on RusqliteBackend ({phase}): {}",
+                auto_ml.sql
+            );
+            let ml_keys = exec_compiled(&auto_ml);
+            assert!(
+                ml_keys.contains(&"EQ000002".to_owned()),
+                "item_tags-only 2-char tag must match EQ000002 ({phase}): {ml_keys:?}"
+            );
+
+            // Verify auto-detected date search emits `zn_iso_date_fb` / `zn_iso_date`.
+            let date_def = SearchDefinition {
+                conditions: vec![
+                    cond("date", Operator::IsAfter, "2020"),
+                    cond("filingDate", Operator::IsBefore, "2022"),
+                ],
+                options: DEFAULT_OPTIONS,
+            };
+            let auto_date = compile_search(&db, &date_def, NOW_MS).unwrap();
+            assert!(
+                auto_date.sql.contains("zn_iso_date_fb(") && auto_date.sql.contains("zn_iso_date("),
+                "expected zn_iso_date_fb and zn_iso_date ({phase}): {}",
+                auto_date.sql
+            );
+        }
+
+        // Verify `compile_any_field_contains` (where `db: None`) stays pure SQL (WASM-safe).
+        let mut params = Vec::new();
+        let no_db_sql = compile_any_field_contains("ml", &mut params).unwrap();
+        assert!(!no_db_sql.contains("zn_icontains"), "no_db_sql={no_db_sql}");
+        assert!(no_db_sql.contains("LIKE"), "no_db_sql={no_db_sql}");
     }
 }

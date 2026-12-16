@@ -1782,6 +1782,7 @@ impl ItemPaneView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         self.ensure_native_editor(window, cx);
+        self.attachment_previews.drain_pending_gpu_drops(window);
         self.open_pending_title_edit(window, cx);
         self.open_pending_attach_form(window, cx);
         self.open_pending_section_jump(cx);

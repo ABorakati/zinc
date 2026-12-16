@@ -681,34 +681,79 @@ pub(crate) fn attachment_from_raw(
     }
 }
 
+#[inline]
+fn swar_has_json_escape(w: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const SP: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = LO * (b'"' as u64);
+    const BACKSLASH: u64 = LO * (b'\\' as u64);
+
+    let lt20 = w.wrapping_sub(SP) & !w & HI;
+    let xq = w ^ QUOTE;
+    let has_q = xq.wrapping_sub(LO) & !xq & HI;
+    let xb = w ^ BACKSLASH;
+    let has_b = xb.wrapping_sub(LO) & !xb & HI;
+    (lt20 | has_q | has_b) != 0
+}
+
 pub(crate) fn write_json_str(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(s.len() + 2);
     out.push('"');
     let bytes = s.as_bytes();
-    let mut last = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc = match b {
-            b'"' => Some("\\\""),
-            b'\\' => Some("\\\\"),
-            b'\n' => Some("\\n"),
-            b'\r' => Some("\\r"),
-            b'\t' => Some("\\t"),
-            0x08 => Some("\\b"),
-            0x0c => Some("\\f"),
-            0x00..=0x1f => {
-                out.push_str(&s[last..i]);
-                out.push_str(&format!("\\u{:04x}", b));
-                last = i + 1;
-                continue;
+    let len = bytes.len();
+    let mut clean_start = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        while i + 8 <= len {
+            let Ok(chunk) = <[u8; 8]>::try_from(&bytes[i..i + 8]) else {
+                break;
+            };
+            if swar_has_json_escape(u64::from_ne_bytes(chunk)) {
+                break;
             }
-            _ => None,
-        };
-        if let Some(e) = esc {
-            out.push_str(&s[last..i]);
-            out.push_str(e);
-            last = i + 1;
+            i += 8;
+        }
+        let end_scan = (i + 8).min(len);
+        while i < end_scan {
+            let b = bytes[i];
+            if b == b'"' || b == b'\\' || b < 0x20 {
+                if clean_start < i {
+                    out.push_str(&s[clean_start..i]);
+                }
+                match b {
+                    b'"' => out.push_str("\\\""),
+                    b'\\' => out.push_str("\\\\"),
+                    b'\n' => out.push_str("\\n"),
+                    b'\r' => out.push_str("\\r"),
+                    b'\t' => out.push_str("\\t"),
+                    0x08 => out.push_str("\\b"),
+                    0x0c => out.push_str("\\f"),
+                    _ => {
+                        let buf = [
+                            b'\\',
+                            b'u',
+                            b'0',
+                            b'0',
+                            HEX[(b >> 4) as usize],
+                            HEX[(b & 0x0f) as usize],
+                        ];
+                        if let Ok(esc) = std::str::from_utf8(&buf) {
+                            out.push_str(esc);
+                        }
+                    }
+                }
+                i += 1;
+                clean_start = i;
+                break;
+            }
+            i += 1;
         }
     }
-    out.push_str(&s[last..]);
+    if clean_start < len {
+        out.push_str(&s[clean_start..]);
+    }
     out.push('"');
 }
 
@@ -877,4 +922,59 @@ pub(crate) fn write_parsed_item_full_json(
 mod parity_names_tests {
     use super::*;
     include!("parity_names_tests.rs");
+}
+
+#[cfg(test)]
+mod json_str_proof_tests {
+    use super::write_json_str;
+
+    fn assert_matches_serde_json(s: &str) {
+        let mut out = String::new();
+        write_json_str(&mut out, s);
+        let expected = serde_json::to_string(s).expect("serde_json::to_string");
+        assert_eq!(out, expected, "JSON encoding mismatch for {s:?}");
+        let decoded: String =
+            serde_json::from_str(&out).expect("write_json_str must produce valid JSON");
+        assert_eq!(decoded, s, "JSON round-trip mismatch for {s:?}");
+    }
+
+    #[test]
+    fn proof_write_json_str_fast_span_matches_serde_json() {
+        // 1. Clean ASCII strings across all lengths 0..=129 (covers every SWAR lane alignment)
+        for len in 0..=129 {
+            let s: String = (0..len)
+                .map(|idx| (b'A' + (idx % 26) as u8) as char)
+                .collect();
+            assert_matches_serde_json(&s);
+        }
+
+        // 2. Every control byte 0x00..=0x1F plus `"` and `\` across all 8 SWAR lane offsets
+        let mut specials: Vec<u8> = (0x00u8..=0x1fu8).collect();
+        specials.push(b'"');
+        specials.push(b'\\');
+        for &sp in &specials {
+            let ch = sp as char;
+            assert_matches_serde_json(&ch.to_string());
+            for prefix_len in 0..=16 {
+                let mut s = "x".repeat(prefix_len);
+                s.push(ch);
+                s.push_str("tail_clean_span_1234567890");
+                assert_matches_serde_json(&s);
+            }
+        }
+
+        // 3. Combined escapes: \b, \f, \n, \r, \t, \u0000, \u001f, ", \
+        let mixed = "prefix\u{0008}\u{000c}\n\r\t\u{0000}\u{001f}\"\\middle_clean_0123456789abcdef\"\\suffix";
+        assert_matches_serde_json(mixed);
+
+        // 4. Multi-byte UTF-8 (2-, 3-, and 4-byte codepoints across SWAR word boundaries)
+        for pad in 0..=8 {
+            let s = format!(
+                "{}café naïve 中文 Ελληνικά 🧪 \"quote\" \\slash\n\u{0000}\u{001f}{}",
+                "a".repeat(pad),
+                "日本語🧪".repeat(12)
+            );
+            assert_matches_serde_json(&s);
+        }
+    }
 }

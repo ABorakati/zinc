@@ -1,7 +1,9 @@
 //! Fast native BGRA8 region cropping and white-margin trimming.
 //!
 //! Mirrors the exact pixel semantics of `gpui-ui/src/reader/structure/regions.ts`
-//! (`trimWhite`) in pure Rust with single-pass scanline copies and zero `unsafe`.
+//! (`trimWhite`) in pure Rust with single-pass scanline copies and SIMD row
+//! scanners (runtime-dispatched AVX2 on `x86_64`, NEON on `aarch64`, and a
+//! portable scalar fallback for `wasm32` and other targets).
 
 use zn_base::error::{CoreError, CoreResult};
 
@@ -10,6 +12,268 @@ pub const DEFAULT_TRIM_MARGIN: u32 = 6;
 
 /// Pixel luminance channel threshold below which a BGRA pixel counts as ink.
 const INK_THRESHOLD: u8 = 245;
+
+#[inline]
+fn is_ink(px: &[u8]) -> bool {
+    px[0] < INK_THRESHOLD || px[1] < INK_THRESHOLD || px[2] < INK_THRESHOLD
+}
+
+#[inline]
+fn row_has_ink_scalar(row: &[u8]) -> bool {
+    row.chunks_exact(4).any(is_ink)
+}
+
+#[inline]
+fn row_first_ink_scalar(row: &[u8]) -> Option<usize> {
+    row.chunks_exact(4).position(is_ink)
+}
+
+#[inline]
+fn row_last_ink_scalar(row: &[u8]) -> Option<usize> {
+    row.chunks_exact(4).rposition(is_ink)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn row_has_ink_avx2(row: &[u8]) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_ps,
+        _mm256_or_si256, _mm256_set1_epi8, _mm256_set1_epi32, _mm256_setzero_si256,
+        _mm256_subs_epu8,
+    };
+
+    let chunks = row.chunks_exact(32);
+    let rem = chunks.remainder();
+    // SAFETY: Caller verified AVX2 support; every `chunks_exact(32)` slice
+    // has 32 readable bytes valid for unaligned `_mm256_loadu_si256`.
+    unsafe {
+        let alpha_ff = _mm256_set1_epi32(0xFF00_0000_u32 as i32);
+        let v_thresh = _mm256_set1_epi8(INK_THRESHOLD as i8);
+        let v_zero = _mm256_setzero_si256();
+        for chunk in chunks {
+            let px = _mm256_loadu_si256(chunk.as_ptr().cast::<__m256i>());
+            let masked = _mm256_or_si256(px, alpha_ff);
+            let diff = _mm256_subs_epu8(v_thresh, masked);
+            let eq_zero = _mm256_cmpeq_epi32(diff, v_zero);
+            let blank_mask = _mm256_movemask_ps(_mm256_castsi256_ps(eq_zero)) as u32;
+            if ((!blank_mask) & 0xFF) != 0 {
+                return true;
+            }
+        }
+    }
+    row_has_ink_scalar(rem)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn row_first_ink_avx2(row: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_ps,
+        _mm256_or_si256, _mm256_set1_epi8, _mm256_set1_epi32, _mm256_setzero_si256,
+        _mm256_subs_epu8,
+    };
+
+    let chunks = row.chunks_exact(32);
+    let rem = chunks.remainder();
+    let full_pixels = chunks.len() * 8;
+    // SAFETY: Caller verified AVX2 support; every `chunks_exact(32)` slice
+    // has 32 readable bytes valid for unaligned `_mm256_loadu_si256`.
+    unsafe {
+        let alpha_ff = _mm256_set1_epi32(0xFF00_0000_u32 as i32);
+        let v_thresh = _mm256_set1_epi8(INK_THRESHOLD as i8);
+        let v_zero = _mm256_setzero_si256();
+        for (chunk_idx, chunk) in chunks.enumerate() {
+            let px = _mm256_loadu_si256(chunk.as_ptr().cast::<__m256i>());
+            let masked = _mm256_or_si256(px, alpha_ff);
+            let diff = _mm256_subs_epu8(v_thresh, masked);
+            let eq_zero = _mm256_cmpeq_epi32(diff, v_zero);
+            let blank_mask = _mm256_movemask_ps(_mm256_castsi256_ps(eq_zero)) as u32;
+            let ink_mask = (!blank_mask) & 0xFF;
+            if ink_mask != 0 {
+                return Some(chunk_idx * 8 + ink_mask.trailing_zeros() as usize);
+            }
+        }
+    }
+    row_first_ink_scalar(rem).map(|off| full_pixels + off)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn row_last_ink_avx2(row: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_ps,
+        _mm256_or_si256, _mm256_set1_epi8, _mm256_set1_epi32, _mm256_setzero_si256,
+        _mm256_subs_epu8,
+    };
+
+    let chunks = row.chunks_exact(32);
+    let rem = chunks.remainder();
+    let full_pixels = chunks.len() * 8;
+    if let Some(off) = row_last_ink_scalar(rem) {
+        return Some(full_pixels + off);
+    }
+    // SAFETY: Caller verified AVX2 support; every `chunks_exact(32)` slice
+    // has 32 readable bytes valid for unaligned `_mm256_loadu_si256`.
+    unsafe {
+        let alpha_ff = _mm256_set1_epi32(0xFF00_0000_u32 as i32);
+        let v_thresh = _mm256_set1_epi8(INK_THRESHOLD as i8);
+        let v_zero = _mm256_setzero_si256();
+        for (chunk_idx, chunk) in chunks.enumerate().rev() {
+            let px = _mm256_loadu_si256(chunk.as_ptr().cast::<__m256i>());
+            let masked = _mm256_or_si256(px, alpha_ff);
+            let diff = _mm256_subs_epu8(v_thresh, masked);
+            let eq_zero = _mm256_cmpeq_epi32(diff, v_zero);
+            let blank_mask = _mm256_movemask_ps(_mm256_castsi256_ps(eq_zero)) as u32;
+            let ink_mask = (!blank_mask) & 0xFF;
+            if ink_mask != 0 {
+                return Some(chunk_idx * 8 + (7 - (ink_mask as u8).leading_zeros() as usize));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn row_has_ink_neon(row: &[u8]) -> bool {
+    use std::arch::aarch64::{vclt_u8, vdup_n_u8, vld4_u8, vmaxv_u8, vmin_u8};
+
+    let chunks = row.chunks_exact(32);
+    let rem = chunks.remainder();
+    // SAFETY: Caller verified NEON support; every `chunks_exact(32)` slice
+    // has 32 readable bytes valid for `vld4_u8`.
+    unsafe {
+        let v_thresh = vdup_n_u8(INK_THRESHOLD);
+        for chunk in chunks {
+            let px = vld4_u8(chunk.as_ptr());
+            let min_bgr = vmin_u8(vmin_u8(px.0, px.1), px.2);
+            let is_ink_vec = vclt_u8(min_bgr, v_thresh);
+            if vmaxv_u8(is_ink_vec) != 0 {
+                return true;
+            }
+        }
+    }
+    row_has_ink_scalar(rem)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn row_first_ink_neon(row: &[u8]) -> Option<usize> {
+    use std::arch::aarch64::{vclt_u8, vdup_n_u8, vld4_u8, vmaxv_u8, vmin_u8, vst1_u8};
+
+    let chunks = row.chunks_exact(32);
+    let rem = chunks.remainder();
+    let full_pixels = chunks.len() * 8;
+    // SAFETY: Caller verified NEON support; `chunk` has 32 readable bytes for `vld4_u8`
+    // and `lanes` has 8 writable bytes for `vst1_u8`.
+    unsafe {
+        let v_thresh = vdup_n_u8(INK_THRESHOLD);
+        for (chunk_idx, chunk) in chunks.enumerate() {
+            let px = vld4_u8(chunk.as_ptr());
+            let min_bgr = vmin_u8(vmin_u8(px.0, px.1), px.2);
+            let is_ink_vec = vclt_u8(min_bgr, v_thresh);
+            if vmaxv_u8(is_ink_vec) != 0 {
+                let mut lanes = [0u8; 8];
+                vst1_u8(lanes.as_mut_ptr(), is_ink_vec);
+                if let Some(lane) = lanes.iter().position(|&b| b != 0) {
+                    return Some(chunk_idx * 8 + lane);
+                }
+            }
+        }
+    }
+    row_first_ink_scalar(rem).map(|off| full_pixels + off)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn row_last_ink_neon(row: &[u8]) -> Option<usize> {
+    use std::arch::aarch64::{vclt_u8, vdup_n_u8, vld4_u8, vmaxv_u8, vmin_u8, vst1_u8};
+
+    let chunks = row.chunks_exact(32);
+    let rem = chunks.remainder();
+    let full_pixels = chunks.len() * 8;
+    if let Some(off) = row_last_ink_scalar(rem) {
+        return Some(full_pixels + off);
+    }
+    // SAFETY: Caller verified NEON support; `chunk` has 32 readable bytes for `vld4_u8`
+    // and `lanes` has 8 writable bytes for `vst1_u8`.
+    unsafe {
+        let v_thresh = vdup_n_u8(INK_THRESHOLD);
+        for (chunk_idx, chunk) in chunks.enumerate().rev() {
+            let px = vld4_u8(chunk.as_ptr());
+            let min_bgr = vmin_u8(vmin_u8(px.0, px.1), px.2);
+            let is_ink_vec = vclt_u8(min_bgr, v_thresh);
+            if vmaxv_u8(is_ink_vec) != 0 {
+                let mut lanes = [0u8; 8];
+                vst1_u8(lanes.as_mut_ptr(), is_ink_vec);
+                if let Some(lane) = lanes.iter().rposition(|&b| b != 0) {
+                    return Some(chunk_idx * 8 + lane);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` iff any BGRA8 pixel in `row` has ink (`B < 245 || G < 245 || R < 245`).
+#[inline]
+fn row_has_ink(row: &[u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was verified by runtime CPU feature detection.
+            return unsafe { row_has_ink_avx2(row) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON availability was verified by runtime CPU feature detection.
+            return unsafe { row_has_ink_neon(row) };
+        }
+    }
+    row_has_ink_scalar(row)
+}
+
+/// Returns the pixel index (`0..row.len() / 4`) of the leftmost ink pixel in `row`.
+#[inline]
+fn row_first_ink(row: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was verified by runtime CPU feature detection.
+            return unsafe { row_first_ink_avx2(row) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON availability was verified by runtime CPU feature detection.
+            return unsafe { row_first_ink_neon(row) };
+        }
+    }
+    row_first_ink_scalar(row)
+}
+
+/// Returns the pixel index (`0..row.len() / 4`) of the rightmost ink pixel in `row`.
+#[inline]
+fn row_last_ink(row: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was verified by runtime CPU feature detection.
+            return unsafe { row_last_ink_avx2(row) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON availability was verified by runtime CPU feature detection.
+            return unsafe { row_last_ink_neon(row) };
+        }
+    }
+    row_last_ink_scalar(row)
+}
 
 /// Cropped BGRA8 pixel buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +290,7 @@ pub struct CroppedImage {
 /// finds the tight `[x1..=x2, y1..=y2]` bounding box, expands it by `margin` clamped to the
 /// cropped bounds, leaves the region unchanged if it is completely blank or if the trimmed
 /// box already covers at least `(w - 2) x (h - 2)`, and copies scanlines tightly in one pass.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "flat BGRA crop-and-trim API")]
 pub fn crop_and_trim_bgra(
     bgra: &[u8],
     img_w: u32,
@@ -82,36 +346,26 @@ pub fn crop_and_trim_bgra(
     };
 
     let (final_x, final_y, final_w, final_h) = if trim_white {
-        #[inline]
-        fn is_ink(px: &[u8]) -> bool {
-            px[0] < INK_THRESHOLD || px[1] < INK_THRESHOLD || px[2] < INK_THRESHOLD
-        }
-
         let row_slice = |ly: usize| -> &[u8] {
             let start = ((ry + ly) * src_w + rx) * 4;
             &bgra[start..start + rw * 4]
         };
 
         // 1. Scan inward from top and bottom edges to skip blank margins without visiting interior pixels.
-        let min_y = (0..rh).find(|&ly| row_slice(ly).chunks_exact(4).any(is_ink));
+        let min_y = (0..rh).find(|&ly| row_has_ink(row_slice(ly)));
 
         if let Some(min_y) = min_y {
             let max_y = (min_y..rh)
                 .rev()
-                .find(|&ly| row_slice(ly).chunks_exact(4).any(is_ink))
+                .find(|&ly| row_has_ink(row_slice(ly)))
                 .unwrap_or(min_y);
 
             // Seed left/right bounds from the first ink row (guaranteed to contain ink),
             // then only inspect pixels outside [min_x..=max_x] on subsequent rows.
             let first_row = row_slice(min_y);
-            let mut min_x = first_row
-                .chunks_exact(4)
-                .position(is_ink)
-                .unwrap_or(0);
-            let mut max_x = first_row[min_x * 4..]
-                .chunks_exact(4)
-                .rposition(is_ink)
-                .map_or(min_x, |off| min_x + off);
+            let mut min_x = row_first_ink(first_row).unwrap_or(0);
+            let mut max_x =
+                row_last_ink(&first_row[min_x * 4..]).map_or(min_x, |off| min_x + off);
 
             for ly in (min_y + 1)..=max_y {
                 if min_x == 0 && max_x + 1 == rw {
@@ -119,12 +373,12 @@ pub fn crop_and_trim_bgra(
                 }
                 let row = row_slice(ly);
                 if min_x > 0
-                    && let Some(lx) = row[..min_x * 4].chunks_exact(4).position(is_ink)
+                    && let Some(lx) = row_first_ink(&row[..min_x * 4])
                 {
                     min_x = lx;
                 }
                 if max_x + 1 < rw
-                    && let Some(off) = row[(max_x + 1) * 4..].chunks_exact(4).rposition(is_ink)
+                    && let Some(off) = row_last_ink(&row[(max_x + 1) * 4..])
                 {
                     max_x = max_x + 1 + off;
                 }
@@ -328,5 +582,272 @@ mod tests {
         assert!(crop_and_trim_bgra(&img, 0, 10, 0, 0, 0, 0, false, 0).is_err());
         // Short buffer
         assert!(crop_and_trim_bgra(&img[..100], 10, 10, 0, 0, 5, 5, false, 0).is_err());
+    }
+
+    fn assert_row_scan_eq(
+        row: &[u8],
+        expected_first: Option<usize>,
+        expected_last: Option<usize>,
+    ) {
+        let expected_has = expected_first.is_some();
+        assert_eq!(row_has_ink_scalar(row), expected_has);
+        assert_eq!(row_first_ink_scalar(row), expected_first);
+        assert_eq!(row_last_ink_scalar(row), expected_last);
+        assert_eq!(row_has_ink(row), expected_has);
+        assert_eq!(row_first_ink(row), expected_first);
+        assert_eq!(row_last_ink(row), expected_last);
+    }
+
+    fn fill_white_zero_alpha(row: &mut [u8]) {
+        for px in row.chunks_exact_mut(4) {
+            px.copy_from_slice(&[255, 255, 255, 0]);
+        }
+    }
+
+    fn extract_subrect(
+        bgra: &[u8],
+        img_w: u32,
+        crop_x: u32,
+        crop_y: u32,
+        crop_w: u32,
+        crop_h: u32,
+    ) -> Vec<u8> {
+        let rw = crop_w as usize;
+        let rh = crop_h as usize;
+        let sw = img_w as usize;
+        let mut out = Vec::with_capacity(rw * rh * 4);
+        for ly in 0..rh {
+            let start = (((crop_y as usize) + ly) * sw + (crop_x as usize)) * 4;
+            out.extend_from_slice(&bgra[start..start + rw * 4]);
+        }
+        out
+    }
+
+    #[test]
+    fn proof_simd_ink_scan_exhaustive_widths_alignments_alpha_and_threshold() {
+        // 0. Empty row
+        assert_row_scan_eq(&[], None, None);
+
+        // 1. Every byte alignment offset 0..32 with 0x00 (ink) canary bytes before and after
+        //    proves unaligned loads stay strictly within slice bounds (Miri Tree Borrows).
+        let canary_pad = 32usize;
+        for w in [1usize, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 64, 73] {
+            let row_bytes = w * 4;
+            let mut backing = vec![0u8; canary_pad + row_bytes + canary_pad];
+            for align_off in 0..32usize {
+                backing.fill(0u8);
+                let end = align_off + row_bytes;
+                fill_white_zero_alpha(&mut backing[align_off..end]);
+                assert_row_scan_eq(&backing[align_off..end], None, None);
+
+                // First pixel ink
+                backing[align_off..align_off + 4].copy_from_slice(&[244, 255, 255, 255]);
+                assert_row_scan_eq(&backing[align_off..end], Some(0), Some(0));
+
+                // First and last pixel ink
+                backing[end - 4..end].copy_from_slice(&[255, 244, 255, 0]);
+                assert_row_scan_eq(&backing[align_off..end], Some(0), Some(w - 1));
+
+                // Only last pixel ink (first pixel set to threshold boundary 245, alpha 0)
+                if w > 1 {
+                    backing[align_off..align_off + 4].copy_from_slice(&[245, 245, 245, 0]);
+                    assert_row_scan_eq(&backing[align_off..end], Some(w - 1), Some(w - 1));
+                }
+
+                // Only middle pixel ink
+                backing[end - 4..end].copy_from_slice(&[255, 255, 255, 0]);
+                let mid = w / 2;
+                let mid_off = align_off + mid * 4;
+                backing[mid_off..mid_off + 4].copy_from_slice(&[255, 255, 244, 127]);
+                assert_row_scan_eq(&backing[align_off..end], Some(mid), Some(mid));
+
+                // Canary bytes outside the slice must remain untouched
+                assert!(backing[..align_off].iter().all(|&b| b == 0));
+                assert!(backing[end..].iter().all(|&b| b == 0));
+            }
+        }
+
+        // 2. Exhaustive widths 1..=73: blank, every single-ink column, and multi-ink pairs.
+        for w in 1..=73usize {
+            let align_off = w % 32;
+            let row_bytes = w * 4;
+            let mut backing = vec![0u8; align_off + row_bytes + 32];
+            let end = align_off + row_bytes;
+            fill_white_zero_alpha(&mut backing[align_off..end]);
+
+            assert_row_scan_eq(&backing[align_off..end], None, None);
+
+            for x in 0..w {
+                let off = align_off + x * 4;
+                backing[off..off + 4].copy_from_slice(&[244, 255, 255, 0]);
+                assert_row_scan_eq(&backing[align_off..end], Some(x), Some(x));
+                backing[off..off + 4].copy_from_slice(&[245, 245, 245, 0]);
+            }
+
+            if w >= 2 {
+                let pairs = [
+                    (0usize, w - 1),
+                    (0, 1),
+                    (w - 2, w - 1),
+                    (w / 3, (2 * w) / 3),
+                ];
+                for (a, b) in pairs {
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    let lo_off = align_off + lo * 4;
+                    let hi_off = align_off + hi * 4;
+                    backing[lo_off..lo_off + 4].copy_from_slice(&[255, 244, 255, 0]);
+                    backing[hi_off..hi_off + 4].copy_from_slice(&[255, 255, 244, 1]);
+                    assert_row_scan_eq(&backing[align_off..end], Some(lo), Some(hi));
+                    backing[lo_off..lo_off + 4].copy_from_slice(&[255, 255, 255, 0]);
+                    backing[hi_off..hi_off + 4].copy_from_slice(&[255, 255, 255, 0]);
+                }
+            }
+        }
+
+        // 3. Exhaustive threshold boundary values in each BGR channel x adversarial alpha
+        //    across all 8 SIMD lanes and 3 scalar tail lanes (width = 11, unaligned offset = 3).
+        let boundary_vals = [0u8, 1, 243, 244, 245, 246, 254, 255];
+        let alpha_vals = [0u8, 1, 127, 244, 245, 255];
+        let lane_count = 11usize;
+        let align_off = 3usize;
+        let mut backing = vec![0u8; align_off + lane_count * 4 + 32];
+        let end = align_off + lane_count * 4;
+        fill_white_zero_alpha(&mut backing[align_off..end]);
+
+        for &val in &boundary_vals {
+            let expected_ink = val < INK_THRESHOLD;
+            assert_eq!(expected_ink, val <= 244);
+            for channel in 0..3usize {
+                for &alpha in &alpha_vals {
+                    let mut px = [255u8, 255, 255, alpha];
+                    px[channel] = val;
+                    for lane in 0..lane_count {
+                        let off = align_off + lane * 4;
+                        backing[off..off + 4].copy_from_slice(&px);
+                        let exp = expected_ink.then_some(lane);
+                        assert_row_scan_eq(&backing[align_off..end], exp, exp);
+                        backing[off..off + 4].copy_from_slice(&[255, 255, 255, 0]);
+                    }
+                }
+            }
+        }
+
+        // Explicitly confirm white & threshold-245 pixels with alpha=0 never register as ink.
+        for &alpha in &alpha_vals {
+            for px in backing[align_off..end].chunks_exact_mut(4) {
+                px.copy_from_slice(&[245, 245, 245, alpha]);
+            }
+            assert_row_scan_eq(&backing[align_off..end], None, None);
+        }
+
+        // 4. Multi-row full-image crop_and_trim_bgra equivalence at every column x in 0..w.
+        for w in [9u32, 16, 25, 33] {
+            let h = 5u32;
+            let mut img = vec![0u8; (w as usize) * (h as usize) * 4];
+            fill_white_zero_alpha(&mut img);
+            set_px(&mut img, w, 0, 0, [245, 245, 245, 0]);
+
+            for x in 0..w {
+                // Single ink pixel at (x, 2)
+                set_px(&mut img, w, x, 2, [244, 255, 255, 0]);
+                for margin in [0u32, 1, 6] {
+                    let got = crop_and_trim_bgra(&img, w, h, 0, 0, w, h, true, margin)
+                        .expect("full trim single px");
+                    let (rw, rh, rpx) =
+                        reference_trim_white(&img, w as usize, h as usize, margin as usize);
+                    assert_eq!(got.width as usize, rw);
+                    assert_eq!(got.height as usize, rh);
+                    assert_eq!(got.pixels, rpx);
+                }
+                set_px(&mut img, w, x, 2, [255, 255, 255, 0]);
+
+                // Two-row diagonal ink at (x, 1) and (w - 1 - x, 3) to exercise min_x/max_x refinement
+                let opp_x = w - 1 - x;
+                set_px(&mut img, w, x, 1, [255, 244, 255, 0]);
+                set_px(&mut img, w, opp_x, 3, [255, 255, 244, 127]);
+                for margin in [0u32, 1, 6] {
+                    let got = crop_and_trim_bgra(&img, w, h, 0, 0, w, h, true, margin)
+                        .expect("full trim diag px");
+                    let (rw, rh, rpx) =
+                        reference_trim_white(&img, w as usize, h as usize, margin as usize);
+                    assert_eq!(got.width as usize, rw);
+                    assert_eq!(got.height as usize, rh);
+                    assert_eq!(got.pixels, rpx);
+                }
+                set_px(&mut img, w, x, 1, [255, 255, 255, 0]);
+                set_px(&mut img, w, opp_x, 3, [255, 255, 255, 0]);
+            }
+        }
+
+        // 5. Multi-row sub-rect crop_and_trim_bgra equivalence at every column lx in 0..crop_w
+        //    with distractor ink outside the sub-rect and unaligned row starts.
+        let (img_w, img_h) = (45u32, 11u32);
+        let (crop_x, crop_y, crop_w, crop_h) = (5u32, 2u32, 33u32, 7u32);
+        let mut img = vec![0u8; (img_w as usize) * (img_h as usize) * 4];
+        for px in img.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 0, 0, 255]);
+        }
+        for ly in 0..crop_h {
+            for lx in 0..crop_w {
+                set_px(&mut img, img_w, crop_x + lx, crop_y + ly, [255, 255, 255, 0]);
+            }
+        }
+        set_px(&mut img, img_w, crop_x, crop_y, [245, 245, 245, 1]);
+        set_px(
+            &mut img,
+            img_w,
+            crop_x + crop_w - 1,
+            crop_y + crop_h - 1,
+            [245, 245, 245, 0],
+        );
+
+        for lx in 0..crop_w {
+            // Single ink pixel inside sub-rect at local (lx, 3)
+            set_px(&mut img, img_w, crop_x + lx, crop_y + 3, [255, 244, 255, 0]);
+            let sub = extract_subrect(&img, img_w, crop_x, crop_y, crop_w, crop_h);
+            for margin in [0u32, 1, 6] {
+                let got = crop_and_trim_bgra(
+                    &img, img_w, img_h, crop_x, crop_y, crop_w, crop_h, true, margin,
+                )
+                .expect("subrect trim single px");
+                let (rw, rh, rpx) =
+                    reference_trim_white(&sub, crop_w as usize, crop_h as usize, margin as usize);
+                assert_eq!(got.width as usize, rw);
+                assert_eq!(got.height as usize, rh);
+                assert_eq!(got.pixels, rpx);
+            }
+            set_px(&mut img, img_w, crop_x + lx, crop_y + 3, [255, 255, 255, 0]);
+
+            // Two-row ink inside sub-rect at local (lx, 1) and (crop_w - 1 - lx, 5)
+            let opp_lx = crop_w - 1 - lx;
+            set_px(&mut img, img_w, crop_x + lx, crop_y + 1, [255, 255, 244, 0]);
+            set_px(
+                &mut img,
+                img_w,
+                crop_x + opp_lx,
+                crop_y + 5,
+                [244, 255, 255, 127],
+            );
+            let sub = extract_subrect(&img, img_w, crop_x, crop_y, crop_w, crop_h);
+            for margin in [0u32, 1, 6] {
+                let got = crop_and_trim_bgra(
+                    &img, img_w, img_h, crop_x, crop_y, crop_w, crop_h, true, margin,
+                )
+                .expect("subrect trim diag px");
+                let (rw, rh, rpx) =
+                    reference_trim_white(&sub, crop_w as usize, crop_h as usize, margin as usize);
+                assert_eq!(got.width as usize, rw);
+                assert_eq!(got.height as usize, rh);
+                assert_eq!(got.pixels, rpx);
+            }
+            set_px(&mut img, img_w, crop_x + lx, crop_y + 1, [255, 255, 255, 0]);
+            set_px(
+                &mut img,
+                img_w,
+                crop_x + opp_lx,
+                crop_y + 5,
+                [255, 255, 255, 0],
+            );
+        }
     }
 }

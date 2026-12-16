@@ -12,6 +12,8 @@
 //! and nothing waits for the files: the work happens on a background thread.
 
 use std::cell::RefCell;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -57,6 +59,17 @@ const OVERSCAN: f32 = 0.75;
 /// Pages kept after scrolling away from them.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CACHED_PAGES: usize = 40;
+/// Maximum evicted preview page textures released from the GPU sprite atlas per frame.
+const MAX_PREVIEW_GPU_DROPS_PER_FRAME: usize = 64;
+/// Maximum concurrent background PDF page rasterizations (bounds concurrent ephemeral mmaps).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PREVIEW_IN_FLIGHT: usize = 2;
+/// Maximum queued preview page rasterization requests.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PREVIEW_QUEUE: usize = 32;
+/// Coalescing interval for repainting the item pane after preview pages finish rasterizing.
+#[cfg(not(target_arch = "wasm32"))]
+const PREVIEW_NOTIFY_COALESCE_MS: u64 = 40;
 /// Width of the preview area before it has been measured.
 const DEFAULT_AVAIL_W: f32 = 360.0;
 
@@ -104,13 +117,243 @@ impl PreviewState {
 /// A PDF opened for previewing.
 pub(crate) struct PdfDoc {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) path: PathBuf,
     /// Width and height of each page, in points.
     pub(crate) sizes: Vec<(f32, f32)>,
 }
 
 /// Attachment key, page number and width in pixels the page is shown at.
 type PageKey = (String, usize, u32);
+
+/// Insert a rendered page into `pages`, routing any replaced image into `pending_drops` so its
+/// GPU sprite atlas entry is never leaked.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn insert_cached_page<K, T>(
+    pages: &mut HashMap<K, T>,
+    pending_drops: &mut Vec<T>,
+    key: K,
+    image: T,
+) where
+    K: Eq + std::hash::Hash,
+{
+    if let Some(replaced) = pages.insert(key, image) {
+        pending_drops.push(replaced);
+    }
+}
+
+/// Evict off-window / outdated-width pages when `pages` exceeds `max_cached`, and if still over
+/// capacity evict the farthest entries down to `max_cached`. Every removed image is pushed into
+/// `pending_drops` for explicit GPU atlas reclamation.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn trim_cached_pages<K, T, KeepFn, RankFn>(
+    pages: &mut HashMap<K, T>,
+    pending_drops: &mut Vec<T>,
+    max_cached: usize,
+    mut keep: KeepFn,
+    mut distance_rank: RankFn,
+) where
+    K: Eq + std::hash::Hash + Clone + Ord,
+    KeepFn: FnMut(&K) -> bool,
+    RankFn: FnMut(&K) -> usize,
+{
+    if pages.len() <= max_cached {
+        return;
+    }
+    let stale_keys: Vec<K> = pages.keys().filter(|k| !keep(k)).cloned().collect();
+    for key in stale_keys {
+        if let Some(img) = pages.remove(&key) {
+            pending_drops.push(img);
+        }
+    }
+    if pages.len() > max_cached {
+        let mut keys: Vec<K> = pages.keys().cloned().collect();
+        keys.sort_by(|a, b| distance_rank(a).cmp(&distance_rank(b)).then_with(|| a.cmp(b)));
+        for key in keys.into_iter().skip(max_cached) {
+            if let Some(img) = pages.remove(&key) {
+                pending_drops.push(img);
+            }
+        }
+    }
+}
+
+/// Clear all cached pages, routing every removed image into `pending_drops`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn clear_cached_pages<K, T>(pages: &mut HashMap<K, T>, pending_drops: &mut Vec<T>) {
+    pending_drops.extend(pages.drain().map(|(_, img)| img));
+}
+
+/// Drain up to `max_batch` pending GPU image drops through `drop_fn`, returning how many were
+/// drained in this frame.
+fn drain_pending_drops_batch<T>(
+    pending_drops: &mut Vec<T>,
+    max_batch: usize,
+    mut drop_fn: impl FnMut(T),
+) -> usize {
+    let count = pending_drops.len().min(max_batch);
+    for img in pending_drops.drain(..count) {
+        drop_fn(img);
+    }
+    count
+}
+
+/// Bounded, visible-first LIFO scheduler for item-pane PDF preview page rasterization with
+/// generation-guarded item switches and single-timer repaint coalescing.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+struct PreviewPageQueue<K = PageKey>
+where
+    K: Clone + Eq + std::hash::Hash,
+{
+    queued: VecDeque<K>,
+    queued_set: HashSet<K>,
+    active: HashSet<K>,
+    failed: HashSet<K>,
+    visible: HashSet<K>,
+    in_flight: usize,
+    notify_scheduled: bool,
+    generation: u64,
+    max_in_flight: usize,
+    max_queue: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<K> Default for PreviewPageQueue<K>
+where
+    K: Clone + Eq + std::hash::Hash,
+{
+    fn default() -> Self {
+        Self::with_limits(MAX_PREVIEW_IN_FLIGHT, MAX_PREVIEW_QUEUE)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<K> PreviewPageQueue<K>
+where
+    K: Clone + Eq + std::hash::Hash,
+{
+    fn with_limits(max_in_flight: usize, max_queue: usize) -> Self {
+        Self {
+            queued: VecDeque::new(),
+            queued_set: HashSet::new(),
+            active: HashSet::new(),
+            failed: HashSet::new(),
+            visible: HashSet::new(),
+            in_flight: 0,
+            notify_scheduled: false,
+            generation: 0,
+            max_in_flight: max_in_flight.max(1),
+            max_queue: max_queue.max(1),
+        }
+    }
+
+    fn sync_visible(&mut self, keys: impl IntoIterator<Item = K>) {
+        self.visible.clear();
+        self.visible.extend(keys);
+    }
+
+    /// Queue `key` unless it is already active or permanently failed in the current epoch.
+    /// Re-enqueuing a queued key promotes it to the LIFO back without inserting duplicates.
+    /// When full, evicts the oldest non-visible queued key before any visible key.
+    fn enqueue(&mut self, key: K) -> bool {
+        if self.active.contains(&key) || self.failed.contains(&key) {
+            return false;
+        }
+        if self.queued_set.contains(&key) {
+            if let Some(pos) = self.queued.iter().position(|k| *k == key) {
+                self.queued.remove(pos);
+                self.queued.push_back(key);
+            }
+            return false;
+        }
+        if self.queued.len() >= self.max_queue {
+            if let Some(off_idx) = self.queued.iter().position(|k| !self.visible.contains(k)) {
+                if let Some(evicted) = self.queued.remove(off_idx) {
+                    self.queued_set.remove(&evicted);
+                }
+            } else if self.visible.contains(&key) {
+                if let Some(evicted) = self.queued.pop_front() {
+                    self.queued_set.remove(&evicted);
+                }
+            } else {
+                return false;
+            }
+        }
+        self.queued.push_back(key.clone());
+        self.queued_set.insert(key);
+        true
+    }
+
+    /// Pop the next page job into the active set when a worker slot is available, always
+    /// selecting visible keys before off-screen keys in LIFO order.
+    fn pop_next_to_in_flight(&mut self) -> Option<(u64, K)> {
+        if self.in_flight >= self.max_in_flight || self.queued.is_empty() {
+            return None;
+        }
+        let next = if let Some(vis_idx) = self
+            .queued
+            .iter()
+            .rposition(|k| self.visible.contains(k))
+        {
+            self.queued.remove(vis_idx)
+        } else {
+            self.queued.pop_back()
+        }?;
+        self.queued_set.remove(&next);
+        self.active.insert(next.clone());
+        self.in_flight += 1;
+        Some((self.generation, next))
+    }
+
+    /// Record successful completion of a background job. Always releases the concurrency slot;
+    /// returns `true` only when `job_epoch` still matches the current generation.
+    fn complete_ok(&mut self, job_epoch: u64, key: &K) -> bool {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if job_epoch == self.generation {
+            self.active.remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record failed completion of a background job. Always releases the concurrency slot; marks
+    /// `key` failed only when `job_epoch` still matches the current generation.
+    fn complete_err(&mut self, job_epoch: u64, key: K) -> bool {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if job_epoch == self.generation {
+            self.active.remove(&key);
+            self.failed.insert(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Invalidate queued/active/failed tracking on item switch while preserving `in_flight` so
+    /// stale background workers still count against `max_in_flight` until they return.
+    fn reset_item(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.queued.clear();
+        self.queued_set.clear();
+        self.active.clear();
+        self.failed.clear();
+    }
+
+    /// Request a coalesced UI repaint timer. Returns `true` at most once while scheduled.
+    fn schedule_coalesced_notify(&mut self) -> bool {
+        if self.notify_scheduled {
+            false
+        } else {
+            self.notify_scheduled = true;
+            true
+        }
+    }
+
+    /// Consume the scheduled coalesced notification when the timer fires.
+    fn fire_coalesced_notify(&mut self) -> bool {
+        std::mem::replace(&mut self.notify_scheduled, false)
+    }
+}
 
 /// What the last draw of a PDF preview used (also read by the headless tests).
 #[derive(Clone, Copy, Debug)]
@@ -130,10 +373,11 @@ pub(crate) struct AttachmentPreviews {
     pending: HashSet<String>,
     /// Drawn PDF pages.
     pages: HashMap<PageKey, Arc<RenderImage>>,
+    /// Evicted, replaced, or cleared page textures waiting to be dropped from the GPU atlas.
+    pending_gpu_drops: Vec<Arc<RenderImage>>,
+    /// Bounded visible-first LIFO queue for background PDF page rasterization.
     #[cfg(not(target_arch = "wasm32"))]
-    pages_pending: HashSet<PageKey>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pages_failed: HashSet<PageKey>,
+    page_queue: PreviewPageQueue,
     /// Scroll position of each PDF's strip.
     scrolls: HashMap<String, ScrollHandle>,
     /// Width of the preview area, as measured when the last draw painted it (f32 bits).
@@ -204,6 +448,18 @@ impl PdfLayout {
         let last = (self.page_at(top + (1.0 + OVERSCAN) * self.strip_h) + 1).min(n);
         (first, last)
     }
+
+    /// Pages strictly intersecting the visible strip viewport (without overscan).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn strict_visible(&self, top: f32) -> (usize, usize) {
+        let n = self.heights.len();
+        if n == 0 {
+            return (0, 0);
+        }
+        let first = self.page_at(top);
+        let last = (self.page_at(top + self.strip_h) + 1).min(n);
+        (first, last)
+    }
 }
 
 fn scroll_top(handle: &ScrollHandle) -> f32 {
@@ -247,21 +503,80 @@ impl AttachmentPreviews {
         self.scrolls.get(att_key).cloned()
     }
 
-    /// Drop drawn pages the strip has scrolled well away from (or that are at an old width).
+    /// Insert a newly rasterized page bitmap, routing any replaced image to `pending_gpu_drops`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn insert_rendered_page(&mut self, key: PageKey, img: Arc<RenderImage>) {
+        insert_cached_page(&mut self.pages, &mut self.pending_gpu_drops, key, img);
+    }
+
+    /// Drop drawn pages the strip has scrolled well away from (or that are at an old width),
+    /// routing every evicted `Arc<RenderImage>` into `pending_gpu_drops` for GPU atlas cleanup.
     #[cfg(not(target_arch = "wasm32"))]
     fn trim_pages(&mut self) {
-        if self.pages.len() <= MAX_CACHED_PAGES {
+        let layouts = self.layouts.borrow();
+        trim_cached_pages(
+            &mut self.pages,
+            &mut self.pending_gpu_drops,
+            MAX_CACHED_PAGES,
+            |(k, i, w)| {
+                layouts.get(k).is_some_and(|n| {
+                    n.page_w as u32 == *w
+                        && i.saturating_add(8) >= n.first
+                        && *i <= n.last.saturating_add(8)
+                })
+            },
+            |(k, i, w)| match layouts.get(k) {
+                Some(n) if n.page_w as u32 == *w => {
+                    let last_incl = n.last.saturating_sub(1).max(n.first);
+                    if *i < n.first {
+                        n.first - *i
+                    } else if *i > last_incl {
+                        *i - last_incl
+                    } else {
+                        0
+                    }
+                }
+                _ => usize::MAX,
+            },
+        );
+    }
+
+    /// Clear all cached preview page bitmaps, queueing every texture for GPU atlas reclamation.
+    fn clear_pages(&mut self) {
+        clear_cached_pages(&mut self.pages, &mut self.pending_gpu_drops);
+    }
+
+    /// Evict cached pages belonging to attachment entries that are no longer retained, queueing
+    /// every removed texture for GPU atlas reclamation.
+    fn evict_pages_not_in_entries(&mut self) {
+        let stale_keys: Vec<PageKey> = self
+            .pages
+            .keys()
+            .filter(|(att_key, _, _)| !self.entries.contains_key(att_key))
+            .cloned()
+            .collect();
+        for key in stale_keys {
+            if let Some(img) = self.pages.remove(&key) {
+                self.pending_gpu_drops.push(img);
+            }
+        }
+    }
+
+    /// Drain up to `MAX_PREVIEW_GPU_DROPS_PER_FRAME` evicted preview textures from the window's
+    /// GPU sprite atlas, requesting another animation frame if more drops remain.
+    pub(crate) fn drain_pending_gpu_drops(&mut self, window: &mut gpui::Window) {
+        if self.pending_gpu_drops.is_empty() {
             return;
         }
-        let layouts = self.layouts.borrow();
-        self.pages.retain(|(k, i, w), _| {
-            layouts.get(k).is_some_and(|n| {
-                n.page_w as u32 == *w && *i + 8 >= n.first && *i <= n.last + 8
-            })
-        });
-        drop(layouts);
-        if self.pages.len() > MAX_CACHED_PAGES {
-            self.pages.clear();
+        drain_pending_drops_batch(
+            &mut self.pending_gpu_drops,
+            MAX_PREVIEW_GPU_DROPS_PER_FRAME,
+            |img| {
+                let _ = window.drop_image(img);
+            },
+        );
+        if !self.pending_gpu_drops.is_empty() {
+            window.request_animation_frame();
         }
     }
 
@@ -270,17 +585,24 @@ impl AttachmentPreviews {
     }
 
     /// Called when another item is selected: forget "not found" answers (the file may be back
-    /// by the time the item is shown again) and keep the cache small.
+    /// by the time the item is shown again), keep the cache small, route any evicted page bitmaps
+    /// to `pending_gpu_drops`, and reset queued preview page work for the previous item.
     pub(crate) fn on_item_switch(&mut self) {
         self.entries
             .retain(|_, s| matches!(s, PreviewState::Pdf { .. } | PreviewState::Image { .. }));
         if self.entries.len() > MAX_CACHED {
             self.entries.clear();
         }
+        self.evict_pages_not_in_entries();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.page_queue.reset_item();
+        }
     }
 }
 
-/// Make the preview for one file: look at the file and, for a PDF, read its page sizes.
+/// Make the preview for one file: look at the file and, for a PDF, read its page sizes via an
+/// ephemeral call-scoped mmap without retaining the file bytes in heap memory.
 #[cfg(not(target_arch = "wasm32"))]
 fn load_preview(path: Option<String>, kind: AttachmentKind) -> PreviewState {
     let Some(path) = path else {
@@ -293,19 +615,20 @@ fn load_preview(path: Option<String>, kind: AttachmentKind) -> PreviewState {
         return PreviewState::Missing;
     }
     let size = meta.len();
+    let path_buf = PathBuf::from(&path);
     match kind {
         AttachmentKind::Pdf if size <= MAX_PDF_BYTES => {
-            let Ok(bytes) = std::fs::read(&path) else {
-                return PreviewState::Missing;
-            };
-            let bytes = Arc::new(bytes);
-            // Only the page sizes are read here; the pages are drawn as they are scrolled to.
-            match zn_ui_reader::pdf_engine::pdf_page_sizes(&bytes) {
-                Some(sizes) => PreviewState::Pdf { doc: Arc::new(PdfDoc { bytes, sizes }), size },
+            // Only the page sizes are read here; individual pages are rasterized on demand from
+            // `path` as they are scrolled to.
+            match zn_ui_reader::pdf_engine::pdf_page_sizes_from_path(std::path::Path::new(&path)) {
+                Some(sizes) => PreviewState::Pdf {
+                    doc: Arc::new(PdfDoc { path: path_buf, sizes }),
+                    size,
+                },
                 None => PreviewState::Card { kind, size: Some(size) },
             }
         }
-        AttachmentKind::Image => PreviewState::Image { path: PathBuf::from(path), size },
+        AttachmentKind::Image => PreviewState::Image { path: path_buf, size },
         _ => PreviewState::Card { kind, size: Some(size) },
     }
 }
@@ -373,10 +696,17 @@ impl ItemPaneView {
         let _ = keys;
     }
 
-    /// Start drawing the PDF pages that are in or near the visible part of each preview's strip
-    /// and are not drawn yet. Called on every draw, so scrolling brings new pages in.
+    /// Queue the PDF pages that are in or near the visible part of each preview's strip and pump
+    /// at most `MAX_PREVIEW_IN_FLIGHT` low-priority background workers. Called on every draw, so
+    /// scrolling brings new pages in without spawning an unbounded background task storm.
     #[cfg(not(target_arch = "wasm32"))]
     fn ensure_pdf_pages(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        let avail = self.attachment_previews.avail();
+        let fit = fit_width();
+        let mut visible_keys: HashSet<PageKey> = HashSet::new();
+        let mut overscan_to_enqueue: Vec<PageKey> = Vec::new();
+        let mut visible_to_enqueue: Vec<PageKey> = Vec::new();
+
         for key in keys {
             let Some(PreviewState::Pdf { doc, .. }) = self.attachment_previews.entries.get(key)
             else {
@@ -389,57 +719,121 @@ impl ItemPaneView {
                 .entry(key.clone())
                 .or_insert_with(ScrollHandle::new)
                 .clone();
-            let lay = pdf_layout(&doc.sizes, self.attachment_previews.avail(), fit_width());
-            let (first, last) = lay.visible(scroll_top(&handle));
+            let lay = pdf_layout(&doc.sizes, avail, fit);
+            let top = scroll_top(&handle);
+            let (first, last) = lay.visible(top);
+            let (vis_first, vis_last) = lay.strict_visible(top);
             let w_px = lay.page_w as u32;
+
             for i in first..last {
                 let pk: PageKey = (key.clone(), i, w_px);
-                let ap = &mut self.attachment_previews;
-                if ap.pages.contains_key(&pk)
-                    || ap.pages_pending.contains(&pk)
-                    || ap.pages_failed.contains(&pk)
-                {
-                    continue;
+                if (vis_first..vis_last).contains(&i) {
+                    visible_keys.insert(pk.clone());
+                    if !self.attachment_previews.pages.contains_key(&pk) {
+                        visible_to_enqueue.push(pk);
+                    }
+                } else if !self.attachment_previews.pages.contains_key(&pk) {
+                    overscan_to_enqueue.push(pk);
                 }
-                ap.pages_pending.insert(pk.clone());
-                let bytes = Arc::clone(&doc.bytes);
-                let pt_w = doc.sizes.get(i).map_or(612.0, |s| s.0).max(1.0);
-                let scale = lay.page_w * RENDER_OVERSAMPLE / pt_w;
-                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                    let image = cx
-                        .background_executor()
-                        .spawn(async move {
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                zn_ui_reader::pdf_engine::rasterize_page(
-                                    &bytes,
-                                    i,
-                                    scale,
-                                    0,
-                                    zn_ui_reader::PageAppearance::Normal,
-                                )
-                            }))
-                            .ok()
-                            .flatten()
-                        })
-                        .await;
-                    let _ = this.update(cx, |view, cx| {
-                        let ap = &mut view.attachment_previews;
-                        ap.pages_pending.remove(&pk);
-                        match image {
-                            Some(img) => {
-                                ap.pages.insert(pk, img);
-                                ap.trim_pages();
-                            }
-                            None => {
-                                ap.pages_failed.insert(pk);
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
             }
         }
+
+        let queue = &mut self.attachment_previews.page_queue;
+        queue.sync_visible(visible_keys);
+        // Push overscan first, then strictly visible pages in reverse order so the first
+        // attachment's top visible page sits at the back of the LIFO queue and pops first.
+        for pk in overscan_to_enqueue.into_iter().rev() {
+            queue.enqueue(pk);
+        }
+        for pk in visible_to_enqueue.into_iter().rev() {
+            queue.enqueue(pk);
+        }
+
+        self.pump_preview_page_queue(cx);
+    }
+
+    /// Dispatch queued PDF preview page rasterizations up to `MAX_PREVIEW_IN_FLIGHT` at
+    /// `Priority::Low`, pumping the next queued page whenever a worker finishes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pump_preview_page_queue(&mut self, cx: &mut Context<Self>) {
+        while let Some((job_epoch, pk)) =
+            self.attachment_previews.page_queue.pop_next_to_in_flight()
+        {
+            if self.attachment_previews.pages.contains_key(&pk) {
+                self.attachment_previews.page_queue.complete_ok(job_epoch, &pk);
+                continue;
+            }
+            let Some(PreviewState::Pdf { doc, .. }) = self.attachment_previews.entries.get(&pk.0)
+            else {
+                self.attachment_previews.page_queue.complete_ok(job_epoch, &pk);
+                continue;
+            };
+            let path = doc.path.clone();
+            let page_idx = pk.1;
+            let pt_w = doc.sizes.get(page_idx).map_or(612.0, |s| s.0).max(1.0);
+            let scale = (pk.2 as f32) * RENDER_OVERSAMPLE / pt_w;
+
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let image = cx
+                    .background_executor()
+                    .spawn_with_priority(gpui::Priority::Low, async move {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            zn_ui_reader::pdf_engine::rasterize_page_from_path(
+                                &path,
+                                page_idx,
+                                scale,
+                                0,
+                                zn_ui_reader::PageAppearance::Normal,
+                            )
+                        }))
+                        .ok()
+                        .flatten()
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    match image {
+                        Some(img) => {
+                            let accepted = view
+                                .attachment_previews
+                                .page_queue
+                                .complete_ok(job_epoch, &pk);
+                            if accepted {
+                                view.attachment_previews.insert_rendered_page(pk, img);
+                                view.attachment_previews.trim_pages();
+                                view.schedule_preview_notify(cx);
+                            }
+                        }
+                        None => {
+                            let _ = view
+                                .attachment_previews
+                                .page_queue
+                                .complete_err(job_epoch, pk);
+                        }
+                    }
+                    view.pump_preview_page_queue(cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Schedule at most one coalesced `cx.notify()` timer so finishing pages batch repaints.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn schedule_preview_notify(&mut self, cx: &mut Context<Self>) {
+        if !self.attachment_previews.page_queue.schedule_coalesced_notify() {
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(PREVIEW_NOTIFY_COALESCE_MS))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.attachment_previews.page_queue.fire_coalesced_notify() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Turn "Fit to width" on or off for every PDF preview; the strips go back to the top.
@@ -961,4 +1355,515 @@ fn render_pdf_card(
         )
         .child(div().flex().items_center().gap(px(6.)).child(fit_chip).child(open_button))
         .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(strip))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(target_arch = "wasm32")]
+    use std::collections::VecDeque;
+
+    #[test]
+    fn proof_preview_gpu_atlas_reference_conservation_bfs() {
+        const CAP: usize = 3;
+        const DRAIN_BATCH: usize = 2;
+        const MAX_MODEL_PENDING: usize = 4;
+        let all_keys: [usize; 4] = [0, 1, 2, 3];
+        // Visible windows tested on trim:
+        // (0, 2) => {0, 1}, (2, 4) => {2, 3}, (0, 4) => all 4 visible (forces Step-2 overflow trim).
+        let windows: [(usize, usize); 3] = [(0, 2), (2, 4), (0, 4)];
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct CanonicalAtlasState {
+            cached_keys: Vec<usize>,
+            pending_drops_len: usize,
+        }
+
+        #[derive(Clone)]
+        struct AtlasModel {
+            pages: HashMap<usize, u64>,
+            pending_gpu_drops: Vec<u64>,
+            drained_ids: HashSet<u64>,
+            total_created: u64,
+        }
+
+        let canonicalize = |m: &AtlasModel| -> CanonicalAtlasState {
+            let mut cached_keys: Vec<usize> = m.pages.keys().copied().collect();
+            cached_keys.sort_unstable();
+            CanonicalAtlasState {
+                cached_keys,
+                pending_drops_len: m.pending_gpu_drops.len(),
+            }
+        };
+
+        let check_conservation = |m: &AtlasModel| {
+            let cached_count = m.pages.len() as u64;
+            let pending_count = m.pending_gpu_drops.len() as u64;
+            let drained_count = m.drained_ids.len() as u64;
+
+            // Z3 TC1 conservation law: every created RenderImage is accounted for in exactly one
+            // of {cached pages, pending GPU drops, drained to window}. Zero leaks, zero double-drops.
+            assert_eq!(
+                m.total_created,
+                cached_count + pending_count + drained_count,
+                "GPU atlas conservation violated: created={}, cached={}, pending={}, drained={}",
+                m.total_created,
+                cached_count,
+                pending_count,
+                drained_count,
+            );
+
+            let mut seen: HashSet<u64> = HashSet::with_capacity(m.total_created as usize);
+            for &id in m.pages.values() {
+                assert!(seen.insert(id), "duplicate image id {id} in pages");
+            }
+            for &id in &m.pending_gpu_drops {
+                assert!(seen.insert(id), "image id {id} leaked across pages/pending");
+            }
+            for &id in &m.drained_ids {
+                assert!(seen.insert(id), "image id {id} double-dropped or still live");
+            }
+            assert_eq!(seen.len() as u64, m.total_created);
+        };
+
+        let init = AtlasModel {
+            pages: HashMap::new(),
+            pending_gpu_drops: Vec::new(),
+            drained_ids: HashSet::new(),
+            total_created: 0,
+        };
+
+        let mut visited: HashSet<CanonicalAtlasState> = HashSet::new();
+        let mut frontier: VecDeque<AtlasModel> = VecDeque::new();
+        visited.insert(canonicalize(&init));
+        frontier.push_back(init);
+
+        let mut witnessed_replacement = false;
+        let mut witnessed_window_trim = false;
+        let mut witnessed_overflow_trim = false;
+        let mut witnessed_clear_all = false;
+        let mut witnessed_partial_drain = false;
+        let mut witnessed_full_drain = false;
+
+        while let Some(state) = frontier.pop_front() {
+            check_conservation(&state);
+
+            let mut push_next = |next: AtlasModel| {
+                check_conservation(&next);
+                let canon = canonicalize(&next);
+                if visited.insert(canon) {
+                    frontier.push_back(next);
+                }
+            };
+
+            // Transition 1: insert_new_or_replace(k) for each key in {p0, p1, p2, p3}.
+            if state.pending_gpu_drops.len() < MAX_MODEL_PENDING {
+                for &k in &all_keys {
+                    let mut next = state.clone();
+                    let was_present = next.pages.contains_key(&k);
+                    let id = next.total_created;
+                    next.total_created += 1;
+                    insert_cached_page(&mut next.pages, &mut next.pending_gpu_drops, k, id);
+                    if was_present {
+                        assert_eq!(next.pending_gpu_drops.len(), state.pending_gpu_drops.len() + 1);
+                        witnessed_replacement = true;
+                    }
+                    push_next(next);
+                }
+            }
+
+            // Transition 2: trim_with_visible_window(vis).
+            for &(vis_first, vis_last) in &windows {
+                let mut next = state.clone();
+                let before_len = next.pages.len();
+                let all_in_window = next
+                    .pages
+                    .keys()
+                    .all(|&p| p >= vis_first && p < vis_last);
+                trim_cached_pages(
+                    &mut next.pages,
+                    &mut next.pending_gpu_drops,
+                    CAP,
+                    |&p| p >= vis_first && p < vis_last,
+                    |&p| {
+                        let last_incl = vis_last.saturating_sub(1).max(vis_first);
+                        if p < vis_first {
+                            vis_first - p
+                        } else if p > last_incl {
+                            p - last_incl
+                        } else {
+                            0
+                        }
+                    },
+                );
+                assert!(next.pages.len() <= CAP);
+                if before_len > CAP {
+                    if all_in_window {
+                        // Overflow trim evicts only down to CAP instead of wiping the whole cache.
+                        assert_eq!(next.pages.len(), CAP);
+                        witnessed_overflow_trim = true;
+                    } else if next.pages.len() < before_len {
+                        witnessed_window_trim = true;
+                    }
+                }
+                push_next(next);
+            }
+
+            // Transition 3: clear_all.
+            {
+                let mut next = state.clone();
+                let before_cached = next.pages.len();
+                clear_cached_pages(&mut next.pages, &mut next.pending_gpu_drops);
+                assert!(next.pages.is_empty());
+                assert_eq!(
+                    next.pending_gpu_drops.len(),
+                    state.pending_gpu_drops.len() + before_cached
+                );
+                if before_cached > 0 {
+                    witnessed_clear_all = true;
+                }
+                push_next(next);
+            }
+
+            // Transition 4: drain_frame(batch = 2).
+            {
+                let mut next = state.clone();
+                let before_pending = next.pending_gpu_drops.len();
+                let drained_now = drain_pending_drops_batch(
+                    &mut next.pending_gpu_drops,
+                    DRAIN_BATCH,
+                    |id| {
+                        assert!(next.drained_ids.insert(id), "double-dropped id {id}");
+                    },
+                );
+                assert_eq!(drained_now, before_pending.min(DRAIN_BATCH));
+                if before_pending > DRAIN_BATCH {
+                    assert!(!next.pending_gpu_drops.is_empty());
+                    witnessed_partial_drain = true;
+                }
+                if before_pending > 0 && next.pending_gpu_drops.is_empty() && next.pages.is_empty() {
+                    assert_eq!(next.drained_ids.len() as u64, next.total_created);
+                    witnessed_full_drain = true;
+                }
+                push_next(next);
+            }
+        }
+
+        assert!(
+            visited.len() >= 40,
+            "BFS should explore full reachable atlas state space (visited={})",
+            visited.len()
+        );
+        assert!(witnessed_replacement);
+        assert!(witnessed_window_trim);
+        assert!(witnessed_overflow_trim);
+        assert!(witnessed_clear_all);
+        assert!(witnessed_partial_drain);
+        assert!(witnessed_full_drain);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn proof_preview_page_queue_exhaustive_bfs_model_check() {
+        const CAP: usize = 3;
+        const MAX_FLY: usize = 2;
+        let vis_0: u8 = 0;
+        let vis_1: u8 = 1;
+        let off_0: u8 = 2;
+        let off_1: u8 = 3;
+        let all_keys = [vis_0, vis_1, off_0, off_1];
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct CanonicalQueueState {
+            queued: Vec<u8>,
+            active: Vec<u8>,
+            failed: Vec<u8>,
+            stale_in_flight: usize,
+            vis_mode: u8,
+            notify_scheduled: bool,
+        }
+
+        let canonicalize =
+            |q: &PreviewPageQueue<u8>, live_jobs: &[(u64, u8)], vis_mode: u8| -> CanonicalQueueState {
+                let queued: Vec<u8> = q.queued.iter().copied().collect();
+                let mut active: Vec<u8> = q.active.iter().copied().collect();
+                active.sort_unstable();
+                let mut failed: Vec<u8> = q.failed.iter().copied().collect();
+                failed.sort_unstable();
+                let stale_in_flight = live_jobs
+                    .iter()
+                    .filter(|(epoch, _)| *epoch != q.generation)
+                    .count();
+                CanonicalQueueState {
+                    queued,
+                    active,
+                    failed,
+                    stale_in_flight,
+                    vis_mode,
+                    notify_scheduled: q.notify_scheduled,
+                }
+            };
+
+        let check_invariants = |q: &PreviewPageQueue<u8>,
+                                live_jobs: &[(u64, u8)],
+                                live_notify_timers: usize| {
+            // 1. Bounded concurrency: 0 <= in_flight <= max_in_flight (bounds concurrent mmaps).
+            assert!(q.in_flight <= MAX_FLY);
+            assert_eq!(q.in_flight, live_jobs.len());
+
+            // 2. Bounded queue capacity & exact vec/set deduplication bijection.
+            assert_eq!(q.queued.len(), q.queued_set.len());
+            assert!(q.queued.len() <= CAP);
+            for k in &q.queued {
+                assert!(q.queued_set.contains(k));
+            }
+
+            // 3. Queued, active, and failed sets are strictly pairwise disjoint.
+            assert!(q.queued_set.is_disjoint(&q.active));
+            assert!(q.queued_set.is_disjoint(&q.failed));
+            assert!(q.active.is_disjoint(&q.failed));
+
+            // 4. Active set matches exact current-generation live jobs.
+            let current_live: HashSet<u8> = live_jobs
+                .iter()
+                .filter(|(epoch, _)| *epoch == q.generation)
+                .map(|(_, k)| *k)
+                .collect();
+            assert_eq!(q.active, current_live);
+
+            // 5. At most 1 coalesced notify timer is in flight at any time.
+            assert!(live_notify_timers <= 1);
+            assert_eq!(live_notify_timers, usize::from(q.notify_scheduled));
+        };
+
+        let mut init = PreviewPageQueue::with_limits(MAX_FLY, CAP);
+        init.sync_visible([vis_0, vis_1]);
+
+        let mut visited: HashSet<CanonicalQueueState> = HashSet::new();
+        let mut frontier: VecDeque<(PreviewPageQueue<u8>, Vec<(u64, u8)>, u8, usize)> =
+            VecDeque::new();
+        visited.insert(canonicalize(&init, &[], 0));
+        frontier.push_back((init, Vec::new(), 0, 0));
+
+        let mut witnessed_offscreen_eviction = false;
+        let mut witnessed_visible_over_offscreen_pop = false;
+        let mut witnessed_visible_lifo_pop = false;
+        let mut witnessed_complete_err_dedup = false;
+        let mut witnessed_stale_completion = false;
+        let mut witnessed_coalesced_dedup = false;
+        let mut witnessed_sync_visible_reprioritize = false;
+
+        while let Some((q, live_jobs, vis_mode, live_timers)) = frontier.pop_front() {
+            check_invariants(&q, &live_jobs, live_timers);
+
+            let mut push_state = |next_q: PreviewPageQueue<u8>,
+                                  next_jobs: Vec<(u64, u8)>,
+                                  next_vis_mode: u8,
+                                  next_timers: usize| {
+                check_invariants(&next_q, &next_jobs, next_timers);
+                let canon = canonicalize(&next_q, &next_jobs, next_vis_mode);
+                if visited.insert(canon) {
+                    frontier.push_back((next_q, next_jobs, next_vis_mode, next_timers));
+                }
+            };
+
+            // Transition 1: enqueue(key) for every key in {vis_0, vis_1, off_0, off_1}.
+            for &key in &all_keys {
+                let mut next_q = q.clone();
+                let before_queued = q.queued.clone();
+                let had_offscreen = before_queued.iter().any(|k| !q.visible.contains(k));
+                let was_full = before_queued.len() == CAP;
+                let was_failed = q.failed.contains(&key);
+                let was_new =
+                    !q.queued_set.contains(&key) && !q.active.contains(&key) && !was_failed;
+
+                let enqueued = next_q.enqueue(key);
+
+                if was_failed {
+                    assert!(!enqueued, "failed key must be deduplicated until reset_item");
+                    witnessed_complete_err_dedup = true;
+                }
+                if was_full && was_new {
+                    if had_offscreen {
+                        assert!(enqueued);
+                        let evicted: Vec<u8> = before_queued
+                            .iter()
+                            .copied()
+                            .filter(|k| !next_q.queued_set.contains(k))
+                            .collect();
+                        assert_eq!(evicted.len(), 1);
+                        assert!(
+                            !next_q.visible.contains(&evicted[0]),
+                            "queue-full eviction must drop an off-screen key before any visible key"
+                        );
+                        witnessed_offscreen_eviction = true;
+                    } else if q.visible.contains(&key) {
+                        assert!(enqueued);
+                    } else {
+                        assert!(!enqueued);
+                        assert_eq!(next_q.queued, before_queued);
+                    }
+                }
+                push_state(next_q, live_jobs.clone(), vis_mode, live_timers);
+            }
+
+            // Transition 2: sync_visible (flip visible pair between {vis_0, vis_1} and {off_0, off_1}).
+            {
+                let mut next_q = q.clone();
+                let next_mode = 1 - vis_mode;
+                if next_mode == 0 {
+                    next_q.sync_visible([vis_0, vis_1]);
+                } else {
+                    next_q.sync_visible([off_0, off_1]);
+                }
+                if next_mode == 1
+                    && next_q.queued.iter().any(|k| next_q.visible.contains(k))
+                    && next_q.queued.iter().any(|k| !next_q.visible.contains(k))
+                {
+                    witnessed_sync_visible_reprioritize = true;
+                }
+                push_state(next_q, live_jobs.clone(), next_mode, live_timers);
+            }
+
+            // Transition 3: pop_next_to_in_flight().
+            {
+                let mut next_q = q.clone();
+                let mut next_jobs = live_jobs.clone();
+                let popped = next_q.pop_next_to_in_flight();
+                if q.in_flight >= MAX_FLY || q.queued.is_empty() {
+                    assert!(popped.is_none());
+                } else {
+                    assert!(
+                        popped.is_some(),
+                        "pop_next_to_in_flight must yield a job when a slot is free"
+                    );
+                    if let Some((popped_epoch, popped_key)) = popped {
+                        assert_eq!(popped_epoch, q.generation);
+                        // Visible keys ALWAYS pop before off-screen keys in LIFO order.
+                        let expected_vis = q
+                            .queued
+                            .iter()
+                            .rposition(|k| q.visible.contains(k))
+                            .map(|idx| q.queued[idx]);
+                        let has_offscreen = q.queued.iter().any(|k| !q.visible.contains(k));
+                        let vis_count = q.queued.iter().filter(|k| q.visible.contains(k)).count();
+                        if let Some(exp) = expected_vis {
+                            assert_eq!(
+                                popped_key, exp,
+                                "visible key must pop in LIFO order before any off-screen key"
+                            );
+                            if has_offscreen {
+                                witnessed_visible_over_offscreen_pop = true;
+                            }
+                            if vis_count >= 2 {
+                                witnessed_visible_lifo_pop = true;
+                            }
+                        } else {
+                            assert_eq!(Some(&popped_key), q.queued.back());
+                        }
+                        next_jobs.push((popped_epoch, popped_key));
+                        push_state(next_q, next_jobs, vis_mode, live_timers);
+                    }
+                }
+            }
+
+            // Transition 4: complete_ok(job_epoch, key) (with and without coalesced notify).
+            for i in 0..live_jobs.len() {
+                let (job_epoch, job_key) = live_jobs[i];
+                let mut next_q = q.clone();
+                let mut next_jobs = live_jobs.clone();
+                next_jobs.remove(i);
+                let accepted = next_q.complete_ok(job_epoch, &job_key);
+                assert_eq!(accepted, job_epoch == q.generation);
+                if !accepted {
+                    witnessed_stale_completion = true;
+                }
+                if accepted {
+                    let mut notified_q = next_q.clone();
+                    let was_scheduled = notified_q.notify_scheduled;
+                    let spawned = notified_q.schedule_coalesced_notify();
+                    assert_eq!(spawned, !was_scheduled);
+                    assert!(notified_q.notify_scheduled);
+                    assert!(
+                        !notified_q.schedule_coalesced_notify(),
+                        "second schedule_coalesced_notify while scheduled must return false"
+                    );
+                    let next_timers = if spawned { live_timers + 1 } else { live_timers };
+                    if was_scheduled {
+                        witnessed_coalesced_dedup = true;
+                    }
+                    push_state(notified_q, next_jobs.clone(), vis_mode, next_timers);
+                }
+                push_state(next_q, next_jobs, vis_mode, live_timers);
+            }
+
+            // Transition 5: complete_err(job_epoch, key).
+            for i in 0..live_jobs.len() {
+                let (job_epoch, job_key) = live_jobs[i];
+                let mut next_q = q.clone();
+                let mut next_jobs = live_jobs.clone();
+                next_jobs.remove(i);
+                let accepted = next_q.complete_err(job_epoch, job_key);
+                assert_eq!(accepted, job_epoch == q.generation);
+                if accepted {
+                    assert!(next_q.failed.contains(&job_key));
+                } else {
+                    witnessed_stale_completion = true;
+                }
+                push_state(next_q, next_jobs, vis_mode, live_timers);
+            }
+
+            // Transition 6: fire_coalesced_notify().
+            {
+                let mut next_q = q.clone();
+                let fired = next_q.fire_coalesced_notify();
+                assert_eq!(fired, q.notify_scheduled);
+                assert!(!next_q.notify_scheduled);
+                if fired {
+                    push_state(next_q, live_jobs.clone(), vis_mode, live_timers - 1);
+                }
+            }
+
+            // Transition 7: reset_item().
+            {
+                let mut next_q = q.clone();
+                next_q.reset_item();
+                assert_eq!(next_q.generation, q.generation.wrapping_add(1));
+                assert!(next_q.queued.is_empty());
+                assert!(next_q.queued_set.is_empty());
+                assert!(next_q.active.is_empty());
+                assert!(next_q.failed.is_empty());
+                assert_eq!(next_q.in_flight, q.in_flight);
+                push_state(next_q, live_jobs.clone(), vis_mode, live_timers);
+            }
+        }
+
+        assert!(
+            visited.len() > 200,
+            "BFS should explore full reachable queue state space (visited={})",
+            visited.len()
+        );
+        assert!(witnessed_offscreen_eviction);
+        assert!(witnessed_visible_over_offscreen_pop);
+        assert!(witnessed_visible_lifo_pop);
+        assert!(witnessed_complete_err_dedup);
+        assert!(witnessed_stale_completion);
+        assert!(witnessed_coalesced_dedup);
+        assert!(witnessed_sync_visible_reprioritize);
+
+        // Edge case: when queue is full of visible keys, an off-screen enqueue never evicts a
+        // visible key, whereas a new visible key evicts the oldest visible key.
+        let mut all_vis = PreviewPageQueue::with_limits(2, 2);
+        all_vis.sync_visible([0u8, 1u8, 2u8]);
+        assert!(all_vis.enqueue(0));
+        assert!(all_vis.enqueue(1));
+        assert!(!all_vis.enqueue(3));
+        assert_eq!(all_vis.queued.len(), 2);
+        assert!(all_vis.queued_set.contains(&0));
+        assert!(all_vis.queued_set.contains(&1));
+        assert!(all_vis.enqueue(2));
+        assert!(!all_vis.queued_set.contains(&0));
+        assert!(all_vis.queued_set.contains(&1));
+        assert!(all_vis.queued_set.contains(&2));
+    }
 }

@@ -7,18 +7,24 @@ on:
   pull_request:
     paths:
       - "core/native/**"
+      - "gpui-rs/crates/zn-ui-itempane/**"
       - "gpui-rs/crates/zn-ui-list/**"
       - "gpui-rs/crates/zn-ui-reader/**"
+      - "gpui-rs/crates/zn-ui-theme/**"
       - "gpui-rs/scripts/verify_thumbnail_proofs.py"
+      - "gpui-rs/scripts/verify_codebase_proofs.py"
       - "docs/spikes/verus-zn-sync/**"
       - ".github/workflows/verify.yml"
   push:
     branches: [main]
     paths:
       - "core/native/**"
+      - "gpui-rs/crates/zn-ui-itempane/**"
       - "gpui-rs/crates/zn-ui-list/**"
       - "gpui-rs/crates/zn-ui-reader/**"
+      - "gpui-rs/crates/zn-ui-theme/**"
       - "gpui-rs/scripts/verify_thumbnail_proofs.py"
+      - "gpui-rs/scripts/verify_codebase_proofs.py"
       - "docs/spikes/verus-zn-sync/**"
       - ".github/workflows/verify.yml"
   schedule:
@@ -73,7 +79,7 @@ jobs:
             cargo-registry-verify-${{ runner.os }}-
 
       # Enable AVX2+FMA compile-time features first so Miri + Tree Borrows exercises repair_mlp.rs's
-      # 18 unsafe AVX2/FMA SIMD pointer-arithmetic kernels right away.
+      # 18 unsafe AVX2/FMA kernels and crop.rs's 256-bit AVX2 white-margin ink scanner right away.
       - name: Run Miri on zn-onnx AVX2+FMA SIMD kernels
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-tree-borrows"
@@ -85,6 +91,12 @@ jobs:
             -p zn-onnx \
             --lib \
             repair_mlp::tests
+          cargo +nightly miri test \
+            --manifest-path core/native/Cargo.toml \
+            --locked \
+            -p zn-onnx \
+            --lib \
+            crop::tests
 
       # Audited pure-Rust --lib test suites (no C FFI calls under Miri; zn-onnx's optional ort tests short-circuit
       # when vendor/document-worker is absent). zn-epub (#![forbid(unsafe_code)]) is omitted here because workspace
@@ -154,7 +166,7 @@ jobs:
           /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-sync/sync_state_machine.rs
 
   z3-thumbnails:
-    name: Z3 SMT (thumbnail formal proofs)
+    name: Z3 SMT (thumbnail & codebase formal proofs)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -168,11 +180,12 @@ jobs:
           path: ~/.cache/pip
           key: z3-pip-${{ runner.os }}-v1
 
-      - name: Run Z3 SMT formal thumbnail proofs (T1-T7)
+      - name: Run Z3 SMT formal thumbnail (T1-T7) & codebase (TC1-TC6) proofs
         run: |
           python3 -m venv /tmp/z3-venv
           /tmp/z3-venv/bin/pip install --quiet "z3-solver>=4.13"
           /tmp/z3-venv/bin/python gpui-rs/scripts/verify_thumbnail_proofs.py
+          /tmp/z3-venv/bin/python gpui-rs/scripts/verify_codebase_proofs.py
 
   mutants-pr:
     name: cargo-mutants (PR diff)

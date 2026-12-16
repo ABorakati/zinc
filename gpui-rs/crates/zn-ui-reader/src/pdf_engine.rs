@@ -972,30 +972,35 @@ pub fn rasterize_page_bgra(
     rasterize_page_bgra_with_password(bytes, page_index, scale, rotation, appearance, None)
 }
 
-/// Rasterize one PDF page at `scale` (device px / pt) with `rotation`, `appearance`, and an
-/// optional decryption `password` into raw BGRA8 pixels `(width, height, bgra_bytes)`.
-pub fn rasterize_page_bgra_with_password(
-    bytes: &Arc<Vec<u8>>,
+fn with_vello_resources<R>(f: impl FnOnce(&mut Resources) -> R) -> R {
+    thread_local! {
+        static VELLO_RESOURCES: std::cell::RefCell<Resources> =
+            std::cell::RefCell::new(Resources::default());
+    }
+    VELLO_RESOURCES.with(|cell| {
+        if let Ok(mut resources) = cell.try_borrow_mut() {
+            f(&mut resources)
+        } else {
+            let mut fallback = Resources::default();
+            f(&mut fallback)
+        }
+    })
+}
+
+/// Shared single-page BGRA8 rasterizer over any zero-copy [`PdfData`] backing
+/// (`Arc<Vec<u8>>` or `Arc<memmap2::Mmap>`), reusing per-thread `vello_cpu::Resources` scratch
+/// allocations across calls.
+fn rasterize_pdf_data_page_bgra(
+    data: PdfData,
     page_index: usize,
     scale: f32,
     rotation: u16,
     appearance: PageAppearance,
     password: Option<&str>,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    if bytes.is_empty() {
-        let mut buf = vec![255u8; 612 * 792 * 4];
-        recolor_rgba_to_bgra(&mut buf, appearance);
-        return Some((612, 792, buf));
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(session) = crate::plugin_pages::session_for(bytes) {
-        return crate::plugin_pages::rasterize(&session, page_index, scale, rotation, appearance);
-    }
-
-    let bytes_clone = Arc::clone(bytes);
-    let resolved_pw = resolve_password(bytes, password).map(Cow::into_owned);
+    let password_owned = password.map(str::to_owned);
     catch_unwind(AssertUnwindSafe(move || {
-        let pdf = parse_pdf(bytes_clone, resolved_pw.as_deref()).ok()?;
+        let pdf = Pdf::new_with_password(data, password_owned.as_deref().unwrap_or("")).ok()?;
         let pages = pdf.pages();
         let page = pages.get(page_index)?;
         let (pw, ph) = page.render_dimensions();
@@ -1029,14 +1034,13 @@ pub fn rasterize_page_bgra_with_password(
         ctx.flush();
 
         let mut pm = Pixmap::new(ctx.width(), ctx.height());
-        ctx.render_with(
-            &mut pm,
-            &mut Resources::default(),
-            RasterizerSettings {
-                target_init: TargetInit::Clear(WHITE),
-                ..Default::default()
-            },
-        );
+        let raster_settings = RasterizerSettings {
+            target_init: TargetInit::Clear(WHITE),
+            ..Default::default()
+        };
+        with_vello_resources(|resources| {
+            ctx.render_with(&mut pm, resources, raster_settings);
+        });
         drop(ctx);
 
         let w = pm.width() as u32;
@@ -1047,6 +1051,38 @@ pub fn rasterize_page_bgra_with_password(
     }))
     .ok()
     .flatten()
+}
+
+/// Rasterize one PDF page at `scale` (device px / pt) with `rotation`, `appearance`, and an
+/// optional decryption `password` into raw BGRA8 pixels `(width, height, bgra_bytes)`.
+pub fn rasterize_page_bgra_with_password(
+    bytes: &Arc<Vec<u8>>,
+    page_index: usize,
+    scale: f32,
+    rotation: u16,
+    appearance: PageAppearance,
+    password: Option<&str>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.is_empty() {
+        let mut buf = vec![255u8; 612 * 792 * 4];
+        recolor_rgba_to_bgra(&mut buf, appearance);
+        return Some((612, 792, buf));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(session) = crate::plugin_pages::session_for(bytes) {
+        return crate::plugin_pages::rasterize(&session, page_index, scale, rotation, appearance);
+    }
+
+    let resolved_pw = resolve_password(bytes, password).map(Cow::into_owned);
+    let data = PdfData::from(Arc::clone(bytes));
+    rasterize_pdf_data_page_bgra(
+        data,
+        page_index,
+        scale,
+        rotation,
+        appearance,
+        resolved_pw.as_deref(),
+    )
 }
 
 /// Crop `rect` (top-left normalized `[0, 1]`) with 2% padding from a rendered BGRA8 page bitmap
@@ -1391,10 +1427,6 @@ fn rasterize_pdf_data_first_page_thumb(
     target_w: u32,
     target_h: u32,
 ) -> Option<Arc<RenderImage>> {
-    thread_local! {
-        static THUMB_VELLO_RESOURCES: std::cell::RefCell<Resources> =
-            std::cell::RefCell::new(Resources::default());
-    }
     let password_owned = password.map(str::to_owned);
     let (w, h, bgra) = catch_unwind(AssertUnwindSafe(move || {
         let pdf = Pdf::new_with_password(data, password_owned.as_deref().unwrap_or("")).ok()?;
@@ -1428,13 +1460,8 @@ fn rasterize_pdf_data_first_page_thumb(
             target_init: TargetInit::Clear(WHITE),
             ..Default::default()
         };
-        THUMB_VELLO_RESOURCES.with(|cell| {
-            if let Ok(mut resources) = cell.try_borrow_mut() {
-                ctx.render_with(&mut pm, &mut resources, raster_settings);
-            } else {
-                let mut fallback = Resources::default();
-                ctx.render_with(&mut pm, &mut fallback, raster_settings);
-            }
+        with_vello_resources(|resources| {
+            ctx.render_with(&mut pm, resources, raster_settings);
         });
         drop(ctx);
 
@@ -1521,6 +1548,103 @@ pub fn rasterize_first_page_thumb_from_path(
     image
 }
 
+/// Shared page-dimension extractor over any zero-copy [`PdfData`] backing.
+fn pdf_data_page_sizes(data: PdfData, password: Option<&str>) -> Option<Vec<(f32, f32)>> {
+    let password_owned = password.map(str::to_owned);
+    catch_unwind(AssertUnwindSafe(move || {
+        let pdf = Pdf::new_with_password(data, password_owned.as_deref().unwrap_or("")).ok()?;
+        let sizes: Vec<(f32, f32)> = pdf
+            .pages()
+            .iter()
+            .map(|p| {
+                let (w, h) = p.render_dimensions();
+                (w.max(1.0), h.max(1.0))
+            })
+            .collect();
+        (!sizes.is_empty()).then_some(sizes)
+    }))
+    .ok()
+    .flatten()
+}
+
+/// Memory-map `path` read-only and read the width and height (in points) of every page without
+/// copying the entire PDF into a heap `Vec<u8>`.
+///
+/// Both the memory mapping and OS file handle are strictly dropped before returning so Windows
+/// callers can rename or delete the file immediately afterwards.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pdf_page_sizes_from_path(path: &std::path::Path) -> Option<Vec<(f32, f32)>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_THUMB_MMAP_PDF_BYTES {
+        return None;
+    }
+
+    if zn_ui_state::plugin_document_format("", path.file_name().and_then(|n| n.to_str())).is_some()
+    {
+        if meta.len() > MAX_THUMB_PLUGIN_DOC_BYTES {
+            return None;
+        }
+        let raw = std::fs::read(path).ok()?;
+        let bytes = Arc::new(raw);
+        let result = pdf_page_sizes(&bytes);
+        crate::plugin_pages::release(&bytes);
+        return result;
+    }
+
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: `file` is a live read-only regular file handle; `Arc<Mmap>` (inside `PdfData`) and
+    // `file` are both dropped before returning so the read-only mapping is strictly call-scoped.
+    let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.ok()?;
+    let data = PdfData::from(Arc::new(mmap));
+    let sizes = pdf_data_page_sizes(data, None);
+    drop(file);
+    sizes
+}
+
+/// Memory-map `path` read-only and rasterize `page_index` at `scale` (device px / pt) with
+/// `rotation` and `appearance` directly into a GPUI [`RenderImage`] (BGRA8) without copying the
+/// entire PDF into a heap `Vec<u8>`.
+///
+/// Both the memory mapping and OS file handle are strictly dropped before returning so Windows
+/// callers can rename or delete the file immediately afterwards.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn rasterize_page_from_path(
+    path: &std::path::Path,
+    page_index: usize,
+    scale: f32,
+    rotation: u16,
+    appearance: PageAppearance,
+) -> Option<Arc<RenderImage>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_THUMB_MMAP_PDF_BYTES {
+        return None;
+    }
+
+    if zn_ui_state::plugin_document_format("", path.file_name().and_then(|n| n.to_str())).is_some()
+    {
+        if meta.len() > MAX_THUMB_PLUGIN_DOC_BYTES {
+            return None;
+        }
+        let raw = std::fs::read(path).ok()?;
+        let bytes = Arc::new(raw);
+        let result = rasterize_page(&bytes, page_index, scale, rotation, appearance);
+        crate::plugin_pages::release(&bytes);
+        return result;
+    }
+
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: `file` is a live read-only regular file handle; `Arc<Mmap>` (inside `PdfData`) and
+    // `file` are both dropped before returning so the read-only mapping is strictly call-scoped.
+    let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.ok()?;
+    let data = PdfData::from(Arc::new(mmap));
+    let rendered =
+        rasterize_pdf_data_page_bgra(data, page_index, scale, rotation, appearance, None);
+    drop(file);
+    let (w, h, bgra) = rendered?;
+    let rgba_img = RgbaImage::from_raw(w, h, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
+}
+
 /// Width and height (in points) of every page, read without extracting text or notes, so a
 /// preview can lay out all of a long PDF cheaply. `None` when the file cannot be read.
 pub fn pdf_page_sizes(bytes: &Arc<Vec<u8>>) -> Option<Vec<(f32, f32)>> {
@@ -1537,22 +1661,9 @@ pub fn pdf_page_sizes_with_password(
     if let Some(session) = crate::plugin_pages::session_for(bytes) {
         return Some(crate::plugin_pages::page_sizes(&session));
     }
-    let bytes_clone = Arc::clone(bytes);
     let resolved_pw = resolve_password(bytes, password).map(Cow::into_owned);
-    catch_unwind(AssertUnwindSafe(move || {
-        let pdf = parse_pdf(bytes_clone, resolved_pw.as_deref()).ok()?;
-        let sizes: Vec<(f32, f32)> = pdf
-            .pages()
-            .iter()
-            .map(|p| {
-                let (w, h) = p.render_dimensions();
-                (w.max(1.0), h.max(1.0))
-            })
-            .collect();
-        (!sizes.is_empty()).then_some(sizes)
-    }))
-    .ok()
-    .flatten()
+    let data = PdfData::from(Arc::clone(bytes));
+    pdf_data_page_sizes(data, resolved_pw.as_deref())
 }
 
 fn render_placeholder_sheet(w: u32, h: u32, appearance: PageAppearance) -> Option<Arc<RenderImage>> {
@@ -1796,11 +1907,116 @@ unsafe fn recolor_dark_neon(buf: &mut [u8]) {
     recolor_dark_scalar(chunks.into_remainder());
 }
 
+#[inline]
+fn recolor_sepia_scalar(buf: &mut [u8]) {
+    // Multiply onto warm parchment `#F4ECD8` via exact 256-entry LUTs.
+    for px in buf.chunks_exact_mut(4) {
+        let r = SEPIA_LUT_R[px[0] as usize];
+        let g = SEPIA_LUT_G[px[1] as usize];
+        let b = SEPIA_LUT_B[px[2] as usize];
+        px[0] = b;
+        px[1] = g;
+        px[2] = r;
+        px[3] = 255;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn recolor_sepia_avx2(buf: &mut [u8]) {
+    use std::arch::x86_64::*;
+
+    let mut chunks = buf.chunks_exact_mut(32);
+    // SAFETY: AVX2 is verified by the caller via `is_x86_feature_detected!("avx2")`.
+    // Each `chunk` is an exclusively borrowed 32-byte slice; unaligned 256-bit loads/stores stay in bounds.
+    unsafe {
+        let shuf = _mm256_setr_epi8(
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        );
+        let mask_00ff = _mm256_set1_epi16(0x00FF);
+        let mul_br = _mm256_setr_epi16(
+            216, 244, 216, 244, 216, 244, 216, 244,
+            216, 244, 216, 244, 216, 244, 216, 244,
+        );
+        let mul_ga = _mm256_setr_epi16(
+            236, 0, 236, 0, 236, 0, 236, 0,
+            236, 0, 236, 0, 236, 0, 236, 0,
+        );
+        let v_127 = _mm256_set1_epi16(127);
+        let v_one = _mm256_set1_epi16(1);
+        let alpha_ff = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+
+        for chunk in &mut chunks {
+            let ptr = chunk.as_mut_ptr() as *mut __m256i;
+            let px = _mm256_loadu_si256(ptr);
+            let bgra = _mm256_shuffle_epi8(px, shuf);
+
+            // Exact 0-ULP integer division by 255: for `x = c * num + 127 <= 62347`,
+            // `((x + 1 + (x >> 8)) >> 8) == (x / 255)` with max intermediate `62591 <= 65535`.
+            let even = _mm256_and_si256(bgra, mask_00ff);
+            let odd = _mm256_srli_epi16::<8>(bgra);
+
+            let x_br = _mm256_add_epi16(_mm256_mullo_epi16(even, mul_br), v_127);
+            let y_br = _mm256_srli_epi16::<8>(_mm256_add_epi16(
+                _mm256_add_epi16(x_br, v_one),
+                _mm256_srli_epi16::<8>(x_br),
+            ));
+
+            let x_ga = _mm256_add_epi16(_mm256_mullo_epi16(odd, mul_ga), v_127);
+            let y_ga = _mm256_srli_epi16::<8>(_mm256_add_epi16(
+                _mm256_add_epi16(x_ga, v_one),
+                _mm256_srli_epi16::<8>(x_ga),
+            ));
+
+            let out = _mm256_or_si256(
+                _mm256_or_si256(y_br, _mm256_slli_epi16::<8>(y_ga)),
+                alpha_ff,
+            );
+            _mm256_storeu_si256(ptr, out);
+        }
+    }
+    recolor_sepia_scalar(chunks.into_remainder());
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn recolor_sepia_neon(buf: &mut [u8]) {
+    use std::arch::aarch64::*;
+
+    let mut chunks = buf.chunks_exact_mut(32);
+    // SAFETY: NEON is mandatory on aarch64. Each `chunk` is an exclusively borrowed 32-byte slice,
+    // and `vld4_u8`/`vst4_u8` read/write exactly 32 bytes (8 RGBA pixels).
+    unsafe {
+        let k_r = vdup_n_u8(244);
+        let k_g = vdup_n_u8(236);
+        let k_b = vdup_n_u8(216);
+        let v_127 = vdupq_n_u16(127);
+        let v_one = vdupq_n_u16(1);
+        let alpha_ff = vdup_n_u8(255);
+
+        for chunk in &mut chunks {
+            let ptr = chunk.as_mut_ptr();
+            let px = vld4_u8(ptr);
+
+            let xr = vaddq_u16(vmull_u8(px.0, k_r), v_127);
+            let xg = vaddq_u16(vmull_u8(px.1, k_g), v_127);
+            let xb = vaddq_u16(vmull_u8(px.2, k_b), v_127);
+
+            let out_r = vshrn_n_u16::<8>(vaddq_u16(vaddq_u16(xr, v_one), vshrq_n_u16::<8>(xr)));
+            let out_g = vshrn_n_u16::<8>(vaddq_u16(vaddq_u16(xg, v_one), vshrq_n_u16::<8>(xg)));
+            let out_b = vshrn_n_u16::<8>(vaddq_u16(vaddq_u16(xb, v_one), vshrq_n_u16::<8>(xb)));
+
+            vst4_u8(ptr, uint8x8x4_t(out_b, out_g, out_r, alpha_ff));
+        }
+    }
+    recolor_sepia_scalar(chunks.into_remainder());
+}
+
 /// Convert opaque RGBA8 bytes into GPUI's native BGRA8 order in place, applying `PageAppearance` recoloring.
 ///
-/// Uses runtime-dispatched AVX2+FMA (`x86_64`) or NEON (`aarch64`) kernels for Normal and Dark
-/// appearances, precomputed 256-entry LUTs for Sepia, and a portable scalar fallback (`wasm32`
-/// and older CPUs).
+/// Uses runtime-dispatched AVX2/AVX2+FMA (`x86_64`) or NEON (`aarch64`) kernels for Normal, Sepia,
+/// and Dark appearances, with a portable scalar fallback (`wasm32` and older CPUs).
 pub fn recolor_rgba_to_bgra(buf: &mut [u8], appearance: PageAppearance) {
     match appearance {
         PageAppearance::Normal => {
@@ -1839,16 +2055,19 @@ pub fn recolor_rgba_to_bgra(buf: &mut [u8], appearance: PageAppearance) {
             recolor_dark_scalar(buf);
         }
         PageAppearance::Sepia => {
-            // Multiply onto warm parchment `#F4ECD8` via exact 256-entry LUTs.
-            for px in buf.chunks_exact_mut(4) {
-                let r = SEPIA_LUT_R[px[0] as usize];
-                let g = SEPIA_LUT_G[px[1] as usize];
-                let b = SEPIA_LUT_B[px[2] as usize];
-                px[0] = b;
-                px[1] = g;
-                px[2] = r;
-                px[3] = 255;
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: `is_x86_feature_detected!("avx2")` guarantees AVX2 is supported on this CPU.
+                unsafe { recolor_sepia_avx2(buf) };
+                return;
             }
+            #[cfg(target_arch = "aarch64")]
+            {
+                // SAFETY: NEON is always available on `aarch64`.
+                unsafe { recolor_sepia_neon(buf) };
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            recolor_sepia_scalar(buf);
         }
     }
 }
@@ -4489,6 +4708,247 @@ mod tests {
         assert!(rasterize_first_page_thumb_from_path(&corrupt_path, w, h).is_none());
         std::fs::rename(&corrupt_path, &corrupt_renamed)
             .expect("corrupt file handle must also be released before returning");
+        std::fs::remove_file(&corrupt_renamed).expect("remove corrupt file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof_sepia_simd_is_zero_ulp_bit_exact_with_lut() {
+        fn sepia_lut_reference(buf: &mut [u8]) {
+            for px in buf.chunks_exact_mut(4) {
+                let r = SEPIA_LUT_R[px[0] as usize];
+                let g = SEPIA_LUT_G[px[1] as usize];
+                let b = SEPIA_LUT_B[px[2] as usize];
+                px[0] = b;
+                px[1] = g;
+                px[2] = r;
+                px[3] = 255;
+            }
+        }
+
+        // Exhaustively verify the integer divide-by-255 identity across all 256 inputs and
+        // all three sepia channel multipliers (`244`, `236`, `216`).
+        for c in 0u16..=255 {
+            for (num, lut) in [
+                (244u16, &SEPIA_LUT_R),
+                (236u16, &SEPIA_LUT_G),
+                (216u16, &SEPIA_LUT_B),
+            ] {
+                let x = c * num + 127;
+                assert!(x <= 62_347);
+                let approx = ((x + 1 + (x >> 8)) >> 8) as u8;
+                assert_eq!(
+                    approx, lut[c as usize],
+                    "0-ULP identity mismatch for c={c}, num={num}"
+                );
+            }
+        }
+
+        let alphas = [0u8, 1, 128, 255];
+
+        // Cover all 256 byte values independently in R, G, and B channels plus mixed tuples
+        // with non-255 alpha inputs.
+        let mut full = Vec::with_capacity(256 * 4 * 4);
+        for v in 0u8..=255 {
+            let a = alphas[(v as usize) % alphas.len()];
+            full.extend_from_slice(&[v, 0, 0, a]);
+            full.extend_from_slice(&[0, v, 0, alphas[((v as usize) + 1) % alphas.len()]]);
+            full.extend_from_slice(&[0, 0, v, alphas[((v as usize) + 2) % alphas.len()]]);
+            full.extend_from_slice(&[
+                v,
+                v.wrapping_mul(5).wrapping_add(13),
+                255 - v,
+                alphas[((v as usize) + 3) % alphas.len()],
+            ]);
+        }
+
+        let mut simd_full = full.clone();
+        let mut lut_full = full.clone();
+        recolor_rgba_to_bgra(&mut simd_full, PageAppearance::Sepia);
+        sepia_lut_reference(&mut lut_full);
+        assert_eq!(
+            simd_full, lut_full,
+            "full 0..=255 channel sweep must be 0-ULP bit-exact"
+        );
+
+        // Exercise boundary lengths (`0..=132`) and unaligned RGBA sub-slices (`offset in 0..32`
+        // stepped by 4) across all non-255 alpha values, verifying adjacent sentinel bytes stay intact.
+        for &len in &[0usize, 4, 28, 32, 36, 60, 64, 68, 132] {
+            for offset in (0usize..32).step_by(4) {
+                for &alpha in &alphas {
+                    let total = offset + len + 8;
+                    let mut simd_backing = vec![0xA5u8; total];
+                    for (idx, px) in simd_backing[offset..offset + len]
+                        .chunks_exact_mut(4)
+                        .enumerate()
+                    {
+                        let r = ((idx * 37 + offset) & 0xFF) as u8;
+                        let g = ((idx * 73 + len) & 0xFF) as u8;
+                        let b = ((idx * 149 + alpha as usize) & 0xFF) as u8;
+                        px.copy_from_slice(&[r, g, b, alpha]);
+                    }
+                    let mut lut_backing = simd_backing.clone();
+
+                    recolor_rgba_to_bgra(
+                        &mut simd_backing[offset..offset + len],
+                        PageAppearance::Sepia,
+                    );
+                    sepia_lut_reference(&mut lut_backing[offset..offset + len]);
+
+                    assert_eq!(
+                        simd_backing, lut_backing,
+                        "0-ULP mismatch for len={len}, offset={offset}, alpha={alpha}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_multipage_vector_test_pdf() -> Vec<u8> {
+        let stream_0 = b"0.15 0.35 0.65 rg 48 620 516 110 re f\n\
+0 0 0 rg BT /F1 18 Tf 72 670 Td (Page 1 Portrait Mmap Proof) Tj ET\n";
+        let stream_1 = b"0.80 0.20 0.30 rg 60 400 640 120 re f\n\
+0.10 0.55 0.25 rg 100 180 420 90 re f\n\
+0 0 0 rg BT /F1 18 Tf 80 450 Td (Page 2 Landscape Mmap Proof) Tj ET\n";
+
+        let mut out = Vec::new();
+        let mut offsets = vec![0usize; 8];
+        out.extend_from_slice(b"%PDF-1.4\n");
+
+        offsets[1] = out.len();
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets[2] = out.len();
+        out.extend_from_slice(
+            b"2 0 obj\n<< /Type /Pages /Kids [ 4 0 R 6 0 R ] /Count 2 >>\nendobj\n",
+        );
+        offsets[3] = out.len();
+        out.extend_from_slice(
+            b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        );
+        offsets[4] = out.len();
+        out.extend_from_slice(
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        );
+        offsets[5] = out.len();
+        out.extend_from_slice(
+            format!("5 0 obj\n<< /Length {} >>\nstream\n", stream_0.len()).as_bytes(),
+        );
+        out.extend_from_slice(stream_0);
+        out.extend_from_slice(b"endstream\nendobj\n");
+
+        offsets[6] = out.len();
+        out.extend_from_slice(
+            b"6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 792 612] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>\nendobj\n",
+        );
+        offsets[7] = out.len();
+        out.extend_from_slice(
+            format!("7 0 obj\n<< /Length {} >>\nstream\n", stream_1.len()).as_bytes(),
+        );
+        out.extend_from_slice(stream_1);
+        out.extend_from_slice(b"endstream\nendobj\n");
+
+        let xref_off = out.len();
+        out.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
+        for off in &offsets[1..8] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+        out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn proof_mmap_page_sizes_and_rasterize_page_from_path_bit_exact_and_drop_handle() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zinc_mmap_preview_proof_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let pdf_bytes = build_multipage_vector_test_pdf();
+        let pdf_arc = Arc::new(pdf_bytes.clone());
+        let pdf_path = dir.join("multipage.pdf");
+        let renamed_path = dir.join("multipage_renamed.pdf");
+        std::fs::write(&pdf_path, &pdf_bytes).expect("write multipage temp pdf");
+
+        let expected_sizes = pdf_page_sizes(&pdf_arc).expect("in-memory page sizes");
+        let mmap_sizes = pdf_page_sizes_from_path(&pdf_path).expect("mmap page sizes");
+        assert_eq!(mmap_sizes, expected_sizes);
+        assert_eq!(mmap_sizes, vec![(612.0, 792.0), (792.0, 612.0)]);
+
+        for page_idx in 0..2 {
+            for rot in [0u16, 90] {
+                for appearance in [
+                    PageAppearance::Normal,
+                    PageAppearance::Sepia,
+                    PageAppearance::Dark,
+                ] {
+                    let mem_img = rasterize_page(&pdf_arc, page_idx, 0.5, rot, appearance)
+                        .expect("in-memory page raster");
+                    let mmap_img =
+                        rasterize_page_from_path(&pdf_path, page_idx, 0.5, rot, appearance)
+                            .expect("mmap page raster");
+                    assert_eq!(
+                        mmap_img.size(0),
+                        mem_img.size(0),
+                        "size mismatch for page={page_idx} rot={rot} appearance={appearance:?}"
+                    );
+                    assert_eq!(
+                        mmap_img.as_bytes(0),
+                        mem_img.as_bytes(0),
+                        "pixel mismatch for page={page_idx} rot={rot} appearance={appearance:?}"
+                    );
+                }
+            }
+        }
+
+        // Out-of-bounds page index returns None without leaking handles.
+        assert!(
+            rasterize_page_from_path(&pdf_path, 2, 0.5, 0, PageAppearance::Normal).is_none()
+        );
+
+        // Prove both `Mmap` and `File` handles were dropped before returning (critical on Windows).
+        std::fs::rename(&pdf_path, &renamed_path)
+            .expect("rename must succeed immediately after mmap helpers return");
+        std::fs::remove_file(&renamed_path)
+            .expect("remove_file must succeed immediately after rename");
+
+        // Missing, directory, empty, and corrupt paths must return `None` cleanly.
+        let missing_path = dir.join("does_not_exist.pdf");
+        assert!(pdf_page_sizes_from_path(&missing_path).is_none());
+        assert!(
+            rasterize_page_from_path(&missing_path, 0, 0.5, 0, PageAppearance::Normal).is_none()
+        );
+        assert!(pdf_page_sizes_from_path(&dir).is_none());
+        assert!(rasterize_page_from_path(&dir, 0, 0.5, 0, PageAppearance::Normal).is_none());
+
+        let empty_path = dir.join("empty.pdf");
+        std::fs::write(&empty_path, b"").expect("write empty file");
+        assert!(pdf_page_sizes_from_path(&empty_path).is_none());
+        assert!(
+            rasterize_page_from_path(&empty_path, 0, 0.5, 0, PageAppearance::Normal).is_none()
+        );
+        std::fs::remove_file(&empty_path).expect("remove empty file");
+
+        let corrupt_path = dir.join("corrupt.pdf");
+        let corrupt_renamed = dir.join("corrupt_renamed.pdf");
+        std::fs::write(&corrupt_path, b"not a valid pdf payload").expect("write corrupt file");
+        assert!(pdf_page_sizes_from_path(&corrupt_path).is_none());
+        assert!(
+            rasterize_page_from_path(&corrupt_path, 0, 0.5, 0, PageAppearance::Normal).is_none()
+        );
+        std::fs::rename(&corrupt_path, &corrupt_renamed)
+            .expect("corrupt file handle must be released before returning");
         std::fs::remove_file(&corrupt_renamed).expect("remove corrupt file");
 
         let _ = std::fs::remove_dir_all(&dir);

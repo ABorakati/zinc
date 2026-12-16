@@ -2,6 +2,8 @@
 //!
 //! Direct Rust port of `gpui-ui/src/ui/bidi.ts` (Zotero `ItemFields.getDirection` + HTML `dir="auto"`).
 
+use std::borrow::Cow;
+
 /// Base text direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Dir {
@@ -65,15 +67,59 @@ pub fn is_ltr_char(c: char) -> bool {
     c.is_alphabetic() || matches!(u, 0x200E | 0x202A | 0x202D | 0x2066)
 }
 
+#[inline]
+const fn is_ascii_alpha(b: u8) -> bool {
+    (b | 0x20).wrapping_sub(b'a') <= 25
+}
+
 /// First-strong-character direction of `text` (HTML `dir="auto"`).
 /// Returns `fallback` when `text` has no strong directional characters (empty, digits, punctuation, emoji).
 pub fn base_dir(text: &str, fallback: Dir) -> Dir {
-    for ch in text.chars() {
-        if is_rtl_char(ch) {
-            return Dir::Rtl;
+    let bytes = text.as_bytes();
+    let mut offset = 0usize;
+
+    // 64-bit SWAR fast path: inspect 8 pure-ASCII bytes at a time without UTF-8 decoding.
+    for chunk in bytes.chunks_exact(8) {
+        let word = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3],
+            chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        if (word & 0x8080_8080_8080_8080) != 0 {
+            break;
         }
-        if is_ltr_char(ch) {
+        // Every lane is < 0x80, so ORing 0x20 keeps every lane in 0x20..=0x7F (no cross-lane carry).
+        // Lane bit 7 of `has_alpha` is set iff 0x61 <= (b | 0x20) <= 0x7A (`A..=Z` or `a..=z`).
+        let lower = word | 0x2020_2020_2020_2020;
+        let has_alpha = lower.wrapping_add(0x1F1F_1F1F_1F1F_1F1F)
+            & !lower.wrapping_add(0x0505_0505_0505_0505)
+            & 0x8080_8080_8080_8080;
+        if has_alpha != 0 {
             return Dir::Ltr;
+        }
+        offset += 8;
+    }
+
+    // Fast-advance over any remaining leading ASCII bytes up to the end or first non-ASCII byte.
+    while offset < bytes.len() && bytes[offset] < 0x80 {
+        if is_ascii_alpha(bytes[offset]) {
+            return Dir::Ltr;
+        }
+        offset += 1;
+    }
+
+    if offset == bytes.len() {
+        return fallback;
+    }
+
+    // `offset` is a guaranteed UTF-8 char boundary because every preceding byte was `< 0x80`.
+    if let Some(rest) = text.get(offset..) {
+        for ch in rest.chars() {
+            if is_rtl_char(ch) {
+                return Dir::Rtl;
+            }
+            if is_ltr_char(ch) {
+                return Dir::Ltr;
+            }
         }
     }
     fallback
@@ -101,13 +147,19 @@ pub fn bidi_isolate(text: &str, dir: Dir) -> String {
     out
 }
 
+/// Auto-isolate `text` only when it contains RTL characters, borrowing `text` with zero heap
+/// allocation for pure LTR and neutral strings.
+pub fn auto_bidi_cow(text: &str) -> Cow<'_, str> {
+    if is_rtl(text) {
+        Cow::Owned(bidi_isolate(text, Dir::Rtl))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// Auto-isolate `text` only when it contains RTL characters, returning `text` untouched for pure LTR.
 pub fn auto_bidi(text: &str) -> String {
-    if is_rtl(text) {
-        bidi_isolate(text, Dir::Rtl)
-    } else {
-        text.to_owned()
-    }
+    auto_bidi_cow(text).into_owned()
 }
 
 /// Fields that hold identifiers, numbers, or codes: always left-to-right (Zotero `ItemFields.getDirection`).
@@ -325,5 +377,139 @@ mod tests {
         assert!(iso.starts_with('\u{2067}') && iso.ends_with('\u{2069}'));
         assert_eq!(safe_truncate_chars("👩‍🔬🧬研究مرحبا", 4), "👩‍🔬🧬…");
         assert_eq!(safe_truncate_chars("Short", 10), "Short");
+    }
+
+    fn base_dir_scalar_ref(text: &str, fallback: Dir) -> Dir {
+        for ch in text.chars() {
+            if is_rtl_char(ch) {
+                return Dir::Rtl;
+            }
+            if is_ltr_char(ch) {
+                return Dir::Ltr;
+            }
+        }
+        fallback
+    }
+
+    #[test]
+    fn proof_swar_base_dir_and_auto_bidi_exhaustive_equivalence() {
+        // Theorem TC6b: branchless ASCII alpha predicate matches `is_ltr_char` across all 128 ASCII
+        // values and never overlaps with `is_rtl_char`.
+        for b in 0u8..=0x7F {
+            let ch = b as char;
+            assert_eq!(
+                is_ascii_alpha(b),
+                is_ltr_char(ch),
+                "ASCII alpha mismatch at byte 0x{b:02X}"
+            );
+            assert!(!is_rtl_char(ch), "ASCII byte 0x{b:02X} must never be RTL");
+        }
+
+        let check = |s: &str| {
+            assert_eq!(
+                base_dir(s, Dir::Ltr),
+                base_dir_scalar_ref(s, Dir::Ltr),
+                "Dir::Ltr mismatch for {s:?}"
+            );
+            assert_eq!(
+                base_dir(s, Dir::Rtl),
+                base_dir_scalar_ref(s, Dir::Rtl),
+                "Dir::Rtl mismatch for {s:?}"
+            );
+            let cow = auto_bidi_cow(s);
+            let owned = auto_bidi(s);
+            assert_eq!(cow.as_ref(), owned.as_str(), "auto_bidi_cow mismatch for {s:?}");
+            if is_rtl(s) {
+                assert!(
+                    matches!(cow, Cow::Owned(_)),
+                    "RTL string should isolate into Cow::Owned: {s:?}"
+                );
+            } else {
+                assert!(
+                    matches!(cow, Cow::Borrowed(_)),
+                    "non-RTL string must borrow without allocation: {s:?}"
+                );
+            }
+        };
+
+        // Verify every neutral ASCII byte (0x00..=0x40, 0x5B..=0x60, 0x7B..=0x7F) in every lane
+        // of an 8-byte SWAR chunk, both alone and followed by RTL/LTR markers.
+        for b in (0x00u8..=0x40).chain(0x5B..=0x60).chain(0x7B..=0x7F) {
+            for lane in 0..8 {
+                let mut buf = [b'0'; 8];
+                buf[lane] = b;
+                let chunk_str = std::str::from_utf8(&buf).unwrap();
+                check(chunk_str);
+                let with_rtl = format!("{chunk_str}ب");
+                check(&with_rtl);
+                let with_ltr = format!("{chunk_str}Z");
+                check(&with_ltr);
+            }
+        }
+
+        // Prefix lengths 0..=33 covering neutral ASCII digits, spaces, brackets, and punctuation.
+        let neutral_pool = "2024 - [123] (45): 09/18 @#$_~`!?0123";
+        assert!(neutral_pool.len() >= 33);
+
+        let rtl_chars: &[char] = &[
+            'א', 'ب', 'ܣ', 'ހ', '߀', '\u{200F}', '\u{202B}', '\u{202E}', '\u{2067}', '\u{FB1D}',
+            '\u{FE70}', '\u{10800}', '\u{1E800}',
+        ];
+        let non_ascii_ltr_chars: &[char] = &[
+            'É', 'α', 'Ж', '東', '\u{200E}', '\u{202A}', '\u{202D}', '\u{2066}',
+        ];
+        let neutral_non_ascii: &[&str] = &["🧪", "—", "“", "²", "①", "٠"];
+
+        let mut s = String::with_capacity(64);
+        for prefix_len in 0..=33 {
+            let prefix = &neutral_pool[..prefix_len];
+
+            // (a) Neutral ASCII only -> must return `fallback` for both Ltr and Rtl.
+            check(prefix);
+
+            // (b) Every ASCII byte 0x00..=0x7F at the boundary and inside a full 8-byte SWAR word.
+            for b in 0u8..=0x7F {
+                s.clear();
+                s.push_str(prefix);
+                s.push(b as char);
+                check(&s);
+
+                s.push_str(" 00000000");
+                check(&s);
+            }
+
+            // (c) Strong RTL characters across every Unicode RTL block in `is_rtl_char`.
+            for &ch in rtl_chars {
+                s.clear();
+                s.push_str(prefix);
+                s.push(ch);
+                check(&s);
+            }
+
+            // (d) Non-ASCII strong LTR characters.
+            for &ch in non_ascii_ltr_chars {
+                s.clear();
+                s.push_str(prefix);
+                s.push(ch);
+                check(&s);
+            }
+
+            // (e) Neutral non-ASCII Unicode followed by nothing, RTL, or LTR.
+            for &sym in neutral_non_ascii {
+                s.clear();
+                s.push_str(prefix);
+                s.push_str(sym);
+                check(&s);
+
+                s.push_str(" مرحبا");
+                check(&s);
+
+                s.clear();
+                s.push_str(prefix);
+                s.push_str(sym);
+                s.push_str(" Hello");
+                check(&s);
+            }
+        }
     }
 }

@@ -2166,6 +2166,7 @@ dependencies = [
 name = "zn-db"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2190,6 +2191,7 @@ dependencies = [
 name = "zn-io"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "serde",
  "serde_json",
  "unicode-normalization",
@@ -2300,6 +2302,7 @@ name = "zn-search"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "memchr",
  "serde",
  "serde_json",
  "thiserror",

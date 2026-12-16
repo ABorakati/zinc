@@ -1030,4 +1030,206 @@ mod tests {
         assert_eq!(ids, vec![2, 5]);
         assert_eq!(blocks[1].text, "five again");
     }
+
+    #[test]
+    fn proof_snap_to_char_boundary_idempotence_monotonicity_and_multibyte_safety() {
+        let samples = [
+            "",
+            "Hello, Zinc! 12345",
+            "naïve résumé привет العربية",
+            "“日本語”—「中文」…–",
+            "😀🧬🚀𝔘𝑛𝕏",
+            "aï中😀bБ—🚀cع“𝕏",
+        ];
+
+        // Confirm the corpus exercises all 1-, 2-, 3-, and 4-byte UTF-8 encodings.
+        let mut seen_widths = [false; 5];
+        for s in samples {
+            for ch in s.chars() {
+                seen_widths[ch.len_utf8()] = true;
+            }
+        }
+        assert!(
+            seen_widths[1] && seen_widths[2] && seen_widths[3] && seen_widths[4],
+            "corpus must cover 1-, 2-, 3-, and 4-byte UTF-8 characters"
+        );
+
+        for s in samples {
+            let max_i = s.len() + 8;
+            let snapped: Vec<usize> = (0..=max_i)
+                .map(|i| snap_to_char_boundary(s, i))
+                .collect();
+
+            for (i, &si) in snapped.iter().enumerate() {
+                assert!(
+                    s.is_char_boundary(si),
+                    "snap({s:?}, {i}) = {si} is not a char boundary"
+                );
+                let clamped = i.min(s.len());
+                assert!(
+                    si <= clamped,
+                    "snap({s:?}, {i}) = {si} exceeds i.min(len) = {clamped}"
+                );
+                // Maximality: no char boundary exists strictly between `si` and `i.min(s.len())`.
+                for k in (si + 1)..=clamped {
+                    assert!(
+                        !s.is_char_boundary(k),
+                        "snap({s:?}, {i}) = {si} skipped closer boundary {k}"
+                    );
+                }
+                if i <= s.len() && s.is_char_boundary(i) {
+                    assert_eq!(si, i, "valid boundary must be a fixed point");
+                }
+                // Idempotence: snap(s, snap(s, i)) == snap(s, i).
+                assert_eq!(
+                    snap_to_char_boundary(s, si),
+                    si,
+                    "snap must be idempotent for {s:?} at {i}"
+                );
+            }
+
+            // Monotonicity: i <= j ==> snap(s, i) <= snap(s, j).
+            for i in 0..=max_i {
+                for j in i..=max_i {
+                    assert!(
+                        snapped[i] <= snapped[j],
+                        "monotonicity violated for {s:?}: snap({i})={} > snap({j})={}",
+                        snapped[i],
+                        snapped[j]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proof_reading_selection_reversal_symmetry_and_block_partition() {
+        // Multi-block document with non-contiguous block_idx values, mixed 1/2/3/4-byte UTF-8
+        // characters, and an interior whitespace-only block; presented unsorted to also prove
+        // `extract_text` sorts by `block_idx`.
+        let sorted_blocks = vec![
+            block(2, 0, "naïve αβ"),
+            block(5, 1, "日本語—テスト"),
+            block(9, 2, "   "),
+            block(14, 3, "😀𝕏 end"),
+        ];
+        let unsorted_blocks = vec![
+            sorted_blocks[3].clone(),
+            sorted_blocks[0].clone(),
+            sorted_blocks[2].clone(),
+            sorted_blocks[1].clone(),
+        ];
+
+        // Build endpoints spanning present blocks, missing gap blocks, mid-codepoint offsets,
+        // exact char boundaries, block ends, and past-the-end offsets.
+        let mut endpoints: Vec<(usize, usize)> = vec![(0, 0), (6, 2), (20, 4)];
+        for b in &sorted_blocks {
+            let len = b.text.len();
+            for off in [0, 1, 2, 3, 4, len / 2, len.saturating_sub(1), len, len + 5] {
+                endpoints.push((b.block_idx, off));
+            }
+        }
+        endpoints.sort_unstable();
+        endpoints.dedup();
+
+        for &a in &endpoints {
+            for &f in &endpoints {
+                let fwd = selection(a, f);
+                let rev = selection(f, a);
+
+                // Reversal symmetry of `ordered()`.
+                let ordered = fwd.ordered();
+                assert_eq!(ordered, rev.ordered(), "ordered symmetry for {a:?} <-> {f:?}");
+                assert!(ordered.0 <= ordered.1);
+
+                // Reversal symmetry, order-invariance, and mid-codepoint panic freedom of `extract_text`.
+                let fwd_text = fwd.extract_text(&unsorted_blocks);
+                let rev_text = rev.extract_text(&unsorted_blocks);
+                assert_eq!(
+                    fwd_text, rev_text,
+                    "extract_text reversal symmetry for {a:?} <-> {f:?}"
+                );
+                assert_eq!(
+                    fwd_text,
+                    fwd.extract_text(&sorted_blocks),
+                    "extract_text must not depend on input block slice order"
+                );
+                if a == f {
+                    assert!(fwd.is_empty());
+                    assert_eq!(fwd_text, None);
+                }
+                if let Some((page, ref text)) = fwd_text {
+                    assert!(!text.trim().is_empty());
+                    let expected_first_page = sorted_blocks
+                        .iter()
+                        .find_map(|b| {
+                            let r = fwd.range_for_block(b.block_idx, b.text.len())?;
+                            let s = snap_to_char_boundary(&b.text, r.start);
+                            let e = snap_to_char_boundary(&b.text, r.end);
+                            (s < e && !b.text[s..e].trim().is_empty()).then_some(b.page_index)
+                        })
+                        .expect("non-empty extract_text must have a contributing block");
+                    assert_eq!(page, expected_first_page);
+                }
+
+                // `range_for_block` symmetry, non-emptiness, bounds, and partition invariants.
+                let ((first_b, _), (last_b, _)) = ordered;
+                for b in &sorted_blocks {
+                    let len = b.text.len();
+                    let r_fwd = fwd.range_for_block(b.block_idx, len);
+                    let r_rev = rev.range_for_block(b.block_idx, len);
+                    assert_eq!(r_fwd, r_rev);
+
+                    if b.block_idx < first_b || b.block_idx > last_b {
+                        assert_eq!(r_fwd, None);
+                    } else if let Some(r) = r_fwd {
+                        assert!(r.start < r.end && r.end <= len);
+                        if b.block_idx > first_b && b.block_idx < last_b {
+                            assert_eq!(r, 0..len);
+                        } else if first_b < last_b && b.block_idx == first_b {
+                            assert_eq!(r.end, len);
+                        } else if first_b < last_b && b.block_idx == last_b {
+                            assert_eq!(r.start, 0);
+                        }
+                    } else if b.block_idx > first_b && b.block_idx < last_b {
+                        assert_eq!(len, 0, "non-empty interior block must have a range");
+                    }
+                }
+            }
+        }
+
+        // Range inclusion monotonicity: for a <= f1 <= f2, extending the focus monotonically
+        // widens `range_for_block` on every block.
+        let ordered_pts: Vec<(usize, usize)> = vec![
+            (2, 0),
+            (2, 3),
+            (2, 10),
+            (5, 0),
+            (5, 4),
+            (9, 1),
+            (14, 0),
+            (14, 5),
+            (14, 20),
+        ];
+        for i in 0..ordered_pts.len() {
+            for j in i..ordered_pts.len() {
+                for k in j..ordered_pts.len() {
+                    let s1 = selection(ordered_pts[i], ordered_pts[j]);
+                    let s2 = selection(ordered_pts[i], ordered_pts[k]);
+                    for b in &sorted_blocks {
+                        let r1 = s1.range_for_block(b.block_idx, b.text.len());
+                        let r2 = s2.range_for_block(b.block_idx, b.text.len());
+                        if let Some(inner) = r1 {
+                            let outer = r2.expect("extending focus must preserve selected block");
+                            assert!(
+                                outer.start <= inner.start && inner.end <= outer.end,
+                                "non-monotonic range for block {}: {inner:?} not in {outer:?}",
+                                b.block_idx
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

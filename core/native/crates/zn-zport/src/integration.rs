@@ -720,18 +720,21 @@ fn parse_wire_field_code(wire_code: &str) -> Option<ParsedFieldCode> {
     parse_classified_field(kind, rest)
 }
 
+fn format_prefixed_json<T: Serialize>(prefix: &str, data: &T, suffix: &str) -> String {
+    let json = serde_json::to_string(data).unwrap_or_else(|_| "{}".to_owned());
+    let mut out = String::with_capacity(prefix.len() + json.len() + suffix.len());
+    out.push_str(prefix);
+    out.push_str(&json);
+    out.push_str(suffix);
+    out
+}
+
 pub fn build_item_code(data: &CitationData) -> String {
-    format!(
-        "ADDIN ZOTERO_ITEM CSL_CITATION {}",
-        serde_json::to_string(data).unwrap_or_else(|_| "{}".to_owned())
-    )
+    format_prefixed_json("ADDIN ZOTERO_ITEM CSL_CITATION ", data, "")
 }
 
 pub fn build_bibl_code(data: &BibliographyData) -> String {
-    format!(
-        "ADDIN ZOTERO_BIBL {} CSL_BIBLIOGRAPHY",
-        serde_json::to_string(data).unwrap_or_else(|_| "{}".to_owned())
-    )
+    format_prefixed_json("ADDIN ZOTERO_BIBL ", data, " CSL_BIBLIOGRAPHY")
 }
 
 fn cited_item_key(ci: &CitationItem) -> String {
@@ -756,8 +759,13 @@ fn cited_item_key(ci: &CitationItem) -> String {
 }
 
 pub fn merge_citation_data(first: &CitationData, others: &[&CitationData]) -> CitationData {
+    let total_items = first.citation_items.len()
+        + others
+            .iter()
+            .map(|c| c.citation_items.len())
+            .sum::<usize>();
     let mut seen = BTreeSet::new();
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(total_items);
     for ci in first
         .citation_items
         .iter()
@@ -839,7 +847,7 @@ pub fn uri_to_key(uri: &str) -> Option<String> {
 }
 
 pub fn keys_of_citation_item(ci: &CitationItem) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(ci.uris.len());
     for u in &ci.uris {
         if let Some(k) = uri_to_key(u)
             && !out.contains(&k)
@@ -1204,7 +1212,9 @@ pub fn decode_entities(s: &str) -> String {
                 continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1246,8 +1256,11 @@ pub fn html_to_runs(html: &str) -> Vec<Run> {
         sc: Option<u8>,
         margin: bool,
     }
-    let mut runs: Vec<Run> = Vec::new();
-    let mut stack: Vec<Frame> = Vec::new();
+    if html.is_empty() {
+        return Vec::new();
+    }
+    let mut runs: Vec<Run> = Vec::with_capacity(4);
+    let mut stack: Vec<Frame> = Vec::with_capacity(4);
     let push_text = |runs: &mut Vec<Run>, stack: &[Frame], t: String| {
         if t.is_empty() {
             return;
@@ -1355,7 +1368,12 @@ pub fn html_to_runs(html: &str) -> Vec<Run> {
 }
 
 pub fn runs_to_plain(runs: &[Run]) -> String {
-    runs.iter().map(|r| r.t.as_str()).collect()
+    let cap: usize = runs.iter().map(|r| r.t.len()).sum();
+    let mut out = String::with_capacity(cap);
+    for r in runs {
+        out.push_str(&r.t);
+    }
+    out
 }
 
 /// True when `runs` carries inline formatting or control whitespace that requires
@@ -1372,9 +1390,10 @@ pub fn runs_need_rich(runs: &[Run]) -> bool {
 }
 
 pub fn runs_to_rtf(runs: &[Run]) -> String {
-    let mut out = String::new();
+    let total_len: usize = runs.iter().map(|r| r.t.len()).sum();
+    let mut out = String::with_capacity(total_len + runs.len() * 16);
     for r in runs {
-        let mut s = String::new();
+        let mut s = String::with_capacity(r.t.len() + 16);
         for ch in r.t.chars() {
             let cp = ch as u32;
             if ch == '\\' {
@@ -1611,7 +1630,8 @@ pub fn runs_to_html(runs: &[Run]) -> String {
             .replace('\r', "<br>")
             .replace('\n', "<br>")
     };
-    let mut out = String::new();
+    let total_len: usize = runs.iter().map(|r| r.t.len()).sum();
+    let mut out = String::with_capacity(total_len + runs.len() * 16);
     for r in runs {
         let mut h = esc(&r.t);
         if r.sc == Some(1) {
@@ -2975,8 +2995,8 @@ impl IntegrationState {
                 let convert = old.note_type != tx.prefs.note_type
                     || old.field_type != tx.prefs.field_type;
                 if convert {
-                    let mut ids = Vec::new();
-                    let mut types = Vec::new();
+                    let mut ids = Vec::with_capacity(parsed.len());
+                    let mut types = Vec::with_capacity(parsed.len());
                     for f in &parsed {
                         if f.kind == FieldKind::Item
                             && f.cite
@@ -3691,7 +3711,7 @@ impl IntegrationState {
                 .map(|s| s.xclass == "note")
                 .unwrap_or(false);
             let mut csl_by_id = BTreeMap::new();
-            let mut dc_items = Vec::new();
+            let mut dc_items = Vec::with_capacity(data.citation_items.len());
             for ci in &data.citation_items {
                 if let Ok(Some(r)) = lib.resolve(db, ci) {
                     csl_by_id.insert(r.csl_id.clone(), r.csl);
@@ -3743,10 +3763,7 @@ impl IntegrationState {
             };
             data.properties.formatted_citation = Some(formatted);
             data.properties.plain_citation = Some(plain);
-            let code = format!(
-                "ITEM CSL_CITATION {}",
-                serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_owned())
-            );
+            let code = format_prefixed_json("ITEM CSL_CITATION ", &data, "");
             tx.queue.push((
                 ClientCommand {
                     command: "Field.setText".to_owned(),
@@ -3797,10 +3814,7 @@ impl IntegrationState {
     ) -> StepOutput {
         let tx = self.tx.as_mut().unwrap();
         let doc_id = tx.info.document_id.clone();
-        let code = format!(
-            "ITEM CSL_CITATION {}",
-            serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_owned())
-        );
+        let code = format_prefixed_json("ITEM CSL_CITATION ", &data, "");
         // Put update_state in initial `ItemsCheckEdit`? No, we need `getFields` AFTER `setCode` completes!
         // Let's use `tx.update_state = Some(...)` with `stage = Done`? No, let's use a 1-item queue and `AfterAction::UpdateAfterCiteSetCode`? Let's check `AfterAction` above: we didn't declare `UpdateAfterCiteSetCode`, wait — we are writing this file right now, we CAN use `AfterAction::UpdateLoop` if we check `old_prefs_for_set` or we can declare `CiteAfterSetCode`! Let's just handle `AfterAction::UpdateLoop` uniformly for calling `start_update(Normal, false, true, SaveAndFinish)` vs `setDocPrefs` (`Reset, true, true`) by storing `(mode, force_bibl, ignore_edits)` on `tx`!
         tx.pending_after = AfterAction::UpdateLoop;
@@ -4017,7 +4031,7 @@ impl IntegrationState {
         now_ms: i64,
     ) -> StepOutput {
         let mut fields = parse_wire_fields(wires);
-        let mut item_indices = Vec::new();
+        let mut item_indices = Vec::with_capacity(fields.len());
         let mut bibl_indices = Vec::new();
         for (idx, f) in fields.iter().enumerate() {
             match f.kind {
@@ -4032,7 +4046,7 @@ impl IntegrationState {
         }
 
         let st = self.tx.as_mut().unwrap().update_state.as_mut().unwrap();
-        let mut live_bibl_indices = Vec::new();
+        let mut live_bibl_indices = Vec::with_capacity(bibl_indices.len());
         for &bi in &bibl_indices {
             if st.mode != UpdateMode::Normal && fields[bi].wire.text.trim().is_empty() {
                 st.to_remove_code.insert(bi);
@@ -4061,11 +4075,16 @@ impl IntegrationState {
                     continue;
                 }
                 if !run.is_empty() {
-                    let others: Vec<CitationData> = run
-                        .iter()
-                        .filter_map(|&ri| fields[ri].cite.clone())
-                        .collect();
-                    let other_refs: Vec<&CitationData> = others.iter().collect();
+                    let mut others = Vec::with_capacity(run.len());
+                    for &ri in &run {
+                        if let Some(cite) = fields[ri].cite.clone() {
+                            others.push(cite);
+                        }
+                    }
+                    let mut other_refs = Vec::with_capacity(others.len());
+                    for other in &others {
+                        other_refs.push(other);
+                    }
                     if let Some(ref mut cur_cite) = fields[ii].cite {
                         let merged = merge_citation_data(cur_cite, &other_refs);
                         cur_cite.citation_items = merged.citation_items;
@@ -4281,10 +4300,7 @@ impl IntegrationState {
                     if data_out.schema.is_none() {
                         data_out.schema = Some(CITATION_SCHEMA.to_owned());
                     }
-                    let code = format!(
-                        "ITEM CSL_CITATION {}",
-                        serde_json::to_string(&data_out).unwrap_or_else(|_| "{}".to_owned())
-                    );
+                    let code = format_prefixed_json("ITEM CSL_CITATION ", &data_out, "");
                     let fid = f.wire.id.clone();
                     let code_changed = code != f.wire.code.trim();
                     st.pending_code = code_changed.then_some(code);
@@ -4329,10 +4345,9 @@ impl IntegrationState {
                     }
                     let bi = st.live_bibl_indices[st.bibl_rev_pos - 1];
                     let b = &st.fields[bi];
-                    let code = format!(
-                        "BIBL {} CSL_BIBLIOGRAPHY",
-                        serde_json::to_string(b.bibl.as_ref().unwrap())
-                            .unwrap_or_else(|_| "{}".to_owned())
+                    let code = b.bibl.as_ref().map_or_else(
+                        || "BIBL {} CSL_BIBLIOGRAPHY".to_owned(),
+                        |bd| format_prefixed_json("BIBL ", bd, " CSL_BIBLIOGRAPHY"),
                     );
                     let fid = b.wire.id.clone();
                     let need_code = st.force_bibliography || code != b.wire.code.trim();
@@ -4845,7 +4860,7 @@ fn build_citation_data(
     choice: &CitationChoice,
     old: Option<&CitationData>,
 ) -> Result<CitationData, String> {
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(choice.items.len());
     for c in &choice.items {
         let mut ci: Option<CitationItem> = None;
         if let Some(ref k) = c.key
@@ -4979,7 +4994,7 @@ fn prepare_and_format(
 
     // Prefetch all referenced library item keys in one batched `IN (...)` query so neither
     // `prepare_and_format` nor `UpdateStage::ItemsSetText` triggers N+1 SQLite queries.
-    let mut all_keys: Vec<String> = Vec::new();
+    let mut all_keys: Vec<String> = Vec::with_capacity(active_indices.len());
     for &fi in active_indices {
         if let Some(ref cite) = fields[fi].cite {
             for ci in &cite.citation_items {
@@ -5015,7 +5030,7 @@ fn prepare_and_format(
     for &fi in active_indices {
         let f = &fields[fi];
         let cite = f.cite.as_ref().unwrap();
-        let mut dc_items = Vec::new();
+        let mut dc_items = Vec::with_capacity(cite.citation_items.len());
         for ci in &cite.citation_items {
             if let Some(r) = lib.resolve(db, ci)? {
                 csl_by_id.insert(r.csl_id.clone(), r.csl);
@@ -5332,6 +5347,7 @@ mod tests {
         alerts: Vec<String>,
         alert_answer: i64,
         log: Vec<String>,
+        set_text_ids: Vec<String>,
     }
     impl FakeWord {
         fn new() -> Self {
@@ -5343,6 +5359,7 @@ mod tests {
                 alerts: Vec::new(),
                 alert_answer: 1,
                 log: Vec::new(),
+                set_text_ids: Vec::new(),
             }
         }
         fn handle(&mut self, cmd: &str, args: &[Value]) -> Value {
@@ -5402,6 +5419,7 @@ mod tests {
                     let id = args[1].as_str().unwrap();
                     let html = args[2].as_str().unwrap();
                     let plain = runs_to_plain(&html_to_runs(html));
+                    self.set_text_ids.push(id.to_owned());
                     self.fields.iter_mut().find(|f| f.id == id).unwrap().text = plain;
                     Value::Null
                 }
@@ -5864,6 +5882,692 @@ mod tests {
         assert!(word.alerts[0].contains("corrupted"));
         assert_eq!(word.fields.len(), 1, "Cancel must NOT delete existing corrupt field");
         assert!(!word.log.iter().any(|c| c == "Field.delete"));
+    }
+
+    #[test]
+    fn proof_citation_hand_edit_dont_update_invariance_across_refresh_and_style_switch() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, item_type, title) in [
+            ("AAAAAAA1", "journalArticle", "Deep learning for radiology"),
+            ("BBBBBBB2", "book", "Surgical anatomy"),
+            ("CCCCCCC3", "journalArticle", "Transplant immunology"),
+        ] {
+            create_item(
+                &db,
+                json!({ "itemType": item_type, "title": title })
+                    .as_object()
+                    .unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some(key.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let mut state = IntegrationState::new();
+        let fmt = MockFormatter;
+        let mut word = FakeWord::new();
+        let mut ui = ScriptedUi {
+            doc_prefs_q: vec![
+                Some(DocPrefsChoice {
+                    style: "vancouver".into(),
+                    locale: Some("en-US".into()),
+                    note_type: Some(1),
+                    field_type: Some("Field".into()),
+                    ..Default::default()
+                }),
+                Some(DocPrefsChoice {
+                    style: "apa".into(),
+                    locale: Some("en-US".into()),
+                    note_type: Some(1),
+                    field_type: Some("Field".into()),
+                    ..Default::default()
+                }),
+            ],
+            citation_q: vec![
+                Some(CitationChoice {
+                    items: vec![CitationChoiceItem {
+                        key: Some("AAAAAAA1".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                Some(CitationChoice {
+                    items: vec![CitationChoiceItem {
+                        key: Some("BBBBBBB2".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                Some(CitationChoice {
+                    items: vec![CitationChoiceItem {
+                        key: Some("CCCCCCC3".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            ],
+        };
+
+        // 1. Insert 3 normal citations + a bibliography under vancouver
+        word.run(&mut state, &db, &fmt, Some(&mut ui), "addEditCitation");
+        word.cursor = None;
+        word.run(&mut state, &db, &fmt, Some(&mut ui), "addEditCitation");
+        word.cursor = None;
+        word.run(&mut state, &db, &fmt, Some(&mut ui), "addEditCitation");
+        word.cursor = None;
+        word.run(&mut state, &db, &fmt, Some(&mut ui), "addEditBibliography");
+        assert_eq!(word.fields.len(), 4);
+        assert_eq!(word.fields[0].text, "(1)");
+        assert_eq!(word.fields[1].text, "(2)");
+        assert_eq!(word.fields[2].text, "(3)");
+        assert!(word.fields[3].text.contains("Deep learning for radiology"));
+
+        // 2. Hand-edit field f2 and insert an already-frozen dont_update: Some(true) field before bibliography
+        let hand_edited_text = "(Hand-Edited Smith, 2020, emphasis added)";
+        let prefrozen_text = "[Frozen Manual Citation]";
+        let f2_id = word.fields[1].id.clone();
+        word.fields[1].text = hand_edited_text.to_owned();
+        let prefrozen_code = concat!(
+            r#"ITEM CSL_CITATION {"#,
+            r#""citationID":"frz99999","#,
+            r#""properties":{"formattedCitation":"(3)","plainCitation":"(3)","noteIndex":0,"dontUpdate":true,"custom":"[Frozen Manual Citation]"},"#,
+            r#""citationItems":[{"id":303,"uris":["http://zotero.org/users/local/znlocal0/items/CCCCCCC3"]}]}"#
+        );
+        word.fields.insert(
+            3,
+            WireField {
+                id: "f_frozen".to_owned(),
+                code: prefrozen_code.to_owned(),
+                text: prefrozen_text.to_owned(),
+                note_index: Some(0),
+                note_type: Some(0),
+                adjacent: Some(Value::Bool(false)),
+            },
+        );
+
+        // 3. Refresh: user confirms "keep changes" (alert_answer = 1) -> f2 freezes with dont_update = true
+        word.alert_answer = 1;
+        word.set_text_ids.clear();
+        word.alerts.clear();
+        word.run(&mut state, &db, &fmt, Some(&mut ui), "refresh");
+        assert!(
+            word.alerts.iter().any(|a| a.contains("edited")),
+            "expected hand-edit confirmation alert"
+        );
+        assert_eq!(word.fields[1].text, hand_edited_text);
+        assert_eq!(word.fields[3].text, prefrozen_text);
+        assert!(!word.set_text_ids.contains(&f2_id));
+        assert!(!word.set_text_ids.iter().any(|id| id == "f_frozen"));
+
+        let ParsedFieldCode::Item(f2_after_refresh) =
+            parse_wire_field_code(&word.fields[1].code).expect("f2 parses")
+        else {
+            panic!("expected Item for f2");
+        };
+        assert_eq!(f2_after_refresh.properties.dont_update, Some(true));
+
+        // 4. SetDocPrefs style switch (vancouver -> apa, triggers UpdateMode::Reset)
+        word.set_text_ids.clear();
+        word.alerts.clear();
+        word.run(&mut state, &db, &fmt, Some(&mut ui), "setDocPrefs");
+        assert_eq!(
+            word.fields[0].text, "(Smith & Jones, 2020)",
+            "non-frozen field 0 must reformat under APA"
+        );
+        assert_eq!(
+            word.fields[2].text, "(Smith & Jones, 2020)",
+            "non-frozen field 2 must reformat under APA"
+        );
+        assert_eq!(
+            word.fields[1].text, hand_edited_text,
+            "frozen hand-edited field must never be overwritten on SetDocPrefs"
+        );
+        assert_eq!(
+            word.fields[3].text, prefrozen_text,
+            "pre-frozen field must never be overwritten on SetDocPrefs"
+        );
+        assert!(
+            !word.set_text_ids.contains(&f2_id),
+            "Field.setText must never target frozen f2 during SetDocPrefs"
+        );
+        assert!(
+            !word.set_text_ids.iter().any(|id| id == "f_frozen"),
+            "Field.setText must never target pre-frozen field during SetDocPrefs"
+        );
+
+        // 5. Mutate library item metadata and run a second Refresh: frozen fields stay immutable, bibliography updates
+        db.execute(
+            "UPDATE items SET data = json_set(data, '$.title', ?) WHERE key = ?",
+            &[
+                zn_base::traits::SqlValue::Text("Deep learning for radiology (2nd ed)".to_owned()),
+                zn_base::traits::SqlValue::Text("AAAAAAA1".to_owned()),
+            ],
+        )
+        .unwrap();
+        word.set_text_ids.clear();
+        word.alerts.clear();
+        word.run(&mut state, &db, &fmt, Some(&mut ui), "refresh");
+        assert!(word.alerts.is_empty(), "already-frozen fields must not re-prompt");
+        assert_eq!(word.fields[0].text, "(Smith & Jones, 2020)");
+        assert_eq!(word.fields[2].text, "(Smith & Jones, 2020)");
+        assert_eq!(word.fields[1].text, hand_edited_text);
+        assert_eq!(word.fields[3].text, prefrozen_text);
+        assert!(!word.set_text_ids.contains(&f2_id));
+        assert!(!word.set_text_ids.iter().any(|id| id == "f_frozen"));
+        assert!(
+            word.fields[4].text.contains("Deep learning for radiology (2nd ed)"),
+            "bibliography must update cleanly during refresh"
+        );
+        for frozen_idx in [1usize, 3usize] {
+            let ParsedFieldCode::Item(parsed) =
+                parse_wire_field_code(&word.fields[frozen_idx].code).expect("frozen parses")
+            else {
+                panic!("expected Item");
+            };
+            assert_eq!(parsed.properties.dont_update, Some(true));
+        }
+        assert!(!state.in_progress());
+    }
+
+    #[test]
+    fn proof_adjacent_citation_merge_preserves_all_work_locator_prefix_suffix_tuples() {
+        type Tuple7 = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+            bool,
+        );
+        let extract_tuples = |data: &CitationData| -> Vec<Tuple7> {
+            data.citation_items
+                .iter()
+                .map(|ci| {
+                    let uri = ci.uris.first().cloned().unwrap_or_default();
+                    (
+                        uri,
+                        ci.locator.clone(),
+                        ci.label.clone(),
+                        ci.prefix.clone(),
+                        ci.suffix.clone(),
+                        ci.suppress_author == Some(true),
+                        ci.author_only == Some(true),
+                    )
+                })
+                .collect()
+        };
+
+        let make_single = |cid: &str, t: &Tuple7| -> CitationData {
+            CitationData {
+                citation_id: cid.to_owned(),
+                properties: CitationProperties {
+                    note_index: Some(0),
+                    ..Default::default()
+                },
+                citation_items: vec![CitationItem {
+                    id: Value::from(1),
+                    uris: vec![t.0.clone()],
+                    item_data: None,
+                    locator: t.1.clone(),
+                    label: t.2.clone(),
+                    prefix: t.3.clone(),
+                    suffix: t.4.clone(),
+                    suppress_author: t.5.then_some(true),
+                    author_only: t.6.then_some(true),
+                    extra: Map::new(),
+                }],
+                schema: Some(CITATION_SCHEMA.to_owned()),
+                extra: Map::new(),
+            }
+        };
+
+        // Part A: Exhaustive combinatorial 2-way and 3-way merge_citation_data proof
+        let uri_a = "http://zotero.org/users/local/znlocal0/items/AAAAAAA1".to_owned();
+        let uri_b = "http://zotero.org/users/local/znlocal0/items/BBBBBBB2".to_owned();
+        let uri_c = "http://zotero.org/users/local/znlocal0/items/CCCCCCC3".to_owned();
+
+        // Single-dimension variations around a base tuple (every field must be distinguished)
+        let base: Tuple7 = (
+            uri_a.clone(),
+            Some("10".to_owned()),
+            Some("page".to_owned()),
+            Some("see ".to_owned()),
+            Some(" passim".to_owned()),
+            false,
+            false,
+        );
+        let variants: Vec<Tuple7> = vec![
+            (uri_b.clone(), base.1.clone(), base.2.clone(), base.3.clone(), base.4.clone(), false, false),
+            (uri_a.clone(), Some("11".to_owned()), base.2.clone(), base.3.clone(), base.4.clone(), false, false),
+            (uri_a.clone(), base.1.clone(), Some("chapter".to_owned()), base.3.clone(), base.4.clone(), false, false),
+            (uri_a.clone(), base.1.clone(), base.2.clone(), Some("cf. ".to_owned()), base.4.clone(), false, false),
+            (uri_a.clone(), base.1.clone(), base.2.clone(), base.3.clone(), Some(" note 1".to_owned()), false, false),
+            (uri_a.clone(), base.1.clone(), base.2.clone(), base.3.clone(), base.4.clone(), true, false),
+            (uri_a.clone(), base.1.clone(), base.2.clone(), base.3.clone(), base.4.clone(), false, true),
+            (uri_a.clone(), base.1.clone(), base.2.clone(), base.3.clone(), base.4.clone(), true, true),
+            (uri_c.clone(), None, None, None, None, false, false),
+        ];
+
+        // 2-way merges: every distinct pair preserves both in exact reading order [a, b]
+        let c_base = make_single("base", &base);
+        for (idx, v) in variants.iter().enumerate() {
+            let c_var = make_single(&format!("v{idx}"), v);
+            let merged = merge_citation_data(&c_base, &[&c_var]);
+            assert_eq!(
+                extract_tuples(&merged),
+                vec![base.clone(), v.clone()],
+                "2-way merge dropped or reordered tuple at variant {idx}"
+            );
+            // Exact duplicate appended third must be deduplicated without altering order
+            let dup = make_single("dup", v);
+            let merged_dup = merge_citation_data(&c_base, &[&c_var, &dup]);
+            assert_eq!(extract_tuples(&merged_dup), vec![base.clone(), v.clone()]);
+        }
+
+        // 3-way merges across all (i, j) pairs of distinct variants
+        for (i, vi) in variants.iter().enumerate() {
+            for (j_off, vj) in variants[i + 1..].iter().enumerate() {
+                let j = i + 1 + j_off;
+                let ci = make_single("ci", vi);
+                let cj = make_single("cj", vj);
+                let merged = merge_citation_data(&c_base, &[&ci, &cj]);
+                assert_eq!(
+                    extract_tuples(&merged),
+                    vec![base.clone(), vi.clone(), vj.clone()],
+                    "3-way merge mismatch for ({i}, {j})"
+                );
+            }
+        }
+
+        // Part B: End-to-end Refresh protocol 2-way and 3-way adjacent field merge over RusqliteBackend
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, title) in [
+            ("AAAAAAA1", "Work Alpha"),
+            ("BBBBBBB2", "Work Beta"),
+            ("CCCCCCC3", "Work Gamma"),
+        ] {
+            create_item(
+                &db,
+                json!({ "itemType": "journalArticle", "title": title })
+                    .as_object()
+                    .unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some(key.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let mut state = IntegrationState::new();
+        let fmt = MockFormatter;
+        let mut word = FakeWord::new();
+        let mut ui = ScriptedUi {
+            doc_prefs_q: vec![Some(DocPrefsChoice {
+                style: "vancouver".into(),
+                locale: Some("en-US".into()),
+                note_type: Some(1),
+                field_type: Some("Field".into()),
+                ..Default::default()
+            })],
+            citation_q: vec![
+                Some(CitationChoice {
+                    items: vec![CitationChoiceItem {
+                        key: Some("AAAAAAA1".into()),
+                        locator: Some("12-14".into()),
+                        label: Some("page".into()),
+                        prefix: Some("cf. ".into()),
+                        suffix: Some(" passim".into()),
+                        suppress_author: Some(true),
+                        author_only: Some(false),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                Some(CitationChoice {
+                    items: vec![CitationChoiceItem {
+                        key: Some("BBBBBBB2".into()),
+                        locator: Some("3".into()),
+                        label: Some("chapter".into()),
+                        prefix: Some("see ".into()),
+                        suffix: Some(" esp.".into()),
+                        suppress_author: Some(false),
+                        author_only: Some(true),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                Some(CitationChoice {
+                    items: vec![CitationChoiceItem {
+                        key: Some("CCCCCCC3".into()),
+                        locator: Some("42".into()),
+                        label: Some("section".into()),
+                        prefix: Some("e.g. ".into()),
+                        suffix: Some(" note 2".into()),
+                        suppress_author: Some(true),
+                        author_only: Some(true),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                Some(CitationChoice {
+                    items: vec![CitationChoiceItem {
+                        key: Some("AAAAAAA1".into()),
+                        locator: Some("99".into()),
+                        label: Some("folio".into()),
+                        prefix: Some("also ".into()),
+                        suffix: Some("!".into()),
+                        suppress_author: Some(false),
+                        author_only: Some(false),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            ],
+        };
+
+        for _ in 0..3 {
+            word.cursor = None;
+            word.run(&mut state, &db, &fmt, Some(&mut ui), "addEditCitation");
+        }
+        assert_eq!(word.fields.len(), 3);
+
+        let lib_uri_base = IntegrationLibrary::new(&db).uri_base;
+        let db_uri_a = item_uri(&lib_uri_base, "AAAAAAA1");
+        let db_uri_b = item_uri(&lib_uri_base, "BBBBBBB2");
+        let db_uri_c = item_uri(&lib_uri_base, "CCCCCCC3");
+
+        let t1: Tuple7 = (
+            db_uri_a.clone(),
+            Some("12-14".to_owned()),
+            Some("page".to_owned()),
+            Some("cf. ".to_owned()),
+            Some(" passim".to_owned()),
+            true,
+            false,
+        );
+        let t2: Tuple7 = (
+            db_uri_b,
+            Some("3".to_owned()),
+            Some("chapter".to_owned()),
+            Some("see ".to_owned()),
+            Some(" esp.".to_owned()),
+            false,
+            true,
+        );
+        let t3: Tuple7 = (
+            db_uri_c,
+            Some("42".to_owned()),
+            Some("section".to_owned()),
+            Some("e.g. ".to_owned()),
+            Some(" note 2".to_owned()),
+            true,
+            true,
+        );
+        let t4: Tuple7 = (
+            db_uri_a,
+            Some("99".to_owned()),
+            Some("folio".to_owned()),
+            Some("also ".to_owned()),
+            Some("!".to_owned()),
+            false,
+            false,
+        );
+
+        // 2-way adjacent merge: field 0 -> field 1 (field 2 stays independent)
+        word.fields[0].adjacent = Some(Value::Bool(true));
+        word.run(&mut state, &db, &fmt, Some(&mut ui), "refresh");
+        assert_eq!(word.fields.len(), 2);
+        let ParsedFieldCode::Item(merged_2way) =
+            parse_wire_field_code(&word.fields[0].code).expect("2-way merged code parses")
+        else {
+            panic!("expected Item");
+        };
+        assert_eq!(extract_tuples(&merged_2way), vec![t2.clone(), t1.clone()]);
+
+        // Insert 4th citation and execute 3-way adjacent merge across fields 0, 1 -> field 2
+        word.cursor = None;
+        word.run(&mut state, &db, &fmt, Some(&mut ui), "addEditCitation");
+        assert_eq!(word.fields.len(), 3);
+        word.fields[0].adjacent = Some(Value::Bool(true));
+        word.fields[1].adjacent = Some(Value::Bool(true));
+        word.fields[2].adjacent = Some(Value::Bool(false));
+        word.run(&mut state, &db, &fmt, Some(&mut ui), "refresh");
+        assert_eq!(word.fields.len(), 1);
+        let ParsedFieldCode::Item(merged_3way) =
+            parse_wire_field_code(&word.fields[0].code).expect("3-way merged code parses")
+        else {
+            panic!("expected Item");
+        };
+        assert_eq!(
+            extract_tuples(&merged_3way),
+            vec![t4, t2, t1, t3],
+            "3-way adjacent refresh merge must preserve all 4 distinct tuples in exact order"
+        );
+
+        // Adjacent run immediately preceding a dont_update: Some(true) field must NOT merge or delete
+        let frozen_code = concat!(
+            r#"ITEM CSL_CITATION {"#,
+            r#""citationID":"frz00001","#,
+            r#""properties":{"formattedCitation":"(1)","plainCitation":"(1)","noteIndex":0,"dontUpdate":true},"#,
+            r#""citationItems":[{"id":1,"uris":["http://zotero.org/users/local/znlocal0/items/BBBBBBB2"]}]}"#
+        );
+        word.fields[0].adjacent = Some(Value::Bool(true));
+        word.fields.push(WireField {
+            id: "f_guard".to_owned(),
+            code: frozen_code.to_owned(),
+            text: "(Frozen)".to_owned(),
+            note_index: Some(0),
+            note_type: Some(0),
+            adjacent: Some(Value::Bool(false)),
+        });
+        word.run(&mut state, &db, &fmt, Some(&mut ui), "refresh");
+        assert_eq!(word.fields.len(), 2);
+        assert_eq!(word.fields[1].text, "(Frozen)");
+    }
+
+    #[test]
+    fn proof_integration_cancel_and_cleanup_atomicity_leaves_zero_locks_or_temp_fields() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        create_item(
+            &db,
+            json!({ "itemType": "journalArticle", "title": "Atomic Protocol Paper" })
+                .as_object()
+                .unwrap(),
+            None,
+            CreateItemOptions {
+                key: Some("AAAAAAA1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let assert_clean = |state: &IntegrationState, word: &FakeWord, phase: &str| {
+            assert!(
+                !state.in_progress(),
+                "{phase}: integration lock must be released"
+            );
+            assert!(
+                state.pending_dialog.is_none(),
+                "{phase}: pending dialog must be cleared"
+            );
+            assert!(
+                !word.fields.iter().any(|f| f.code.trim() == "TEMP"),
+                "{phase}: zero orphan TEMP fields may remain: {:?}",
+                word.fields
+            );
+        };
+
+        let mut state = IntegrationState::new();
+        state.options.dialog_timeout_ms = 500;
+        state.options.client_answer_timeout_ms = 300;
+        let fmt = MockFormatter;
+        let mut word = FakeWord::new();
+        word.doc_data = build_prefs_xml(&default_prefs("vancouver", "en-US"), None);
+
+        // Sequence 1: Synchronous UI cancel on new citation -> TEMP field deleted, lock released
+        let mut cancel_ui = ScriptedUi {
+            doc_prefs_q: Vec::new(),
+            citation_q: vec![None],
+        };
+        word.run(&mut state, &db, &fmt, Some(&mut cancel_ui), "addEditCitation");
+        assert!(word.log.iter().any(|c| c == "Field.delete"));
+        assert!(word.log.iter().any(|c| c == "Document.cleanup"));
+        assert_clean(&state, &word, "sync UI cancel");
+
+        // Sequence 2: HTTP dialog queue cancel -> 503 while open, then Field.delete + cleanup on cancel
+        let _ = state.poll_dialogs(2000);
+        let mut cmd = state.exec_command("addEditCitation", 2000).unwrap();
+        let dlg = loop {
+            let ans = word.handle(&cmd.command, &cmd.arguments);
+            match state.respond(&db, &fmt, None, ans, 2000).unwrap() {
+                StepOutput::ClientCommand(next) => cmd = next,
+                StepOutput::WaitingForDialog(d) => break d,
+                StepOutput::Completed => panic!("expected Citation dialog"),
+            }
+        };
+        assert_eq!(dlg.kind, DialogKind::Citation);
+        assert!(
+            word.fields.iter().any(|f| f.code == "TEMP"),
+            "TEMP placeholder should exist while dialog is open"
+        );
+        assert_eq!(
+            state.exec_command("refresh", 2000).unwrap_err().0,
+            503,
+            "concurrent command must be refused with 503 while dialog is active"
+        );
+        let mut cmd = state
+            .answer_dialog(&db, &fmt, &dlg.id, &dlg.secret, None, 2000)
+            .unwrap()
+            .expect("cancel must return Field.delete command");
+        assert_eq!(cmd.command, "Field.delete");
+        loop {
+            if cmd.command == "Document.complete" {
+                break;
+            }
+            let ans = word.handle(&cmd.command, &cmd.arguments);
+            match state.respond(&db, &fmt, None, ans, 2000).unwrap() {
+                StepOutput::ClientCommand(next) => cmd = next,
+                _ => break,
+            }
+        }
+        assert_clean(&state, &word, "HTTP dialog cancel");
+
+        // Sequence 3: Client error payload mid-transaction -> alert + cleanup + lock release
+        let cmd = state.exec_command("addEditCitation", 3000).unwrap();
+        let ans = word.handle(&cmd.command, &cmd.arguments);
+        let StepOutput::ClientCommand(cmd2) = state.respond(&db, &fmt, None, ans, 3000).unwrap()
+        else {
+            panic!("expected Document.getDocumentData");
+        };
+        assert_eq!(cmd2.command, "Document.getDocumentData");
+        let StepOutput::ClientCommand(mut err_cmd) = state
+            .respond(
+                &db,
+                &fmt,
+                None,
+                json!({ "error": "CommunicationError", "message": "Word busy" }),
+                3000,
+            )
+            .unwrap()
+        else {
+            panic!("expected error alert step");
+        };
+        assert_eq!(err_cmd.command, "Document.displayAlert");
+        loop {
+            if err_cmd.command == "Document.complete" {
+                break;
+            }
+            let ans = word.handle(&err_cmd.command, &err_cmd.arguments);
+            match state.respond(&db, &fmt, None, ans, 3000).unwrap() {
+                StepOutput::ClientCommand(next) => err_cmd = next,
+                _ => break,
+            }
+        }
+        assert_clean(&state, &word, "mid-transaction client error");
+
+        // Sequence 4: Stalled dialog expiry frees lock, and re-entering leftover TEMP placeholder cleans it up
+        let _ = state.poll_dialogs(4000);
+        let mut cmd = state.exec_command("addEditCitation", 4000).unwrap();
+        let _stalled_dlg = loop {
+            let ans = word.handle(&cmd.command, &cmd.arguments);
+            match state.respond(&db, &fmt, None, ans, 4000).unwrap() {
+                StepOutput::ClientCommand(next) => cmd = next,
+                StepOutput::WaitingForDialog(d) => break d,
+                StepOutput::Completed => panic!("expected stalled Citation dialog"),
+            }
+        };
+        assert_eq!(state.exec_command("refresh", 4500).unwrap_err().0, 503);
+        state.tick_timeouts(4501);
+        assert!(!state.in_progress());
+        assert!(state.pending_dialog.is_none());
+        assert_eq!(
+            state
+                .respond(&db, &fmt, None, Value::Null, 4501)
+                .unwrap_err()
+                .0,
+            409
+        );
+        // Cursor is still inside the leftover TEMP field from the timed-out dialog; cancelling removes it cleanly
+        let mut recovery_ui = ScriptedUi {
+            doc_prefs_q: Vec::new(),
+            citation_q: vec![None],
+        };
+        word.run(&mut state, &db, &fmt, Some(&mut recovery_ui), "addEditCitation");
+        assert_clean(&state, &word, "dialog timeout + TEMP recovery cancel");
+
+        // Sequence 5: Stalled client answer expiry frees lock cleanly
+        let _ = state.exec_command("refresh", 5000).unwrap();
+        assert_eq!(state.exec_command("refresh", 5300).unwrap_err().0, 503);
+        state.tick_timeouts(5301);
+        assert_eq!(
+            state
+                .respond(&db, &fmt, None, Value::Null, 5301)
+                .unwrap_err()
+                .0,
+            409
+        );
+        assert_clean(&state, &word, "client answer timeout");
+
+        // Sequence 6: UI unavailable during addEditCitation deletes TEMP field and releases lock
+        let mut cmd = state.exec_command("addEditCitation", 500_000).unwrap();
+        loop {
+            if cmd.command == "Document.complete" {
+                break;
+            }
+            let ans = word.handle(&cmd.command, &cmd.arguments);
+            match state.respond(&db, &fmt, None, ans, 500_000).unwrap() {
+                StepOutput::ClientCommand(next) => cmd = next,
+                StepOutput::WaitingForDialog(_) | StepOutput::Completed => break,
+            }
+        }
+        assert_clean(&state, &word, "UI unavailable rollback");
+
+        // Sequence 7: Clean AddEditCitation immediately succeeds after all interleaved failures
+        word.cursor = None;
+        let mut clean_ui = ScriptedUi {
+            doc_prefs_q: Vec::new(),
+            citation_q: vec![Some(CitationChoice {
+                items: vec![CitationChoiceItem {
+                    key: Some("AAAAAAA1".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })],
+        };
+        word.run(&mut state, &db, &fmt, Some(&mut clean_ui), "addEditCitation");
+        assert_clean(&state, &word, "post-recovery clean AddEditCitation");
+        assert_eq!(word.fields.len(), 1);
+        assert_eq!(word.fields[0].text, "(1)");
+        assert!(matches!(
+            parse_wire_field_code(&word.fields[0].code),
+            Some(ParsedFieldCode::Item(_))
+        ));
     }
 
     include!("integration_parity_tests.rs");

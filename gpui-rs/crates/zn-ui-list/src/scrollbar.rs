@@ -85,37 +85,58 @@ pub(crate) struct Thumb {
 /// Thumb size and position for `content` pixels of rows seen through a `viewport`, scrolled down by
 /// `offset`. `None` when everything fits (nothing to scroll) or there is no track yet.
 pub(crate) fn thumb_geometry(content: f32, viewport: f32, offset: f32, track: f32) -> Option<Thumb> {
-    if !(content.is_finite() && viewport.is_finite() && offset.is_finite()) {
+    if !(content.is_finite() && viewport.is_finite() && offset.is_finite() && track.is_finite()) {
         return None;
     }
-    if track <= 0.0 || viewport <= 0.0 || content <= viewport + 0.5 {
+    let content_f64 = f64::from(content);
+    let viewport_f64 = f64::from(viewport);
+    let offset_f64 = f64::from(offset);
+    let track_f64 = f64::from(track);
+    if track_f64 <= 0.0 || viewport_f64 <= 0.0 || content_f64 <= viewport_f64 + 0.5 {
         return None;
     }
-    let len = (track * viewport / content).clamp(MIN_THUMB.min(track), track);
-    let travel = (track - len).max(0.0);
-    let max_offset = content - viewport;
-    let frac = (offset / max_offset).clamp(0.0, 1.0);
-    Some(Thumb { top: frac * travel, len, travel, max_offset })
+    let min_thumb = f64::from(MIN_THUMB).min(track_f64);
+    let len_f64 = (track_f64 * viewport_f64 / content_f64).clamp(min_thumb, track_f64);
+    let travel_f64 = (track_f64 - len_f64).max(0.0);
+    let max_offset_f64 = content_f64 - viewport_f64;
+    let max_offset = max_offset_f64 as f32;
+    let frac = if offset >= max_offset {
+        1.0
+    } else {
+        (offset_f64 / max_offset_f64).clamp(0.0, 1.0)
+    };
+    Some(Thumb {
+        top: (frac * travel_f64) as f32,
+        len: len_f64 as f32,
+        travel: travel_f64 as f32,
+        max_offset,
+    })
 }
 
 /// The scroll offset that puts the top of the thumb at `thumb_top` (clamped to the track).
 pub(crate) fn offset_for_thumb_top(thumb: &Thumb, thumb_top: f32) -> f32 {
-    if thumb.travel <= 0.0 {
+    if !(thumb_top.is_finite() && thumb.travel.is_finite() && thumb.max_offset.is_finite()) {
         return 0.0;
     }
-    (thumb_top / thumb.travel).clamp(0.0, 1.0) * thumb.max_offset
+    let travel = f64::from(thumb.travel);
+    if travel <= 0.0 {
+        return 0.0;
+    }
+    let frac = (f64::from(thumb_top) / travel).clamp(0.0, 1.0);
+    (frac * f64::from(thumb.max_offset)) as f32
 }
 
 /// Running heights of every row of the list, and where the group headers are.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ScrollModel {
-    /// `tops[i]` is the distance from the top of the list to the top of row `i`; one longer than
-    /// the row count, so the last entry is the height of all loaded rows.
-    tops: Vec<f32>,
+    /// `tops[i]` is the `f64` distance from the top of the list to the top of row `i`; one longer
+    /// than the row count, so the last entry is the exact height of all loaded rows without `f32`
+    /// mantissa drift past 16.7M px.
+    tops: Vec<f64>,
     /// Row numbers of the group headers, ascending.
     headers: Vec<usize>,
     /// Allowance for rows that have not loaded yet.
-    tail: f32,
+    tail: f64,
 }
 
 impl ScrollModel {
@@ -126,35 +147,49 @@ impl ScrollModel {
     ) -> Self {
         let iter = heights.into_iter();
         let mut tops = Vec::with_capacity(iter.size_hint().0 + 1);
-        let mut y = 0.0f32;
+        let mut y = 0.0_f64;
         tops.push(y);
         for h in iter {
-            y += h.max(0.0);
+            if h.is_finite() {
+                y += f64::from(h).max(0.0);
+            }
             tops.push(y);
         }
-        Self { tops, headers, tail: tail.max(0.0) }
+        let tail = if tail.is_finite() { f64::from(tail).max(0.0) } else { 0.0 };
+        Self { tops, headers, tail }
     }
 
     pub(crate) fn rows(&self) -> usize {
         self.tops.len().saturating_sub(1)
     }
 
-    /// Height of the rows that are loaded.
-    pub(crate) fn loaded_height(&self) -> f32 {
+    /// Exact `f64` height of the rows that are loaded.
+    pub(crate) fn loaded_height_f64(&self) -> f64 {
         self.tops.last().copied().unwrap_or(0.0)
+    }
+
+    /// Height of the rows that are loaded.
+    #[allow(dead_code, reason = "f32 compatibility shim over f64 ScrollModel")]
+    pub(crate) fn loaded_height(&self) -> f32 {
+        self.loaded_height_f64() as f32
+    }
+
+    /// Exact `f64` height of the whole list, counting rows still loading.
+    pub(crate) fn total_height_f64(&self) -> f64 {
+        self.loaded_height_f64() + self.tail
     }
 
     /// Height of the whole list, counting rows still loading.
     pub(crate) fn total_height(&self) -> f32 {
-        self.loaded_height() + self.tail
+        self.total_height_f64() as f32
     }
 
     pub(crate) fn has_groups(&self) -> bool {
         !self.headers.is_empty()
     }
 
-    /// The row at distance `y` from the top, and how far into that row `y` falls.
-    pub(crate) fn row_at(&self, y: f32) -> (usize, f32) {
+    /// The row at `f64` distance `y` from the top, and how far into that row `y` falls.
+    pub(crate) fn row_at_f64(&self, y: f64) -> (usize, f64) {
         let rows = self.rows();
         if rows == 0 {
             return (0, 0.0);
@@ -162,16 +197,31 @@ impl ScrollModel {
         let y = y.max(0.0);
         // Last row whose top is at or above `y`.
         let ix = self.tops[..rows].partition_point(|&t| t <= y).saturating_sub(1);
-        (ix, (y - self.tops[ix]).min(self.tops[ix + 1] - self.tops[ix]).max(0.0))
+        let row_h = (self.tops[ix + 1] - self.tops[ix]).max(0.0);
+        (ix, (y - self.tops[ix]).min(row_h).max(0.0))
+    }
+
+    /// The row at distance `y` from the top, and how far into that row `y` falls.
+    #[allow(dead_code, reason = "f32 compatibility shim over f64 ScrollModel")]
+    pub(crate) fn row_at(&self, y: f32) -> (usize, f32) {
+        let (row, within) = self.row_at_f64(f64::from(y));
+        (row, within as f32)
+    }
+
+    /// Exact `f64` scroll offset of a position `within` pixels into `row`.
+    pub(crate) fn offset_of_f64(&self, row: usize, within: f64) -> f64 {
+        let rows = self.rows();
+        if row >= rows {
+            return self.loaded_height_f64();
+        }
+        let row_h = (self.tops[row + 1] - self.tops[row]).max(0.0);
+        self.tops[row] + within.max(0.0).min(row_h)
     }
 
     /// Scroll offset of a position `within` pixels into `row`.
+    #[allow(dead_code, reason = "f32 compatibility shim over f64 ScrollModel")]
     pub(crate) fn offset_of(&self, row: usize, within: f32) -> f32 {
-        let rows = self.rows();
-        if row >= rows {
-            return self.loaded_height();
-        }
-        self.tops[row] + within.clamp(0.0, self.tops[row + 1] - self.tops[row])
+        self.offset_of_f64(row, f64::from(within)) as f32
     }
 
     /// The group header row that `row` belongs to: the last header at or above it.
@@ -196,26 +246,29 @@ pub(crate) fn card_model(
 ) -> ScrollModel {
     let mut tops = Vec::with_capacity(rows.len() + 1);
     let mut headers = Vec::new();
-    let mut y = 0.0f32;
+    let mut y = 0.0_f64;
     tops.push(y);
     for (i, r) in rows.iter().enumerate() {
         let h = match r {
             CardListRow::GroupHeader { .. } => {
                 headers.push(i);
-                header_h
+                f64::from(header_h)
             }
-            CardListRow::Item { item_index, .. } => item_h(*item_index),
+            CardListRow::Item { item_index, .. } => f64::from(item_h(*item_index)),
             CardListRow::Child { is_last, .. } => {
-                child_h + if *is_last { last_child_tail } else { 0.0 }
+                f64::from(child_h) + if *is_last { f64::from(last_child_tail) } else { 0.0 }
             }
         };
-        y += h.max(0.0);
+        if h.is_finite() {
+            y += h.max(0.0);
+        }
         tops.push(y);
     }
+    let est = if est_unloaded_h.is_finite() { f64::from(est_unloaded_h).max(0.0) } else { 0.0 };
     ScrollModel {
         tops,
         headers,
-        tail: (unloaded_rows as f32 * est_unloaded_h).max(0.0),
+        tail: (unloaded_rows as f64 * est).max(0.0),
     }
 }
 
@@ -234,40 +287,48 @@ pub(crate) fn card_model_single_pass(
 ) -> (ScrollModel, f32) {
     let mut tops = Vec::with_capacity(rows.len() + 1);
     let mut headers = Vec::new();
-    let mut y = 0.0f32;
-    let mut item_sum = 0.0f32;
+    let mut y = 0.0_f64;
+    let mut item_sum = 0.0_f64;
     let mut item_count = 0usize;
     tops.push(y);
     for (i, r) in rows.iter().enumerate() {
         let h = match r {
             CardListRow::GroupHeader { .. } => {
                 headers.push(i);
-                header_h
+                f64::from(header_h)
             }
             CardListRow::Item { item_index, .. } => {
-                let ih = item_h(*item_index).max(0.0);
+                let raw = item_h(*item_index);
+                let ih = if raw.is_finite() { f64::from(raw).max(0.0) } else { 0.0 };
                 item_sum += ih;
                 item_count += 1;
                 ih
             }
             CardListRow::Child { is_last, .. } => {
-                child_h + if *is_last { last_child_tail } else { 0.0 }
+                f64::from(child_h) + if *is_last { f64::from(last_child_tail) } else { 0.0 }
             }
         };
-        y += h.max(0.0);
+        if h.is_finite() {
+            y += h.max(0.0);
+        }
         tops.push(y);
     }
-    let avg_item_h = if item_count > 0 {
-        item_sum / item_count as f32
+    let fallback = if fallback_unloaded_h.is_finite() {
+        f64::from(fallback_unloaded_h).max(0.0)
     } else {
-        fallback_unloaded_h.max(0.0)
+        0.0
+    };
+    let avg_item_h_f64 = if item_count > 0 {
+        item_sum / item_count as f64
+    } else {
+        fallback
     };
     let model = ScrollModel {
         tops,
         headers,
-        tail: (unloaded_rows as f32 * avg_item_h).max(0.0),
+        tail: (unloaded_rows as f64 * avg_item_h_f64).max(0.0),
     };
-    (model, avg_item_h)
+    (model, avg_item_h_f64 as f32)
 }
 
 /// Row model for the table: every row is the same height.
@@ -278,7 +339,10 @@ pub(crate) fn table_model(rows: &[TableRow], row_h: f32, unloaded_rows: usize) -
         .filter(|(_, r)| matches!(r, TableRow::GroupHeader { .. }))
         .map(|(i, _)| i)
         .collect();
-    ScrollModel::new(std::iter::repeat_n(row_h, rows.len()), headers, unloaded_rows as f32 * row_h)
+    let mut model = ScrollModel::new(std::iter::repeat_n(row_h, rows.len()), headers, 0.0);
+    let rh = if row_h.is_finite() { f64::from(row_h).max(0.0) } else { 0.0 };
+    model.tail = (unloaded_rows as f64 * rh).max(0.0);
+    model
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -406,7 +470,7 @@ pub(crate) struct ScrollbarState {
     hovered: bool,
     label_visible: bool,
     pub(crate) label: Option<ScrollLabel>,
-    last_offset: Option<f32>,
+    last_offset: Option<f64>,
     generation: u64,
     timer_running: bool,
 }
@@ -438,9 +502,9 @@ impl ScrollbarState {
 /// Where the list is, in window coordinates, and how far it has scrolled in model pixels.
 struct Metrics {
     viewport: Bounds<Pixels>,
-    offset: f32,
+    offset: f64,
     /// Largest offset the loaded rows can reach.
-    loaded_max: f32,
+    loaded_max: f64,
 }
 
 /// Track and thumb rectangles in window coordinates. Used by tests and diagnostics.
@@ -460,17 +524,18 @@ impl ItemsPaneView {
 
     fn scroll_metrics(&self) -> Option<Metrics> {
         let model = &self.scrollbar.model;
-        let loaded_max_of = |viewport: f32| (model.loaded_height() - viewport).max(0.0);
+        let loaded_max_of = |viewport: f64| (model.loaded_height_f64() - viewport).max(0.0);
         match self.scrollbar.mode {
             ViewMode::Cards => {
                 let viewport = self.unstretched(self.card_list_state.viewport_bounds());
-                let vh = f32::from(viewport.size.height);
+                let vh = f64::from(f32::from(viewport.size.height));
                 if vh <= 0.0 {
                     return None;
                 }
                 let loaded_max = loaded_max_of(vh);
                 let at = self.card_list_state.logical_scroll_top();
-                let mut offset = model.offset_of(at.item_ix, f32::from(at.offset_in_item));
+                let mut offset = model
+                    .offset_of_f64(at.item_ix, f64::from(f32::from(at.offset_in_item)));
                 // The real rows may be a little taller or shorter than the model's; at the very
                 // end the thumb must still touch the bottom of the track.
                 if self.card_list_state.is_scrolled_to_end() == Some(true) {
@@ -481,7 +546,7 @@ impl ItemsPaneView {
             ViewMode::Table => {
                 let handle = self.table_scroll_handle.0.borrow();
                 let viewport = self.unstretched(handle.base_handle.bounds());
-                let vh = f32::from(viewport.size.height);
+                let vh = f64::from(f32::from(viewport.size.height));
                 if vh <= 0.0 {
                     return None;
                 }
@@ -489,8 +554,8 @@ impl ItemsPaneView {
                 // The table's real rows need not be as tall as the model's estimate: read the
                 // scroll position as a share of the table's own scroll range, so the thumb sits at
                 // the bottom exactly when the table is at its end.
-                let real_max = f32::from(handle.base_handle.max_offset().y);
-                let real = -f32::from(handle.base_handle.offset().y);
+                let real_max = f64::from(f32::from(handle.base_handle.max_offset().y));
+                let real = -f64::from(f32::from(handle.base_handle.offset().y));
                 let offset = if real_max > 0.0 {
                     (real / real_max).clamp(0.0, 1.0) * loaded_max
                 } else {
@@ -503,20 +568,20 @@ impl ItemsPaneView {
 
     fn current_thumb(&self, m: &Metrics) -> Option<Thumb> {
         let track = f32::from(m.viewport.size.height);
-        thumb_geometry(self.scrollbar.model.total_height(), track, m.offset, track)
+        thumb_geometry(self.scrollbar.model.total_height(), track, m.offset as f32, track)
     }
 
     /// Scroll the list so `offset` pixels of rows are above the top of the view.
-    fn scroll_to_offset(&mut self, offset: f32, loaded_max: f32) {
+    fn scroll_to_offset(&mut self, offset: f64, loaded_max: f64) {
         match self.scrollbar.mode {
             ViewMode::Cards => {
                 if offset >= loaded_max - 0.5 {
                     self.card_list_state.scroll_to_end();
                 } else {
-                    let (row, within) = self.scrollbar.model.row_at(offset);
+                    let (row, within) = self.scrollbar.model.row_at_f64(offset);
                     self.card_list_state.scroll_to(ListOffset {
                         item_ix: row,
-                        offset_in_item: px(within),
+                        offset_in_item: px(within as f32),
                     });
                 }
             }
@@ -525,9 +590,9 @@ impl ItemsPaneView {
                 // dragging the thumb to the bottom reaches the last row.
                 let handle = self.table_scroll_handle.0.borrow();
                 let x = handle.base_handle.offset().x;
-                let real_max = f32::from(handle.base_handle.max_offset().y);
+                let real_max = f64::from(f32::from(handle.base_handle.max_offset().y));
                 let share = if loaded_max > 0.0 { (offset / loaded_max).clamp(0.0, 1.0) } else { 0.0 };
-                handle.base_handle.set_offset(point(x, px(-(share * real_max))));
+                handle.base_handle.set_offset(point(x, px(-((share * real_max) as f32))));
             }
         }
     }
@@ -541,7 +606,7 @@ impl ItemsPaneView {
         } else {
             // On the empty track: jump so the thumb centres on the pointer, then keep dragging.
             let grab = thumb.len / 2.0;
-            let off = offset_for_thumb_top(&thumb, y - grab);
+            let off = f64::from(offset_for_thumb_top(&thumb, y - grab));
             self.scroll_to_offset(off, m.loaded_max);
             grab
         };
@@ -561,7 +626,7 @@ impl ItemsPaneView {
         let Some(m) = self.scroll_metrics() else { return };
         let Some(thumb) = self.current_thumb(&m) else { return };
         let y = f32::from(ev.position.y - m.viewport.origin.y);
-        let off = offset_for_thumb_top(&thumb, y - grab);
+        let off = f64::from(offset_for_thumb_top(&thumb, y - grab));
         self.scroll_to_offset(off, m.loaded_max);
         cx.notify();
     }
@@ -576,7 +641,7 @@ impl ItemsPaneView {
     }
 
     /// Show the label while the list moves, and hide it a moment after it stops.
-    fn note_scroll_position(&mut self, offset: f32, cx: &mut Context<Self>) {
+    fn note_scroll_position(&mut self, offset: f64, cx: &mut Context<Self>) {
         let prev = self.scrollbar.last_offset.replace(offset);
         let moved = prev.is_some_and(|p| (p - offset).abs() > 0.5);
         if moved
@@ -662,7 +727,11 @@ impl ItemsPaneView {
     pub fn scroll_fraction(&self) -> Option<f32> {
         let m = self.scroll_metrics()?;
         let thumb = self.current_thumb(&m)?;
-        Some((m.offset / thumb.max_offset).clamp(0.0, 1.0))
+        let max_offset = f64::from(thumb.max_offset);
+        if max_offset <= 0.0 {
+            return Some(0.0);
+        }
+        Some((m.offset / max_offset).clamp(0.0, 1.0) as f32)
     }
 
     /// The text of the label beside the thumb while it is showing: `(title, detail)`.
@@ -736,7 +805,7 @@ pub(crate) fn render_scrollbar(
     let dragging = this.scrollbar.dragging();
     let show_label = dragging || this.scrollbar.label_visible;
     this.scrollbar.label = if show_label {
-        let (row, _) = this.scrollbar.model.row_at(m.offset);
+        let (row, _) = this.scrollbar.model.row_at_f64(m.offset);
         this.label_at(row, cx)
     } else {
         None
@@ -1158,5 +1227,142 @@ mod tests {
         assert!((avg - 120.0).abs() < 0.001);
         assert!((model.loaded_height() - (40.0 + 80.0 + 120.0 + 160.0)).abs() < 0.001);
         assert!((model.total_height() - (model.loaded_height() + 5.0 * 120.0)).abs() < 0.001);
+    }
+
+    #[test]
+    fn proof_scroll_model_150k_rows_f64_precision_and_galois_connection() {
+        const N: usize = 150_000;
+        let mut lcg: u64 = 0x5EED_CAFE_1234_5678;
+        let mut heights = Vec::with_capacity(N);
+        let mut expected_half_px: u64 = 0;
+
+        // Deterministic heterogeneous half-pixel heights spanning 28.0..=185.5 whose sum exceeds
+        // 18,000,000 px (well past the 2^24 = 16,777,216 f32 integer-precision cliff).
+        for i in 0..N {
+            lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let half_px = if i % 10 == 0 {
+                // Header/compact rows: 28.0..=64.0 px
+                56 + ((lcg >> 33) % 73)
+            } else {
+                // Card rows: 96.0..=185.5 px
+                192 + ((lcg >> 33) % 180)
+            };
+            expected_half_px += half_px;
+            heights.push(half_px as f32 * 0.5);
+        }
+
+        let model = ScrollModel::new(heights.iter().copied(), Vec::new(), 0.0);
+        assert_eq!(model.rows(), N);
+
+        // 1. Exact prefix-sum conservation: zero cumulative drift at 150,000 rows.
+        let expected_total = expected_half_px as f64 * 0.5;
+        assert!(
+            expected_total > 18_000_000.0,
+            "total height must exceed 18,000,000 px (past 2^24): {expected_total}"
+        );
+        assert_eq!(model.loaded_height_f64(), expected_total);
+        assert_eq!(model.total_height_f64(), expected_total);
+
+        // 2. Galois connection / order-homomorphism (TC6a): monotonicity of row_at_f64.
+        let mut ys = Vec::with_capacity(1_200);
+        ys.push(0.0);
+        ys.push(0.25);
+        ys.push(1.0);
+        for r in (0..10).chain((N / 2 - 5)..(N / 2 + 5)).chain((N - 10)..N) {
+            let top = model.offset_of_f64(r, 0.0);
+            if top >= 0.25 {
+                ys.push(top - 0.25);
+            }
+            ys.push(top);
+            ys.push(top + 0.25);
+        }
+        for step in 0..=1_000 {
+            ys.push((step as f64 / 1_000.0) * expected_total);
+        }
+        ys.push(expected_total + 100.0);
+        ys.sort_by(f64::total_cmp);
+
+        for pair in ys.windows(2) {
+            let (y1, y2) = (pair[0], pair[1]);
+            let (r1, w1) = model.row_at_f64(y1);
+            let (r2, w2) = model.row_at_f64(y2);
+            assert!(
+                r1 < r2 || (r1 == r2 && w1 <= w2 + 1e-9),
+                "row_at_f64 monotonicity violated: y1={y1} -> ({r1}, {w1}), y2={y2} -> ({r2}, {w2})"
+            );
+        }
+
+        // 3. Exact round-trip bijection at start, middle, and tail (y > 18,000,000 px).
+        assert!(model.offset_of_f64(N - 1, 0.25) > 18_000_000.0);
+        for r in (0..10).chain((N / 2 - 5)..(N / 2 + 5)).chain((N - 10)..N) {
+            let h = f64::from(heights[r]);
+            for within in [0.0, 0.25, 1.0, h * 0.5, h - 0.25] {
+                let y = model.offset_of_f64(r, within);
+                let (r_back, w_back) = model.row_at_f64(y);
+                assert_eq!(
+                    r_back, r,
+                    "row_at_f64(offset_of_f64({r}, {within})) returned row {r_back} at y={y}"
+                );
+                assert!(
+                    (w_back - within).abs() < 1e-6,
+                    "within round-trip error at r={r}, within={within}, y={y}, got {w_back}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proof_thumb_geometry_and_offset_monotonic_roundtrip() {
+        let cases: &[(f32, f32, f32)] = &[
+            (100.0, 50.0, 50.0),
+            (1_000.0, 300.0, 300.0),
+            (50_000.0, 600.0, 600.0),
+            (1_500_000.0, 720.0, 720.0),
+            (18_000_000.0, 603.0, 603.0),
+            (20_000_000.0, 800.0, 800.0),
+        ];
+
+        for &(content, viewport, track) in cases {
+            let t0 = thumb_geometry(content, viewport, 0.0, track).unwrap();
+            assert_eq!(t0.top, 0.0, "offset=0 must clamp top to 0 (content={content})");
+
+            let t_neg = thumb_geometry(content, viewport, -250.0, track).unwrap();
+            assert_eq!(t_neg.top, 0.0, "negative offset must clamp top to 0 (content={content})");
+
+            let t_end = thumb_geometry(content, viewport, t0.max_offset, track).unwrap();
+            assert_eq!(
+                t_end.top, t_end.travel,
+                "offset=max_offset must clamp top to travel (content={content})"
+            );
+
+            let t_over = thumb_geometry(content, viewport, t0.max_offset + 50_000.0, track).unwrap();
+            assert_eq!(
+                t_over.top, t_over.travel,
+                "offset>max_offset must clamp top to travel (content={content})"
+            );
+
+            assert_eq!(offset_for_thumb_top(&t0, -50.0), 0.0);
+            assert_eq!(offset_for_thumb_top(&t0, t0.travel + 50.0), t0.max_offset);
+
+            let mut prev_top = -1.0_f32;
+            for step in 0..=200 {
+                let offset = ((step as f64 / 200.0) * f64::from(t0.max_offset)) as f32;
+                let t = thumb_geometry(content, viewport, offset, track).unwrap();
+                assert!(
+                    t.top >= prev_top,
+                    "thumb_geometry monotonicity violated at content={content}, step={step}: {} < {}",
+                    t.top,
+                    prev_top
+                );
+                prev_top = t.top;
+
+                let roundtrip = offset_for_thumb_top(&t, t.top);
+                let tol = 1e-3 * t.max_offset;
+                assert!(
+                    (roundtrip - offset).abs() <= tol,
+                    "round-trip error exceeded tolerance at content={content}, offset={offset}: got {roundtrip} (tol={tol})"
+                );
+            }
+        }
     }
 }

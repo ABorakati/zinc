@@ -8,6 +8,7 @@ use super::common::{
 use super::latex::from_latex;
 use super::xml::parse_xml_str;
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct BibRecord {
     rec_type: String,
     key: String,
@@ -28,7 +29,9 @@ fn skip_ws(s: &str, mut pos: usize) -> usize {
                 break;
             }
         } else {
-            let ch = s[pos..].chars().next().unwrap();
+            let Some(ch) = s[pos..].chars().next() else {
+                break;
+            };
             if is_ws(ch) {
                 pos += ch.len_utf8();
             } else {
@@ -45,20 +48,32 @@ fn read_braced<'a>(s: &'a str, pos: &mut usize) -> Result<&'a str, String> {
     let start = *pos + 1;
     let mut i = *pos;
     while i < b.len() {
-        if b[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if b[i] == b'{' {
-            depth += 1;
-        } else if b[i] == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                *pos = i + 1;
-                return Ok(&s[start..i]);
+        let Some(rel) = memchr::memchr3(b'\\', b'{', b'}', &b[i..]) else {
+            break;
+        };
+        let hit = i + rel;
+        match b[hit] {
+            b'\\' => {
+                if hit + 1 < b.len() {
+                    let ch_len = s[hit + 1..].chars().next().map_or(1, char::len_utf8);
+                    i = hit + 1 + ch_len;
+                } else {
+                    break;
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i = hit + 1;
+            }
+            _ => {
+                depth -= 1;
+                if depth == 0 {
+                    *pos = hit + 1;
+                    return Ok(&s[start..hit]);
+                }
+                i = hit + 1;
             }
         }
-        i += 1;
     }
     *pos = b.len();
     Err("unbalanced braces".to_owned())
@@ -66,23 +81,41 @@ fn read_braced<'a>(s: &'a str, pos: &mut usize) -> Result<&'a str, String> {
 
 fn read_quoted<'a>(s: &'a str, pos: &mut usize) -> Result<&'a str, String> {
     let b = s.as_bytes();
-    let mut depth = 0i32;
+    let mut depth = 0usize;
     let start = *pos + 1;
     let mut i = *pos + 1;
     while i < b.len() {
-        if b[i] == b'\\' {
-            i += 2;
-            continue;
+        let rel = if depth == 0 {
+            memchr::memchr3(b'\\', b'{', b'"', &b[i..])
+        } else {
+            memchr::memchr3(b'\\', b'{', b'}', &b[i..])
+        };
+        let Some(rel) = rel else {
+            break;
+        };
+        let hit = i + rel;
+        match b[hit] {
+            b'\\' => {
+                if hit + 1 < b.len() {
+                    let ch_len = s[hit + 1..].chars().next().map_or(1, char::len_utf8);
+                    i = hit + 1 + ch_len;
+                } else {
+                    break;
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i = hit + 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i = hit + 1;
+            }
+            _ => {
+                *pos = hit + 1;
+                return Ok(&s[start..hit]);
+            }
         }
-        if b[i] == b'{' {
-            depth += 1;
-        } else if b[i] == b'}' {
-            depth -= 1;
-        } else if b[i] == b'"' && depth == 0 {
-            *pos = i + 1;
-            return Ok(&s[start..i]);
-        }
-        i += 1;
     }
     *pos = b.len();
     Err("unterminated string".to_owned())
@@ -115,7 +148,9 @@ fn read_value(s: &str, pos: &mut usize, end: u8, macros: &HashMap<String, String
                     }
                     p += 1;
                 } else {
-                    let ch = s[p..].chars().next().unwrap();
+                    let Some(ch) = s[p..].chars().next() else {
+                        break;
+                    };
                     if is_ws(ch) {
                         break;
                     }
@@ -123,8 +158,10 @@ fn read_value(s: &str, pos: &mut usize, end: u8, macros: &HashMap<String, String
                 }
             }
             if p == start {
-                let ch = s[*pos..].chars().next().unwrap();
-                return Err(format!("unexpected \"{}\"", ch));
+                if let Some(ch) = s[*pos..].chars().next() {
+                    return Err(format!("unexpected \"{}\"", ch));
+                }
+                return Err("unexpected end of input".to_owned());
             }
             let tok = &s[start..p];
             *pos = p;
@@ -143,7 +180,10 @@ fn read_value(s: &str, pos: &mut usize, end: u8, macros: &HashMap<String, String
             return Ok(out);
         }
         let got = if *pos < b.len() {
-            s[*pos..].chars().next().unwrap().to_string()
+            s[*pos..]
+                .chars()
+                .next()
+                .map_or_else(|| "end".to_owned(), |c| c.to_string())
         } else {
             "end".to_owned()
         };
@@ -156,23 +196,23 @@ fn find_next_entry_start(s: &str, from: usize) -> Option<usize> {
     let b = s.as_bytes();
     let mut i = from;
     while i < b.len() {
-        if b[i] == b'\n' {
-            let mut p = skip_ws(s, i + 1);
-            if p < b.len() && b[p] == b'@' {
+        let rel = memchr::memchr(b'\n', &b[i..])?;
+        let nl = i + rel;
+        let mut p = skip_ws(s, nl + 1);
+        if p < b.len() && b[p] == b'@' {
+            p += 1;
+            let a_start = p;
+            while p < b.len() && b[p].is_ascii_alphabetic() {
                 p += 1;
-                let a_start = p;
-                while p < b.len() && b[p].is_ascii_alphabetic() {
-                    p += 1;
-                }
-                if p > a_start {
-                    p = skip_ws(s, p);
-                    if p < b.len() && (b[p] == b'{' || b[p] == b'(') {
-                        return Some(i);
-                    }
+            }
+            if p > a_start {
+                p = skip_ws(s, p);
+                if p < b.len() && (b[p] == b'{' || b[p] == b'(') {
+                    return Some(nl);
                 }
             }
         }
-        i += 1;
+        i = nl + 1;
     }
     None
 }
@@ -202,7 +242,7 @@ fn parse_bib_records_with_comments(text: &str) -> (Vec<BibRecord>, Vec<String>, 
     let mut unbalanced_errors = 0usize;
 
     while i < n {
-        let Some(rel_at) = b[i..].iter().position(|&c| c == b'@') else {
+        let Some(rel_at) = memchr::memchr(b'@', &b[i..]) else {
             break;
         };
         let at = i + rel_at;
@@ -274,7 +314,9 @@ fn parse_bib_records_with_comments(text: &str) -> (Vec<BibRecord>, Vec<String>, 
                     }
                     i += 1;
                 } else {
-                    let ch = text[i..].chars().next().unwrap();
+                    let Some(ch) = text[i..].chars().next() else {
+                        break;
+                    };
                     if is_ws(ch) {
                         break;
                     }
@@ -315,7 +357,9 @@ fn parse_bib_records_with_comments(text: &str) -> (Vec<BibRecord>, Vec<String>, 
                         }
                         i += 1;
                     } else {
-                        let ch = text[i..].chars().next().unwrap();
+                        let Some(ch) = text[i..].chars().next() else {
+                            break;
+                        };
                         if is_ws(ch) {
                             break;
                         }
@@ -382,7 +426,9 @@ fn split_and(s: &str) -> Vec<String> {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         if ch == '{' {
             depth += 1;
         } else if ch == '}' {
@@ -1568,6 +1614,215 @@ mod utf8_safety_tests {
         let text = "@comment{ x\n".repeat(5000);
         let (_r, errs) = parse_bib_records(&text);
         assert!(errs.len() < 200);
+    }
+
+    fn read_braced_scalar_ref<'a>(s: &'a str, pos: &mut usize) -> Result<&'a str, String> {
+        let b = s.as_bytes();
+        let mut depth = 0i32;
+        let start = *pos + 1;
+        let mut i = *pos;
+        while i < b.len() {
+            if b[i] == b'\\' {
+                if i + 1 < b.len() {
+                    i += 1 + s[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    continue;
+                }
+                break;
+            }
+            if b[i] == b'{' {
+                depth += 1;
+            } else if b[i] == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    *pos = i + 1;
+                    return Ok(&s[start..i]);
+                }
+            }
+            i += if b[i] < 0x80 {
+                1
+            } else {
+                s[i..].chars().next().map_or(1, char::len_utf8)
+            };
+        }
+        *pos = b.len();
+        Err("unbalanced braces".to_owned())
+    }
+
+    fn read_quoted_scalar_ref<'a>(s: &'a str, pos: &mut usize) -> Result<&'a str, String> {
+        let b = s.as_bytes();
+        let mut depth = 0usize;
+        let start = *pos + 1;
+        let mut i = *pos + 1;
+        while i < b.len() {
+            if b[i] == b'\\' {
+                if i + 1 < b.len() {
+                    i += 1 + s[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    continue;
+                }
+                break;
+            }
+            if b[i] == b'{' {
+                depth += 1;
+            } else if b[i] == b'}' && depth > 0 {
+                depth -= 1;
+            } else if b[i] == b'"' && depth == 0 {
+                *pos = i + 1;
+                return Ok(&s[start..i]);
+            }
+            i += if b[i] < 0x80 {
+                1
+            } else {
+                s[i..].chars().next().map_or(1, char::len_utf8)
+            };
+        }
+        *pos = b.len();
+        Err("unterminated string".to_owned())
+    }
+
+    fn find_next_entry_start_scalar_ref(s: &str, from: usize) -> Option<usize> {
+        let b = s.as_bytes();
+        let mut i = from;
+        while i < b.len() {
+            if b[i] == b'\n' {
+                let mut p = skip_ws(s, i + 1);
+                if p < b.len() && b[p] == b'@' {
+                    p += 1;
+                    let a_start = p;
+                    while p < b.len() && b[p].is_ascii_alphabetic() {
+                        p += 1;
+                    }
+                    if p > a_start {
+                        p = skip_ws(s, p);
+                        if p < b.len() && (b[p] == b'{' || b[p] == b'(') {
+                            return Some(i);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[test]
+    fn proof_simd_memchr_bibtex_braced_and_quoted_equivalence_and_utf8_safety() {
+        let long_abstract = format!(
+            "{{{}}}",
+            "Clinical trial outcomes with café, naïve, 中文, and 🧪 markers. ".repeat(70)
+        );
+        let braced_cases: Vec<String> = vec![
+            "{}".to_owned(),
+            "{plain ascii text}".to_owned(),
+            "{l1{l2{l3{l4{l5{l6{l7{l8}}}}}}}}".to_owned(),
+            "{l1{l2{l3{l4{l5{l6{l7{l8}}}}}}}".to_owned(), // unbalanced depth 8
+            r#"{escaped \{ brace \} and \\ backslash and \" quote}"#.to_owned(),
+            r"{escaped utf8 \é \ü \中 \🧪 done}".to_owned(),
+            r"{nested {\é {\ü {\中 {\🧪}}}} tail}".to_owned(),
+            r"{trailing backslash\".to_owned(),
+            "{".to_owned(),
+            r"{\".to_owned(),
+            long_abstract.clone(),
+        ];
+
+        for case in &braced_cases {
+            let mut p_simd = 0usize;
+            let mut p_ref = 0usize;
+            let r_simd = read_braced(case, &mut p_simd);
+            let r_ref = read_braced_scalar_ref(case, &mut p_ref);
+            assert_eq!(r_simd, r_ref, "read_braced mismatch for {case:?}");
+            assert_eq!(p_simd, p_ref, "read_braced pos mismatch for {case:?}");
+            assert!(
+                case.is_char_boundary(p_simd),
+                "read_braced landed off UTF-8 boundary for {case:?}"
+            );
+        }
+
+        let long_quoted = format!(
+            "\"{}\"",
+            "Long quoted abstract with {nested \"quotes\"} and \u{00e9}/\u{4e2d}/\u{1f9ea} ".repeat(70)
+        );
+        let quoted_cases: Vec<String> = vec![
+            "\"\"".to_owned(),
+            "\"plain quoted string\"".to_owned(),
+            "\"depth8 {1{2{3{4{5{6{7{8 \"inside\"}}}}}}}} after\"".to_owned(),
+            "\"unterminated depth8 {1{2{3{4{5{6{7{8}}}}}}}\"".to_owned(),
+            r#""escaped \" quote \{ brace \} and \\ backslash""#.to_owned(),
+            r#""escaped utf8 \é \ü \中 \🧪 and {nested \é \ü \中 \🧪 "ok"} end""#.to_owned(),
+            r#""stray } at depth zero""#.to_owned(),
+            "\"trailing backslash\\".to_owned(),
+            "\"".to_owned(),
+            "\"\\".to_owned(),
+            long_quoted.clone(),
+        ];
+
+        for case in &quoted_cases {
+            let mut p_simd = 0usize;
+            let mut p_ref = 0usize;
+            let r_simd = read_quoted(case, &mut p_simd);
+            let r_ref = read_quoted_scalar_ref(case, &mut p_ref);
+            assert_eq!(r_simd, r_ref, "read_quoted mismatch for {case:?}");
+            assert_eq!(p_simd, p_ref, "read_quoted pos mismatch for {case:?}");
+            assert!(
+                case.is_char_boundary(p_simd),
+                "read_quoted landed off UTF-8 boundary for {case:?}"
+            );
+        }
+
+        // Verify find_next_entry_start parity at every valid UTF-8 offset
+        let recovery_doc = concat!(
+            "@article{broken, title = {unclosed brace\n",
+            "  not an entry @123{nope}\n",
+            "  @article{ok1, title = {Recovered One}, year = 2024}\n",
+            "   @book (ok2, title = \"Recovered Two\", year = {2025})\n",
+            "trailing text without newline"
+        );
+        for (idx, _) in recovery_doc.char_indices() {
+            assert_eq!(
+                find_next_entry_start(recovery_doc, idx),
+                find_next_entry_start_scalar_ref(recovery_doc, idx),
+                "find_next_entry_start mismatch at offset {idx}"
+            );
+        }
+
+        // End-to-end BibTeX corpus with @comment, @preamble, @string, # concat, malformed entry, and 4 KB abstract
+        let big_abs_body = "Evidence synthesis across oncology cohorts (café, naïve, 中文, 🧪) with {protected {ACRONYM}} and \\\"quoted\\\" terms. ".repeat(40);
+        assert!(big_abs_body.len() > 4096);
+        let full_doc = format!(
+            concat!(
+                "% leading note with stray @ sign\n",
+                "@comment{{jabref-meta: groupsversion:3;}}\n",
+                "@preamble{{\\newcommand{{\\noop}}[1]{{}}}}\n",
+                "@string{{nejm = \"New England Journal of Medicine\"}}\n",
+                "@article{{broken_entry, title = {{unclosed brace\n",
+                "@article{{good1,\n",
+                "  author = \"Lovelace, Ada and Turing, Alan\",\n",
+                "  title = {{Nested {{Depth {{Three}}}} with \\é \\ü \\中 \\🧪}},\n",
+                "  journal = nejm # \" (Boston)\",\n",
+                "  abstract = {{{big_abs}}},\n",
+                "  year = 2025,\n",
+                "  month = feb,\n",
+                "}}\n",
+                "@book(good2, title = \"Quoted {{with \"inner\" and \\🧪}} title\", year = {{2026}})\n",
+            ),
+            big_abs = big_abs_body
+        );
+
+        let (records, errors, comments) = parse_bib_records_with_comments(&full_doc);
+        assert_eq!(comments, vec!["jabref-meta: groupsversion:3;"]);
+        assert_eq!(errors.len(), 1, "expected exactly 1 recovery error: {errors:?}");
+        assert!(errors[0].contains("unbalanced braces"));
+        assert_eq!(records.len(), 2, "both valid entries must parse after recovery");
+        assert_eq!(records[0].rec_type, "article");
+        assert_eq!(records[0].key, "good1");
+        assert_eq!(records[0].fields["journal"], "New England Journal of Medicine (Boston)");
+        assert_eq!(records[0].fields["month"], "February");
+        assert_eq!(records[0].fields["abstract"], big_abs_body);
+        assert_eq!(records[1].rec_type, "book");
+        assert_eq!(records[1].key, "good2");
+        assert_eq!(
+            records[1].fields["title"],
+            r#"Quoted {with "inner" and \🧪} title"#
+        );
     }
 }
 

@@ -1,11 +1,13 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::{Cell, RefCell};
 #[cfg(not(target_arch = "wasm32"))]
+use std::ffi::{CStr, c_char, c_int};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use rusqlite::{
-    Connection, OpenFlags, ToSql, params_from_iter,
+    Connection, OpenFlags, ToSql, ffi, params_from_iter,
     types::{ToSqlOutput, ValueRef},
 };
 
@@ -32,6 +34,7 @@ impl RusqliteBackend {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )
         .map_err(|e| CoreError::Sql(e.to_string()))?;
+        register_search_functions(&conn)?;
         Ok(Self {
             conn: RefCell::new(conn),
             path: path.to_owned(),
@@ -43,6 +46,7 @@ impl RusqliteBackend {
     pub fn open_readonly(path: &str) -> CoreResult<Self> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| CoreError::Sql(e.to_string()))?;
+        register_search_functions(&conn)?;
         let db = Self {
             conn: RefCell::new(conn),
             path: path.to_owned(),
@@ -55,6 +59,7 @@ impl RusqliteBackend {
 
     pub fn open_in_memory() -> CoreResult<Self> {
         let conn = Connection::open_in_memory().map_err(|e| CoreError::Sql(e.to_string()))?;
+        register_search_functions(&conn)?;
         Ok(Self {
             conn: RefCell::new(conn),
             path: ":memory:".to_owned(),
@@ -384,6 +389,277 @@ impl RusqliteBackend {
     pub fn path(&self) -> &str {
         &self.path
     }
+}
+
+/// Carry-free SWAR check (`TC3b`): returns `true` iff all 4 bytes are ASCII digits `'0'..='9'`.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn is_4_ascii_digits_swar(b: &[u8; 4]) -> bool {
+    let w = u32::from_le_bytes(*b);
+    let lo = w.wrapping_sub(0x3030_3030);
+    let hi = w.wrapping_add(0x4646_4646);
+    ((lo | hi) & 0x8080_8080) == 0
+}
+
+/// Zero-allocation SIMD ASCII case-insensitive substring search (`TC3a`).
+///
+/// Matches ASCII `A..=Z`/`a..=z` case-insensitively and all other bytes (including UTF-8 lead and
+/// continuation bytes `>= 0x80` and SQLite `LIKE` wildcards `%`, `_`, `\`) literally.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn ascii_icontains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let b0_lo = needle[0].to_ascii_lowercase();
+    let b0_hi = needle[0].to_ascii_uppercase();
+    if needle.len() == 1 {
+        return if b0_lo == b0_hi {
+            memchr::memchr(b0_lo, haystack).is_some()
+        } else {
+            memchr::memchr2(b0_lo, b0_hi, haystack).is_some()
+        };
+    }
+    let last_off = needle.len() - 1;
+    let last_byte = needle[last_off];
+    let mid_needle = &needle[1..last_off];
+    let search = &haystack[..=haystack.len() - needle.len()];
+    if b0_lo == b0_hi {
+        for pos in memchr::memchr_iter(b0_lo, search) {
+            if haystack[pos + last_off].eq_ignore_ascii_case(&last_byte)
+                && haystack[pos + 1..pos + last_off].eq_ignore_ascii_case(mid_needle)
+            {
+                return true;
+            }
+        }
+    } else {
+        for pos in memchr::memchr2_iter(b0_lo, b0_hi, search) {
+            if haystack[pos + last_off].eq_ignore_ascii_case(&last_byte)
+                && haystack[pos + 1..pos + last_off].eq_ignore_ascii_case(mid_needle)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extracts the normalized ISO date prefix (`YYYY-MM-DD`, `YYYY-MM`, or optionally exact `YYYY`)
+/// matching `zn_search::searches::eval::norm_date`'s SQLite `GLOB` chain bit-for-bit.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn iso_date_prefix(b: &[u8], allow_exact_year: bool) -> Option<&[u8]> {
+    if b.len() >= 4 {
+        let year = [b[0], b[1], b[2], b[3]];
+        if is_4_ascii_digits_swar(&year) {
+            if b.len() >= 7 && b[4] == b'-' && b[5].is_ascii_digit() && b[6].is_ascii_digit() {
+                if b.len() >= 10
+                    && b[7] == b'-'
+                    && b[8].is_ascii_digit()
+                    && b[9].is_ascii_digit()
+                {
+                    return Some(&b[..10]);
+                }
+                return Some(&b[..7]);
+            }
+            if allow_exact_year && b.len() == 4 {
+                return Some(b);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe fn value_as_utf8_bytes<'a>(val: *mut ffi::sqlite3_value) -> Option<&'a [u8]> {
+    if val.is_null() {
+        return None;
+    }
+    // SAFETY: `val` is a non-null `sqlite3_value` owned by SQLite for the duration of this callback.
+    let ty = unsafe { ffi::sqlite3_value_type(val) };
+    if ty == ffi::SQLITE_NULL {
+        return None;
+    }
+    // SAFETY: `sqlite3_value_text` converts non-NULL values to UTF-8 using SQLite's own `CAST(... AS TEXT)`
+    // semantics; calling `sqlite3_value_bytes` immediately afterward reads its UTF-8 byte length without
+    // changing the encoding or invalidating `ptr`.
+    let (ptr, len) = unsafe { (ffi::sqlite3_value_text(val), ffi::sqlite3_value_bytes(val)) };
+    if ptr.is_null() || len <= 0 {
+        return Some(&[]);
+    }
+    // SAFETY: `ptr` is non-null and valid for `len` bytes until the scalar callback returns.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    Some(slice)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe fn set_result_text_bytes(ctx: *mut ffi::sqlite3_context, bytes: &[u8]) {
+    if bytes.is_empty() {
+        // SAFETY: `c""` is a valid static NUL-terminated buffer and length 0 with `SQLITE_STATIC` is valid.
+        unsafe {
+            ffi::sqlite3_result_text(ctx, c"".as_ptr(), 0, ffi::SQLITE_STATIC());
+        }
+        return;
+    }
+    let Ok(len) = c_int::try_from(bytes.len()) else {
+        // SAFETY: `ctx` is a valid SQLite function context.
+        unsafe {
+            ffi::sqlite3_result_error_toobig(ctx);
+        }
+        return;
+    };
+    // SAFETY: `bytes.as_ptr()` is valid for `len` bytes and `SQLITE_TRANSIENT` instructs SQLite to copy it.
+    unsafe {
+        ffi::sqlite3_result_text(
+            ctx,
+            bytes.as_ptr().cast::<c_char>(),
+            len,
+            ffi::SQLITE_TRANSIENT(),
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe extern "C" fn sql_zn_icontains(
+    ctx: *mut ffi::sqlite3_context,
+    argc: c_int,
+    argv: *mut *mut ffi::sqlite3_value,
+) {
+    if argc != 2 || argv.is_null() {
+        // SAFETY: `ctx` is a valid SQLite function context.
+        unsafe { ffi::sqlite3_result_null(ctx) };
+        return;
+    }
+    // SAFETY: SQLite guarantees `argv` points to `argc` (2) valid `sqlite3_value` pointers.
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    // SAFETY: `args[0]` is a valid `sqlite3_value` for the duration of this callback.
+    let haystack = unsafe { value_as_utf8_bytes(args[0]) };
+    let Some(haystack) = haystack else {
+        // SAFETY: `ctx` is a valid SQLite function context.
+        unsafe { ffi::sqlite3_result_null(ctx) };
+        return;
+    };
+    // SAFETY: `args[1]` is a valid `sqlite3_value` for the duration of this callback.
+    let needle = unsafe { value_as_utf8_bytes(args[1]) };
+    let Some(needle) = needle else {
+        // SAFETY: `ctx` is a valid SQLite function context.
+        unsafe { ffi::sqlite3_result_null(ctx) };
+        return;
+    };
+    let hit = i64::from(ascii_icontains(haystack, needle));
+    // SAFETY: `ctx` is a valid SQLite function context.
+    unsafe { ffi::sqlite3_result_int64(ctx, hit) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe extern "C" fn sql_zn_iso_date(
+    ctx: *mut ffi::sqlite3_context,
+    argc: c_int,
+    argv: *mut *mut ffi::sqlite3_value,
+) {
+    if argc != 1 || argv.is_null() {
+        // SAFETY: `ctx` is a valid SQLite function context.
+        unsafe { ffi::sqlite3_result_null(ctx) };
+        return;
+    }
+    // SAFETY: SQLite guarantees `argv` points to `argc` (1) valid `sqlite3_value` pointer.
+    let args = unsafe { std::slice::from_raw_parts(argv, 1) };
+    // SAFETY: `args[0]` is a valid `sqlite3_value` for the duration of this callback.
+    let raw = unsafe { value_as_utf8_bytes(args[0]) };
+    let Some(raw) = raw else {
+        // SAFETY: `ctx` is a valid SQLite function context.
+        unsafe { ffi::sqlite3_result_null(ctx) };
+        return;
+    };
+    match iso_date_prefix(raw, true) {
+        Some(prefix) => {
+            // SAFETY: `ctx` is valid and `prefix` is a valid ASCII UTF-8 byte slice.
+            unsafe { set_result_text_bytes(ctx, prefix) };
+        }
+        None => {
+            // SAFETY: `ctx` is a valid SQLite function context.
+            unsafe { ffi::sqlite3_result_null(ctx) };
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe extern "C" fn sql_zn_iso_date_fb(
+    ctx: *mut ffi::sqlite3_context,
+    argc: c_int,
+    argv: *mut *mut ffi::sqlite3_value,
+) {
+    if argc != 2 || argv.is_null() {
+        // SAFETY: `ctx` is a valid SQLite function context.
+        unsafe { ffi::sqlite3_result_null(ctx) };
+        return;
+    }
+    // SAFETY: SQLite guarantees `argv` points to `argc` (2) valid `sqlite3_value` pointers.
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    // SAFETY: `args[0]` is a valid `sqlite3_value` for the duration of this callback.
+    let raw = unsafe { value_as_utf8_bytes(args[0]) };
+    if let Some(raw) = raw
+        && let Some(prefix) = iso_date_prefix(raw, false)
+    {
+        // SAFETY: `ctx` is valid and `prefix` is a valid ASCII UTF-8 byte slice.
+        unsafe { set_result_text_bytes(ctx, prefix) };
+        return;
+    }
+    // SAFETY: `args[1]` is a valid `sqlite3_value` for the duration of this callback.
+    let fb = unsafe { value_as_utf8_bytes(args[1]) };
+    match fb {
+        Some(fb) => {
+            // SAFETY: `ctx` is valid and `fb` is a valid UTF-8 byte slice from SQLite's text conversion.
+            unsafe { set_result_text_bytes(ctx, fb) };
+        }
+        None => {
+            // SAFETY: `ctx` is a valid SQLite function context.
+            unsafe { ffi::sqlite3_result_null(ctx) };
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn register_scalar_fn(
+    conn: &Connection,
+    name: &CStr,
+    n_arg: c_int,
+    func: unsafe extern "C" fn(*mut ffi::sqlite3_context, c_int, *mut *mut ffi::sqlite3_value),
+) -> CoreResult<()> {
+    let flags = ffi::SQLITE_UTF8 | ffi::SQLITE_DETERMINISTIC | ffi::SQLITE_INNOCUOUS;
+    // SAFETY: `conn.handle()` returns the live `sqlite3*` for the open connection; `name` is a
+    // NUL-terminated C string; `func` is a stateless `extern "C"` callback that cannot unwind.
+    let rc = unsafe {
+        ffi::sqlite3_create_function_v2(
+            conn.handle(),
+            name.as_ptr(),
+            n_arg,
+            flags,
+            std::ptr::null_mut(),
+            Some(func),
+            None,
+            None,
+            None,
+        )
+    };
+    if rc != ffi::SQLITE_OK {
+        return Err(CoreError::Sql(format!(
+            "failed to register SQLite scalar function {}: error code {rc}",
+            name.to_string_lossy()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn register_search_functions(conn: &Connection) -> CoreResult<()> {
+    register_scalar_fn(conn, c"zn_icontains", 2, sql_zn_icontains)?;
+    register_scalar_fn(conn, c"zn_iso_date", 1, sql_zn_iso_date)?;
+    register_scalar_fn(conn, c"zn_iso_date_fb", 2, sql_zn_iso_date_fb)?;
+    Ok(())
 }
 
 /// Column names of `schema.table` (empty when the table does not exist), so schema drift between
@@ -799,6 +1075,287 @@ mod tests {
         .unwrap();
         drop(db1);
         drop(db0);
+        remove_db_files(&path);
+    }
+
+    #[test]
+    fn proof_swar_4_digits_and_zn_iso_date_sql_glob_equivalence() {
+        // Exhaustive boundary & carry-interaction proof over all 4 byte positions (9^4 = 6,561 cases).
+        const BOUNDARY_BYTES: [u8; 9] = [0x00, 0x2F, 0x30, 0x35, 0x39, 0x3A, 0x7F, 0x80, 0xFF];
+        for &b0 in &BOUNDARY_BYTES {
+            for &b1 in &BOUNDARY_BYTES {
+                for &b2 in &BOUNDARY_BYTES {
+                    for &b3 in &BOUNDARY_BYTES {
+                        let bytes = [b0, b1, b2, b3];
+                        let expected = bytes.iter().all(u8::is_ascii_digit);
+                        assert_eq!(
+                            is_4_ascii_digits_swar(&bytes),
+                            expected,
+                            "SWAR mismatch for {bytes:02x?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Exhaustive single-lane sweep across all 256 byte values in each of the 4 positions.
+        for pos in 0..4 {
+            for byte in 0u8..=255 {
+                let mut bytes = *b"2024";
+                bytes[pos] = byte;
+                assert_eq!(
+                    is_4_ascii_digits_swar(&bytes),
+                    byte.is_ascii_digit(),
+                    "SWAR mismatch at pos={pos}, byte=0x{byte:02x}"
+                );
+            }
+        }
+
+        let db = RusqliteBackend::open_in_memory().unwrap();
+        let adversarial_raws: &[Option<&str>] = &[
+            None,
+            Some(""),
+            Some(" "),
+            Some("2"),
+            Some("20"),
+            Some("202"),
+            Some("2024"),
+            Some("0000"),
+            Some("9999"),
+            Some("1999"),
+            Some("20240"),
+            Some("2024 "),
+            Some(" 2024"),
+            Some(" 2024-05-17"),
+            Some("-2024"),
+            Some("+2024"),
+            Some("-2024-05-17"),
+            Some("2024-05"),
+            Some("2024-05-"),
+            Some("2024-05-1"),
+            Some("2024-05-1a"),
+            Some("2024-05-ab"),
+            Some("2024-05 extra"),
+            Some("2024-05/01"),
+            Some("2024-05T00:00"),
+            Some("0000-00"),
+            Some("9999-99"),
+            Some("2024-05-17"),
+            Some("2024-05-17T12:00:00Z"),
+            Some("2024-05-17 extra"),
+            Some("1999-12-31 extra"),
+            Some("0000-00-00"),
+            Some("9999-99-99"),
+            Some("2024-05-17\nnext"),
+            Some("2024-05-17 東京"),
+            Some("2024-5-1"),
+            Some("2024-5-01"),
+            Some("2024-5"),
+            Some("2024/05/17"),
+            Some("2024.05.17"),
+            Some("/024-05-17"),
+            Some(":024-05-17"),
+            Some("202/-05-17"),
+            Some("202:-05-17"),
+            Some("2024-/5-17"),
+            Some("2024-:5-17"),
+            Some("2024-05-/7"),
+            Some("2024-05-:7"),
+            Some("abcd-ef-gh"),
+            Some("March 2022"),
+            Some("1 May 2020"),
+            Some("someday"),
+            Some("Café"),
+            Some("東京"),
+            Some("العربية"),
+            Some("🧪2024-05-17"),
+            Some("2024-05-🧪"),
+            Some("[0-9][0-9][0-9][0-9]"),
+        ];
+        let fallback_years: &[SqlValue] = &[
+            SqlValue::Null,
+            SqlValue::Integer(2020),
+            SqlValue::Integer(-44),
+            SqlValue::Integer(0),
+            SqlValue::Text("2021".to_owned()),
+        ];
+
+        const SQL_NOFB: &str = "SELECT \
+            zn_iso_date(?1) AS fast, \
+            CASE \
+              WHEN ?1 GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' THEN substr(?1, 1, 10) \
+              WHEN ?1 GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]*' THEN substr(?1, 1, 7) \
+              ELSE CASE WHEN ?1 GLOB '[0-9][0-9][0-9][0-9]' THEN ?1 END \
+            END AS legacy";
+        const SQL_FB: &str = "SELECT \
+            zn_iso_date_fb(?1, ?2) AS fast, \
+            CASE \
+              WHEN ?1 GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' THEN substr(?1, 1, 10) \
+              WHEN ?1 GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]*' THEN substr(?1, 1, 7) \
+              ELSE CAST(?2 AS TEXT) \
+            END AS legacy";
+
+        for raw in adversarial_raws {
+            let raw_val = match raw {
+                Some(s) => SqlValue::Text((*s).to_owned()),
+                None => SqlValue::Null,
+            };
+            let rows = db.query_rows(SQL_NOFB, &[raw_val.clone()]).unwrap();
+            assert_eq!(
+                rows[0].get("fast"),
+                rows[0].get("legacy"),
+                "zn_iso_date mismatch for raw={raw:?}"
+            );
+            for yr in fallback_years {
+                let rows = db.query_rows(SQL_FB, &[raw_val.clone(), yr.clone()]).unwrap();
+                assert_eq!(
+                    rows[0].get("fast"),
+                    rows[0].get("legacy"),
+                    "zn_iso_date_fb mismatch for raw={raw:?}, yr={yr:?}"
+                );
+            }
+        }
+
+        // Numeric `raw` values: SQLite converts numbers to text before GLOB/substr.
+        for num_val in [
+            SqlValue::Integer(2024),
+            SqlValue::Integer(999),
+            SqlValue::Integer(-2024),
+            SqlValue::Real(2024.5),
+        ] {
+            let rows = db
+                .query_rows(
+                    "SELECT zn_iso_date(?1) AS fast, \
+                     CAST(CASE \
+                       WHEN ?1 GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' THEN substr(?1, 1, 10) \
+                       WHEN ?1 GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]*' THEN substr(?1, 1, 7) \
+                       ELSE CASE WHEN ?1 GLOB '[0-9][0-9][0-9][0-9]' THEN ?1 END \
+                     END AS TEXT) AS legacy",
+                    &[num_val.clone()],
+                )
+                .unwrap();
+            assert_eq!(
+                rows[0].get("fast"),
+                rows[0].get("legacy"),
+                "zn_iso_date numeric mismatch for raw={num_val:?}"
+            );
+            let rows_fb = db
+                .query_rows(SQL_FB, &[num_val.clone(), SqlValue::Integer(1984)])
+                .unwrap();
+            assert_eq!(
+                rows_fb[0].get("fast"),
+                rows_fb[0].get("legacy"),
+                "zn_iso_date_fb numeric mismatch for raw={num_val:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof_zn_icontains_simd_ascii_casefold_and_utf8_isolation() {
+        let check_backend = |db: &RusqliteBackend, label: &str| {
+            let eval = |hay: SqlValue, needle: SqlValue| -> Option<i64> {
+                let rows = db
+                    .query_rows("SELECT zn_icontains(?1, ?2) AS hit", &[hay, needle])
+                    .unwrap();
+                rows[0].get_i64("hit")
+            };
+
+            // NULL propagation
+            assert_eq!(eval(SqlValue::Null, SqlValue::Text("a".to_owned())), None, "{label}");
+            assert_eq!(eval(SqlValue::Text("a".to_owned()), SqlValue::Null), None, "{label}");
+            assert_eq!(eval(SqlValue::Null, SqlValue::Null), None, "{label}");
+
+            // Empty, 1-char, 2-char, 32-char, and 64-char needles
+            let n32 = "abcdefghijklmnopqrstuvwxyz012345";
+            let n64 = "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345";
+            let hay_long = format!(
+                "{{\"title\":\"prefix {} suffix\"}}",
+                n64.to_ascii_uppercase()
+            );
+            let hay_short = "short";
+            let cases: [(&str, &str, i64); 33] = [
+                ("", "", 1),
+                ("abc", "", 1),
+                ("", "a", 0),
+                ("XYZAbc", "a", 1),
+                ("abcdef", "z", 0),
+                ("x5y", "5", 1),
+                ("{\"tags\":[{\"tag\":\"ML\"}]}", "ml", 1),
+                ("Journal of Medical AI", "ai", 1),
+                ("Journal of Medicine", "ai", 0),
+                (&hay_long, n32, 1),
+                (&hay_long, n64, 1),
+                (&hay_long, "abcdefghijklmnopqrstuvwxyz012346", 0),
+                (&hay_long, "xbcdefghijklmnopqrstuvwxyz012345", 0),
+                (hay_short, n32, 0),
+                (hay_short, n64, 0),
+                // SQLite LIKE wildcard characters `%`, `_`, `\` are literal bytes in zn_icontains
+                ("abc", "%", 0),
+                ("100% pass", "%", 1),
+                ("100% pass", "100%", 1),
+                ("axb", "_", 0),
+                ("a_b", "_", 1),
+                ("a_b", "a_b", 1),
+                ("a\\b", "\\", 1),
+                ("ab", "\\", 0),
+                // Embedded NUL bytes
+                ("alpha\0BETA", "beta", 1),
+                ("alpha\0BETA", "alpha\0beta", 1),
+                ("alpha\0BETA", "\0", 1),
+                ("alpha\0BETA", "gamma", 0),
+                // Multi-byte UTF-8 surrounding ASCII tokens
+                ("東京MLالعربية", "ml", 1),
+                ("Café🧪AI", "ai", 1),
+                ("Café🧪", "café", 1),
+                ("CAFÉ🧪", "café", 0),
+                ("東京العربية🧪", "東京", 1),
+                ("東京العربية🧪", "🧪", 1),
+            ];
+            for (hay, needle, expected) in cases {
+                assert_eq!(
+                    eval(SqlValue::Text(hay.to_owned()), SqlValue::Text(needle.to_owned())),
+                    Some(expected),
+                    "{label}: hay={hay:?}, needle={needle:?}"
+                );
+            }
+
+            // TC3a UTF-8 byte isolation: no ASCII byte 0x01..=0x7F matches inside pure multi-byte UTF-8.
+            let pure_multibyte = "é東京العربية🧪";
+            for b in 1u8..=0x7F {
+                let s = String::from(b as char);
+                assert_eq!(
+                    eval(
+                        SqlValue::Text(pure_multibyte.to_owned()),
+                        SqlValue::Text(s.clone()),
+                    ),
+                    Some(0),
+                    "{label}: ASCII byte 0x{b:02x} falsely matched multi-byte UTF-8"
+                );
+            }
+        };
+
+        let mem = RusqliteBackend::open_in_memory().unwrap();
+        check_backend(&mem, "open_in_memory");
+
+        let path = temp_db_path("zn-funcs-ro");
+        let path_str = path.to_str().unwrap();
+        {
+            let rw = RusqliteBackend::open_file(path_str).unwrap();
+            rw.execute_batch("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('ok');")
+                .unwrap();
+        }
+        {
+            let ro = RusqliteBackend::open_readonly(path_str).unwrap();
+            check_backend(&ro, "open_readonly");
+            // Also verify zn_iso_date & zn_iso_date_fb are registered on open_readonly.
+            let d = ro
+                .query_rows(
+                    "SELECT zn_iso_date('2024-05-17T00:00:00Z') AS a, zn_iso_date_fb('March 2022', 2022) AS b",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(d[0].get_str("a"), Some("2024-05-17"));
+            assert_eq!(d[0].get_str("b"), Some("2022"));
+        }
         remove_db_files(&path);
     }
 }
