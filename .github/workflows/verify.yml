@@ -7,14 +7,18 @@ on:
   pull_request:
     paths:
       - "core/native/**"
+      - "gpui-rs/crates/zn-ui-list/**"
       - "gpui-rs/crates/zn-ui-reader/**"
+      - "gpui-rs/scripts/verify_thumbnail_proofs.py"
       - "docs/spikes/verus-zn-sync/**"
       - ".github/workflows/verify.yml"
   push:
     branches: [main]
     paths:
       - "core/native/**"
+      - "gpui-rs/crates/zn-ui-list/**"
       - "gpui-rs/crates/zn-ui-reader/**"
+      - "gpui-rs/scripts/verify_thumbnail_proofs.py"
       - "docs/spikes/verus-zn-sync/**"
       - ".github/workflows/verify.yml"
   schedule:
@@ -148,6 +152,27 @@ jobs:
       - name: Verify zn-sync conflict, retry, and push invariants with Verus
         run: |
           /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-sync/sync_state_machine.rs
+
+  z3-thumbnails:
+    name: Z3 SMT (thumbnail formal proofs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Z3 Python wheel
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: z3-pip-${{ runner.os }}-v1
+
+      - name: Run Z3 SMT formal thumbnail proofs (T1-T7)
+        run: |
+          python3 -m venv /tmp/z3-venv
+          /tmp/z3-venv/bin/pip install --quiet "z3-solver>=4.13"
+          /tmp/z3-venv/bin/python gpui-rs/scripts/verify_thumbnail_proofs.py
 
   mutants-pr:
     name: cargo-mutants (PR diff)

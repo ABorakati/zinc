@@ -2142,7 +2142,6 @@ dependencies = [
  "bitflags",
  "crc32fast",
  "fastrand",
- "flate2",
  "futures-channel",
  "futures-sink",
  "futures-util",

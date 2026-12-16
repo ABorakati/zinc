@@ -8310,18 +8310,15 @@ pub fn locate_stored_attachment_file(
     None
 }
 
-/// The local file of attachment `att_key` in `db`: the recorded path, else the file in this
-/// library's own `storage/<key>/` folder, else the item's `path` field. The item's fields are
-/// read only when the attachment row records no path.
-fn resolve_attachment_path_in(
+/// Fallible inner helper for [`resolve_attachment_path_in`] so thread-local read-only callers
+/// can distinguish a SQLite error (stale/rotated connection) from a legitimate `Ok(None)`.
+fn resolve_attachment_path_in_checked(
     db: &dyn SqlBackend,
     db_path: &str,
     attachments_base_dir: Option<&str>,
     att_key: &str,
-) -> Option<String> {
-    let row = get_attachment_with_base(db, att_key, attachments_base_dir)
-        .ok()
-        .flatten();
+) -> zn_base::error::CoreResult<Option<String>> {
+    let row = get_attachment_with_base(db, att_key, attachments_base_dir)?;
     let stored_candidate = row.as_ref().is_some_and(|r| r.link_mode != "linked_url");
     let row_path = row.and_then(|r| r.path);
     let storage_prefix_name = row_path
@@ -8331,9 +8328,9 @@ fn resolve_attachment_path_in(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     if row_path.is_some() && storage_prefix_name.is_none() {
-        return row_path;
+        return Ok(row_path);
     }
-    let detail = get_item_detail(db, att_key).ok().flatten();
+    let detail = get_item_detail(db, att_key)?;
     let stored = if stored_candidate {
         let filename_hint = detail
             .as_ref()
@@ -8346,26 +8343,108 @@ fn resolve_attachment_path_in(
     } else {
         None
     };
-    stored.or(row_path).or_else(|| {
+    Ok(stored.or(row_path).or_else(|| {
         detail?
             .data
             .get("path")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-    })
+    }))
+}
+
+/// The local file of attachment `att_key` in `db`: the recorded path, else the file in this
+/// library's own `storage/<key>/` folder, else the item's `path` field. The item's fields are
+/// read only when the attachment row records no path.
+fn resolve_attachment_path_in(
+    db: &dyn SqlBackend,
+    db_path: &str,
+    attachments_base_dir: Option<&str>,
+    att_key: &str,
+) -> Option<String> {
+    resolve_attachment_path_in_checked(db, db_path, attachments_base_dir, att_key)
+        .ok()
+        .flatten()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static READONLY_ATTACHMENT_DB: RefCell<Option<(String, RusqliteBackend)>> = const { RefCell::new(None) };
 }
 
 /// [`AppState::resolve_attachment_path`] on a read-only connection to the library file at
 /// `db_path`, for background threads that cannot read the app state.
+///
+/// Reuses a thread-local read-only SQLite connection keyed by `db_path` (reopening if `db_path`
+/// differs or a query fails) so fallback unhinted lookups avoid per-thumbnail open/close overhead.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn resolve_attachment_path_from_db_file(
     db_path: &str,
     attachments_base_dir: Option<&str>,
     att_key: &str,
 ) -> Option<String> {
-    let db = RusqliteBackend::open_readonly(db_path).ok()?;
-    resolve_attachment_path_in(&db, db_path, attachments_base_dir, att_key)
+    let db_path_trimmed = db_path.trim();
+    if db_path_trimmed.is_empty() || db_path_trimmed == ":memory:" {
+        return None;
+    }
+    READONLY_ATTACHMENT_DB.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else {
+            let db = RusqliteBackend::open_readonly(db_path_trimmed).ok()?;
+            return resolve_attachment_path_in(&db, db_path_trimmed, attachments_base_dir, att_key);
+        };
+        let needs_open = guard
+            .as_ref()
+            .is_none_or(|(cached_path, _)| cached_path != db_path_trimmed);
+        if needs_open {
+            *guard = None;
+            let db = RusqliteBackend::open_readonly(db_path_trimmed).ok()?;
+            *guard = Some((db_path_trimmed.to_owned(), db));
+        }
+        if let Some((_, db)) = guard.as_ref() {
+            if let Ok(found) = resolve_attachment_path_in_checked(
+                db,
+                db_path_trimmed,
+                attachments_base_dir,
+                att_key,
+            ) {
+                return found;
+            }
+        }
+        *guard = None;
+        let db = RusqliteBackend::open_readonly(db_path_trimmed).ok()?;
+        let found = resolve_attachment_path_in(&db, db_path_trimmed, attachments_base_dir, att_key);
+        *guard = Some((db_path_trimmed.to_owned(), db));
+        found
+    })
+}
+
+/// Zero-SQLite attachment path resolver that uses `PrimaryAttachment.path` when available
+/// (`storage:<filename>`, `attachments:<rel>`, or literal path), falling back to
+/// [`resolve_attachment_path_from_db_file`] only when no hint is available or a `storage:` file
+/// cannot be located directly.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_hinted_attachment_path(
+    db_path: &str,
+    attachments_base_dir: Option<&str>,
+    att_key: &str,
+    raw_path_hint: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = raw_path_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(storage_rel) = raw.strip_prefix("storage:") {
+            let name = storage_rel.trim();
+            if !name.is_empty() {
+                if let Some(found) = locate_stored_attachment_file(db_path, att_key, Some(name)) {
+                    return Some(found);
+                }
+            }
+        } else {
+            return zn_db::db::attachments::resolve_stored_path_with_base(
+                Some(raw),
+                attachments_base_dir,
+            );
+        }
+    }
+    resolve_attachment_path_from_db_file(db_path, attachments_base_dir, att_key)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -9425,7 +9504,254 @@ mod tests {
             None
         );
 
+        READONLY_ATTACHMENT_DB.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn resolve_hinted_attachment_path_equivalence_and_zero_sqlite_proof() {
+        use zn_base::traits::SqlValue;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "zinc-hinted-att-proof-{}-{nonce}",
+            std::process::id()
+        ));
+        let dir2 = std::env::temp_dir().join(format!(
+            "zinc-hinted-att-proof-alt-{}-{nonce}",
+            std::process::id()
+        ));
+        let absent_dir = std::env::temp_dir().join(format!(
+            "zinc-hinted-att-proof-absent-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("storage").join("STORPDF2")).unwrap();
+        std::fs::create_dir_all(dir.join("storage").join("NONEFLB2")).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::create_dir_all(absent_dir.join("storage").join("STORPDF2")).unwrap();
+
+        let storage_pdf = dir.join("storage").join("STORPDF2").join("paper.pdf");
+        std::fs::write(&storage_pdf, b"%PDF-1.4\n").unwrap();
+        let storage_pdf_str = storage_pdf.to_string_lossy().into_owned();
+
+        let fallback_pdf = dir.join("storage").join("NONEFLB2").join("fallback.pdf");
+        std::fs::write(&fallback_pdf, b"%PDF-1.4\n").unwrap();
+        let fallback_pdf_str = fallback_pdf.to_string_lossy().into_owned();
+
+        let absent_storage_pdf = absent_dir.join("storage").join("STORPDF2").join("paper.pdf");
+        std::fs::write(&absent_storage_pdf, b"%PDF-1.4\n").unwrap();
+        let absent_storage_str = absent_storage_pdf.to_string_lossy().into_owned();
+
+        let db_file = dir.join("library.sqlite");
+        let db_path = db_file.to_string_lossy().into_owned();
+        let db2_file = dir2.join("library.sqlite");
+        let db2_path = db2_file.to_string_lossy().into_owned();
+        let absent_db_path = absent_dir
+            .join("missing.sqlite")
+            .to_string_lossy()
+            .into_owned();
+
+        let insert_parent_and_att = |db: &dyn SqlBackend,
+                                     parent_key: &str,
+                                     att_key: &str,
+                                     link_mode: &str,
+                                     raw_path: Option<&str>| {
+            db.execute(
+                "INSERT INTO items (key, item_type, title, data, date_added, date_modified)
+                 VALUES (?, 'journalArticle', ?, json_object('itemType', 'journalArticle', 'title', ?),
+                         '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')",
+                &[
+                    SqlValue::Text(parent_key.to_owned()),
+                    SqlValue::Text(parent_key.to_owned()),
+                    SqlValue::Text(parent_key.to_owned()),
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO items (key, item_type, parent_key, title, data, date_added, date_modified)
+                 VALUES (?, 'attachment', ?, 'Paper', json_object('itemType', 'attachment'),
+                         '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')",
+                &[
+                    SqlValue::Text(att_key.to_owned()),
+                    SqlValue::Text(parent_key.to_owned()),
+                ],
+            )
+            .unwrap();
+            let path_val = raw_path
+                .map(|p| SqlValue::Text(p.to_owned()))
+                .unwrap_or(SqlValue::Null);
+            db.execute(
+                "INSERT INTO attachments (item_key, link_mode, content_type, path, url)
+                 VALUES (?, ?, 'application/pdf', ?, NULL)",
+                &[
+                    SqlValue::Text(att_key.to_owned()),
+                    SqlValue::Text(link_mode.to_owned()),
+                    path_val,
+                ],
+            )
+            .unwrap();
+        };
+
+        let listed_items = {
+            let db = RusqliteBackend::open_library(&db_path).unwrap();
+            insert_parent_and_att(&db, "PARLOC22", "LOCALPDF", "linked_file", Some("/papers/local.pdf"));
+            insert_parent_and_att(&db, "PARREL22", "RELPDF22", "linked_file", Some("attachments:sub/rel.pdf"));
+            insert_parent_and_att(&db, "PARESC22", "ESCPDF22", "linked_file", Some("attachments:../escape.pdf"));
+            insert_parent_and_att(&db, "PARSTR22", "STORPDF2", "imported_file", Some("storage:paper.pdf"));
+            insert_parent_and_att(&db, "PARFLB22", "NONEFLB2", "imported_file", None);
+            insert_parent_and_att(&db, "PARDBO22", "DBONLY22", "linked_file", Some("/papers/db_only.pdf"));
+            list_items(&db, &ListOptions::default()).unwrap().items
+        };
+        assert_eq!(listed_items.len(), 6);
+        {
+            let db2 = RusqliteBackend::open_library(&db2_path).unwrap();
+            insert_test_attachment(&db2, "OTHERPDF", "linked_file", "/papers/other.pdf", "");
+        }
+
+        // 1. Equivalence across every PrimaryAttachment produced by `summarize` (both with and without base_dir).
+        for base_dir in [None, Some("/base")] {
+            for item in &listed_items {
+                let pa = item
+                    .primary_attachment
+                    .as_ref()
+                    .expect("fixture item has primary attachment");
+                let via_db = resolve_attachment_path_from_db_file(&db_path, base_dir, &pa.key);
+                let via_hint = resolve_hinted_attachment_path(
+                    &db_path,
+                    base_dir,
+                    &pa.key,
+                    pa.path.as_deref(),
+                );
+                assert_eq!(
+                    via_hint, via_db,
+                    "hinted resolution must equal DB resolution for {} (base_dir={base_dir:?})",
+                    pa.key
+                );
+            }
+        }
+
+        // 2. Explicit mode-by-mode equivalence and exact expected values.
+        let cases: [(&str, Option<&str>, Option<&str>, Option<&str>); 9] = [
+            ("LOCALPDF", None, Some("/papers/local.pdf"), Some("/papers/local.pdf")),
+            ("LOCALPDF", Some("/base"), Some("/papers/local.pdf"), Some("/papers/local.pdf")),
+            ("RELPDF22", Some("/base"), Some("attachments:sub/rel.pdf"), Some("/base/sub/rel.pdf")),
+            ("RELPDF22", None, Some("attachments:sub/rel.pdf"), None),
+            ("ESCPDF22", Some("/base"), Some("attachments:../escape.pdf"), None),
+            ("STORPDF2", None, Some("storage:paper.pdf"), Some(storage_pdf_str.as_str())),
+            ("NONEFLB2", None, None, Some(fallback_pdf_str.as_str())),
+            ("DBONLY22", None, None, Some("/papers/db_only.pdf")),
+            ("MISSING1", None, None, None),
+        ];
+        for (att_key, base_dir, hint, expected) in cases {
+            let via_db = resolve_attachment_path_from_db_file(&db_path, base_dir, att_key);
+            let via_hint = resolve_hinted_attachment_path(&db_path, base_dir, att_key, hint);
+            assert_eq!(
+                via_hint, via_db,
+                "hinted vs DB mismatch for {att_key} (base_dir={base_dir:?}, hint={hint:?})"
+            );
+            assert_eq!(
+                via_hint.as_deref(),
+                expected,
+                "unexpected resolved path for {att_key} (base_dir={base_dir:?}, hint={hint:?})"
+            );
+        }
+
+        // 3. `:memory:` and empty-path guards never attempt to open a DB file.
+        assert_eq!(resolve_attachment_path_from_db_file(":memory:", None, "LOCALPDF"), None);
+        assert_eq!(resolve_attachment_path_from_db_file("", None, "LOCALPDF"), None);
+        assert_eq!(resolve_hinted_attachment_path(":memory:", None, "LOCALPDF", None), None);
+        assert_eq!(resolve_hinted_attachment_path("", None, "LOCALPDF", None), None);
+        assert_eq!(
+            resolve_hinted_attachment_path(":memory:", None, "STORPDF2", Some("storage:paper.pdf")),
+            None
+        );
+        assert_eq!(
+            resolve_hinted_attachment_path(":memory:", None, "LOCALPDF", Some("/papers/local.pdf"))
+                .as_deref(),
+            Some("/papers/local.pdf")
+        );
+
+        // 4. Zero-SQLite proof: when the SQLite file is absent/unreachable, DB lookup returns None
+        //    but hinted resolution still succeeds for literal, attachments:<rel>, and storage:<filename>.
+        assert_eq!(
+            resolve_attachment_path_from_db_file(&absent_db_path, Some("/base"), "LOCALPDF"),
+            None
+        );
+        assert_eq!(
+            resolve_attachment_path_from_db_file(&absent_db_path, Some("/base"), "STORPDF2"),
+            None
+        );
+        assert_eq!(
+            resolve_hinted_attachment_path(
+                &absent_db_path,
+                None,
+                "LOCALPDF",
+                Some("/papers/local.pdf")
+            )
+            .as_deref(),
+            Some("/papers/local.pdf")
+        );
+        assert_eq!(
+            resolve_hinted_attachment_path(
+                &absent_db_path,
+                Some("/base"),
+                "RELPDF22",
+                Some("attachments:sub/rel.pdf")
+            )
+            .as_deref(),
+            Some("/base/sub/rel.pdf")
+        );
+        assert_eq!(
+            resolve_hinted_attachment_path(
+                &absent_db_path,
+                None,
+                "RELPDF22",
+                Some("attachments:sub/rel.pdf")
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_hinted_attachment_path(
+                &absent_db_path,
+                Some("/base"),
+                "ESCPDF22",
+                Some("attachments:../escape.pdf")
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_hinted_attachment_path(
+                &absent_db_path,
+                None,
+                "STORPDF2",
+                Some("storage:paper.pdf")
+            )
+            .as_deref(),
+            Some(absent_storage_str.as_str())
+        );
+
+        // 5. Thread-local cached connection switches cleanly between distinct DB files.
+        assert_eq!(
+            resolve_attachment_path_from_db_file(&db2_path, None, "OTHERPDF").as_deref(),
+            Some("/papers/other.pdf")
+        );
+        assert_eq!(
+            resolve_attachment_path_from_db_file(&db_path, None, "LOCALPDF").as_deref(),
+            Some("/papers/local.pdf")
+        );
+
+        READONLY_ATTACHMENT_DB.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&absent_dir);
     }
 
     #[test]

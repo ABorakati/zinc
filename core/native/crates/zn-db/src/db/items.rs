@@ -795,7 +795,7 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
     let keys: Vec<&str> = rows.iter().filter_map(|r| r.get_str("key")).collect();
     let keys_json = serde_json::to_string(&keys)?;
     let kid_rows = db.query_rows(
-        "SELECT i.parent_key AS parent, i.key, i.item_type, a.link_mode, a.content_type
+        "SELECT i.parent_key AS parent, i.key, i.item_type, a.link_mode, a.content_type, a.path
          FROM json_each(?) j CROSS JOIN items i ON i.parent_key = j.value
          LEFT JOIN attachments a ON a.item_key = i.key
          WHERE i.deleted = 0 AND i.item_type IN ('attachment', 'note')
@@ -808,6 +808,7 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
         item_type: &'a str,
         link_mode: Option<&'a str>,
         content_type: Option<&'a str>,
+        path: Option<&'a str>,
     }
     let mut by_parent: HashMap<&str, Vec<Kid<'_>>> = HashMap::with_capacity(rows.len().min(kid_rows.len()));
     for kr in &kid_rows {
@@ -820,11 +821,13 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
         let it = kr.get_str("item_type").unwrap_or("");
         let lm = kr.get_str("link_mode");
         let ct = kr.get_str("content_type");
+        let path = kr.get_str("path");
         by_parent.entry(parent).or_default().push(Kid {
             key: k,
             item_type: it,
             link_mode: lm,
             content_type: ct,
+            path,
         });
     }
 
@@ -836,6 +839,7 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
         let mut best_rank = 99u8;
         let mut primary_key: Option<&str> = None;
         let mut primary_ct: Option<&str> = None;
+        let mut primary_path: Option<&str> = None;
         for c in kids {
             if c.item_type == "attachment" {
                 attachment_count += 1;
@@ -845,6 +849,7 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
                         best_rank = rank;
                         primary_key = Some(c.key);
                         primary_ct = c.content_type;
+                        primary_path = c.path;
                     }
                 }
             }
@@ -852,6 +857,7 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
         let primary_attachment = primary_key.map(|k| PrimaryAttachment {
             key: k.to_owned(),
             content_type: primary_ct.unwrap_or("").to_owned(),
+            path: primary_path.filter(|s| !s.is_empty()).map(str::to_owned),
         });
         let note_count = kids.len() as i64 - attachment_count;
         out.push(ItemSummary {
@@ -4270,6 +4276,220 @@ mod tests {
         let pa = b.primary_attachment.as_ref().expect("snapshot primary");
         assert_eq!(pa.key, snap_key);
         assert_eq!(pa.content_type, "text/html");
+    }
+
+    #[test]
+    fn summarize_primary_attachment_path_equivalence_and_json_wire_invariance() {
+        let db = open_mem();
+
+        let add_parent = |key: &str, title: &str| {
+            create_with_key(
+                &db,
+                json!({
+                    "itemType": "journalArticle",
+                    "title": title,
+                    "date": "2024"
+                }),
+                key,
+            );
+        };
+        let add_att = |parent: &str,
+                       att_key: &str,
+                       link_mode: &str,
+                       ct: &str,
+                       raw_path: Option<&str>| {
+            create_with_key(
+                &db,
+                json!({
+                    "itemType": "attachment",
+                    "parentItem": parent,
+                    "linkMode": link_mode,
+                    "title": att_key,
+                    "contentType": ct,
+                    "url": "https://example.org/item"
+                }),
+                att_key,
+            );
+            let path_val = raw_path
+                .map(|p| SqlValue::Text(p.to_owned()))
+                .unwrap_or(SqlValue::Null);
+            db.execute(
+                "UPDATE attachments SET path = ? WHERE item_key = ?",
+                &[path_val, SqlValue::Text(att_key.to_owned())],
+            )
+            .unwrap();
+        };
+
+        // 1. Primary application/pdf beats epub/html and carries exact host path in-process.
+        add_parent("PARPDF22", "PDF Primary");
+        add_att(
+            "PARPDF22",
+            "ATTHTM22",
+            "imported_url",
+            "text/html",
+            Some("storage:snap.html"),
+        );
+        add_att(
+            "PARPDF22",
+            "ATTEPB22",
+            "imported_file",
+            "application/epub+zip",
+            Some("storage:book.epub"),
+        );
+        add_att(
+            "PARPDF22",
+            "ATTPDF22",
+            "linked_file",
+            "application/pdf",
+            Some("/host/secret/alpha.pdf"),
+        );
+
+        // 2. Primary application/epub+zip beats html and carries attachments:<rel> hint.
+        add_parent("PAREPB33", "EPUB Primary");
+        add_att(
+            "PAREPB33",
+            "ATTHTM33",
+            "imported_url",
+            "text/html",
+            Some("storage:other.html"),
+        );
+        add_att(
+            "PAREPB33",
+            "ATTEPB33",
+            "linked_file",
+            "application/epub+zip",
+            Some("attachments:books/beta.epub"),
+        );
+
+        // 3. Primary text/html selected even when a linked_url PDF is also present (linked_url excluded).
+        add_parent("PARHTM44", "HTML Primary");
+        add_att(
+            "PARHTM44",
+            "ATTLNK44",
+            "linked_url",
+            "application/pdf",
+            Some("/excluded/linked_url.pdf"),
+        );
+        add_att(
+            "PARHTM44",
+            "ATTHTM44",
+            "imported_url",
+            "text/html",
+            Some("storage:index.html"),
+        );
+
+        // 4. Only linked_url attachments -> primary_attachment must be None.
+        add_parent("PARLNK55", "Linked URL Only");
+        add_att(
+            "PARLNK55",
+            "ATTLNK55",
+            "linked_url",
+            "application/pdf",
+            Some("/excluded/only_link.pdf"),
+        );
+
+        // 5. Empty string and NULL attachments.path both normalize to None in PrimaryAttachment.path.
+        add_parent("PAREMP66", "Empty Path Primary");
+        add_att("PAREMP66", "ATTEMP66", "imported_file", "application/pdf", Some(""));
+        add_parent("PARNUL77", "Null Path Primary");
+        add_att("PARNUL77", "ATTNUL77", "imported_file", "application/pdf", None);
+
+        let listed = list_items(&db, &ListOptions::default()).unwrap();
+        let expected: [(&str, Option<(&str, &str, Option<&str>)>); 6] = [
+            (
+                "PARPDF22",
+                Some(("ATTPDF22", "application/pdf", Some("/host/secret/alpha.pdf"))),
+            ),
+            (
+                "PAREPB33",
+                Some((
+                    "ATTEPB33",
+                    "application/epub+zip",
+                    Some("attachments:books/beta.epub"),
+                )),
+            ),
+            (
+                "PARHTM44",
+                Some(("ATTHTM44", "text/html", Some("storage:index.html"))),
+            ),
+            ("PARLNK55", None),
+            ("PAREMP66", Some(("ATTEMP66", "application/pdf", None))),
+            ("PARNUL77", Some(("ATTNUL77", "application/pdf", None))),
+        ];
+
+        for (parent_key, exp) in expected {
+            let summary = listed
+                .items
+                .iter()
+                .find(|it| it.key == parent_key)
+                .expect("missing summary for parent item");
+            match exp {
+                None => {
+                    assert!(
+                        summary.primary_attachment.is_none(),
+                        "{parent_key} must not select linked_url as primary_attachment"
+                    );
+                }
+                Some((exp_att_key, exp_ct, exp_path)) => {
+                    let pa = summary
+                        .primary_attachment
+                        .as_ref()
+                        .expect("expected primary_attachment");
+                    assert_eq!(pa.key, exp_att_key);
+                    assert_eq!(pa.content_type, exp_ct);
+                    assert_eq!(pa.path.as_deref(), exp_path);
+
+                    // Wire JSON must omit `path` completely and never leak host paths.
+                    let wire_val = serde_json::to_value(summary).unwrap();
+                    let pa_obj = wire_val
+                        .get("primaryAttachment")
+                        .and_then(Value::as_object)
+                        .expect("primaryAttachment JSON object");
+                    assert_eq!(
+                        pa_obj.len(),
+                        2,
+                        "primaryAttachment must serialize only key and contentType"
+                    );
+                    assert_eq!(pa_obj.get("key").and_then(Value::as_str), Some(exp_att_key));
+                    assert_eq!(
+                        pa_obj.get("contentType").and_then(Value::as_str),
+                        Some(exp_ct)
+                    );
+                    assert!(
+                        pa_obj.get("path").is_none(),
+                        "primaryAttachment JSON must omit path"
+                    );
+
+                    if let Some(raw_p) = exp_path {
+                        let wire_str = serde_json::to_string(summary).unwrap();
+                        assert!(
+                            !wire_str.contains(raw_p),
+                            "wire JSON must never leak raw attachment path {raw_p:?}"
+                        );
+                    }
+
+                    // Deserializing wire JSON (even with an injected `path` key) keeps `path == None`.
+                    let mut injected = wire_val.clone();
+                    if let Some(obj) = injected
+                        .get_mut("primaryAttachment")
+                        .and_then(Value::as_object_mut)
+                    {
+                        obj.insert(
+                            "path".into(),
+                            Value::String("/injected/host/path.pdf".into()),
+                        );
+                    }
+                    let roundtrip: ItemSummary = serde_json::from_value(injected).unwrap();
+                    assert_eq!(
+                        roundtrip
+                            .primary_attachment
+                            .as_ref()
+                            .and_then(|p| p.path.as_deref()),
+                        None
+                    );
+                }
+            }
+        }
     }
 
     #[test]

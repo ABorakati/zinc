@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1201,6 +1201,179 @@ struct ThumbKey {
     appearance: PageAppearance,
 }
 
+const MAX_READER_THUMB_IN_FLIGHT: usize = 2;
+const MAX_READER_THUMB_QUEUE: usize = 48;
+const READER_THUMB_NOTIFY_COALESCE: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Bounded, visible-first LIFO scheduler for sidebar thumbnail rasterization with coalesced
+/// repaint notifications so scrollbar drags never starve main PDF page rendering.
+#[derive(Debug, Clone)]
+struct ReaderThumbQueue {
+    pending: VecDeque<ThumbKey>,
+    pending_set: HashSet<ThumbKey>,
+    active: HashSet<ThumbKey>,
+    visible_pages: HashSet<usize>,
+    in_flight: usize,
+    notify_scheduled: bool,
+    generation: u64,
+    max_in_flight: usize,
+    max_queue: usize,
+}
+
+impl ReaderThumbQueue {
+    fn new() -> Self {
+        Self::with_limits(MAX_READER_THUMB_IN_FLIGHT, MAX_READER_THUMB_QUEUE)
+    }
+
+    fn with_limits(max_in_flight: usize, max_queue: usize) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            pending_set: HashSet::new(),
+            active: HashSet::new(),
+            visible_pages: HashSet::new(),
+            in_flight: 0,
+            notify_scheduled: false,
+            generation: 0,
+            max_in_flight: max_in_flight.max(1),
+            max_queue: max_queue.max(1),
+        }
+    }
+
+    fn set_visible_pages(&mut self, pages: impl IntoIterator<Item = usize>) {
+        self.visible_pages.clear();
+        self.visible_pages.extend(pages);
+    }
+
+    /// Queue `key` unless it is already executing. Re-requesting a queued key promotes it to the
+    /// most-recent (LIFO) position without inserting duplicates.
+    fn enqueue(&mut self, key: ThumbKey) -> bool {
+        if self.active.contains(&key) {
+            return false;
+        }
+        if self.pending_set.contains(&key) {
+            if let Some(pos) = self.pending.iter().position(|k| *k == key) {
+                self.pending.remove(pos);
+                self.pending.push_back(key);
+            }
+            return false;
+        }
+        if self.pending.len() >= self.max_queue {
+            if let Some(off_idx) = self
+                .pending
+                .iter()
+                .position(|k| !self.visible_pages.contains(&k.page))
+            {
+                if let Some(evicted) = self.pending.remove(off_idx) {
+                    self.pending_set.remove(&evicted);
+                }
+            } else if self.visible_pages.contains(&key.page) {
+                if let Some(evicted) = self.pending.pop_front() {
+                    self.pending_set.remove(&evicted);
+                }
+            } else {
+                return false;
+            }
+        }
+        self.pending.push_back(key);
+        self.pending_set.insert(key);
+        true
+    }
+
+    /// Pop the next thumbnail job when an executor slot is available, always preferring visible
+    /// pages before off-screen pages in LIFO order.
+    fn pop_next(&mut self) -> Option<(u64, ThumbKey)> {
+        if self.in_flight >= self.max_in_flight || self.pending.is_empty() {
+            return None;
+        }
+        let next = if let Some(vis_idx) = self
+            .pending
+            .iter()
+            .rposition(|k| self.visible_pages.contains(&k.page))
+        {
+            self.pending.remove(vis_idx)
+        } else {
+            self.pending.pop_back()
+        }?;
+        self.pending_set.remove(&next);
+        self.active.insert(next);
+        self.in_flight += 1;
+        Some((self.generation, next))
+    }
+
+    /// Record completion of a background job. Always releases the concurrency slot; returns `true`
+    /// only when `job_gen` still matches the current generation.
+    fn complete_job(&mut self, job_gen: u64, key: ThumbKey) -> bool {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if job_gen == self.generation {
+            self.active.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Request a coalesced UI repaint timer. Returns `true` at most once while scheduled.
+    fn schedule_coalesced_notify(&mut self) -> bool {
+        if self.notify_scheduled {
+            false
+        } else {
+            self.notify_scheduled = true;
+            true
+        }
+    }
+
+    /// Consume the scheduled coalesced notification when the coalesce timer fires.
+    fn fire_coalesced_notify(&mut self) -> bool {
+        std::mem::replace(&mut self.notify_scheduled, false)
+    }
+
+    /// Invalidate pending and active current-generation thumbnail work while keeping `in_flight`
+    /// accurate for background tasks that have not returned yet.
+    fn clear_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending.clear();
+        self.pending_set.clear();
+        self.active.clear();
+    }
+}
+
+/// Select the best immediately available bitmap for a thumbnail slot without blocking on a fresh
+/// background rasterization.
+fn select_best_instant_thumbnail(
+    thumb_cache: &HashMap<ThumbKey, Arc<RenderImage>>,
+    rendered_pages: &HashMap<RenderKey, Arc<RenderImage>>,
+    stale_page_cache: &HashMap<usize, Arc<RenderImage>>,
+    raw_page: usize,
+    rot: u16,
+    appearance: PageAppearance,
+    stale_cache_matches_visual: bool,
+) -> Option<Arc<RenderImage>> {
+    let exact = ThumbKey {
+        page: raw_page,
+        rotation: rot,
+        appearance,
+    };
+    if let Some(hit) = thumb_cache.get(&exact) {
+        return Some(Arc::clone(hit));
+    }
+    if let Some((_, page_img)) = rendered_pages
+        .iter()
+        .find(|(k, _)| k.page == raw_page && k.rotation == rot && k.appearance == appearance)
+    {
+        return Some(Arc::clone(page_img));
+    }
+    if stale_cache_matches_visual
+        && let Some(stale) = stale_page_cache.get(&raw_page)
+    {
+        return Some(Arc::clone(stale));
+    }
+    thumb_cache
+        .iter()
+        .find(|(k, _)| k.page == raw_page && k.rotation == rot)
+        .or_else(|| thumb_cache.iter().find(|(k, _)| k.page == raw_page))
+        .map(|(_, img)| Arc::clone(img))
+}
+
 /// A pending page operation that writes the PDF file, shown as a modal over the page.
 #[derive(Debug, Clone, Copy)]
 enum PageOpConfirm {
@@ -1347,7 +1520,7 @@ pub struct ReaderView {
     #[cfg(not(target_arch = "wasm32"))]
     render_queue: Vec<(RenderKey, f32)>,
     thumb_cache: HashMap<ThumbKey, Arc<RenderImage>>,
-    pending_thumbs: HashSet<ThumbKey>,
+    thumb_queue: ReaderThumbQueue,
 
     canvas_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
@@ -1958,7 +2131,7 @@ impl ReaderView {
             #[cfg(not(target_arch = "wasm32"))]
             render_queue: Vec::new(),
             thumb_cache: HashMap::new(),
-            pending_thumbs: HashSet::new(),
+            thumb_queue: ReaderThumbQueue::new(),
             canvas_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             reading_scroll: ScrollHandle::new(),
@@ -2501,7 +2674,7 @@ impl ReaderView {
     pub fn release_gpu_textures(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         self.cache_generation = self.cache_generation.wrapping_add(1);
         self.pending_pages.clear();
-        self.pending_thumbs.clear();
+        self.thumb_queue.clear_generation();
         self.desired_render_pages.clear();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2600,7 +2773,7 @@ impl ReaderView {
                 self.enqueue_gpu_drop(img);
             }
         }
-        self.pending_thumbs.retain(|k| k.appearance == app);
+        self.thumb_queue.clear_generation();
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -2611,7 +2784,7 @@ impl ReaderView {
         for img in thumbs {
             self.enqueue_gpu_drop(img);
         }
-        self.pending_thumbs.clear();
+        self.thumb_queue.clear_generation();
         self.last_canvas_scale_x100 = None;
         self.last_canvas_rotation = self.rotation;
         self.last_canvas_appearance = self.appearance;
@@ -2623,6 +2796,7 @@ impl ReaderView {
     pub fn evict_inactive_caches(&mut self) {
         self.persist_session();
         self.clear_page_bitmaps_for_visual_change();
+        self.thumb_queue.clear_generation();
     }
 
     pub fn set_reading_view(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -6469,10 +6643,18 @@ impl ReaderView {
             .map(|(_, img)| Arc::clone(img))
     }
 
+    pub(crate) fn sync_visible_thumbnail_pages(&mut self, display_range: std::ops::Range<usize>) {
+        let page_order = &self.page_order;
+        self.thumb_queue.set_visible_pages(
+            display_range
+                .map(|display_page| page_order.get(display_page).copied().unwrap_or(display_page)),
+        );
+    }
+
     pub(crate) fn ensure_thumbnail_rendered(&mut self, display_page: usize, cx: &mut Context<Self>) {
-        let Some(doc) = &self.doc else {
+        if self.doc.is_none() {
             return;
-        };
+        }
         let raw_page = self.raw_page_index(display_page);
         let rot = self.effective_page_rotation(raw_page);
         let key = ThumbKey {
@@ -6480,42 +6662,68 @@ impl ReaderView {
             rotation: rot,
             appearance: self.appearance,
         };
-        if self.thumb_cache.contains_key(&key) || self.pending_thumbs.contains(&key) {
+        if self.thumb_cache.contains_key(&key) {
             return;
         }
-        self.pending_thumbs.insert(key);
-        let (pw, _) = doc.rotated_dims(raw_page, rot);
-        let thumb_scale = (180.0 / pw).clamp(0.15, 0.65);
-        let bytes = Arc::clone(&doc.bytes);
-        let doc_bytes_ptr = Arc::as_ptr(&bytes) as usize;
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    rasterize_page(&bytes, key.page, thumb_scale, key.rotation, key.appearance)
-                })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.pending_thumbs.remove(&key);
-                let same_doc = view
-                    .doc
-                    .as_ref()
-                    .is_some_and(|d| Arc::as_ptr(&d.bytes) as usize == doc_bytes_ptr);
-                if !same_doc
-                    || view.appearance != key.appearance
-                    || view.effective_page_rotation(key.page) != key.rotation
-                {
-                    return;
-                }
-                if let Some(image) = result {
-                    if let Some(old) = view.thumb_cache.insert(key, image) {
-                        view.enqueue_gpu_drop(old);
+        self.thumb_queue.enqueue(key);
+        self.pump_thumb_queue(cx);
+    }
+
+    fn pump_thumb_queue(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let doc = Arc::clone(doc);
+        let doc_bytes_ptr = Arc::as_ptr(&doc.bytes) as usize;
+        while let Some((job_gen, key)) = self.thumb_queue.pop_next() {
+            if self.thumb_cache.contains_key(&key) {
+                self.thumb_queue.complete_job(job_gen, key);
+                continue;
+            }
+            let (pw, _) = doc.rotated_dims(key.page, key.rotation);
+            let thumb_scale = (180.0 / pw).clamp(0.15, 0.65);
+            let bytes = Arc::clone(&doc.bytes);
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let result = cx
+                    .background_executor()
+                    .spawn_with_priority(gpui::Priority::Low, async move {
+                        rasterize_page(&bytes, key.page, thumb_scale, key.rotation, key.appearance)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let accepted = view.thumb_queue.complete_job(job_gen, key);
+                    let same_doc = view
+                        .doc
+                        .as_ref()
+                        .is_some_and(|d| Arc::as_ptr(&d.bytes) as usize == doc_bytes_ptr);
+                    if accepted
+                        && same_doc
+                        && view.appearance == key.appearance
+                        && view.effective_page_rotation(key.page) == key.rotation
+                        && let Some(image) = result
+                    {
+                        if let Some(old) = view.thumb_cache.insert(key, image) {
+                            view.enqueue_gpu_drop(old);
+                        }
+                        if view.thumb_queue.schedule_coalesced_notify() {
+                            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                                cx.background_executor()
+                                    .timer(READER_THUMB_NOTIFY_COALESCE)
+                                    .await;
+                                let _ = this.update(cx, |view, cx| {
+                                    if view.thumb_queue.fire_coalesced_notify() {
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
                     }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+                    view.pump_thumb_queue(cx);
+                });
+            })
+            .detach();
+        }
     }
 
     pub(crate) fn cached_thumbnail(&self, display_page: usize) -> Option<Arc<RenderImage>> {
@@ -6526,6 +6734,29 @@ impl ReaderView {
             appearance: self.appearance,
         };
         self.thumb_cache.get(&key).cloned()
+    }
+
+    /// Return the best immediately available thumbnail image for `display_page`:
+    /// 1. Exact `(raw_page, rot, appearance)` hit in `self.thumb_cache`.
+    /// 2. Already-rendered full-page bitmap in `self.rendered_pages` (or `self.stale_page_cache`
+    ///    when rotation and appearance match) for frame-0 zero-pop-in reuse.
+    /// 3. Stale-appearance fallback from `self.thumb_cache`.
+    pub(crate) fn best_instant_thumbnail(&self, display_page: usize) -> Option<Arc<RenderImage>> {
+        if let Some(hit) = self.cached_thumbnail(display_page) {
+            return Some(hit);
+        }
+        let raw_page = self.raw_page_index(display_page);
+        let rot = self.effective_page_rotation(raw_page);
+        select_best_instant_thumbnail(
+            &self.thumb_cache,
+            &self.rendered_pages,
+            &self.stale_page_cache,
+            raw_page,
+            rot,
+            self.appearance,
+            self.last_canvas_appearance == self.appearance
+                && self.last_canvas_rotation == self.rotation,
+        )
     }
 
     fn render_toolbar(
@@ -10326,5 +10557,381 @@ mod tests {
         assert!(with_plugins.estimated_primary_width <= 1080.0);
         assert!(with_plugins.overflow_secondary_tools);
         assert!(with_plugins.show_overflow_toggle);
+    }
+
+    #[test]
+    fn reader_thumb_queue_exhaustive_bfs_model_check() {
+        let vis_0 = ThumbKey {
+            page: 0,
+            rotation: 0,
+            appearance: PageAppearance::Normal,
+        };
+        let vis_1 = ThumbKey {
+            page: 1,
+            rotation: 0,
+            appearance: PageAppearance::Normal,
+        };
+        let off_0 = ThumbKey {
+            page: 10,
+            rotation: 0,
+            appearance: PageAppearance::Normal,
+        };
+        let off_1 = ThumbKey {
+            page: 11,
+            rotation: 0,
+            appearance: PageAppearance::Normal,
+        };
+        let all_keys = [vis_0, vis_1, off_0, off_1];
+
+        const CAP: usize = 3;
+        const MAX_FLY: usize = 2;
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct CanonicalState {
+            pending: Vec<usize>,
+            active: Vec<usize>,
+            stale_in_flight: usize,
+            notify_scheduled: bool,
+        }
+
+        let canonicalize = |q: &ReaderThumbQueue, live_jobs: &[(u64, ThumbKey)]| -> CanonicalState {
+            let pending: Vec<usize> = q.pending.iter().map(|k| k.page).collect();
+            let mut active: Vec<usize> = q.active.iter().map(|k| k.page).collect();
+            active.sort_unstable();
+            let stale_in_flight = live_jobs
+                .iter()
+                .filter(|(g, _)| *g != q.generation)
+                .count();
+            CanonicalState {
+                pending,
+                active,
+                stale_in_flight,
+                notify_scheduled: q.notify_scheduled,
+            }
+        };
+
+        let check_invariants = |q: &ReaderThumbQueue, live_jobs: &[(u64, ThumbKey)]| {
+            // (a) Bounded concurrency: 0 <= in_flight <= max_fly, matching live executor jobs.
+            assert!(q.in_flight <= MAX_FLY);
+            assert_eq!(q.in_flight, live_jobs.len());
+
+            // (b) Exact bijective queue-set invariant with bounded capacity and zero duplicates.
+            assert_eq!(q.pending.len(), q.pending_set.len());
+            assert!(q.pending.len() <= CAP);
+            for k in &q.pending {
+                assert!(q.pending_set.contains(k));
+            }
+
+            // (c) Pending queue and current-generation active set are strictly disjoint.
+            assert!(q.pending_set.is_disjoint(&q.active));
+
+            // Active set matches exact current-generation live jobs.
+            let current_live: HashSet<ThumbKey> = live_jobs
+                .iter()
+                .filter(|(g, _)| *g == q.generation)
+                .map(|(_, k)| *k)
+                .collect();
+            assert_eq!(q.active, current_live);
+        };
+
+        let mut init = ReaderThumbQueue::with_limits(MAX_FLY, CAP);
+        init.set_visible_pages([vis_0.page, vis_1.page]);
+
+        let mut visited: HashSet<CanonicalState> = HashSet::new();
+        let mut frontier: VecDeque<(ReaderThumbQueue, Vec<(u64, ThumbKey)>)> = VecDeque::new();
+        visited.insert(canonicalize(&init, &[]));
+        frontier.push_back((init, Vec::new()));
+
+        let mut witnessed_offscreen_eviction = false;
+        let mut witnessed_visible_over_offscreen_pop = false;
+        let mut witnessed_visible_lifo_pop = false;
+        let mut witnessed_stale_completion = false;
+        let mut witnessed_coalesced_dedup = false;
+
+        while let Some((q, live_jobs)) = frontier.pop_front() {
+            check_invariants(&q, &live_jobs);
+
+            let mut push_state = |next_q: ReaderThumbQueue, next_jobs: Vec<(u64, ThumbKey)>| {
+                check_invariants(&next_q, &next_jobs);
+                let canon = canonicalize(&next_q, &next_jobs);
+                if visited.insert(canon) {
+                    frontier.push_back((next_q, next_jobs));
+                }
+            };
+
+            // Transition 1: enqueue(key) for every key in {vis_0, vis_1, off_0, off_1}.
+            for &key in &all_keys {
+                let mut next_q = q.clone();
+                let before_pending = q.pending.clone();
+                let had_offscreen = before_pending
+                    .iter()
+                    .any(|k| !q.visible_pages.contains(&k.page));
+                let was_full = before_pending.len() == CAP;
+                let was_new = !q.pending_set.contains(&key) && !q.active.contains(&key);
+
+                let enqueued = next_q.enqueue(key);
+
+                // (e) Queue-full eviction drops an off-screen page before any visible page
+                //     whenever any off-screen page exists in `pending`.
+                if was_full && was_new {
+                    if had_offscreen {
+                        assert!(enqueued);
+                        let evicted: Vec<ThumbKey> = before_pending
+                            .iter()
+                            .copied()
+                            .filter(|k| !next_q.pending_set.contains(k))
+                            .collect();
+                        assert_eq!(evicted.len(), 1);
+                        assert!(
+                            !next_q.visible_pages.contains(&evicted[0].page),
+                            "queue-full eviction must drop an off-screen page before any visible page"
+                        );
+                        witnessed_offscreen_eviction = true;
+                    } else if q.visible_pages.contains(&key.page) {
+                        assert!(enqueued);
+                    } else {
+                        assert!(!enqueued);
+                        assert_eq!(next_q.pending, before_pending);
+                    }
+                }
+                push_state(next_q, live_jobs.clone());
+            }
+
+            // Transition 2: pop_next().
+            {
+                let mut next_q = q.clone();
+                let mut next_jobs = live_jobs.clone();
+                let popped = next_q.pop_next();
+                if q.in_flight >= MAX_FLY || q.pending.is_empty() {
+                    assert!(popped.is_none());
+                } else {
+                    let (popped_gen, popped_key) =
+                        popped.expect("pop_next must yield a job when slot is free");
+                    assert_eq!(popped_gen, q.generation);
+                    // (d) Visible page ALWAYS selected before any off-screen page, in LIFO order.
+                    let expected_vis = q
+                        .pending
+                        .iter()
+                        .rposition(|k| q.visible_pages.contains(&k.page))
+                        .map(|idx| q.pending[idx]);
+                    let has_offscreen =
+                        q.pending.iter().any(|k| !q.visible_pages.contains(&k.page));
+                    let vis_count = q
+                        .pending
+                        .iter()
+                        .filter(|k| q.visible_pages.contains(&k.page))
+                        .count();
+                    if let Some(exp) = expected_vis {
+                        assert_eq!(
+                            popped_key, exp,
+                            "pop_next must pick most recently requested visible page before off-screen"
+                        );
+                        if has_offscreen {
+                            witnessed_visible_over_offscreen_pop = true;
+                        }
+                        if vis_count >= 2 {
+                            witnessed_visible_lifo_pop = true;
+                        }
+                    } else {
+                        assert_eq!(Some(&popped_key), q.pending.back());
+                    }
+                    next_jobs.push((popped_gen, popped_key));
+                    push_state(next_q, next_jobs);
+                }
+            }
+
+            // Transition 3: complete_job(job_gen, key) for each live job (with & without notify).
+            for i in 0..live_jobs.len() {
+                let (job_gen, job_key) = live_jobs[i];
+                let mut next_q = q.clone();
+                let mut next_jobs = live_jobs.clone();
+                next_jobs.remove(i);
+                let accepted = next_q.complete_job(job_gen, job_key);
+                assert_eq!(accepted, job_gen == q.generation);
+                if !accepted {
+                    witnessed_stale_completion = true;
+                }
+                if accepted {
+                    let mut notified_q = next_q.clone();
+                    let was_scheduled = notified_q.notify_scheduled;
+                    let spawned = notified_q.schedule_coalesced_notify();
+                    // (f) schedule_coalesced_notify returns true at most ONCE while scheduled.
+                    assert_eq!(spawned, !was_scheduled);
+                    assert!(notified_q.notify_scheduled);
+                    assert!(
+                        !notified_q.schedule_coalesced_notify(),
+                        "second schedule_coalesced_notify while scheduled must return false"
+                    );
+                    if was_scheduled {
+                        witnessed_coalesced_dedup = true;
+                    }
+                    push_state(notified_q, next_jobs.clone());
+                }
+                push_state(next_q, next_jobs);
+            }
+
+            // Transition 4: fire_coalesced_notify().
+            {
+                let mut next_q = q.clone();
+                let fired = next_q.fire_coalesced_notify();
+                assert_eq!(fired, q.notify_scheduled);
+                assert!(!next_q.notify_scheduled);
+                if fired {
+                    push_state(next_q, live_jobs.clone());
+                }
+            }
+
+            // Transition 5: clear_generation().
+            {
+                let mut next_q = q.clone();
+                next_q.clear_generation();
+                assert_eq!(next_q.generation, q.generation.wrapping_add(1));
+                assert!(next_q.pending.is_empty());
+                assert!(next_q.pending_set.is_empty());
+                assert!(next_q.active.is_empty());
+                assert_eq!(next_q.in_flight, q.in_flight);
+                push_state(next_q, live_jobs.clone());
+            }
+        }
+
+        assert!(
+            visited.len() > 100,
+            "BFS should explore full reachable state space (visited={})",
+            visited.len()
+        );
+        assert!(witnessed_offscreen_eviction);
+        assert!(witnessed_visible_over_offscreen_pop);
+        assert!(witnessed_visible_lifo_pop);
+        assert!(witnessed_stale_completion);
+        assert!(witnessed_coalesced_dedup);
+
+        // Edge case: when queue is completely full of visible pages, an off-screen enqueue never
+        // evicts a visible entry, whereas a new visible entry evicts the oldest visible entry.
+        let vis_2 = ThumbKey {
+            page: 2,
+            rotation: 0,
+            appearance: PageAppearance::Normal,
+        };
+        let mut all_vis = ReaderThumbQueue::with_limits(2, 2);
+        all_vis.set_visible_pages([vis_0.page, vis_1.page, vis_2.page]);
+        assert!(all_vis.enqueue(vis_0));
+        assert!(all_vis.enqueue(vis_1));
+        assert!(!all_vis.enqueue(off_0));
+        assert_eq!(all_vis.pending.len(), 2);
+        assert!(all_vis.pending_set.contains(&vis_0));
+        assert!(all_vis.pending_set.contains(&vis_1));
+        assert!(all_vis.enqueue(vis_2));
+        assert!(!all_vis.pending_set.contains(&vis_0));
+        assert!(all_vis.pending_set.contains(&vis_1));
+        assert!(all_vis.pending_set.contains(&vis_2));
+    }
+
+    #[test]
+    fn best_instant_thumbnail_prefers_exact_then_rendered_then_stale_then_fallback() {
+        let exact_thumb = make_test_render_image(4, 4);
+        let rendered_page = make_test_render_image(8, 8);
+        let stale_page = make_test_render_image(6, 6);
+        let fallback_thumb = make_test_render_image(3, 3);
+
+        let mut thumbs: HashMap<ThumbKey, Arc<RenderImage>> = HashMap::new();
+        let mut rendered: HashMap<RenderKey, Arc<RenderImage>> = HashMap::new();
+        let mut stale: HashMap<usize, Arc<RenderImage>> = HashMap::new();
+
+        // Empty -> None.
+        assert!(
+            select_best_instant_thumbnail(&thumbs, &rendered, &stale, 2, 0, PageAppearance::Dark, true)
+                .is_none()
+        );
+
+        // 4. Stale-appearance thumbnail fallback.
+        thumbs.insert(
+            ThumbKey {
+                page: 2,
+                rotation: 0,
+                appearance: PageAppearance::Normal,
+            },
+            Arc::clone(&fallback_thumb),
+        );
+        let pick = select_best_instant_thumbnail(
+            &thumbs,
+            &rendered,
+            &stale,
+            2,
+            0,
+            PageAppearance::Dark,
+            true,
+        )
+        .expect("fallback thumb");
+        assert!(Arc::ptr_eq(&pick, &fallback_thumb));
+
+        // 3. Stale page cache wins over wrong-appearance thumbnail when visual state matches,
+        //    and is skipped when visual state does not match.
+        stale.insert(2, Arc::clone(&stale_page));
+        let pick_mismatch = select_best_instant_thumbnail(
+            &thumbs,
+            &rendered,
+            &stale,
+            2,
+            0,
+            PageAppearance::Dark,
+            false,
+        )
+        .expect("fallback when stale visual mismatched");
+        assert!(Arc::ptr_eq(&pick_mismatch, &fallback_thumb));
+
+        let pick_stale = select_best_instant_thumbnail(
+            &thumbs,
+            &rendered,
+            &stale,
+            2,
+            0,
+            PageAppearance::Dark,
+            true,
+        )
+        .expect("matching stale page");
+        assert!(Arc::ptr_eq(&pick_stale, &stale_page));
+
+        // 2. Rendered full-page bitmap with matching rot & appearance wins over stale page.
+        rendered.insert(
+            RenderKey {
+                page: 2,
+                scale_x100: 150,
+                rotation: 0,
+                appearance: PageAppearance::Dark,
+            },
+            Arc::clone(&rendered_page),
+        );
+        let pick_rendered = select_best_instant_thumbnail(
+            &thumbs,
+            &rendered,
+            &stale,
+            2,
+            0,
+            PageAppearance::Dark,
+            true,
+        )
+        .expect("matching rendered page");
+        assert!(Arc::ptr_eq(&pick_rendered, &rendered_page));
+
+        // 1. Exact thumbnail wins over everything else.
+        thumbs.insert(
+            ThumbKey {
+                page: 2,
+                rotation: 0,
+                appearance: PageAppearance::Dark,
+            },
+            Arc::clone(&exact_thumb),
+        );
+        let pick_exact = select_best_instant_thumbnail(
+            &thumbs,
+            &rendered,
+            &stale,
+            2,
+            0,
+            PageAppearance::Dark,
+            true,
+        )
+        .expect("exact thumb");
+        assert!(Arc::ptr_eq(&pick_exact, &exact_thumb));
     }
 }

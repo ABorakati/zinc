@@ -780,6 +780,10 @@ fn render_thumbnails_body(
     let top_spacer = gap_adjusted_spacer(raw_top, gap_px);
     let bottom_spacer = gap_adjusted_spacer(raw_bottom, gap_px);
 
+    // Sync the visible raw-page window first so the bounded thumbnail scheduler prioritizes
+    // on-screen thumbnails (and evicts off-screen entries before visible ones when full).
+    view.sync_visible_thumbnail_pages(start_idx..end_idx);
+
     // Request thumbnails lazily for the visible window plus a small band around current_page.
     for idx in start_idx..end_idx {
         view.ensure_thumbnail_rendered(idx, cx);
@@ -805,7 +809,7 @@ fn render_thumbnails_body(
             .unwrap_or((612.0, 792.0));
         let thumb_h = (thumb_w * (ph / pw)).clamp(64.0, 210.0);
         let is_current = page_idx == current_page;
-        let thumb_img = view.cached_thumbnail(page_idx);
+        let thumb_img = view.best_instant_thumbnail(page_idx);
 
         let mut frame = div()
             .flex()
@@ -832,11 +836,53 @@ fn render_thumbnails_body(
                     .object_fit(ObjectFit::Contain),
             );
         } else {
+            let muted_ink = appearance.reading_muted_color();
+            let title_rule = with_alpha(muted_ink, 0.32);
+            let body_rule = with_alpha(muted_ink, 0.20);
             frame = frame.child(
                 div()
-                    .text_size(px(11. * theme.scale))
-                    .text_color(appearance.reading_muted_color())
-                    .child(format!("{}", page_idx + 1)),
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.5))
+                            .child(div().h(px(4.)).w(relative(0.68)).rounded(px(2.)).bg(title_rule))
+                            .child(div().h(px(2.5)).w(relative(0.92)).rounded(px(1.5)).bg(body_rule))
+                            .child(div().h(px(2.5)).w(relative(0.84)).rounded(px(1.5)).bg(body_rule))
+                            .child(div().h(px(2.5)).w(relative(0.76)).rounded(px(1.5)).bg(body_rule)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(div().h(px(2.5)).w(relative(0.88)).rounded(px(1.5)).bg(body_rule))
+                            .child(div().h(px(2.5)).w(relative(0.62)).rounded(px(1.5)).bg(body_rule)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.5))
+                                    .rounded(px(4.))
+                                    .bg(with_alpha(paper_bg, 0.88))
+                                    .text_size(px(11. * theme.scale))
+                                    .text_color(muted_ink)
+                                    .child(format!("{}", page_idx + 1)),
+                            ),
+                    ),
             );
         }
 

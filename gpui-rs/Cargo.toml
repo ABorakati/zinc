@@ -53,6 +53,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
 quick_cache = "0.6"
 hayro = "0.10"
+hayro-syntax = "0.10"
+memmap2 = "0.9"
 # Pure-Rust JS engine (copying tracing GC, OS mmap/VirtualAlloc 4 GiB-aligned heap) for optional citeproc-js on desktop.
 brimstone_core = { git = "https://github.com/ABorakati/brimstone", rev = "d756f875c53ac36452cf736cf16ae8ca184544fb", default-features = false, features = ["no_jemalloc", "alloc_error"] }
 # Unicode collation (CLDR data compiled in) for citeproc-js sorting on desktop.

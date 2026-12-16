@@ -369,6 +369,12 @@ pub struct ItemsPaneView {
     pub(crate) card_thumbs: crate::card_thumbs::CardThumbs,
     /// Previous frame's card list scroll position, used to detect scroll activity automatically.
     last_card_scroll_top: Option<ListOffset>,
+    /// Last observed vertical scroll direction for the card list (`+1` down, `-1` up, `0` initial).
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(dead_code, reason = "directional thumbnail prefetch is native-only")
+    )]
+    pub(crate) card_scroll_dir: i8,
     /// Previous frame's table scroll offset, used to detect scroll activity automatically.
     last_table_scroll_offset: Option<Point<Pixels>>,
     /// Rubber-band stretch when the list is scrolled past its first or last row.
@@ -535,6 +541,7 @@ impl ItemsPaneView {
             card_layout_key: None,
             card_thumbs: crate::card_thumbs::CardThumbs::new(),
             last_card_scroll_top: None,
+            card_scroll_dir: 0,
             last_table_scroll_offset: None,
             elastic: ElasticScroll::new(),
             _subscriptions: vec![sub_input, sub_state],
@@ -546,6 +553,14 @@ impl ItemsPaneView {
     pub(crate) fn note_scroll_activity(&self, cx: &mut Context<Self>) {
         zn_ui_theme::notify_scroll_activity();
         self.card_thumbs.note_scroll_activity(cx);
+    }
+
+    /// Record active scroll motion along with an estimated vertical pixel delta for velocity-aware
+    /// thumbnail promotion gating.
+    pub(crate) fn note_scroll_activity_with_delta(&self, delta_px: f32, cx: &mut Context<Self>) {
+        zn_ui_theme::notify_scroll_activity();
+        self.card_thumbs
+            .note_scroll_activity_with_delta(delta_px, cx);
     }
 
     fn detect_scroll_activity(
@@ -567,22 +582,47 @@ impl ItemsPaneView {
                 let cur = self.card_list_state.logical_scroll_top();
                 let prev = self.last_card_scroll_top.replace(cur);
                 if (same_rows || self.card_thumbs.is_scrolling())
-                    && prev.is_some_and(|p| {
-                        p.item_ix != cur.item_ix
-                            || (f32::from(p.offset_in_item) - f32::from(cur.offset_in_item)).abs()
-                                > 0.5
-                    })
+                    && let Some(p) = prev
+                    && (p.item_ix != cur.item_ix
+                        || (f32::from(p.offset_in_item) - f32::from(cur.offset_in_item)).abs()
+                            > 0.5)
                 {
-                    self.note_scroll_activity(cx);
+                    let dy_signed = if self.scrollbar.model.rows() == self.card_rows.len()
+                        && !self.card_rows.is_empty()
+                    {
+                        let cur_y = self
+                            .scrollbar
+                            .model
+                            .offset_of(cur.item_ix, f32::from(cur.offset_in_item));
+                        let prev_y = self
+                            .scrollbar
+                            .model
+                            .offset_of(p.item_ix, f32::from(p.offset_in_item));
+                        cur_y - prev_y
+                    } else {
+                        let item_delta = cur.item_ix as f32 - p.item_ix as f32;
+                        let off_delta =
+                            f32::from(cur.offset_in_item) - f32::from(p.offset_in_item);
+                        item_delta * 96.0 + off_delta
+                    };
+                    if dy_signed > 0.5 {
+                        self.card_scroll_dir = 1;
+                    } else if dy_signed < -0.5 {
+                        self.card_scroll_dir = -1;
+                    }
+                    self.note_scroll_activity_with_delta(dy_signed.abs(), cx);
                 }
             }
             ViewMode::Table => {
                 let cur = self.table_scroll_handle.0.borrow().base_handle.offset();
                 let prev = self.last_table_scroll_offset.replace(cur);
                 if same_rows
-                    && prev.is_some_and(|p| (f32::from(p.y) - f32::from(cur.y)).abs() > 0.5)
+                    && let Some(p) = prev
                 {
-                    self.note_scroll_activity(cx);
+                    let dy = (f32::from(p.y) - f32::from(cur.y)).abs();
+                    if dy > 0.5 {
+                        self.note_scroll_activity_with_delta(dy, cx);
+                    }
                 }
             }
         }
@@ -1165,9 +1205,10 @@ impl ItemsPaneView {
         if !in_fulltext && view_mode == ViewMode::Cards {
             crate::cards::sync_visible_thumb_keys(self, cx);
         }
-        // Promote up to MAX_GPU_UPLOADS_PER_FRAME newly completed thumbnails/favicons (visible
-        // cards first, bounded to 4 ms/frame), then drop evicted/cleared images from GPUI's GPU
-        // sprite atlas BEFORE painting so freed tiles can be reused immediately and never leak.
+        // Promote newly completed thumbnails/favicons using the velocity-aware scroll gate (0 on
+        // fast flicks, up to 2 visible-only on slow reading scrolls, up to 6 per 1.5 ms frame once
+        // settled), then drop evicted/cleared images from GPUI's GPU sprite atlas BEFORE painting
+        // so freed tiles can be reused immediately and never leak.
         self.card_thumbs.promote_ready_images(window);
         self.card_thumbs.drain_dropped_images(window);
 

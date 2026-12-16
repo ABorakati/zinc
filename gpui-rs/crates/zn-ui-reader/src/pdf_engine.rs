@@ -11,7 +11,7 @@ use hayro::hayro_interpret::{
     BlendMode, ClipPath, Context as InterpretContext, Device, DrawMode, DrawProps, Image,
     ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask, TransformExt, interpret_page,
 };
-use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
+use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 use hayro::hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, ObjRef, Object, ObjectIdentifier, String as PdfString,
 };
@@ -1375,35 +1375,29 @@ fn thumb_scale_for_dims(pt_w: f32, pt_h: f32, target_w: u32, target_h: u32) -> f
     min_scale.min(max_side_scale).clamp(0.05, 4.0)
 }
 
-/// Parse `bytes` once, inspect page 0 dimensions, compute a cover-fit thumbnail scale for
-/// `(target_w, target_h)` (capped to at most 512 px on the longer side), and rasterize page 0
-/// directly into a GPUI [`RenderImage`] (BGRA8, [`PageAppearance::Normal`]).
-///
-/// Works for both PDF files and plugin-rendered document formats (e.g. DjVu) without parsing the
-/// document a second time.
-pub fn rasterize_first_page_thumb(
-    bytes: &Arc<Vec<u8>>,
+/// Maximum PDF file size mapped for page-1 thumbnail rasterization (256 MiB).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_THUMB_MMAP_PDF_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum plugin-rendered document size read into memory for page-1 thumbnail rasterization (64 MiB).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_THUMB_PLUGIN_DOC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Shared page-0 cover-fit thumbnail rasterizer over any zero-copy [`PdfData`] backing
+/// (`Arc<Vec<u8>>` or `Arc<memmap2::Mmap>`), reusing per-thread `vello_cpu::Resources` scratch
+/// allocations across calls.
+fn rasterize_pdf_data_first_page_thumb(
+    data: PdfData,
+    password: Option<&str>,
     target_w: u32,
     target_h: u32,
 ) -> Option<Arc<RenderImage>> {
-    if bytes.is_empty() {
-        return None;
+    thread_local! {
+        static THUMB_VELLO_RESOURCES: std::cell::RefCell<Resources> =
+            std::cell::RefCell::new(Resources::default());
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(session) = crate::plugin_pages::session_for(bytes) {
-        let sizes = crate::plugin_pages::page_sizes(&session);
-        let (pt_w, pt_h) = sizes.first().copied()?;
-        let scale = thumb_scale_for_dims(pt_w, pt_h, target_w, target_h);
-        let (w, h, bgra) =
-            crate::plugin_pages::rasterize(&session, 0, scale, 0, PageAppearance::Normal)?;
-        let rgba_img = RgbaImage::from_raw(w, h, bgra)?;
-        return Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])));
-    }
-
-    let bytes_clone = Arc::clone(bytes);
-    let resolved_pw = resolve_password(bytes, None).map(Cow::into_owned);
+    let password_owned = password.map(str::to_owned);
     let (w, h, bgra) = catch_unwind(AssertUnwindSafe(move || {
-        let pdf = parse_pdf(bytes_clone, resolved_pw.as_deref()).ok()?;
+        let pdf = Pdf::new_with_password(data, password_owned.as_deref().unwrap_or("")).ok()?;
         let pages = pdf.pages();
         let page = pages.first()?;
         let (pw, ph) = page.render_dimensions();
@@ -1430,14 +1424,18 @@ pub fn rasterize_first_page_thumb(
         ctx.flush();
 
         let mut pm = Pixmap::new(ctx.width(), ctx.height());
-        ctx.render_with(
-            &mut pm,
-            &mut Resources::default(),
-            RasterizerSettings {
-                target_init: TargetInit::Clear(WHITE),
-                ..Default::default()
-            },
-        );
+        let raster_settings = RasterizerSettings {
+            target_init: TargetInit::Clear(WHITE),
+            ..Default::default()
+        };
+        THUMB_VELLO_RESOURCES.with(|cell| {
+            if let Ok(mut resources) = cell.try_borrow_mut() {
+                ctx.render_with(&mut pm, &mut resources, raster_settings);
+            } else {
+                let mut fallback = Resources::default();
+                ctx.render_with(&mut pm, &mut fallback, raster_settings);
+            }
+        });
         drop(ctx);
 
         let w = pm.width() as u32;
@@ -1451,6 +1449,76 @@ pub fn rasterize_first_page_thumb(
 
     let rgba_img = RgbaImage::from_raw(w, h, bgra)?;
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
+}
+
+/// Parse `bytes` once, inspect page 0 dimensions, compute a cover-fit thumbnail scale for
+/// `(target_w, target_h)` (capped to at most 512 px on the longer side), and rasterize page 0
+/// directly into a GPUI [`RenderImage`] (BGRA8, [`PageAppearance::Normal`]).
+///
+/// Works for both PDF files and plugin-rendered document formats (e.g. DjVu) without parsing the
+/// document a second time.
+pub fn rasterize_first_page_thumb(
+    bytes: &Arc<Vec<u8>>,
+    target_w: u32,
+    target_h: u32,
+) -> Option<Arc<RenderImage>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(session) = crate::plugin_pages::session_for(bytes) {
+        let sizes = crate::plugin_pages::page_sizes(&session);
+        let (pt_w, pt_h) = sizes.first().copied()?;
+        let scale = thumb_scale_for_dims(pt_w, pt_h, target_w, target_h);
+        let (w, h, bgra) =
+            crate::plugin_pages::rasterize(&session, 0, scale, 0, PageAppearance::Normal)?;
+        let rgba_img = RgbaImage::from_raw(w, h, bgra)?;
+        return Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])));
+    }
+
+    let resolved_pw = resolve_password(bytes, None).map(Cow::into_owned);
+    let data = PdfData::from(Arc::clone(bytes));
+    rasterize_pdf_data_first_page_thumb(data, resolved_pw.as_deref(), target_w, target_h)
+}
+
+/// Memory-map `path` read-only and rasterize page 0 into a cover-fit GPUI [`RenderImage`]
+/// (BGRA8, [`PageAppearance::Normal`]) without copying the entire PDF into a heap `Vec<u8>`.
+///
+/// Both the memory mapping and OS file handle are strictly dropped before returning so Windows
+/// callers can rename or delete the file immediately afterwards. Plugin-rendered document formats
+/// (such as DjVu) fall back to bounded byte loading and release their temporary plugin session
+/// before returning.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn rasterize_first_page_thumb_from_path(
+    path: &std::path::Path,
+    target_w: u32,
+    target_h: u32,
+) -> Option<Arc<RenderImage>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_THUMB_MMAP_PDF_BYTES {
+        return None;
+    }
+
+    if zn_ui_state::plugin_document_format("", path.file_name().and_then(|n| n.to_str())).is_some()
+    {
+        if meta.len() > MAX_THUMB_PLUGIN_DOC_BYTES {
+            return None;
+        }
+        let raw = std::fs::read(path).ok()?;
+        let bytes = Arc::new(raw);
+        let result = rasterize_first_page_thumb(&bytes, target_w, target_h);
+        crate::plugin_pages::release(&bytes);
+        return result;
+    }
+
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: `file` is a live read-only regular file handle; `Arc<Mmap>` (inside `PdfData`) and
+    // `file` are both dropped before returning so the read-only mapping is strictly call-scoped.
+    let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.ok()?;
+    let data = PdfData::from(Arc::new(mmap));
+    let image = rasterize_pdf_data_first_page_thumb(data, None, target_w, target_h);
+    drop(file);
+    image
 }
 
 /// Width and height (in points) of every page, read without extracting text or notes, so a
@@ -4306,5 +4374,123 @@ mod tests {
         .expect("blank crop");
         assert_eq!(img_blank.size(0).width.0, 50);
         assert_eq!(img_blank.size(0).height.0, 40);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_vector_text_test_pdf() -> Vec<u8> {
+        let stream = b"0.15 0.35 0.65 rg 48 620 516 110 re f\n\
+0.85 0.25 0.20 rg 72 480 200 80 re f\n\
+0 0 0 rg BT /F1 18 Tf 72 670 Td (Mmap Thumbnail Bit-Exact Proof) Tj ET\n";
+
+        let mut out = Vec::new();
+        let mut offsets = vec![0usize; 6];
+        out.extend_from_slice(b"%PDF-1.4\n");
+
+        offsets[1] = out.len();
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets[2] = out.len();
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [ 4 0 R ] /Count 1 >>\nendobj\n");
+        offsets[3] = out.len();
+        out.extend_from_slice(
+            b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        );
+        offsets[4] = out.len();
+        out.extend_from_slice(
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        );
+        offsets[5] = out.len();
+        out.extend_from_slice(
+            format!("5 0 obj\n<< /Length {} >>\nstream\n", stream.len()).as_bytes(),
+        );
+        out.extend_from_slice(stream);
+        out.extend_from_slice(b"endstream\nendobj\n");
+
+        let xref_off = out.len();
+        out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for off in &offsets[1..6] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+        out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mmap_first_page_thumb_is_bit_exact_and_releases_file_handle() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zinc_mmap_thumb_proof_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let pdf_bytes = build_vector_text_test_pdf();
+        let pdf_path = dir.join("sample.pdf");
+        let renamed_path = dir.join("sample_renamed.pdf");
+        std::fs::write(&pdf_path, &pdf_bytes).expect("write temp pdf");
+
+        let (w, h) = (240, 320);
+        let mem_img = rasterize_first_page_thumb(&Arc::new(pdf_bytes.clone()), w, h)
+            .expect("in-memory page-0 thumb should render");
+        let mmap_img = rasterize_first_page_thumb_from_path(&pdf_path, w, h)
+            .expect("mmap page-0 thumb should render");
+
+        assert_eq!(mmap_img.size(0), mem_img.size(0));
+        let mem_px = mem_img.as_bytes(0).expect("in-memory BGRA bytes");
+        let mmap_px = mmap_img.as_bytes(0).expect("mmap BGRA bytes");
+        assert_eq!(
+            mmap_px, mem_px,
+            "mmap and in-memory page-0 thumbnails must be bit-identical"
+        );
+        assert!(
+            mmap_px.chunks_exact(4).any(|px| px != [255, 255, 255, 255]),
+            "test PDF must render non-blank colored content"
+        );
+
+        // Repeat at a different size and back to verify thread-local `vello_cpu::Resources` reuse
+        // never leaks state across rasterizations.
+        let small_mmap = rasterize_first_page_thumb_from_path(&pdf_path, 128, 170)
+            .expect("second mmap thumb at smaller size");
+        let small_mem = rasterize_first_page_thumb(&Arc::new(pdf_bytes), 128, 170)
+            .expect("second in-memory thumb at smaller size");
+        assert_eq!(small_mmap.size(0), small_mem.size(0));
+        assert_eq!(small_mmap.as_bytes(0), small_mem.as_bytes(0));
+        let repeat_mmap = rasterize_first_page_thumb_from_path(&pdf_path, w, h)
+            .expect("repeat mmap thumb at original size");
+        assert_eq!(repeat_mmap.as_bytes(0), Some(mem_px));
+
+        // Prove both `Mmap` and `File` handles were dropped before returning (critical on Windows).
+        std::fs::rename(&pdf_path, &renamed_path)
+            .expect("rename must succeed immediately after mmap thumbnail returns");
+        std::fs::remove_file(&renamed_path)
+            .expect("remove_file must succeed immediately after rename");
+
+        // Empty, missing, directory, and corrupt files must return `None` without panicking or
+        // leaking handles.
+        let empty_path = dir.join("empty.pdf");
+        std::fs::write(&empty_path, b"").expect("write empty file");
+        assert!(rasterize_first_page_thumb_from_path(&empty_path, w, h).is_none());
+        std::fs::remove_file(&empty_path).expect("remove empty file");
+
+        let missing_path = dir.join("does_not_exist.pdf");
+        assert!(rasterize_first_page_thumb_from_path(&missing_path, w, h).is_none());
+        assert!(rasterize_first_page_thumb_from_path(&dir, w, h).is_none());
+
+        let corrupt_path = dir.join("corrupt.pdf");
+        let corrupt_renamed = dir.join("corrupt_renamed.pdf");
+        std::fs::write(&corrupt_path, b"not a valid pdf payload").expect("write corrupt file");
+        assert!(rasterize_first_page_thumb_from_path(&corrupt_path, w, h).is_none());
+        std::fs::rename(&corrupt_path, &corrupt_renamed)
+            .expect("corrupt file handle must also be released before returning");
+        std::fs::remove_file(&corrupt_renamed).expect("remove corrupt file");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

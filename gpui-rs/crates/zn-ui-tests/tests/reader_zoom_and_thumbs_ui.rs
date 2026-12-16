@@ -1151,3 +1151,164 @@ fn reader_toolbar_responsive_overflow_avoids_overlap_across_widths(cx: &mut Test
     );
     assert_primary_toolbar_no_overlap(&mut r, "1500px restored");
 }
+
+#[gpui::test]
+fn pdf_thumbnails_sweep_and_rapid_page_jumps_coalesce_without_dropping_scroll(
+    cx: &mut TestAppContext,
+) {
+    // 24-page PDF in a 600px-tall viewport so thumbnails span multiple viewport heights and
+    // sweeping / rapid jumps exercise bounded thumbnail workers and coalesced redraw timers.
+    let mut r = open_multi_page_reader(cx, "thumbs-sweep-and-coalesce", 24, 1200.0, 600.0);
+
+    r.reader
+        .update(r.cx, |v, cx| v.open_thumbnails_for_test(cx));
+    r.draw_frame();
+    assert!(
+        r.cx.read(|cx| r.reader.read(cx).sidebar_open_for_test()),
+        "thumbnail sidebar must be open"
+    );
+    assert_eq!(
+        r.cx.read(|cx| r.reader.read(cx).sidebar_tab_id_for_test()),
+        "thumbnails",
+        "active sidebar tab must be thumbnails"
+    );
+
+    let settle = |r: &mut ReaderRig<'_>, rounds: usize| {
+        for _ in 0..rounds {
+            r.cx.executor().advance_clock(Duration::from_millis(50));
+            r.cx.run_until_parked();
+            r.cx.update(|window, cx| {
+                let _ = window.simulate_next_frame(cx);
+            });
+            r.draw_frame();
+        }
+    };
+
+    // Allow initial visible thumbnails around page 0 to rasterize and coalesce cleanly.
+    settle(&mut r, 8);
+    assert_eq!(r.cx.read(|cx| r.reader.read(cx).current_page_for_test()), 0);
+    assert!(
+        r.cx.read(|cx| r.reader.read(cx).thumbs_scroll_offset_for_test()) < 1.0,
+        "thumbnails should remain at the top on page 1 after initial settle"
+    );
+
+    // 1. Sweep downward through the document while the thumbnail sidebar is open.
+    //    Background thumbnail completions and coalesced redraws must never drop or reset scroll.
+    let mut prev_thumbs_scroll = 0.0_f32;
+    for target_page in [2usize, 5, 9, 13, 17, 21] {
+        let page_top = r
+            .cx
+            .read(|cx| r.reader.read(cx).page_scroll_top_for_test(target_page))
+            .unwrap_or_else(|| panic!("page {target_page} should exist in canvas layout"));
+        let desired_y = page_top + 40.0;
+
+        r.reader
+            .update(r.cx, |v, cx| v.set_canvas_scroll_y_for_test(desired_y, cx));
+        r.draw_frame();
+        r.cx.update(|window, cx| {
+            let _ = window.simulate_next_frame(cx);
+        });
+        r.draw_frame();
+
+        // Drain background thumbnail workers and any 40ms coalesced notifications.
+        settle(&mut r, 6);
+
+        let actual_y = r
+            .cx
+            .read(|cx| r.reader.read(cx).canvas_scroll_offset_for_test().1);
+        assert!(
+            (actual_y - desired_y).abs() < 2.0,
+            "thumbnail sweep to page {target_page} dropped canvas scroll ({desired_y} -> {actual_y})"
+        );
+        let cur_page = r.cx.read(|cx| r.reader.read(cx).current_page_for_test());
+        assert!(
+            (target_page.saturating_sub(1)..=(target_page + 1).min(23)).contains(&cur_page),
+            "expected current_page near {target_page} during sweep, got {cur_page}"
+        );
+        let thumbs_y = r
+            .cx
+            .read(|cx| r.reader.read(cx).thumbs_scroll_offset_for_test());
+        assert!(
+            thumbs_y + 1.0 >= prev_thumbs_scroll,
+            "thumbnail sidebar scroll regressed during downward sweep ({prev_thumbs_scroll} -> {thumbs_y})"
+        );
+        prev_thumbs_scroll = thumbs_y;
+    }
+    assert!(
+        prev_thumbs_scroll > 200.0,
+        "sweeping to page 22 must scroll the thumbnail sidebar far down (got {prev_thumbs_scroll})"
+    );
+
+    // 2. Rapid page-jump storm across distant pages faster than the 40ms coalescing window.
+    //    Queued thumbnail work must coalesce cleanly without panicking, and land on the final page.
+    let final_page = 18usize;
+    for jump_page in [0usize, 22, 4, 19, 1, 23, 7, 15, 3, final_page] {
+        r.reader
+            .update(r.cx, |v, cx| v.go_to_page(jump_page, cx));
+        r.cx.executor().advance_clock(Duration::from_millis(5));
+        r.draw_frame();
+    }
+
+    // Drain all coalesced timers and bounded thumbnail workers after the burst.
+    settle(&mut r, 12);
+
+    assert_eq!(
+        r.cx.read(|cx| r.reader.read(cx).current_page_for_test()),
+        final_page,
+        "rapid page-jump burst must settle on final target page {final_page}"
+    );
+    assert_eq!(
+        r.cx.read(|cx| r.reader.read(cx).pending_scroll_target_for_test()),
+        None,
+        "pending_scroll_target must be consumed after settling"
+    );
+    let (anchor_page, _) = r.anchor(None);
+    assert_eq!(
+        anchor_page, final_page,
+        "viewport anchor must stay on final page {final_page} after jump storm"
+    );
+    let settled_canvas_y = r
+        .cx
+        .read(|cx| r.reader.read(cx).canvas_scroll_offset_for_test().1);
+    let settled_thumbs_y = r
+        .cx
+        .read(|cx| r.reader.read(cx).thumbs_scroll_offset_for_test());
+    assert!(
+        settled_thumbs_y > 100.0,
+        "thumbnail sidebar must follow final page {final_page} (got scroll {settled_thumbs_y})"
+    );
+
+    // Subsequent coalesced redraw frames must not perturb the settled scroll positions.
+    for _ in 0..4 {
+        r.cx.executor().advance_clock(Duration::from_millis(60));
+        r.cx.run_until_parked();
+        r.force_draw_frame();
+    }
+    let later_canvas_y = r
+        .cx
+        .read(|cx| r.reader.read(cx).canvas_scroll_offset_for_test().1);
+    let later_thumbs_y = r
+        .cx
+        .read(|cx| r.reader.read(cx).thumbs_scroll_offset_for_test());
+    assert!(
+        (later_canvas_y - settled_canvas_y).abs() < 1.0,
+        "canvas scroll drifted after thumbnail burst settled ({settled_canvas_y} -> {later_canvas_y})"
+    );
+    assert!(
+        (later_thumbs_y - settled_thumbs_y).abs() < 1.0,
+        "thumbnail sidebar scroll drifted after burst settled ({settled_thumbs_y} -> {later_thumbs_y})"
+    );
+
+    // 3. Jumping back to page 0 returns both canvas and thumbnail sidebar cleanly to the top.
+    r.reader.update(r.cx, |v, cx| v.go_to_page(0, cx));
+    settle(&mut r, 8);
+    assert_eq!(r.cx.read(|cx| r.reader.read(cx).current_page_for_test()), 0);
+    assert!(
+        r.cx.read(|cx| r.reader.read(cx).canvas_scroll_offset_for_test().1) < 24.0,
+        "jumping back to page 0 should return canvas near the top"
+    );
+    assert!(
+        r.cx.read(|cx| r.reader.read(cx).thumbs_scroll_offset_for_test()) < 10.0,
+        "jumping back to page 0 should return thumbnail sidebar near the top"
+    );
+}

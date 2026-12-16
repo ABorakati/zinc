@@ -31,6 +31,7 @@ use zn_cite::{
 use zn_cite_runtime::{
     generate_bbt_citekey, zotero_item_to_csl_json, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine,
 };
+use zn_db::db::attachments::resolve_stored_path_with_base;
 use zn_notes::sanitize::{
     decode_html_entities, escape_html_attr, escape_html_text, is_safe_href, is_safe_img_src,
 };
@@ -40,6 +41,8 @@ use zn_notes::{
 };
 use zn_pdf_annot::{read_pdf_annotations_json, write_pdf_annotations_json};
 use zn_sync::websync::zip::{write_zip, ZipWriteEntry};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_ui_reader::pdf_engine::{rasterize_first_page_thumb, rasterize_first_page_thumb_from_path};
 use zn_ui_reader::pdf_engine::{
     extract_single_page_pdf_bytes, register_memory_pdf, unregister_memory_pdf, PdfDocumentData,
 };
@@ -1868,4 +1871,287 @@ fn fuzz_hayagriva_csl_and_word_clusters() {
     });
 
     hayagriva_clear_cache();
+}
+
+// =================================================================================================
+// 9. Attachment Path Traversal Safety & First-Page PDF Thumbnail Equivalence (`zn-db` + `zn-ui-reader`)
+// =================================================================================================
+
+#[test]
+fn fuzz_resolve_stored_path_traversal_and_separators() {
+    const BASES: &[&str] = &[
+        "/tmp/zinc-lib/storage",
+        "/tmp/zinc-lib/storage/",
+        "C:\\Users\\demo\\Zinc\\storage",
+        "C:\\Users\\demo\\Zinc\\storage\\",
+        "C:/Users/demo/Zinc/storage",
+        "/",
+        "\\",
+    ];
+    const SEG_TOKENS: &[&str] = &[
+        "..",
+        ".",
+        "",
+        "paper.pdf",
+        "AB12CD34",
+        "sub",
+        "nested",
+        "Müller_2026.pdf",
+        "العربية.pdf",
+        "中文_研究.pdf",
+        "file\0null.pdf",
+        "ctrl\x07\n\r\t.pdf",
+        "..hidden",
+        "a..b",
+        "...",
+        "attachments:nested",
+    ];
+    const SEPS: &[&str] = &["/", "\\", "//", "\\\\", "/\\", "\\/"];
+    const NON_REL_PREFIXES: &[&str] = &[
+        "",
+        "Attachments:",
+        "attachments",
+        "storage:",
+        "file:///tmp/",
+        "/abs/path/",
+        "C:\\abs\\path\\",
+    ];
+
+    assert_eq!(resolve_stored_path_with_base(None, Some(BASES[0])), None);
+    assert_eq!(resolve_stored_path_with_base(Some(""), Some(BASES[0])), None);
+    assert_eq!(
+        resolve_stored_path_with_base(Some("attachments:a/b.pdf"), None),
+        None
+    );
+    assert_eq!(
+        resolve_stored_path_with_base(Some("attachments:a/b.pdf"), Some("")),
+        None
+    );
+
+    for escape in [
+        "attachments:",
+        "attachments:.",
+        "attachments:././",
+        "attachments:..",
+        "attachments:../secret.pdf",
+        "attachments:..\\secret.pdf",
+        "attachments:a/../../secret.pdf",
+        "attachments:a\\b\\..\\..\\..\\secret.pdf",
+        "attachments:a/b/../..",
+    ] {
+        for &base in BASES {
+            assert_eq!(
+                resolve_stored_path_with_base(Some(escape), Some(base)),
+                None,
+                "escaping or empty relative path {escape:?} must be rejected against {base:?}"
+            );
+        }
+    }
+
+    run_fuzz_target(
+        "fuzz_resolve_stored_path_traversal_and_separators",
+        |rng, _case_idx| {
+            let base = *rng.choose(BASES);
+            let seg_count = rng.gen_range_usize(0, 10);
+            let mut rel = String::new();
+            for i in 0..seg_count {
+                if i > 0 || rng.gen_bool() {
+                    rel.push_str(rng.choose(SEPS));
+                }
+                if rng.gen_usize(5) == 0 {
+                    rel.push_str(&rng.gen_mixed_utf8(4));
+                } else {
+                    rel.push_str(rng.choose(SEG_TOKENS));
+                }
+            }
+            let raw = format!("attachments:{rel}");
+
+            // Independent stack-depth oracle matching `attachments:` traversal safety.
+            let mut depth = 0usize;
+            let mut escaped = false;
+            let norm = rel.replace('\\', "/");
+            for seg in norm.split('/') {
+                match seg {
+                    "" | "." => {}
+                    ".." => {
+                        if depth == 0 {
+                            escaped = true;
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    _ => depth += 1,
+                }
+            }
+            let should_accept = !escaped && depth > 0;
+
+            let resolved = resolve_stored_path_with_base(Some(&raw), Some(base));
+            assert_eq!(
+                resolved.is_some(),
+                should_accept,
+                "traversal oracle mismatch for raw={raw:?}, base={base:?} -> {resolved:?}"
+            );
+
+            // Separator invariance: swapping `/` and `\` inside `<rel>` must yield identical results.
+            let all_fwd = format!("attachments:{}", rel.replace('\\', "/"));
+            let all_back = format!("attachments:{}", rel.replace('/', "\\"));
+            assert_eq!(
+                resolve_stored_path_with_base(Some(&all_fwd), Some(base)),
+                resolved,
+                "forward-slash normalization diverged for raw={raw:?}, base={base:?}"
+            );
+            assert_eq!(
+                resolve_stored_path_with_base(Some(&all_back), Some(base)),
+                resolved,
+                "backslash normalization diverged for raw={raw:?}, base={base:?}"
+            );
+
+            if let Some(ref out) = resolved {
+                let sep = if base.contains('\\') && !base.contains('/') {
+                    '\\'
+                } else {
+                    '/'
+                };
+                let other_sep = if sep == '\\' { '/' } else { '\\' };
+                let base_trimmed = base.trim_end_matches(['/', '\\']);
+                let expected_prefix = format!("{base_trimmed}{sep}");
+                assert!(
+                    out.starts_with(&expected_prefix),
+                    "resolved path {out:?} escaped base prefix {expected_prefix:?} (raw={raw:?})"
+                );
+                let suffix = &out[expected_prefix.len()..];
+                assert!(
+                    !suffix.is_empty(),
+                    "resolved path {out:?} had empty relative suffix for raw={raw:?}"
+                );
+                assert!(
+                    !suffix.contains(other_sep),
+                    "resolved suffix {suffix:?} retained unnormalized separator {other_sep:?}"
+                );
+                let out_segs: Vec<&str> = suffix.split(sep).collect();
+                assert_eq!(
+                    out_segs.len(),
+                    depth,
+                    "resolved segment count mismatch for raw={raw:?}: {out_segs:?}"
+                );
+                for seg in out_segs {
+                    assert!(
+                        !seg.is_empty() && seg != "." && seg != "..",
+                        "resolved suffix {suffix:?} contained forbidden segment {seg:?}"
+                    );
+                }
+            }
+
+            // Randomized non-`attachments:` prefixes pass through literally when non-empty and never panic.
+            let prefix = *rng.choose(NON_REL_PREFIXES);
+            let tail = rng.gen_mixed_utf8(8);
+            let literal = format!("{prefix}{tail}");
+            if !literal.starts_with("attachments:") {
+                let expected = if literal.is_empty() {
+                    None
+                } else {
+                    Some(literal.clone())
+                };
+                assert_eq!(
+                    resolve_stored_path_with_base(Some(&literal), Some(base)),
+                    expected,
+                    "literal path {literal:?} must pass through unchanged"
+                );
+            }
+        },
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fuzz_pdf_first_page_thumb_from_path_equivalence_and_safety() {
+    let base_pdf = Arc::new(build_minimal_valid_pdf());
+    let tmp = TempDirGuard::new("pdf-thumb-path");
+    let valid_pdf_path = tmp.path().join("valid.pdf");
+    fs::write(&valid_pdf_path, base_pdf.as_slice()).expect("write valid temp pdf");
+
+    run_fuzz_target(
+        "fuzz_pdf_first_page_thumb_from_path_equivalence_and_safety",
+        |rng, case_idx| {
+            let target_w = rng.gen_range_usize(16, 320) as u32;
+            let target_h = rng.gen_range_usize(16, 320) as u32;
+
+            // 1. Bit-exact equivalence between disk/mmap path rasterizer and in-memory rasterizer.
+            let from_mem = rasterize_first_page_thumb(&base_pdf, target_w, target_h)
+                .expect("valid minimal PDF must rasterize from memory");
+            let from_path =
+                rasterize_first_page_thumb_from_path(&valid_pdf_path, target_w, target_h)
+                    .expect("valid minimal PDF must rasterize from path");
+            let mem_size = from_mem.size(0);
+            let path_size = from_path.size(0);
+            assert_eq!(
+                path_size, mem_size,
+                "from_path vs from_mem size mismatch at target ({target_w}x{target_h})"
+            );
+            assert!(
+                path_size.width.0 > 0 && path_size.height.0 > 0,
+                "rasterized thumbnail must have positive dimensions ({path_size:?})"
+            );
+            let mem_bytes = from_mem
+                .as_bytes(0)
+                .expect("in-memory thumbnail must expose BGRA8 bytes");
+            let path_bytes = from_path
+                .as_bytes(0)
+                .expect("from-path thumbnail must expose BGRA8 bytes");
+            assert_eq!(
+                path_bytes.len(),
+                (path_size.width.0 as usize) * (path_size.height.0 as usize) * 4,
+                "BGRA8 byte length must equal width * height * 4"
+            );
+            assert_eq!(
+                path_bytes, mem_bytes,
+                "from_path vs from_mem BGRA8 pixel bytes mismatch at target ({target_w}x{target_h})"
+            );
+
+            // 2. Corrupted / truncated / random PDF byte slices written to a throwaway file must
+            //    never panic and must never leave the file locked against `fs::remove_file`.
+            let bad_bytes = match rng.gen_usize(4) {
+                0 => {
+                    let cut = rng.gen_usize(base_pdf.len());
+                    base_pdf[..cut].to_vec()
+                }
+                1 => rng.mutate_bytes(&base_pdf, 4096),
+                2 => format!(
+                    "%PDF-1.{}\n1 0 obj\n<< /Type /Catalog /Pages {} 0 R >>\nendobj\nxref\n0 {}\nstartxref\n{}\n%%EOF\n",
+                    rng.gen_usize(9),
+                    rng.gen_usize(50),
+                    rng.gen_usize(20),
+                    rng.gen_usize(99_999)
+                )
+                .into_bytes(),
+                _ => rng.gen_bytes(1024),
+            };
+            let corrupt_path = tmp.path().join(format!("corrupt-{case_idx}.pdf"));
+            fs::write(&corrupt_path, &bad_bytes).expect("write corrupt temp pdf");
+            let _ = rasterize_first_page_thumb_from_path(&corrupt_path, target_w, target_h);
+            fs::remove_file(&corrupt_path).unwrap_or_else(|err| {
+                panic!(
+                    "rasterize_first_page_thumb_from_path left temp file locked against removal ({}): {err}",
+                    corrupt_path.display()
+                )
+            });
+
+            // 3. Missing paths must cleanly return None without panicking.
+            if case_idx % 10 == 0 {
+                let missing = tmp.path().join(format!("missing-{case_idx}.pdf"));
+                assert!(
+                    rasterize_first_page_thumb_from_path(&missing, target_w, target_h).is_none(),
+                    "non-existent PDF path must return None"
+                );
+            }
+        },
+    );
+
+    // Ensure the valid temp PDF handle/mapping was also released cleanly after all runs.
+    fs::remove_file(&valid_pdf_path).unwrap_or_else(|err| {
+        panic!(
+            "valid temp PDF remained locked after rasterize_first_page_thumb_from_path ({}): {err}",
+            valid_pdf_path.display()
+        )
+    });
 }

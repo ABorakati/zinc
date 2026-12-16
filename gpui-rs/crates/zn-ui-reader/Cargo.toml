@@ -29,6 +29,8 @@ zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq.workspace = true
+memmap2.workspace = true
+hayro-syntax = { workspace = true, features = ["unsafe"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }

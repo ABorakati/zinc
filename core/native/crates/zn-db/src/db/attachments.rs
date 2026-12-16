@@ -21,6 +21,10 @@ pub struct AttachmentRow {
 pub struct PrimaryAttachment {
     pub key: String,
     pub content_type: String,
+    /// Raw `attachments.path` from SQLite for zero-SQLite in-process resolution.
+    /// Skipped in JSON serialization so HTTP/MCP responses stay unchanged and never leak host paths.
+    #[serde(skip)]
+    pub path: Option<String>,
 }
 
 pub fn content_rank(ct: Option<&str>) -> u8 {
@@ -42,6 +46,7 @@ pub fn pick_primary(children: &[(&str, Option<&str>)]) -> Option<PrimaryAttachme
             best = Some(PrimaryAttachment {
                 key: key.to_owned(),
                 content_type: ct.unwrap_or("").to_owned(),
+                path: None,
             });
         }
     }
@@ -249,6 +254,7 @@ mod tests {
             Some(PrimaryAttachment {
                 key: "A3".into(),
                 content_type: "application/pdf".into(),
+                path: None,
             })
         );
         assert_eq!(
@@ -275,6 +281,88 @@ mod tests {
             resolve_stored_path_with_base(Some("attachments:file.pdf"), None),
             None
         );
+    }
+
+    #[test]
+    fn exhaustive_path_traversal_isolation_proof() {
+        const ALPHABET: [&str; 5] = ["", ".", "..", "a", "b"];
+        const SEPARATORS: [&str; 2] = ["/", "\\"];
+        const BASES: [(&str, char); 2] = [("/vault/base", '/'), (r"C:\vault\base", '\\')];
+
+        for &(base, base_sep) in &BASES {
+            let expected_prefix = format!("{base}{base_sep}");
+            let mut total_checked = 0usize;
+            let mut len5_checked = 0usize;
+            let mut accepted = 0usize;
+            let mut rejected = 0usize;
+
+            for len in 1..=5usize {
+                let total_seqs = ALPHABET.len().pow(len as u32);
+                for sep in SEPARATORS {
+                    for mut code in 0..total_seqs {
+                        let mut segs = Vec::with_capacity(len);
+                        for _ in 0..len {
+                            segs.push(ALPHABET[code % ALPHABET.len()]);
+                            code /= ALPHABET.len();
+                        }
+
+                        // Algebraic specification: accepted iff every prefix has
+                        // normal_count >= dotdot_count AND final normal_count > dotdot_count.
+                        let mut normal_count = 0usize;
+                        let mut dotdot_count = 0usize;
+                        let mut prefix_safe = true;
+                        for &seg in &segs {
+                            match seg {
+                                "" | "." => {}
+                                ".." => dotdot_count += 1,
+                                _ => normal_count += 1,
+                            }
+                            if normal_count < dotdot_count {
+                                prefix_safe = false;
+                            }
+                        }
+                        let should_accept = prefix_safe && normal_count > dotdot_count;
+
+                        let rel = segs.join(sep);
+                        let raw = format!("{RELATIVE_PREFIX}{rel}");
+                        let actual = resolve_stored_path_with_base(Some(&raw), Some(base));
+
+                        assert_eq!(
+                            actual.is_some(),
+                            should_accept,
+                            "algebraic mismatch for base={base:?} sep={sep:?} segs={segs:?} raw={raw:?} actual={actual:?}"
+                        );
+
+                        if let Some(resolved) = actual {
+                            accepted += 1;
+                            assert!(
+                                resolved.starts_with(base) && resolved.starts_with(&expected_prefix),
+                                "resolved path {resolved:?} does not strictly begin with base {base:?} (raw={raw:?})"
+                            );
+                            assert!(
+                                resolved.len() > expected_prefix.len(),
+                                "resolved path {resolved:?} must descend strictly below base {base:?}"
+                            );
+                            assert!(
+                                resolved.split(['/', '\\']).all(|comp| comp != ".."),
+                                "resolved path {resolved:?} leaked a '..' component (raw={raw:?})"
+                            );
+                        } else {
+                            rejected += 1;
+                        }
+
+                        total_checked += 1;
+                        if len == 5 {
+                            len5_checked += 1;
+                        }
+                    }
+                }
+            }
+
+            assert_eq!(len5_checked, 5usize.pow(5) * 2);
+            assert_eq!(total_checked, (5 + 25 + 125 + 625 + 3125) * 2);
+            assert!(accepted > 0 && rejected > 0);
+        }
     }
 
     #[test]

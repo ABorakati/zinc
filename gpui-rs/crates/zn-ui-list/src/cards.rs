@@ -1367,9 +1367,13 @@ fn can_defer_non_structural_reload(
         && next_items.first().map(|it| it.key.as_str()) == prev.first_item_key.as_deref()
 }
 
-/// Update `card_thumbs` with the PDF attachment keys currently visible (plus a small buffer) in
-/// the card viewport so background decoding and frame-paced GPU promotion prioritize on-screen cards.
-pub(crate) fn sync_visible_thumb_keys(this: &ItemsPaneView, cx: &Context<ItemsPaneView>) {
+/// Update `card_thumbs` with the PDF attachment keys currently visible (plus near-edge buffer)
+/// and pre-warm a directional prefetch band (`+16` rows ahead in scroll direction, `+4` rows
+/// behind; on initial load before scrolling, first `24` rows below the viewport).
+pub(crate) fn sync_visible_thumb_keys(
+    this: &mut ItemsPaneView,
+    cx: &mut Context<ItemsPaneView>,
+) {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (this, cx);
@@ -1377,12 +1381,6 @@ pub(crate) fn sync_visible_thumb_keys(this: &ItemsPaneView, cx: &Context<ItemsPa
     #[cfg(not(target_arch = "wasm32"))]
     {
         if this.card_rows.is_empty() {
-            this.card_thumbs
-                .set_visible_attachment_keys(std::iter::empty());
-            return;
-        }
-        let st = this.state.read(cx);
-        if matches!(st.card_tile_mode, CardTileMode::Off) {
             this.card_thumbs
                 .set_visible_attachment_keys(std::iter::empty());
             return;
@@ -1401,17 +1399,101 @@ pub(crate) fn sync_visible_thumb_keys(this: &ItemsPaneView, cx: &Context<ItemsPa
         } else {
             (start_row + 20).min(row_count)
         };
-        let vis_start = start_row.saturating_sub(2);
-        let keys = this.card_rows[vis_start..end_row]
-            .iter()
-            .filter_map(|row| {
+        let vis_start = start_row.saturating_sub(2).min(end_row);
+
+        // Directional prefetch band without widening GPUI's `ListState` overdraw:
+        // - Initial load (dir == 0): pre-warm first 24 rows below the viewport.
+        // - Scrolling down (dir > 0): +16 rows ahead (below), +4 rows behind (above).
+        // - Scrolling up (dir < 0): +16 rows ahead (above), +4 rows behind (below).
+        let (prefetch_above_start, prefetch_below_end) = match this.card_scroll_dir {
+            d if d < 0 => (
+                vis_start.saturating_sub(16),
+                (end_row + 4).min(row_count),
+            ),
+            d if d > 0 => (
+                vis_start.saturating_sub(4),
+                (end_row + 16).min(row_count),
+            ),
+            _ => (
+                vis_start.saturating_sub(4),
+                (end_row + 24).min(row_count),
+            ),
+        };
+
+        let (tile_w, tile_h, prefetch_targets) = {
+            let st = this.state.read(cx);
+            let cfg = st.card_view_config();
+            if matches!(cfg.tile, CardTileMode::Off) {
+                this.card_thumbs
+                    .set_visible_attachment_keys(std::iter::empty());
+                return;
+            }
+            let (tile_w, tile_h) = if cfg.density == CardDensity::Compact {
+                (40.0, 52.0)
+            } else {
+                (44.0, 58.0)
+            };
+
+            // Visible set stays strictly on-screen + near-edge so visible cards always beat
+            // prefetched cards in queue scheduling, eviction, and GPU promotion.
+            let keys = this.card_rows[vis_start..end_row]
+                .iter()
+                .filter_map(|row| {
+                    let CardListRow::Item { item_index, .. } = row else {
+                        return None;
+                    };
+                    let item = st.items.get(*item_index)?;
+                    crate::card_thumbs::pdf_attachment_key(item)
+                });
+            this.card_thumbs.set_visible_attachment_keys(keys);
+
+            // Collect uncached directional prefetch rows ordered farthest-to-nearest in the
+            // scroll direction so LIFO workers decode the closest incoming cards first.
+            let mut targets: Vec<(String, Option<String>)> = Vec::new();
+            let push_row = |row: &CardListRow, out: &mut Vec<(String, Option<String>)>| {
                 let CardListRow::Item { item_index, .. } = row else {
-                    return None;
+                    return;
                 };
-                let item = st.items.get(*item_index)?;
-                crate::card_thumbs::pdf_attachment_key(item)
-            });
-        this.card_thumbs.set_visible_attachment_keys(keys);
+                let Some(item) = st.items.get(*item_index) else {
+                    return;
+                };
+                if let Some((att_key, path_hint)) =
+                    crate::card_thumbs::pdf_attachment_key_and_path(item)
+                    && !this.card_thumbs.has_exact_pdf_thumb(att_key, tile_w)
+                {
+                    out.push((att_key.to_owned(), path_hint.map(str::to_owned)));
+                }
+            };
+
+            if this.card_scroll_dir < 0 {
+                for row in this.card_rows[end_row..prefetch_below_end].iter().rev() {
+                    push_row(row, &mut targets);
+                }
+                for row in &this.card_rows[prefetch_above_start..vis_start] {
+                    push_row(row, &mut targets);
+                }
+            } else {
+                for row in &this.card_rows[prefetch_above_start..vis_start] {
+                    push_row(row, &mut targets);
+                }
+                for row in this.card_rows[end_row..prefetch_below_end].iter().rev() {
+                    push_row(row, &mut targets);
+                }
+            }
+
+            (tile_w, tile_h, targets)
+        };
+
+        for (att_key, path_hint) in &prefetch_targets {
+            this.card_thumbs.request_pdf_thumb_with_hint(
+                att_key,
+                path_hint.as_deref(),
+                tile_w,
+                tile_h,
+                &this.state,
+                cx,
+            );
+        }
     }
 }
 
@@ -1839,10 +1921,26 @@ fn render_card_item_row(
             } else {
                 resolve_card_tile(item, cfg.tile, webpage.as_deref())
             };
-            (cfg, webpage, tile)
+            let tile_w = if cfg.density == CardDensity::Compact {
+                40.0
+            } else {
+                44.0
+            };
+            let pdf_path_hint = if matches!(tile, Some(CardTile::Pdf { .. })) {
+                crate::card_thumbs::pdf_attachment_key_and_path(item).and_then(|(key, path)| {
+                    if this.card_thumbs.has_exact_pdf_thumb(key, tile_w) {
+                        None
+                    } else {
+                        path.map(str::to_owned)
+                    }
+                })
+            } else {
+                None
+            };
+            (cfg, webpage, tile, pdf_path_hint)
         })
     };
-    let Some((cfg, webpage, tile)) = prepared else {
+    let Some((cfg, webpage, tile, pdf_path_hint)) = prepared else {
         return div().w_full().into_any_element();
     };
     let m = CardMetrics::new(cfg.density == CardDensity::Compact, theme.scale);
@@ -1851,8 +1949,14 @@ fn render_card_item_row(
     let mut site_favicon = None;
     match &tile {
         Some(CardTile::Pdf { att_key, .. }) => {
-            this.card_thumbs
-                .request_pdf_thumb(att_key, m.tile_w, m.tile_h, &this.state, cx);
+            this.card_thumbs.request_pdf_thumb_with_hint(
+                att_key,
+                pdf_path_hint.as_deref(),
+                m.tile_w,
+                m.tile_h,
+                &this.state,
+                cx,
+            );
             pdf_image = this.card_thumbs.cached_pdf_thumb(att_key, m.tile_w);
         }
         Some(CardTile::Site { host, .. }) => {
