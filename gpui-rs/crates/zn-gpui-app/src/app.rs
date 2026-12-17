@@ -1496,6 +1496,12 @@ impl ZincApp {
             self.sync_section_state(cx);
             self.dragging_pane = None;
             cx.notify();
+            return;
+        }
+        if !closed_overlay {
+            // Nothing app-wide to close: let Esc reach the focused view (a search box clears or
+            // closes, the reader closes Find). This binding outranks every other Esc binding.
+            cx.propagate();
         }
     }
 

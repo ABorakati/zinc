@@ -9,8 +9,9 @@ use std::time::Duration;
 use gpui::{
     AppContext as _, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size,
 };
+use zn_gpui_app::ZincApp;
 use zn_ui_reader::{ReaderView, register_memory_pdf};
-use zn_ui_state::AppState;
+use zn_ui_state::{ActiveTab, AppState, ReaderTabInfo};
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 
 struct Rig<'a> {
@@ -365,4 +366,112 @@ fn find_reaches_pages_past_the_first_hundred_and_twenty(cx: &mut TestAppContext)
     // Every page is searched once the background reading is done.
     rig.type_query("water");
     assert_eq!(rig.matches().len(), 260);
+}
+
+/// Esc in the whole app (with its own Esc shortcut for closing menus and dialogs) closes Find,
+/// from the search box and from the page, and takes the highlights with it.
+#[gpui::test]
+fn escape_closes_find_in_the_full_app(cx: &mut TestAppContext) {
+    let path = "mem://reader-find-escape.pdf".to_owned();
+    register_memory_pdf(&path, text_pdf(3));
+    let fixture = TempLibraryFixture::empty("find-escape").expect("temp library fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    cx.executor().allow_parking();
+    let app_state = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open temp library");
+    cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let st = state.clone();
+    let (app, vcx) = cx.add_window_view(move |_, cx| ZincApp::new(st, cx));
+    vcx.simulate_resize(size(px(1500.0), px(900.0)));
+    let draw = |vcx: &mut VisualTestContext| {
+        vcx.executor().advance_clock(Duration::from_millis(200));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+    };
+    state.update(vcx, |st, cx| {
+        st.reader_tabs.push(ReaderTabInfo {
+            id: "TAB_FIND_ESCAPE".to_owned(),
+            item_key: "ITEM_FIND_ESCAPE".to_owned(),
+            title: "Find Escape PDF".to_owned(),
+            file_path: Some(path),
+            content_type: "application/pdf".to_owned(),
+        });
+        st.active_tab = ActiveTab::Reader("TAB_FIND_ESCAPE".to_owned());
+        cx.notify();
+    });
+    draw(vcx);
+    let reader = vcx
+        .read(|cx| app.read(cx).active_reader_for_test(cx))
+        .expect("the PDF tab has a reader");
+    for _ in 0..50 {
+        draw(vcx);
+        if vcx.read(|cx| reader.read(cx).is_ready_for_test()) {
+            break;
+        }
+    }
+    assert!(vcx.read(|cx| reader.read(cx).is_ready_for_test()));
+    reader.update(vcx, |v, cx| v.set_reading_view(false, cx));
+    let find_open =
+        |vcx: &mut VisualTestContext| vcx.read(|cx| reader.read(cx).find_state_for_test(cx).0);
+
+    // 1. Esc in the search box.
+    reader.update(vcx, |v, cx| v.open_find_for_test(cx));
+    draw(vcx);
+    reader.update(vcx, |v, cx| v.type_find_query_for_test("water", cx));
+    draw(vcx);
+    assert!(vcx.debug_bounds("reader-find-highlight-active").is_some());
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(!find_open(vcx), "Esc in the search box must close Find");
+    assert!(
+        vcx.debug_bounds("reader-find-highlight-active").is_none(),
+        "Esc must take the highlights off the page"
+    );
+
+    // 2. Esc with the page focused.
+    reader.update(vcx, |v, cx| v.open_find_for_test(cx));
+    draw(vcx);
+    assert!(vcx.debug_bounds("reader-find-highlight-active").is_some());
+    let r = reader.clone();
+    vcx.update(|window, cx| r.update(cx, |r, cx| r.focus_for_test(window, cx)));
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(!find_open(vcx), "Esc on the page must close Find");
+    assert!(vcx.debug_bounds("reader-find-highlight-active").is_none());
+
+    // 2b. Esc in the search box that drops down on a narrow window.
+    vcx.simulate_resize(size(px(700.0), px(900.0)));
+    reader.update(vcx, |v, cx| v.open_find_for_test(cx));
+    draw(vcx);
+    assert!(vcx.debug_bounds("reader-find-dropdown-field").is_some());
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(
+        !find_open(vcx),
+        "Esc in the drop-down search box must close Find"
+    );
+    assert!(vcx.debug_bounds("reader-find-dropdown").is_none());
+    vcx.simulate_resize(size(px(1500.0), px(900.0)));
+    draw(vcx);
+
+    // 3. Esc still closes an open menu first, and leaves Find alone.
+    reader.update(vcx, |v, cx| v.open_find_for_test(cx));
+    draw(vcx);
+    state.update(vcx, |st, cx| {
+        st.notification_tray_open = true;
+        cx.notify();
+    });
+    draw(vcx);
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(!vcx.read(|cx| state.read(cx).notification_tray_open));
+    assert!(
+        find_open(vcx),
+        "the first Esc closes the open panel, not Find"
+    );
 }
