@@ -19,8 +19,12 @@ use super::*;
 use crate::find_text::{MAX_FIND_MATCHES, PageFindText, normalize_query};
 use crate::pdf_engine::OPEN_WORD_PAGES;
 
-/// Pages read from the file per background step.
+/// Pages read from the file per background step. Kept smaller on `wasm32`, where the
+/// background executor shares the browser main thread, so typing stays responsive.
+#[cfg(not(target_arch = "wasm32"))]
 const FETCH_BATCH: usize = 32;
+#[cfg(target_arch = "wasm32")]
+const FETCH_BATCH: usize = 6;
 /// Height of one row in the list of matches, before the theme's scale.
 const RESULT_ROW_H: f32 = 62.0;
 /// Widest the drop-down gets, before the theme's scale.
@@ -29,8 +33,8 @@ const DROPDOWN_W: f32 = 380.0;
 /// The searchable text of the open document's pages.
 #[derive(Default)]
 pub(super) struct FindIndex {
-    /// The document the text was built from (its address), so a reload starts again.
-    doc_key: usize,
+    /// Monotonic document generation the text was built from, so a reload always starts fresh.
+    doc_generation: u64,
     built: bool,
     /// One entry per page; `None` until the page's text is known (or when it has none).
     pages: Vec<Option<PageFindText>>,
@@ -90,8 +94,8 @@ impl ReaderView {
             self.find_ui.index = FindIndex::default();
             return;
         };
-        let key = Arc::as_ptr(&doc) as usize;
-        if self.find_ui.index.built && self.find_ui.index.doc_key == key {
+        let generation = self.doc_generation;
+        if self.find_ui.index.built && self.find_ui.index.doc_generation == generation {
             return;
         }
         let count = doc.page_count();
@@ -104,10 +108,10 @@ impl ReaderView {
             }
             pages.push(text);
         }
-        let task =
-            (!pending.is_empty()).then(|| Self::read_pages_for_find(doc, key, pending.clone(), cx));
+        let task = (!pending.is_empty())
+            .then(|| Self::read_pages_for_find(doc, generation, pending.clone(), cx));
         self.find_ui.index = FindIndex {
-            doc_key: key,
+            doc_generation: generation,
             built: true,
             pages,
             pending,
@@ -118,7 +122,7 @@ impl ReaderView {
 
     fn read_pages_for_find(
         doc: Arc<PdfDocumentData>,
-        key: usize,
+        generation: u64,
         pending: Vec<usize>,
         cx: &mut Context<Self>,
     ) -> Task<()> {
@@ -139,7 +143,9 @@ impl ReaderView {
                     })
                     .await;
                 let alive = this
-                    .update(cx, |view, cx| view.add_find_pages(key, batch_len, made, cx))
+                    .update(cx, |view, cx| {
+                        view.add_find_pages(generation, batch_len, made, cx)
+                    })
                     .is_ok();
                 if !alive {
                     return;
@@ -151,12 +157,12 @@ impl ReaderView {
     /// Take in pages read in the background, adding their matches for the current search.
     fn add_find_pages(
         &mut self,
-        key: usize,
+        generation: u64,
         batch_len: usize,
         made: Vec<(usize, PageFindText)>,
         cx: &mut Context<Self>,
     ) {
-        if self.find_ui.index.doc_key != key {
+        if self.find_ui.index.doc_generation != generation {
             return;
         }
         self.find_ui.index.fetched += batch_len;
@@ -372,7 +378,8 @@ impl ReaderView {
             .bg(theme.popover)
             .shadow(theme.raised_shadow())
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation());
         if with_field {
             card = card.child(
                 div()

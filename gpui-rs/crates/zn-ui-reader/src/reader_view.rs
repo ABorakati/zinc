@@ -1509,6 +1509,8 @@ pub struct ReaderView {
     pub(crate) active_match_idx: usize,
     /// Searchable page text, the list of matches and its scroll place (see `find_results.rs`).
     find_ui: find_results::FindUi,
+    /// Monotonic counter incremented each time `self.doc` is replaced.
+    doc_generation: u64,
 
     rendered_pages: HashMap<RenderKey, Arc<RenderImage>>,
     stale_page_cache: HashMap<usize, Arc<RenderImage>>,
@@ -1946,6 +1948,8 @@ impl ReaderView {
                 }
                 TextInputEvent::Cancel => {
                     this.clear_find_query(cx);
+                    this.find_ui.refocus_reader = true;
+                    cx.notify();
                 }
             }),
         );
@@ -2151,6 +2155,7 @@ impl ReaderView {
             find_matches: Vec::new(),
             active_match_idx: 0,
             find_ui: find_results::FindUi::default(),
+            doc_generation: 0,
             rendered_pages: HashMap::new(),
             stale_page_cache: HashMap::new(),
             pending_pages: HashSet::new(),
@@ -2440,6 +2445,8 @@ impl ReaderView {
                     view.last_scroll_y = view.pending_saved_scroll_y.max(0.0);
                     let doc_ptr = Arc::as_ptr(&doc) as usize;
                     view.doc = Some(Arc::clone(&doc));
+                    view.doc_generation = view.doc_generation.wrapping_add(1);
+                    view.find_ui.index = find_results::FindIndex::default();
                     view.ensure_reading_figures();
                     view.reading_cache.borrow_mut().install_prebuilt_model(
                         doc_ptr,
@@ -2820,6 +2827,7 @@ impl ReaderView {
             self.enqueue_gpu_drop(img);
         }
         self.thumb_queue.clear_generation();
+        self.find_ui.index = find_results::FindIndex::default();
         self.last_canvas_scale_x100 = None;
         self.last_canvas_rotation = self.rotation;
         self.last_canvas_appearance = self.appearance;
@@ -3012,6 +3020,7 @@ impl ReaderView {
         let clamped_page = page_idx.min(self.page_count().saturating_sub(1));
         if let Some(q) = query_opt.filter(|s| !s.trim().is_empty()) {
             self.find_open = true;
+            self.find_ui.results_open = true;
             self.find_input
                 .update(cx, |inp, cx| inp.set_text(q.clone(), cx));
             self.sidebar_find_input
@@ -3025,6 +3034,9 @@ impl ReaderView {
                     .find(|(_, m)| m.page == clamped_page)
                 {
                     self.active_match_idx = m_idx;
+                    self.find_ui
+                        .results_scroll
+                        .scroll_to_item(m_idx, gpui::ScrollStrategy::Nearest);
                     let y_frac = m
                         .rects
                         .first()
@@ -4242,7 +4254,12 @@ impl ReaderView {
                             view.page_rotations.clear();
                             view.current_page = view.current_page.min(view.page_order.len().saturating_sub(1));
                             view.doc = Some(doc);
+                            view.doc_generation = view.doc_generation.wrapping_add(1);
                             view.clear_all_caches_for_document_reload();
+                            if !view.find_query.trim().is_empty() {
+                                let q = view.find_query.clone();
+                                view.run_find(q, cx);
+                            }
                             view.pending_scroll_target = Some((view.current_page, 0.0));
                             view.persist_session();
                             view.state.update(cx, |state, cx| {
