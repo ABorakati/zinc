@@ -51,7 +51,7 @@ use crate::pdf_engine::{
 use crate::reading_view::{
     ReadingFigureAsset, ReadingLightbox, ReadingLightboxTable, ReadingViewAction, ReadingViewCache,
     ReadingViewOptions, build_reading_doc_model_off_thread, canonical_figure_key,
-    render_reading_view_cached, request_reading_child_jump,
+    render_reading_view_cached, request_reading_child_jump, request_reading_child_jump_at,
 };
 use crate::references_engine::{
     CitedByEntry, ExtractedReference, ReaderDocumentAnalysis, demo_cited_by_for_title,
@@ -2925,18 +2925,32 @@ impl ReaderView {
                                         view.doc_intel.links_by_page.as_slice(),
                                         prebuilt,
                                     );
-                                    if view.reading_view
-                                        && let Some((rp, yf)) = pending_pos
-                                    {
-                                        let child_idx = view
-                                            .reading_cache
-                                            .borrow()
-                                            .child_for_pdf_position(rp, yf);
-                                        if let Some(child_idx) = child_idx
-                                            && let Some(new_y) = request_reading_child_jump(
+                                    if view.reading_view {
+                                        if let Some((rp, yf)) = pending_pos {
+                                            let child_idx = view
+                                                .reading_cache
+                                                .borrow()
+                                                .child_for_pdf_position(rp, yf);
+                                            if let Some(child_idx) = child_idx
+                                                && let Some(new_y) = request_reading_child_jump(
+                                                    &view.reading_ref_bounds,
+                                                    &view.reading_scroll,
+                                                    child_idx,
+                                                    false,
+                                                )
+                                            {
+                                                view.last_scroll_y = new_y;
+                                            }
+                                        } else if view.find_highlights_shown()
+                                            && let Some(m) =
+                                                view.find_matches.get(view.active_match_idx)
+                                            && let Some(target) =
+                                                view.reading_cache.borrow().resolve_search_match(m)
+                                            && let Some(new_y) = request_reading_child_jump_at(
                                                 &view.reading_ref_bounds,
                                                 &view.reading_scroll,
-                                                child_idx,
+                                                target.child_index,
+                                                target.intra_frac,
                                                 false,
                                             )
                                         {
@@ -3116,8 +3130,37 @@ impl ReaderView {
         let target = self
             .display_page_for_raw(raw_or_display_page)
             .unwrap_or_else(|| raw_or_display_page.min(count - 1));
+        let clamped_y = y_frac.clamp(0.0, 1.0);
         self.current_page = target;
-        self.pending_scroll_target = Some((target, y_frac.clamp(0.0, 1.0)));
+        if self.reading_view {
+            self.pending_scroll_target = None;
+            let raw_page = self.raw_page_index(target);
+            if !self.reading_tier_a_loading && self.doc.is_some() {
+                self.ensure_reading_figures();
+                self.reading_cache.borrow_mut().ensure_model(
+                    &self.title,
+                    self.doc.as_deref(),
+                    &self.reading_figures_cache,
+                    self.doc_intel.links_by_page.as_slice(),
+                );
+            }
+            let child_idx = self
+                .reading_cache
+                .borrow()
+                .child_for_pdf_position(raw_page, clamped_y);
+            if let Some(child_idx) = child_idx
+                && let Some(new_y) = request_reading_child_jump(
+                    &self.reading_ref_bounds,
+                    &self.reading_scroll,
+                    child_idx,
+                    false,
+                )
+            {
+                self.last_scroll_y = new_y;
+            }
+        } else {
+            self.pending_scroll_target = Some((target, clamped_y));
+        }
         cx.notify();
     }
 
@@ -6367,14 +6410,8 @@ impl ReaderView {
             self.find_ui
                 .results_scroll
                 .scroll_to_item(0, gpui::ScrollStrategy::Top);
-            if let Some(first) = self.find_matches.first() {
-                let target_page = first.page;
-                let y_frac = first
-                    .rects
-                    .first()
-                    .map(|r| (r.y - 0.18).clamp(0.0, 0.85))
-                    .unwrap_or(0.0);
-                self.go_to_page_at(target_page, y_frac, cx);
+            if !self.find_matches.is_empty() {
+                self.jump_to_find_match(0, cx);
                 return;
             }
         } else {
@@ -6400,7 +6437,39 @@ impl ReaderView {
         self.find_ui
             .results_scroll
             .scroll_to_item(idx, gpui::ScrollStrategy::Nearest);
-        let m = &self.find_matches[idx];
+        let m = self.find_matches[idx].clone();
+        if self.reading_view {
+            let count = self.page_count();
+            if count > 0 {
+                self.current_page = self
+                    .display_page_for_raw(m.page)
+                    .unwrap_or_else(|| m.page.min(count - 1));
+            }
+            self.pending_scroll_target = None;
+            if !self.reading_tier_a_loading && self.doc.is_some() {
+                self.ensure_reading_figures();
+                self.reading_cache.borrow_mut().ensure_model(
+                    &self.title,
+                    self.doc.as_deref(),
+                    &self.reading_figures_cache,
+                    self.doc_intel.links_by_page.as_slice(),
+                );
+            }
+            let target = self.reading_cache.borrow().resolve_search_match(&m);
+            if let Some(target) = target
+                && let Some(new_y) = request_reading_child_jump_at(
+                    &self.reading_ref_bounds,
+                    &self.reading_scroll,
+                    target.child_index,
+                    target.intra_frac,
+                    false,
+                )
+            {
+                self.last_scroll_y = new_y;
+            }
+            cx.notify();
+            return;
+        }
         let page = m.page;
         let y_frac = m
             .rects

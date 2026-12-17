@@ -40,6 +40,8 @@ struct Span {
     /// Where the word sits on the page (normalized, top-left), with its line number. `None` for
     /// text that came without positions.
     rect: Option<(NormalizedRect, u32)>,
+    /// Index of this word in `PdfDocumentData::page_words[page]`, when built from extracted words.
+    word_index: Option<u32>,
 }
 
 /// One page's searchable text.
@@ -54,7 +56,7 @@ impl PageFindText {
     /// `None` when the page has no text.
     pub fn from_words(words: &[TextWord]) -> Option<Self> {
         let mut out = Self::with_capacity(words.len());
-        for w in words {
+        for (idx, w) in words.iter().enumerate() {
             out.push_word(
                 &w.text,
                 Some((
@@ -66,6 +68,7 @@ impl PageFindText {
                     },
                     w.line,
                 )),
+                Some(idx as u32),
             );
         }
         (!out.spans.is_empty()).then_some(out)
@@ -76,7 +79,7 @@ impl PageFindText {
     pub fn from_plain(text: &str) -> Option<Self> {
         let mut out = Self::with_capacity(text.len() / 6);
         for word in text.split_whitespace() {
-            out.push_word(word, None);
+            out.push_word(word, None, None);
         }
         (!out.spans.is_empty()).then_some(out)
     }
@@ -89,7 +92,12 @@ impl PageFindText {
         }
     }
 
-    fn push_word(&mut self, text: &str, rect: Option<(NormalizedRect, u32)>) {
+    fn push_word(
+        &mut self,
+        text: &str,
+        rect: Option<(NormalizedRect, u32)>,
+        word_index: Option<u32>,
+    ) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -108,6 +116,7 @@ impl PageFindText {
             lower: (lo_start as u32, self.lower.len() as u32),
             orig: (or_start as u32, self.orig.len() as u32),
             rect,
+            word_index,
         });
     }
 
@@ -139,11 +148,16 @@ impl PageFindText {
 
             let rects = self.match_rects(first, last, start, end);
             let (snippet, snippet_match) = self.context(first, last, start, end);
+            let word_range = match (self.spans[first].word_index, self.spans[last].word_index) {
+                (Some(w0), Some(w1)) => Some(w0..(w1.saturating_add(1))),
+                _ => None,
+            };
             out.push(SearchMatch {
                 page,
                 rects,
                 snippet,
                 snippet_match,
+                word_range,
             });
         }
     }

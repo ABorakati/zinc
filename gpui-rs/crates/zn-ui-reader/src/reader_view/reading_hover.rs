@@ -733,6 +733,14 @@ impl ReaderView {
         } else {
             None
         };
+        let active_find_highlight = if self.find_highlights_shown() {
+            self.find_matches
+                .get(self.active_match_idx)
+                .and_then(|m| self.reading_cache.borrow().resolve_search_match(m))
+                .and_then(|target| target.active_span)
+        } else {
+            None
+        };
         ReadingOverlay {
             popover,
             popover_anchor: self.reading_popover_anchor,
@@ -749,6 +757,7 @@ impl ReaderView {
             floating_bar_anchor: self.reading_floating_anchor,
             read_aloud_highlight,
             read_aloud_word_highlight,
+            active_find_highlight,
         }
     }
 

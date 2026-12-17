@@ -567,3 +567,247 @@ fn pending_reader_jump_with_query_opens_find_results_dropdown(cx: &mut TestAppCo
         "jump with query should also open the Find results dropdown"
     );
 }
+
+/// A PDF of `pages` letter pages where each page holds several tall prose paragraphs so Reading
+/// View spans several thousand pixels and requires genuine vertical scrolling between matches.
+fn tall_reading_pdf(pages: usize) -> Vec<u8> {
+    let mut bodies: Vec<Vec<u8>> = Vec::new();
+    let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
+    bodies.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    bodies.push(
+        format!(
+            "<< /Type /Pages /Kids [ {} ] /Count {pages} >>",
+            kids.join(" ")
+        )
+        .into_bytes(),
+    );
+    bodies.push(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+    for i in 0..pages {
+        let n = i + 1;
+        let mut ops = String::from("BT /F1 11 Tf 72 720 Td ");
+        for p in 0..6 {
+            let line1 = if p == 0 {
+                format!(
+                    "Opening paragraph on page {n} introduces the alpine water study in detail across multiple observations."
+                )
+            } else if p == 5 {
+                format!(
+                    "Closing paragraph on page {n} concludes with marker Leaf {n} and summarizes the alpine water findings."
+                )
+            } else {
+                format!(
+                    "Body paragraph {p} on page {n} records intermediate laboratory measurements and discussion notes for review."
+                )
+            };
+            let line2 = format!(
+                "Additional context sentence for section {p} of page {n} ensures each reflowed block takes multiple lines."
+            );
+            let line3 = format!(
+                "Further explanatory prose continues section {p} on page {n} so vertical spacing between paragraphs is realistic."
+            );
+            if p > 0 {
+                ops.push_str("0 -32 Td ");
+            }
+            ops.push_str(&format!("({line1}) Tj 0 -14 Td ({line2}) Tj 0 -14 Td ({line3}) Tj "));
+        }
+        ops.push_str("ET");
+        bodies.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+                5 + 2 * i
+            )
+            .into_bytes(),
+        );
+        bodies.push(
+            format!("<< /Length {} >>\nstream\n{ops}\nendstream", ops.len()).into_bytes(),
+        );
+    }
+    let mut out: Vec<u8> = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (k, body) in bodies.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", k + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", bodies.len() + 1).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in &offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            bodies.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[gpui::test]
+fn clicking_contextual_find_result_jumps_to_match_in_reading_view(cx: &mut TestAppContext) {
+    let path = "mem://reader-find-reading-tall.pdf".to_owned();
+    register_memory_pdf(&path, tall_reading_pdf(12));
+    let fixture = TempLibraryFixture::empty("reading-find-jump").expect("temp library fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    cx.executor().allow_parking();
+    let app_state = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open temp library");
+    cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let (reader, vcx) = cx.add_window_view(move |_, cx| {
+        ReaderView::new(
+            "ATT_READING_FIND".to_owned(),
+            "Tall Reading Find PDF".to_owned(),
+            Some(path),
+            state,
+            cx,
+        )
+    });
+    vcx.simulate_resize(size(px(1500.0), px(800.0)));
+    let mut rig = Rig {
+        cx: vcx,
+        reader,
+        _fixture: fixture,
+        _env,
+    };
+    for _ in 0..50 {
+        rig.cx.run_until_parked();
+        if rig.cx.read(|cx| rig.reader.read(cx).is_ready_for_test()) {
+            break;
+        }
+        rig.cx.executor().advance_clock(Duration::from_millis(100));
+    }
+    assert!(rig.cx.read(|cx| rig.reader.read(cx).is_ready_for_test()));
+    rig.reader.update(rig.cx, |v, cx| {
+        v.set_sidebar_open_for_test(false, cx);
+        v.set_reading_view(true, cx);
+    });
+    for _ in 0..8 {
+        rig.settle();
+    }
+
+    let y_start = rig
+        .cx
+        .read(|cx| rig.reader.read(cx).reading_scroll_y_for_test());
+    assert!(
+        y_start < 200.0,
+        "Reading View should start near the top (got {y_start})"
+    );
+
+    // 1. Typing a query whose only match is on page 10 must scroll Reading View far down to it.
+    rig.reader.update(rig.cx, |v, cx| v.open_find_for_test(cx));
+    rig.type_query("leaf 10");
+    for _ in 0..4 {
+        rig.settle();
+    }
+    assert_eq!(rig.matches().len(), 1);
+    assert_eq!(rig.matches()[0].0, 9);
+    let y_page10 = rig
+        .cx
+        .read(|cx| rig.reader.read(cx).reading_scroll_y_for_test());
+    assert!(
+        y_page10 > 1200.0,
+        "typing a late-page Find query in Reading View must scroll far down (got {y_page10})"
+    );
+    assert_eq!(
+        rig.cx.read(|cx| rig.reader.read(cx).current_page_for_test()),
+        9
+    );
+
+    // 2. Search "water" (opening + closing paragraph on every page): verify jumping to row 0
+    //    scrolls back to the top, clicking row 1 (same page 1, bottom paragraph) advances down,
+    //    clicking row 5 (page 3, bottom paragraph) scrolls much further down, and clicking row 0
+    //    returns cleanly to page 1.
+    rig.type_query("water");
+    for _ in 0..4 {
+        rig.settle();
+    }
+    let y_row0 = rig
+        .cx
+        .read(|cx| rig.reader.read(cx).reading_scroll_y_for_test());
+    assert!(
+        y_row0 < y_page10 - 1000.0,
+        "jumping to first 'water' match on page 1 must scroll back near top ({y_page10} -> {y_row0})"
+    );
+
+    let list_bounds = rig
+        .cx
+        .debug_bounds("reader-find-results")
+        .expect("contextual Find results list should be open in Reading View");
+
+    // Click row 1 (same page 0, closing paragraph): must scroll down past opening paragraphs!
+    let row1_pos = point(
+        list_bounds.center().x,
+        list_bounds.origin.y + px(62.0 * 1.5),
+    );
+    rig.cx
+        .simulate_mouse_down(row1_pos, MouseButton::Left, Modifiers::default());
+    rig.cx
+        .simulate_mouse_up(row1_pos, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        rig.settle();
+    }
+    let y_row1 = rig
+        .cx
+        .read(|cx| rig.reader.read(cx).reading_scroll_y_for_test());
+    assert!(
+        y_row1 > y_row0 + 150.0,
+        "clicking a second match later on the same page must scroll down to its paragraph ({y_row0} -> {y_row1})"
+    );
+
+    // Click row 5 (page 3, closing paragraph): must scroll much further down!
+    let row5_pos = point(
+        list_bounds.center().x,
+        list_bounds.origin.y + px(62.0 * 5.5),
+    );
+    rig.cx
+        .simulate_mouse_down(row5_pos, MouseButton::Left, Modifiers::default());
+    rig.cx
+        .simulate_mouse_up(row5_pos, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        rig.settle();
+    }
+
+    let (_, _, active_after_click) = rig
+        .cx
+        .read(|cx| rig.reader.read(cx).find_state_for_test(cx));
+    assert_eq!(active_after_click, 5, "clicking row 5 must activate match 5");
+    let y_row5 = rig
+        .cx
+        .read(|cx| rig.reader.read(cx).reading_scroll_y_for_test());
+    assert!(
+        y_row5 > y_row1 + 400.0,
+        "clicking row 5 in the contextual Find list must scroll Reading View down ({y_row1} -> {y_row5})"
+    );
+    assert_eq!(
+        rig.cx.read(|cx| rig.reader.read(cx).current_page_for_test()),
+        rig.matches()[5].0
+    );
+
+    // Click row 0 in the contextual Find list and confirm Reading View scrolls back up to page 1.
+    let row0_pos = point(
+        list_bounds.center().x,
+        list_bounds.origin.y + px(62.0 * 0.5),
+    );
+    rig.cx
+        .simulate_mouse_down(row0_pos, MouseButton::Left, Modifiers::default());
+    rig.cx
+        .simulate_mouse_up(row0_pos, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        rig.settle();
+    }
+    let y_back_to_0 = rig
+        .cx
+        .read(|cx| rig.reader.read(cx).reading_scroll_y_for_test());
+    assert!(
+        (y_back_to_0 - y_row0).abs() < 40.0,
+        "clicking row 0 in the contextual Find list must scroll Reading View back to row 0 ({y_row5} -> {y_back_to_0}, expected ~{y_row0})"
+    );
+}

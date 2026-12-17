@@ -170,6 +170,9 @@ pub struct SearchMatch {
     pub snippet: String,
     /// Byte range of the matched text inside [`Self::snippet`].
     pub snippet_match: std::ops::Range<usize>,
+    /// Inclusive-start, exclusive-end range of PDF `word_index`es on [`Self::page`] covered by
+    /// this match (`None` for plain-text-only pages without extracted word boxes).
+    pub word_range: Option<std::ops::Range<u32>>,
 }
 
 /// Reader annotation displayed both in the Annotations sidebar and as page overlays.

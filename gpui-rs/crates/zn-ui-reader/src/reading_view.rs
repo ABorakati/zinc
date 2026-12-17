@@ -279,6 +279,9 @@ pub struct ReadingOverlay<'a> {
     pub read_aloud_highlight: Option<(usize, Range<usize>)>,
     /// Active Read Aloud spoken-word highlight `(span_slot, byte_range)` painted over the sentence highlight.
     pub read_aloud_word_highlight: Option<(usize, Range<usize>)>,
+    /// Active Find match highlight `(span_slot, byte_range)` painted in bright orange over the
+    /// yellow search highlights without busting Tier-B caches.
+    pub active_find_highlight: Option<(usize, Range<usize>)>,
 }
 
 const ARTICLE_PAD_TOP: f32 = 32.0;
@@ -453,20 +456,52 @@ pub fn match_outline_to_reading_block(
     match_outline_to_reading_anchor(&anchors, outline_title, target_page)
 }
 
+fn reading_scroll_offset_for_anchor(
+    child_index: usize,
+    child_top: f32,
+    child_height: f32,
+    intra_frac: f32,
+    top_margin: f32,
+    max_scroll_y: Option<f32>,
+) -> f32 {
+    let frac = if intra_frac.is_finite() {
+        intra_frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if (child_index == 0 && frac <= 0.0) || !child_top.is_finite() {
+        return 0.0;
+    }
+    let extra = if child_height.is_finite() && child_height > 0.0 {
+        child_height * frac
+    } else {
+        0.0
+    };
+    let anchor_y = child_top + extra;
+    let raw = (anchor_y - top_margin.max(READING_JUMP_TOP_MARGIN)).max(0.0);
+    match max_scroll_y {
+        Some(max_y) if max_y > 0.0 && max_y.is_finite() => raw.min(max_y),
+        _ => raw,
+    }
+}
+
+fn estimated_child_height(child_tops: &[f32], child_index: usize) -> f32 {
+    let Some(&top) = child_tops.get(child_index) else {
+        return 0.0;
+    };
+    child_tops
+        .get(child_index + 1)
+        .map(|&next| (next - top).max(0.0))
+        .unwrap_or(0.0)
+}
+
 fn reading_scroll_offset_with_margin(
     child_index: usize,
     child_top: f32,
     top_margin: f32,
     max_scroll_y: Option<f32>,
 ) -> f32 {
-    if child_index == 0 || !child_top.is_finite() {
-        return 0.0;
-    }
-    let raw = (child_top - top_margin.max(READING_JUMP_TOP_MARGIN)).max(0.0);
-    match max_scroll_y {
-        Some(max_y) if max_y > 0.0 && max_y.is_finite() => raw.min(max_y),
-        _ => raw,
-    }
+    reading_scroll_offset_for_anchor(child_index, child_top, 0.0, 0.0, top_margin, max_scroll_y)
 }
 
 /// Compute the Reading View vertical scroll offset (px, >= 0) for a matched `article` child.
@@ -499,9 +534,9 @@ struct ReadingNavSlot {
     child_tops: Vec<f32>,
     pending_jump: Option<ReadingOutlineRequest>,
     pending_ref_jump: Option<usize>,
-    pending_child_jump: Option<usize>,
-    /// `(target_item_idx, attempts, top_margin)` to snap to exact measured bounds after mounting an offscreen jump.
-    pending_refine_item: Option<(usize, u8, f32)>,
+    pending_child_jump: Option<(usize, f32)>,
+    /// `(target_item_idx, attempts, top_margin, intra_frac)` to snap to exact measured bounds after mounting an offscreen jump.
+    pending_refine_item: Option<(usize, u8, f32, f32)>,
     last_matched: Option<ReadingBlockAnchor>,
 }
 
@@ -747,7 +782,7 @@ fn apply_reading_nav_request(
                     slot.pending_jump = None;
                     slot.pending_ref_jump = None;
                     slot.pending_child_jump = None;
-                    slot.pending_refine_item = Some((child_idx, 0, READING_JUMP_TOP_MARGIN));
+                    slot.pending_refine_item = Some((child_idx, 0, READING_JUMP_TOP_MARGIN, 0.0));
                     slot.last_matched = slot
                         .anchors
                         .iter()
@@ -802,7 +837,7 @@ pub(crate) fn request_reading_reference_jump(
                 slot.pending_jump = None;
                 slot.pending_ref_jump = None;
                 slot.pending_child_jump = None;
-                slot.pending_refine_item = Some((item_idx, 0, READING_JUMP_TOP_MARGIN));
+                slot.pending_refine_item = Some((item_idx, 0, READING_JUMP_TOP_MARGIN, 0.0));
                 return Some(target_y);
             }
             slot.pending_jump = None;
@@ -837,12 +872,36 @@ pub(crate) fn request_reading_child_jump(
     child_index: usize,
     only_if_outside_comfort_zone: bool,
 ) -> Option<f32> {
+    request_reading_child_jump_at(
+        owner,
+        scroll_handle,
+        child_index,
+        0.0,
+        only_if_outside_comfort_zone,
+    )
+}
+
+/// Scroll Reading View cleanly to `intra_frac` (`0.0..=1.0`) within `child_index`.
+pub(crate) fn request_reading_child_jump_at(
+    owner: &Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    scroll_handle: &ScrollHandle,
+    child_index: usize,
+    intra_frac: f32,
+    only_if_outside_comfort_zone: bool,
+) -> Option<f32> {
+    let frac = if intra_frac.is_finite() {
+        intra_frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     with_reading_nav_slot(owner, |slot| {
         if let Some(&top) = slot.child_tops.get(child_index) {
+            let est_h = estimated_child_height(&slot.child_tops, child_index);
+            let anchor_y = top + est_h * frac;
             let cur_scroll_y = (-f32::from(scroll_handle.offset().y)).max(0.0);
             let viewport_h = f32::from(scroll_handle.bounds().size.height);
             if only_if_outside_comfort_zone && viewport_h > 1.0 {
-                let rel_top = top - cur_scroll_y;
+                let rel_top = anchor_y - cur_scroll_y;
                 if rel_top >= viewport_h * 0.08 && rel_top <= viewport_h * 0.72 {
                     return None;
                 }
@@ -853,9 +912,11 @@ pub(crate) fn request_reading_child_jump(
             } else {
                 READING_JUMP_TOP_MARGIN
             };
-            let target_y = reading_scroll_offset_with_margin(
+            let target_y = reading_scroll_offset_for_anchor(
                 child_index,
                 top,
+                est_h,
+                frac,
                 top_margin,
                 (max_y > 0.0).then_some(max_y),
             );
@@ -864,12 +925,12 @@ pub(crate) fn request_reading_child_jump(
             slot.pending_jump = None;
             slot.pending_ref_jump = None;
             slot.pending_child_jump = None;
-            slot.pending_refine_item = Some((child_index, 0, top_margin));
+            slot.pending_refine_item = Some((child_index, 0, top_margin, frac));
             return Some(target_y);
         }
         slot.pending_jump = None;
         slot.pending_ref_jump = None;
-        slot.pending_child_jump = Some(child_index);
+        slot.pending_child_jump = Some((child_index, frac));
         slot.pending_refine_item = None;
         None
     })
@@ -5758,6 +5819,8 @@ struct SelectionPaint<'a> {
     read_aloud_bg: Hsla,
     read_aloud_word: Option<(usize, Range<usize>)>,
     read_aloud_word_bg: Hsla,
+    active_find: Option<(usize, Range<usize>)>,
+    active_find_bg: Hsla,
 }
 
 /// Byte offset of the character boundary nearest to a pointer `position` inside a painted block.
@@ -5811,6 +5874,17 @@ fn render_rich_inline_text_from_layout(
             highlights,
             raw_range.clone(),
             select.read_aloud_word_bg,
+            text_str,
+        );
+    }
+    if let Some((af_slot, af_range)) = &select.active_find
+        && *af_slot == span_slot
+        && af_range.start < af_range.end
+    {
+        highlights = merge_selection_highlight(
+            highlights,
+            af_range.clone(),
+            select.active_find_bg,
             text_str,
         );
     }
@@ -6815,7 +6889,286 @@ impl ReadingViewCache {
 
         Some((src.item_vec_idx, best_slot, sentence_range, word_range))
     }
+}
 
+/// Resolved destination of a PDF [`crate::pdf_engine::SearchMatch`] inside Reading View.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadingFindTarget {
+    /// Direct child index inside the Reading View `article` container.
+    pub child_index: usize,
+    /// Estimated vertical fraction (`0.0..=1.0`) of the match within `child_index`.
+    pub intra_frac: f32,
+    /// Exact `(span_slot, byte_range)` inside selectable prose, when the match lives in a
+    /// selectable block (used to paint the active Find highlight in bright orange).
+    pub active_span: Option<(usize, Range<usize>)>,
+}
+
+fn reading_item_text_and_slot(item: &CachedReadingItem) -> Option<(String, Option<usize>)> {
+    match item {
+        CachedReadingItem::TitleHeader { display_title, .. } => {
+            Some((display_title.clone(), None))
+        }
+        CachedReadingItem::Heading { display_text, .. } => Some((display_text.clone(), None)),
+        CachedReadingItem::Paragraph {
+            text, span_slot, ..
+        } => Some((text.as_ref().to_owned(), Some(*span_slot))),
+        CachedReadingItem::Figure {
+            label,
+            caption,
+            caption_span_slot,
+            ..
+        } => {
+            if !caption.is_empty() {
+                Some((caption.as_ref().to_owned(), *caption_span_slot))
+            } else if !label.is_empty() {
+                Some((label.clone(), None))
+            } else {
+                None
+            }
+        }
+        CachedReadingItem::Table {
+            label,
+            display_caption,
+            headers,
+            rows,
+            ..
+        } => {
+            let mut joined = String::new();
+            if let Some(l) = label {
+                joined.push_str(l);
+                joined.push(' ');
+            }
+            if let Some((cap, _)) = display_caption {
+                joined.push_str(cap);
+                joined.push(' ');
+            }
+            for (h, _) in headers {
+                joined.push_str(h);
+                joined.push(' ');
+            }
+            for row in rows {
+                for (cell, _) in row {
+                    joined.push_str(cell);
+                    joined.push(' ');
+                }
+            }
+            (!joined.trim().is_empty()).then_some((joined, None))
+        }
+        CachedReadingItem::ReferenceItem {
+            text, span_slot, ..
+        } => Some((text.as_ref().to_owned(), Some(*span_slot))),
+        CachedReadingItem::EmptyNotice | CachedReadingItem::SynthesizedReferencesHeader => None,
+    }
+}
+
+fn reading_item_page(
+    model: &ReadingDocModel,
+    idx: usize,
+) -> Option<(usize, Option<(f32, f32)>)> {
+    if let Some((p, y_top, y_bottom)) = model.item_page_bounds.get(idx).and_then(|b| *b) {
+        return Some((p, Some((y_top, y_bottom))));
+    }
+    match model.items.get(idx)? {
+        CachedReadingItem::TitleHeader { .. } => Some((0, Some((0.0, 0.25)))),
+        CachedReadingItem::Figure { page_index, .. }
+        | CachedReadingItem::Table { page_index, .. }
+        | CachedReadingItem::ReferenceItem { page_index, .. } => Some((*page_index, None)),
+        _ => None,
+    }
+}
+
+/// Narrow a word-provenance byte range `span_range` inside `text` to the exact substring matching
+/// `needle` (case-insensitively), e.g. when the user searched a partial word.
+fn narrow_span_range_to_needle(text: &str, span_range: Range<usize>, needle: &str) -> Range<usize> {
+    let start = span_range.start.min(text.len());
+    let end = span_range.end.min(text.len());
+    if start >= end
+        || !text.is_char_boundary(start)
+        || !text.is_char_boundary(end)
+        || needle.trim().is_empty()
+    {
+        return start..end;
+    }
+    let slice = &text[start..end];
+    let folded = CaseFoldedText::new(slice);
+    if let Some(rel) = folded.find_ranges(slice, needle).into_iter().next() {
+        return (start + rel.start)..(start + rel.end);
+    }
+    start..end
+}
+
+/// Score how well the context surrounding `range` inside `text` matches the normalized snippet
+/// words from a [`crate::pdf_engine::SearchMatch`].
+fn snippet_context_score(text: &str, range: &Range<usize>, snippet_words: &[String]) -> usize {
+    if snippet_words.is_empty() {
+        return 0;
+    }
+    let win_start = snap_to_char_boundary(text, range.start.saturating_sub(140));
+    let win_end = snap_to_char_boundary(text, (range.end + 180).min(text.len()));
+    let window_lower = text[win_start..win_end].to_lowercase();
+    snippet_words
+        .iter()
+        .filter(|w| w.len() >= 2 && window_lower.contains(w.as_str()))
+        .count()
+}
+
+impl ReadingViewCache {
+    /// Resolve a PDF [`crate::pdf_engine::SearchMatch`] to the exact Reading View child index,
+    /// intra-paragraph vertical fraction, and optional active highlight span.
+    ///
+    /// Uses word-level PDF provenance (`word_to_span`) first for exact O(1) resolution even on
+    /// two-column papers and repeated words on the same page; falls back to snippet-scored text
+    /// matching (covering headings, tables, and plain-text PDFs) and finally raw PDF Y geometry.
+    pub(crate) fn resolve_search_match(
+        &self,
+        m: &crate::pdf_engine::SearchMatch,
+    ) -> Option<ReadingFindTarget> {
+        let model = self.tier_a.as_ref()?;
+        if model.items.is_empty() {
+            return None;
+        }
+        let needle_raw = m.snippet.get(m.snippet_match.clone()).unwrap_or("").trim();
+
+        // 1. Exact O(1) word-level PDF provenance (`(page_index, word_index)` -> `span_slot`).
+        if let Some(ref wr) = m.word_range {
+            let page_u32 = m.page as u32;
+            let mut hit_slot: Option<usize> = None;
+            let mut b_start = usize::MAX;
+            let mut b_end = 0usize;
+            for w_idx in wr.start..wr.end {
+                if let Some(&(slot_u32, s, e)) = model.word_to_span.get(&(page_u32, w_idx)) {
+                    let slot = slot_u32 as usize;
+                    match hit_slot {
+                        None => {
+                            hit_slot = Some(slot);
+                            b_start = s as usize;
+                            b_end = e as usize;
+                        }
+                        Some(existing) if existing == slot => {
+                            b_start = b_start.min(s as usize);
+                            b_end = b_end.max(e as usize);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            if let Some(span_slot) = hit_slot
+                && let Some(src) = model.span_sources.get(span_slot)
+                && let Some(item) = model.items.get(src.item_vec_idx)
+            {
+                let item_text: &str = match item {
+                    CachedReadingItem::Paragraph { text, .. }
+                    | CachedReadingItem::ReferenceItem { text, .. } => text.as_ref(),
+                    CachedReadingItem::Figure { caption, .. } => caption.as_ref(),
+                    _ => "",
+                };
+                let narrowed = narrow_span_range_to_needle(item_text, b_start..b_end, needle_raw);
+                let intra_frac = if !item_text.is_empty() {
+                    (narrowed.start as f32 / item_text.len() as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let active_span = (narrowed.start < narrowed.end).then_some((span_slot, narrowed));
+                return Some(ReadingFindTarget {
+                    child_index: src.item_vec_idx,
+                    intra_frac,
+                    active_span,
+                });
+            }
+        }
+
+        // 2. Text + context-snippet match on `m.page` (or stitched previous page), covering
+        //    headings, tables, title headers, dehyphenated words, and plain-text-only PDFs.
+        let raw_y = m.rects.first().map(|r| r.y);
+        if !needle_raw.is_empty() {
+            let snippet_words: Vec<String> = m
+                .snippet
+                .trim_matches('…')
+                .split_whitespace()
+                .map(|w| w.to_lowercase())
+                .collect();
+            let mut best: Option<(bool, usize, i32, ReadingFindTarget)> = None;
+            for (idx, item) in model.items.iter().enumerate() {
+                let page_match = match reading_item_page(model, idx) {
+                    Some((p, y_bounds)) if p == m.page => Some((true, y_bounds)),
+                    Some((p, y_bounds)) if m.page > 0 && p == m.page - 1 => {
+                        // Stitched cross-page paragraphs have their starting page in `item_page_bounds`
+                        // and continuation runs on `m.page` in `span_provenance`.
+                        let touches_page = match item {
+                            CachedReadingItem::Paragraph { span_slot, .. }
+                            | CachedReadingItem::ReferenceItem { span_slot, .. } => model
+                                .span_provenance
+                                .get(*span_slot)
+                                .is_some_and(|runs| {
+                                    runs.iter().any(|r| r.page_index == m.page as u32)
+                                }),
+                            _ => false,
+                        };
+                        touches_page.then_some((false, y_bounds))
+                    }
+                    _ => None,
+                };
+                let Some((exact_page, y_bounds)) = page_match else {
+                    continue;
+                };
+                let Some((text, span_slot)) = reading_item_text_and_slot(item) else {
+                    continue;
+                };
+                let folded = CaseFoldedText::new(&text);
+                let ranges = folded.find_ranges(&text, needle_raw);
+                if ranges.is_empty() {
+                    continue;
+                }
+                let y_closeness = match (raw_y, y_bounds) {
+                    (Some(y), Some((yt, yb))) => {
+                        let dist = if y >= yt && y <= yb {
+                            0.0
+                        } else if y < yt {
+                            yt - y
+                        } else {
+                            y - yb
+                        };
+                        -((dist * 1000.0).round() as i32)
+                    }
+                    _ => -500,
+                };
+                for range in ranges {
+                    let ctx_score = snippet_context_score(&text, &range, &snippet_words);
+                    let intra_frac = if !text.is_empty() {
+                        (range.start as f32 / text.len() as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let target = ReadingFindTarget {
+                        child_index: idx,
+                        intra_frac,
+                        active_span: span_slot.map(|slot| (slot, range)),
+                    };
+                    let key = (exact_page, ctx_score, y_closeness);
+                    if best
+                        .as_ref()
+                        .is_none_or(|(bp, bc, by, _)| key > (*bp, *bc, *by))
+                    {
+                        best = Some((exact_page, ctx_score, y_closeness, target));
+                    }
+                }
+            }
+            if let Some((_, _, _, target)) = best {
+                return Some(target);
+            }
+        }
+
+        // 3. Raw PDF Y-coordinate fallback (never subtracting 0.18).
+        self.child_for_pdf_position(m.page, raw_y.unwrap_or(0.0))
+            .map(|child_index| ReadingFindTarget {
+                child_index,
+                intra_frac: 0.0,
+                active_span: None,
+            })
+    }
+}
+
+impl ReadingViewCache {
     /// Map a PDF page position `(page_index, y_frac)` to the best-matching Reading View
     /// `article` child index using exact per-item `(page_index, y_top, y_bottom)` bounds.
     pub(crate) fn child_for_pdf_position(&self, page_index: usize, y_frac: f32) -> Option<usize> {
@@ -8478,7 +8831,7 @@ pub(crate) fn render_reading_view_cached(
                     .iter()
                     .find(|a| a.child_index == child_idx)
                     .cloned();
-                slot.pending_refine_item = Some((child_idx, 0, READING_JUMP_TOP_MARGIN));
+                slot.pending_refine_item = Some((child_idx, 0, READING_JUMP_TOP_MARGIN, 0.0));
             }
         } else if let Some(ref_idx) = slot.pending_ref_jump.take()
             && let Some(&item_idx) = slot.ref_index_to_item_idx.get(&ref_idx)
@@ -8492,8 +8845,8 @@ pub(crate) fn render_reading_view_cached(
             );
             let off = scroll_handle.offset();
             scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
-            slot.pending_refine_item = Some((item_idx, 0, READING_JUMP_TOP_MARGIN));
-        } else if let Some(child_idx) = slot.pending_child_jump.take()
+            slot.pending_refine_item = Some((item_idx, 0, READING_JUMP_TOP_MARGIN, 0.0));
+        } else if let Some((child_idx, intra_frac)) = slot.pending_child_jump.take()
             && let Some(&top) = slot.child_tops.get(child_idx)
         {
             let max_y = f32::from(scroll_handle.max_offset().y);
@@ -8503,15 +8856,18 @@ pub(crate) fn render_reading_view_cached(
             } else {
                 READING_JUMP_TOP_MARGIN
             };
-            let target_y = reading_scroll_offset_with_margin(
+            let est_h = estimated_child_height(&slot.child_tops, child_idx);
+            let target_y = reading_scroll_offset_for_anchor(
                 child_idx,
                 top,
+                est_h,
+                intra_frac,
                 top_margin,
                 (max_y > 0.0).then_some(max_y),
             );
             let off = scroll_handle.offset();
             scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
-            slot.pending_refine_item = Some((child_idx, 0, top_margin));
+            slot.pending_refine_item = Some((child_idx, 0, top_margin, intra_frac));
         }
     });
 
@@ -8603,6 +8959,8 @@ pub(crate) fn render_reading_view_cached(
         read_aloud_bg,
         read_aloud_word: overlay.read_aloud_word_highlight.clone(),
         read_aloud_word_bg,
+        active_find: overlay.active_find_highlight.clone(),
+        active_find_bg: with_alpha(rgb(0xF97316).into(), 0.55),
     };
     let mut mounted_refs: Vec<(usize, usize)> = Vec::new();
     let empty_layout = InlineSpanLayout {
@@ -9131,6 +9489,7 @@ pub(crate) fn render_reading_view_cached(
         floating_bar_anchor,
         read_aloud_highlight: _,
         read_aloud_word_highlight: _,
+        active_find_highlight: _,
     } = overlay;
     if let (Some(pop), Some((ax, ay))) = (popover, popover_anchor) {
         let action_dispatch = Rc::clone(&dispatch);
@@ -9588,15 +9947,20 @@ fn attach_virtualized_reading_nav_bounds(
                 slot.child_tops = tops;
             }
 
-            if let Some((target_idx, attempts, top_margin)) = slot.pending_refine_item.take() {
+            if let Some((target_idx, attempts, top_margin, intra_frac)) =
+                slot.pending_refine_item.take()
+            {
                 let max_y = f32::from(scroll_handle.max_offset().y);
                 if (slice.start..slice.end).contains(&target_idx) {
                     let rel_idx = target_idx - slice.start;
                     if let Some(&b) = bounds.get(item_offset + rel_idx) {
                         let exact_top = (f32::from(b.origin.y) - article_origin_y).max(0.0);
-                        let refined_y = reading_scroll_offset_with_margin(
+                        let exact_h = f32::from(b.size.height).max(0.0);
+                        let refined_y = reading_scroll_offset_for_anchor(
                             target_idx,
                             exact_top,
+                            exact_h,
+                            intra_frac,
                             top_margin,
                             (max_y > 0.0).then_some(max_y),
                         );
@@ -9607,18 +9971,22 @@ fn attach_virtualized_reading_nav_bounds(
                         }
                     }
                     return (false, false);
-                } else if attempts < 2
+                } else if attempts < 3
                     && let Some(&top) = slot.child_tops.get(target_idx)
                 {
-                    let target_y = reading_scroll_offset_with_margin(
+                    let est_h = estimated_child_height(&slot.child_tops, target_idx);
+                    let target_y = reading_scroll_offset_for_anchor(
                         target_idx,
                         top,
+                        est_h,
+                        intra_frac,
                         top_margin,
                         (max_y > 0.0).then_some(max_y),
                     );
                     let off = scroll_handle.offset();
                     scroll_handle.set_offset(gpui::point(off.x, px(-target_y)));
-                    slot.pending_refine_item = Some((target_idx, attempts + 1, top_margin));
+                    slot.pending_refine_item =
+                        Some((target_idx, attempts + 1, top_margin, intra_frac));
                     return (true, false);
                 }
                 return (false, false);

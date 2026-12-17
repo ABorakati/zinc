@@ -195,6 +195,7 @@ mod tests {
             }],
             snippet: snippet.into(),
             snippet_match: 0..0,
+            word_range: None,
         }
     }
 
