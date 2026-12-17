@@ -3,6 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import {
 	cleanPdfTitleFromUrl,
+	extractHintsFromPdfBytes,
 	extractUrlIdentifiers,
 	lookupMetadataForPdfHints,
 } from "../src/pdf_metadata.ts";
@@ -291,6 +292,118 @@ describe("ZincTransport.saveDirectPdf — direct PDF auto-attach and metadata re
 			itemKey: "ATT_HANDOUT",
 			itemType: "document",
 			title: "Sepsis Guideline 2026",
+		});
+	});
+
+	test("extractHintsFromPdfBytes reads XMP DOI & title and resolves arXiv via CORS-safe OpenAlex", async () => {
+		const fakePdf = new TextEncoder().encode(
+			"%PDF-1.7\n<x:xmpmeta><prism:doi>10.1056/NEJMoa2026001</prism:doi>" +
+				"<dc:title><rdf:Alt><rdf:li>Transplant Outcomes Trial</rdf:li></rdf:Alt></dc:title></x:xmpmeta>",
+		);
+		const hints = extractHintsFromPdfBytes(fakePdf);
+		expect(hints.identifiers?.some((i) => i.kind === "doi" && i.id === "10.1056/NEJMoa2026001")).toBe(true);
+		expect(hints.titleGuess).toBe("Transplant Outcomes Trial");
+
+		const seenUrls: string[] = [];
+		const openAlexFetch = (async (input: string | URL | Request) => {
+			const url = typeof input === "string" ? input : input.toString();
+			seenUrls.push(url);
+			if (url.includes("api.openalex.org/works/https://doi.org/10.48550%2FarXiv.1706.03762")) {
+				return new Response(
+					JSON.stringify({
+						display_name: "Attention Is All You Need",
+						type: "preprint",
+						publication_date: "2017-06-12",
+						doi: "https://doi.org/10.48550/arXiv.1706.03762",
+						authorships: [{ author: { display_name: "Ashish Vaswani" } }],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			return new Response("not found", { status: 404 });
+		}) as typeof fetch;
+
+		const meta = await lookupMetadataForPdfHints(
+			null,
+			"https://arxiv.org/pdf/1706.03762v7.pdf",
+			openAlexFetch,
+		);
+		expect(meta?.title).toBe("Attention Is All You Need");
+		expect(meta?.itemType).toBe("preprint");
+		expect(seenUrls[0]).toContain("api.openalex.org/works/https://doi.org/10.48550%2FarXiv.1706.03762");
+	});
+
+	test("retrieveMetadataForAttachments & saveIdentifierWithBrowserFallback work even when backend inspect-pdf returns 404 and /api/add/identifier returns 501", async () => {
+		const calls: Array<{ http: string; path: string; body: unknown }> = [];
+		const pdfPayload = "%PDF-1.7\n<prism:doi>10.1038/s41591-025-9999-z</prism:doi>\n%%EOF";
+		const port = makeFakeBrowserPort((req) => {
+			calls.push(req);
+			if (req.http === "POST" && req.path === "/api/add/inspect-pdf") {
+				return { status: 404, data: { error: "not found" } };
+			}
+			if (req.http === "GET" && req.path === "/api/attachments/ATT_STANDALONE/file") {
+				return { status: 200, data: pdfPayload };
+			}
+			if (req.http === "POST" && req.path === "/api/add/create-parent") {
+				return { status: 201, data: { parentKey: "PAR_RETR1" } };
+			}
+			if (req.http === "PATCH" && req.path === "/api/items/PAR_RETR1") {
+				return { status: 200, data: { ok: true } };
+			}
+			if (req.http === "POST" && req.path === "/api/add/identifier") {
+				return {
+					status: 501,
+					data: { error: "Identifier lookup requires Zinc Desktop or online access" },
+				};
+			}
+			if (req.http === "POST" && req.path === "/api/items") {
+				return { status: 201, data: { data: { key: "ID_ITEM1" } } };
+			}
+			return { status: 404, data: { error: "not found" } };
+		});
+
+		const mockFetch = (async (input: string | URL | Request) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (url.includes("api.crossref.org/works/10.1038%2Fs41591-025-9999-z")) {
+				return new Response(
+					JSON.stringify({
+						message: {
+							type: "journal-article",
+							title: ["Liver Perfusion Biomarkers"],
+							author: [{ given: "A.", family: "Borakati" }],
+							DOI: "10.1038/s41591-025-9999-z",
+						},
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			return new Response("not found", { status: 404 });
+		}) as typeof fetch;
+
+		const transport = new ZincTransport({
+			fetch: mockFetch,
+			ensureBrowserDb: async () => {},
+			connectBrowserDb: () => port,
+		});
+
+		const retrieved = await transport.retrieveMetadataForAttachments(browserSettings, ["ATT_STANDALONE"]);
+		expect(retrieved).toMatchObject({
+			ok: true,
+			found: 1,
+			failed: 0,
+			parentKey: "PAR_RETR1",
+			title: "Liver Perfusion Biomarkers",
+		});
+
+		const added = await transport.saveIdentifierWithBrowserFallback(
+			browserSettings,
+			"10.1038/s41591-025-9999-z",
+		);
+		expect(added).toMatchObject({
+			ok: true,
+			key: "ID_ITEM1",
+			title: "Liver Perfusion Biomarkers",
+			itemType: "journalArticle",
 		});
 	});
 });

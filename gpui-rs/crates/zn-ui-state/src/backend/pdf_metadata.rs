@@ -26,6 +26,23 @@ use super::{AppState, locate_stored_attachment_file};
 /// Stand-in for outbound HTTP requests when retrieving PDF metadata (tests only).
 pub type MetadataHttpHook = Arc<dyn HttpBackend + Send + Sync>;
 
+/// Browser WASM callback registered by `zn-gpui-web` to delegate PDF metadata retrieval through
+/// the extension bridge / Desktop HTTP when sync Rust HTTP is unavailable in WASM.
+#[cfg(target_arch = "wasm32")]
+pub type WebRetrieveMetadataHook = fn(&[String]) -> bool;
+
+#[cfg(target_arch = "wasm32")]
+static WEB_RETRIEVE_METADATA_HOOK: std::sync::Mutex<Option<WebRetrieveMetadataHook>> =
+    std::sync::Mutex::new(None);
+
+/// Register the browser WASM metadata-retrieval delegate (called once by `zn-gpui-web`).
+#[cfg(target_arch = "wasm32")]
+pub fn register_web_retrieve_metadata_hook(hook: WebRetrieveMetadataHook) {
+    *WEB_RETRIEVE_METADATA_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+}
+
 const PDF_HEAD_CHARS: usize = 20_000;
 
 struct PdfRowInfo {
@@ -522,6 +539,25 @@ impl AppState {
         if inputs.is_empty() {
             self.toast("No standalone PDFs selected", None, ToastKind::Info, cx);
             return;
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if self.metadata_http_hook.is_none() {
+            let hook = *WEB_RETRIEVE_METADATA_HOOK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(dispatch) = hook {
+                let att_keys: Vec<String> = inputs.iter().map(|i| i.key.clone()).collect();
+                if dispatch(&att_keys) {
+                    let title = if att_keys.len() == 1 {
+                        "Retrieving metadata for PDF…".to_owned()
+                    } else {
+                        format!("Retrieving metadata for {} PDFs…", att_keys.len())
+                    };
+                    self.toast(title, None, ToastKind::Info, cx);
+                    return;
+                }
+            }
         }
 
         let total = inputs.len();

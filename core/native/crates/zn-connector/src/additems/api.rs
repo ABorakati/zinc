@@ -9,8 +9,9 @@ use serde_json::{json, Map, Value};
 
 use crate::additems::identifiers::find_arxiv_id;
 use crate::additems::sources::{
-    add_by_identifier, add_by_url, create_parent, inspect_pdf_attachment, retrieve_metadata,
-    validate_fetch_url, AddByUrlRequest, AddByUrlResult, CreateParentRequest, RetrieveOptions,
+    add_by_identifier, add_by_url, create_parent, inspect_pdf_attachment, inspect_pdf_bytes_hints,
+    retrieve_metadata, validate_fetch_url, AddByUrlRequest, AddByUrlResult, CreateParentRequest,
+    RetrieveOptions,
 };
 use crate::references::ids::item_doi;
 use zn_db::db::attachments::insert_attachment_row;
@@ -1371,12 +1372,24 @@ pub fn handle_add_items_api(
             }
             "inspect-pdf" => {
                 let b = read_json_object(req)?;
+                if let Some(b64) = b
+                    .get("dataBase64")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let bytes = decode_base64(b64)?;
+                    let (hints, _) = inspect_pdf_bytes_hints(&bytes)?;
+                    return Ok(json_response(200, &hints));
+                }
                 let key = b
                     .get("attachmentKey")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| CoreError::http(400, "attachmentKey is required"))?;
+                    .ok_or_else(|| {
+                        CoreError::http(400, "attachmentKey or dataBase64 is required")
+                    })?;
                 let hints = inspect_pdf_attachment(db, fs, key, env)?;
                 Ok(json_response(200, &hints))
             }

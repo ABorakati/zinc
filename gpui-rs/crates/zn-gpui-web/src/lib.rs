@@ -120,6 +120,39 @@ static REVEAL_ITEM_GENERATION: AtomicU64 = AtomicU64::new(0);
 static REVEAL_ITEM_REQUEST: std::sync::Mutex<Option<(String, Option<String>)>> =
     std::sync::Mutex::new(None);
 
+/// Pending toast notifications pushed from `bootstrap.js` (e.g. after async metadata retrieval).
+#[cfg(target_arch = "wasm32")]
+static TOAST_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "wasm32")]
+static PENDING_TOASTS: std::sync::Mutex<Vec<(String, Option<String>, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = js_retrieve_metadata_for_pdfs)]
+    fn js_retrieve_metadata_for_pdfs(keys_json: &str) -> Result<bool, wasm_bindgen::JsValue>;
+
+    #[wasm_bindgen(catch, js_name = js_add_by_identifier)]
+    fn js_add_by_identifier(
+        identifier: &str,
+        collection_key: Option<&str>,
+    ) -> Result<bool, wasm_bindgen::JsValue>;
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_retrieve_metadata_dispatch(keys: &[String]) -> bool {
+    let Ok(json) = serde_json::to_string(keys) else {
+        return false;
+    };
+    js_retrieve_metadata_for_pdfs(&json).unwrap_or(false)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_add_by_identifier_dispatch(identifier: &str, collection_key: Option<&str>) -> bool {
+    js_add_by_identifier(identifier, collection_key).unwrap_or(false)
+}
+
 /// Returns true when the page protocol indicates a browser extension origin
 /// (`chrome-extension:`, `moz-extension:`, `safari-web-extension:`).
 pub fn is_extension_protocol(protocol: &str) -> bool {
@@ -159,6 +192,21 @@ pub fn zinc_register_memory_pdf(path: String, bytes: &[u8]) {
         return;
     }
     zn_ui_reader::register_memory_pdf(trimmed.to_owned(), bytes.to_vec());
+}
+
+/// Display a native Zinc toast from `bootstrap.js` (e.g. when async metadata retrieval finishes).
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn zinc_notify_toast(title: String, detail: Option<String>, kind: String) {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    PENDING_TOASTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((trimmed.to_owned(), detail, kind));
+    TOAST_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Reveal and select the item `key` in the library list, optionally opening `attachment_key`
@@ -281,6 +329,11 @@ pub fn run_zinc_web() {
     if !is_extension {
         zn_ui_reader::register_memory_pdf(DEMO_PDF_URI, DEMO_PDF_BYTES.to_vec());
     }
+    #[cfg(target_arch = "wasm32")]
+    if is_extension {
+        zn_ui_state::register_web_retrieve_metadata_hook(web_retrieve_metadata_dispatch);
+        zn_ui_state::register_web_add_by_identifier_hook(web_add_by_identifier_dispatch);
+    }
     let launch = read_launch_query();
 
     create_application()
@@ -322,6 +375,7 @@ pub fn run_zinc_web() {
                 let mut seen_db_gen = DB_RELOAD_GENERATION.load(Ordering::SeqCst);
                 // Starts at zero so a `zinc_reveal_item` call made before this poll runs counts.
                 let mut seen_reveal_gen = 0;
+                let mut seen_toast_gen = 0;
                 cx.spawn(async move |cx| {
                     loop {
                         cx.background_executor()
@@ -347,6 +401,28 @@ pub fn run_zinc_web() {
                             if let Some((key, att)) = req {
                                 let _ = state_poll.update(cx, |s, cx| {
                                     reveal_or_queue(s, key, att, cx)
+                                });
+                            }
+                        }
+                        let toast_gen = TOAST_GENERATION.load(Ordering::SeqCst);
+                        if toast_gen != seen_toast_gen {
+                            seen_toast_gen = toast_gen;
+                            let toasts = {
+                                let mut guard = PENDING_TOASTS
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                std::mem::take(&mut *guard)
+                            };
+                            if !toasts.is_empty() {
+                                let _ = state_poll.update(cx, |s, cx| {
+                                    for (title, detail, kind) in toasts {
+                                        let toast_kind = match kind.as_str() {
+                                            "success" => zn_ui_state::types::ToastKind::Success,
+                                            "error" => zn_ui_state::types::ToastKind::Error,
+                                            _ => zn_ui_state::types::ToastKind::Info,
+                                        };
+                                        s.toast(title, detail, toast_kind, cx);
+                                    }
                                 });
                             }
                         }

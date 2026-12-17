@@ -114,6 +114,10 @@ mod import_full;
 pub use fulltext_attach::FullTextPdfFinder;
 mod pdf_metadata;
 pub use pdf_metadata::MetadataHttpHook;
+#[cfg(target_arch = "wasm32")]
+pub use add_identifier::register_web_add_by_identifier_hook;
+#[cfg(target_arch = "wasm32")]
+pub use pdf_metadata::register_web_retrieve_metadata_hook;
 mod reference_updates;
 pub use reference_updates::{ReferenceUpdateEntry, ReferenceUpdateSession};
 

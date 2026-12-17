@@ -293,7 +293,26 @@ interface LibraryTransportMethods {
 		parentKey: string,
 		attachmentKey: string,
 		pdfUrl: string,
+		dataBase64?: string,
 	): Promise<{ title: string; itemType: string } | null>;
+	retrieveMetadataForAttachments(
+		settings: ExtensionSettings,
+		attachmentKeys: string[],
+	): Promise<{
+		ok: boolean;
+		mode: string;
+		found: number;
+		failed: number;
+		parentKey?: string;
+		title?: string;
+		itemType?: string;
+		error?: string;
+	}>;
+	saveIdentifierWithBrowserFallback(
+		settings: ExtensionSettings,
+		identifier: string,
+		options?: { collectionKey?: string; tags?: string[] },
+	): Promise<SaveResult>;
 	openAttachment(
 		settings: ExtensionSettings,
 		itemKey: string,
@@ -1205,10 +1224,16 @@ async function handleSaveIdentifier(opts: {
 	const collectionKey =
 		opts.collectionKey !== undefined ? opts.collectionKey : settings.defaultCollectionKey;
 
-	const result = await transport.saveIdentifier(settings, opts.identifier, {
-		collectionKey,
-		tags: opts.tags,
-	});
+	const result =
+		typeof transport.saveIdentifierWithBrowserFallback === "function"
+			? await transport.saveIdentifierWithBrowserFallback(settings, opts.identifier, {
+					collectionKey,
+					tags: opts.tags,
+				})
+			: await transport.saveIdentifier(settings, opts.identifier, {
+					collectionKey,
+					tags: opts.tags,
+				});
 
 	if (result.ok) {
 		await recordRecentSave({
@@ -1644,13 +1669,14 @@ async function handleAttachPdfToExisting(
 	const cached = tab.id !== undefined ? tabDetections.get(tab.id)?.existingItem : undefined;
 	if (
 		typeof transport.enrichSparseParentFromPdf === "function" &&
-		(!cached || cached.key !== itemKey || cached.itemType === "webpage")
+		(!cached || cached.key !== itemKey || cached.itemType === "webpage" || cached.itemType === "document")
 	) {
 		upgraded = await transport.enrichSparseParentFromPdf(
 			settings,
 			itemKey,
 			attached.attachmentKey,
 			pdfUrl,
+			probedPdf?.dataBase64,
 		);
 	}
 
@@ -1671,6 +1697,33 @@ async function handleAttachPdfToExisting(
 		pdfAttachmentKey: attached.attachmentKey,
 		...(upgraded ? { title: upgraded.title, itemType: upgraded.itemType } : {}),
 	};
+}
+
+async function handleRetrieveMetadata(attachmentKeys: string[]): Promise<{
+	ok: boolean;
+	found: number;
+	failed: number;
+	parentKey?: string;
+	title?: string;
+	itemType?: string;
+	error?: string;
+}> {
+	const cleaned = attachmentKeys
+		.map((k) => (typeof k === "string" ? k.trim() : ""))
+		.filter(Boolean);
+	if (cleaned.length === 0) {
+		return { ok: false, found: 0, failed: 0, error: "No PDF attachments selected." };
+	}
+	if (typeof transport.retrieveMetadataForAttachments !== "function") {
+		return {
+			ok: false,
+			found: 0,
+			failed: cleaned.length,
+			error: "Metadata retrieval is unavailable.",
+		};
+	}
+	const settings = await loadSettings();
+	return transport.retrieveMetadataForAttachments(settings, cleaned);
 }
 
 // ---------------------------------------------------------------------------
@@ -2081,6 +2134,36 @@ export function installBackgroundListeners(): void {
 					typeof msg.tabId === "number" ? msg.tabId : undefined,
 					typeof msg.itemKey === "string" ? msg.itemKey : "",
 				).then(
+					(res) => sendResponse(res),
+					(err) => sendResponse({ ok: false, error: describeError(err) }),
+				);
+				return true;
+			}
+			case "zinc:retrieveMetadata": {
+				const keys = Array.isArray(msg.attachmentKeys)
+					? msg.attachmentKeys.filter((k): k is string => typeof k === "string")
+					: [];
+				handleRetrieveMetadata(keys).then(
+					(res) => sendResponse(res),
+					(err) =>
+						sendResponse({
+							ok: false,
+							found: 0,
+							failed: keys.length,
+							error: describeError(err),
+						}),
+				);
+				return true;
+			}
+			case "zinc:addByIdentifier": {
+				const identifier = typeof msg.identifier === "string" ? msg.identifier : "";
+				const collectionKey =
+					typeof msg.collectionKey === "string" ? msg.collectionKey : undefined;
+				handleSaveIdentifier({
+					identifier,
+					...(collectionKey !== undefined ? { collectionKey } : {}),
+					fromPopup: true,
+				}).then(
 					(res) => sendResponse(res),
 					(err) => sendResponse({ ok: false, error: describeError(err) }),
 				);

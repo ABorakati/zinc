@@ -1192,7 +1192,135 @@ function flushPendingRevealItem() {
   }
 }
 
+function notifyWasmToast(title, detail, kind = "info") {
+  if (wasmReady && typeof znWasm.zinc_notify_toast === "function") {
+    znWasm.zinc_notify_toast(title, detail || undefined, kind);
+  }
+}
+
+function installWebMetadataBridge() {
+  globalThis.js_retrieve_metadata_for_pdfs = (keysJson) => {
+    if (
+      typeof chrome === "undefined" ||
+      !chrome.runtime ||
+      typeof chrome.runtime.sendMessage !== "function"
+    ) {
+      return false;
+    }
+    let attachmentKeys = [];
+    try {
+      const parsed = JSON.parse(keysJson);
+      if (Array.isArray(parsed)) {
+        attachmentKeys = parsed.filter((k) => typeof k === "string" && k.trim().length > 0);
+      }
+    } catch {
+      return false;
+    }
+    if (attachmentKeys.length === 0) return false;
+
+    void (async () => {
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: "zinc:retrieveMetadata",
+          attachmentKeys,
+        });
+        if (typeof triggerBridgeRefresh === "function") {
+          try {
+            await triggerBridgeRefresh();
+          } catch {
+            // Non-fatal; user still sees toast feedback.
+          }
+        }
+        if (res && res.ok && res.found > 0) {
+          if (typeof res.parentKey === "string" && res.parentKey.trim()) {
+            deliverRevealItem(res.parentKey.trim(), null, { refreshFirst: false });
+          }
+          const heading =
+            res.found === 1
+              ? "Retrieved metadata for PDF"
+              : `Retrieved metadata for ${res.found} PDFs`;
+          const detail =
+            res.found === 1 && typeof res.title === "string" && res.title.trim()
+              ? res.title.trim()
+              : res.failed > 0
+                ? `${res.failed} could not be matched.`
+                : undefined;
+          notifyWasmToast(heading, detail, "success");
+        } else {
+          notifyWasmToast(
+            "Could not retrieve metadata for PDF",
+            res?.error || "No DOI, arXiv ID, ISBN, or matching title found in this PDF.",
+            "warning",
+          );
+        }
+      } catch (err) {
+        notifyWasmToast(
+          "Could not retrieve metadata for PDF",
+          err instanceof Error ? err.message : String(err),
+          "error",
+        );
+      }
+    })();
+    return true;
+  };
+
+  globalThis.js_add_by_identifier = (identifier, collectionKey) => {
+    if (
+      typeof chrome === "undefined" ||
+      !chrome.runtime ||
+      typeof chrome.runtime.sendMessage !== "function"
+    ) {
+      return false;
+    }
+    const raw = typeof identifier === "string" ? identifier.trim() : "";
+    if (!raw) return false;
+
+    void (async () => {
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: "zinc:addByIdentifier",
+          identifier: raw,
+          ...(typeof collectionKey === "string" && collectionKey.trim()
+            ? { collectionKey: collectionKey.trim() }
+            : {}),
+        });
+        if (typeof triggerBridgeRefresh === "function") {
+          try {
+            await triggerBridgeRefresh();
+          } catch {
+            // Non-fatal
+          }
+        }
+        if (res && res.ok) {
+          if (typeof res.key === "string" && res.key.trim()) {
+            deliverRevealItem(res.key.trim(), null, { refreshFirst: false });
+          }
+          notifyWasmToast(
+            res.duplicate ? "Already in Library" : "Added item by identifier",
+            typeof res.title === "string" && res.title.trim() ? res.title.trim() : undefined,
+            res.duplicate ? "info" : "success",
+          );
+        } else {
+          notifyWasmToast(
+            "Could not add item by identifier",
+            res?.error || "No bibliographic record found.",
+            "error",
+          );
+        }
+      } catch (err) {
+        notifyWasmToast(
+          "Could not add item by identifier",
+          err instanceof Error ? err.message : String(err),
+          "error",
+        );
+      }
+    })();
+    return true;
+  };
+}
+
 function installLiveRevealBridge() {
+  installWebMetadataBridge();
   window.__zincRevealItem = (key, attachmentKey) =>
     deliverRevealItem(key, attachmentKey ?? null, { refreshFirst: true });
 

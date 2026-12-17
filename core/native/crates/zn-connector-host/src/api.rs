@@ -249,6 +249,7 @@ pub const ROUTES: &[Rule] = &[
     r(POST, "add/link"),
     r(POST, "add/create-parent"),
     r(POST, "add/retrieve-metadata"),
+    r(POST, "add/inspect-pdf"),
     Rule {
         methods: POST,
         path: "add/file",

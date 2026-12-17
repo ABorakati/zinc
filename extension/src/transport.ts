@@ -2,11 +2,19 @@
 
 import {
 	cleanPdfTitleFromUrl,
+	extractHintsFromPdfBytes,
+	lookupMetadataByIdentifierString,
 	lookupMetadataForPdfHints,
 	type PdfInspectHints,
 	type ResolvedPdfMetadata,
 } from "./pdf_metadata.ts";
-import { FramedPortClient, ProtocolError, decodeUtf8, encodeBase64 } from "./protocol.ts";
+import {
+	FramedPortClient,
+	ProtocolError,
+	decodeBase64,
+	decodeUtf8,
+	encodeBase64,
+} from "./protocol.ts";
 import {
 	DEFAULT_NATIVE_HOST_NAME,
 	normalizeNativeHostName,
@@ -73,6 +81,17 @@ export type OpenAttachmentResult =
 export type RevealItemResult =
 	| { ok: true; openedInApp?: boolean; openLibrary?: boolean }
 	| { ok: false; error: string };
+
+export interface RetrieveMetadataResult {
+	ok: boolean;
+	mode: TransportMode;
+	found: number;
+	failed: number;
+	parentKey?: string;
+	title?: string;
+	itemType?: string;
+	error?: string;
+}
 
 interface HttpCallResult {
 	status: number;
@@ -1097,8 +1116,10 @@ export class ZincTransport {
 				};
 			}
 
-			// 2. Desktop / Native: run full Rust core metadata retrieval (Crossref / arXiv / Open Library).
-			if (backend.mode === "desktop" || backend.mode === "native") {
+			// 2. Desktop: run full Rust core metadata retrieval (Crossref / arXiv / Open Library).
+			// Native host (`zinc-host`) runs with outbound HTTP disabled, so it goes straight to
+			// PDF inspection + browser-side scholarly lookup below.
+			if (backend.mode === "desktop") {
 				const metaRes = await backend
 					.callApi("POST", "/api/add/retrieve-metadata", {
 						attachmentKeys: [attachmentKey],
@@ -1157,20 +1178,8 @@ export class ZincTransport {
 				}
 			}
 
-			// 3. Inspect PDF text/identifiers (works on both Browser OPFS WASM and Desktop/Native fallback).
-			let hints: PdfInspectHints | null = null;
-			const inspectRes = await backend
-				.callApi("POST", "/api/add/inspect-pdf", { attachmentKey })
-				.catch(() => null);
-			if (
-				inspectRes &&
-				inspectRes.status >= 200 &&
-				inspectRes.status < 300 &&
-				inspectRes.data &&
-				typeof inspectRes.data === "object"
-			) {
-				hints = inspectRes.data as PdfInspectHints;
-			}
+			// 3. Inspect PDF text/identifiers (active backend first, then local WASM hayro / bytes fallback).
+			const hints = await this.inspectPdfHintsBestEffort(backend, attachmentKey, pdf.dataBase64);
 
 			// 4. Browser-only (or Desktop fallback): resolve scholarly metadata over HTTPS via Crossref/arXiv.
 			const enriched: ResolvedPdfMetadata | null = await lookupMetadataForPdfHints(
@@ -1272,6 +1281,334 @@ export class ZincTransport {
 	}
 
 	/**
+	 * Inspect a PDF attachment's text/identifiers via the active backend's `/api/add/inspect-pdf`,
+	 * falling back to our bundled Browser WASM (`hayro`) and pure-TS PDF XMP/Info inspection so
+	 * older Native Hosts or Desktop builds still extract DOIs, arXiv IDs, and titles reliably.
+	 */
+	private async inspectPdfHintsBestEffort(
+		backend: ActiveBackend,
+		attachmentKey: string,
+		dataBase64?: string,
+	): Promise<PdfInspectHints | null> {
+		let hints: PdfInspectHints | null = null;
+		const inspectRes = await backend
+			.callApi("POST", "/api/add/inspect-pdf", { attachmentKey })
+			.catch(() => null);
+		if (
+			inspectRes &&
+			inspectRes.status >= 200 &&
+			inspectRes.status < 300 &&
+			inspectRes.data &&
+			typeof inspectRes.data === "object"
+		) {
+			hints = inspectRes.data as PdfInspectHints;
+		}
+		const hasUsefulHints = (h: PdfInspectHints | null): boolean =>
+			Boolean(h && ((h.identifiers && h.identifiers.length > 0) || (h.titleGuess && h.titleGuess.trim())));
+		if (hasUsefulHints(hints)) {
+			return hints;
+		}
+
+		// Obtain raw PDF bytes either from the caller (direct PDF save) or from the backend file route.
+		let b64 = dataBase64;
+		let rawBytes: Uint8Array | null = null;
+		if (!b64) {
+			const bin = await backend
+				.callBinary(`/api/attachments/${encodeURIComponent(attachmentKey)}/file`)
+				.catch(() => null);
+			if (bin && bin.status >= 200 && bin.status < 300 && bin.body.byteLength > 0) {
+				rawBytes = bin.body;
+				b64 = encodeBase64(bin.body);
+			}
+		}
+
+		// Try bundled Browser WASM `hayro` extraction when active backend didn't support inspect-pdf.
+		if (b64 && backend.mode !== "browser") {
+			const browserRes = await this.tryBrowser().catch(() => ({ backend: undefined }));
+			if (browserRes.backend) {
+				const wasmInspect = await browserRes.backend
+					.callApi("POST", "/api/add/inspect-pdf", { dataBase64: b64 })
+					.catch(() => null);
+				if (
+					wasmInspect &&
+					wasmInspect.status >= 200 &&
+					wasmInspect.status < 300 &&
+					wasmInspect.data &&
+					typeof wasmInspect.data === "object"
+				) {
+					const wasmHints = wasmInspect.data as PdfInspectHints;
+					if (hasUsefulHints(wasmHints)) {
+						return wasmHints;
+					}
+				}
+			}
+		}
+
+		// Final fallback: pure-TS XMP / PDF /Info / ASCII identifier scan.
+		if (!rawBytes && b64) {
+			try {
+				rawBytes = decodeBase64(b64);
+			} catch {
+				rawBytes = null;
+			}
+		}
+		if (rawBytes && rawBytes.byteLength > 0) {
+			const rawHints = extractHintsFromPdfBytes(rawBytes);
+			if (hasUsefulHints(rawHints)) {
+				return rawHints;
+			}
+		}
+
+		return hints;
+	}
+
+	/**
+	 * Build a PATCH payload from resolved scholarly metadata.
+	 */
+	private buildMetadataPatch(
+		enriched: ResolvedPdfMetadata,
+		fallbackUrl?: string,
+	): Record<string, unknown> {
+		const patch: Record<string, unknown> = {
+			itemType: enriched.itemType,
+			title: enriched.title,
+		};
+		const url = enriched.url || fallbackUrl;
+		if (url) patch.url = url;
+		if (enriched.creators && enriched.creators.length > 0) patch.creators = enriched.creators;
+		if (enriched.publicationTitle) patch.publicationTitle = enriched.publicationTitle;
+		if (enriched.date) patch.date = enriched.date;
+		if (enriched.volume) patch.volume = enriched.volume;
+		if (enriched.issue) patch.issue = enriched.issue;
+		if (enriched.pages) patch.pages = enriched.pages;
+		if (enriched.DOI) patch.DOI = enriched.DOI;
+		if (enriched.ISSN) patch.ISSN = enriched.ISSN;
+		if (enriched.ISBN) patch.ISBN = enriched.ISBN;
+		if (enriched.publisher) patch.publisher = enriched.publisher;
+		if (enriched.abstractNote) patch.abstractNote = enriched.abstractNote;
+		if (enriched.extra) patch.extra = enriched.extra;
+		return patch;
+	}
+
+	/**
+	 * Retrieve bibliographic metadata for one or more standalone PDF attachments across all
+	 * backends (Desktop HTTP, Native Host, or Browser OPFS WASM), creating parent items and
+	 * reparenting each PDF under its parent.
+	 */
+	async retrieveMetadataForAttachments(
+		settings: ExtensionSettings,
+		attachmentKeys: string[],
+	): Promise<RetrieveMetadataResult> {
+		const keys = Array.from(
+			new Set(attachmentKeys.map((k) => String(k ?? "").trim()).filter(Boolean)),
+		);
+		if (keys.length === 0) {
+			return { ok: false, mode: "offline", found: 0, failed: 0, error: "No PDF attachments specified." };
+		}
+
+		const resolved = await this.resolveBackend(settings);
+		if (!resolved.backend) {
+			return {
+				ok: false,
+				mode: "offline",
+				found: 0,
+				failed: keys.length,
+				error: resolved.error || "Zinc is unavailable. Open Zinc Desktop or enable the browser library.",
+			};
+		}
+
+		const backend = resolved.backend;
+		let found = 0;
+		let failed = 0;
+		let lastParentKey: string | undefined;
+		let lastTitle: string | undefined;
+		let lastItemType: string | undefined;
+		let firstError: string | undefined;
+		const remaining: string[] = [];
+
+		// 1. Desktop: try full Rust server-side metadata retrieval first.
+		if (backend.mode === "desktop") {
+			const metaRes = await backend
+				.callApi("POST", "/api/add/retrieve-metadata", {
+					attachmentKeys: keys,
+					rename: true,
+					autoTag: true,
+				})
+				.catch(() => null);
+			if (
+				metaRes &&
+				metaRes.status >= 200 &&
+				metaRes.status < 300 &&
+				metaRes.data &&
+				typeof metaRes.data === "object"
+			) {
+				const body = metaRes.data as {
+					results?: Array<{ attachmentKey?: unknown; status?: unknown; itemKey?: unknown; error?: unknown }>;
+					items?: unknown[];
+				};
+				const resList = Array.isArray(body.results) ? body.results : [];
+				const itemsByKey = new Map<string, unknown>();
+				for (const item of Array.isArray(body.items) ? body.items : []) {
+					const k = extractCreatedKey(item);
+					if (k) itemsByKey.set(k, item);
+				}
+				const handled = new Set<string>();
+				for (const entry of resList) {
+					const attKey = typeof entry.attachmentKey === "string" ? entry.attachmentKey.trim() : "";
+					if (!attKey) continue;
+					handled.add(attKey);
+					const status = typeof entry.status === "string" ? entry.status : "";
+					const parentKey = typeof entry.itemKey === "string" ? entry.itemKey.trim() : "";
+					if ((status === "retrieved" || status === "existing") && parentKey) {
+						found++;
+						lastParentKey = parentKey;
+						const extracted = extractItemFields(itemsByKey.get(parentKey));
+						if (extracted.title) lastTitle = extracted.title;
+						if (extracted.itemType) lastItemType = extracted.itemType;
+					} else {
+						remaining.push(attKey);
+					}
+				}
+				for (const k of keys) {
+					if (!handled.has(k)) remaining.push(k);
+				}
+			} else {
+				remaining.push(...keys);
+			}
+		} else {
+			remaining.push(...keys);
+		}
+
+		// 2. Native Host / Browser OPFS (and Desktop fallback): inspect PDF + CORS-safe Crossref/OpenAlex/OpenLibrary.
+		for (const attKey of remaining) {
+			try {
+				const hints = await this.inspectPdfHintsBestEffort(backend, attKey);
+				const enriched = await lookupMetadataForPdfHints(hints, "", this.fetchFn);
+				if (!enriched) {
+					failed++;
+					firstError ??= "No DOI, arXiv ID, ISBN, or matching title found in this PDF.";
+					continue;
+				}
+				const parentRes = await backend.callApi("POST", "/api/add/create-parent", {
+					itemKey: attKey,
+					itemType: enriched.itemType,
+					title: enriched.title,
+				});
+				let parentKey = "";
+				if (
+					parentRes.status >= 200 &&
+					parentRes.status < 300 &&
+					parentRes.data &&
+					typeof parentRes.data === "object"
+				) {
+					const pr = parentRes.data as { parent?: unknown; parentKey?: unknown };
+					parentKey =
+						(typeof pr.parentKey === "string" && pr.parentKey.trim()) ||
+						extractCreatedKey(pr.parent) ||
+						extractCreatedKey(parentRes.data) ||
+						"";
+				}
+				if (!parentKey) {
+					failed++;
+					firstError ??= extractErrorMessage(
+						parentRes.data,
+						`Could not create parent item (HTTP ${parentRes.status})`,
+					);
+					continue;
+				}
+				await backend
+					.callApi(
+						"PATCH",
+						`/api/items/${encodeURIComponent(parentKey)}`,
+						this.buildMetadataPatch(enriched),
+					)
+					.catch(() => {});
+				found++;
+				lastParentKey = parentKey;
+				lastTitle = enriched.title;
+				lastItemType = enriched.itemType;
+			} catch (err) {
+				failed++;
+				firstError ??= err instanceof Error ? err.message : String(err);
+			}
+		}
+
+		return {
+			ok: found > 0,
+			mode: backend.mode,
+			found,
+			failed,
+			...(lastParentKey ? { parentKey: lastParentKey } : {}),
+			...(lastTitle ? { title: lastTitle } : {}),
+			...(lastItemType ? { itemType: lastItemType } : {}),
+			...(found === 0 && firstError ? { error: firstError } : {}),
+		};
+	}
+
+	/**
+	 * Add an item by DOI, arXiv ID, or ISBN — using Desktop `/api/add/identifier` when available,
+	 * and falling back to CORS-safe browser lookup (Crossref / OpenAlex / Open Library) +
+	 * `POST /api/items` on Native Host or Browser OPFS where backend outbound HTTP is disabled.
+	 */
+	async saveIdentifierWithBrowserFallback(
+		settings: ExtensionSettings,
+		identifier: string,
+		options: SaveOptions = {},
+	): Promise<SaveResult> {
+		const primary = await this.saveIdentifier(settings, identifier, options);
+		if (primary.ok || primary.mode === "offline" || primary.mode === "desktop") {
+			return primary;
+		}
+		const resolved = await this.resolveBackend(settings);
+		if (!resolved.backend) return primary;
+		const backend = resolved.backend;
+		const enriched = await lookupMetadataByIdentifierString(identifier, this.fetchFn);
+		if (!enriched) {
+			return {
+				ok: false,
+				mode: backend.mode,
+				error: `No bibliographic record found for "${identifier.trim()}".`,
+			};
+		}
+		const collectionKey = (
+			options.collectionKey !== undefined
+				? options.collectionKey
+				: (settings.defaultCollectionKey ?? "")
+		).trim();
+		const tags = normalizeTags(options.tags);
+		const data = this.buildMetadataPatch(enriched);
+		if (tags.length > 0) {
+			data.tags = tags.map((tag) => ({ tag }));
+		}
+		const createRes = await backend.callApi("POST", "/api/items", {
+			data,
+			...(collectionKey ? { collections: [collectionKey] } : {}),
+		});
+		if (createRes.status < 200 || createRes.status >= 300) {
+			return {
+				ok: false,
+				mode: backend.mode,
+				error: extractErrorMessage(createRes.data, `Saving item failed (HTTP ${createRes.status})`),
+			};
+		}
+		const key = extractCreatedKey(createRes.data) || "";
+		if (key && collectionKey) {
+			await backend
+				.callApi("POST", `/api/collections/${encodeURIComponent(collectionKey)}/items`, {
+					itemKeys: [key],
+				})
+				.catch(() => {});
+		}
+		return {
+			ok: true,
+			key,
+			title: enriched.title,
+			itemType: enriched.itemType,
+			mode: backend.mode,
+		};
+	}
+
+	/**
 	 * Best-effort metadata upgrade when a PDF is manually attached to an existing sparse `webpage`
 	 * item (for example, one saved before direct PDF metadata extraction).
 	 */
@@ -1280,45 +1617,18 @@ export class ZincTransport {
 		parentKey: string,
 		attachmentKey: string,
 		pdfUrl: string,
+		dataBase64?: string,
 	): Promise<{ title: string; itemType: string } | null> {
 		try {
 			const resolved = await this.resolveBackend(settings);
 			if (!resolved.backend) return null;
 			const backend = resolved.backend;
 
-			const inspectRes = await backend
-				.callApi("POST", "/api/add/inspect-pdf", { attachmentKey })
-				.catch(() => null);
-			const hints =
-				inspectRes &&
-				inspectRes.status >= 200 &&
-				inspectRes.status < 300 &&
-				inspectRes.data &&
-				typeof inspectRes.data === "object"
-					? (inspectRes.data as PdfInspectHints)
-					: null;
-
+			const hints = await this.inspectPdfHintsBestEffort(backend, attachmentKey, dataBase64);
 			const enriched = await lookupMetadataForPdfHints(hints, pdfUrl, this.fetchFn);
 			if (!enriched) return null;
 
-			const patch: Record<string, unknown> = {
-				itemType: enriched.itemType,
-				title: enriched.title,
-				...(enriched.creators && enriched.creators.length > 0
-					? { creators: enriched.creators }
-					: {}),
-				...(enriched.publicationTitle ? { publicationTitle: enriched.publicationTitle } : {}),
-				...(enriched.date ? { date: enriched.date } : {}),
-				...(enriched.volume ? { volume: enriched.volume } : {}),
-				...(enriched.issue ? { issue: enriched.issue } : {}),
-				...(enriched.pages ? { pages: enriched.pages } : {}),
-				...(enriched.DOI ? { DOI: enriched.DOI } : {}),
-				...(enriched.ISSN ? { ISSN: enriched.ISSN } : {}),
-				...(enriched.ISBN ? { ISBN: enriched.ISBN } : {}),
-				...(enriched.publisher ? { publisher: enriched.publisher } : {}),
-				...(enriched.abstractNote ? { abstractNote: enriched.abstractNote } : {}),
-				...(enriched.extra ? { extra: enriched.extra } : {}),
-			};
+			const patch = this.buildMetadataPatch(enriched);
 			const res = await backend.callApi(
 				"PATCH",
 				`/api/items/${encodeURIComponent(parentKey)}`,

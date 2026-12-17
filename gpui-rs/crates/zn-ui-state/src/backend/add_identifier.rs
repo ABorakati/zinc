@@ -42,6 +42,23 @@ use zn_wasm_runtime::{
 use super::{AppState, add_items_full::AddItemsRun};
 use crate::types::{LibraryView, ToastKind};
 
+/// Browser WASM callback registered by `zn-gpui-web` to delegate "Add by Identifier" through
+/// the extension bridge / Desktop HTTP when sync Rust HTTP is unavailable in WASM.
+#[cfg(target_arch = "wasm32")]
+pub type WebAddByIdentifierHook = fn(&str, Option<&str>) -> bool;
+
+#[cfg(target_arch = "wasm32")]
+static WEB_ADD_BY_IDENTIFIER_HOOK: std::sync::Mutex<Option<WebAddByIdentifierHook>> =
+    std::sync::Mutex::new(None);
+
+/// Register the browser WASM Add-by-Identifier delegate (called once by `zn-gpui-web`).
+#[cfg(target_arch = "wasm32")]
+pub fn register_web_add_by_identifier_hook(hook: WebAddByIdentifierHook) {
+    *WEB_ADD_BY_IDENTIFIER_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+}
+
 enum Identifier {
     Bibliographic(ParsedId),
     WebPage(String),
@@ -751,7 +768,25 @@ impl AppState {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (identifiers, unknown);
+            let hook = *WEB_ADD_BY_IDENTIFIER_HOOK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(dispatch) = hook {
+                let raw_list: Vec<String> = identifiers
+                    .into_iter()
+                    .map(Identifier::label)
+                    .chain(unknown)
+                    .collect();
+                let joined = raw_list.join("\n");
+                let col = match &self.view {
+                    crate::types::LibraryView::Collection(k) => Some(k.as_str()),
+                    _ => None,
+                };
+                if !joined.trim().is_empty() && dispatch(&joined, col) {
+                    self.toast("Looking up identifier…", None, ToastKind::Info, cx);
+                    return;
+                }
+            }
             self.toast(
                 "Online identifier lookup is not available in the browser app",
                 None,

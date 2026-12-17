@@ -230,6 +230,17 @@ export interface RevealInWebMessage {
 	attachmentKey?: string;
 }
 
+export interface RetrieveMetadataMessage {
+	type: "zinc:retrieveMetadata";
+	attachmentKeys: string[];
+}
+
+export interface AddByIdentifierMessage {
+	type: "zinc:addByIdentifier";
+	identifier: string;
+	collectionKey?: string;
+}
+
 /** Popup → background: list the result rows of the search page in a tab. */
 export interface GetSearchResultsMessage {
 	type: "zinc:getSearchResults";
@@ -299,6 +310,8 @@ export type ExtensionRpcRequest =
 	| SaveIdentifierMessage
 	| OpenLibraryMessage
 	| RevealInWebMessage
+	| RetrieveMetadataMessage
+	| AddByIdentifierMessage
 	| GetSearchResultsMessage
 	| SaveBatchItemsMessage
 	| OpenPdfMessage
