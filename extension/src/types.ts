@@ -233,6 +233,7 @@ export interface RevealInWebMessage {
 export interface RetrieveMetadataMessage {
 	type: "zinc:retrieveMetadata";
 	attachmentKeys: string[];
+	parentKey?: string;
 }
 
 export interface AddByIdentifierMessage {

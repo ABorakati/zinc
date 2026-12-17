@@ -238,10 +238,12 @@ describe("ZincTransport.saveDirectPdf — direct PDF auto-attach and metadata re
 
 		const patchCall = calls.find((c) => c.http === "PATCH" && c.path === "/api/items/PAR_ART1");
 		expect(patchCall?.body).toMatchObject({
-			itemType: "journalArticle",
-			title: "Clinical Transformers at Scale",
-			publicationTitle: "Nature Medicine",
-			DOI: "10.1038/s41591-025-0001-x",
+			data: {
+				itemType: "journalArticle",
+				title: "Clinical Transformers at Scale",
+				publicationTitle: "Nature Medicine",
+				DOI: "10.1038/s41591-025-0001-x",
+			},
 		});
 	});
 

@@ -1264,6 +1264,57 @@ function installWebMetadataBridge() {
     return true;
   };
 
+  globalThis.js_retrieve_metadata_from_child_pdf = (parentKey, attachmentKey) => {
+    if (
+      typeof chrome === "undefined" ||
+      !chrome.runtime ||
+      typeof chrome.runtime.sendMessage !== "function"
+    ) {
+      return false;
+    }
+    const pKey = typeof parentKey === "string" ? parentKey.trim() : "";
+    const aKey = typeof attachmentKey === "string" ? attachmentKey.trim() : "";
+    if (!pKey || !aKey) return false;
+
+    void (async () => {
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: "zinc:retrieveMetadata",
+          parentKey: pKey,
+          attachmentKeys: [aKey],
+        });
+        if (typeof triggerBridgeRefresh === "function") {
+          try {
+            await triggerBridgeRefresh();
+          } catch {
+            // Non-fatal
+          }
+        }
+        if (res && res.ok && res.found > 0) {
+          deliverRevealItem(pKey, null, { refreshFirst: false });
+          notifyWasmToast(
+            "Retrieved metadata from PDF",
+            typeof res.title === "string" && res.title.trim() ? res.title.trim() : undefined,
+            "success",
+          );
+        } else {
+          notifyWasmToast(
+            "Could not retrieve metadata from PDF",
+            res?.error || "No DOI, arXiv ID, ISBN, or matching title found in this PDF.",
+            "info",
+          );
+        }
+      } catch (err) {
+        notifyWasmToast(
+          "Could not retrieve metadata from PDF",
+          err instanceof Error ? err.message : String(err),
+          "error",
+        );
+      }
+    })();
+    return true;
+  };
+
   globalThis.js_add_by_identifier = (identifier, collectionKey) => {
     if (
       typeof chrome === "undefined" ||

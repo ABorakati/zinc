@@ -18,7 +18,7 @@ pub use zn_services::{
 #[cfg(target_arch = "wasm32")]
 pub use backend::register_web_add_by_identifier_hook;
 #[cfg(target_arch = "wasm32")]
-pub use backend::register_web_retrieve_metadata_hook;
+pub use backend::{register_web_retrieve_metadata_from_child_hook, register_web_retrieve_metadata_hook};
 pub use backend::{
     WATCHED_ACTIVITY_LIMIT, WatchedImportActivity, WatchedImportStatus, abbreviate_folder_path,
 };

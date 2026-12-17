@@ -651,6 +651,11 @@ pub enum MenuAction {
     #[cfg(not(target_arch = "wasm32"))]
     FindPdfViaLibrary(String),
     RetrieveMetadataForPdf(Vec<String>),
+    /// Retrieve bibliographic metadata from a child PDF attachment and update its sparse parent item in place.
+    RetrieveMetadataFromChildPdf {
+        parent_key: String,
+        attachment_key: String,
+    },
     /// "Find Reference Updates…": query Crossref/OpenAlex/PubMed/arXiv/Open Library for missing metadata or preprint → published upgrades.
     FindReferenceUpdates(Vec<String>),
     /// "Duplicate Item": copy these top-level items (fields, creators, tags, collections; no children).

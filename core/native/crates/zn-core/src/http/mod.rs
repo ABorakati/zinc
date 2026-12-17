@@ -233,6 +233,96 @@ fn dispatch_inner(db: &dyn SqlBackend, req: &ApiRequest) -> CoreResult<Option<Ap
             }),
         )));
     }
+    if method == "POST" && (path == "/api/items" || path == "/api/items/") {
+        let body = read_json_body(req)?;
+        let Some(obj) = body.as_object() else {
+            return Err(CoreError::http(400, "JSON object body required"));
+        };
+        let Some(Value::Object(data)) = obj.get("data") else {
+            return Err(CoreError::http(400, "data is required"));
+        };
+        let lib = match obj.get("library") {
+            Some(Value::String(s)) => Some(crate::db::libraries::resolve_library_str(db, Some(s))?),
+            Some(Value::Number(n)) => n.as_i64(),
+            _ => None,
+        };
+        let detail = crate::db::items::create_item(
+            db,
+            data,
+            lib,
+            crate::db::items::CreateItemOptions::default(),
+        )?;
+        if let Some(k) = detail.data.get("key").and_then(Value::as_str) {
+            let _ = crate::search::fts::index_item(db, k);
+        }
+        return Ok(Some(json_response(201, &detail)));
+    }
+    if let Some(rest) = path.strip_prefix("/api/items/") {
+        let trimmed = rest.trim_end_matches('/');
+        if method == "PATCH" && !trimmed.is_empty() && !trimmed.contains('/') {
+            let body = read_json_body(req)?;
+            let Some(obj) = body.as_object() else {
+                return Err(CoreError::http(400, "JSON object body required"));
+            };
+            let data = match obj.get("data") {
+                Some(Value::Object(d)) => d,
+                _ => return Err(CoreError::http(400, "data is required")),
+            };
+            let detail = crate::db::items::patch_item(db, trimmed, data)?;
+            let _ = crate::search::fts::index_item(db, trimmed);
+            return Ok(Some(json_response(200, &detail)));
+        }
+        if method == "POST"
+            && let Some(item_key) = trimmed.strip_suffix("/tags")
+            && !item_key.is_empty()
+            && !item_key.contains('/')
+        {
+            let body = read_json_body(req)?;
+            let tags: Vec<String> = body
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !tags.is_empty() {
+                crate::db::tags::add_tags(db, item_key, &tags)?;
+                let _ = crate::search::fts::index_item(db, item_key);
+            }
+            let detail = crate::db::items::get_item_detail(db, item_key)?
+                .ok_or_else(|| CoreError::http(404, "item not found"))?;
+            return Ok(Some(json_response(200, &detail)));
+        }
+    }
+    if method == "POST"
+        && let Some(rest) = path.strip_prefix("/api/collections/")
+        && let Some(col_key) = rest.trim_end_matches('/').strip_suffix("/items")
+        && !col_key.is_empty()
+        && !col_key.contains('/')
+    {
+        let body = read_json_body(req)?;
+        let item_keys: Vec<String> = body
+            .get("itemKeys")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !item_keys.is_empty() {
+            crate::db::collections::add_items_to_collection(db, col_key, &item_keys)?;
+        }
+        return Ok(Some(json_response(200, &serde_json::json!({ "ok": true }))));
+    }
     Ok(None)
 }
 

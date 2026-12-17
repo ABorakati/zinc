@@ -2253,11 +2253,16 @@ pub fn render_attachments_section(
                 );
             }
 
-            let is_retrievable_pdf = is_standalone_att
-                && view
-                    .state
-                    .read(cx)
-                    .is_retrievable_pdf_attachment(&parent_key);
+            let (is_retrievable_pdf, sparse_parent_pdf) = {
+                let st = view.state.read(cx);
+                let standalone = is_standalone_att && st.is_retrievable_pdf_attachment(&parent_key);
+                let child_pdf = if standalone {
+                    None
+                } else {
+                    st.retrievable_pdf_for_sparse_parent(&parent_key)
+                };
+                (standalone, child_pdf)
+            };
             if is_retrievable_pdf {
                 let pk_meta = parent_key.clone();
                 toolbar = toolbar.child(
@@ -2270,6 +2275,25 @@ pub fn render_attachments_section(
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.state.update(cx, |s, cx| {
                             s.retrieve_metadata_for_pdfs(vec![pk_meta.clone()], cx);
+                        });
+                    })),
+                );
+            } else if let Some(att_key) = sparse_parent_pdf {
+                let pk_meta = parent_key.clone();
+                toolbar = toolbar.child(
+                    render_small_action_btn(
+                        "ip-att-toolbar-meta-child",
+                        "wand-sparkles",
+                        "Retrieve Metadata from PDF",
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.retrieve_metadata_from_child_pdf(
+                                pk_meta.clone(),
+                                att_key.clone(),
+                                cx,
+                            );
                         });
                     })),
                 );

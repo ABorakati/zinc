@@ -69,6 +69,10 @@ pub struct CreateParentRequest {
     pub text: Option<String>,
     #[serde(default)]
     pub item_type: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub data: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2229,12 +2233,18 @@ pub fn create_parent(
                 format!("a {pt} cannot be a parent item"),
             ));
         }
-        let mut data = Map::new();
+        let mut data = req.data.clone().unwrap_or_default();
         data.insert("itemType".into(), Value::String(pt.to_owned()));
-        data.insert(
-            "collections".into(),
-            Value::Array(collections.iter().cloned().map(Value::String).collect()),
-        );
+        if let Some(title) = req.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            data.entry("title".to_owned())
+                .or_insert_with(|| Value::String(title.to_owned()));
+        }
+        if !collections.is_empty() || !data.contains_key("collections") {
+            data.insert(
+                "collections".into(),
+                Value::Array(collections.iter().cloned().map(Value::String).collect()),
+            );
+        }
         let detail = create_item(db, &data, Some(lib), CreateItemOptions::default())?;
         let pk = detail
             .data
@@ -2701,45 +2711,52 @@ pub fn retrieve_one(
         .ok()
         .and_then(|r| r.first().and_then(|x| x.get_str("content").map(str::to_owned)));
 
-    let full_content = if let Some(c) = existing_ft {
-        c
-    } else if let Some(hook) = extract_hook {
+    let had_hook = extract_hook.is_some();
+    let mut full_content = existing_ft.unwrap_or_default();
+    if full_content.trim().is_empty()
+        && let Some(hook) = extract_hook
+    {
         if let Err(e) = hook(db, attachment_key) {
             return fail(format!("could not read the PDF text: {e}"));
         }
-        db.query_rows(
-            "SELECT content FROM fulltext WHERE attachment_key = ?",
-            &[SqlValue::Text(attachment_key.to_owned())],
-        )
-        .ok()
-        .and_then(|r| r.first().and_then(|x| x.get_str("content").map(str::to_owned)))
-        .unwrap_or_default()
-    } else if let Some(fs) = fs {
-        let Some(resolved) = resolve_stored_path_with_base(Some(path), env.base_dir.as_deref()) else {
-            return fail("could not read the PDF text: attachment path unresolved".to_owned());
-        };
-        let bytes = match fs.read_bytes(&resolved) {
-            Ok(b) => b,
-            Err(e) => return fail(format!("could not read the PDF text: {e}")),
-        };
-        let extracted = match extract_pdf_text(&bytes, None, None) {
-            Ok(res) => res,
-            Err(e) => return fail(format!("could not read the PDF text: {e}")),
-        };
-        let now = resolve_now_iso(db, env.now_iso.as_deref());
-        let _ = db.execute(
-            "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES(?, ?, 'pdf-hayro', ?)
-             ON CONFLICT(attachment_key) DO UPDATE SET content = excluded.content, source = excluded.source, indexed_at = excluded.indexed_at",
-            &[
-                SqlValue::Text(attachment_key.to_owned()),
-                SqlValue::Text(extracted.text.clone()),
-                SqlValue::Text(now),
-            ],
-        );
-        extracted.text
-    } else {
-        return fail("could not read the PDF text: no filesystem backend".to_owned());
-    };
+        full_content = db
+            .query_rows(
+                "SELECT content FROM fulltext WHERE attachment_key = ?",
+                &[SqlValue::Text(attachment_key.to_owned())],
+            )
+            .ok()
+            .and_then(|r| r.first().and_then(|x| x.get_str("content").map(str::to_owned)))
+            .unwrap_or_default();
+    }
+    if full_content.trim().is_empty() {
+        if let Some(fs) = fs {
+            let Some(resolved) = resolve_stored_path_with_base(Some(path), env.base_dir.as_deref())
+            else {
+                return fail("could not read the PDF text: attachment path unresolved".to_owned());
+            };
+            let bytes = match fs.read_bytes(&resolved) {
+                Ok(b) => b,
+                Err(e) => return fail(format!("could not read the PDF text: {e}")),
+            };
+            let extracted = match extract_pdf_text(&bytes, None, None) {
+                Ok(res) => res,
+                Err(e) => return fail(format!("could not read the PDF text: {e}")),
+            };
+            let now = resolve_now_iso(db, env.now_iso.as_deref());
+            let _ = db.execute(
+                "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES(?, ?, 'pdf-hayro', ?)
+                 ON CONFLICT(attachment_key) DO UPDATE SET content = excluded.content, source = excluded.source, indexed_at = excluded.indexed_at",
+                &[
+                    SqlValue::Text(attachment_key.to_owned()),
+                    SqlValue::Text(extracted.text.clone()),
+                    SqlValue::Text(now),
+                ],
+            );
+            full_content = extracted.text;
+        } else if !had_hook {
+            return fail("could not read the PDF text: no filesystem backend".to_owned());
+        }
+    }
 
     let head: String = full_content.chars().take(HEAD_CHARS).collect();
     if head.trim().is_empty() {
@@ -3227,7 +3244,7 @@ mod tests {
             &CreateParentRequest {
                 item_key: pk.clone(),
                 text: Some("10.1136/bmj-2023-078378".into()),
-                item_type: None,
+                ..Default::default()
             },
             None,
             &NetOptions::default(),

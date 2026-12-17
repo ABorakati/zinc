@@ -159,11 +159,18 @@ pub fn render_header(
     let reader_att = primary_attachment(&detail.children).cloned();
     let has_pdf = has_pdf_attachment(&detail.children);
 
-    let (editing_title, is_retrievable_pdf) = {
+    let (editing_title, is_retrievable_pdf, sparse_parent_pdf) = {
         let st = view.state.read(cx);
+        let standalone = item_type == "attachment" && st.is_retrievable_pdf_attachment(&item_key);
+        let child_pdf = if standalone {
+            None
+        } else {
+            st.retrievable_pdf_for_sparse_parent(&item_key)
+        };
         (
             st.editing_field.as_deref() == Some("header:title"),
-            item_type == "attachment" && st.is_retrievable_pdf_attachment(&item_key),
+            standalone,
+            child_pdf,
         )
     };
     let locate_open = view.locate_menu_open;
@@ -671,6 +678,20 @@ pub fn render_header(
                             danger: false,
                             disabled: false,
                             action: MenuAction::RetrieveMetadataForPdf(vec![more_key.clone()]),
+                        });
+                        menu_items.push(PopupMenuItem::Separator);
+                    } else if let Some(ref att_key) = sparse_parent_pdf {
+                        menu_items.push(PopupMenuItem::Action {
+                            label: "Retrieve Metadata from PDF".into(),
+                            icon: Some("wand-sparkles".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::RetrieveMetadataFromChildPdf {
+                                parent_key: more_key.clone(),
+                                attachment_key: att_key.clone(),
+                            },
                         });
                         menu_items.push(PopupMenuItem::Separator);
                     }

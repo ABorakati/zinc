@@ -133,6 +133,12 @@ extern "C" {
     #[wasm_bindgen(catch, js_name = js_retrieve_metadata_for_pdfs)]
     fn js_retrieve_metadata_for_pdfs(keys_json: &str) -> Result<bool, wasm_bindgen::JsValue>;
 
+    #[wasm_bindgen(catch, js_name = js_retrieve_metadata_from_child_pdf)]
+    fn js_retrieve_metadata_from_child_pdf(
+        parent_key: &str,
+        attachment_key: &str,
+    ) -> Result<bool, wasm_bindgen::JsValue>;
+
     #[wasm_bindgen(catch, js_name = js_add_by_identifier)]
     fn js_add_by_identifier(
         identifier: &str,
@@ -146,6 +152,11 @@ fn web_retrieve_metadata_dispatch(keys: &[String]) -> bool {
         return false;
     };
     js_retrieve_metadata_for_pdfs(&json).unwrap_or(false)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_retrieve_metadata_from_child_dispatch(parent_key: &str, attachment_key: &str) -> bool {
+    js_retrieve_metadata_from_child_pdf(parent_key, attachment_key).unwrap_or(false)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -332,6 +343,9 @@ pub fn run_zinc_web() {
     #[cfg(target_arch = "wasm32")]
     if is_extension {
         zn_ui_state::register_web_retrieve_metadata_hook(web_retrieve_metadata_dispatch);
+        zn_ui_state::register_web_retrieve_metadata_from_child_hook(
+            web_retrieve_metadata_from_child_dispatch,
+        );
         zn_ui_state::register_web_add_by_identifier_hook(web_add_by_identifier_dispatch);
     }
     let launch = read_launch_query();

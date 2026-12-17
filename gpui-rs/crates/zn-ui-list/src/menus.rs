@@ -612,6 +612,21 @@ fn item_menu_entry_items(
                         MenuAction::RetrieveMetadataForPdf(pdf_keys),
                     ));
                 }
+            } else if !in_trash
+                && let Some(att_key) = st.retrievable_pdf_for_sparse_parent(&item.key)
+            {
+                out.push(action_item(
+                    "Retrieve Metadata from PDF",
+                    Some("wand-sparkles"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::RetrieveMetadataFromChildPdf {
+                        parent_key: item.key.clone(),
+                        attachment_key: att_key,
+                    },
+                ));
             }
         }
         ItemMenuEntry::FileTools => {

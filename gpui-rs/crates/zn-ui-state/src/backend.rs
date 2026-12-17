@@ -117,7 +117,7 @@ pub use pdf_metadata::MetadataHttpHook;
 #[cfg(target_arch = "wasm32")]
 pub use add_identifier::register_web_add_by_identifier_hook;
 #[cfg(target_arch = "wasm32")]
-pub use pdf_metadata::register_web_retrieve_metadata_hook;
+pub use pdf_metadata::{register_web_retrieve_metadata_from_child_hook, register_web_retrieve_metadata_hook};
 mod reference_updates;
 pub use reference_updates::{ReferenceUpdateEntry, ReferenceUpdateSession};
 
@@ -7182,6 +7182,12 @@ impl AppState {
             MenuAction::FindPdfViaLibrary(key) => self.find_pdf_via_library(&key, cx),
             MenuAction::RetrieveMetadataForPdf(keys) => {
                 self.retrieve_metadata_for_pdfs(keys, cx);
+            }
+            MenuAction::RetrieveMetadataFromChildPdf {
+                parent_key,
+                attachment_key,
+            } => {
+                self.retrieve_metadata_from_child_pdf(parent_key, attachment_key, cx);
             }
             MenuAction::FindReferenceUpdates(keys) => {
                 self.find_reference_updates(keys, cx);

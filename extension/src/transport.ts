@@ -1158,7 +1158,7 @@ export class ZincTransport {
 							if (!existingUrl) {
 								await backend
 									.callApi("PATCH", `/api/items/${encodeURIComponent(parentKey)}`, {
-										url: pdf.url,
+										data: { url: pdf.url },
 									})
 									.catch(() => {});
 							}
@@ -1194,11 +1194,20 @@ export class ZincTransport {
 			const finalItemType = enriched?.itemType || "document";
 			const finalTitle = enriched?.title || fallbackTitle;
 
-			// 5. Create parent item & reparent the uploaded PDF attachment under it.
+			// 5. Build metadata payload & create parent item (passing full data atomically + PATCH fallback for older hosts).
+			const patch: Record<string, unknown> = enriched
+				? this.buildMetadataPatch(enriched, pdf.url)
+				: {
+						itemType: finalItemType,
+						title: finalTitle,
+						...(pdf.url ? { url: pdf.url } : {}),
+					};
+
 			const parentRes = await backend.callApi("POST", "/api/add/create-parent", {
 				itemKey: attachmentKey,
 				itemType: finalItemType,
 				title: finalTitle,
+				data: patch,
 			});
 
 			let parentKey = "";
@@ -1225,27 +1234,10 @@ export class ZincTransport {
 				};
 			}
 
-			// 6. Populate full bibliographic fields + source URL on the created parent item.
-			const patch: Record<string, unknown> = {
-				itemType: finalItemType,
-				title: finalTitle,
-				url: enriched?.url || pdf.url,
-			};
-			if (enriched?.creators && enriched.creators.length > 0) patch.creators = enriched.creators;
-			if (enriched?.publicationTitle) patch.publicationTitle = enriched.publicationTitle;
-			if (enriched?.date) patch.date = enriched.date;
-			if (enriched?.volume) patch.volume = enriched.volume;
-			if (enriched?.issue) patch.issue = enriched.issue;
-			if (enriched?.pages) patch.pages = enriched.pages;
-			if (enriched?.DOI) patch.DOI = enriched.DOI;
-			if (enriched?.ISSN) patch.ISSN = enriched.ISSN;
-			if (enriched?.ISBN) patch.ISBN = enriched.ISBN;
-			if (enriched?.publisher) patch.publisher = enriched.publisher;
-			if (enriched?.abstractNote) patch.abstractNote = enriched.abstractNote;
-			if (enriched?.extra) patch.extra = enriched.extra;
-
+			// 6. Populate full bibliographic fields + source URL on the created parent item
+			// (required for older backends whose create-parent ignores `title`/`data`).
 			await backend
-				.callApi("PATCH", `/api/items/${encodeURIComponent(parentKey)}`, patch)
+				.callApi("PATCH", `/api/items/${encodeURIComponent(parentKey)}`, { data: patch })
 				.catch(() => {});
 
 			if (tags.length > 0) {
@@ -1489,10 +1481,12 @@ export class ZincTransport {
 					firstError ??= "No DOI, arXiv ID, ISBN, or matching title found in this PDF.";
 					continue;
 				}
+				const patch = this.buildMetadataPatch(enriched);
 				const parentRes = await backend.callApi("POST", "/api/add/create-parent", {
 					itemKey: attKey,
 					itemType: enriched.itemType,
 					title: enriched.title,
+					data: patch,
 				});
 				let parentKey = "";
 				if (
@@ -1517,11 +1511,7 @@ export class ZincTransport {
 					continue;
 				}
 				await backend
-					.callApi(
-						"PATCH",
-						`/api/items/${encodeURIComponent(parentKey)}`,
-						this.buildMetadataPatch(enriched),
-					)
+					.callApi("PATCH", `/api/items/${encodeURIComponent(parentKey)}`, { data: patch })
 					.catch(() => {});
 				found++;
 				lastParentKey = parentKey;
@@ -1632,7 +1622,7 @@ export class ZincTransport {
 			const res = await backend.callApi(
 				"PATCH",
 				`/api/items/${encodeURIComponent(parentKey)}`,
-				patch,
+				{ data: patch },
 			);
 			if (res.status >= 200 && res.status < 300) {
 				return { title: enriched.title, itemType: enriched.itemType };
@@ -1640,6 +1630,78 @@ export class ZincTransport {
 			return null;
 		} catch {
 			return null;
+		}
+	}
+
+	/**
+	 * Retrieve bibliographic metadata from a child PDF attachment and update its existing parent
+	 * item (e.g. an untitled `document` or bare `webpage`) in place.
+	 */
+	async retrieveMetadataForParentFromPdf(
+		settings: ExtensionSettings,
+		parentKey: string,
+		attachmentKey: string,
+	): Promise<RetrieveMetadataResult> {
+		const pKey = parentKey.trim();
+		const aKey = attachmentKey.trim();
+		if (!pKey || !aKey) {
+			return { ok: false, mode: "offline", found: 0, failed: 1, error: "Missing item or PDF key." };
+		}
+		const resolved = await this.resolveBackend(settings);
+		if (!resolved.backend) {
+			return {
+				ok: false,
+				mode: "offline",
+				found: 0,
+				failed: 1,
+				error: resolved.error || "Zinc is unavailable. Open Zinc Desktop or enable the browser library.",
+			};
+		}
+		const backend = resolved.backend;
+		try {
+			const hints = await this.inspectPdfHintsBestEffort(backend, aKey);
+			const enriched = await lookupMetadataForPdfHints(hints, "", this.fetchFn);
+			if (!enriched) {
+				return {
+					ok: false,
+					mode: backend.mode,
+					found: 0,
+					failed: 1,
+					error: "No DOI, arXiv ID, ISBN, or matching title found in this PDF.",
+				};
+			}
+			const patch = this.buildMetadataPatch(enriched);
+			const res = await backend.callApi(
+				"PATCH",
+				`/api/items/${encodeURIComponent(pKey)}`,
+				{ data: patch },
+			);
+			if (res.status < 200 || res.status >= 300) {
+				return {
+					ok: false,
+					mode: backend.mode,
+					found: 0,
+					failed: 1,
+					error: extractErrorMessage(res.data, `Updating item failed (HTTP ${res.status})`),
+				};
+			}
+			return {
+				ok: true,
+				mode: backend.mode,
+				found: 1,
+				failed: 0,
+				parentKey: pKey,
+				title: enriched.title,
+				itemType: enriched.itemType,
+			};
+		} catch (err) {
+			return {
+				ok: false,
+				mode: backend.mode,
+				found: 0,
+				failed: 1,
+				error: err instanceof Error ? err.message : String(err),
+			};
 		}
 	}
 

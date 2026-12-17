@@ -308,6 +308,20 @@ interface LibraryTransportMethods {
 		itemType?: string;
 		error?: string;
 	}>;
+	retrieveMetadataForParentFromPdf(
+		settings: ExtensionSettings,
+		parentKey: string,
+		attachmentKey: string,
+	): Promise<{
+		ok: boolean;
+		mode: string;
+		found: number;
+		failed: number;
+		parentKey?: string;
+		title?: string;
+		itemType?: string;
+		error?: string;
+	}>;
 	saveIdentifierWithBrowserFallback(
 		settings: ExtensionSettings,
 		identifier: string,
@@ -1699,7 +1713,10 @@ async function handleAttachPdfToExisting(
 	};
 }
 
-async function handleRetrieveMetadata(attachmentKeys: string[]): Promise<{
+async function handleRetrieveMetadata(
+	attachmentKeys: string[],
+	parentKey?: string,
+): Promise<{
 	ok: boolean;
 	found: number;
 	failed: number;
@@ -1714,6 +1731,11 @@ async function handleRetrieveMetadata(attachmentKeys: string[]): Promise<{
 	if (cleaned.length === 0) {
 		return { ok: false, found: 0, failed: 0, error: "No PDF attachments selected." };
 	}
+	const settings = await loadSettings();
+	const trimmedParent = typeof parentKey === "string" ? parentKey.trim() : "";
+	if (trimmedParent && typeof transport.retrieveMetadataForParentFromPdf === "function") {
+		return transport.retrieveMetadataForParentFromPdf(settings, trimmedParent, cleaned[0]!);
+	}
 	if (typeof transport.retrieveMetadataForAttachments !== "function") {
 		return {
 			ok: false,
@@ -1722,7 +1744,6 @@ async function handleRetrieveMetadata(attachmentKeys: string[]): Promise<{
 			error: "Metadata retrieval is unavailable.",
 		};
 	}
-	const settings = await loadSettings();
 	return transport.retrieveMetadataForAttachments(settings, cleaned);
 }
 
@@ -2143,7 +2164,11 @@ export function installBackgroundListeners(): void {
 				const keys = Array.isArray(msg.attachmentKeys)
 					? msg.attachmentKeys.filter((k): k is string => typeof k === "string")
 					: [];
-				handleRetrieveMetadata(keys).then(
+				const parentKey =
+					typeof msg.parentKey === "string" && msg.parentKey.trim()
+						? msg.parentKey.trim()
+						: undefined;
+				handleRetrieveMetadata(keys, parentKey).then(
 					(res) => sendResponse(res),
 					(err) =>
 						sendResponse({

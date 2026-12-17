@@ -43,6 +43,22 @@ pub fn register_web_retrieve_metadata_hook(hook: WebRetrieveMetadataHook) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
 }
 
+#[cfg(target_arch = "wasm32")]
+pub type WebRetrieveMetadataFromChildHook = fn(&str, &str) -> bool;
+
+#[cfg(target_arch = "wasm32")]
+static WEB_RETRIEVE_METADATA_FROM_CHILD_HOOK: std::sync::Mutex<
+    Option<WebRetrieveMetadataFromChildHook>,
+> = std::sync::Mutex::new(None);
+
+/// Register the browser WASM delegate for retrieving metadata from a child PDF onto a sparse parent.
+#[cfg(target_arch = "wasm32")]
+pub fn register_web_retrieve_metadata_from_child_hook(hook: WebRetrieveMetadataFromChildHook) {
+    *WEB_RETRIEVE_METADATA_FROM_CHILD_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+}
+
 const PDF_HEAD_CHARS: usize = 20_000;
 
 struct PdfRowInfo {
@@ -343,6 +359,201 @@ impl AppState {
     /// active regular parent item).
     pub fn is_retrievable_pdf_attachment(&self, key: &str) -> bool {
         inspect_retrievable_pdf(&*self.db, key).is_some()
+    }
+
+    /// Returns the first non-deleted child PDF attachment key when `key` is a sparse `document` or
+    /// `webpage` (or untitled item) that has no DOI, ISBN, or creators yet, so users can retrieve
+    /// full bibliographic metadata from its attached PDF in one click.
+    pub fn retrievable_pdf_for_sparse_parent(&self, key: &str) -> Option<String> {
+        let rows = self
+            .db
+            .query_rows(
+                "SELECT item_type, title, data FROM items WHERE key = ? AND deleted = 0",
+                &[SqlValue::Text(key.to_owned())],
+            )
+            .ok()?;
+        let row = rows.first()?;
+        let item_type = row.get_str("item_type").unwrap_or("");
+        if matches!(item_type, "attachment" | "note" | "annotation") {
+            return None;
+        }
+        let title = row.get_str("title").unwrap_or("").trim();
+        let untitled = title.is_empty()
+            || title.eq_ignore_ascii_case("(untitled)")
+            || title.eq_ignore_ascii_case("untitled")
+            || title.eq_ignore_ascii_case("pdf document");
+        let is_sparse_type = matches!(item_type, "document" | "webpage");
+        if !is_sparse_type && !untitled {
+            return None;
+        }
+        let data_json = row.get_str("data").unwrap_or("{}");
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(data_json) {
+            let has_doi = map
+                .get("DOI")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_isbn = map
+                .get("ISBN")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_creators = map
+                .get("creators")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if !untitled && (has_doi || has_isbn || has_creators) {
+                return None;
+            }
+        }
+        let att_rows = self
+            .db
+            .query_rows(
+                "SELECT i.key, a.content_type, a.path,
+                        json_extract(i.data, '$.contentType') AS data_ct,
+                        json_extract(i.data, '$.filename') AS filename
+                 FROM items i
+                 LEFT JOIN attachments a ON a.item_key = i.key
+                 WHERE i.parent_key = ? AND i.item_type = 'attachment' AND i.deleted = 0
+                 ORDER BY i.key",
+                &[SqlValue::Text(key.to_owned())],
+            )
+            .ok()?;
+        for att in att_rows {
+            let ct = att
+                .get_str("content_type")
+                .or_else(|| att.get_str("data_ct"))
+                .unwrap_or("");
+            let path = att.get_str("path").unwrap_or("");
+            let filename = att.get_str("filename").unwrap_or("");
+            if is_pdf_hint(ct, path, filename)
+                && let Some(att_key) = att.get_str("key").map(str::trim).filter(|s| !s.is_empty())
+            {
+                return Some(att_key.to_owned());
+            }
+        }
+        None
+    }
+
+    /// Look up metadata from a child PDF attachment (`attachment_key`) and update its existing
+    /// parent item (`parent_key`) in place.
+    pub fn retrieve_metadata_from_child_pdf(
+        &mut self,
+        parent_key: String,
+        attachment_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.metadata_http_hook.is_none() {
+            let hook = *WEB_RETRIEVE_METADATA_FROM_CHILD_HOOK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(dispatch) = hook {
+                if dispatch(&parent_key, &attachment_key) {
+                    self.toast("Retrieving metadata from PDF…", None, ToastKind::Info, cx);
+                    return;
+                }
+            }
+        }
+
+        let cached_text = self
+            .db
+            .query_rows(
+                "SELECT content FROM fulltext WHERE attachment_key = ?",
+                &[SqlValue::Text(attachment_key.clone())],
+            )
+            .ok()
+            .and_then(|rows| {
+                rows.first()
+                    .and_then(|r| r.get_str("content").map(str::to_owned))
+            });
+        let att_path = get_attachment_with_base(
+            &*self.db,
+            &attachment_key,
+            self.attachments_base_dir.as_deref(),
+        )
+        .ok()
+        .flatten()
+        .and_then(|a| a.path)
+        .filter(|p| !p.trim().is_empty());
+        let file_path = att_path
+            .filter(|p| std::path::Path::new(p).exists())
+            .or_else(|| locate_stored_attachment_file(&self.db_path, &attachment_key, None));
+
+        let input = PdfLookupInput {
+            key: attachment_key,
+            title: String::new(),
+            library_id: USER_LIBRARY,
+            collections: Vec::new(),
+            cached_text,
+            file_path,
+            has_non_regular_parent: false,
+        };
+        let (http, net) = self.metadata_http_client();
+        let progress_toast_id = self.upsert_toast(
+            None,
+            "Retrieving metadata from PDF…".to_owned(),
+            None,
+            ToastKind::Info,
+            cx,
+        );
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let job = cx.background_executor().spawn(async move {
+                lookup_one_pdf_off_ui(&input, http.as_deref(), &net)
+            });
+            let output = job.await;
+            let _ = this.update(cx, |st, cx| {
+                match output.result {
+                    Ok(mut item_map) => {
+                        let resolved_title = item_map
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        item_map.remove("key");
+                        item_map.remove("version");
+                        item_map.remove("collections");
+                        match zn_db::db::items::patch_item(&*st.db, &parent_key, &item_map) {
+                            Ok(_) => {
+                                st.reindex_item(&parent_key);
+                                st.services.acknowledge_db_self_write();
+                                st.reload_all_sync();
+                                st.upsert_toast(
+                                    Some(progress_toast_id),
+                                    "Retrieved metadata from PDF".to_owned(),
+                                    resolved_title,
+                                    ToastKind::Success,
+                                    cx,
+                                );
+                            }
+                            Err(e) => {
+                                st.upsert_toast(
+                                    Some(progress_toast_id),
+                                    "Could not update item metadata".to_owned(),
+                                    Some(e.to_string()),
+                                    ToastKind::Error,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        st.upsert_toast(
+                            Some(progress_toast_id),
+                            "Could not retrieve metadata from PDF".to_owned(),
+                            Some(msg),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn collect_pdf_lookup_inputs(&self, keys: &[String]) -> Vec<PdfLookupInput> {

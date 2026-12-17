@@ -1330,17 +1330,12 @@ pub fn dispatch_api_with_http(
     if path.starts_with("/api/add/") {
         let env = AddFileEnv::native(db_file);
         let net = NetOptions::default();
-        let mut hook_wrapper = |_: &dyn SqlBackend, key: &str| -> CoreResult<()> {
-            let _ = key;
-            Ok(())
-        };
         let mut ext_key: Option<String> = None;
-        let resp = {
+        let resp = if on_extract.is_some() {
             let mut capture = |_: &dyn SqlBackend, key: &str| -> CoreResult<()> {
                 ext_key = Some(key.to_owned());
                 Ok(())
             };
-            let _ = &mut hook_wrapper;
             handle_add_items_api(
                 db,
                 http,
@@ -1350,6 +1345,8 @@ pub fn dispatch_api_with_http(
                 &net,
                 Some(&mut capture),
             )
+        } else {
+            handle_add_items_api(db, http, &NativeFs, req, &env, &net, None)
         };
         if let (Some(cb), Some(key)) = (on_extract, ext_key) {
             cb(db, &key);
