@@ -182,10 +182,10 @@ pub fn api_request_rejected(req: &ApiRequest) -> Option<ApiResponse> {
         let task_pane_post = method == "POST"
             && api_non_internal
             && is_task_pane_origin(Some(origin));
-        let extension_post = method == "POST"
+        let extension_write = matches!(method.as_str(), "POST" | "PATCH")
             && api_non_internal
             && is_extension_origin(Some(origin));
-        if !safe_method && !same_origin && !task_pane_post && !extension_post {
+        if !safe_method && !same_origin && !task_pane_post && !extension_write {
             return Some(json_response(403, &json!({ "error": "forbidden origin" })));
         }
     }
@@ -298,6 +298,18 @@ mod tests {
             assert!(
                 api_request_rejected(&add_url).is_none(),
                 "POST /api/add/url should allow extension origin {origin}"
+            );
+
+            let mut patch_item = request(
+                "PATCH",
+                "127.0.0.1:23119",
+                Some(origin),
+                Some("application/json"),
+            );
+            patch_item.path = "/api/items/ABC12345".to_owned();
+            assert!(
+                api_request_rejected(&patch_item).is_none(),
+                "PATCH /api/items should allow extension origin {origin}"
             );
 
             let mut internal = request(

@@ -1156,11 +1156,9 @@ export class ZincTransport {
 										).trim()
 									: "";
 							if (!existingUrl) {
-								await backend
-									.callApi("PATCH", `/api/items/${encodeURIComponent(parentKey)}`, {
-										data: { url: pdf.url },
-									})
-									.catch(() => {});
+								await this.patchItemWithFallback(settings, backend, parentKey, {
+									url: pdf.url,
+								}).catch(() => {});
 							}
 						}
 						return {
@@ -1236,9 +1234,7 @@ export class ZincTransport {
 
 			// 6. Populate full bibliographic fields + source URL on the created parent item
 			// (required for older backends whose create-parent ignores `title`/`data`).
-			await backend
-				.callApi("PATCH", `/api/items/${encodeURIComponent(parentKey)}`, { data: patch })
-				.catch(() => {});
+			await this.patchItemWithFallback(settings, backend, parentKey, patch).catch(() => {});
 
 			if (tags.length > 0) {
 				await this.applyTagsBestEffort(backend, parentKey, tags);
@@ -1352,6 +1348,30 @@ export class ZincTransport {
 		}
 
 		return hints;
+	}
+
+	/**
+	 * PATCH `/api/items/:key` with `{ data: patch }`, falling back to Native Host in `auto` mode
+	 * if an older running Desktop HTTP server rejects cross-origin `PATCH` with HTTP 403.
+	 */
+	private async patchItemWithFallback(
+		settings: ExtensionSettings,
+		backend: ActiveBackend,
+		itemKey: string,
+		patch: Record<string, unknown>,
+	): Promise<HttpCallResult> {
+		const path = `/api/items/${encodeURIComponent(itemKey)}`;
+		const body = { data: patch };
+		let res = await backend.callApi("PATCH", path, body);
+		if (res.status === 403 && backend.mode === "desktop" && settings.mode === "auto") {
+			const native = await this.tryNative(settings.nativeHostName).catch(() => ({
+				backend: undefined,
+			}));
+			if (native.backend) {
+				res = await native.backend.callApi("PATCH", path, body);
+			}
+		}
+		return res;
 	}
 
 	/**
@@ -1510,9 +1530,7 @@ export class ZincTransport {
 					);
 					continue;
 				}
-				await backend
-					.callApi("PATCH", `/api/items/${encodeURIComponent(parentKey)}`, { data: patch })
-					.catch(() => {});
+				await this.patchItemWithFallback(settings, backend, parentKey, patch).catch(() => {});
 				found++;
 				lastParentKey = parentKey;
 				lastTitle = enriched.title;
@@ -1619,11 +1637,7 @@ export class ZincTransport {
 			if (!enriched) return null;
 
 			const patch = this.buildMetadataPatch(enriched);
-			const res = await backend.callApi(
-				"PATCH",
-				`/api/items/${encodeURIComponent(parentKey)}`,
-				{ data: patch },
-			);
+			const res = await this.patchItemWithFallback(settings, backend, parentKey, patch);
 			if (res.status >= 200 && res.status < 300) {
 				return { title: enriched.title, itemType: enriched.itemType };
 			}
@@ -1671,11 +1685,7 @@ export class ZincTransport {
 				};
 			}
 			const patch = this.buildMetadataPatch(enriched);
-			const res = await backend.callApi(
-				"PATCH",
-				`/api/items/${encodeURIComponent(pKey)}`,
-				{ data: patch },
-			);
+			const res = await this.patchItemWithFallback(settings, backend, pKey, patch);
 			if (res.status < 200 || res.status >= 300) {
 				return {
 					ok: false,

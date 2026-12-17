@@ -408,4 +408,68 @@ describe("ZincTransport.saveDirectPdf — direct PDF auto-attach and metadata re
 			itemType: "journalArticle",
 		});
 	});
+
+	test("retrieveMetadataForParentFromPdf falls back to Native Host when older Desktop returns 403 forbidden origin on PATCH", async () => {
+		const nativeCalls: Array<{ http: string; path: string; body: unknown }> = [];
+		const nativePort = makeFakeBrowserPort((req) => {
+			nativeCalls.push(req);
+			if (req.http === "PATCH" && req.path === "/api/items/PAR_UNTITLED") {
+				return { status: 200, data: { ok: true } };
+			}
+			return { status: 404, data: { error: "not found" } };
+		});
+
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const method = (init?.method ?? "GET").toUpperCase();
+			if (url.endsWith("/api/health")) {
+				return new Response(JSON.stringify({ ok: true, version: "0.1.0" }), { status: 200 });
+			}
+			if (url.endsWith("/api/add/inspect-pdf")) {
+				return new Response(
+					JSON.stringify({
+						attachmentKey: "ATT_CHILD",
+						identifiers: [{ kind: "doi", id: "10.1038/s41591-025-9999-z" }],
+						titleGuess: "",
+					}),
+					{ status: 200 },
+				);
+			}
+			if (method === "PATCH" && url.includes("/api/items/PAR_UNTITLED")) {
+				return new Response(JSON.stringify({ error: "forbidden origin" }), { status: 403 });
+			}
+			if (url.includes("api.crossref.org/works/10.1038%2Fs41591-025-9999-z")) {
+				return new Response(
+					JSON.stringify({
+						message: {
+							type: "journal-article",
+							title: ["Liver Perfusion Biomarkers"],
+							DOI: "10.1038/s41591-025-9999-z",
+						},
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			return new Response("not found", { status: 404 });
+		}) as typeof fetch;
+
+		const transport = new ZincTransport({
+			fetch: mockFetch,
+			connectNative: () => nativePort,
+		});
+
+		const res = await transport.retrieveMetadataForParentFromPdf(
+			{ ...DEFAULT_SETTINGS, mode: "auto" },
+			"PAR_UNTITLED",
+			"ATT_CHILD",
+		);
+		expect(res).toMatchObject({
+			ok: true,
+			found: 1,
+			failed: 0,
+			parentKey: "PAR_UNTITLED",
+			title: "Liver Perfusion Biomarkers",
+		});
+		expect(nativeCalls.some((c) => c.http === "PATCH" && c.path === "/api/items/PAR_UNTITLED")).toBe(true);
+	});
 });
