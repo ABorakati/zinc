@@ -6,6 +6,36 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-17
+
+### Added
+- **Inline Advanced Search & Active Filter Bar:** moved Advanced Search directly into the search dropdown so multi-condition queries can be run without saving them first, and added live active filter pills under the search bar alongside tags.
+- **Contextual Find Results Dropdown in the Reader (#31, #32):** searching in the PDF reader now opens a floating list of every match shown in its sentence with bold highlights, indexes pages past 120 in the background, and floats cleanly on narrow windows without shifting the page.
+- **In-App PDF Metadata Retrieval (Desktop & Web):** added **Retrieve Metadata from PDF** for sparse or untitled items with attached PDFs in the item list context menu, Item Pane `…` menu, and Attachments toolbar, backed by CORS-safe OpenAlex, Open Library, and local PDF/XMP extraction in Zinc Web.
+
+### Changed
+- **Faster PDF Thumbnails & Rendering:** added the ZNT2 thumbnail cache, SIMD/SWAR kernels, memory-mapped caching, a two-lane thumbnail queue to reduce pop-in, and ItemPane GPU atlas cleanup.
+- **Smooth Kinetic List Scrolling:** added momentum scrolling to virtualized item lists and sidebar panes in Zinc Web and phaseless touchpad streams, and fixed a Linux Wayland single-axis `AxisStop` edge case.
+
+### Fixed
+- **Reader Find `Esc` & Highlight Clearing (#31, #32):** pressing `Esc` now reliably closes Find from both the search box and the page, clears highlights in PDF View and Reading View, returns focus to the document, and keeps scroll events from leaking through the floating match list.
+- **Direct Browser PDF Capture & Open in Web:** saving a PDF opened directly in the browser now attaches the PDF automatically, retrieves bibliographic metadata instead of creating an untitled webpage, supports extension `PATCH` requests cleanly (with Native Host fallback), and opens the exact PDF when clicking **Open in Web**.
+
+## [0.5.2] - 2026-12-15
+
+### Added
+- **Two-Way Reading View & Shared Read Aloud Layout:** Reading View now tracks exact source PDF coordinates for every reflowed word and paragraph — syncing scroll position bidirectionally when toggling between PDF and Reading View, mapping highlights and annotations directly by geometry (even for repeated phrases or rect-only highlights), and highlighting the active spoken word and sentence in Read Aloud.
+- **Non-Blocking Loading Skeletons:** added clean theme-matched loading placeholders for Reading View reflow, PDF page opening, duplicate scans, search refreshes, Advanced Search previews, and the Document Scanner so heavy operations stay responsive instead of freezing the window.
+
+### Changed
+- **Scrolling & Responsiveness Overhaul:** eliminated random UI freezes and scroll locks across large libraries (10,000+ items), Card and Table views, and Reading View — moving background reloads, imports/exports, duplicate detection, multi-tag filtering, document scanning, logging, and PDF thumbnail decoding off the UI thread, fixing Windows Precision Touchpad gesture stalls, pooling GPU texture pages, caching DirectWrite font lookups, and fixing the bundled Literata variable font so it renders cleanly on Windows.
+
+### Fixed
+- **PDF Reading View Multi-Column & Sidebar Reflow (#30):** fixed two-column academic papers and asymmetric sidebar layouts (such as eLife) merging line-by-line across columns, prevented elevated superscript citation numbers from gluing onto preceding words or misclassifying body prose as headings, and filtered rotated vertical margin stamps out of the reading stream.
+- **Web Snapshots & Distinct Web Attachment Icons:** fixed web snapshots failing with "Unable to display this page here" by resolving stored Zotero snapshot files and falling back cleanly to saved URLs, preserved imported Zotero storage paths across sync, fixed Browser Connector snapshot session saving, and gave web snapshots a distinct web icon instead of the PDF page icon.
+- **Windows 11 Taskbar & Cross-Platform App Icons:** fixed Zinc showing a generic icon on the Windows 11 taskbar by shipping spec-compliant multi-size `.ico` resources, registering both large and small window icons before first show, mirroring the shortcut icon into `%LOCALAPPDATA%\Programs\Zinc\icon.ico` during install and update for Windows 11's sandboxed taskbar, and adding automated icon verification across Windows, macOS, and Linux.
+- **Library & UI Polish:** sped up note deletion, fixed duplicate hover styling on table group headers, fixed item pane accordions, and resolved a concurrent SQLite startup statistics issue.
+
 ## [0.5.1] - 2026-12-14
 
 ### Added
@@ -768,7 +798,9 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.5.1...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/ABorakati/zinc/compare/v0.5.2...v0.5.3
+[0.5.2]: https://github.com/ABorakati/zinc/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/ABorakati/zinc/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/ABorakati/zinc/compare/v0.4.11...v0.5.0
 [0.4.11]: https://github.com/ABorakati/zinc/compare/v0.4.10...v0.4.11
