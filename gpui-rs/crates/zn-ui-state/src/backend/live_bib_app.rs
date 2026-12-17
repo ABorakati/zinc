@@ -699,6 +699,7 @@ impl AppState {
         self.open_dialog = None;
         self.tag_filter.clear();
         self.filter_query.clear();
+        self.active_advanced_search = None;
         self.selected_keys.clear();
         self.primary_selected = None;
         self.focus_index = 0;

@@ -654,7 +654,7 @@ impl SidebarView {
             .hover(move |s| s.bg(accent))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |st, cx| {
-                    st.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx);
+                    st.run_menu_action(MenuAction::OpenSavedSearchBuilderForSave, cx);
                 });
             }))
             .child(icon("plus", 15., theme.muted_foreground))

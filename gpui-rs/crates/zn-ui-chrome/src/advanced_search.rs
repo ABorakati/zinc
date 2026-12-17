@@ -11,8 +11,9 @@ use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, WeakEntity};
 use gpui::{
-    div, px, AnyElement, AppContext, Context, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, AnyElement, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, Window,
 };
 use zn_ui_state::backend::saved_search_full::{self, SavedSearchPreview};
 use zn_ui_state::{
@@ -37,6 +38,7 @@ struct Row {
 /// State of the Advanced Search window while it is open.
 pub struct AdvancedSearchState {
     edit_key: Option<String>,
+    save_prompt_open: bool,
     match_all: bool,
     options: SavedSearchOptions,
     rows: Vec<Row>,
@@ -53,6 +55,7 @@ impl Default for AdvancedSearchState {
     fn default() -> Self {
         Self {
             edit_key: None,
+            save_prompt_open: false,
             match_all: true,
             options: SavedSearchOptions::default(),
             rows: Vec::new(),
@@ -66,6 +69,16 @@ impl Default for AdvancedSearchState {
 }
 
 impl AdvancedSearchState {
+    /// Whether the Saved Search name box is currently visible.
+    pub fn show_name_field(&self) -> bool {
+        self.edit_key.is_some() || self.save_prompt_open
+    }
+
+    /// Focus handle for the first condition's value input, used when opening Advanced Search
+    /// directly in run-first mode (without a name box).
+    pub fn first_value_focus_handle(&self, cx: &Context<OverlayHostView>) -> Option<FocusHandle> {
+        self.rows.first().map(|r| r.input.read(cx).focus_handle(cx))
+    }
     fn conditions(&self, cx: &Context<OverlayHostView>) -> Vec<SavedSearchCondition> {
         self.rows
             .iter()
@@ -137,8 +150,26 @@ impl AdvancedSearchState {
             .collect()
     }
 
-    /// Submit from the name box or a value box: save (or update) the search with every option.
-    pub fn submit(
+    /// Apply the current conditions to the library view without saving a Saved Search.
+    pub fn run(
+        &mut self,
+        state: &Entity<AppState>,
+        cx: &mut Context<OverlayHostView>,
+    ) {
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.preview_loading = false;
+        let conditions = self.conditions(cx);
+        let options = self.options;
+        let match_all = self.match_all;
+        state.update(cx, |st, cx| {
+            st.open_dialog = None;
+            st.run_saved_search_now(match_all, conditions, options, cx);
+        });
+        cx.notify();
+    }
+
+    /// Save (or update) the current conditions as a persistent Saved Search.
+    pub fn save(
         &mut self,
         text: &str,
         state: &Entity<AppState>,
@@ -167,6 +198,21 @@ impl AdvancedSearchState {
             );
         });
         cx.notify();
+    }
+
+    /// Submit from the name box or a value box: saves when editing or when the save section is
+    /// open; otherwise runs the advanced search immediately without saving.
+    pub fn submit(
+        &mut self,
+        text: &str,
+        state: &Entity<AppState>,
+        cx: &mut Context<OverlayHostView>,
+    ) {
+        if self.show_name_field() {
+            self.save(text, state, cx);
+        } else {
+            self.run(state, cx);
+        }
     }
 }
 
@@ -210,20 +256,41 @@ fn make_row(
     }
 }
 
-/// Open the window for a fresh advanced search.
+/// Open the window for an advanced search, pre-populating any currently active ad-hoc filter.
 pub fn open_new(
     st: &mut AdvancedSearchState,
     state: &Entity<AppState>,
     cx: &mut Context<OverlayHostView>,
 ) {
+    let (active_adv, prompt_save) = {
+        let app = state.read(cx);
+        (
+            app.active_advanced_search.clone(),
+            app.saved_search_prompt_save,
+        )
+    };
     st.edit_key = None;
-    st.match_all = true;
-    st.options = SavedSearchOptions::default();
+    st.save_prompt_open = prompt_save;
     st.expanded_picker = None;
     st.more_fields_open = false;
     st.preview = SavedSearchPreview::default();
     st.preview_loading = false;
-    st.rows = vec![make_row("title", "contains", "", cx)];
+    match active_adv {
+        Some(adv) if !adv.conditions.is_empty() => {
+            st.match_all = adv.match_all;
+            st.options = adv.options;
+            st.rows = adv
+                .conditions
+                .iter()
+                .map(|c| make_row(&c.field, &c.operator, &c.value, cx))
+                .collect();
+        }
+        _ => {
+            st.match_all = true;
+            st.options = SavedSearchOptions::default();
+            st.rows = vec![make_row("title", "contains", "", cx)];
+        }
+    }
     st.refresh_preview(state, cx);
 }
 
@@ -236,6 +303,7 @@ pub fn open_edit(
     cx: &mut Context<OverlayHostView>,
 ) {
     st.edit_key = Some(key.to_owned());
+    st.save_prompt_open = true;
     st.expanded_picker = None;
     st.more_fields_open = false;
     st.preview = SavedSearchPreview::default();
@@ -1235,6 +1303,65 @@ pub fn render(
         );
 
     let results = results_block(st, active_count, theme, hover_bg, cx);
+    let show_name = st.show_name_field();
+    let has_active_adv = state.read(cx).active_advanced_search.is_some();
+
+    let mut left_btns = div().flex().items_center().gap(px(6.)).child(
+        button(
+            "dialog-ss-add-cond",
+            "Add condition",
+            Some("plus"),
+            ButtonVariant::Outline,
+            28.,
+            theme,
+        )
+        .debug_selector(|| "dialog-ss-add-cond".into())
+        .on_click(cx.listener(|this, _, _, cx| {
+            let row = make_row("title", "contains", "", cx);
+            this.advanced_search.rows.push(row);
+            this.advanced_search.expanded_picker = None;
+            this.advanced_search.refresh_preview(&this.state, cx);
+            cx.notify();
+        })),
+    );
+
+    if is_edit {
+        left_btns = left_btns.child(
+            button(
+                "dialog-ss-run",
+                "Search",
+                Some("search"),
+                ButtonVariant::Outline,
+                28.,
+                theme,
+            )
+            .debug_selector(|| "dialog-ss-run".into())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.advanced_search.run(&this.state, cx);
+            })),
+        );
+    } else if has_active_adv {
+        left_btns = left_btns.child(
+            button(
+                "dialog-ss-reset",
+                "Reset",
+                Some("rotate-ccw"),
+                ButtonVariant::Outline,
+                28.,
+                theme,
+            )
+            .debug_selector(|| "dialog-ss-reset".into())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.advanced_search.match_all = true;
+                this.advanced_search.options = SavedSearchOptions::default();
+                this.advanced_search.expanded_picker = None;
+                this.advanced_search.more_fields_open = false;
+                this.advanced_search.rows = vec![make_row("title", "contains", "", cx)];
+                this.advanced_search.refresh_preview(&this.state, cx);
+                cx.notify();
+            })),
+        );
+    }
 
     let mut footer = div()
         .mt(px(4.))
@@ -1242,48 +1369,7 @@ pub fn render(
         .items_center()
         .justify_between()
         .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    button(
-                        "dialog-ss-add-cond",
-                        "Add condition",
-                        Some("plus"),
-                        ButtonVariant::Outline,
-                        28.,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let row = make_row("title", "contains", "", cx);
-                        this.advanced_search.rows.push(row);
-                        this.advanced_search.expanded_picker = None;
-                        this.advanced_search.refresh_preview(&this.state, cx);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    button(
-                        "dialog-ss-run",
-                        "Run Search",
-                        Some("play"),
-                        ButtonVariant::Outline,
-                        28.,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let conditions = this.advanced_search.conditions(cx);
-                        let match_all = this.advanced_search.match_all;
-                        let options = this.advanced_search.options;
-                        this.state.update(cx, |st, cx| {
-                            st.open_dialog = None;
-                            st.run_saved_search_now(match_all, conditions, options, cx);
-                        });
-                    })),
-                ),
-        );
+        .child(left_btns);
 
     let mut right_btns = div().flex().items_center().gap(px(8.)).child(
         button(
@@ -1294,64 +1380,141 @@ pub fn render(
             30.,
             theme,
         )
+        .debug_selector(|| "dialog-ss-cancel".into())
         .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
     );
 
     if is_edit {
-        right_btns = right_btns.child(
-            button(
-                "dialog-ss-save-new",
-                "Save as New",
-                Some("save"),
-                ButtonVariant::Outline,
-                30.,
-                theme,
+        right_btns = right_btns
+            .child(
+                button(
+                    "dialog-ss-save-new",
+                    "Save as New",
+                    Some("save"),
+                    ButtonVariant::Outline,
+                    30.,
+                    theme,
+                )
+                .debug_selector(|| "dialog-ss-save-new".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let conditions = this.advanced_search.conditions(cx);
+                    let match_all = this.advanced_search.match_all;
+                    let options = this.advanced_search.options;
+                    let text = this.dialog_input.read(cx).text().trim().to_owned();
+                    let name = if text.is_empty() {
+                        this.advanced_search.suggested_name(cx)
+                    } else {
+                        text
+                    };
+                    this.state.update(cx, |st, cx| {
+                        st.open_dialog = None;
+                        st.save_saved_search_with_options(
+                            None, &name, match_all, conditions, options, cx,
+                        );
+                    });
+                })),
             )
-            .on_click(cx.listener(|this, _, _, cx| {
-                let conditions = this.advanced_search.conditions(cx);
-                let match_all = this.advanced_search.match_all;
-                let options = this.advanced_search.options;
-                let text = this.dialog_input.read(cx).text().trim().to_owned();
-                let name = if text.is_empty() {
-                    this.advanced_search.suggested_name(cx)
-                } else {
-                    text
-                };
-                this.state.update(cx, |st, cx| {
-                    st.open_dialog = None;
-                    st.save_saved_search_with_options(None, &name, match_all, conditions, options, cx);
-                });
-            })),
-        );
+            .child(
+                button(
+                    "dialog-ss-create",
+                    "Save Changes",
+                    Some("save"),
+                    ButtonVariant::Primary,
+                    30.,
+                    theme,
+                )
+                .debug_selector(|| "dialog-ss-create".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let text = this.dialog_input.read(cx).text().trim().to_owned();
+                    this.advanced_search.save(&text, &this.state, cx);
+                })),
+            );
+    } else if st.save_prompt_open {
+        right_btns = right_btns
+            .child(
+                button(
+                    "dialog-ss-run",
+                    "Search",
+                    Some("search"),
+                    ButtonVariant::Outline,
+                    30.,
+                    theme,
+                )
+                .debug_selector(|| "dialog-ss-run".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.advanced_search.run(&this.state, cx);
+                })),
+            )
+            .child(
+                button(
+                    "dialog-ss-create",
+                    "Save Search",
+                    Some("save"),
+                    ButtonVariant::Primary,
+                    30.,
+                    theme,
+                )
+                .debug_selector(|| "dialog-ss-create".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let text = this.dialog_input.read(cx).text().trim().to_owned();
+                    this.advanced_search.save(&text, &this.state, cx);
+                })),
+            );
+    } else {
+        right_btns = right_btns
+            .child(
+                button(
+                    "dialog-ss-save-toggle",
+                    "Save Search…",
+                    Some("save"),
+                    ButtonVariant::Outline,
+                    30.,
+                    theme,
+                )
+                .debug_selector(|| "dialog-ss-save-toggle".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.advanced_search.save_prompt_open = true;
+                    this.needs_input_focus = true;
+                    cx.notify();
+                })),
+            )
+            .child(
+                button(
+                    "dialog-ss-run",
+                    "Search",
+                    Some("search"),
+                    ButtonVariant::Primary,
+                    30.,
+                    theme,
+                )
+                .debug_selector(|| "dialog-ss-run".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.advanced_search.run(&this.state, cx);
+                })),
+            );
     }
-
-    right_btns = right_btns.child(
-        button(
-            "dialog-ss-create",
-            if is_edit { "Save Changes" } else { "Save Search" },
-            Some("save"),
-            ButtonVariant::Primary,
-            30.,
-            theme,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            let text = this.dialog_input.read(cx).text().trim().to_owned();
-            this.advanced_search.submit(&text, &this.state, cx);
-        })),
-    );
 
     footer = footer.child(right_btns);
 
-    div()
+    let mut content = div()
         .flex()
         .flex_col()
         .gap(px(12.))
         .w_full()
         .child(dialog_title(
-            if is_edit { "Edit Saved Search" } else { "Advanced Search" },
+            if is_edit {
+                "Edit Saved Search"
+            } else {
+                "Advanced Search"
+            },
             theme,
-        ))
-        .child(name_field("Name", theme, name_input.clone()))
+        ));
+
+    if show_name {
+        content = content.child(name_field("Name", theme, name_input.clone()));
+    }
+
+    content
         .child(match_row)
         .child(rows_list)
         .child(options_block)

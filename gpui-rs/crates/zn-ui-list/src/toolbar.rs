@@ -4,6 +4,7 @@ use gpui::{
     App, ClickEvent, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
+use zn_ui_state::backend::saved_search_full;
 use zn_ui_state::{
     ActiveDialog, AppState, GroupBy, ItemSummary, LibraryView, MenuAction, QuickSearchMode,
     SortLevel, ViewMode,
@@ -113,6 +114,7 @@ pub fn render_toolbar(
     let st = state.read(cx);
     let qmode = st.qmode;
     let has_query = !st.filter_query.is_empty();
+    let has_adv_search = st.active_advanced_search.is_some();
     let search_pending = st.search_pending;
     let view_mode = st.view_mode;
 
@@ -139,11 +141,21 @@ pub fn render_toolbar(
         .rounded(px(6.))
         .cursor_pointer()
         .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
-            let items = quick_search_mode_menu(qmode);
             state_qm.update(cx, |st, cx| {
-                st.open_popup_menu(ev.position(), 204., items, cx);
+                let items = quick_search_mode_menu(st);
+                st.open_popup_menu(ev.position(), 236., items, cx);
             });
         });
+
+    if has_adv_search {
+        qmode_btn = qmode_btn.child(
+            div()
+                .flex_none()
+                .size(px(6.))
+                .rounded_full()
+                .bg(theme.primary),
+        );
+    }
 
     match mode {
         ToolbarMode::Full => {
@@ -1577,6 +1589,599 @@ pub fn render_tag_filter_bar(
         .child(row);
 
     Some(wrapper.into_any_element())
+}
+
+/// Active search & filter parameters bar shown directly under the item list toolbar whenever a
+/// quick search query, an ad-hoc advanced search, or a saved search view is active.
+///
+/// Mirrors the active tag filter bar ("Tagged [chip] Clear") so every active search condition,
+/// search scope, and option flag is visible at a glance and can be edited, saved, or dismissed
+/// individually without saving the search first.
+pub fn render_search_filter_bar(
+    this: &ItemsPaneView,
+    theme: &ThemeTokens,
+    cx: &Context<ItemsPaneView>,
+) -> Option<gpui::AnyElement> {
+    let (quick_query, qmode, active_adv, saved_def, collections) = {
+        let st = this.state.read(cx);
+        let q = st.filter_query.trim().to_owned();
+        let adv = st.active_advanced_search.clone();
+        let saved = match &st.view {
+            LibraryView::SavedSearch(k) => st.saved_search_def(k).cloned(),
+            _ => None,
+        };
+        if q.is_empty() && adv.is_none() && saved.is_none() {
+            return None;
+        }
+        (q, st.qmode, adv, saved, st.collections.clone())
+    };
+
+    let has_quick = !quick_query.is_empty();
+    let has_adv = active_adv.is_some();
+    let has_removable = has_quick || has_adv;
+
+    let chip_h = (22.0 * theme.scale).round().max(22.0);
+    let label_font = 12.0 * theme.scale;
+    let chip_font = 11.5 * theme.scale;
+    let chip_hover_bg = with_alpha(theme.primary, 0.20);
+    let remove_hover_bg = with_alpha(theme.primary, 0.22);
+    let neutral_hover_bg = with_alpha(theme.foreground, 0.08);
+    let clear_hover_bg = with_alpha(theme.foreground, 0.06);
+    let clear_hover_fg = theme.foreground;
+
+    let mut row = div()
+        .id("search-filter-bar")
+        .debug_selector(|| "search-filter-bar".into())
+        .flex()
+        .flex_wrap()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_x(px(TAG_FILTER_GAP_X))
+        .gap_y(px(4.))
+        .px(px(TAG_FILTER_BAR_PX))
+        .py(px(6.))
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .bg(theme.header_tint)
+        .overflow_hidden();
+
+    let mut has_prev_group = false;
+
+    // 1. Quick search scope + query chip
+    if has_quick {
+        has_prev_group = true;
+        let summary = format!("{}: \"{}\"", qmode.label(), quick_query);
+        let tip = format!(
+            "Searching in {} for \"{}\" — click to change scope",
+            qmode.label(),
+            quick_query
+        );
+        let state_scope = this.state.clone();
+        let state_rm = this.state.clone();
+        let input_rm = this.search_input.clone();
+
+        row = row.child(
+            div()
+                .flex()
+                .flex_none()
+                .h(px(chip_h))
+                .items_center()
+                .gap(px(5.))
+                .child(icon("search", 13., theme.muted_foreground))
+                .child(
+                    div()
+                        .text_size(px(label_font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child("Search"),
+                ),
+        );
+
+        let remove_btn = div()
+            .id("quick-search-filter-remove")
+            .debug_selector(|| "quick-search-filter-remove".into())
+            .flex()
+            .flex_none()
+            .size(px(16.))
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .hover(move |s| s.bg(remove_hover_bg))
+            .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                input_rm.update(cx, |inp, cx| inp.set_text("", cx));
+                state_rm.update(cx, |st, cx| st.set_filter_query(String::new(), cx));
+            })
+            .child(icon("x", 10., theme.primary_deep));
+
+        row = row.child(
+            div()
+                .id("quick-search-filter-chip")
+                .debug_selector(|| "quick-search-filter-chip".into())
+                .flex()
+                .flex_none()
+                .h(px(chip_h))
+                .max_w(px(280.))
+                .items_center()
+                .gap(px(4.))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.primary_line)
+                .bg(theme.primary_tint)
+                .pl(px(8.))
+                .pr(px(4.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(chip_hover_bg))
+                .tooltip(tag_tooltip(tip))
+                .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    state_scope.update(cx, |st, cx| {
+                        let items = quick_search_mode_menu(st);
+                        st.open_popup_menu(ev.position(), 236., items, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(244.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(chip_font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary_deep)
+                        .child(summary),
+                )
+                .child(remove_btn),
+        );
+    }
+
+    // 2. Active ad-hoc advanced search chips (run without saving)
+    if let Some(ref adv) = active_adv {
+        if has_prev_group {
+            row = row.child(v_divider(14., theme));
+        }
+        has_prev_group = true;
+
+        row = row.child(
+            div()
+                .flex()
+                .flex_none()
+                .h(px(chip_h))
+                .items_center()
+                .gap(px(5.))
+                .child(icon("sliders-horizontal", 13., theme.muted_foreground))
+                .child(
+                    div()
+                        .text_size(px(label_font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child("Advanced"),
+                ),
+        );
+
+        if adv.conditions.len() > 1 {
+            let state_mode = this.state.clone();
+            let mode_label = if adv.match_all {
+                "Match all"
+            } else {
+                "Match any"
+            };
+            let mode_tip = if adv.match_all {
+                "Matching all conditions — click to match any"
+            } else {
+                "Matching any condition — click to match all"
+            };
+            row = row.child(
+                div()
+                    .id("adv-filter-match-mode")
+                    .debug_selector(|| "adv-filter-match-mode".into())
+                    .flex()
+                    .flex_none()
+                    .h(px(chip_h))
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.card)
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(neutral_hover_bg))
+                    .tooltip(tag_tooltip(mode_tip))
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        state_mode.update(cx, |st, cx| st.toggle_advanced_search_match_all(cx));
+                    })
+                    .child(
+                        div()
+                            .text_size(px(chip_font))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .whitespace_nowrap()
+                            .child(mode_label),
+                    ),
+            );
+        }
+
+        for (idx, cond) in adv.conditions.iter().enumerate() {
+            let summary = saved_search_full::format_condition_summary(cond, &collections);
+            let tip = format!("{summary} — click to edit");
+            let state_edit = this.state.clone();
+            let state_rm = this.state.clone();
+
+            let remove_btn = div()
+                .id(SharedString::from(format!("adv-filter-chip-remove-{idx}")))
+                .debug_selector(move || format!("adv-filter-chip-remove-{idx}"))
+                .flex()
+                .flex_none()
+                .size(px(16.))
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .hover(move |s| s.bg(remove_hover_bg))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    state_rm.update(cx, |st, cx| st.remove_advanced_search_condition(idx, cx));
+                })
+                .child(icon("x", 10., theme.primary_deep));
+
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("adv-filter-chip-{idx}")))
+                    .debug_selector(move || format!("adv-filter-chip-{idx}"))
+                    .flex()
+                    .flex_none()
+                    .h(px(chip_h))
+                    .max_w(px(280.))
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.primary_line)
+                    .bg(theme.primary_tint)
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(chip_hover_bg))
+                    .tooltip(tag_tooltip(tip))
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        state_edit.update(cx, |st, cx| {
+                            st.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(244.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(chip_font))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary_deep)
+                            .child(summary),
+                    )
+                    .child(remove_btn),
+            );
+        }
+
+        for (idx, (flag, opt_label)) in saved_search_full::format_option_chips(adv.options)
+            .into_iter()
+            .enumerate()
+        {
+            let state_rm = this.state.clone();
+            let remove_btn = div()
+                .id(SharedString::from(format!("adv-filter-opt-remove-{idx}")))
+                .debug_selector(move || format!("adv-filter-opt-remove-{idx}"))
+                .flex()
+                .flex_none()
+                .size(px(16.))
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .hover(move |s| s.bg(neutral_hover_bg))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    state_rm.update(cx, |st, cx| st.disable_advanced_search_option(flag, cx));
+                })
+                .child(icon("x", 10., theme.muted_foreground));
+
+            let state_edit = this.state.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("adv-filter-opt-{idx}")))
+                    .debug_selector(move || format!("adv-filter-opt-{idx}"))
+                    .flex()
+                    .flex_none()
+                    .h(px(chip_h))
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.card)
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(neutral_hover_bg))
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        state_edit.update(cx, |st, cx| {
+                            st.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_size(px(chip_font))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .child(opt_label),
+                    )
+                    .child(remove_btn),
+            );
+        }
+
+        let state_edit_btn = this.state.clone();
+        row = row.child(
+            div()
+                .id("adv-filter-edit")
+                .debug_selector(|| "adv-filter-edit".into())
+                .flex()
+                .flex_none()
+                .h(px(chip_h))
+                .items_center()
+                .rounded_full()
+                .px(px(7.))
+                .cursor_pointer()
+                .text_color(theme.primary_deep)
+                .hover(move |s| s.bg(clear_hover_bg))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    state_edit_btn.update(cx, |st, cx| {
+                        st.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .text_size(px(chip_font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .child("Edit"),
+                ),
+        );
+
+        let state_save_btn = this.state.clone();
+        row = row.child(
+            div()
+                .id("adv-filter-save")
+                .debug_selector(|| "adv-filter-save".into())
+                .flex()
+                .flex_none()
+                .h(px(chip_h))
+                .items_center()
+                .rounded_full()
+                .px(px(7.))
+                .cursor_pointer()
+                .text_color(theme.primary_deep)
+                .hover(move |s| s.bg(clear_hover_bg))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    state_save_btn.update(cx, |st, cx| {
+                        st.run_menu_action(MenuAction::OpenSavedSearchBuilderForSave, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .text_size(px(chip_font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .child("Save…"),
+                ),
+        );
+    }
+
+    // 3. Active Saved Search view parameters
+    if let Some(ref def) = saved_def {
+        if has_prev_group {
+            row = row.child(v_divider(14., theme));
+        }
+
+        let ss_key = def.key.clone();
+        let ss_name = def.name.clone();
+        row = row.child(
+            div()
+                .flex()
+                .flex_none()
+                .h(px(chip_h))
+                .max_w(px(180.))
+                .items_center()
+                .gap(px(5.))
+                .child(icon("search", 13., theme.muted_foreground))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(label_font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child(ss_name),
+                ),
+        );
+
+        if def.conditions.len() > 1 {
+            let mode_label = if def.match_all {
+                "Match all"
+            } else {
+                "Match any"
+            };
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(chip_h))
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.card)
+                    .px(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(chip_font))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .whitespace_nowrap()
+                            .child(mode_label),
+                    ),
+            );
+        }
+
+        for (idx, cond) in def.conditions.iter().enumerate() {
+            let summary = saved_search_full::format_condition_summary(cond, &collections);
+            let tip = format!("{summary} — click to edit saved search");
+            let state_edit = this.state.clone();
+            let key_c = ss_key.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("saved-search-chip-{idx}")))
+                    .debug_selector(move || format!("saved-search-chip-{idx}"))
+                    .flex()
+                    .flex_none()
+                    .h(px(chip_h))
+                    .max_w(px(260.))
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.primary_line)
+                    .bg(theme.primary_tint)
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(chip_hover_bg))
+                    .tooltip(tag_tooltip(tip))
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        let k = key_c.clone();
+                        state_edit.update(cx, |st, cx| {
+                            st.run_menu_action(MenuAction::EditSavedSearch(k), cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(244.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(chip_font))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary_deep)
+                            .child(summary),
+                    ),
+            );
+        }
+
+        for (idx, (_flag, opt_label)) in saved_search_full::format_option_chips(def.options)
+            .into_iter()
+            .enumerate()
+        {
+            let state_edit = this.state.clone();
+            let key_c = ss_key.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("saved-search-opt-{idx}")))
+                    .debug_selector(move || format!("saved-search-opt-{idx}"))
+                    .flex()
+                    .flex_none()
+                    .h(px(chip_h))
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.card)
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(neutral_hover_bg))
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        let k = key_c.clone();
+                        state_edit.update(cx, |st, cx| {
+                            st.run_menu_action(MenuAction::EditSavedSearch(k), cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_size(px(chip_font))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .child(opt_label),
+                    ),
+            );
+        }
+
+        let state_edit_ss = this.state.clone();
+        row = row.child(
+            div()
+                .id("saved-search-edit")
+                .debug_selector(|| "saved-search-edit".into())
+                .flex()
+                .flex_none()
+                .h(px(chip_h))
+                .items_center()
+                .rounded_full()
+                .px(px(7.))
+                .cursor_pointer()
+                .text_color(theme.primary_deep)
+                .hover(move |s| s.bg(clear_hover_bg))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    let k = ss_key.clone();
+                    state_edit_ss.update(cx, |st, cx| {
+                        st.run_menu_action(MenuAction::EditSavedSearch(k), cx);
+                    });
+                })
+                .child(
+                    div()
+                        .text_size(px(chip_font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .child("Edit"),
+                ),
+        );
+    }
+
+    if has_removable {
+        let state_clear = this.state.clone();
+        let input_clear = this.search_input.clone();
+        row = row.child(
+            div()
+                .id("search-filter-clear")
+                .debug_selector(|| "search-filter-clear".into())
+                .flex()
+                .flex_none()
+                .h(px(chip_h))
+                .items_center()
+                .rounded_full()
+                .px(px(7.))
+                .cursor_pointer()
+                .text_color(theme.muted_foreground)
+                .hover(move |s| s.bg(clear_hover_bg).text_color(clear_hover_fg))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    input_clear.update(cx, |inp, cx| inp.set_text("", cx));
+                    state_clear.update(cx, |st, cx| st.clear_search_filters(cx));
+                })
+                .child(
+                    div()
+                        .text_size(px(chip_font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .child("Clear"),
+                ),
+        );
+    }
+
+    Some(row.into_any_element())
 }
 
 #[cfg(test)]

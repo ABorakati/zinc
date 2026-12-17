@@ -427,7 +427,7 @@ pub struct SavedSearchInfo {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SavedSearchCondition {
     pub field: String,
     pub operator: String,
@@ -435,7 +435,7 @@ pub struct SavedSearchCondition {
 }
 
 /// The saved-search options besides all/any, kept with the search in the database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedSearchOptions {
     #[serde(default)]
@@ -448,13 +448,30 @@ pub struct SavedSearchOptions {
     pub include_trash: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SavedSearchDef {
     pub key: String,
     pub name: String,
     pub match_all: bool,
     pub conditions: Vec<SavedSearchCondition>,
     pub options: SavedSearchOptions,
+}
+
+/// Active ad-hoc advanced search filter applied to the item list without saving it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ActiveAdvancedSearch {
+    pub match_all: bool,
+    pub conditions: Vec<SavedSearchCondition>,
+    pub options: SavedSearchOptions,
+}
+
+/// Individual boolean option flags on an active advanced search, used for filter-bar toggles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdvancedSearchOptionFlag {
+    IncludeParentsAndChildren,
+    SearchSubcollections,
+    TopLevelOnly,
+    IncludeTrash,
 }
 
 /// Seconds an Info or Success toast shows before it hides itself.
@@ -620,6 +637,10 @@ pub enum MenuAction {
     OpenBibFile,
     OpenExportDialog,
     OpenSavedSearchBuilder,
+    /// Open the Advanced Search window with the Save / Name section already expanded.
+    OpenSavedSearchBuilderForSave,
+    /// Clear the active ad-hoc advanced search filter.
+    ClearAdvancedSearch,
     OpenDuplicateMerge,
     /// "Merge Items…" on a hand-picked selection: open the merge pane for those items.
     OpenMergeItems(Vec<String>),

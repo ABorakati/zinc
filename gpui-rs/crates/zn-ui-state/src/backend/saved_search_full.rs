@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::SqlBackend;
+use zn_db::db::collections::Collection;
 use zn_db::db::items::{list_items, ExtraFilter, ItemSummary, ListOptions};
 use zn_search::searches::eval::{compile_search, CompiledSearch};
 use zn_search::searches::store::{create_saved_search, update_saved_search};
@@ -20,8 +21,8 @@ use zn_search::searches::types::{MatchMode, SearchCondition, SearchDefinition, S
 
 use super::{AppState, SystemClock};
 use crate::types::{
-    LibraryView, SavedSearchCondition, SavedSearchDef, SavedSearchInfo, SavedSearchOptions,
-    ToastKind,
+    ActiveAdvancedSearch, ActiveTab, AdvancedSearchOptionFlag, LibraryView, SavedSearchCondition,
+    SavedSearchDef, SavedSearchInfo, SavedSearchOptions, ToastKind,
 };
 
 // The editor catalogue, re-exported so the UI crate needs no direct `zn-search` dependency.
@@ -383,6 +384,7 @@ impl AppState {
         };
 
         self.services.acknowledge_db_self_write();
+        self.active_advanced_search = None;
         self.apply_saved_search_update_sync_full(&saved_key, final_name, match_all, active, options);
         self.set_view(LibraryView::SavedSearch(saved_key), cx);
         self.toast(
@@ -440,8 +442,8 @@ impl AppState {
         }
     }
 
-    /// Run the rows being edited without saving them: an in-memory saved search becomes the
-    /// active view, so the list shows exactly what a saved search would show.
+    /// Run the rows being edited without saving them: sets an active ad-hoc advanced search
+    /// filter on the current library view without adding a Saved Search to the sidebar.
     pub fn run_saved_search_now(
         &mut self,
         match_all: bool,
@@ -477,20 +479,202 @@ impl AppState {
             );
             return;
         }
-        let key = self.next_memory_search_key();
-        self.saved_search_defs.push(SavedSearchDef {
-            key: key.clone(),
-            name: "Advanced Search".to_owned(),
+        self.active_advanced_search = Some(ActiveAdvancedSearch {
             match_all,
             conditions: active,
             options,
         });
-        self.saved_searches.push(SavedSearchInfo {
-            key: key.clone(),
-            name: "Advanced Search".to_owned(),
-        });
-        self.set_view(LibraryView::SavedSearch(key), cx);
+        self.active_tab = ActiveTab::Library;
+        if self.view == LibraryView::Duplicates {
+            self.view = LibraryView::MyLibrary;
+        }
+        self.reload_items_async_or_sync(cx);
+        cx.notify();
     }
+
+    /// Clear the active ad-hoc advanced search filter and reload the list.
+    pub fn clear_advanced_search(&mut self, cx: &mut Context<Self>) {
+        if self.active_advanced_search.take().is_some() {
+            self.reload_items_async_or_sync(cx);
+            cx.notify();
+        }
+    }
+
+    /// Remove a single condition from the active ad-hoc advanced search; clears the filter when
+    /// the last condition is removed.
+    pub fn remove_advanced_search_condition(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(ref mut adv) = self.active_advanced_search else {
+            return;
+        };
+        if index >= adv.conditions.len() {
+            return;
+        }
+        adv.conditions.remove(index);
+        if adv.conditions.is_empty() {
+            self.active_advanced_search = None;
+        }
+        self.reload_items_async_or_sync(cx);
+        cx.notify();
+    }
+
+    /// Toggle between matching all conditions and matching any condition on the active ad-hoc
+    /// advanced search.
+    pub fn toggle_advanced_search_match_all(&mut self, cx: &mut Context<Self>) {
+        let Some(ref mut adv) = self.active_advanced_search else {
+            return;
+        };
+        if adv.conditions.len() < 2 {
+            return;
+        }
+        adv.match_all = !adv.match_all;
+        self.reload_items_async_or_sync(cx);
+        cx.notify();
+    }
+
+    /// Turn off a single option flag on the active ad-hoc advanced search.
+    pub fn disable_advanced_search_option(
+        &mut self,
+        flag: AdvancedSearchOptionFlag,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref mut adv) = self.active_advanced_search else {
+            return;
+        };
+        let slot = match flag {
+            AdvancedSearchOptionFlag::IncludeParentsAndChildren => {
+                &mut adv.options.include_parents_and_children
+            }
+            AdvancedSearchOptionFlag::SearchSubcollections => {
+                &mut adv.options.search_subcollections
+            }
+            AdvancedSearchOptionFlag::TopLevelOnly => &mut adv.options.top_level_only,
+            AdvancedSearchOptionFlag::IncludeTrash => &mut adv.options.include_trash,
+        };
+        if *slot {
+            *slot = false;
+            self.reload_items_async_or_sync(cx);
+            cx.notify();
+        }
+    }
+
+    /// Clear active quick search and ad-hoc advanced search filters while keeping tag filters.
+    pub fn clear_search_filters(&mut self, cx: &mut Context<Self>) {
+        let had_query = !self.filter_query.is_empty();
+        let had_adv = self.active_advanced_search.take().is_some();
+        if !had_query && !had_adv {
+            return;
+        }
+        if had_query {
+            self.filter_query.clear();
+            self.fulltext_hits.clear();
+            self.fulltext_total = 0;
+            self.search_pending = false;
+            self.search_generation = self.search_generation.wrapping_add(1);
+        }
+        self.reload_items_async_or_sync(cx);
+        cx.notify();
+    }
+
+    /// Clear every active overlay filter (quick search, tags, and ad-hoc advanced search).
+    pub fn clear_all_active_filters(&mut self, cx: &mut Context<Self>) {
+        let changed = !self.filter_query.is_empty()
+            || !self.tag_filter.is_empty()
+            || self.active_advanced_search.is_some();
+        if !changed {
+            return;
+        }
+        self.filter_query.clear();
+        self.fulltext_hits.clear();
+        self.fulltext_total = 0;
+        self.tag_filter.clear();
+        self.active_advanced_search = None;
+        self.search_pending = false;
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.reload_items_async_or_sync(cx);
+        cx.notify();
+    }
+}
+
+/// Format one advanced / saved search condition into a plain-language summary for filter chips.
+pub fn format_condition_summary(
+    cond: &SavedSearchCondition,
+    collections: &[Collection],
+) -> String {
+    let field_lbl = field_label(&cond.field);
+    let op_lbl = operator_label(&cond.operator);
+    let kind = field_kind(&cond.field);
+    let canonical = canonical_operator(&cond.operator);
+    let trimmed = cond.value.trim();
+
+    if canonical == Some(Operator::IsInTheLast) {
+        let (n, unit) = parse_period(trimmed);
+        let display_unit = if n == "1" {
+            unit.strip_suffix('s').unwrap_or(unit)
+        } else {
+            unit
+        };
+        if !n.is_empty() {
+            return format!("{field_lbl} {op_lbl} {n} {display_unit}");
+        }
+    }
+
+    match kind {
+        FieldKind::Collection => {
+            let name = collections
+                .iter()
+                .find(|c| c.key == trimmed)
+                .map(|c| c.name.as_str())
+                .unwrap_or(trimmed);
+            format!("{field_lbl} {op_lbl} {name}")
+        }
+        FieldKind::ItemType => {
+            let types = item_types();
+            let lbl = types
+                .iter()
+                .find(|(id, _)| id == trimmed)
+                .map(|(_, l)| l.as_str())
+                .unwrap_or(trimmed);
+            format!("{field_lbl} {op_lbl} {lbl}")
+        }
+        FieldKind::FileType => {
+            let lbl = file_types()
+                .iter()
+                .find(|(id, _)| *id == trimmed)
+                .map(|(_, l)| *l)
+                .unwrap_or(trimmed);
+            format!("{field_lbl} {op_lbl} {lbl}")
+        }
+        FieldKind::Date | FieldKind::Datetime | FieldKind::Year => {
+            format!("{field_lbl} {op_lbl} {trimmed}")
+        }
+        _ => format!("{field_lbl} {op_lbl} \"{trimmed}\""),
+    }
+}
+
+/// Non-default boolean options enabled on a search, for display as filter chips.
+pub fn format_option_chips(
+    options: SavedSearchOptions,
+) -> Vec<(AdvancedSearchOptionFlag, &'static str)> {
+    let mut out = Vec::new();
+    if options.include_parents_and_children {
+        out.push((
+            AdvancedSearchOptionFlag::IncludeParentsAndChildren,
+            "Parents & children",
+        ));
+    }
+    if options.search_subcollections {
+        out.push((
+            AdvancedSearchOptionFlag::SearchSubcollections,
+            "Subcollections",
+        ));
+    }
+    if options.top_level_only {
+        out.push((AdvancedSearchOptionFlag::TopLevelOnly, "Top-level only"));
+    }
+    if options.include_trash {
+        out.push((AdvancedSearchOptionFlag::IncludeTrash, "Include trash"));
+    }
+    out
 }
 
 /// Put a saved search's compiled predicate on a list request, so paging, sorting and totals
@@ -507,5 +691,31 @@ pub fn apply_view_filter(
             params: Vec::new(),
             include_trash: false,
         },
+    });
+}
+
+/// Apply an active ad-hoc advanced search predicate onto `opts.extra_filter`, AND-combining with
+/// any existing view predicate (e.g. a saved search view).
+pub fn apply_active_advanced_filter(
+    db: &dyn SqlBackend,
+    adv: &ActiveAdvancedSearch,
+    opts: &mut ListOptions,
+) {
+    let def = SavedSearchDef {
+        key: String::new(),
+        name: "Advanced Search".to_owned(),
+        match_all: adv.match_all,
+        conditions: adv.conditions.clone(),
+        options: adv.options,
+    };
+    let next = extra_filter(db, &def);
+    opts.extra_filter = Some(match opts.extra_filter.take() {
+        None => next,
+        Some(mut prev) => {
+            prev.sql = format!("({}) AND ({})", prev.sql, next.sql);
+            prev.params.extend(next.params);
+            prev.include_trash = prev.include_trash || next.include_trash;
+            prev
+        }
     });
 }

@@ -257,6 +257,10 @@ pub struct AppState {
 
     // List query & display state
     pub filter_query: String,
+    /// Active ad-hoc advanced search filter (applied without saving to the sidebar).
+    pub active_advanced_search: Option<ActiveAdvancedSearch>,
+    /// Whether the next `ActiveDialog::SavedSearchBuilder` open should show the Save / Name box.
+    pub saved_search_prompt_save: bool,
     /// `true` from a keystroke in the search box until its results are on screen.
     pub search_pending: bool,
     search_generation: u64,
@@ -1174,6 +1178,8 @@ impl AppState {
             tag_search_query: String::new(),
             duplicate_count: 0,
             filter_query: String::new(),
+            active_advanced_search: None,
+            saved_search_prompt_save: false,
             search_pending: false,
             search_generation: 0,
             select_first_after_query: false,
@@ -3239,6 +3245,10 @@ impl AppState {
             }
         }
 
+        if let Some(ref adv) = self.active_advanced_search {
+            saved_search_full::apply_active_advanced_filter(&*self.db, adv, &mut opts);
+        }
+
         if !self.tag_filter.is_empty() {
             opts.tags = Some(self.tag_filter.clone());
         }
@@ -3341,6 +3351,7 @@ impl AppState {
         self.active_tab = ActiveTab::Library;
         self.tag_filter.clear();
         self.filter_query.clear();
+        self.active_advanced_search = None;
         self.fulltext_hits.clear();
         self.fulltext_total = 0;
         self.expanded_items.clear();
@@ -3585,9 +3596,14 @@ impl AppState {
         self.active_tab = ActiveTab::Library;
 
         let mut pos = self.items.iter().position(|i| i.key == key);
-        if pos.is_none() && (!self.tag_filter.is_empty() || !self.filter_query.is_empty()) {
+        if pos.is_none()
+            && (!self.tag_filter.is_empty()
+                || !self.filter_query.is_empty()
+                || self.active_advanced_search.is_some())
+        {
             self.tag_filter.clear();
             self.filter_query.clear();
+            self.active_advanced_search = None;
             self.reload_items_sync();
             pos = self.items.iter().position(|i| i.key == key);
         }
@@ -7110,8 +7126,17 @@ impl AppState {
                 cx.notify();
             }
             MenuAction::OpenSavedSearchBuilder => {
+                self.saved_search_prompt_save = false;
                 self.open_dialog = Some(ActiveDialog::SavedSearchBuilder);
                 cx.notify();
+            }
+            MenuAction::OpenSavedSearchBuilderForSave => {
+                self.saved_search_prompt_save = true;
+                self.open_dialog = Some(ActiveDialog::SavedSearchBuilder);
+                cx.notify();
+            }
+            MenuAction::ClearAdvancedSearch => {
+                self.clear_advanced_search(cx);
             }
             MenuAction::OpenDuplicateMerge => {
                 self.ensure_duplicates_loaded_async(cx);

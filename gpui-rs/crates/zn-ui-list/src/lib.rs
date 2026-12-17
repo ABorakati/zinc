@@ -8,7 +8,7 @@ mod scrollbar;
 mod table;
 mod trash_keys;
 
-pub use crate::menus::{item_context_menu, tools_menu};
+pub use crate::menus::{item_context_menu, quick_search_mode_menu, tools_menu};
 pub use crate::scrollbar::ScrollbarGeometry;
 mod toolbar;
 
@@ -24,8 +24,9 @@ use gpui::{
     UniformListScrollHandle, Window, div, px,
 };
 use zn_ui_state::{
-    ActiveTab, AppState, CardDensity, CardTileMode, CardViewConfig, CitationCopy, GroupBy,
-    LibraryView, MenuAction, QuickSearchMode, SortLevel, TableColumnAction, ToastKind, ViewMode,
+    ActiveAdvancedSearch, ActiveTab, AppState, CardDensity, CardTileMode, CardViewConfig,
+    CitationCopy, GroupBy, LibraryView, MenuAction, QuickSearchMode, SortLevel, TableColumnAction,
+    ToastKind, ViewMode,
 };
 use zn_ui_theme::{ElasticScroll, TextInputEvent, ThemeTokens, ZnTextInput, glass_panel, hot_call};
 
@@ -40,7 +41,8 @@ use crate::fulltext::render_fulltext_view;
 use crate::groups::{compute_groups, webpage_of};
 use crate::table::{TableCol, TableRow, clamp_col_width, render_table_view};
 use crate::toolbar::{
-    render_duplicates_banner, render_sort_bar, render_tag_filter_bar, render_toolbar,
+    render_duplicates_banner, render_search_filter_bar, render_sort_bar, render_tag_filter_bar,
+    render_toolbar,
 };
 pub use crate::toolbar::{
     SortBarMode, TAG_FILTER_BAR_PX, TAG_FILTER_CHIP_MAX_W, TAG_FILTER_GAP_X,
@@ -136,6 +138,8 @@ struct ListObserveSnapshot {
     view_mode: ViewMode,
     qmode: QuickSearchMode,
     filter_query: String,
+    active_advanced_search: Option<ActiveAdvancedSearch>,
+    active_saved_search_hash: u64,
     search_pending: bool,
     duplicates_loading: bool,
     duplicate_count: i64,
@@ -291,6 +295,15 @@ impl ListObserveSnapshot {
             h.finish()
         };
 
+        let active_saved_search_hash = match &st.view {
+            LibraryView::SavedSearch(k) => {
+                let mut h = DefaultHasher::new();
+                st.saved_search_def(k).hash(&mut h);
+                h.finish()
+            }
+            _ => 0,
+        };
+
         Self {
             rows_key: RowCacheKey::from_state(st),
             groups_len: st.groups.len(),
@@ -306,6 +319,8 @@ impl ListObserveSnapshot {
             view_mode: st.view_mode,
             qmode: st.qmode,
             filter_query: st.filter_query.clone(),
+            active_advanced_search: st.active_advanced_search.clone(),
+            active_saved_search_hash,
             search_pending: st.search_pending,
             duplicates_loading: st.duplicates_loading,
             duplicate_count: st.duplicate_count,
@@ -1213,6 +1228,7 @@ impl ItemsPaneView {
         self.card_thumbs.drain_dropped_images(window);
 
         let toolbar = render_toolbar(self, &theme, window, cx);
+        let search_filter_bar = render_search_filter_bar(self, &theme, cx);
         let tag_filter_bar = render_tag_filter_bar(self, &theme, cx);
         let sort_bar = if in_fulltext {
             None
@@ -1291,6 +1307,10 @@ impl ItemsPaneView {
                 cx.listener(|this, _, _w, cx| this.end_table_hscroll_drag(cx)),
             )
             .child(toolbar);
+
+        if let Some(search_bar) = search_filter_bar {
+            root = root.child(search_bar);
+        }
 
         if let Some(tag_bar) = tag_filter_bar {
             root = root.child(tag_bar);

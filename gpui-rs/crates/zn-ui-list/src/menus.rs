@@ -85,21 +85,45 @@ fn action_item(
     }
 }
 
-pub fn quick_search_mode_menu(current: QuickSearchMode) -> Vec<PopupMenuItem> {
-    QuickSearchMode::ALL
+pub fn quick_search_mode_menu(st: &AppState) -> Vec<PopupMenuItem> {
+    let adv_search_sc = shortcut_hint(st, "library.advanced_search");
+    let has_adv = st.active_advanced_search.is_some();
+    let mut out: Vec<PopupMenuItem> = QuickSearchMode::ALL
         .iter()
         .map(|&m| {
             action_item(
                 m.label(),
                 None,
                 None,
-                m == current,
+                m == st.qmode,
                 false,
                 false,
                 MenuAction::SetQuickSearchMode(m),
             )
         })
-        .collect()
+        .collect();
+    out.push(PopupMenuItem::Separator);
+    out.push(action_item(
+        "Advanced Search…",
+        Some("sliders-horizontal"),
+        adv_search_sc.as_deref(),
+        has_adv,
+        false,
+        false,
+        MenuAction::OpenSavedSearchBuilder,
+    ));
+    if has_adv {
+        out.push(action_item(
+            "Clear Advanced Search",
+            Some("x"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::ClearAdvancedSearch,
+        ));
+    }
+    out
 }
 
 pub fn is_plugin_enabled(st: &AppState, plugin_id: &str) -> bool {
@@ -110,7 +134,6 @@ pub fn is_plugin_enabled(st: &AppState, plugin_id: &str) -> bool {
 }
 
 pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
-    let adv_search_sc = shortcut_hint(st, "library.advanced_search");
     let settings_sc = shortcut_hint(st, "app.settings");
     let mut out = vec![
         action_item(
@@ -151,15 +174,6 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
             MenuAction::ConfirmDeleteAutomaticTags,
         ),
         PopupMenuItem::Separator,
-        action_item(
-            "Advanced Search…",
-            Some("search"),
-            adv_search_sc.as_deref(),
-            false,
-            false,
-            false,
-            MenuAction::OpenSavedSearchBuilder,
-        ),
         action_item(
             "Duplicate Items",
             Some("git-merge"),

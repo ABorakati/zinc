@@ -1236,6 +1236,7 @@ fn card_base_query_sig(st: &AppState) -> u64 {
     st.filter_query.hash(&mut hasher);
     st.qmode.label().hash(&mut hasher);
     st.tag_filter.hash(&mut hasher);
+    st.active_advanced_search.hash(&mut hasher);
     hasher.finish()
 }
 

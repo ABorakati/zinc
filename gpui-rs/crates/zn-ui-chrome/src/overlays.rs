@@ -130,7 +130,7 @@ pub struct OverlayHostView {
     secondary_input: Entity<ZnTextInput>,
     tertiary_input: Entity<ZnTextInput>,
     pub(crate) last_dialog_tag: Option<String>,
-    needs_input_focus: bool,
+    pub(crate) needs_input_focus: bool,
     new_item_type: String,
     import_format: String,
     pending_import_format: Option<String>,
@@ -1040,6 +1040,14 @@ impl OverlayHostView {
                 Some(ActiveDialog::IntegrationDialog(_))
             ) {
                 self.integration_dialog_view.read(cx).input_focus_handle(cx)
+            } else if matches!(
+                self.state.read(cx).open_dialog,
+                Some(ActiveDialog::SavedSearchBuilder)
+            ) && !self.advanced_search.show_name_field()
+            {
+                self.advanced_search
+                    .first_value_focus_handle(cx)
+                    .unwrap_or_else(|| self.dialog_input.read(cx).focus_handle(cx))
             } else {
                 self.dialog_input.read(cx).focus_handle(cx)
             };

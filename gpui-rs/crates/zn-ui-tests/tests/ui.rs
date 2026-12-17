@@ -8,6 +8,7 @@
 
 mod add_identifier;
 mod add_items_full;
+mod advanced_search_ux;
 mod attachment_files;
 mod attachment_previews;
 mod attachments_and_loading;
