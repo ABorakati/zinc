@@ -2077,7 +2077,7 @@ fn render_find_results_body(
                             .text_size(px(11.5 * theme.scale))
                             .line_height(px(15.5 * theme.scale))
                             .text_color(theme.foreground)
-                            .child(m.snippet.clone()),
+                            .child(crate::reader_view::match_snippet_text(m, theme)),
                     ),
             );
         }

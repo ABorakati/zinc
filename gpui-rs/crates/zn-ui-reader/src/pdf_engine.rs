@@ -166,7 +166,10 @@ pub struct OutlineEntry {
 pub struct SearchMatch {
     pub page: usize,
     pub rects: Vec<NormalizedRect>,
+    /// The match's sentence (or the words around it), in the document's own spelling.
     pub snippet: String,
+    /// Byte range of the matched text inside [`Self::snippet`].
+    pub snippet_match: std::ops::Range<usize>,
 }
 
 /// Reader annotation displayed both in the Annotations sidebar and as page overlays.
@@ -846,30 +849,40 @@ impl PdfDocumentData {
         doc
     }
 
-    /// Case-insensitive in-document phrase search across extracted page words (with plain-text fallback).
+    /// Case-insensitive in-document phrase search across extracted page words (with plain-text
+    /// fallback). Covers the pages whose words are already extracted: the first
+    /// [`OPEN_WORD_PAGES`]; the reader's Find fetches the rest in the background.
     pub fn search_document(&self, raw_query: &str) -> Vec<SearchMatch> {
-        let needle = raw_query
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
+        let needle = crate::find_text::normalize_query(raw_query);
         if needle.is_empty() {
             return Vec::new();
         }
-
         let mut results = Vec::new();
         for page_idx in 0..self.page_count() {
-            let words = self.page_words.get(page_idx).map(Vec::as_slice).unwrap_or(&[]);
-            if !words.is_empty() {
-                search_words_on_page(page_idx, words, &needle, &mut results);
-            } else if let Some(text) = self.page_texts.get(page_idx) {
-                search_plain_text_on_page(page_idx, text, &needle, &mut results);
+            if let Some(text) = self.page_find_text(page_idx) {
+                text.search(
+                    page_idx,
+                    &needle,
+                    &mut results,
+                    crate::find_text::MAX_FIND_MATCHES,
+                );
             }
-            if results.len() >= 400 {
+            if results.len() >= crate::find_text::MAX_FIND_MATCHES {
                 break;
             }
         }
         results
+    }
+
+    /// The searchable text of `page_idx` from the words (or plain text) extracted so far;
+    /// `None` when the page has none yet.
+    pub(crate) fn page_find_text(&self, page_idx: usize) -> Option<crate::find_text::PageFindText> {
+        let words = self.page_words.get(page_idx).map(Vec::as_slice).unwrap_or(&[]);
+        crate::find_text::PageFindText::from_words(words).or_else(|| {
+            self.page_texts
+                .get(page_idx)
+                .and_then(|text| crate::find_text::PageFindText::from_plain(text))
+        })
     }
 
     /// Build clean reflowed scholarly sections for Reading View.
@@ -2511,180 +2524,6 @@ fn build_paragraphs_from_words(words: &[TextWord]) -> (Option<String>, Vec<Strin
     }
 
     (heading, paragraphs)
-}
-
-// ------------------------------------------------------------------------------------------------
-// Search helpers
-// ------------------------------------------------------------------------------------------------
-
-fn search_words_on_page(
-    page_idx: usize,
-    words: &[TextWord],
-    needle: &str,
-    out: &mut Vec<SearchMatch>,
-) {
-    // Build a single lowercased string with exact byte spans for every non-empty word so that
-    // Unicode case-folding length changes never misalign highlight rects.
-    struct LowerWordSpan {
-        word_idx: usize,
-        byte_start: usize,
-        byte_end: usize,
-    }
-
-    let mut spans: Vec<LowerWordSpan> = Vec::with_capacity(words.len());
-    let mut lower = String::new();
-    for (i, w) in words.iter().enumerate() {
-        let trimmed = w.text.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !lower.is_empty() {
-            lower.push(' ');
-        }
-        let start = lower.len();
-        lower.push_str(&trimmed.to_lowercase());
-        let end = lower.len();
-        spans.push(LowerWordSpan {
-            word_idx: i,
-            byte_start: start,
-            byte_end: end,
-        });
-    }
-    if spans.is_empty() || needle.is_empty() {
-        return;
-    }
-
-    let mut search_from = 0usize;
-    while search_from < lower.len() {
-        let Some(rel) = lower[search_from..].find(needle) else {
-            break;
-        };
-        let byte_start = search_from + rel;
-        let byte_end = (byte_start + needle.len()).min(lower.len());
-
-        // Advance safely on a UTF-8 char boundary past this match.
-        let mut next_from = byte_end;
-        if next_from <= byte_start {
-            next_from = byte_start + lower[byte_start..].chars().next().map_or(1, char::len_utf8);
-        }
-        search_from = next_from;
-
-        // Locate the first word span whose `byte_end > byte_start`.
-        let first_span = spans.partition_point(|s| s.byte_end <= byte_start);
-        if first_span >= spans.len() {
-            continue;
-        }
-
-        let mut rects: Vec<NormalizedRect> = Vec::new();
-        let mut cur_line: Option<(u32, NormalizedRect)> = None;
-
-        for sp in &spans[first_span..] {
-            if sp.byte_start >= byte_end {
-                break;
-            }
-            let w = &words[sp.word_idx];
-            let word_slice = &lower[sp.byte_start..sp.byte_end];
-            let total_chars = word_slice.chars().count().max(1) as f32;
-
-            let ov_start = byte_start.max(sp.byte_start) - sp.byte_start;
-            let ov_end = byte_end.min(sp.byte_end) - sp.byte_start;
-
-            let c0 = if word_slice.is_char_boundary(ov_start) {
-                word_slice[..ov_start].chars().count() as f32
-            } else {
-                0.0
-            };
-            let c1 = if word_slice.is_char_boundary(ov_end) {
-                word_slice[..ov_end].chars().count() as f32
-            } else {
-                total_chars
-            };
-
-            let frac0 = (c0 / total_chars).clamp(0.0, 1.0);
-            let frac1 = (c1 / total_chars).clamp(frac0, 1.0);
-            let sub_x = (w.x + w.w * frac0).clamp(0.0, 1.0);
-            let sub_w = ((w.w * (frac1 - frac0)).max(0.004)).min(1.0 - sub_x);
-            let sub_y = w.y.clamp(0.0, 1.0);
-            let sub_h = w.h.max(0.008).min(1.0 - sub_y);
-
-            match cur_line.as_mut() {
-                Some((ln, r)) if *ln == w.line => {
-                    let x2 = (r.x + r.w).max(sub_x + sub_w);
-                    let y1 = r.y.min(sub_y);
-                    let y2 = (r.y + r.h).max(sub_y + sub_h);
-                    r.x = r.x.min(sub_x);
-                    r.y = y1;
-                    r.w = (x2 - r.x).max(0.004);
-                    r.h = (y2 - y1).max(0.008);
-                }
-                _ => {
-                    if let Some((_, finished)) = cur_line.take() {
-                        rects.push(finished);
-                    }
-                    cur_line = Some((
-                        w.line,
-                        NormalizedRect {
-                            x: sub_x,
-                            y: sub_y,
-                            w: sub_w,
-                            h: sub_h,
-                        },
-                    ));
-                }
-            }
-        }
-        if let Some((_, finished)) = cur_line {
-            rects.push(finished);
-        }
-
-        let snippet = make_snippet(&lower, byte_start, byte_end);
-        out.push(SearchMatch {
-            page: page_idx,
-            rects,
-            snippet,
-        });
-        if out.len() >= 400 {
-            break;
-        }
-    }
-}
-
-fn search_plain_text_on_page(
-    page_idx: usize,
-    text: &str,
-    needle: &str,
-    out: &mut Vec<SearchMatch>,
-) {
-    let lower = text.to_lowercase();
-    let mut from = 0usize;
-    while let Some(rel) = lower[from..].find(needle) {
-        let start = from + rel;
-        let end = start + needle.len();
-        from = end;
-        out.push(SearchMatch {
-            page: page_idx,
-            rects: Vec::new(),
-            snippet: make_snippet(&lower, start, end),
-        });
-        if out.len() >= 400 {
-            break;
-        }
-    }
-}
-
-fn make_snippet(text: &str, byte_start: usize, byte_end: usize) -> String {
-    let mut a = byte_start.saturating_sub(28);
-    while a > 0 && !text.is_char_boundary(a) {
-        a -= 1;
-    }
-    let mut b = (byte_end + 56).min(text.len());
-    while b < text.len() && !text.is_char_boundary(b) {
-        b += 1;
-    }
-    let core = text[a..b].replace('\n', " ");
-    let prefix = if a > 0 { "…" } else { "" };
-    let suffix = if b < text.len() { "…" } else { "" };
-    format!("{prefix}{core}{suffix}")
 }
 
 // ------------------------------------------------------------------------------------------------

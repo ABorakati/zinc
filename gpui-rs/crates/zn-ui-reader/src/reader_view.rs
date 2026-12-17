@@ -69,8 +69,10 @@ use crate::sidebar::{SidebarAnnotationsControls, SidebarTab, render_sidebar_with
 mod hover_guard;
 #[path = "reader_view/pdf_virtualize.rs"]
 mod pdf_virtualize;
+mod find_results;
 mod read_aloud;
 mod reading_hover;
+pub(crate) use find_results::match_snippet_text;
 pub use read_aloud::ReadAloudProbe;
 pub use reading_hover::ReadingViewProbe;
 
@@ -110,8 +112,8 @@ fn toolbar_tooltip(
 /// - **Tier 0**: full labels, all tools and inline Find on the primary row.
 /// - **Tier 1**: compact/icon-only labels (`Print`, `Single`/`Spread (2-up)`,
 ///   `Reading view`, `Fit`/`Page`) while keeping every tool on the primary row.
-/// - **Tier 2**: drop an open Find bar into the second-row
-///   `reader-toolbar-find-strip` before hiding any toolbar buttons.
+/// - **Tier 2**: show an open Find field in the `reader-find-dropdown` card that drops down
+///   from the Find button over the page, before hiding any toolbar buttons.
 /// - **Tier 3**: progressively move overflowing controls into the wrapping
 ///   `reader-toolbar-secondary` tray toggled by `reader-narrow-tools-toggle`:
 ///   first secondary page/view tools + Print + plugin buttons, then annotation
@@ -125,8 +127,8 @@ pub struct ToolbarLayout {
     pub compact_labels: bool,
     /// Render the open Find bar inline inside `right_group`.
     pub inline_find: bool,
-    /// Render the open Find bar in the second-row `reader-toolbar-find-strip`.
-    pub find_in_strip: bool,
+    /// Render the open Find field in the `reader-find-dropdown` card under the Find button.
+    pub find_dropdown: bool,
     /// Move secondary page/view tools (Rotate CCW/CW, Page Ops, Page Colors,
     /// Single/Spread, Scroll Mode, Print, and plugin buttons) to the overflow tray.
     pub overflow_secondary_tools: bool,
@@ -147,7 +149,7 @@ struct ToolbarTierFlags {
     narrow_density: bool,
     compact_labels: bool,
     inline_find: bool,
-    find_in_strip: bool,
+    find_dropdown: bool,
     overflow_secondary_tools: bool,
     overflow_annotation_tools: bool,
     overflow_fit_and_read_aloud: bool,
@@ -179,7 +181,8 @@ impl ToolbarLayout {
     const READ_ALOUD_NORMAL_W: f32 = 36.0;
     const FIND_ICON_NORMAL_W: f32 = 30.0;
     const FIND_ICON_NARROW_W: f32 = 28.0;
-    const FIND_INLINE_W: f32 = 290.0;
+    /// Inline Find field with a match counter and the list, previous, next and close buttons.
+    const FIND_INLINE_W: f32 = 330.0;
     const READING_FULL_W: f32 = 130.0;
     const READING_COMPACT_NORMAL_W: f32 = 36.0;
     const READING_COMPACT_NARROW_W: f32 = 31.0;
@@ -224,7 +227,7 @@ impl ToolbarLayout {
             narrow_density: false,
             compact_labels: false,
             inline_find: find_open,
-            find_in_strip: false,
+            find_dropdown: false,
             overflow_secondary_tools: false,
             overflow_annotation_tools: false,
             overflow_fit_and_read_aloud: false,
@@ -238,7 +241,7 @@ impl ToolbarLayout {
             narrow_density: false,
             compact_labels: true,
             inline_find: find_open,
-            find_in_strip: false,
+            find_dropdown: false,
             overflow_secondary_tools: false,
             overflow_annotation_tools: false,
             overflow_fit_and_read_aloud: false,
@@ -247,14 +250,14 @@ impl ToolbarLayout {
             return tier1;
         }
 
-        // Candidate 2 (Tier 2): when Find is open, drop it into the second-row find strip
-        // before hiding any toolbar buttons.
+        // Candidate 2 (Tier 2): when Find is open, show its field in the drop-down under the
+        // Find button before hiding any toolbar buttons.
         if find_open {
             let tier2 = build(ToolbarTierFlags {
                 narrow_density: false,
                 compact_labels: true,
                 inline_find: false,
-                find_in_strip: true,
+                find_dropdown: true,
                 overflow_secondary_tools: false,
                 overflow_annotation_tools: false,
                 overflow_fit_and_read_aloud: false,
@@ -269,7 +272,7 @@ impl ToolbarLayout {
             narrow_density: false,
             compact_labels: true,
             inline_find: false,
-            find_in_strip: find_open,
+            find_dropdown: find_open,
             overflow_secondary_tools: true,
             overflow_annotation_tools: false,
             overflow_fit_and_read_aloud: false,
@@ -283,7 +286,7 @@ impl ToolbarLayout {
             narrow_density: false,
             compact_labels: true,
             inline_find: false,
-            find_in_strip: find_open,
+            find_dropdown: find_open,
             overflow_secondary_tools: true,
             overflow_annotation_tools: true,
             overflow_fit_and_read_aloud: false,
@@ -297,7 +300,7 @@ impl ToolbarLayout {
             narrow_density: true,
             compact_labels: true,
             inline_find: false,
-            find_in_strip: find_open,
+            find_dropdown: find_open,
             overflow_secondary_tools: true,
             overflow_annotation_tools: true,
             overflow_fit_and_read_aloud: true,
@@ -314,7 +317,7 @@ impl ToolbarLayout {
             narrow_density,
             compact_labels,
             inline_find,
-            find_in_strip,
+            find_dropdown,
             overflow_secondary_tools,
             overflow_annotation_tools,
             overflow_fit_and_read_aloud,
@@ -400,7 +403,7 @@ impl ToolbarLayout {
             narrow_density,
             compact_labels,
             inline_find,
-            find_in_strip,
+            find_dropdown,
             overflow_secondary_tools,
             overflow_annotation_tools,
             overflow_fit_and_read_aloud,
@@ -1504,6 +1507,8 @@ pub struct ReaderView {
     pub(crate) find_query: String,
     pub(crate) find_matches: Vec<SearchMatch>,
     pub(crate) active_match_idx: usize,
+    /// Searchable page text, the list of matches and its scroll place (see `find_results.rs`).
+    find_ui: find_results::FindUi,
 
     rendered_pages: HashMap<RenderKey, Arc<RenderImage>>,
     stale_page_cache: HashMap<usize, Arc<RenderImage>>,
@@ -1909,14 +1914,18 @@ impl ReaderView {
                     this.sidebar_find_input
                         .update(cx, |inp, cx| inp.set_text(q.clone(), cx));
                 }
+                // Typing shows the list of matches again.
+                this.find_ui.results_open = true;
                 this.run_find(q.clone(), cx);
             }
             TextInputEvent::Submit(_) => {
                 this.step_find(1, cx);
             }
             TextInputEvent::Cancel => {
+                // Esc closes Find (hiding its highlights) and hands the keys back to the page.
                 this.find_open = false;
                 this.needs_find_focus = false;
+                this.find_ui.refocus_reader = true;
                 cx.notify();
             }
         }));
@@ -1929,6 +1938,7 @@ impl ReaderView {
                         this.find_input
                             .update(cx, |inp, cx| inp.set_text(q.clone(), cx));
                     }
+                    this.find_ui.results_open = true;
                     this.run_find(q.clone(), cx);
                 }
                 TextInputEvent::Submit(_) => {
@@ -2140,6 +2150,7 @@ impl ReaderView {
             find_query: String::new(),
             find_matches: Vec::new(),
             active_match_idx: 0,
+            find_ui: find_results::FindUi::default(),
             rendered_pages: HashMap::new(),
             stale_page_cache: HashMap::new(),
             pending_pages: HashSet::new(),
@@ -3237,12 +3248,20 @@ impl ReaderView {
         }
     }
 
+    /// Open the Find field (or focus it when open). The last search comes back selected, so
+    /// typing replaces it and Enter goes on through its matches.
     fn open_find(&mut self, cx: &mut Context<Self>) {
         self.find_open = true;
         self.needs_find_focus = true;
+        self.find_ui.results_open = true;
+        self.find_input
+            .update(cx, |inp, cx| inp.select_all_text(cx));
+        // Start reading pages past the first ones now, while the search is being typed.
+        self.ensure_find_index(cx);
         cx.notify();
     }
 
+    /// Close the Find field. Its highlights leave the pages with it.
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find_open = false;
         self.needs_find_focus = false;
@@ -3436,6 +3455,15 @@ impl ReaderView {
             if key == "enter" && mods.shift {
                 cx.stop_propagation();
                 self.step_find(-1, cx);
+                return true;
+            }
+            // Up / Down walk the list of matches, as in Preview.
+            if (key == "up" || key == "down")
+                && !(mods.shift || mods.control || mods.alt || mods.platform)
+                && !self.find_matches.is_empty()
+            {
+                cx.stop_propagation();
+                self.step_find(if key == "up" { -1 } else { 1 }, cx);
                 return true;
             }
             return false;
@@ -6089,6 +6117,43 @@ impl ReaderView {
         cx.notify();
     }
 
+    /// Test hook: open Find as Ctrl+F does.
+    #[doc(hidden)]
+    pub fn open_find_for_test(&mut self, cx: &mut Context<Self>) {
+        self.open_find(cx);
+    }
+
+    /// Test hook: type `query` into the toolbar Find field.
+    #[doc(hidden)]
+    pub fn type_find_query_for_test(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.find_input
+            .update(cx, |inp, cx| inp.set_text(query.to_owned(), cx));
+        self.find_ui.results_open = true;
+        self.run_find(query.to_owned(), cx);
+    }
+
+    /// Test hook: each Find match as (page index, its sentence, the marked text).
+    #[doc(hidden)]
+    pub fn find_matches_for_test(&self) -> Vec<(usize, String, String)> {
+        self.find_matches
+            .iter()
+            .map(|m| {
+                let marked = m.snippet.get(m.snippet_match.clone()).unwrap_or("").to_owned();
+                (m.page, m.snippet.clone(), marked)
+            })
+            .collect()
+    }
+
+    /// Test hook: the query in the toolbar Find field and the active match index.
+    #[doc(hidden)]
+    pub fn find_state_for_test(&self, cx: &App) -> (bool, String, usize) {
+        (
+            self.find_open,
+            self.find_input.read(cx).text().to_owned(),
+            self.active_match_idx,
+        )
+    }
+
     /// Test hook: current zoom factor of the open Reading View lightbox (`None` = Fit).
     #[doc(hidden)]
     pub fn lightbox_zoom_for_test(&self) -> Option<f32> {
@@ -6279,8 +6344,12 @@ impl ReaderView {
     fn run_find(&mut self, query: String, cx: &mut Context<Self>) {
         self.find_query = query.clone();
         self.active_match_idx = 0;
-        if let Some(doc) = &self.doc {
-            self.find_matches = doc.search_document(&query);
+        if self.doc.is_some() {
+            self.ensure_find_index(cx);
+            self.find_matches = self.search_find_index(&crate::find_text::normalize_query(&query));
+            self.find_ui
+                .results_scroll
+                .scroll_to_item(0, gpui::ScrollStrategy::Top);
             if let Some(first) = self.find_matches.first() {
                 let target_page = first.page;
                 let y_frac = first
@@ -6311,6 +6380,9 @@ impl ReaderView {
             return;
         }
         self.active_match_idx = idx;
+        self.find_ui
+            .results_scroll
+            .scroll_to_item(idx, gpui::ScrollStrategy::Nearest);
         let m = &self.find_matches[idx];
         let page = m.page;
         let y_frac = m
@@ -6788,6 +6860,7 @@ impl ReaderView {
         theme: &ThemeTokens,
         eff_zoom: f32,
         viewport_w: f32,
+        viewport_h: f32,
         is_narrow_vp: bool,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -7536,77 +7609,6 @@ impl ReaderView {
             }
         }
 
-        // Inline find bar widget (in primary row when Tier 0/1 fits, or full-width second strip in Tier 2/3)
-        let build_find_bar = |full_width: bool, cx: &mut Context<Self>| {
-            let match_counter = if self.find_matches.is_empty() {
-                if self.find_query.trim().is_empty() {
-                    String::new()
-                } else {
-                    "0 / 0".to_owned()
-                }
-            } else {
-                format!("{} / {}", self.active_match_idx + 1, self.find_matches.len())
-            };
-
-            div()
-                .when(!full_width, |d| {
-                    d.debug_selector(|| "reader-find-inline".into())
-                })
-                .flex()
-                .when(full_width, |d| d.flex_1().w_full())
-                .when(!full_width, |d| d.flex_none())
-                .flex_row()
-                .items_center()
-                .h(px(30.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(theme.input)
-                .bg(theme.background)
-                .pl(px(8.))
-                .pr(px(3.))
-                .gap(px(4.))
-                .child(icon("search", 14., theme.muted_foreground))
-                .child(
-                    div()
-                        .when(full_width, |d| d.flex_1().min_w_0())
-                        .when(!full_width, |d| d.w(px(132.)).min_w_0())
-                        .child(self.find_input.clone()),
-                )
-                .when(!match_counter.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .px(px(4.))
-                            .text_size(px(11. * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .whitespace_nowrap()
-                            .child(match_counter),
-                    )
-                })
-                .child(
-                    icon_button("reader-find-prev", "chevron-up", 22., 13., false, false, theme)
-                        .on_click(cx.listener(|this, _, _, cx| this.step_find(-1, cx))),
-                )
-                .child(
-                    icon_button(
-                        "reader-find-next",
-                        "chevron-down",
-                        22.,
-                        13.,
-                        false,
-                        false,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.step_find(1, cx))),
-                )
-                .child(
-                    icon_button("reader-find-close", "x", 22., 13., false, false, theme)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_find(window, cx);
-                        })),
-                )
-        };
-
         // Right group: Print (when inline) + Read aloud (when inline) + Find + Reading view (+ overflow toggle)
         let mut right_group = div()
             .debug_selector(|| "reader-toolbar-right".into())
@@ -7624,30 +7626,45 @@ impl ReaderView {
             right_group = right_group.child(btn);
         }
 
-        if layout.inline_find {
-            right_group = right_group.child(build_find_bar(false, cx));
+        // Find: the field inline when it fits, with the list of matches dropping down under
+        // it; otherwise a button whose field and list drop down over the page, so the toolbar
+        // never has to make room for it.
+        let viewport = (viewport_w, viewport_h);
+        let find_zone = if layout.inline_find {
+            div()
+                .relative()
+                .flex_none()
+                .child(self.render_find_field(false, theme, cx))
+                .children(self.render_find_dropdown(false, theme, viewport, cx))
         } else {
-            right_group = right_group.child(
-                icon_button(
-                    "reader-find-open",
-                    "search",
-                    if is_narrow { 28. } else { 30. },
-                    15.,
-                    self.find_open,
-                    false,
-                    theme,
+            div()
+                .relative()
+                .flex_none()
+                .child(
+                    icon_button(
+                        "reader-find-open",
+                        "search",
+                        if is_narrow { 28. } else { 30. },
+                        15.,
+                        self.find_open,
+                        false,
+                        theme,
+                    )
+                    .debug_selector(|| "reader-find-open".into())
+                    .tooltip(toolbar_tooltip("Find in document (Ctrl+F)"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.find_open {
+                            this.close_find(window, cx);
+                        } else {
+                            this.open_find(cx);
+                        }
+                    })),
                 )
-                .debug_selector(|| "reader-find-open".into())
-                .tooltip(toolbar_tooltip("Find in document (Ctrl+F)"))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.find_open {
-                        this.close_find(window, cx);
-                    } else {
-                        this.open_find(cx);
-                    }
-                })),
-            );
-        }
+                .when(layout.find_dropdown, |d| {
+                    d.children(self.render_find_dropdown(true, theme, viewport, cx))
+                })
+        };
+        right_group = right_group.child(find_zone);
 
         // Reading view button (icon-only with tooltip when compact/narrow)
         let reading_on = self.reading_view;
@@ -7775,24 +7792,6 @@ impl ReaderView {
                     .px(px(8.))
                     .py(px(5.))
                     .children(overflow_items),
-            );
-        }
-
-        if layout.find_in_strip {
-            wrapper = wrapper.child(
-                div()
-                    .id("reader-toolbar-find-strip")
-                    .debug_selector(|| "reader-toolbar-find-strip".into())
-                    .flex()
-                    .flex_none()
-                    .w_full()
-                    .min_w_0()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .bg(theme.topbar)
-                    .px(px(8.))
-                    .py(px(5.))
-                    .child(build_find_bar(true, cx)),
             );
         }
 
@@ -8383,8 +8382,14 @@ impl ReaderView {
         self.page_bounds
             .borrow_mut()
             .retain(|raw_page, _| mounted_raw_pages.contains(raw_page));
+        // Search highlights show only while a Find field is in view.
+        let shown_find_matches: &[SearchMatch] = if self.find_highlights_shown() {
+            &self.find_matches
+        } else {
+            &[]
+        };
         let overlay_index =
-            pdf_virtualize::PageOverlayIndex::build(&self.annotations, &self.find_matches);
+            pdf_virtualize::PageOverlayIndex::build(&self.annotations, shown_find_matches);
 
         let mut canvas = div()
             .id("reader-pdf-canvas")
@@ -8422,6 +8427,11 @@ impl ReaderView {
                     this.focus_reader(window, cx);
                     if this.active_popover.is_some() {
                         this.close_popover(cx);
+                    }
+                    // A click on the page folds the list of matches away (Find stays open).
+                    if this.find_ui.results_open && this.find_open {
+                        this.find_ui.results_open = false;
+                        cx.notify();
                     }
                 }),
             )
@@ -9212,6 +9222,9 @@ impl ReaderView {
                             let rh = (r.h * disp_h + 3.0).max(10.0);
                             sheet = sheet.child(
                                 div()
+                                    .when(is_active, |d| {
+                                        d.debug_selector(|| "reader-find-highlight-active".into())
+                                    })
                                     .absolute()
                                     .left(px(lx))
                                     .top(px(ty))
@@ -9765,6 +9778,9 @@ impl ReaderView {
             window.focus(&fh, cx);
             self.needs_find_focus = false;
         }
+        if std::mem::take(&mut self.find_ui.refocus_reader) {
+            window.focus(&self.focus_handle, cx);
+        }
         if self.sidebar_open
             && self.sidebar_tab == SidebarTab::FindResults
             && self.needs_sidebar_find_focus
@@ -9809,7 +9825,7 @@ impl ReaderView {
             self.thumbs_followed_page = None;
         }
 
-        let toolbar = self.render_toolbar(&theme, eff_zoom, vp_w, is_narrow_vp, cx);
+        let toolbar = self.render_toolbar(&theme, eff_zoom, vp_w, vp_h, is_narrow_vp, cx);
 
         let body = if self.loading {
             let status_label = if self.pdf_password_required {
@@ -9941,6 +9957,11 @@ impl ReaderView {
                     cx,
                 );
                 let nav_pills = self.render_nav_history_pills(&theme, cx);
+                let shown_find_query = if self.find_highlights_shown() {
+                    self.find_query.as_str()
+                } else {
+                    ""
+                };
                 let reading_view_el = {
                     let mut reading_cache = self.reading_cache.borrow_mut();
                     render_reading_view_cached(
@@ -9949,7 +9970,7 @@ impl ReaderView {
                         &self.annotations,
                         &self.reading_figures_cache,
                         self.doc_intel.links_by_page.as_slice(),
-                        self.find_query.as_str(),
+                        shown_find_query,
                         self.appearance,
                         self.current_page,
                         &self.reading_options,
@@ -9975,6 +9996,10 @@ impl ReaderView {
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, window, cx| {
                             this.focus_reader(window, cx);
+                            if this.find_ui.results_open && this.find_open {
+                                this.find_ui.results_open = false;
+                                cx.notify();
+                            }
                         }),
                     );
                 if self.reading_lightbox.is_none() {
@@ -10510,13 +10535,13 @@ mod tests {
                         );
                         if !find_open {
                             assert!(
-                                !layout.inline_find && !layout.find_in_strip,
-                                "closed Find must not claim inline or strip layout at eff_w={eff_w}"
+                                !layout.inline_find && !layout.find_dropdown,
+                                "closed Find must not claim inline or drop-down layout at eff_w={eff_w}"
                             );
                         } else {
                             assert_ne!(
-                                layout.inline_find, layout.find_in_strip,
-                                "open Find must be either inline or in the second-row strip at eff_w={eff_w}"
+                                layout.inline_find, layout.find_dropdown,
+                                "open Find must be either inline or in the drop-down at eff_w={eff_w}"
                             );
                         }
                     }
@@ -10534,21 +10559,21 @@ mod tests {
         let wide_open = ToolbarLayout::compute(1600.0, true, false, true);
         assert!(!wide_open.compact_labels);
         assert!(wide_open.inline_find);
-        assert!(!wide_open.find_in_strip);
+        assert!(!wide_open.find_dropdown);
         assert!(!wide_open.show_overflow_toggle);
 
         // 1440px with Find open: Tier 1 compact labels keeps inline Find without hiding tools.
         let lap_open = ToolbarLayout::compute(1440.0, true, false, true);
         assert!(lap_open.compact_labels);
         assert!(lap_open.inline_find);
-        assert!(!lap_open.find_in_strip);
+        assert!(!lap_open.find_dropdown);
         assert!(!lap_open.show_overflow_toggle);
 
-        // 1080px / 1120px with Find open: Tier 2 drops Find to second-row strip before hiding tools.
+        // 1080px / 1120px with Find open: Tier 2 drops Find down under its button before hiding tools.
         let mid_open = ToolbarLayout::compute(1080.0, true, false, true);
         assert!(mid_open.compact_labels);
         assert!(!mid_open.inline_find);
-        assert!(mid_open.find_in_strip);
+        assert!(mid_open.find_dropdown);
         assert!(!mid_open.show_overflow_toggle);
 
         // 900px: Tier 3a overflows secondary page/view tools + Print while keeping annotation tools & Fit.
@@ -10561,7 +10586,7 @@ mod tests {
 
         // 640px: Tier 3b also overflows annotation tools.
         let tablet = ToolbarLayout::compute(640.0, true, false, true);
-        assert!(tablet.find_in_strip);
+        assert!(tablet.find_dropdown);
         assert!(tablet.overflow_secondary_tools);
         assert!(tablet.overflow_annotation_tools);
         assert!(!tablet.overflow_fit_and_read_aloud);
@@ -10570,7 +10595,7 @@ mod tests {
         // 480px: Tier 3c switches to narrow density and moves Fit + Read aloud into the tray too.
         let narrow = ToolbarLayout::compute(480.0, true, false, true);
         assert!(narrow.narrow_density);
-        assert!(narrow.find_in_strip);
+        assert!(narrow.find_dropdown);
         assert!(narrow.overflow_secondary_tools);
         assert!(narrow.overflow_annotation_tools);
         assert!(narrow.overflow_fit_and_read_aloud);

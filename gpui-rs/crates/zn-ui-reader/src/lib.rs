@@ -3,6 +3,7 @@ pub mod annotation_popup;
 mod annotation_store;
 pub mod citations_overlay;
 pub mod controls;
+mod find_text;
 pub mod ink_and_area;
 pub mod pdf_engine;
 pub mod plugin_pages;
