@@ -1015,27 +1015,125 @@ function wireLiveBridgeRefresh(bridgeCtx, sqliteCtx) {
 }
 
 // ---------------------------------------------------------------------------
-// Live item reveal bridge (extension message & hashchange -> WASM)
+// Live item & PDF reveal bridge (extension message, query & hashchange -> WASM)
 // ---------------------------------------------------------------------------
 
 let wasmReady = false;
-let pendingRevealItemKey = null;
+let pendingReveal = null;
+let activeBridgeCtx = null;
+let triggerBridgeRefresh = null;
 
-function parseItemKeyFromHash(hash) {
-  if (typeof hash !== "string" || hash.length <= 1) {
+function parseRevealFromParams(raw) {
+  if (typeof raw !== "string" || raw.length === 0) {
     return null;
   }
-  const raw = hash.startsWith("#") ? hash.slice(1) : hash;
-  const params = new URLSearchParams(raw);
-  const key = params.get("item");
-  if (typeof key !== "string") {
-    return null;
-  }
-  const trimmed = key.trim();
-  return trimmed.length > 0 ? trimmed : null;
+  const clean = raw.startsWith("?") || raw.startsWith("#") ? raw.slice(1) : raw;
+  if (!clean) return null;
+  const params = new URLSearchParams(clean);
+  const itemKey = (params.get("item") || "").trim();
+  if (!itemKey) return null;
+  const attachmentKey = (params.get("attachment") || params.get("openAttachment") || "").trim() || null;
+  return { itemKey, attachmentKey };
 }
 
-function deliverRevealItem(key) {
+function queryAttachmentInfoFromSqlite(itemKey, explicitAttachmentKey) {
+  if (typeof globalThis.js_sql_query !== "function") {
+    return null;
+  }
+  try {
+    if (explicitAttachmentKey) {
+      const raw = globalThis.js_sql_query(
+        1,
+        "SELECT item_key, path, content_type FROM attachments WHERE item_key = ? LIMIT 1",
+        JSON.stringify([explicitAttachmentKey]),
+      );
+      const parsed = JSON.parse(raw);
+      const row = parsed?.rows?.[0];
+      if (row) {
+        return {
+          key: String(row[0] || explicitAttachmentKey),
+          path: typeof row[1] === "string" ? row[1] : "",
+          contentType: typeof row[2] === "string" ? row[2] : "",
+        };
+      }
+      return { key: explicitAttachmentKey, path: "", contentType: "application/pdf" };
+    }
+    const raw = globalThis.js_sql_query(
+      1,
+      "SELECT a.item_key, a.path, a.content_type FROM items i JOIN attachments a ON a.item_key = i.key WHERE i.parent_key = ? AND i.deleted = 0 AND lower(coalesce(a.content_type, '')) LIKE '%pdf%' ORDER BY a.item_key LIMIT 1",
+      JSON.stringify([itemKey]),
+    );
+    const parsed = JSON.parse(raw);
+    const row = parsed?.rows?.[0];
+    if (row) {
+      return {
+        key: String(row[0] || ""),
+        path: typeof row[1] === "string" ? row[1] : "",
+        contentType: typeof row[2] === "string" ? row[2] : "",
+      };
+    }
+  } catch (err) {
+    console.warn("[zinc] attachment SQLite lookup failed:", err);
+  }
+  return null;
+}
+
+async function fetchAttachmentBytesFromBridge(bridgeCtx, attachmentKey) {
+  if (!attachmentKey || !bridgeCtx) return null;
+  const { bridge, snapOpts } = bridgeCtx;
+  const path = `/api/attachments/${encodeURIComponent(attachmentKey)}/file`;
+
+  const tryDesktop = async () => {
+    const port = snapOpts?.desktopPort || DEFAULT_DESKTOP_PORT;
+    const res = await fetch(`http://127.0.0.1:${port}${path}`, { cache: "no-store" });
+    if (!res.ok) return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    return bytes.byteLength > 0 ? bytes : null;
+  };
+
+  const tryBridge = async () => {
+    if (!bridge || typeof bridge.apiFetch !== "function") return null;
+    const res = await bridge.apiFetch(path);
+    if (!res.ok) return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    return bytes.byteLength > 0 ? bytes : null;
+  };
+
+  try {
+    if (snapOpts?.preferDesktopFirst && snapOpts?.allowDesktopFallback) {
+      const desk = await tryDesktop().catch(() => null);
+      if (desk) return desk;
+      return await tryBridge().catch(() => null);
+    }
+    const viaBridge = await tryBridge().catch(() => null);
+    if (viaBridge) return viaBridge;
+    if (snapOpts?.allowDesktopFallback) {
+      return await tryDesktop().catch(() => null);
+    }
+  } catch {
+    // Non-fatal: item still reveals in the list even if PDF bytes could not be loaded.
+  }
+  return null;
+}
+
+async function preloadAttachmentPdfIntoWasm(itemKey, explicitAttachmentKey) {
+  if (!wasmReady || typeof znWasm.zinc_register_memory_pdf !== "function") {
+    return explicitAttachmentKey || null;
+  }
+  const info = queryAttachmentInfoFromSqlite(itemKey, explicitAttachmentKey);
+  const attKey = explicitAttachmentKey || info?.key || null;
+  if (!attKey) return null;
+  const bytes = await fetchAttachmentBytesFromBridge(activeBridgeCtx, attKey);
+  if (bytes && bytes.byteLength > 0) {
+    if (info?.path) {
+      znWasm.zinc_register_memory_pdf(info.path, bytes);
+    }
+    znWasm.zinc_register_memory_pdf(attKey, bytes);
+  }
+  return attKey;
+}
+
+function deliverRevealItem(key, attachmentKey = null, { refreshFirst = false } = {}) {
   if (typeof key !== "string") {
     return false;
   }
@@ -1043,32 +1141,65 @@ function deliverRevealItem(key) {
   if (!trimmed) {
     return false;
   }
-  if (wasmReady && typeof znWasm.zinc_reveal_item === "function") {
-    znWasm.zinc_reveal_item(trimmed);
-    return true;
+  const trimmedAtt =
+    typeof attachmentKey === "string" && attachmentKey.trim().length > 0
+      ? attachmentKey.trim()
+      : null;
+
+  if (!wasmReady || typeof znWasm.zinc_reveal_item !== "function") {
+    pendingReveal = { itemKey: trimmed, attachmentKey: trimmedAtt, refreshFirst };
+    return false;
   }
-  pendingRevealItemKey = trimmed;
-  return false;
+
+  void (async () => {
+    if (refreshFirst && typeof triggerBridgeRefresh === "function") {
+      try {
+        await triggerBridgeRefresh();
+      } catch {
+        // Proceed with the current snapshot if refresh fails.
+      }
+    }
+    let attToOpen = trimmedAtt;
+    if (attToOpen) {
+      await preloadAttachmentPdfIntoWasm(trimmed, attToOpen);
+    } else {
+      // Preload primary PDF in the background if the item has one (without forcing tab open unless asked).
+      void preloadAttachmentPdfIntoWasm(trimmed, null);
+    }
+    znWasm.zinc_reveal_item(trimmed, attToOpen || undefined);
+  })();
+  return true;
 }
 
 function flushPendingRevealItem() {
-  if (!wasmReady || !pendingRevealItemKey) {
+  if (!wasmReady) {
     return;
   }
-  const key = pendingRevealItemKey;
-  pendingRevealItemKey = null;
-  if (typeof znWasm.zinc_reveal_item === "function") {
-    znWasm.zinc_reveal_item(key);
+  if (pendingReveal) {
+    const req = pendingReveal;
+    pendingReveal = null;
+    deliverRevealItem(req.itemKey, req.attachmentKey, { refreshFirst: req.refreshFirst });
+    return;
+  }
+  // On cold launch with `?item=<key>&attachment=<att>` (or `#item=...&attachment=...`), preload the
+  // PDF bytes and open the attachment right after `init()` finishes.
+  const launch =
+    parseRevealFromParams(window.location.search) || parseRevealFromParams(window.location.hash);
+  if (launch && launch.attachmentKey) {
+    deliverRevealItem(launch.itemKey, launch.attachmentKey, { refreshFirst: false });
+  } else if (launch && launch.itemKey) {
+    void preloadAttachmentPdfIntoWasm(launch.itemKey, null);
   }
 }
 
 function installLiveRevealBridge() {
-  window.__zincRevealItem = deliverRevealItem;
+  window.__zincRevealItem = (key, attachmentKey) =>
+    deliverRevealItem(key, attachmentKey ?? null, { refreshFirst: true });
 
   window.addEventListener("hashchange", () => {
-    const key = parseItemKeyFromHash(window.location.hash);
-    if (key) {
-      deliverRevealItem(key);
+    const req = parseRevealFromParams(window.location.hash);
+    if (req) {
+      deliverRevealItem(req.itemKey, req.attachmentKey, { refreshFirst: true });
     }
   });
 
@@ -1080,7 +1211,11 @@ function installLiveRevealBridge() {
   ) {
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (msg && msg.type === "zinc:revealInWeb" && typeof msg.itemKey === "string") {
-        deliverRevealItem(msg.itemKey);
+        const att =
+          typeof msg.attachmentKey === "string" && msg.attachmentKey.trim().length > 0
+            ? msg.attachmentKey.trim()
+            : null;
+        deliverRevealItem(msg.itemKey, att, { refreshFirst: true });
         try {
           sendResponse?.({ ok: true });
         } catch {
@@ -1098,10 +1233,14 @@ async function boot() {
   const inExtension = isExtensionOrigin();
   const sqliteCtx = await setupSqliteBridge({ skipIdbLoad: inExtension });
   const bridgeCtx = await maybeInitExtensionBridge(sqliteCtx);
+  activeBridgeCtx = bridgeCtx;
   await init();
   wasmReady = true;
-  flushPendingRevealItem();
   wireLiveBridgeRefresh(bridgeCtx, sqliteCtx);
+  if (window.__zincDb && typeof window.__zincDb.refreshFromBridge === "function") {
+    triggerBridgeRefresh = window.__zincDb.refreshFromBridge;
+  }
+  flushPendingRevealItem();
   installCanvasViewportSync();
   setLoadingHidden();
 }

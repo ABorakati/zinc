@@ -1371,6 +1371,7 @@ export async function initPopup(): Promise<void> {
     void sendRuntimeMessage<{ ok: boolean; error?: string }>({
       type: "zinc:openLibrary",
       itemKey: existing.key,
+      ...(existing.pdfAttachment?.key ? { attachmentKey: existing.pdfAttachment.key } : {}),
     }).then(
       (res) => {
         if (!res?.ok) {
@@ -1395,7 +1396,8 @@ export async function initPopup(): Promise<void> {
     setFeedback(saveFeedback, null, "");
     try {
       const res = await sendRuntimeMessage<
-        { ok: true; pdfAttachmentKey?: string } | { ok: false; error?: string }
+        { ok: true; pdfAttachmentKey?: string; title?: string; itemType?: string }
+        | { ok: false; error?: string }
       >({
         type: "zinc:attachPdfToExisting",
         ...(activeTabId !== undefined ? { tabId: activeTabId } : {}),
@@ -1404,6 +1406,8 @@ export async function initPopup(): Promise<void> {
       if (res && res.ok) {
         const updated: ExistingItemInfo = {
           ...existing,
+          ...(res.title ? { title: res.title } : {}),
+          ...(res.itemType ? { itemType: res.itemType } : {}),
           pdfAttachment: {
             key: res.pdfAttachmentKey ?? "",
             title: "PDF",
@@ -1412,7 +1416,11 @@ export async function initPopup(): Promise<void> {
           },
         };
         renderExistingBanner(updated);
-        setFeedback(saveFeedback, "success", "PDF attached");
+        setFeedback(
+          saveFeedback,
+          "success",
+          res.title ? `PDF attached · Metadata retrieved: ${res.title}` : "PDF attached",
+        );
       } else {
         setFeedback(
           saveFeedback,

@@ -662,7 +662,7 @@ describe("popup in-library banner", () => {
     nodes["open-in-web-btn"]!.click();
     await settle("zinc:openLibrary");
     expect(sentOf("zinc:openLibrary")).toEqual([
-      { type: "zinc:openLibrary", itemKey: "K1" },
+      { type: "zinc:openLibrary", itemKey: "K1", attachmentKey: "ATT1" },
     ]);
   });
 

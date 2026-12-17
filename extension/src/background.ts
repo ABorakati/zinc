@@ -283,6 +283,17 @@ interface LibraryTransportMethods {
 		parentKey: string,
 		pdf: { filename: string; dataBase64: string },
 	): Promise<{ ok: true; attachmentKey: string } | { ok: false; error: string }>;
+	saveDirectPdf(
+		settings: ExtensionSettings,
+		pdf: { url: string; title?: string; filename: string; dataBase64: string },
+		options?: { collectionKey?: string; tags?: string[]; includePdf?: boolean },
+	): Promise<SaveResult>;
+	enrichSparseParentFromPdf(
+		settings: ExtensionSettings,
+		parentKey: string,
+		attachmentKey: string,
+		pdfUrl: string,
+	): Promise<{ title: string; itemType: string } | null>;
 	openAttachment(
 		settings: ExtensionSettings,
 		itemKey: string,
@@ -577,10 +588,39 @@ async function fetchPdfViaContentScript(tabId: number, pdfUrl: string): Promise<
 	}
 }
 
-/** Cross-origin fallback (e.g. arXiv, PMC, built-in PDF viewer): fetch from the service worker. */
+function pdfFilenameFromResponse(res: Response, pdfUrl: string): string {
+	const cd = res.headers.get("content-disposition");
+	if (cd) {
+		const star = /filename\*\s*=\s*([^']*)'[^']*'([^;]+)/i.exec(cd);
+		const raw = star?.[2]
+			? (() => {
+					try {
+						return decodeURIComponent(star[2].trim().replace(/^"|"$/g, ""));
+					} catch {
+						return star[2].trim().replace(/^"|"$/g, "");
+					}
+				})()
+			: /filename\s*=\s*(?:"([^"]*)"|([^;]+))/i.exec(cd)?.[1] ??
+				/filename\s*=\s*(?:"([^"]*)"|([^;]+))/i.exec(cd)?.[2];
+		if (raw) {
+			const clean = raw
+				.split(/[\\/]/)
+				.pop()!
+				.replace(/[^\w.\- ()]+/g, "_")
+				.trim();
+			if (clean) return /\.pdf$/i.test(clean) ? clean : `${clean}.pdf`;
+		}
+	}
+	return pdfFilenameFor(pdfUrl);
+}
+
+/** Cross-origin / PDF viewer fallback: fetch from the service worker with browser cookies. */
 async function fetchPdfInBackground(pdfUrl: string): Promise<PdfBytesResult> {
 	try {
-		const res = await fetch(pdfUrl, { headers: { Accept: "application/pdf, */*;q=0.5" } });
+		const res = await fetch(pdfUrl, {
+			credentials: "include",
+			headers: { Accept: "application/pdf, */*;q=0.5" },
+		});
 		if (!res.ok) return { ok: false, error: `PDF download failed (HTTP ${res.status})` };
 		const declared = Number(res.headers.get("content-length"));
 		if (Number.isFinite(declared) && declared > MAX_PDF_BYTES) {
@@ -589,7 +629,11 @@ async function fetchPdfInBackground(pdfUrl: string): Promise<PdfBytesResult> {
 		const bytes = new Uint8Array(await res.arrayBuffer());
 		if (bytes.length > MAX_PDF_BYTES) return { ok: false, error: "PDF is larger than 50 MiB" };
 		if (!hasPdfMagic(bytes)) return { ok: false, error: "The link did not return a PDF file" };
-		return { ok: true, dataBase64: base64FromBytes(bytes), filename: pdfFilenameFor(pdfUrl) };
+		return {
+			ok: true,
+			dataBase64: base64FromBytes(bytes),
+			filename: pdfFilenameFromResponse(res, pdfUrl),
+		};
 	} catch (err) {
 		return { ok: false, error: describeError(err) };
 	}
@@ -670,7 +714,22 @@ function isCapturableUrl(url: string | undefined): url is string {
 
 function looksLikePdfUrl(url: string): boolean {
 	try {
-		return /\.pdf$/i.test(new URL(url).pathname);
+		const parsed = new URL(url);
+		const path = parsed.pathname.toLowerCase();
+		if (
+			/\.pdf$/i.test(path) ||
+			path.includes("/pdf/") ||
+			path.endsWith("/pdf") ||
+			path.includes("/pdfdirect/") ||
+			path.includes("/pdfs/") ||
+			path.includes("/action/showpdf")
+		) {
+			return true;
+		}
+		return (
+			parsed.searchParams.get("download")?.toLowerCase() === "pdf" ||
+			parsed.searchParams.get("type")?.toLowerCase() === "pdf"
+		);
 	} catch {
 		return /\.pdf(\?|#|$)/i.test(url);
 	}
@@ -719,16 +778,22 @@ async function resolveTab(tabId?: number): Promise<ChromeTab | undefined> {
 	return active[0];
 }
 
-async function captureTabSnapshot(tab: ChromeTab): Promise<CapturedPage> {
+async function captureTabSnapshotWithProbe(tab: ChromeTab): Promise<{
+	page: CapturedPage;
+	probedPdf?: { dataBase64: string; filename: string };
+}> {
 	const url = tab.url || "";
+	const detected = tab.id !== undefined ? tabDetections.get(tab.id) : undefined;
+	const detectedIsPdf = Boolean(detected && detected.url === url && detected.isPdf);
+	const urlLooksPdf = detectedIsPdf || looksLikePdfUrl(url);
 	const fallback: CapturedPage = {
 		url,
 		title: tab.title || url,
-		isPdf: looksLikePdfUrl(url),
-		...(looksLikePdfUrl(url) ? { pdfUrl: url } : {}),
+		isPdf: urlLooksPdf,
+		...(urlLooksPdf ? { pdfUrl: url } : {}),
 	};
 
-	if (tab.id === undefined) return fallback;
+	if (tab.id === undefined) return { page: fallback };
 
 	const injected = await ensureContentScript(tab.id);
 	if (injected && globalThis.chrome?.tabs) {
@@ -737,14 +802,33 @@ async function captureTabSnapshot(tab: ChromeTab): Promise<CapturedPage> {
 				type: "zinc:capturePage",
 			})) as { ok?: boolean; page?: CapturedPage } | undefined;
 			if (res?.ok && res.page && res.page.url) {
-				return res.page;
+				if (detectedIsPdf && !res.page.isPdf) {
+					return { page: { ...res.page, isPdf: true, pdfUrl: res.page.pdfUrl || url } };
+				}
+				return { page: res.page };
 			}
 		} catch {
 			// Fall back to basic tab metadata (e.g. built-in PDF viewer)
 		}
 	}
 
-	return fallback;
+	// Built-in browser PDF viewers block content-script injection. When the URL does not end
+	// in `.pdf`, probe in the background so direct PDFs at arbitrary URLs are still captured as PDFs.
+	if (!injected && !urlLooksPdf && /^https?:/i.test(url)) {
+		const probed = await fetchPdfInBackground(url);
+		if (probed.ok) {
+			return {
+				page: { ...fallback, isPdf: true, pdfUrl: url },
+				probedPdf: { dataBase64: probed.dataBase64, filename: probed.filename },
+			};
+		}
+	}
+
+	return { page: fallback };
+}
+
+async function captureTabSnapshot(tab: ChromeTab): Promise<CapturedPage> {
+	return (await captureTabSnapshotWithProbe(tab)).page;
 }
 
 // ---------------------------------------------------------------------------
@@ -775,22 +859,29 @@ async function handleGetState(tabId?: number): Promise<PopupState> {
 		applyExistingState(tab.id, existingItem);
 	}
 
+	const activeTabIsPdf =
+		(detectedMatchesTab && Boolean(detected?.isPdf)) ||
+		(effectiveUrl ? looksLikePdfUrl(effectiveUrl) : false);
 	const activeTab: ActiveTabSummary | undefined = tab
 		? {
 			id: tab.id,
 			url: effectiveUrl,
 			title: tab.title,
 			favIconUrl: tab.favIconUrl,
-			isPdf:
-				(detectedMatchesTab && detected?.isPdf) ||
-				(effectiveUrl ? looksLikePdfUrl(effectiveUrl) : false),
+			isPdf: activeTabIsPdf,
 			...(detectedMatchesTab && detected
 				? {
 					detectedItemType: detected.itemType,
 					detectedLabel: detected.label,
 					hasPdf: detected.hasPdf,
 				}
-				: {}),
+				: activeTabIsPdf
+					? {
+						detectedItemType: "pdf",
+						detectedLabel: "PDF Document",
+						hasPdf: true,
+					}
+					: {}),
 			...(existingItem ? { existingItem } : {}),
 		}
 		: undefined;
@@ -825,7 +916,7 @@ async function handleSaveCurrentTab(opts: {
 		return { ok: false, error };
 	}
 
-	const captured = await captureTabSnapshot(tab);
+	const { page: captured, probedPdf } = await captureTabSnapshotWithProbe(tab);
 	const favIconUrl = sanitizeFavIconUrl(tab.favIconUrl);
 	const page: CapturedPage = { ...captured };
 	if (favIconUrl) {
@@ -843,22 +934,63 @@ async function handleSaveCurrentTab(opts: {
 	// shortcut) inherits the configured default collection.
 	const collectionKey =
 		opts.collectionKey !== undefined ? opts.collectionKey : settings.defaultCollectionKey;
-	const wantsPdf = opts.includePdf ?? settings.autoAttachPdf;
+	// A direct PDF opened in the browser attaches and retrieves metadata by default unless the
+	// caller explicitly opted out (`includePdf: false`).
+	const wantsPdf =
+		opts.includePdf !== undefined ? opts.includePdf : (page.isPdf ? true : settings.autoAttachPdf);
 	const directPagePdfUrl = wantsPdf ? page.pdfUrl || (page.isPdf ? page.url : undefined) : undefined;
-	// Speculatively prefetch browser-session PDF bytes in parallel with the metadata save so a
-	// Cloudflare/paywall fallback uploads immediately without waiting for a second network RTT.
-	const prefetchedPdfPromise =
-		directPagePdfUrl && typeof transport.attachPdfBytes === "function"
-			? fetchPdfBytesForTab(tab.id, directPagePdfUrl).catch((err) => ({
-				ok: false as const,
-				error: describeError(err),
-			}))
-			: null;
-	const result = await transport.savePage(settings, page, {
-		collectionKey,
-		tags: opts.tags,
-		includePdf: wantsPdf,
-	});
+	let result: SaveResult | null = null;
+	let prefetchedPdfPromise: Promise<PdfBytesResult> | null = null;
+
+	if (page.isPdf && wantsPdf && directPagePdfUrl && typeof transport.saveDirectPdf === "function") {
+		const fetchedPdf: PdfBytesResult = probedPdf
+			? { ok: true, dataBase64: probedPdf.dataBase64, filename: probedPdf.filename }
+			: await fetchPdfBytesForTab(tab.id, directPagePdfUrl);
+		if (fetchedPdf.ok) {
+			const directRes = await transport.saveDirectPdf(
+				settings,
+				{
+					url: page.url,
+					title: page.title,
+					filename: fetchedPdf.filename,
+					dataBase64: fetchedPdf.dataBase64,
+				},
+				{
+					collectionKey,
+					tags: opts.tags,
+					includePdf: true,
+				},
+			);
+			if (directRes.ok) {
+				result = directRes;
+			} else {
+				// Graceful fallback for older backends that don't mount standalone `/api/add/file`:
+				// reuse the already-fetched PDF bytes with the legacy `savePage` + `attachPdfBytes` path.
+				prefetchedPdfPromise = Promise.resolve(fetchedPdf);
+			}
+		} else {
+			prefetchedPdfPromise = Promise.resolve(fetchedPdf);
+		}
+	}
+
+	if (!result) {
+		// Speculatively prefetch browser-session PDF bytes in parallel with the metadata save so a
+		// Cloudflare/paywall fallback uploads immediately without waiting for a second network RTT.
+		if (!prefetchedPdfPromise) {
+			prefetchedPdfPromise =
+				directPagePdfUrl && typeof transport.attachPdfBytes === "function"
+					? fetchPdfBytesForTab(tab.id, directPagePdfUrl).catch((err) => ({
+						ok: false as const,
+						error: describeError(err),
+					}))
+					: null;
+		}
+		result = await transport.savePage(settings, page, {
+			collectionKey,
+			tags: opts.tags,
+			includePdf: wantsPdf,
+		});
+	}
 
 	if (result.ok) {
 		let finalResult: SaveOk = result;
@@ -1321,8 +1453,13 @@ function libraryUrlWithItemHash(
 	baseLibraryUrl: string,
 	expectedBrowserMode: boolean,
 	itemKey: string,
+	attachmentKey?: string,
 ): string {
-	const hash = `#item=${encodeURIComponent(itemKey)}`;
+	const hashParams = new URLSearchParams({ item: itemKey });
+	if (attachmentKey) {
+		hashParams.set("attachment", attachmentKey);
+	}
+	const hash = `#${hashParams.toString()}`;
 	if (currentUrl) {
 		try {
 			const parsed = new URL(currentUrl);
@@ -1339,6 +1476,7 @@ function libraryUrlWithItemHash(
 
 async function handleOpenLibrary(
 	itemKey?: string,
+	attachmentKey?: string,
 ): Promise<{ ok: true; tabId?: number } | { ok: false; error: string }> {
 	const runtime = globalThis.chrome?.runtime;
 	const tabs = globalThis.chrome?.tabs;
@@ -1348,6 +1486,10 @@ async function handleOpenLibrary(
 
 	const trimmedKey =
 		typeof itemKey === "string" && itemKey.trim().length > 0 ? itemKey.trim() : undefined;
+	const trimmedAtt =
+		typeof attachmentKey === "string" && attachmentKey.trim().length > 0
+			? attachmentKey.trim()
+			: undefined;
 	const settings = await loadSettings();
 	const baseLibraryUrl = runtime.getURL(LIBRARY_PAGE_PATH);
 	const expectedBrowserMode = settings.mode === "browser";
@@ -1357,6 +1499,9 @@ async function handleOpenLibrary(
 	}
 	if (trimmedKey) {
 		params.set("item", trimmedKey);
+		if (trimmedAtt) {
+			params.set("attachment", trimmedAtt);
+		}
 	}
 	const targetUrl = params.toString() ? `${baseLibraryUrl}?${params.toString()}` : baseLibraryUrl;
 
@@ -1393,6 +1538,7 @@ async function handleOpenLibrary(
 					const reply = (await tabs.sendMessage(first.id, {
 						type: "zinc:revealInWeb",
 						itemKey: trimmedKey,
+						...(trimmedAtt ? { attachmentKey: trimmedAtt } : {}),
 					})) as { ok?: boolean } | undefined;
 					delivered = reply?.ok !== false;
 				} catch {
@@ -1405,6 +1551,7 @@ async function handleOpenLibrary(
 					baseLibraryUrl,
 					expectedBrowserMode,
 					trimmedKey,
+					trimmedAtt,
 				);
 				await tabs.update(first.id, { url: hashUrl, active: true });
 			}
@@ -1458,7 +1605,7 @@ async function handleRevealItem(
 	const revealed = await transport.revealItem(settings, itemKey, attachmentKey);
 	if (!revealed.ok) return revealed;
 	if (revealed.openLibrary) {
-		const library = await handleOpenLibrary(itemKey);
+		const library = await handleOpenLibrary(itemKey, attachmentKey);
 		if (!library.ok) return library;
 	}
 	return { ok: true };
@@ -1468,34 +1615,62 @@ async function handleRevealItem(
 async function handleAttachPdfToExisting(
 	tabId: number | undefined,
 	itemKey: string,
-): Promise<{ ok: true; pdfAttachmentKey: string } | { ok: false; error: string }> {
+): Promise<
+	{ ok: true; pdfAttachmentKey: string; title?: string; itemType?: string } | { ok: false; error: string }
+> {
 	const settings = await loadSettings();
 	const tab = await resolveTab(tabId);
 	if (!tab || !isCapturableUrl(tab.url)) {
 		return { ok: false, error: "Cannot attach a PDF from browser internal or empty pages." };
 	}
-	const page = await captureTabSnapshot(tab);
+	const { page, probedPdf } = await captureTabSnapshotWithProbe(tab);
 	const pdfUrl = page.pdfUrl || (page.isPdf ? page.url : undefined);
 	if (!pdfUrl) return { ok: false, error: "No PDF was found on this page." };
 
-	const attached = await fetchAndAttachPdfForTab(settings, tab.id, itemKey, pdfUrl);
+	const attached = probedPdf
+		? await attachPrefetchedPdf(
+				settings,
+				itemKey,
+				Promise.resolve({
+					ok: true as const,
+					dataBase64: probedPdf.dataBase64,
+					filename: probedPdf.filename,
+				}),
+			)
+		: await fetchAndAttachPdfForTab(settings, tab.id, itemKey, pdfUrl);
 	if (!attached.ok) return attached;
 
-	if (tab.id !== undefined) {
-		const cached = tabDetections.get(tab.id)?.existingItem;
-		if (cached && cached.key === itemKey) {
-			applyExistingState(tab.id, {
-				...cached,
-				pdfAttachment: {
-					key: attached.attachmentKey,
-					title: "PDF",
-					contentType: "application/pdf",
-					hasFile: true,
-				},
-			});
-		}
+	let upgraded: { title: string; itemType: string } | null = null;
+	const cached = tab.id !== undefined ? tabDetections.get(tab.id)?.existingItem : undefined;
+	if (
+		typeof transport.enrichSparseParentFromPdf === "function" &&
+		(!cached || cached.key !== itemKey || cached.itemType === "webpage")
+	) {
+		upgraded = await transport.enrichSparseParentFromPdf(
+			settings,
+			itemKey,
+			attached.attachmentKey,
+			pdfUrl,
+		);
 	}
-	return { ok: true, pdfAttachmentKey: attached.attachmentKey };
+
+	if (tab.id !== undefined && cached && cached.key === itemKey) {
+		applyExistingState(tab.id, {
+			...cached,
+			...(upgraded ? { title: upgraded.title, itemType: upgraded.itemType } : {}),
+			pdfAttachment: {
+				key: attached.attachmentKey,
+				title: "PDF",
+				contentType: "application/pdf",
+				hasFile: true,
+			},
+		});
+	}
+	return {
+		ok: true,
+		pdfAttachmentKey: attached.attachmentKey,
+		...(upgraded ? { title: upgraded.title, itemType: upgraded.itemType } : {}),
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -1913,7 +2088,11 @@ export function installBackgroundListeners(): void {
 			}
 			case "zinc:openLibrary": {
 				const itemKey = typeof msg.itemKey === "string" ? msg.itemKey : undefined;
-				handleOpenLibrary(itemKey).then(
+				const attachmentKey =
+					typeof msg.attachmentKey === "string" && msg.attachmentKey.trim()
+						? msg.attachmentKey.trim()
+						: undefined;
+				handleOpenLibrary(itemKey, attachmentKey).then(
 					(res) => sendResponse(res),
 					(err) =>
 						sendResponse({

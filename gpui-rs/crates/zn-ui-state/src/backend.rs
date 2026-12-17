@@ -5532,6 +5532,14 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         let file_exists = file_path.as_deref().is_some_and(|p| Path::new(p).exists());
         #[cfg(target_arch = "wasm32")]
+        {
+            if kind == crate::attachment_kind::AttachmentKind::Pdf
+                && !file_path.as_deref().is_some_and(|p| p.starts_with("mem://"))
+            {
+                file_path = Some(att_key.to_owned());
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
         let file_exists = true;
         if kind != crate::attachment_kind::AttachmentKind::Web && !file_exists {
             if self.is_demo && kind == crate::attachment_kind::AttachmentKind::Pdf {

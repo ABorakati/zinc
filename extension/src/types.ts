@@ -200,6 +200,7 @@ export interface OpenPdfMessage {
 export interface RevealItemMessage {
 	type: "zinc:revealItem";
 	itemKey: string;
+	attachmentKey?: string;
 }
 
 export interface AttachPdfToExistingMessage {
@@ -220,11 +221,13 @@ export type FetchPdfBytesResponse =
 export interface OpenLibraryMessage {
 	type: "zinc:openLibrary";
 	itemKey?: string;
+	attachmentKey?: string;
 }
 
 export interface RevealInWebMessage {
 	type: "zinc:revealInWeb";
 	itemKey: string;
+	attachmentKey?: string;
 }
 
 /** Popup → background: list the result rows of the search page in a tab. */

@@ -1483,7 +1483,7 @@ describe("background.ts — in-library state, popup toast suppression, and brows
 		expect(revealed.response).toEqual({ ok: true });
 		expect(revealCalls).toEqual([{ itemKey: "K1", attachmentKey: "A1" }]);
 		expect(mock.createdTabs.at(-1)?.url).toBe(
-			`chrome-extension://${EXT_ID}/library/library.html?mode=browser&item=K1`,
+			`chrome-extension://${EXT_ID}/library/library.html?mode=browser&item=K1&attachment=A1`,
 		);
 	});
 });

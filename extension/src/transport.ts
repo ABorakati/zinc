@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import {
+	cleanPdfTitleFromUrl,
+	lookupMetadataForPdfHints,
+	type PdfInspectHints,
+	type ResolvedPdfMetadata,
+} from "./pdf_metadata.ts";
 import { FramedPortClient, ProtocolError, decodeUtf8, encodeBase64 } from "./protocol.ts";
 import {
 	DEFAULT_NATIVE_HOST_NAME,
@@ -952,7 +958,7 @@ export class ZincTransport {
 		if (params.size === 0) return null;
 
 		const hadDesktopCache = Boolean(this.desktopProbeCache?.ok);
-		let backendMode: BackendMode | undefined;
+		let backendMode: TransportMode | undefined;
 		try {
 			const resolved = await this.resolveBackend(settings);
 			if (!resolved.backend) return null;
@@ -1032,6 +1038,298 @@ export class ZincTransport {
 				mode: backend.mode,
 				error: err instanceof Error ? err.message : String(err),
 			};
+		}
+	}
+
+	/**
+	 * Save a direct PDF opened in the browser: uploads the PDF bytes first, extracts text and
+	 * scholarly identifiers (`retrieve-metadata` on Desktop/Native, or `inspect-pdf` + Crossref/arXiv
+	 * lookup in Browser-only mode), creates/deduplicates the bibliographic parent item, and attaches
+	 * the PDF under it (falling back to a `document` item with clean title, never a bare `webpage`).
+	 */
+	async saveDirectPdf(
+		settings: ExtensionSettings,
+		pdf: { url: string; title?: string; filename: string; dataBase64: string },
+		options: SaveOptions = {},
+		_retried = false,
+	): Promise<SaveResult> {
+		const hadDesktopCache = Boolean(this.desktopProbeCache?.ok);
+		const resolved = await this.resolveBackend(settings);
+		if (!resolved.backend) {
+			return {
+				ok: false,
+				mode: "offline",
+				error:
+					resolved.error || "Zinc is unavailable. Open Zinc Desktop or enable the browser library.",
+			};
+		}
+
+		const backend = resolved.backend;
+		const collectionKey = (
+			options.collectionKey !== undefined
+				? options.collectionKey
+				: (settings.defaultCollectionKey ?? "")
+		).trim();
+		const tags = normalizeTags(options.tags);
+
+		try {
+			// 1. Upload the PDF as a standalone stored attachment first.
+			const uploadRes = await backend.callApi("POST", "/api/add/file", {
+				mode: "imported_file",
+				name: pdf.filename,
+				contentType: "application/pdf",
+				dataBase64: pdf.dataBase64,
+				...(collectionKey ? { collectionKey } : {}),
+			});
+			if (uploadRes.status < 200 || uploadRes.status >= 300) {
+				return {
+					ok: false,
+					mode: backend.mode,
+					error: extractErrorMessage(uploadRes.data, `Uploading PDF failed (HTTP ${uploadRes.status})`),
+				};
+			}
+			const attachmentKey = extractCreatedKey(uploadRes.data);
+			if (!attachmentKey) {
+				return {
+					ok: false,
+					mode: backend.mode,
+					error: extractErrorMessage(uploadRes.data, "Zinc did not return the attachment key"),
+				};
+			}
+
+			// 2. Desktop / Native: run full Rust core metadata retrieval (Crossref / arXiv / Open Library).
+			if (backend.mode === "desktop" || backend.mode === "native") {
+				const metaRes = await backend
+					.callApi("POST", "/api/add/retrieve-metadata", {
+						attachmentKeys: [attachmentKey],
+						rename: true,
+						autoTag: true,
+					})
+					.catch(() => null);
+
+				if (metaRes && metaRes.status >= 200 && metaRes.status < 300 && metaRes.data && typeof metaRes.data === "object") {
+					const body = metaRes.data as {
+						results?: Array<{ status?: unknown; itemKey?: unknown }>;
+						items?: unknown[];
+					};
+					const firstRes = Array.isArray(body.results) ? body.results[0] : undefined;
+					const status = typeof firstRes?.status === "string" ? firstRes.status : "";
+					const parentKey = typeof firstRes?.itemKey === "string" ? firstRes.itemKey.trim() : "";
+					if ((status === "retrieved" || status === "existing") && parentKey) {
+						const itemObj = Array.isArray(body.items) ? body.items[0] : undefined;
+						const extracted = extractItemFields(itemObj);
+						const duplicate = status === "existing";
+						if (tags.length > 0) {
+							await this.applyTagsBestEffort(backend, parentKey, tags);
+						}
+						// Preserve the PDF URL on the parent if it has no URL yet.
+						if (pdf.url && !duplicate) {
+							const existingUrl =
+								itemObj &&
+								typeof itemObj === "object" &&
+								typeof ((itemObj as { data?: { url?: unknown } }).data?.url ??
+									(itemObj as { url?: unknown }).url) === "string"
+									? String(
+											(itemObj as { data?: { url?: unknown } }).data?.url ??
+												(itemObj as { url?: unknown }).url,
+										).trim()
+									: "";
+							if (!existingUrl) {
+								await backend
+									.callApi("PATCH", `/api/items/${encodeURIComponent(parentKey)}`, {
+										url: pdf.url,
+									})
+									.catch(() => {});
+							}
+						}
+						return {
+							ok: true,
+							key: parentKey,
+							title: extracted.title || cleanPdfTitleFromUrl(pdf.url, pdf.filename),
+							itemType: extracted.itemType || "journalArticle",
+							duplicate,
+							mode: backend.mode,
+							pdfUrl: pdf.url,
+							pdfAttached: true,
+							pdfAttachmentKey: attachmentKey,
+						};
+					}
+				}
+			}
+
+			// 3. Inspect PDF text/identifiers (works on both Browser OPFS WASM and Desktop/Native fallback).
+			let hints: PdfInspectHints | null = null;
+			const inspectRes = await backend
+				.callApi("POST", "/api/add/inspect-pdf", { attachmentKey })
+				.catch(() => null);
+			if (
+				inspectRes &&
+				inspectRes.status >= 200 &&
+				inspectRes.status < 300 &&
+				inspectRes.data &&
+				typeof inspectRes.data === "object"
+			) {
+				hints = inspectRes.data as PdfInspectHints;
+			}
+
+			// 4. Browser-only (or Desktop fallback): resolve scholarly metadata over HTTPS via Crossref/arXiv.
+			const enriched: ResolvedPdfMetadata | null = await lookupMetadataForPdfHints(
+				hints,
+				pdf.url,
+				this.fetchFn,
+			);
+
+			const fallbackTitle =
+				(hints?.titleGuess?.trim() ? hints.titleGuess.trim() : "") ||
+				cleanPdfTitleFromUrl(pdf.url, pdf.filename);
+			const finalItemType = enriched?.itemType || "document";
+			const finalTitle = enriched?.title || fallbackTitle;
+
+			// 5. Create parent item & reparent the uploaded PDF attachment under it.
+			const parentRes = await backend.callApi("POST", "/api/add/create-parent", {
+				itemKey: attachmentKey,
+				itemType: finalItemType,
+				title: finalTitle,
+			});
+
+			let parentKey = "";
+			if (parentRes.status >= 200 && parentRes.status < 300 && parentRes.data && typeof parentRes.data === "object") {
+				const pr = parentRes.data as { parent?: unknown; parentKey?: unknown };
+				parentKey =
+					(typeof pr.parentKey === "string" && pr.parentKey.trim()) ||
+					extractCreatedKey(pr.parent) ||
+					extractCreatedKey(parentRes.data) ||
+					"";
+			}
+
+			if (!parentKey) {
+				// Standalone PDF fallback: still saved as PDF attachment with full file stored!
+				return {
+					ok: true,
+					key: attachmentKey,
+					title: finalTitle,
+					itemType: "attachment",
+					mode: backend.mode,
+					pdfUrl: pdf.url,
+					pdfAttached: true,
+					pdfAttachmentKey: attachmentKey,
+				};
+			}
+
+			// 6. Populate full bibliographic fields + source URL on the created parent item.
+			const patch: Record<string, unknown> = {
+				itemType: finalItemType,
+				title: finalTitle,
+				url: enriched?.url || pdf.url,
+			};
+			if (enriched?.creators && enriched.creators.length > 0) patch.creators = enriched.creators;
+			if (enriched?.publicationTitle) patch.publicationTitle = enriched.publicationTitle;
+			if (enriched?.date) patch.date = enriched.date;
+			if (enriched?.volume) patch.volume = enriched.volume;
+			if (enriched?.issue) patch.issue = enriched.issue;
+			if (enriched?.pages) patch.pages = enriched.pages;
+			if (enriched?.DOI) patch.DOI = enriched.DOI;
+			if (enriched?.ISSN) patch.ISSN = enriched.ISSN;
+			if (enriched?.ISBN) patch.ISBN = enriched.ISBN;
+			if (enriched?.publisher) patch.publisher = enriched.publisher;
+			if (enriched?.abstractNote) patch.abstractNote = enriched.abstractNote;
+			if (enriched?.extra) patch.extra = enriched.extra;
+
+			await backend
+				.callApi("PATCH", `/api/items/${encodeURIComponent(parentKey)}`, patch)
+				.catch(() => {});
+
+			if (tags.length > 0) {
+				await this.applyTagsBestEffort(backend, parentKey, tags);
+			}
+
+			return {
+				ok: true,
+				key: parentKey,
+				title: finalTitle,
+				itemType: finalItemType,
+				mode: backend.mode,
+				pdfUrl: pdf.url,
+				pdfAttached: true,
+				pdfAttachmentKey: attachmentKey,
+			};
+		} catch (err) {
+			if (
+				!_retried &&
+				hadDesktopCache &&
+				backend.mode === "desktop" &&
+				settings.mode === "auto"
+			) {
+				this.desktopProbeCache = null;
+				return this.saveDirectPdf(settings, pdf, options, true);
+			}
+			return {
+				ok: false,
+				mode: backend.mode,
+				error: err instanceof Error ? err.message : String(err),
+			};
+		}
+	}
+
+	/**
+	 * Best-effort metadata upgrade when a PDF is manually attached to an existing sparse `webpage`
+	 * item (for example, one saved before direct PDF metadata extraction).
+	 */
+	async enrichSparseParentFromPdf(
+		settings: ExtensionSettings,
+		parentKey: string,
+		attachmentKey: string,
+		pdfUrl: string,
+	): Promise<{ title: string; itemType: string } | null> {
+		try {
+			const resolved = await this.resolveBackend(settings);
+			if (!resolved.backend) return null;
+			const backend = resolved.backend;
+
+			const inspectRes = await backend
+				.callApi("POST", "/api/add/inspect-pdf", { attachmentKey })
+				.catch(() => null);
+			const hints =
+				inspectRes &&
+				inspectRes.status >= 200 &&
+				inspectRes.status < 300 &&
+				inspectRes.data &&
+				typeof inspectRes.data === "object"
+					? (inspectRes.data as PdfInspectHints)
+					: null;
+
+			const enriched = await lookupMetadataForPdfHints(hints, pdfUrl, this.fetchFn);
+			if (!enriched) return null;
+
+			const patch: Record<string, unknown> = {
+				itemType: enriched.itemType,
+				title: enriched.title,
+				...(enriched.creators && enriched.creators.length > 0
+					? { creators: enriched.creators }
+					: {}),
+				...(enriched.publicationTitle ? { publicationTitle: enriched.publicationTitle } : {}),
+				...(enriched.date ? { date: enriched.date } : {}),
+				...(enriched.volume ? { volume: enriched.volume } : {}),
+				...(enriched.issue ? { issue: enriched.issue } : {}),
+				...(enriched.pages ? { pages: enriched.pages } : {}),
+				...(enriched.DOI ? { DOI: enriched.DOI } : {}),
+				...(enriched.ISSN ? { ISSN: enriched.ISSN } : {}),
+				...(enriched.ISBN ? { ISBN: enriched.ISBN } : {}),
+				...(enriched.publisher ? { publisher: enriched.publisher } : {}),
+				...(enriched.abstractNote ? { abstractNote: enriched.abstractNote } : {}),
+				...(enriched.extra ? { extra: enriched.extra } : {}),
+			};
+			const res = await backend.callApi(
+				"PATCH",
+				`/api/items/${encodeURIComponent(parentKey)}`,
+				patch,
+			);
+			if (res.status >= 200 && res.status < 300) {
+				return { title: enriched.title, itemType: enriched.itemType };
+			}
+			return null;
+		} catch {
+			return null;
 		}
 	}
 

@@ -142,6 +142,26 @@ pub struct RetrieveResponse {
     pub items: Vec<ItemDetail>,
 }
 
+/// Lightweight identifier hit extracted from a PDF's text layer without network I/O.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfHintIdentifier {
+    pub kind: IdKind,
+    pub id: String,
+    pub raw: String,
+}
+
+/// Pure-Rust PDF text & identifier inspection output used by both desktop and browser-only
+/// clients (e.g. `POST /api/add/inspect-pdf`) to look up bibliographic metadata for a PDF.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfInspectHints {
+    pub attachment_key: String,
+    pub identifiers: Vec<PdfHintIdentifier>,
+    pub title_guess: String,
+    pub text_len: usize,
+}
+
 /// Output of HTML metadata extraction and optional identifier-based enrichment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1663,6 +1683,265 @@ pub fn extract_and_enrich_html(
     })
 }
 
+/// Returns true when the first 1024 bytes contain the `%PDF-` signature.
+pub fn looks_like_pdf_bytes(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    head.windows(5).any(|w| w == b"%PDF-")
+}
+
+/// Extract scholarly identifiers and a fallback title guess from raw PDF bytes without network I/O.
+pub fn inspect_pdf_bytes_hints(bytes: &[u8]) -> CoreResult<(PdfInspectHints, String)> {
+    let extracted = extract_pdf_text(bytes, None, None)
+        .map_err(|e| CoreError::InvalidInput(format!("could not read the PDF text: {e}")))?;
+    let head: String = extracted.text.chars().take(HEAD_CHARS).collect();
+    let identifiers = extract_pdf_identifiers(&head)
+        .into_iter()
+        .map(|p| PdfHintIdentifier {
+            kind: p.kind,
+            id: p.id,
+            raw: p.raw,
+        })
+        .collect();
+    let guess = title_guess(&head);
+    let text_len = extracted.text.len();
+    Ok((
+        PdfInspectHints {
+            attachment_key: String::new(),
+            identifiers,
+            title_guess: guess,
+            text_len,
+        },
+        extracted.text,
+    ))
+}
+
+/// Inspect a stored PDF attachment (standalone or child), caching extracted text in `fulltext`
+/// and returning discovered identifiers and title guess without requiring outbound HTTP.
+pub fn inspect_pdf_attachment(
+    db: &dyn SqlBackend,
+    fs: &dyn FsBackend,
+    attachment_key: &str,
+    env: &AddFileEnv,
+) -> CoreResult<PdfInspectHints> {
+    let rows = db.query_rows(
+        "SELECT a.content_type, a.path FROM attachments a WHERE a.item_key = ?",
+        &[SqlValue::Text(attachment_key.to_owned())],
+    )?;
+    let Some(row) = rows.first() else {
+        return Err(CoreError::http(404, "attachment not found"));
+    };
+    let ct = row.get_str("content_type").unwrap_or("");
+    let path = row.get_str("path").unwrap_or("");
+    let is_pdf = ct.to_ascii_lowercase().contains("pdf")
+        || path.to_ascii_lowercase().ends_with(".pdf");
+    if !is_pdf {
+        return Err(CoreError::http(400, "not a PDF"));
+    }
+    if path.is_empty() {
+        return Err(CoreError::http(400, "the attachment has no file"));
+    }
+
+    let existing_ft = db
+        .query_rows(
+            "SELECT content FROM fulltext WHERE attachment_key = ?",
+            &[SqlValue::Text(attachment_key.to_owned())],
+        )
+        .ok()
+        .and_then(|r| r.first().and_then(|x| x.get_str("content").map(str::to_owned)));
+
+    let text = if let Some(cached) = existing_ft.filter(|s| !s.trim().is_empty()) {
+        cached
+    } else {
+        let Some(resolved) = resolve_stored_path_with_base(Some(path), env.base_dir.as_deref())
+        else {
+            return Err(CoreError::http(404, "attachment path unresolved"));
+        };
+        let bytes = fs
+            .read_bytes(&resolved)
+            .map_err(|e| CoreError::http(404, format!("could not read attachment file: {e}")))?;
+        let extracted = extract_pdf_text(&bytes, None, None)
+            .map_err(|e| CoreError::http(422, format!("could not read the PDF text: {e}")))?;
+        let now = resolve_now_iso(db, env.now_iso.as_deref());
+        let _ = db.execute(
+            "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES(?, ?, 'pdf-hayro', ?)
+             ON CONFLICT(attachment_key) DO UPDATE SET content = excluded.content, source = excluded.source, indexed_at = excluded.indexed_at",
+            &[
+                SqlValue::Text(attachment_key.to_owned()),
+                SqlValue::Text(extracted.text.clone()),
+                SqlValue::Text(now),
+            ],
+        );
+        extracted.text
+    };
+
+    let head: String = text.chars().take(HEAD_CHARS).collect();
+    let identifiers = extract_pdf_identifiers(&head)
+        .into_iter()
+        .map(|p| PdfHintIdentifier {
+            kind: p.kind,
+            id: p.id,
+            raw: p.raw,
+        })
+        .collect();
+    let guess = title_guess(&head);
+    Ok(PdfInspectHints {
+        attachment_key: attachment_key.to_owned(),
+        identifiers,
+        title_guess: guess,
+        text_len: text.len(),
+    })
+}
+
+fn clean_pdf_filename_title(url: &str) -> String {
+    let raw_seg = ParsedUrl::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.path
+                .rsplit('/')
+                .find(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let stripped = raw_seg
+        .strip_suffix(".pdf")
+        .or_else(|| raw_seg.strip_suffix(".PDF"))
+        .unwrap_or(&raw_seg);
+    let cleaned = stripped
+        .replace("%20", " ")
+        .replace(['_', '+'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        "PDF Document".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// True when `html` is just a browser PDF-viewer wrapper (`<embed type="application/pdf">`)
+/// with no real webpage metadata, so `add_by_url` should inspect the PDF instead of saving a webpage.
+fn is_pdf_viewer_stub_html(html: &str) -> bool {
+    if html.len() > 8192 {
+        return false;
+    }
+    let lower = html.to_ascii_lowercase();
+    lower.contains("application/pdf")
+        && (lower.contains("<embed") || lower.contains("<object"))
+        && !lower.contains("citation_title")
+        && !lower.contains("citation_doi")
+        && !lower.contains("application/ld+json")
+}
+
+/// Extract metadata directly from PDF bytes (identifiers in URL or PDF text + Crossref title
+/// lookup), falling back to a `document` item (never a bare `webpage`) when no match is found.
+fn extract_and_enrich_pdf_bytes(
+    http: &dyn HttpBackend,
+    bytes: &[u8],
+    pdf_url: &str,
+    mailto: Option<&str>,
+    opts: &NetOptions,
+    enrich: bool,
+) -> UrlMetadataResult {
+    let head = extract_pdf_text(bytes, None, None)
+        .map(|e| e.text.chars().take(HEAD_CHARS).collect::<String>())
+        .unwrap_or_default();
+    let guess = title_guess(&head);
+
+    let mut candidates: Vec<ParsedId> = parse_identifiers(pdf_url).ids;
+    for pid in extract_pdf_identifiers(&head) {
+        if !candidates.iter().any(|c| c.kind == pid.kind && c.id == pid.id) {
+            candidates.push(pid);
+        }
+    }
+
+    let mut enriched_item: Option<Map<String, Value>> = None;
+    let mut enriched_via: Option<IdKind> = None;
+
+    if enrich {
+        let enrich_opts = NetOptions {
+            retries: 0,
+            ..opts.clone()
+        };
+        for pid in &candidates {
+            if let Ok(Some(api_item)) = fetch_by_identifier(http, pid, mailto, &enrich_opts) {
+                enriched_item = Some(api_item);
+                enriched_via = Some(pid.kind);
+                break;
+            }
+        }
+        if enriched_item.is_none() && !guess.is_empty() {
+            if let Ok(Some(hit)) = crossref_query(http, &guess, mailto, &enrich_opts)
+                && let Some(doi) = hit.doi
+            {
+                let pid = ParsedId {
+                    kind: IdKind::Doi,
+                    id: doi.clone(),
+                    raw: doi,
+                };
+                if let Ok(Some(api_item)) = fetch_by_identifier(http, &pid, mailto, &enrich_opts) {
+                    enriched_item = Some(api_item);
+                    enriched_via = Some(IdKind::Doi);
+                }
+            }
+        }
+    }
+
+    let mut item = if let Some(mut api_item) = enriched_item {
+        let has_url = api_item
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_url {
+            api_item.insert("url".into(), Value::String(pdf_url.to_owned()));
+        }
+        api_item
+    } else {
+        let mut fallback = Map::new();
+        fallback.insert("itemType".into(), Value::String("document".into()));
+        let title = if !guess.is_empty() {
+            guess
+        } else {
+            clean_pdf_filename_title(pdf_url)
+        };
+        fallback.insert("title".into(), Value::String(title));
+        fallback.insert("url".into(), Value::String(pdf_url.to_owned()));
+        fallback
+    };
+    item.insert("pdf_url".into(), Value::String(pdf_url.to_owned()));
+
+    let mut ids = crate::additems::html_meta::ExtractedIdentifiers::default();
+    for pid in &candidates {
+        match pid.kind {
+            IdKind::Doi if ids.doi.is_none() => ids.doi = Some(pid.id.clone()),
+            IdKind::Pmid if ids.pmid.is_none() => ids.pmid = Some(pid.id.clone()),
+            IdKind::Pmcid if ids.pmcid.is_none() => ids.pmcid = Some(pid.id.clone()),
+            IdKind::Arxiv if ids.arxiv_id.is_none() => ids.arxiv_id = Some(pid.id.clone()),
+            IdKind::Isbn => {
+                if !ids.isbns.contains(&pid.id) {
+                    ids.isbns.push(pid.id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let extracted = ExtractedPageMetadata {
+        item: item.clone(),
+        identifiers: ids,
+        pdf_url: Some(pdf_url.to_owned()),
+        canonical_url: Some(pdf_url.to_owned()),
+        alternate_links: Vec::new(),
+        sources: vec!["pdf".to_owned()],
+    };
+
+    UrlMetadataResult {
+        item,
+        extracted,
+        enriched_via,
+    }
+}
+
 /// Fetch a web page over HTTP(S), extract its HTML metadata, and optionally enrich it
 /// via discovered scholarly identifiers.
 pub fn fetch_url_metadata(
@@ -1676,12 +1955,22 @@ pub fn fetch_url_metadata(
     let Some(bytes) = http_get_bytes(
         http,
         &normalized_url,
-        "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8",
+        "text/html, application/xhtml+xml, application/pdf, application/xml;q=0.9, */*;q=0.8",
         opts,
     )?
     else {
         return Err(CoreError::http(404, "page not found"));
     };
+    if looks_like_pdf_bytes(&bytes) {
+        return Ok(extract_and_enrich_pdf_bytes(
+            http,
+            &bytes,
+            &normalized_url,
+            mailto,
+            opts,
+            enrich,
+        ));
+    }
     let raw_html = String::from_utf8_lossy(&bytes);
     let html = raw_html.strip_prefix('\u{FEFF}').unwrap_or(&raw_html);
     extract_and_enrich_html(http, html, &normalized_url, mailto, opts, enrich)
@@ -1713,7 +2002,8 @@ pub fn add_by_url(
     assert_writable(db, lib)?;
 
     let enrich = req.enrich.unwrap_or(true);
-    let resolved = if let Some(h) = html {
+    let effective_html = html.filter(|h| !(url.is_some() && is_pdf_viewer_stub_html(h)));
+    let resolved = if let Some(h) = effective_html {
         let page_url = match url {
             Some(u) => validate_fetch_url(u)?,
             None => String::new(),
@@ -3447,5 +3737,63 @@ mod tests {
                 "{data:?}"
             );
         }
+    }
+
+    #[test]
+    fn fetch_url_metadata_treats_direct_pdf_bytes_as_document_never_webpage() {
+        struct StaticPdfHttp;
+        impl HttpBackend for StaticPdfHttp {
+            fn send(
+                &self,
+                req: zn_base::traits::HttpRequest,
+            ) -> CoreResult<zn_base::traits::HttpResponse> {
+                if req.url == "https://example.org/files/Clinical_Protocol_2026.pdf" {
+                    let mut headers = BTreeMap::new();
+                    headers.insert("content-type".to_owned(), "application/pdf".to_owned());
+                    return Ok(zn_base::traits::HttpResponse {
+                        status: 200,
+                        headers,
+                        body: b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF".to_vec(),
+                    });
+                }
+                Ok(zn_base::traits::HttpResponse {
+                    status: 404,
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                })
+            }
+        }
+        let http = StaticPdfHttp;
+        let res = fetch_url_metadata(
+            &http,
+            "https://example.org/files/Clinical_Protocol_2026.pdf",
+            None,
+            &NetOptions::default(),
+            false,
+        )
+        .expect("direct PDF fetch succeeds");
+        assert_eq!(
+            res.item.get("itemType").and_then(Value::as_str),
+            Some("document"),
+            "direct PDF must never be saved as a bare webpage"
+        );
+        assert_eq!(
+            res.item.get("title").and_then(Value::as_str),
+            Some("Clinical Protocol 2026")
+        );
+        assert_eq!(
+            res.extracted.pdf_url.as_deref(),
+            Some("https://example.org/files/Clinical_Protocol_2026.pdf")
+        );
+    }
+
+    #[test]
+    fn pdf_viewer_stub_html_is_distinguished_from_real_scholarly_pages() {
+        assert!(is_pdf_viewer_stub_html(
+            "<html><body><embed type=\"application/pdf\" src=\"about:blank\"></body></html>"
+        ));
+        assert!(!is_pdf_viewer_stub_html(
+            "<html><head><meta name=\"citation_title\" content=\"Real Paper\"></head><body><embed type=\"application/pdf\"></body></html>"
+        ));
     }
 }

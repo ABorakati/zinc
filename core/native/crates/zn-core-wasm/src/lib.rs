@@ -454,10 +454,17 @@ pub fn wasm_route_api(db_handle: u32, req_json: &str) -> Result<Option<String>, 
         serde_json::from_str(req_json).map_err(to_js_error)?;
     let db = JsSqlBackend::new(db_handle);
 
-    // Browser OPFS attachment upload (`POST /api/add/file`) and read (`GET /api/attachments/:key/file`)
-    // need `JsFsBackend`, which is only available in `zn-core-wasm`.
+    // Browser OPFS attachment upload (`POST /api/add/file`), PDF text/identifier inspection
+    // (`POST /api/add/inspect-pdf`), parent creation (`POST /api/add/create-parent`), and file
+    // read (`GET /api/attachments/:key/file`) need `JsFsBackend`, which is only in `zn-core-wasm`.
     let method = req.method.to_ascii_uppercase();
-    if method == "POST" && (req.path == "/api/add/file" || req.path == "/api/add/file/") {
+    let normalized_path = req.path.trim_end_matches('/');
+    if method == "POST"
+        && matches!(
+            normalized_path,
+            "/api/add/file" | "/api/add/inspect-pdf" | "/api/add/create-parent"
+        )
+    {
         let env = zn_core::additems::api::AddFileEnv {
             db_file: Some(browser_library::LIBRARY_PATH.to_owned()),
             own_storage_dir: Some(browser_library::STORAGE_ROOT.to_owned()),

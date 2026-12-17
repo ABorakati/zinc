@@ -7,6 +7,7 @@
 pub mod js_sql;
 
 use std::collections::HashMap;
+#[cfg(target_arch = "wasm32")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{App, AppContext as _, Bounds, Focusable, WindowBounds, WindowOptions, px, size};
@@ -16,7 +17,7 @@ use zn_ui_state::AppState;
 use zn_ui_theme::{ThemeMode, ZincAssets, bind_text_input_keys, register_bundled_fonts};
 
 /// Startup options parsed from the browser URL query string (`?theme=dark|light`, `?open=demo`,
-/// `?view=reading`, `?item=<key>`) or its fragment (`#item=<key>`).
+/// `?view=reading`, `?item=<key>`, `?attachment=<key>`) or its fragment (`#item=<key>&attachment=<key>`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LaunchQuery {
     pub theme_mode: Option<ThemeMode>,
@@ -24,6 +25,8 @@ pub struct LaunchQuery {
     pub reading_view: bool,
     /// Item to reveal and select at startup, in its original case (`ABCD2345`).
     pub item_key: Option<String>,
+    /// Optional attachment key to open in the Reader at startup (`EFGH6789`).
+    pub attachment_key: Option<String>,
 }
 
 /// Decode `%XX` escapes; any other byte is kept as it is.
@@ -79,6 +82,10 @@ pub fn parse_launch_query(search: &str) -> LaunchQuery {
             out.item_key = parse_item_key(raw_val);
             continue;
         }
+        if key == "attachment" || key == "openattachment" {
+            out.attachment_key = parse_item_key(raw_val);
+            continue;
+        }
         let val = raw_val.trim().to_ascii_lowercase();
         match key.as_str() {
             "theme" => match val.as_str() {
@@ -103,13 +110,15 @@ pub fn parse_launch_query(search: &str) -> LaunchQuery {
     out
 }
 
+#[cfg(target_arch = "wasm32")]
 static DB_RELOAD_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Bumped by [`zinc_reveal_item`]; the app's 250 ms poll reveals [`REVEAL_ITEM_KEY`] when it moves.
+/// Bumped by [`zinc_reveal_item`]; the app's 250 ms poll reveals [`REVEAL_ITEM_REQUEST`] when it moves.
 #[cfg(target_arch = "wasm32")]
 static REVEAL_ITEM_GENERATION: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_arch = "wasm32")]
-static REVEAL_ITEM_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static REVEAL_ITEM_REQUEST: std::sync::Mutex<Option<(String, Option<String>)>> =
+    std::sync::Mutex::new(None);
 
 /// Returns true when the page protocol indicates a browser extension origin
 /// (`chrome-extension:`, `moz-extension:`, `safari-web-extension:`).
@@ -140,26 +149,44 @@ pub fn zinc_notify_db_changed() {
     DB_RELOAD_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Reveal and select the item `key` in the library list (called by `bootstrap.js`, e.g. for
-/// "Open in Zinc" from the browser extension). A key the library has not loaded yet is kept
-/// and revealed after the next database reload.
+/// Register raw PDF bytes fetched from the extension bridge / Desktop HTTP under `path` so
+/// `zn-ui-reader` opens the real PDF in browser memory instead of falling back to the demo PDF.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn zinc_reveal_item(key: String) {
+pub fn zinc_register_memory_pdf(path: String, bytes: &[u8]) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || bytes.is_empty() {
+        return;
+    }
+    zn_ui_reader::register_memory_pdf(trimmed.to_owned(), bytes.to_vec());
+}
+
+/// Reveal and select the item `key` in the library list, optionally opening `attachment_key`
+/// in the Reader (called by `bootstrap.js`, e.g. for "Open in Web" from the browser extension).
+/// A key the library has not loaded yet is kept and revealed after the next database reload.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn zinc_reveal_item(key: String, attachment_key: Option<String>) {
     let Some(key) = parse_item_key(&key) else {
         return;
     };
-    *REVEAL_ITEM_KEY
+    let att = attachment_key.as_deref().and_then(parse_item_key);
+    *REVEAL_ITEM_REQUEST
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, att));
     REVEAL_ITEM_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Reveal `key` now, or keep it until the real library is loaded (`bootstrap.js` swaps in the
-/// Desktop / OPFS database after the app started, then calls `zinc_notify_db_changed`).
-fn reveal_or_queue(s: &mut AppState, key: String, cx: &mut gpui::Context<AppState>) {
-    if !s.reveal_item(&key, cx) {
-        s.queue_reveal_when_loaded(key, None);
+/// Reveal `key` now (optionally opening `attachment_key`), or keep it until the real library is
+/// loaded (`bootstrap.js` swaps in the Desktop / OPFS database, then calls `zinc_notify_db_changed`).
+fn reveal_or_queue(
+    s: &mut AppState,
+    key: String,
+    attachment_key: Option<String>,
+    cx: &mut gpui::Context<AppState>,
+) {
+    if !s.reveal_item_when_loaded(&key, attachment_key.clone(), cx) {
+        s.queue_reveal_when_loaded(key, attachment_key);
     }
 }
 
@@ -172,10 +199,16 @@ fn read_launch_query() -> LaunchQuery {
                 .search()
                 .map(|search| parse_launch_query(&search))
                 .unwrap_or_default();
-            if out.item_key.is_none()
+            if (out.item_key.is_none() || out.attachment_key.is_none())
                 && let Ok(hash) = location.hash()
             {
-                out.item_key = parse_launch_query(&hash).item_key;
+                let from_hash = parse_launch_query(&hash);
+                if out.item_key.is_none() {
+                    out.item_key = from_hash.item_key;
+                }
+                if out.attachment_key.is_none() {
+                    out.attachment_key = from_hash.attachment_key;
+                }
             }
             return out;
         }
@@ -307,12 +340,14 @@ pub fn run_zinc_web() {
                         let reveal_gen = REVEAL_ITEM_GENERATION.load(Ordering::SeqCst);
                         if reveal_gen != seen_reveal_gen {
                             seen_reveal_gen = reveal_gen;
-                            let key = REVEAL_ITEM_KEY
+                            let req = REVEAL_ITEM_REQUEST
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .take();
-                            if let Some(key) = key {
-                                let _ = state_poll.update(cx, |s, cx| reveal_or_queue(s, key, cx));
+                            if let Some((key, att)) = req {
+                                let _ = state_poll.update(cx, |s, cx| {
+                                    reveal_or_queue(s, key, att, cx)
+                                });
                             }
                         }
                     }
@@ -321,7 +356,15 @@ pub fn run_zinc_web() {
             }
 
             if let Some(key) = launch.item_key.clone() {
-                app_state.update(cx, |s, cx| reveal_or_queue(s, key, cx));
+                // In extension mode, `bootstrap.js` preloads the attachment's real PDF bytes
+                // right after `init()` and then calls `zinc_reveal_item(key, attachmentKey)`;
+                // reveal & select the item immediately on frame 1 so the list highlights it.
+                let open_att_now = if is_extension {
+                    None
+                } else {
+                    launch.attachment_key.clone()
+                };
+                app_state.update(cx, |s, cx| reveal_or_queue(s, key, open_att_now, cx));
             }
 
             let initial_theme = app_state.read(cx).build_theme_tokens();
@@ -479,6 +522,7 @@ mod tests {
                 open_demo: true,
                 reading_view: true,
                 item_key: None,
+                attachment_key: None,
             }
         );
         assert_eq!(
@@ -488,6 +532,7 @@ mod tests {
                 open_demo: true,
                 reading_view: false,
                 item_key: None,
+                attachment_key: None,
             }
         );
         assert_eq!(
@@ -497,6 +542,7 @@ mod tests {
                 open_demo: false,
                 reading_view: true,
                 item_key: None,
+                attachment_key: None,
             }
         );
         assert_eq!(
@@ -506,6 +552,7 @@ mod tests {
                 open_demo: false,
                 reading_view: false,
                 item_key: None,
+                attachment_key: None,
             }
         );
         assert_eq!(parse_launch_query(""), LaunchQuery::default());
@@ -513,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_launch_query_reads_item_keys_in_their_case() {
+    fn parse_launch_query_reads_item_and_attachment_keys_in_their_case() {
         let item = |q: &str| parse_launch_query(q).item_key;
         assert_eq!(item("?item=ABCD1234").as_deref(), Some("ABCD1234"));
         assert_eq!(
@@ -527,6 +574,14 @@ mod tests {
         assert_eq!(item("?item=%20"), None);
         assert_eq!(item("?item=../etc"), None);
         assert_eq!(item("?theme=dark"), None);
+
+        let parsed = parse_launch_query("?mode=browser&item=ITEM0001&attachment=ATT0009");
+        assert_eq!(parsed.item_key.as_deref(), Some("ITEM0001"));
+        assert_eq!(parsed.attachment_key.as_deref(), Some("ATT0009"));
+
+        let from_hash = parse_launch_query("#item=ITEM0002&openAttachment=ATT0010");
+        assert_eq!(from_hash.item_key.as_deref(), Some("ITEM0002"));
+        assert_eq!(from_hash.attachment_key.as_deref(), Some("ATT0010"));
     }
 
     #[test]
