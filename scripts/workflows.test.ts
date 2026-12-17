@@ -10,6 +10,7 @@ interface Step {
 	with?: Record<string, unknown>;
 	run?: string;
 	name?: string;
+	if?: string;
 }
 interface Job {
 	needs?: string | string[];
@@ -70,8 +71,13 @@ describe("workflows", () => {
 				for (const s of job.steps ?? []) {
 					expect(s.uses ?? "", `${f} ${id}`).not.toMatch(/^(actions\/checkout|oven-sh\/setup-bun|actions\/cache)@/);
 					// the step may gather the files first (gpui-rs.yml), but what it runs is `gh release upload`;
-					// the only other step allowed re-checks the release tag through `gh api` (it can move while packaging)
-					if (s.run && s.name === "Verify the release tag points to the workflow commit") {
+					// the only other steps allowed are pure-shell verification steps (re-checking the release tag
+					// via `gh api`, or verifying downloaded Velopack feed versions via `jq`) that run no repo code
+					if (
+						s.run &&
+						(s.name === "Verify the release tag points to the workflow commit" ||
+							s.name === "Verify packaged version matches release tag")
+					) {
 						expect(s.run, `${f} ${id}`).not.toMatch(/\.\/|\bbun\b|\bcargo\b|\bnpm\b|\bnode\b|\bpwsh\b|\bpython\b/);
 						continue;
 					}
@@ -87,8 +93,20 @@ describe("workflows", () => {
 			for (const [id, job] of Object.entries(wf.jobs)) {
 				if (!id.startsWith("release")) continue;
 				const downloads = (job.steps ?? []).filter((s) => s.uses?.startsWith("actions/download-artifact@"));
-				expect(downloads.length, `${f} ${id}`).toBe(1);
+				// normally 1 download step; gpui-rs.yml has 2 mutually exclusive steps (current run vs gate-verified promoted run)
+				expect(downloads.length === 1 || downloads.length === 2, `${f} ${id}: expected 1 or 2 download steps`).toBe(true);
 				const dl = downloads[0]!;
+				const dir = String(dl.with?.path);
+				if (downloads.length === 2) {
+					const [current, promoted] = downloads as [Step, Step];
+					expect(current.if, `${f} ${id}`).toBe("needs.gate.outputs.promote_run_id == ''");
+					expect(promoted.if, `${f} ${id}`).toBe("needs.gate.outputs.promote_run_id != ''");
+					expect(promoted.with?.["run-id"], `${f} ${id}`).toBe("${{ needs.gate.outputs.promote_run_id }}");
+					expect(String(promoted.with?.name ?? promoted.with?.pattern), `${f} ${id}`).toBe(
+						String(current.with?.name ?? current.with?.pattern),
+					);
+					expect(String(promoted.with?.path), `${f} ${id}`).toBe(dir);
+				}
 				// one artifact by name, or several by pattern (gpui-rs.yml: one per runner OS, merged)
 				const name = String(dl.with?.name ?? dl.with?.pattern);
 				const matches = (uploaded: unknown) => {
@@ -97,7 +115,6 @@ describe("workflows", () => {
 					const glob = new RegExp(`^${name.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
 					return glob.test(uploaded.replace(/\$\{\{\s*matrix\.os\s*\}\}/g, "windows-latest").replace(/\$\{\{[^}]*\}\}/g, "x"));
 				};
-				const dir = String(dl.with?.path);
 				// the job that uploads it is one of its needs (or behind one)
 				const reach = new Set<string>();
 				const walk = (j: string) => {
@@ -114,7 +131,7 @@ describe("workflows", () => {
 				const paths: string[] = [];
 				for (const s of job.steps ?? []) {
 					if (s.uses?.startsWith("actions/attest-build-provenance@")) paths.push(...String(s.with?.["subject-path"]).split("\n"));
-					if (s.run) paths.push(...(s.run.match(/\S+\*?\.\S+/g) ?? []).filter((w) => /\.(zip|xpi|AppImage|dmg|sha256|version)\b/.test(w)));
+					if (s.run) paths.push(...(s.run.match(/\S+\*?\.\S+/g) ?? []).filter((w) => /\.(zip|xpi|AppImage|dmg|sha256|version)["']?$/.test(w)));
 				}
 				expect(paths.length, `${f} ${id}`).toBeGreaterThan(0);
 				for (const p of paths.map((x) => x.replace(/^"|"$/g, "").trim()).filter(Boolean))
