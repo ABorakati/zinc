@@ -70,6 +70,7 @@ mod saved_search_full;
 mod scenarios;
 mod settings_persistence;
 mod shortcut_editing;
+mod stateful_ui_fuzz;
 mod style_preview;
 mod sync_account;
 mod table_columns;

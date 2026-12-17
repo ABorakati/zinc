@@ -72,13 +72,24 @@ jobs:
           set -o pipefail
           cargo test --manifest-path gpui-rs/Cargo.toml --target-dir gpui-rs/target -p zn-ui-tests --test fuzz_rust -- --nocapture 2>&1 | tee "$RUNNER_TEMP/fuzz-rust.log"
 
+      - name: Stateful GPUI UI fuzzer (with shrinking)
+        if: always()
+        env:
+          ZN_UI_FUZZ_RUNS: "60"
+          ZN_UI_FUZZ_STEPS: "40"
+          ZN_UI_FUZZ_SEED: ${{ inputs.seed || 'random' }}
+        run: |
+          set -o pipefail
+          cargo test --manifest-path gpui-rs/Cargo.toml --target-dir gpui-rs/target -p zn-ui-tests --test ui stateful_ui_fuzz:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/fuzz-ui.log"
+
       # Runs even when the fuzz step failed: the replay lines are the point.
       - name: Collect Rust failure seeds
         if: always()
         run: |
           mkdir -p fuzz-rust-out
           cp "$RUNNER_TEMP/fuzz-rust.log" fuzz-rust-out/fuzz-rust.log 2>/dev/null || true
-          { grep -E '^\[fuzz\] FAILED|^ *replay:' fuzz-rust-out/fuzz-rust.log || true; } > fuzz-rust-out/failure-seeds.txt
+          cp "$RUNNER_TEMP/fuzz-ui.log" fuzz-rust-out/fuzz-ui.log 2>/dev/null || true
+          { grep -E '^\[(fuzz|prop-ui)\] FAILED|^ *replay:|^ *shrunk:' fuzz-rust-out/fuzz-rust.log fuzz-rust-out/fuzz-ui.log 2>/dev/null || true; } > fuzz-rust-out/failure-seeds.txt
           echo "failure seed lines: $(wc -l < fuzz-rust-out/failure-seeds.txt)"
           cat fuzz-rust-out/failure-seeds.txt
 

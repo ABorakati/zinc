@@ -13,6 +13,8 @@
 //! `ZN_READ_STATE`, `ZN_CONFIG_DIR`, and `ZN_DATA_DIR` so tests NEVER touch `data/library.sqlite` or the user's real
 //! desktop config directory.
 
+pub mod prop_shrink;
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

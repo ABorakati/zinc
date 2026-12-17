@@ -407,7 +407,7 @@ impl ItemPaneView {
             Some(section) => section == ItemSection::Notes,
             None => !state.read(cx).detached_sections.contains(&ItemSection::Notes),
         };
-        if let Some(nk) = editing_note.filter(|_| shows_notes) {
+        if let Some(nk) = editing_note.filter(|_| shows_notes && !multi_select) {
             if self.open_note_key.as_deref() != Some(nk.as_str()) {
                 let dm = self.note_date_modified_for(&nk, cx);
                 let html = self.load_note_html_cached(&nk, &dm, cx);
