@@ -194,6 +194,7 @@ mod tests {
                 h: 0.02,
             }],
             snippet: snippet.into(),
+            snippet_match: 0..0,
         }
     }
 

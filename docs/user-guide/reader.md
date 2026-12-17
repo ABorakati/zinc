@@ -17,7 +17,7 @@ Click **Open PDF** on an item, or choose **Open** from its menu, to open the PDF
 | Page appearance | Tint the pages (see [Page appearance](#page-appearance)). |
 | View menu | Page layout, page commands and Print (see below). |
 | Print (`Ctrl+P`) | Print the document. |
-| **Find in document** | Search the text; use the arrows or `F3` and `Shift+F3` to step through matches, and the match list button to see them all. |
+| **Find in document** | Search the text of every page. The matches drop down under the search box, each shown in its sentence with the match in bold; click one to go there. Step through them with the arrows, `Enter` and `Shift+Enter`, `Up` and `Down`, or `F3` and `Shift+F3`; the list button folds the list away. Closing Find (`Esc` or ×) takes its highlights off the pages, and opening it again brings the last search back. On a narrow window the search box drops down from the Find button. |
 | Annotation tools | Highlight, underline, note, ink and eraser (see below). |
 | **Read aloud** (`Ctrl+Shift+Space`) | Listen to the document in PDF view or Reading view, with live sentence and word/line highlighting (see [Read Aloud](./read-aloud.md)). |
 | **Reading view** | Switch to the reflowed view (see below). |
@@ -31,6 +31,8 @@ Click **Open PDF** on an item, or choose **Open** from its menu, to open the PDF
 | `Up`, `Down` | Scroll a little. With horizontal scrolling, move to the next or previous page. |
 | `Left`, `Right` | Previous and next page (or pan sideways when the page is wider than the window). |
 | `Ctrl+F` | Focus the find box. |
+| `Up`, `Down` (in the find box) | Previous and next match. |
+| `Esc` (in the find box) | Close Find and take its highlights off the pages. |
 | `Ctrl+G`, `Ctrl+Shift+G` | Next and previous match. |
 | `F3`, `Shift+F3` | Next and previous match. |
 | `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | Zoom in, zoom out, fit width. |

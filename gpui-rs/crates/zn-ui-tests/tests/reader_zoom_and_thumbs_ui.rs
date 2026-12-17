@@ -1020,8 +1020,8 @@ fn reader_toolbar_responsive_overflow_avoids_overlap_across_widths(cx: &mut Test
         "1500px wide toolbar must not show secondary tray"
     );
     assert!(
-        r.cx.debug_bounds("reader-toolbar-find-strip").is_none(),
-        "Find strip must be absent when Find is closed"
+        r.cx.debug_bounds("reader-find-dropdown").is_none(),
+        "Find drop-down must be absent when Find is closed"
     );
     assert_primary_toolbar_no_overlap(&mut r, "1500px find=closed");
 
@@ -1033,8 +1033,8 @@ fn reader_toolbar_responsive_overflow_avoids_overlap_across_widths(cx: &mut Test
         "1500px with Find open should keep Find bar inline"
     );
     assert!(
-        r.cx.debug_bounds("reader-toolbar-find-strip").is_none(),
-        "1500px with Find open must not drop Find to second row"
+        r.cx.debug_bounds("reader-find-dropdown-field").is_none(),
+        "1500px with Find open must not drop the Find field down"
     );
     assert!(
         r.cx.debug_bounds("reader-narrow-tools-toggle").is_none(),
@@ -1042,13 +1042,13 @@ fn reader_toolbar_responsive_overflow_avoids_overlap_across_widths(cx: &mut Test
     );
     assert_primary_toolbar_no_overlap(&mut r, "1500px find=open");
 
-    // 2. Medium (1120px with Find open): Tier 2 drops Find into reader-toolbar-find-strip
+    // 2. Medium (1120px with Find open): Tier 2 drops the Find field down from its button
     //    so all tools remain on the primary row without collision.
     r.cx.simulate_resize(size(px(1120.0), px(800.0)));
     r.force_draw_frame();
     assert!(
-        r.cx.debug_bounds("reader-toolbar-find-strip").is_some(),
-        "1120px with Find open must drop Find into reader-toolbar-find-strip"
+        r.cx.debug_bounds("reader-find-dropdown-field").is_some(),
+        "1120px with Find open must drop the Find field down from its button"
     );
     assert!(
         r.cx.debug_bounds("reader-find-inline").is_none(),
@@ -1056,16 +1056,16 @@ fn reader_toolbar_responsive_overflow_avoids_overlap_across_widths(cx: &mut Test
     );
     assert!(
         r.cx.debug_bounds("reader-narrow-tools-toggle").is_none(),
-        "1120px with Find in strip should fit all tools in compact mode without overflow toggle"
+        "1120px with Find dropped down should fit all tools in compact mode without overflow toggle"
     );
     assert_primary_toolbar_no_overlap(&mut r, "1120px find=open");
 
-    // 3. Medium (960px with Find open): Tier 2 Find strip + Tier 3a overflow toggle.
+    // 3. Medium (960px with Find open): Tier 2 Find drop-down + Tier 3a overflow toggle.
     r.cx.simulate_resize(size(px(960.0), px(800.0)));
     r.force_draw_frame();
     assert!(
-        r.cx.debug_bounds("reader-toolbar-find-strip").is_some(),
-        "960px with Find open must render reader-toolbar-find-strip"
+        r.cx.debug_bounds("reader-find-dropdown-field").is_some(),
+        "960px with Find open must drop the Find field down"
     );
     assert!(
         r.cx.debug_bounds("reader-narrow-tools-toggle").is_some(),
@@ -1105,12 +1105,12 @@ fn reader_toolbar_responsive_overflow_avoids_overlap_across_widths(cx: &mut Test
         "clicking reader-narrow-tools-toggle a second time must close reader-toolbar-secondary"
     );
 
-    // 4. Narrow (600px with Find open): Find strip + overflow toggle housing secondary & annotation tools.
+    // 4. Narrow (600px with Find open): Find drop-down + overflow toggle housing secondary & annotation tools.
     r.cx.simulate_resize(size(px(600.0), px(800.0)));
     r.force_draw_frame();
     assert!(
-        r.cx.debug_bounds("reader-toolbar-find-strip").is_some(),
-        "600px with Find open must render reader-toolbar-find-strip"
+        r.cx.debug_bounds("reader-find-dropdown-field").is_some(),
+        "600px with Find open must drop the Find field down"
     );
     assert!(
         r.cx.debug_bounds("reader-narrow-tools-toggle").is_some(),
