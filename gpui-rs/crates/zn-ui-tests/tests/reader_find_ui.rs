@@ -7,7 +7,8 @@
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size,
+    AppContext as _, Entity, Modifiers, MouseButton, ScrollDelta, ScrollEvent, TestAppContext,
+    VisualTestContext, point, px, size,
 };
 use zn_gpui_app::ZincApp;
 use zn_ui_reader::{ReaderView, register_memory_pdf};
@@ -473,5 +474,96 @@ fn escape_closes_find_in_the_full_app(cx: &mut TestAppContext) {
     assert!(
         find_open(vcx),
         "the first Esc closes the open panel, not Find"
+    );
+}
+
+#[gpui::test]
+fn scrolling_over_find_dropdown_does_not_scroll_the_pdf_behind_it(cx: &mut TestAppContext) {
+    let mut rig = open_rig(cx, "scroll-trap", 6, 1500.0);
+    rig.reader.update(rig.cx, |v, cx| v.open_find_for_test(cx));
+    rig.type_query("water");
+    assert!(rig.shown("reader-find-dropdown"));
+    assert!(rig.shown("reader-find-results-status"));
+
+    let (_, y_before) = rig
+        .cx
+        .read(|cx| rig.reader.read(cx).canvas_scroll_offset_for_test());
+
+    // Scroll over the status header and past the bottom of the dropdown list.
+    for selector in ["reader-find-results-status", "reader-find-dropdown"] {
+        let pos = rig
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} should be drawn"))
+            .center();
+        for _ in 0..5 {
+            rig.cx.simulate_event(ScrollEvent {
+                position: pos,
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-180.0))),
+                ..Default::default()
+            });
+        }
+        rig.settle();
+    }
+
+    let (_, y_after) = rig
+        .cx
+        .read(|cx| rig.reader.read(cx).canvas_scroll_offset_for_test());
+    assert!(
+        (y_after - y_before).abs() < 1.0,
+        "scrolling over the Find dropdown must not scroll the PDF underneath ({y_before} -> {y_after})"
+    );
+}
+
+#[gpui::test]
+fn pending_reader_jump_with_query_opens_find_results_dropdown(cx: &mut TestAppContext) {
+    let path = "mem://reader-find-jump.pdf".to_owned();
+    register_memory_pdf(&path, text_pdf(4));
+    let fixture = TempLibraryFixture::empty("find-jump").expect("temp library fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    cx.executor().allow_parking();
+    let mut app_state = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open temp library");
+    app_state.pending_reader_jump = Some(("ATT_JUMP".to_owned(), 2, Some("water".to_owned())));
+    cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let (reader, vcx) = cx.add_window_view(move |_, cx| {
+        ReaderView::new(
+            "ATT_JUMP".to_owned(),
+            "Jump PDF".to_owned(),
+            Some(path),
+            state,
+            cx,
+        )
+    });
+    vcx.simulate_resize(size(px(1500.0), px(800.0)));
+    let mut rig = Rig {
+        cx: vcx,
+        reader,
+        _fixture: fixture,
+        _env,
+    };
+    for _ in 0..50 {
+        rig.cx.run_until_parked();
+        if rig.cx.read(|cx| rig.reader.read(cx).is_ready_for_test()) {
+            break;
+        }
+        rig.cx.executor().advance_clock(Duration::from_millis(100));
+    }
+    rig.settle();
+
+    let (open, query, active_idx) = rig
+        .cx
+        .read(|cx| rig.reader.read(cx).find_state_for_test(cx));
+    assert!(open, "jump with query should open Find");
+    assert_eq!(query, "water");
+    assert_eq!(
+        rig.matches()[active_idx].0,
+        2,
+        "active match should land on the jumped-to page"
+    );
+    assert!(
+        rig.shown("reader-find-results"),
+        "jump with query should also open the Find results dropdown"
     );
 }
