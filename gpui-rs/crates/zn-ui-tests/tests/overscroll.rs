@@ -384,3 +384,107 @@ fn browser_style_phaseless_inertia_and_slow_frames_still_spring_back_fast(
         "100 ms frames took {wall_ms} ms wall-clock to settle (> 500 ms)"
     );
 }
+
+fn phaseless_flick_coasts_and_cancels_on_click(cx: &mut TestAppContext, mode: ViewMode) {
+    let mut r = rig(cx, mode);
+    assert_eq!(r.fraction(), 0.0);
+
+    // Move away from the top edge, then perform a 6-frame phaseless downward flick (~1500 px/s).
+    for _ in 0..6 {
+        r.wheel(-24.0);
+        r.frame();
+    }
+    let at_lift = r.fraction();
+    assert!(at_lift > 0.0, "initial flick must scroll the list");
+
+    // Lift fingers: advance frames without sending more wheel events; list must coast smoothly.
+    let mut coasted_frames = 0usize;
+    let mut prev = at_lift;
+    for _ in 0..12 {
+        r.frame();
+        let cur = r.fraction();
+        if cur > prev + 1e-5 {
+            coasted_frames += 1;
+            prev = cur;
+        }
+    }
+    assert!(
+        coasted_frames >= 4,
+        "{mode:?}: expected list to coast after finger lift, got {coasted_frames} moving frames (at_lift={at_lift}, after={prev})"
+    );
+    assert!(
+        r.cx.read(|cx| r.view.read(cx).is_scroll_coasting()),
+        "{mode:?}: expected inertia to still be coasting"
+    );
+
+    // A click cancels coasting immediately.
+    r.cx.simulate_mouse_down(
+        point(px(400.), px(400.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    r.cx.simulate_mouse_up(
+        point(px(400.), px(400.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    r.redraw();
+    assert!(
+        !r.cx.read(|cx| r.view.read(cx).is_scroll_coasting()),
+        "{mode:?}: click must cancel coasting immediately"
+    );
+    let stopped_at = r.fraction();
+    for _ in 0..5 {
+        r.frame();
+    }
+    assert!(
+        (r.fraction() - stopped_at).abs() < 1e-5,
+        "{mode:?}: list kept moving after click cancel ({stopped_at} -> {})",
+        r.fraction()
+    );
+}
+
+#[gpui::test]
+fn card_list_phaseless_flick_coasts_and_cancels_on_click(cx: &mut TestAppContext) {
+    phaseless_flick_coasts_and_cancels_on_click(cx, ViewMode::Cards);
+}
+
+#[gpui::test]
+fn table_list_phaseless_flick_coasts_and_cancels_on_click(cx: &mut TestAppContext) {
+    phaseless_flick_coasts_and_cancels_on_click(cx, ViewMode::Table);
+}
+
+#[gpui::test]
+fn native_phased_scroll_never_triggers_synthetic_list_inertia(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    let send = |r: &mut Rig<'_>, dy: f32, phase: TouchPhase| {
+        r.cx.simulate_event(ScrollEvent {
+            position: point(px(400.), px(400.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            modifiers: Modifiers::default(),
+            touch_phase: phase,
+            ..Default::default()
+        });
+    };
+    send(&mut r, -24.0, TouchPhase::Started);
+    r.frame();
+    for _ in 0..5 {
+        send(&mut r, -24.0, TouchPhase::Moved);
+        r.frame();
+    }
+    send(&mut r, 0.0, TouchPhase::Ended);
+    r.redraw();
+    let at_end = r.fraction();
+    for _ in 0..10 {
+        r.frame();
+    }
+    assert!(
+        !r.cx.read(|cx| r.view.read(cx).is_scroll_coasting()),
+        "native phased gesture must never activate synthetic coasting"
+    );
+    assert!(
+        (r.fraction() - at_end).abs() < 1e-5,
+        "list moved after native TouchPhase::Ended without momentum events ({at_end} -> {})",
+        r.fraction()
+    );
+}

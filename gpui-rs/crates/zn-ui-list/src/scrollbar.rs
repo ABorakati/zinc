@@ -494,7 +494,7 @@ impl Default for ScrollbarState {
 }
 
 impl ScrollbarState {
-    fn dragging(&self) -> bool {
+    pub(crate) fn dragging(&self) -> bool {
         self.drag_grab.is_some()
     }
 }
@@ -598,6 +598,7 @@ impl ItemsPaneView {
     }
 
     fn on_scrollbar_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.inertia.cancel();
         let Some(m) = self.scroll_metrics() else { return };
         let Some(thumb) = self.current_thumb(&m) else { return };
         let y = f32::from(ev.position.y - m.viewport.origin.y);

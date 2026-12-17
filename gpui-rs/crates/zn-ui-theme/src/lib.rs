@@ -5,6 +5,7 @@ pub mod glass;
 pub mod overscroll;
 pub mod platform;
 pub mod primitives;
+pub mod scroll_inertia;
 pub mod skeleton;
 pub mod telemetry;
 pub mod text_input;
@@ -28,6 +29,11 @@ pub use gpui;
 pub use overscroll::{
     ElasticScroll, MAX_STRETCH, Overscroll, ScrollEdges, WheelRoute, elastic_listener,
     elastic_viewport, route_wheel, stretch_layer,
+};
+pub use scroll_inertia::{
+    ClampedScrollStep, InertiaStep, KINETIC_FRICTION, KINETIC_MAX_START_PX_S,
+    KINETIC_MIN_START_PX_S, KINETIC_STOP_PX_S, ScrollInertia, ScrollInertiaEngine,
+    clamp_scroll_step, elastic_viewport_with_inertia, inertia_listener,
 };
 pub use primitives::{
     ButtonVariant, CARD_BORDER_WIDTH, CARD_INNER_RADIUS, CARD_RADIUS, WhenExt, button, card_surface, count_badge, divider, format_number,

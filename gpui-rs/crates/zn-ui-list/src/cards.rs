@@ -13,9 +13,9 @@ use zn_ui_state::{
 };
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, safe_truncate_chars, Dir};
 use zn_ui_theme::{
-    elastic_listener, format_number, glow_layer_rounded, icon, item_type_icon, item_type_label,
-    list_checkbox, mix_hsla, parse_hex_color, pressable, stretch_layer, with_alpha, PRESS_OFFSET,
-    ScrollEdges, ThemeTokens, WhenExt,
+    elastic_listener, format_number, glow_layer_rounded, icon, inertia_listener, item_type_icon,
+    item_type_label, list_checkbox, mix_hsla, parse_hex_color, pressable, stretch_layer,
+    with_alpha, PRESS_OFFSET, ScrollEdges, ThemeTokens, WhenExt,
 };
 
 use crate::card_thumbs::{render_card_tile, resolve_card_tile, CardTile};
@@ -1651,6 +1651,7 @@ pub(crate) fn render_cards_view(
     }
 
     if show_loading_skeleton {
+        this.inertia.cancel();
         if this.card_list_count != 0 {
             this.card_list_state.reset(0);
             this.card_list_count = 0;
@@ -1670,6 +1671,7 @@ pub(crate) fn render_cards_view(
     let row_count = this.card_rows.len();
 
     if is_empty {
+        this.inertia.cancel();
         if this.card_list_count != 0 {
             this.card_list_state.reset(0);
             this.card_list_count = 0;
@@ -1784,6 +1786,10 @@ pub(crate) fn render_cards_view(
         did_reset = true;
     }
 
+    if did_reset {
+        this.inertia.cancel();
+    }
+
     if layout_changed {
         if !did_reset && !did_remeasure {
             this.card_list_state.remeasure();
@@ -1798,6 +1804,8 @@ pub(crate) fn render_cards_view(
 
     let list_state = this.card_list_state.clone();
     let edge_state = this.card_list_state.clone();
+    let inertia_edge_state = this.card_list_state.clone();
+    let inertia_wheel = inertia_listener(&this.inertia, move || card_list_edges(&inertia_edge_state));
     let wheel = elastic_listener(&this.elastic, move || card_list_edges(&edge_state));
     let entity = cx.entity().clone();
     let row_theme = std::rc::Rc::new(theme.clone());
@@ -1834,6 +1842,7 @@ pub(crate) fn render_cards_view(
                 entity_for_width.update(cx, |_, cx| cx.notify());
             }
         })
+        .child(inertia_wheel)
         .child(wheel)
         .child(stretch_layer(stretch, vlist))
         .children(scrollbar)

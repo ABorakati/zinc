@@ -27,7 +27,7 @@ const KINETIC_MAX_START_PX_S: f32 = 5500.0;
 pub(crate) const KINETIC_STOP_PX_S: f32 = 15.0;
 
 /// If fingers pause on the touchpad for longer than this before lifting, do not fling.
-const LIFT_PAUSE_CUTOFF_SECS: f32 = 0.065;
+const LIFT_PAUSE_CUTOFF_SECS: f32 = 0.080;
 
 /// Exponential moving average time constant (seconds) for gesture velocity smoothing.
 const VELOCITY_EMA_TAU_SECS: f32 = 0.035;
@@ -38,6 +38,9 @@ const SINGLE_SAMPLE_DT_SECS: f32 = 0.016;
 /// Kinetic timer cadence (~125 Hz for silky frame pacing on 60–144 Hz panels).
 pub(crate) const KINETIC_TICK_INTERVAL: Duration = Duration::from_millis(8);
 
+const AXIS_VERTICAL: u8 = 1 << 0;
+const AXIS_HORIZONTAL: u8 = 1 << 1;
+
 /// Tracks an active two-finger touchpad scroll gesture on Wayland.
 #[derive(Debug, Default)]
 pub(crate) struct TouchpadScrollTracker {
@@ -45,13 +48,52 @@ pub(crate) struct TouchpadScrollTracker {
     pub(crate) active: bool,
     /// Set when `wl_pointer::Event::AxisStop` arrives before the closing `Frame`.
     pub(crate) axis_stopped: bool,
+    /// Bitmask of axes (`AXIS_VERTICAL` / `AXIS_HORIZONTAL`) currently active in this gesture.
+    active_axes: u8,
+    /// Bitmask of axes that received `AxisStop` before the current `Frame`.
+    stopped_axes: u8,
     last_sample_time: Option<Instant>,
     last_delta: Point<f32>,
+    /// Sub-millisecond coalesced delta carried into the next velocity sample.
+    pending_delta: Point<f32>,
     sample_count: u32,
     velocity: Point<f32>,
 }
 
 impl TouchpadScrollTracker {
+    /// Record an `AxisStop` for one Wayland scroll axis before the closing `Frame`.
+    pub(crate) fn mark_axis_stopped(&mut self, vertical: bool) {
+        self.axis_stopped = true;
+        self.stopped_axes |= if vertical {
+            AXIS_VERTICAL
+        } else {
+            AXIS_HORIZONTAL
+        };
+    }
+
+    /// Update active axes for the current `Frame` and return `true` only when every active axis
+    /// has stopped (so a horizontal `AxisStop` mid-vertical swipe does not cut off the gesture).
+    pub(crate) fn finish_frame_axes(
+        &mut self,
+        continuous: Option<Point<Pixels>>,
+    ) -> bool {
+        if let Some(delta) = continuous {
+            if f32::from(delta.y).abs() > 0.0 {
+                self.active_axes |= AXIS_VERTICAL;
+            }
+            if f32::from(delta.x).abs() > 0.0 {
+                self.active_axes |= AXIS_HORIZONTAL;
+            }
+        }
+        let stopped_mask = std::mem::take(&mut self.stopped_axes);
+        let any_stopped = std::mem::take(&mut self.axis_stopped);
+        if !any_stopped {
+            return false;
+        }
+        self.active_axes &= !stopped_mask;
+        self.active_axes == 0
+    }
+
     /// Record a continuous touchpad pixel delta at `now` and update the smoothed velocity estimate.
     pub(crate) fn record_sample(&mut self, delta: Point<Pixels>, now: Instant) {
         let dx = f32::from(delta.x);
@@ -63,13 +105,16 @@ impl TouchpadScrollTracker {
         if let Some(prev_time) = self.last_sample_time {
             let dt = now.saturating_duration_since(prev_time).as_secs_f32();
             if dt >= 0.001 {
+                let eff_dx = self.pending_delta.x + dx;
+                let eff_dy = self.pending_delta.y + dy;
+                self.pending_delta = point(0.0, 0.0);
                 if dt > LIFT_PAUSE_CUTOFF_SECS {
                     // Fingers paused mid-gesture; restart velocity estimation cleanly.
                     self.velocity = point(0.0, 0.0);
                     self.sample_count = 1;
                 } else {
-                    let inst_vx = dx / dt;
-                    let inst_vy = dy / dt;
+                    let inst_vx = eff_dx / dt;
+                    let inst_vy = eff_dy / dt;
                     if self.sample_count <= 1 {
                         self.velocity = point(inst_vx, inst_vy);
                     } else {
@@ -80,15 +125,18 @@ impl TouchpadScrollTracker {
                     self.sample_count = self.sample_count.saturating_add(1);
                 }
                 self.last_sample_time = Some(now);
-                self.last_delta = point(dx, dy);
+                self.last_delta = point(eff_dx, eff_dy);
             } else {
                 // Sub-millisecond coalesced events: accumulate without dividing by ~0.
+                self.pending_delta.x += dx;
+                self.pending_delta.y += dy;
                 self.last_delta.x += dx;
                 self.last_delta.y += dy;
             }
         } else {
             self.last_sample_time = Some(now);
             self.last_delta = point(dx, dy);
+            self.pending_delta = point(0.0, 0.0);
             self.sample_count = 1;
             self.velocity = point(0.0, 0.0);
         }
@@ -104,7 +152,10 @@ impl TouchpadScrollTracker {
 
         self.active = false;
         self.axis_stopped = false;
+        self.active_axes = 0;
+        self.stopped_axes = 0;
         self.last_delta = point(0.0, 0.0);
+        self.pending_delta = point(0.0, 0.0);
         self.sample_count = 0;
         self.velocity = point(0.0, 0.0);
 
@@ -137,8 +188,11 @@ impl TouchpadScrollTracker {
     pub(crate) fn reset(&mut self) {
         self.active = false;
         self.axis_stopped = false;
+        self.active_axes = 0;
+        self.stopped_axes = 0;
         self.last_sample_time = None;
         self.last_delta = point(0.0, 0.0);
+        self.pending_delta = point(0.0, 0.0);
         self.sample_count = 0;
         self.velocity = point(0.0, 0.0);
     }
@@ -258,5 +312,21 @@ mod tests {
             "125Hz={dist_125hz}, 60Hz={dist_60hz}"
         );
         assert!(dist_125hz < -880.0 && dist_125hz > -925.0);
+    }
+
+    #[test]
+    fn horizontal_axis_stop_during_vertical_swipe_does_not_end_gesture() {
+        let mut tracker = TouchpadScrollTracker::default();
+        // Frame 1: diagonal start (both vertical & horizontal active).
+        assert!(!tracker.finish_frame_axes(Some(point(px(1.0), px(-12.0)))));
+        // Frame 2: horizontal axis stops while vertical continues moving.
+        tracker.mark_axis_stopped(false);
+        assert!(
+            !tracker.finish_frame_axes(Some(point(px(0.0), px(-14.0)))),
+            "horizontal AxisStop must not terminate active vertical scroll"
+        );
+        // Frame 3: vertical axis stops -> gesture ends cleanly.
+        tracker.mark_axis_stopped(true);
+        assert!(tracker.finish_frame_axes(None));
     }
 }

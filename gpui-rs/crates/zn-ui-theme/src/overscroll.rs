@@ -852,6 +852,15 @@ impl ElasticScroll {
         self.0.borrow().input.state().is_active()
     }
 
+    /// Trigger a one-shot edge bounce when synthesized kinetic scroll momentum hits a boundary.
+    pub fn bounce_from_momentum(&self, delta: f32, speed: f32) {
+        let mut shared = self.0.borrow_mut();
+        if !shared.enabled || delta == 0.0 || !delta.is_finite() || !speed.is_finite() {
+            return;
+        }
+        shared.input.state_mut().bounce(delta, speed);
+    }
+
     /// Call once per render of the owning view. Steps the animation by the time since the
     /// previous frame, asks GPUI for another frame while the stretch is moving (nothing runs
     /// when it is idle) and returns the stretch to draw. `enabled` is the "Elastic scrolling"

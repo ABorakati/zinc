@@ -2823,9 +2823,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     _ => unreachable!(),
                 }
             }
-            wl_pointer::Event::AxisStop { .. } => {
+            wl_pointer::Event::AxisStop {
+                axis: WEnum::Value(axis),
+                ..
+            } => {
+                let axis = if state.modifiers.shift {
+                    wl_pointer::Axis::HorizontalScroll
+                } else {
+                    axis
+                };
                 state.scroll_event_received = true;
-                state.finger_scroll.axis_stopped = true;
+                state
+                    .finger_scroll
+                    .mark_axis_stopped(axis == wl_pointer::Axis::VerticalScroll);
             }
             wl_pointer::Event::AxisDiscrete {
                 axis: WEnum::Value(axis),
@@ -2888,7 +2898,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     let axis_source = state.axis_source.take();
                     let continuous = state.continuous_scroll_delta.take();
                     let discrete = state.discrete_scroll_delta.take();
-                    let stopped = std::mem::take(&mut state.finger_scroll.axis_stopped);
+                    let stopped = state.finger_scroll.finish_frame_axes(continuous);
 
                     // 1. Discrete mouse wheel ticks (`AxisValue120` / `AxisDiscrete`).
                     if let Some(discrete) = discrete {

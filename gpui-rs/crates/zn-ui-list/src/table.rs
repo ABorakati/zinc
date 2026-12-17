@@ -18,8 +18,8 @@ use zn_ui_state::{
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
     PRESS_OFFSET, ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener,
-    format_number, glow_layer_rounded, icon, item_type_icon, item_type_label, list_checkbox,
-    mix_hsla, parse_hex_color, stretch_layer, with_alpha,
+    format_number, glow_layer_rounded, icon, inertia_listener, item_type_icon, item_type_label,
+    list_checkbox, mix_hsla, parse_hex_color, stretch_layer, with_alpha,
 };
 
 use crate::ItemsPaneView;
@@ -912,6 +912,7 @@ impl ItemsPaneView {
     }
 
     fn on_table_hscroll_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.inertia.cancel();
         let Some(m) = self.table_hscroll_metrics() else {
             return;
         };
@@ -1327,6 +1328,7 @@ pub(crate) fn render_table_view(
     let row_count = this.table_rows.len();
 
     let body = if is_empty {
+        this.inertia.cancel();
         this.table_hscroll.drag_grab = None;
         div()
             .flex()
@@ -1383,6 +1385,14 @@ pub(crate) fn render_table_view(
         let hscrollbar = render_table_hscrollbar(this, theme, cx);
         // Scrolling past the first or last row stretches the rows a little (see `overscroll`).
         let edge_handle = scroll_handle.clone();
+        let inertia_edge_handle = scroll_handle.clone();
+        let inertia_wheel = inertia_listener(&this.inertia, move || {
+            let handle = inertia_edge_handle.0.borrow();
+            ScrollEdges::from_offset(
+                f32::from(handle.base_handle.offset().y),
+                f32::from(handle.base_handle.max_offset().y),
+            )
+        });
         let wheel = elastic_listener(&this.elastic, move || {
             let handle = edge_handle.0.borrow();
             ScrollEdges::from_offset(
@@ -1399,6 +1409,7 @@ pub(crate) fn render_table_view(
             .min_h_0()
             .w_full()
             .overflow_hidden()
+            .child(inertia_wheel)
             .child(wheel)
             .child(stretch_layer(stretch, list))
             .children(scrollbar)

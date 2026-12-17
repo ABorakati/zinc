@@ -28,7 +28,10 @@ use zn_ui_state::{
     CitationCopy, GroupBy, LibraryView, MenuAction, QuickSearchMode, SortLevel, TableColumnAction,
     ToastKind, ViewMode,
 };
-use zn_ui_theme::{ElasticScroll, TextInputEvent, ThemeTokens, ZnTextInput, glass_panel, hot_call};
+use zn_ui_theme::{
+    ElasticScroll, ScrollInertia, TextInputEvent, ThemeTokens, ZnTextInput, clamp_scroll_step,
+    glass_panel, hot_call,
+};
 
 use crate::cards::{CardListRow, render_cards_view};
 
@@ -394,6 +397,10 @@ pub struct ItemsPaneView {
     last_table_scroll_offset: Option<Point<Pixels>>,
     /// Rubber-band stretch when the list is scrolled past its first or last row.
     pub(crate) elastic: ElasticScroll,
+    /// Synthesized kinetic scroll inertia for phaseless pointer wheel streams (e.g. browser WASM).
+    pub(crate) inertia: ScrollInertia,
+    /// Last view mode that ran inertia, so switching between Cards/Table cancels active coasting.
+    last_inertia_view_mode: Option<ViewMode>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -559,6 +566,8 @@ impl ItemsPaneView {
             card_scroll_dir: 0,
             last_table_scroll_offset: None,
             elastic: ElasticScroll::new(),
+            inertia: ScrollInertia::new(),
+            last_inertia_view_mode: None,
             _subscriptions: vec![sub_input, sub_state],
         }
     }
@@ -659,6 +668,61 @@ impl ItemsPaneView {
     /// moves the rows down, negative up; zero at rest). Tests use it to see the elastic effect.
     pub fn overscroll_stretch(&self) -> f32 {
         self.elastic.stretch()
+    }
+
+    /// Whether synthesized kinetic scroll inertia is currently coasting the list.
+    pub fn is_scroll_coasting(&self) -> bool {
+        self.inertia.is_coasting()
+    }
+
+    fn apply_scroll_inertia(
+        &mut self,
+        in_fulltext: bool,
+        view_mode: ViewMode,
+        elastic_on: bool,
+        window: &Window,
+        cx: &App,
+    ) {
+        if in_fulltext
+            || self.scrollbar.dragging()
+            || self
+                .last_inertia_view_mode
+                .is_some_and(|prev| prev != view_mode)
+        {
+            self.inertia.cancel();
+            self.last_inertia_view_mode = if in_fulltext { None } else { Some(view_mode) };
+            return;
+        }
+        self.last_inertia_view_mode = Some(view_mode);
+
+        match view_mode {
+            ViewMode::Cards => {
+                let Some(step) = self.inertia.frame(window, cx) else {
+                    return;
+                };
+                let cur_y = f32::from(self.card_list_state.scroll_px_offset_for_scrollbar().y);
+                let max_y = f32::from(self.card_list_state.max_offset_for_scrollbar().y);
+                let clamped = clamp_scroll_step(cur_y, max_y, step.dy);
+                if clamped.applied_dy.abs() > 0.01 {
+                    self.card_list_state
+                        .set_offset_from_scrollbar(gpui::point(px(0.), px(clamped.next_y)));
+                    zn_ui_theme::notify_scroll_activity();
+                }
+                let hit_end = clamped.hit_boundary
+                    || (step.dy < 0.0 && self.card_list_state.is_scrolled_to_end() == Some(true));
+                if hit_end {
+                    self.inertia.cancel();
+                    if elastic_on && !cx.reduce_motion() && step.velocity.abs() > 200.0 {
+                        self.elastic.bounce_from_momentum(step.dy, step.velocity);
+                    }
+                }
+            }
+            ViewMode::Table => {
+                let base_handle = self.table_scroll_handle.0.borrow().base_handle.clone();
+                self.inertia
+                    .frame_handle(&base_handle, Some((&self.elastic, elastic_on)), window, cx);
+            }
+        }
     }
 
     /// Does the quick search box have the keyboard? (Tests use it to see that Ctrl+F worked.)
@@ -1077,6 +1141,7 @@ impl ItemsPaneView {
     }
 
     fn scroll_to_item(&self, item_idx: usize, strategy: ScrollStrategy, mode: ViewMode) {
+        self.inertia.cancel();
         match mode {
             ViewMode::Cards => {
                 if let Some(row_idx) = self
@@ -1123,6 +1188,7 @@ impl ItemsPaneView {
         self.state.update(cx, |st, _| {
             st.take_pending_scroll_to_item();
         });
+        self.inertia.cancel();
         if !in_fulltext {
             match view_mode {
                 ViewMode::Cards => {
@@ -1214,6 +1280,11 @@ impl ItemsPaneView {
             )
         };
 
+        let elastic_on = !in_fulltext && self.state.read(cx).elastic_scrolling;
+        // Advance synthesized kinetic scroll inertia before scroll-activity detection and elastic
+        // overscroll so coasting frames gate thumbnail uploads and hand off boundary hits cleanly.
+        self.apply_scroll_inertia(in_fulltext, view_mode, elastic_on, window, cx);
+
         // Detect scroll offset changes before promoting uploads or rendering cards so active
         // scroll frames stay free of UI-side GPU upload bursts.
         self.detect_scroll_activity(in_fulltext, view_mode, cur_rows_key, cx);
@@ -1241,7 +1312,6 @@ impl ItemsPaneView {
             render_duplicates_banner(&self.state, &theme, cx)
         };
 
-        let elastic_on = !in_fulltext && self.state.read(cx).elastic_scrolling;
         let stretch = self.elastic.frame(elastic_on, window, cx);
 
         let body = if in_fulltext {
@@ -1396,4 +1466,210 @@ fn visible_item_indices(st: &AppState) -> Vec<usize> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod inertia_tests {
+    use gpui::{ScrollSource, TouchPhase};
+    use zn_ui_theme::{ScrollEdges, ScrollInertiaEngine, clamp_scroll_step};
+
+    /// Simulates a virtualised list (`offset_y` in `[-max_y, 0.0]`) driven by `ScrollInertiaEngine`.
+    struct VirtualListSim {
+        offset_y: f32,
+        max_y: f32,
+        engine: ScrollInertiaEngine,
+    }
+
+    impl VirtualListSim {
+        fn new(offset_y: f32, max_y: f32) -> Self {
+            Self {
+                offset_y,
+                max_y,
+                engine: ScrollInertiaEngine::new(),
+            }
+        }
+
+        fn edges(&self) -> ScrollEdges {
+            ScrollEdges::from_offset(self.offset_y, self.max_y)
+        }
+
+        fn wheel(&mut self, dy: f32, phase: TouchPhase, source: ScrollSource, now: f32) {
+            self.engine.on_capture_wheel(phase, source);
+            let edges = self.edges();
+            if !((dy > 0.0 && edges.top) || (dy < 0.0 && edges.bottom)) {
+                let clamped = clamp_scroll_step(self.offset_y, self.max_y, dy);
+                self.offset_y = clamped.next_y;
+            }
+            self.engine
+                .record_wheel(dy, 0.0, phase, source, now, edges);
+        }
+
+        fn frame(&mut self, now: f32) -> f32 {
+            let Some(step) = self.engine.advance(now) else {
+                return 0.0;
+            };
+            let clamped = clamp_scroll_step(self.offset_y, self.max_y, step.dy);
+            self.offset_y = clamped.next_y;
+            if clamped.hit_boundary {
+                self.engine.cancel();
+            }
+            clamped.applied_dy
+        }
+    }
+
+    #[test]
+    fn list_velocity_tracking_and_coasting_continues_after_finger_lift() {
+        let mut sim = VirtualListSim::new(-500.0, 5000.0);
+        let mut t = 0.0_f32;
+        for _ in 0..8 {
+            sim.wheel(-20.0, TouchPhase::Moved, ScrollSource::Pointer, t);
+            t += 0.016;
+        }
+        let offset_at_lift = sim.offset_y;
+        assert!(sim.engine.is_armed());
+        assert!((sim.engine.velocity() + 1250.0).abs() < 60.0);
+
+        let mut coast_frames = 0usize;
+        for _ in 0..300 {
+            t += 0.016;
+            let dy = sim.frame(t);
+            if dy.abs() > 0.01 {
+                assert!(dy < 0.0, "downward flick must coast downward");
+                coast_frames += 1;
+            }
+            if !sim.engine.needs_animation_frame() {
+                break;
+            }
+        }
+        assert!(coast_frames >= 30, "expected smooth coast, got {coast_frames} frames");
+        let coasted = offset_at_lift - sim.offset_y;
+        assert!(
+            coasted > 450.0 && coasted < 650.0,
+            "expected ~560 px coast at 1250 px/s, got {coasted}"
+        );
+    }
+
+    #[test]
+    fn list_coasting_cancels_immediately_on_click_touch_and_reverse() {
+        let mut sim = VirtualListSim::new(-1000.0, 5000.0);
+        let mut t = 0.0_f32;
+        for _ in 0..6 {
+            sim.wheel(-24.0, TouchPhase::Moved, ScrollSource::Pointer, t);
+            t += 0.016;
+        }
+        t += 0.064;
+        assert!(sim.frame(t) < 0.0);
+        assert!(sim.engine.is_coasting());
+
+        // Click / scrollbar drag cancels immediately.
+        assert!(sim.engine.cancel());
+        let stopped_at = sim.offset_y;
+        assert_eq!(sim.frame(t + 0.016), 0.0);
+        assert_eq!(sim.offset_y, stopped_at);
+
+        // Restart downward coast, then reverse upward.
+        t += 0.2;
+        for _ in 0..6 {
+            sim.wheel(-24.0, TouchPhase::Moved, ScrollSource::Pointer, t);
+            t += 0.016;
+        }
+        t += 0.064;
+        assert!(sim.frame(t) < 0.0);
+        assert!(sim.engine.is_coasting());
+
+        // Reverse wheel cancels downward coast and coasts upward instead.
+        for _ in 0..6 {
+            t += 0.016;
+            sim.wheel(20.0, TouchPhase::Moved, ScrollSource::Pointer, t);
+        }
+        t += 0.064;
+        let up_dy = sim.frame(t);
+        assert!(up_dy > 0.0, "expected upward coast after reversal, got {up_dy}");
+
+        // Touch contact cancels active coast immediately.
+        sim.wheel(0.0, TouchPhase::Started, ScrollSource::Touch, t + 0.016);
+        assert!(!sim.engine.is_coasting());
+        assert_eq!(sim.frame(t + 0.032), 0.0);
+    }
+
+    #[test]
+    fn list_coasting_clamps_cleanly_at_top_and_bottom_bounds() {
+        // Near bottom: 60 px remaining, fast downward flick must clamp at -max_y and stop.
+        let mut bottom = VirtualListSim::new(-940.0, 1000.0);
+        let mut t = 0.0_f32;
+        for _ in 0..4 {
+            bottom.wheel(-10.0, TouchPhase::Moved, ScrollSource::Pointer, t);
+            t += 0.016;
+        }
+        assert!(bottom.offset_y > -1000.0);
+        for _ in 0..60 {
+            t += 0.016;
+            bottom.frame(t);
+            assert!(
+                bottom.offset_y >= -1000.0 && bottom.offset_y <= 0.0,
+                "offset escaped bounds: {}",
+                bottom.offset_y
+            );
+            if !bottom.engine.needs_animation_frame() {
+                break;
+            }
+        }
+        assert!((bottom.offset_y + 1000.0).abs() < 0.01);
+        assert!(!bottom.engine.is_coasting());
+
+        // Near top: 60 px remaining, fast upward flick must clamp at 0.0 and stop.
+        let mut top = VirtualListSim::new(-60.0, 1000.0);
+        let mut t = 0.0_f32;
+        for _ in 0..4 {
+            top.wheel(10.0, TouchPhase::Moved, ScrollSource::Pointer, t);
+            t += 0.016;
+        }
+        assert!(top.offset_y < 0.0);
+        for _ in 0..60 {
+            t += 0.016;
+            top.frame(t);
+            assert!(
+                top.offset_y >= -1000.0 && top.offset_y <= 0.0,
+                "offset escaped bounds: {}",
+                top.offset_y
+            );
+            if !top.engine.needs_animation_frame() {
+                break;
+            }
+        }
+        assert!(top.offset_y.abs() < 0.01);
+        assert!(!top.engine.is_coasting());
+    }
+
+    #[test]
+    fn list_inertia_does_not_interfere_with_native_phased_or_browser_momentum() {
+        // Desktop Wayland / macOS / Windows native phased stream.
+        let mut desktop = VirtualListSim::new(-500.0, 5000.0);
+        desktop.wheel(-20.0, TouchPhase::Started, ScrollSource::Pointer, 0.0);
+        for i in 1..=6 {
+            desktop.wheel(-24.0, TouchPhase::Moved, ScrollSource::Pointer, i as f32 * 0.016);
+        }
+        desktop.wheel(0.0, TouchPhase::Ended, ScrollSource::Pointer, 0.112);
+        let after_lift = desktop.offset_y;
+        assert_eq!(desktop.frame(0.2), 0.0);
+        assert_eq!(desktop.offset_y, after_lift);
+
+        // macOS/Windows browser native decelerating wheel tail.
+        let mut mac_browser = VirtualListSim::new(-500.0, 5000.0);
+        let mut t = 0.0_f32;
+        for dy in [-18.0, -30.0, -34.0, -32.0] {
+            mac_browser.wheel(dy, TouchPhase::Moved, ScrollSource::Pointer, t);
+            t += 0.016;
+        }
+        let mut dy = -27.0_f32;
+        for _ in 0..16 {
+            mac_browser.wheel(dy, TouchPhase::Moved, ScrollSource::Pointer, t);
+            assert_eq!(mac_browser.frame(t), 0.0);
+            t += 0.016;
+            dy *= 0.85;
+        }
+        let after_tail = mac_browser.offset_y;
+        assert_eq!(mac_browser.frame(t + 0.1), 0.0);
+        assert_eq!(mac_browser.offset_y, after_tail);
+    }
 }

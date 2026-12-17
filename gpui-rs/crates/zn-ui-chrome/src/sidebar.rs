@@ -15,10 +15,10 @@ use zn_ui_state::{
     LibraryView, MenuAction, PopupMenuItem, SavedSearchInfo, TagColor, TagCount,
 };
 use zn_ui_theme::{
-    ElasticScroll, ScrollEdges, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
+    ElasticScroll, ScrollEdges, ScrollInertia, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
     bidi::{auto_bidi, is_rtl},
-    PRESS_OFFSET, collection_folder_color, count_badge, elastic_viewport, hot_call, icon,
-    parse_hex_color, sidebar_glow_layer, with_alpha,
+    PRESS_OFFSET, collection_folder_color, count_badge, elastic_viewport_with_inertia, hot_call,
+    icon, parse_hex_color, sidebar_glow_layer, with_alpha,
 };
 
 const TAG_LIMIT: usize = 500;
@@ -38,12 +38,14 @@ pub struct SidebarView {
     searches_section_open: bool,
     groups_section_open: bool,
     split_drag: Option<(f32, f32)>,
-    /// Scroll position and rubber-band stretch of the top pane (Library, Collections, ...).
+    /// Scroll position, kinetic inertia, and rubber-band stretch of the top pane (Library, Collections, ...).
     scroll: ScrollHandle,
     elastic: ElasticScroll,
+    inertia: ScrollInertia,
     /// The same for the Tags pane.
     tags_scroll: ScrollHandle,
     tags_elastic: ElasticScroll,
+    tags_inertia: ScrollInertia,
 }
 
 impl Focusable for SidebarView {
@@ -128,8 +130,10 @@ impl SidebarView {
             split_drag: None,
             scroll: ScrollHandle::new(),
             elastic: ElasticScroll::new(),
+            inertia: ScrollInertia::new(),
             tags_scroll: ScrollHandle::new(),
             tags_elastic: ElasticScroll::new(),
+            tags_inertia: ScrollInertia::new(),
         }
     }
 
@@ -286,6 +290,14 @@ impl SidebarView {
     ) -> impl IntoElement + use<> {
         let theme = cx.global::<ThemeTokens>().clone();
         let elastic_on = self.state.read(cx).elastic_scrolling;
+        self.inertia
+            .frame_handle(&self.scroll, Some((&self.elastic, elastic_on)), window, cx);
+        self.tags_inertia.frame_handle(
+            &self.tags_scroll,
+            Some((&self.tags_elastic, elastic_on)),
+            window,
+            cx,
+        );
         let stretch = self.elastic.frame(elastic_on, window, cx);
         let tags_stretch = self.tags_elastic.frame(elastic_on, window, cx);
 
@@ -396,10 +408,16 @@ impl SidebarView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_end))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_split_end))
             // Top scrollable pane (Library + Saved Searches + Collections + Groups)
-            .child(elastic_viewport(&self.elastic, stretch, {
-                let scroll = self.scroll.clone();
-                move || ScrollEdges::of_handle(&scroll)
-            }, scroll_content))
+            .child(elastic_viewport_with_inertia(
+                &self.elastic,
+                &self.inertia,
+                stretch,
+                {
+                    let scroll = self.scroll.clone();
+                    move || ScrollEdges::of_handle(&scroll)
+                },
+                scroll_content,
+            ))
             // Draggable 12px split handle between Collections and Tags
             .child(
                 div()
@@ -1977,8 +1995,9 @@ impl SidebarView {
             }
         }
 
-        pane.child(elastic_viewport(
+        pane.child(elastic_viewport_with_inertia(
             &self.tags_elastic,
+            &self.tags_inertia,
             tags_stretch,
             {
                 let scroll = self.tags_scroll.clone();
