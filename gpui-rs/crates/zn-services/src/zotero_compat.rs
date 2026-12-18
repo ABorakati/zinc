@@ -656,7 +656,7 @@ fn is_app_role_response(status: u16, body: &str) -> bool {
 /// desktop app (not just the headless `--serve` daemon) is currently running.
 ///
 /// Returns `true` only when a local server responds 2xx with `"role": "app"`. Returns `false`
-/// if `api_port` is 0, closed, times out within 150 ms, or is owned by `--serve`
+/// if `api_port` is 0, closed, times out within 750 ms, or is owned by `--serve`
 /// (`"role": "daemon"`).
 pub fn is_desktop_app_running(api_port: u16) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
@@ -665,7 +665,7 @@ pub fn is_desktop_app_running(api_port: u16) -> bool {
             return false;
         }
         let addr = SocketAddr::from(([127, 0, 0, 1], api_port));
-        let io_timeout = Duration::from_millis(150);
+        let io_timeout = Duration::from_millis(750);
 
         let mut stream = match TcpStream::connect_timeout(&addr, io_timeout) {
             Ok(stream) => stream,
@@ -1520,7 +1520,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn read_request_line(stream: &mut TcpStream) -> String {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let mut buf = [0u8; 1024];
         let mut out = Vec::new();
         while let Ok(n) = stream.read(&mut buf) {

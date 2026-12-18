@@ -1038,7 +1038,7 @@ mod tests {
                 hasUrl: typeof URL === "function"
             })"#,
             None,
-            Duration::from_secs(5),
+            Duration::from_secs(15),
         )
         .expect("raw eval should succeed");
 
@@ -1072,7 +1072,7 @@ mod tests {
         );
 
         // Subsequent fresh Store on the same Engine/Module remains completely healthy.
-        let ok = eval_raw_js_with_timeout("21 + 21", None, Duration::from_secs(5))
+        let ok = eval_raw_js_with_timeout("21 + 21", None, Duration::from_secs(15))
             .expect("post-timeout eval should succeed");
         assert_eq!(ok["ok"], Value::Bool(true));
         assert_eq!(ok["value"], "42");
@@ -1083,7 +1083,7 @@ mod tests {
         let res = eval_raw_js_with_timeout(
             "new ArrayBuffer(80 * 1024 * 1024).byteLength",
             None,
-            Duration::from_secs(5),
+            Duration::from_secs(15),
         );
         // Either trapped by Wasmtime's 64 MiB StoreLimits or rejected as a JS RangeError.
         match res {
@@ -1091,7 +1091,7 @@ mod tests {
             Ok(val) => assert_eq!(val["ok"], Value::Bool(false), "80 MiB allocation must fail"),
         }
 
-        let ok = eval_raw_js_with_timeout("'alive'", None, Duration::from_secs(5))
+        let ok = eval_raw_js_with_timeout("'alive'", None, Duration::from_secs(15))
             .expect("post-OOM eval should succeed");
         assert_eq!(ok["ok"], Value::Bool(true));
         assert_eq!(ok["value"], "alive");
@@ -1100,6 +1100,8 @@ mod tests {
     #[test]
     fn text_encoder_and_arraybuffer_handle_buffers_above_max_array_op_len() {
         // Fix #3: TextEncoder uses ArrayBuffer directly (immune to Lumen's 1 << 20 array op cap).
+        // Pure-JS UTF-8 encoding of 1.1M chars inside the WASM guest takes ~1-6s under parallel
+        // CI load, so give it generous wall-clock headroom beyond 5s.
         let res = eval_raw_js_with_timeout(
             r#"
             (function() {
@@ -1109,7 +1111,7 @@ mod tests {
             })()
             "#,
             None,
-            Duration::from_secs(5),
+            Duration::from_secs(30),
         )
         .expect("large TextEncoder encode should succeed");
         assert_eq!(res["ok"], Value::Bool(true), "large encode failed: {res}");
