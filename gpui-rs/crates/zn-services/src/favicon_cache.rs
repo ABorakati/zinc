@@ -42,14 +42,175 @@ pub fn prewarm_favicon_for_url(
     }
 }
 
+/// Resolve the website hostname for an item's URL or DOI (matching `zn-ui-list::card_thumbs`
+/// and the disk cache key). Works identically on native and `wasm32`.
+pub fn resolve_favicon_host(page_url: Option<&str>, doi: Option<&str>) -> Option<String> {
+    resolve_host(page_url, doi)
+}
+
+/// Return the cached favicon PNG path on disk for `(page_url, doi)` if already downloaded.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn cached_favicon_path(
+    page_url: Option<&str>,
+    doi: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let host = resolve_host(page_url, doi)?;
+    let path = native::favicon_cache_path(&host);
+    path.is_file().then_some(path)
+}
+
 /// The disk cache file `card_thumbs` reads for `host`: `{cache}/site-favicons-v1/{safe_host}.png`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn cache_path_for_host(host: &str) -> std::path::PathBuf {
     native::favicon_cache_path(host)
 }
 
+/// The host `card_thumbs` shows for an item: the page URL's host, or the publisher of its DOI
+/// when the URL is missing or a DOI resolver.
+fn resolve_host(page_url: Option<&str>, doi: Option<&str>) -> Option<String> {
+    let doi = doi.and_then(clean_doi_str);
+    if let Some(raw) = page_url.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(host) = extract_host(raw)
+    {
+        if !is_doi_resolver_host(&host) {
+            return Some(host);
+        }
+        return Some(
+            extract_doi_from_url(raw)
+                .or(doi)
+                .as_deref()
+                .and_then(infer_publisher_host_from_doi)
+                .map_or(host, str::to_owned),
+        );
+    }
+    let doi = doi?;
+    Some(
+        infer_publisher_host_from_doi(&doi)
+            .unwrap_or("doi.org")
+            .to_owned(),
+    )
+}
+
+fn is_doi_resolver_host(host: &str) -> bool {
+    matches!(host, "doi.org" | "dx.doi.org" | "www.doi.org")
+}
+
+/// Extract a lowercase ASCII hostname without scheme, userinfo, port, path, or trailing dot.
+fn extract_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let after_scheme = if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        &trimmed[idx + 3..]
+    } else if let Some(rest) = trimmed.strip_prefix("//") {
+        rest
+    } else if let Some((before_colon, _)) = trimmed.split_once(':')
+        && !before_colon.is_empty()
+        && before_colon.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        // Reject non-HTTP schemes like `mailto:...`, `javascript:...`, `file:...`.
+        return None;
+    } else {
+        trimmed
+    };
+
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty() {
+        return None;
+    }
+
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host_raw = if host_port.starts_with('[') {
+        // Bracketed IPv6 literal — not a domain we can fetch.
+        return None;
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || !host.contains('.')
+        || host.starts_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some(host)
+}
+
+fn clean_doi_str(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    for prefix in [
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+        "doi:",
+        "DOI:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    if s.starts_with("10.") && !s.contains(char::is_whitespace) && s.contains('/') {
+        Some(s.to_owned())
+    } else {
+        None
+    }
+}
+
+fn extract_doi_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let (_, path) = after_scheme.split_once('/')?;
+    let path_clean = path.split(['?', '#']).next().unwrap_or(path);
+    clean_doi_str(path_clean)
+}
+
+fn infer_publisher_host_from_doi(doi: &str) -> Option<&'static str> {
+    let prefix = doi.split('/').next().unwrap_or("").trim();
+    match prefix {
+        "10.1002" | "10.1111" => Some("onlinelibrary.wiley.com"),
+        "10.1016" => Some("sciencedirect.com"),
+        "10.1038" => Some("nature.com"),
+        "10.1007" => Some("link.springer.com"),
+        "10.1056" => Some("nejm.org"),
+        "10.1126" => Some("science.org"),
+        "10.1136" => Some("bmj.com"),
+        "10.1001" => Some("jamanetwork.com"),
+        "10.48550" => Some("arxiv.org"),
+        "10.1101" => Some("biorxiv.org"),
+        "10.1093" => Some("academic.oup.com"),
+        "10.1017" => Some("cambridge.org"),
+        "10.1371" => Some("journals.plos.org"),
+        "10.3389" => Some("frontiersin.org"),
+        "10.1145" => Some("dl.acm.org"),
+        "10.1109" => Some("ieeexplore.ieee.org"),
+        "10.1073" => Some("pnas.org"),
+        "10.1097" => Some("journals.lww.com"),
+        _ => None,
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
+    #[cfg(test)]
+    pub(super) use super::infer_publisher_host_from_doi;
+    pub(super) use super::{extract_host, resolve_host};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -332,151 +493,7 @@ mod native {
         (1..=MAX_IMAGE_DIM).contains(&width) && (1..=MAX_IMAGE_DIM).contains(&height)
     }
 
-    /// The host `card_thumbs` shows for an item: the page URL's host, or the publisher of its DOI
-    /// when the URL is missing or a DOI resolver.
-    pub(super) fn resolve_host(page_url: Option<&str>, doi: Option<&str>) -> Option<String> {
-        let doi = doi.and_then(clean_doi_str);
-        if let Some(raw) = page_url.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(host) = extract_host(raw)
-        {
-            if !is_doi_resolver_host(&host) {
-                return Some(host);
-            }
-            return Some(
-                extract_doi_from_url(raw)
-                    .or(doi)
-                    .as_deref()
-                    .and_then(infer_publisher_host_from_doi)
-                    .map_or(host, str::to_owned),
-            );
-        }
-        let doi = doi?;
-        Some(
-            infer_publisher_host_from_doi(&doi)
-                .unwrap_or("doi.org")
-                .to_owned(),
-        )
-    }
-
-    // ---------------------------------------------------------------------------------------
-    // Copies of `zn-ui-list/src/card_thumbs.rs`: keep them identical so both sides agree on the
-    // host and the cache file name.
-    // ---------------------------------------------------------------------------------------
-
-    fn is_doi_resolver_host(host: &str) -> bool {
-        matches!(host, "doi.org" | "dx.doi.org" | "www.doi.org")
-    }
-
-    /// Extract a lowercase ASCII hostname without scheme, userinfo, port, path, or trailing dot.
-    pub(super) fn extract_host(raw: &str) -> Option<String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-
-        let after_scheme = if let Some(idx) = trimmed.find("://") {
-            let scheme = &trimmed[..idx];
-            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-                return None;
-            }
-            &trimmed[idx + 3..]
-        } else if let Some(rest) = trimmed.strip_prefix("//") {
-            rest
-        } else if let Some((before_colon, _)) = trimmed.split_once(':')
-            && !before_colon.is_empty()
-            && before_colon.bytes().all(|b| b.is_ascii_alphabetic())
-        {
-            // Reject non-HTTP schemes like `mailto:...`, `javascript:...`, `file:...`.
-            return None;
-        } else {
-            trimmed
-        };
-
-        let authority = after_scheme
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim();
-        if authority.is_empty() {
-            return None;
-        }
-
-        let host_port = authority.rsplit('@').next().unwrap_or(authority);
-        let host_raw = if host_port.starts_with('[') {
-            // Bracketed IPv6 literal — not a domain we can fetch.
-            return None;
-        } else {
-            host_port.split(':').next().unwrap_or("")
-        };
-
-        let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
-        if host.is_empty()
-            || !host.contains('.')
-            || host.starts_with('.')
-            || host.contains("..")
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        {
-            return None;
-        }
-        Some(host)
-    }
-
-    fn clean_doi_str(raw: &str) -> Option<String> {
-        let mut s = raw.trim();
-        for prefix in [
-            "https://doi.org/",
-            "http://doi.org/",
-            "https://dx.doi.org/",
-            "http://dx.doi.org/",
-            "doi:",
-            "DOI:",
-        ] {
-            if let Some(rest) = s.strip_prefix(prefix) {
-                s = rest.trim();
-                break;
-            }
-        }
-        if s.starts_with("10.") && !s.contains(char::is_whitespace) && s.contains('/') {
-            Some(s.to_owned())
-        } else {
-            None
-        }
-    }
-
-    fn extract_doi_from_url(url: &str) -> Option<String> {
-        let trimmed = url.trim();
-        let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
-        let (_, path) = after_scheme.split_once('/')?;
-        let path_clean = path.split(['?', '#']).next().unwrap_or(path);
-        clean_doi_str(path_clean)
-    }
-
-    pub(super) fn infer_publisher_host_from_doi(doi: &str) -> Option<&'static str> {
-        let prefix = doi.split('/').next().unwrap_or("").trim();
-        match prefix {
-            "10.1002" | "10.1111" => Some("onlinelibrary.wiley.com"),
-            "10.1016" => Some("sciencedirect.com"),
-            "10.1038" => Some("nature.com"),
-            "10.1007" => Some("link.springer.com"),
-            "10.1056" => Some("nejm.org"),
-            "10.1126" => Some("science.org"),
-            "10.1136" => Some("bmj.com"),
-            "10.1001" => Some("jamanetwork.com"),
-            "10.48550" => Some("arxiv.org"),
-            "10.1101" => Some("biorxiv.org"),
-            "10.1093" => Some("academic.oup.com"),
-            "10.1017" => Some("cambridge.org"),
-            "10.1371" => Some("journals.plos.org"),
-            "10.3389" => Some("frontiersin.org"),
-            "10.1145" => Some("dl.acm.org"),
-            "10.1109" => Some("ieeexplore.ieee.org"),
-            "10.1073" => Some("pnas.org"),
-            "10.1097" => Some("journals.lww.com"),
-            _ => None,
-        }
-    }
+    // Host and DOI resolution helpers live at module scope above so `wasm32` shares them too.
 
     /// Extract an embedded PNG payload from a Windows `.ico` container. Prefers entries closest
     /// to 64×64 px.

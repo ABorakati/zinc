@@ -72,6 +72,8 @@ const MAX_PREVIEW_QUEUE: usize = 32;
 const PREVIEW_NOTIFY_COALESCE_MS: u64 = 40;
 /// Width of the preview area before it has been measured.
 const DEFAULT_AVAIL_W: f32 = 360.0;
+/// Pixel width used when rasterizing a PDF page for the top header preview stage.
+pub(crate) const HEADER_PREVIEW_W_PX: u32 = 344;
 
 /// "Fit to width", shared by every preview and remembered while the app runs (the earlier app
 /// kept it as a setting, on by default).
@@ -467,8 +469,95 @@ fn scroll_top(handle: &ScrollHandle) -> f32 {
 }
 
 // Several of these are read only by the headless tests.
+/// Attachment selected for the top Item Pane header preview (either a child attachment or the
+/// selected standalone attachment itself).
+#[derive(Clone)]
+pub(crate) struct HeaderPreviewAttachment {
+    pub(crate) key: String,
+    pub(crate) title: String,
+    pub(crate) content_type: String,
+    pub(crate) kind: AttachmentKind,
+}
+
+/// Pick the best attachment to preview in the Item Pane header:
+/// PDF > Image > Web Snapshot. Returns `None` if the item has no previewable attachment.
+pub(crate) fn header_preview_attachment(detail: &ItemDetail) -> Option<HeaderPreviewAttachment> {
+    let item_type = crate::util::data_str(detail, "itemType");
+    if item_type == "attachment" {
+        let link_mode = crate::util::data_str(detail, "linkMode");
+        if link_mode == "linked_url" {
+            return None;
+        }
+        let key = crate::util::data_str(detail, "key");
+        if key.is_empty() {
+            return None;
+        }
+        let ct = crate::util::data_str(detail, "contentType");
+        let title = crate::util::data_str(detail, "title");
+        let path = crate::util::data_str(detail, "path");
+        let hint = if !path.is_empty() { path } else { title };
+        let kind = classify_attachment(ct, Some(hint));
+        if matches!(
+            kind,
+            AttachmentKind::Pdf | AttachmentKind::Image | AttachmentKind::Web
+        ) {
+            return Some(HeaderPreviewAttachment {
+                key: key.to_owned(),
+                title: title.to_owned(),
+                content_type: ct.to_owned(),
+                kind,
+            });
+        }
+        return None;
+    }
+
+    let mut best: Option<(u8, HeaderPreviewAttachment)> = None;
+    for c in &detail.children {
+        if c.item_type != "attachment" || c.link_mode.as_deref() == Some("linked_url") {
+            continue;
+        }
+        let ct = c.content_type.as_deref().unwrap_or("");
+        let kind = classify_attachment(ct, Some(&c.title));
+        let rank = match kind {
+            AttachmentKind::Pdf => 0,
+            AttachmentKind::Image => 1,
+            AttachmentKind::Web => 2,
+            AttachmentKind::External => continue,
+        };
+        if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+            best = Some((
+                rank,
+                HeaderPreviewAttachment {
+                    key: c.key.clone(),
+                    title: c.title.clone(),
+                    content_type: ct.to_owned(),
+                    kind,
+                },
+            ));
+            if rank == 0 {
+                break;
+            }
+        }
+    }
+    best.map(|(_, att)| att)
+}
+
 #[allow(dead_code)]
 impl AttachmentPreviews {
+    /// Cached bitmap for the header preview stage at `(att_key, page)`: prefers `HEADER_PREVIEW_W_PX`
+    /// and falls back to any already-cached width for the same page so there is no blank flash.
+    pub(crate) fn header_page_image(&self, att_key: &str, page: usize) -> Option<Arc<RenderImage>> {
+        if let Some(img) = self
+            .pages
+            .get(&(att_key.to_owned(), page, HEADER_PREVIEW_W_PX))
+        {
+            return Some(Arc::clone(img));
+        }
+        self.pages
+            .iter()
+            .find(|((k, p, _), _)| k == att_key && *p == page)
+            .map(|(_, img)| Arc::clone(img))
+    }
     fn avail(&self) -> f32 {
         let w = f32::from_bits(self.avail_bits.load(Ordering::Relaxed));
         if w >= 1.0 { w } else { DEFAULT_AVAIL_W }
@@ -519,11 +608,12 @@ impl AttachmentPreviews {
             &mut self.pending_gpu_drops,
             MAX_CACHED_PAGES,
             |(k, i, w)| {
-                layouts.get(k).is_some_and(|n| {
-                    n.page_w as u32 == *w
-                        && i.saturating_add(8) >= n.first
-                        && *i <= n.last.saturating_add(8)
-                })
+                *w == HEADER_PREVIEW_W_PX
+                    || layouts.get(k).is_some_and(|n| {
+                        n.page_w as u32 == *w
+                            && i.saturating_add(8) >= n.first
+                            && *i <= n.last.saturating_add(8)
+                    })
             },
             |(k, i, w)| match layouts.get(k) {
                 Some(n) if n.page_w as u32 == *w => {
@@ -634,6 +724,71 @@ fn load_preview(path: Option<String>, kind: AttachmentKind) -> PreviewState {
 }
 
 impl ItemPaneView {
+    /// Ensure the top header preview's primary PDF/Image attachment is loaded and its currently
+    /// displayed PDF page is rasterized on the background thread (even when the Files section is
+    /// not open).
+    pub(crate) fn ensure_header_preview(
+        &mut self,
+        detail: &ItemDetail,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(att) = header_preview_attachment(detail) else {
+            return;
+        };
+        if !matches!(att.kind, AttachmentKind::Pdf | AttachmentKind::Image) {
+            return;
+        }
+        if !self.attachment_previews.entries.contains_key(&att.key)
+            && !self.attachment_previews.pending.contains(&att.key)
+        {
+            let (path, _url) = resolve_attachment_path_and_url(self, &att.key, cx);
+            let hint = path.clone().unwrap_or_else(|| att.title.clone());
+            let kind = classify_attachment(&att.content_type, Some(&hint));
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.attachment_previews
+                    .entries
+                    .insert(att.key.clone(), PreviewState::Card { kind, size: None });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if self.state.read(cx).is_demo && path.is_none() {
+                    self.attachment_previews
+                        .entries
+                        .insert(att.key.clone(), PreviewState::Card { kind, size: None });
+                } else {
+                    self.attachment_previews.pending.insert(att.key.clone());
+                    let key = att.key.clone();
+                    cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                        let state = cx
+                            .background_executor()
+                            .spawn(async move { load_preview(path, kind) })
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            view.attachment_previews.pending.remove(&key);
+                            view.attachment_previews.entries.insert(key, state);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(PreviewState::Pdf { doc, .. }) = self.attachment_previews.entries.get(&att.key)
+            && !doc.sizes.is_empty()
+        {
+            let page = self.header_preview_page.min(doc.sizes.len() - 1);
+            self.header_preview_page = page;
+            let pk: PageKey = (att.key.clone(), page, HEADER_PREVIEW_W_PX);
+            if !self.attachment_previews.pages.contains_key(&pk) {
+                self.attachment_previews.page_queue.enqueue(pk);
+                self.pump_preview_page_queue(cx);
+            }
+        }
+    }
+
     /// Start making the previews of the selected item's attachments that are not made yet.
     pub(crate) fn ensure_attachment_previews(
         &mut self,

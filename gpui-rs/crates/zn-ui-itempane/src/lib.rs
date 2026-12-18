@@ -113,6 +113,10 @@ pub struct ItemPaneView {
     pub(crate) note_draft_key: Option<String>,
     pub(crate) expanded_creators: bool,
     pub(crate) header_authors_expanded: bool,
+    pub(crate) header_preview_page: usize,
+    pub(crate) header_preview_expanded: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    header_favicon_poll_host: Option<String>,
     pub(crate) locate_menu_open: bool,
     pub(crate) attach_form_mode: AttachFormMode,
     pub(crate) adding_related: bool,
@@ -287,6 +291,10 @@ impl ItemPaneView {
             note_draft_key: None,
             expanded_creators: false,
             header_authors_expanded: false,
+            header_preview_page: 0,
+            header_preview_expanded: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            header_favicon_poll_host: None,
             locate_menu_open: false,
             attach_form_mode: AttachFormMode::None,
             adding_related: false,
@@ -374,6 +382,12 @@ impl ItemPaneView {
             self.note_draft_key = None;
             self.expanded_creators = false;
             self.header_authors_expanded = false;
+            self.header_preview_page = 0;
+            self.header_preview_expanded = false;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.header_favicon_poll_host = None;
+            }
             self.locate_menu_open = false;
             self.scroll_spy_last_y.set(None);
             self.scroll_spy_jump_pending.set(false);
@@ -1749,6 +1763,60 @@ impl ItemPaneView {
         });
     }
 
+    /// When an item without a PDF/image triggers a background site favicon pre-warm, schedule one
+    /// short repaint check so the freshly downloaded PNG shows up automatically in the top header.
+    fn schedule_header_favicon_refresh(
+        &mut self,
+        detail: &zn_ui_state::ItemDetail,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (detail, cx);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(att) = previews::header_preview_attachment(detail)
+                && matches!(
+                    att.kind,
+                    zn_ui_state::AttachmentKind::Pdf | zn_ui_state::AttachmentKind::Image
+                )
+            {
+                return;
+            }
+            let url = {
+                let u = data_str(detail, "url").trim();
+                (!u.is_empty()).then_some(u)
+            };
+            let doi = {
+                let d = data_str(detail, "DOI").trim();
+                (!d.is_empty()).then_some(d)
+            };
+            let (host_opt, cached) = self.state.read(cx).item_header_favicon(url, doi);
+            if cached.is_some() {
+                return;
+            }
+            let Some(host) = host_opt else {
+                return;
+            };
+            if self.header_favicon_poll_host.as_deref() == Some(host.as_str()) {
+                return;
+            }
+            self.header_favicon_poll_host = Some(host.clone());
+            cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(900))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.header_favicon_poll_host.as_deref() == Some(host.as_str()) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
     /// Draw one movable section of the selected item.
     fn render_one_section(
         &mut self,
@@ -1870,6 +1938,8 @@ impl ItemPaneView {
                     .iter()
                     .map(|&s| self.render_one_section(s, &detail, &theme, cx))
                     .collect();
+                self.ensure_header_preview(&detail, cx);
+                self.schedule_header_favicon_refresh(&detail, cx);
                 div()
                     .flex()
                     .flex_col()

@@ -1,13 +1,15 @@
 use std::rc::Rc;
 
 use gpui::{
-    div, point, prelude::*, px, AnyView, App, Context, CursorStyle, Div, FontWeight,
-    HighlightStyle, Hsla, MouseButton, MouseDownEvent, Render, SharedString, StyledText, Window,
+    div, img, point, prelude::*, px, AnyElement, AnyView, App, Context, CursorStyle, Div,
+    FontWeight, HighlightStyle, Hsla, ImageSource, MouseButton, MouseDownEvent, ObjectFit, Render,
+    SharedString, StyledText, Window,
 };
-use zn_ui_state::{ItemDetail, ItemSection, MenuAction, PopupMenuItem, ToastKind};
+use zn_ui_state::{AttachmentKind, ItemDetail, ItemSection, MenuAction, PopupMenuItem, ToastKind};
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, Dir};
 use zn_ui_theme::{icon, item_type_icon, item_type_label, with_alpha, ThemeTokens};
 
+use crate::previews::{header_preview_attachment, PreviewState};
 use crate::util::{
     container_venue, data_str, has_pdf_attachment, header_authors, primary_attachment,
     reader_button_icon, reader_button_label, venue_rest_parts, MAX_HEADER_AUTHORS,
@@ -942,6 +944,8 @@ pub fn render_header(
         None
     };
 
+    let preview_stage = render_header_preview_stage(view, detail, &item_key, &title, theme, cx);
+
     div()
         .flex()
         .flex_col()
@@ -958,8 +962,734 @@ pub fn render_header(
         .child(title_block)
         .when_some(creators_block, |d, el| d.child(el))
         .when_some(venue_block, |d, el| d.child(el))
+        .when_some(preview_stage, |d, el| d.child(el))
         .child(actions_row)
         .when_some(locate_panel, |d, el| d.child(el))
+}
+
+/// Recessed Astra-style preview stage directly inside the Item Pane top header:
+/// * PDF attachment: rendered page sheet with page flipper (`< 1 / N >`) & expand toggle;
+/// * Image attachment: fitted image inside the same recessed stage;
+/// * Web Snapshot (no PDF): miniature browser card with the site's favicon, domain & excerpt;
+/// * URL or DOI without a PDF/snapshot: compact favicon + domain source preview card;
+/// * Nothing attachable or linkable: returns `None` (no empty placeholder box).
+fn render_header_preview_stage(
+    view: &ItemPaneView,
+    detail: &ItemDetail,
+    item_key: &str,
+    item_title: &str,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Option<gpui::Stateful<Div>> {
+    const COLLAPSED_H: f32 = 156.0;
+    const EXPANDED_H: f32 = 300.0;
+
+    let stage_h = if view.header_preview_expanded {
+        EXPANDED_H
+    } else {
+        COLLAPSED_H
+    };
+
+    if let Some(att) = header_preview_attachment(detail) {
+        match att.kind {
+            AttachmentKind::Pdf => {
+                let state = view
+                    .attachment_previews
+                    .state(&att.key)
+                    .cloned()
+                    .unwrap_or(PreviewState::Loading);
+                let att_key = att.key.clone();
+                let tab_title = if !item_title.trim().is_empty() {
+                    item_title.to_owned()
+                } else if !att.title.trim().is_empty() {
+                    att.title.clone()
+                } else {
+                    "Reader".to_owned()
+                };
+                let parent_key = item_key.to_owned();
+                let expanded = view.header_preview_expanded;
+
+                match state {
+                    PreviewState::Pdf { doc, .. } => {
+                        let total_pages = doc.sizes.len().max(1);
+                        let page_idx = view.header_preview_page.min(total_pages - 1);
+                        let page_img = view
+                            .attachment_previews
+                            .header_page_image(&att.key, page_idx);
+
+                        let sheet_inner: AnyElement = if let Some(rendered) = page_img {
+                            img(ImageSource::Render(rendered))
+                                .w_full()
+                                .when(!expanded, |el| el.object_fit(ObjectFit::Cover))
+                                .when(expanded, |el| el.h_full().object_fit(ObjectFit::Contain))
+                                .into_any_element()
+                        } else {
+                            // Calm Quiet Paper skeleton while the page rasterizes off-thread.
+                            div()
+                                .flex()
+                                .flex_col()
+                                .size_full()
+                                .p(px(14.))
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .h(px(10.))
+                                        .w(px(120.))
+                                        .rounded(px(4.))
+                                        .bg(theme.border_soft),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(14.))
+                                        .w_full()
+                                        .rounded(px(4.))
+                                        .bg(theme.muted),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(8.))
+                                        .w_full()
+                                        .rounded(px(3.))
+                                        .bg(theme.border_soft),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(8.))
+                                        .w(px(180.))
+                                        .rounded(px(3.))
+                                        .bg(theme.border_soft),
+                                )
+                                .into_any_element()
+                        };
+
+                        let open_key = att_key.clone();
+                        let open_title = tab_title.clone();
+                        let open_parent = parent_key.clone();
+                        let sheet = div()
+                            .id("ip-header-preview-sheet")
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .h_full()
+                            .overflow_hidden()
+                            .rounded_t(px(6.))
+                            .when(expanded, |d| d.rounded_b(px(6.)))
+                            .border_1()
+                            .border_color(with_alpha(theme.border, 0.85))
+                            .bg(gpui::rgb(0xFFFFFF))
+                            .shadow(theme.sm_shadow())
+                            .cursor_pointer()
+                            .tooltip(text_tooltip("Open in Reader"))
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    s.open_attachment_tab(&open_key, &open_title, &open_parent, cx);
+                                });
+                            }))
+                            .child(sheet_inner);
+
+                        let expand_bg = with_alpha(theme.card, 0.94);
+                        let expand_hover = theme.card;
+                        let expand_btn = div()
+                            .id("ip-header-preview-expand")
+                            .absolute()
+                            .top(px(8.))
+                            .right(px(8.))
+                            .flex()
+                            .size(px(26.))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(expand_bg)
+                            .shadow(theme.sm_shadow())
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(expand_hover))
+                            .tooltip(text_tooltip(if expanded {
+                                "Collapse preview"
+                            } else {
+                                "Expand preview"
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.header_preview_expanded = !this.header_preview_expanded;
+                                cx.notify();
+                            }))
+                            .child(icon(
+                                if expanded { "minimize-2" } else { "maximize-2" },
+                                12.,
+                                theme.foreground,
+                            ));
+
+                        let pager = (total_pages > 1).then(|| {
+                            let pill_bg = with_alpha(theme.card, 0.95);
+                            let hover_bg = theme.muted;
+                            let can_prev = page_idx > 0;
+                            let can_next = page_idx + 1 < total_pages;
+                            let prev_color = if can_prev {
+                                theme.foreground
+                            } else {
+                                with_alpha(theme.muted_foreground, 0.4)
+                            };
+                            let next_color = if can_next {
+                                theme.foreground
+                            } else {
+                                with_alpha(theme.muted_foreground, 0.4)
+                            };
+
+                            div()
+                                .absolute()
+                                .bottom(px(8.))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(pill_bg)
+                                        .shadow(theme.sm_shadow())
+                                        .px(px(4.))
+                                        .py(px(2.))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            div()
+                                                .id("ip-header-preview-prev")
+                                                .flex()
+                                                .size(px(20.))
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_full()
+                                                .when(can_prev, |d| {
+                                                    d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.header_preview_page > 0 {
+                                                        this.header_preview_page -= 1;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(icon("chevron-left", 12., prev_color)),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .text_size(px(11. * theme.scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .whitespace_nowrap()
+                                                .child(format!("{} / {}", page_idx + 1, total_pages)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ip-header-preview-next")
+                                                .flex()
+                                                .size(px(20.))
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_full()
+                                                .when(can_next, |d| {
+                                                    d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.header_preview_page + 1 < total_pages {
+                                                        this.header_preview_page += 1;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(icon("chevron-right", 12., next_color)),
+                                        ),
+                                )
+                        });
+
+                        return Some(
+                            div()
+                                .id("ip-header-preview")
+                                .debug_selector(|| "ip-header-preview".into())
+                                .relative()
+                                .mt(px(12.))
+                                .w_full()
+                                .h(px(stage_h))
+                                .overflow_hidden()
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(theme.border_soft)
+                                .bg(theme.muted)
+                                .px(px(14.))
+                                .pt(px(10.))
+                                .when(expanded, |d| d.pb(px(10.)))
+                                .child(sheet)
+                                .child(expand_btn)
+                                .when_some(pager, |d, el| d.child(el)),
+                        );
+                    }
+                    PreviewState::Loading => {
+                        return Some(
+                            div()
+                                .id("ip-header-preview")
+                                .debug_selector(|| "ip-header-preview".into())
+                                .mt(px(12.))
+                                .w_full()
+                                .h(px(COLLAPSED_H))
+                                .overflow_hidden()
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(theme.border_soft)
+                                .bg(theme.muted)
+                                .px(px(14.))
+                                .pt(px(10.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .size_full()
+                                        .rounded_t(px(6.))
+                                        .border_1()
+                                        .border_color(with_alpha(theme.border, 0.7))
+                                        .bg(theme.card)
+                                        .p(px(14.))
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11. * theme.scale))
+                                                .text_color(theme.muted_foreground)
+                                                .child("Loading PDF preview…"),
+                                        ),
+                                ),
+                        );
+                    }
+                    PreviewState::Card { .. } | PreviewState::Missing => {
+                        // Browser WASM or uncached/missing file: compact PDF file bar inside header.
+                        let open_key = att_key.clone();
+                        let open_title = tab_title.clone();
+                        let open_parent = parent_key.clone();
+                        let subtitle = if matches!(state, PreviewState::Missing) {
+                            "File not found on disk".to_owned()
+                        } else {
+                            att.title.clone()
+                        };
+                        let hover_bg = with_alpha(theme.muted, 0.9);
+                        return Some(
+                            div()
+                                .id("ip-header-preview")
+                                .debug_selector(|| "ip-header-preview".into())
+                                .mt(px(12.))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .w_full()
+                                .rounded(px(9.))
+                                .border_1()
+                                .border_color(theme.border_soft)
+                                .bg(theme.muted)
+                                .px(px(11.))
+                                .py(px(9.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.open_attachment_tab(
+                                            &open_key,
+                                            &open_title,
+                                            &open_parent,
+                                            cx,
+                                        );
+                                    });
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .size(px(28.))
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(6.))
+                                        .bg(theme.primary_tint)
+                                        .child(icon("file-text", 15., theme.primary_deep)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(12. * theme.scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .truncate()
+                                                .child("PDF Attachment"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11. * theme.scale))
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(subtitle),
+                                        ),
+                                )
+                                .child(icon("book-open", 13., theme.muted_foreground)),
+                        );
+                    }
+                    PreviewState::Image { .. } => {}
+                }
+            }
+            AttachmentKind::Image => {
+                if let Some(PreviewState::Image { path, .. }) =
+                    view.attachment_previews.state(&att.key).cloned()
+                {
+                    let open_key = att.key.clone();
+                    let open_title = if !item_title.trim().is_empty() {
+                        item_title.to_owned()
+                    } else {
+                        att.title.clone()
+                    };
+                    let open_parent = item_key.to_owned();
+                    let expanded = view.header_preview_expanded;
+                    let expand_bg = with_alpha(theme.card, 0.94);
+                    let expand_hover = theme.card;
+                    let fallback_fg = theme.muted_foreground;
+                    return Some(
+                        div()
+                            .id("ip-header-preview")
+                            .debug_selector(|| "ip-header-preview".into())
+                            .relative()
+                            .mt(px(12.))
+                            .w_full()
+                            .h(px(stage_h))
+                            .overflow_hidden()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(theme.border_soft)
+                            .bg(theme.muted)
+                            .p(px(10.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    s.open_attachment_tab(&open_key, &open_title, &open_parent, cx);
+                                });
+                            }))
+                            .child(
+                                img(path)
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain)
+                                    .with_fallback(move || {
+                                        div()
+                                            .flex()
+                                            .size_full()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon("image", 24., fallback_fg))
+                                            .into_any_element()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("ip-header-preview-expand")
+                                    .absolute()
+                                    .top(px(8.))
+                                    .right(px(8.))
+                                    .flex()
+                                    .size(px(26.))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(expand_bg)
+                                    .shadow(theme.sm_shadow())
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(expand_hover))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.header_preview_expanded =
+                                            !this.header_preview_expanded;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(
+                                        if expanded { "minimize-2" } else { "maximize-2" },
+                                        12.,
+                                        theme.foreground,
+                                    )),
+                            ),
+                    );
+                }
+            }
+            AttachmentKind::Web => {
+                // Web snapshot preview card with browser chrome + live site favicon.
+                let url = data_str(detail, "url").trim();
+                let doi = data_str(detail, "DOI").trim();
+                let (host_opt, favicon_path) = view.state.read(cx).item_header_favicon(
+                    (!url.is_empty()).then_some(url),
+                    (!doi.is_empty()).then_some(doi),
+                );
+                let domain_label = host_opt
+                    .clone()
+                    .unwrap_or_else(|| "Saved web page".to_owned());
+                let excerpt = {
+                    let abs = data_str(detail, "abstractNote").trim();
+                    if !abs.is_empty() {
+                        abs.to_owned()
+                    } else if !url.is_empty() {
+                        url.to_owned()
+                    } else {
+                        att.title.clone()
+                    }
+                };
+                let open_key = att.key.clone();
+                let open_title = if !item_title.trim().is_empty() {
+                    item_title.to_owned()
+                } else {
+                    att.title.clone()
+                };
+                let open_parent = item_key.to_owned();
+                let favicon_el =
+                    render_header_favicon_badge(favicon_path, "globe", 18.0, 12.0, theme);
+
+                return Some(
+                    div()
+                        .id("ip-header-preview")
+                        .debug_selector(|| "ip-header-preview".into())
+                        .mt(px(12.))
+                        .w_full()
+                        .overflow_hidden()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(theme.border_soft)
+                        .bg(theme.muted)
+                        .p(px(10.))
+                        .cursor_pointer()
+                        .tooltip(text_tooltip("Open saved web snapshot"))
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.open_attachment_tab(&open_key, &open_title, &open_parent, cx);
+                            });
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .overflow_hidden()
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(with_alpha(theme.border, 0.85))
+                                .bg(theme.card)
+                                .shadow(theme.sm_shadow())
+                                // Mini browser chrome bar
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.))
+                                        .w_full()
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .border_b_1()
+                                        .border_color(theme.border_soft)
+                                        .bg(with_alpha(theme.muted, 0.5))
+                                        .child(favicon_el)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11. * theme.scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .child(domain_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .rounded_full()
+                                                .bg(theme.primary_tint)
+                                                .px(px(7.))
+                                                .py(px(1.))
+                                                .text_size(px(10. * theme.scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.primary_deep)
+                                                .child("Snapshot"),
+                                        ),
+                                )
+                                // Mini page preview body
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .px(px(11.))
+                                        .py(px(9.))
+                                        .child(
+                                            div()
+                                                .font_family(theme.font_title.clone())
+                                                .text_size(px(13. * theme.scale))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .line_height(px(17. * theme.scale))
+                                                .text_color(theme.foreground)
+                                                .line_clamp(2)
+                                                .text_ellipsis()
+                                                .child(if item_title.trim().is_empty() {
+                                                    att.title.clone()
+                                                } else {
+                                                    item_title.to_owned()
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11. * theme.scale))
+                                                .line_height(px(15. * theme.scale))
+                                                .text_color(theme.muted_foreground)
+                                                .line_clamp(2)
+                                                .text_ellipsis()
+                                                .child(excerpt),
+                                        ),
+                                ),
+                        ),
+                );
+            }
+            AttachmentKind::External => {}
+        }
+    }
+
+    // No PDF / Image / Web Snapshot: when the item has a URL or DOI, show a compact web/source
+    // preview card with the site's favicon so every web/DOI item gets visual identity in the header.
+    let raw_url = data_str(detail, "url").trim();
+    let raw_doi = data_str(detail, "DOI").trim();
+    let url_opt = (!raw_url.is_empty()).then_some(raw_url);
+    let doi_opt = (!raw_doi.is_empty()).then_some(raw_doi);
+    if url_opt.is_none() && doi_opt.is_none() {
+        return None;
+    }
+
+    let (host_opt, favicon_path) = view.state.read(cx).item_header_favicon(url_opt, doi_opt);
+    let open_href = if let Some(u) = url_opt {
+        u.to_owned()
+    } else if let Some(d) = doi_opt {
+        if d.starts_with("http://") || d.starts_with("https://") {
+            d.to_owned()
+        } else {
+            format!("https://doi.org/{d}")
+        }
+    } else {
+        return None;
+    };
+    let domain_label = host_opt.unwrap_or_else(|| {
+        if url_opt.is_some() {
+            "Web link".to_owned()
+        } else {
+            "doi.org".to_owned()
+        }
+    });
+    let subtitle = if let Some(u) = url_opt {
+        u.strip_prefix("https://")
+            .or_else(|| u.strip_prefix("http://"))
+            .unwrap_or(u)
+            .to_owned()
+    } else {
+        format!("DOI: {}", doi_opt.unwrap_or(""))
+    };
+    let fallback_icon = if url_opt.is_some() {
+        "globe"
+    } else {
+        "book-open"
+    };
+    let favicon_tile = render_header_favicon_badge(favicon_path, fallback_icon, 28.0, 14.0, theme);
+    let hover_bg = with_alpha(theme.card, 0.85);
+
+    Some(
+        div()
+            .id("ip-header-preview")
+            .debug_selector(|| "ip-header-preview".into())
+            .mt(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .w_full()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(theme.muted)
+            .px(px(10.))
+            .py(px(8.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .tooltip(text_tooltip(format!("Open {domain_label}")))
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                let href = open_href.clone();
+                this.state.update(cx, |s, cx| {
+                    s.open_link(&href, cx);
+                });
+            }))
+            .child(favicon_tile)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(domain_label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(subtitle),
+                    ),
+            )
+            .child(icon("external-link", 13., theme.muted_foreground)),
+    )
+}
+
+/// Crisp rounded favicon badge: renders the cached site PNG when available, falling back cleanly
+/// to a vector icon (e.g. `globe` or `book-open`).
+fn render_header_favicon_badge(
+    favicon_path: Option<std::path::PathBuf>,
+    fallback_icon: &'static str,
+    box_px: f32,
+    icon_px: f32,
+    theme: &ThemeTokens,
+) -> Div {
+    let fg = theme.primary_deep;
+    let img_px = (box_px - 6.0).max(12.0);
+    let inner: AnyElement = match favicon_path {
+        Some(path) => img(path)
+            .size(px(img_px))
+            .object_fit(ObjectFit::Contain)
+            .with_fallback(move || icon(fallback_icon, icon_px, fg).into_any_element())
+            .into_any_element(),
+        None => icon(fallback_icon, icon_px, fg).into_any_element(),
+    };
+    div()
+        .debug_selector(|| "ip-header-favicon".into())
+        .flex()
+        .flex_none()
+        .size(px(box_px))
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.border_soft)
+        .bg(theme.card)
+        .overflow_hidden()
+        .child(inner)
 }
 
 pub fn render_section_tabs(

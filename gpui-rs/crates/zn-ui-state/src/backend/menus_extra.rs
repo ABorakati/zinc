@@ -646,6 +646,29 @@ impl AppState {
         }
     }
 
+    /// Resolve the display website hostname and optional cached PNG favicon path for an item's
+    /// URL or DOI, triggering a non-blocking background pre-warm when enabled and not yet cached.
+    pub fn item_header_favicon(
+        &self,
+        url: Option<&str>,
+        doi: Option<&str>,
+    ) -> (Option<String>, Option<std::path::PathBuf>) {
+        let host = zn_services::favicon_cache::resolve_favicon_host(url, doi);
+        #[cfg(not(target_arch = "wasm32"))]
+        let cached = if self.card_fetch_site_icons {
+            let existing = zn_services::favicon_cache::cached_favicon_path(url, doi);
+            if existing.is_none() && host.is_some() {
+                zn_services::favicon_cache::prewarm_favicon_for_url(url, doi, None);
+            }
+            existing
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let cached = None;
+        (host, cached)
+    }
+
     pub fn locate_set_enabled(&mut self, index: usize, enabled: bool, cx: &mut Context<Self>) {
         if let Some(engine) = self.extra.locate_engines.get_mut(index) {
             engine.enabled = enabled;

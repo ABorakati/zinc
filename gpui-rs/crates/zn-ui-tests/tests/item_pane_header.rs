@@ -351,3 +351,41 @@ fn header_more_authors_pill_expands_and_collapses_all_authors(cx: &mut TestAppCo
     assert!(!collapsed_again.contains("Grace Seven"));
     assert!(!collapsed_again.contains("Henry Eight"));
 }
+
+#[gpui::test]
+fn header_preview_shows_pdf_or_favicon_web_card_and_omits_empty_items(cx: &mut TestAppContext) {
+    // 1. Seeded PDF item shows the recessed top header preview stage above the action row.
+    let mut r = seeded_rig(cx, "header-preview-pdf", 420.0, 820.0);
+    r.select(seed_keys::ITEM_LANCET);
+    let pdf_preview = r
+        .cx
+        .debug_bounds("ip-header-preview")
+        .expect("PDF item must render the top header preview stage");
+    let action_y = f32::from(r.action_bounds()[0].origin.y);
+    assert!(
+        f32::from(pdf_preview.bottom()) <= action_y + 1.0,
+        "header preview must sit above the action row ({pdf_preview:?} vs action y={action_y})"
+    );
+
+    // 2. Seeded item with a DOI/URL and NO PDF shows the favicon web/publisher preview card.
+    r.select(seed_keys::ITEM_NEJM);
+    assert!(
+        r.cx.debug_bounds("ip-header-preview").is_some(),
+        "item with DOI/URL and no PDF must render the top header web/favicon preview card"
+    );
+    assert!(
+        r.cx.debug_bounds("ip-header-favicon").is_some(),
+        "item with DOI/URL and no PDF must render its favicon badge in the header"
+    );
+
+    // 3. Item with no PDF, no snapshot, no URL, and no DOI renders no empty preview box.
+    drop(r);
+    let mut bare_fields = Map::new();
+    bare_fields.insert("itemType".into(), json!("book"));
+    bare_fields.insert("title".into(), json!("Print-only monograph without URL or PDF"));
+    let bare = custom_item_rig(cx, "header-preview-bare", bare_fields, 420.0, 820.0);
+    assert!(
+        bare.cx.debug_bounds("ip-header-preview").is_none(),
+        "bare item without PDF, snapshot, URL, or DOI must omit the header preview box"
+    );
+}
