@@ -102,6 +102,17 @@ pub enum CardTileMode {
     PdfOnly,
 }
 
+/// Default layout of the top header in the right-hand item pane (`Settings > Layout`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemPaneHeaderMode {
+    /// Preview sits below the title at full width (modest height leaving room to edit below).
+    #[default]
+    Expanded,
+    /// Preview docks as a compact portrait thumbnail beside the title for maximum editing room.
+    Compact,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CardActions {
     pub primary: bool,
@@ -971,6 +982,8 @@ pub struct PersistedPrefs {
     pub right_open: bool,
     pub sidebar_width: f32,
     pub itempane_width: f32,
+    #[serde(default)]
+    pub itempane_header_mode: ItemPaneHeaderMode,
     pub cite_engine: CiteEngine,
     /// Zotero's "Include URLs of paper articles in references": keep the web address on journal,
     /// magazine and newspaper articles that have pages. Off by default, as in Zotero; older
@@ -1143,6 +1156,7 @@ impl Default for PersistedPrefs {
             right_open: true,
             sidebar_width: 244.0,
             itempane_width: 390.0,
+            itempane_header_mode: ItemPaneHeaderMode::default(),
             cite_engine: CiteEngine::CiteprocRs,
             cite_paper_article_urls: false,
             cite_style: "apa".into(),

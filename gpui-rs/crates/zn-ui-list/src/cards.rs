@@ -1368,9 +1368,10 @@ fn can_defer_non_structural_reload(
         && next_items.first().map(|it| it.key.as_str()) == prev.first_item_key.as_deref()
 }
 
-/// Update `card_thumbs` with the PDF attachment keys currently visible (plus near-edge buffer)
-/// and pre-warm a directional prefetch band (`+16` rows ahead in scroll direction, `+4` rows
-/// behind; on initial load before scrolling, first `24` rows below the viewport).
+/// Update `card_thumbs` with the PDF attachment keys and site favicon hosts currently visible
+/// (plus near-edge buffer) and pre-warm a directional prefetch band (`+16` rows ahead in scroll
+/// direction, `+4` rows behind; on initial load before scrolling, first `24` rows below the
+/// viewport).
 pub(crate) fn sync_visible_thumb_keys(
     this: &mut ItemsPaneView,
     cx: &mut Context<ItemsPaneView>,
@@ -1384,6 +1385,8 @@ pub(crate) fn sync_visible_thumb_keys(
         if this.card_rows.is_empty() {
             this.card_thumbs
                 .set_visible_attachment_keys(std::iter::empty());
+            this.card_thumbs
+                .set_visible_favicon_hosts(std::iter::empty::<&str>());
             return;
         }
         let row_count = this.card_rows.len();
@@ -1421,12 +1424,14 @@ pub(crate) fn sync_visible_thumb_keys(
             ),
         };
 
-        let (tile_w, tile_h, prefetch_targets) = {
+        let (tile_w, tile_h, prefetch_targets, prefetch_favicon_hosts) = {
             let st = this.state.read(cx);
             let cfg = st.card_view_config();
             if matches!(cfg.tile, CardTileMode::Off) {
                 this.card_thumbs
                     .set_visible_attachment_keys(std::iter::empty());
+                this.card_thumbs
+                    .set_visible_favicon_hosts(std::iter::empty::<&str>());
                 return;
             }
             let (tile_w, tile_h) = if cfg.density == CardDensity::Compact {
@@ -1448,10 +1453,37 @@ pub(crate) fn sync_visible_thumb_keys(
                 });
             this.card_thumbs.set_visible_attachment_keys(keys);
 
+            let fetch_site_icons =
+                cfg.fetch_site_icons && !matches!(cfg.tile, CardTileMode::PdfOnly);
+            if fetch_site_icons {
+                let visible_hosts = this.card_rows[vis_start..end_row]
+                    .iter()
+                    .filter_map(|row| {
+                        let CardListRow::Item { item_index, .. } = row else {
+                            return None;
+                        };
+                        let item = st.items.get(*item_index)?;
+                        if crate::card_thumbs::pdf_attachment_key(item).is_some() {
+                            return None;
+                        }
+                        match resolve_card_tile(item, cfg.tile, webpage_of(item).as_deref()) {
+                            Some(CardTile::Site { host, .. }) => Some(host),
+                            _ => None,
+                        }
+                    });
+                this.card_thumbs.set_visible_favicon_hosts(visible_hosts);
+            } else {
+                this.card_thumbs
+                    .set_visible_favicon_hosts(std::iter::empty::<&str>());
+            }
+
             // Collect uncached directional prefetch rows ordered farthest-to-nearest in the
             // scroll direction so LIFO workers decode the closest incoming cards first.
             let mut targets: Vec<(String, Option<String>)> = Vec::new();
-            let push_row = |row: &CardListRow, out: &mut Vec<(String, Option<String>)>| {
+            let mut favicon_hosts: Vec<String> = Vec::new();
+            let push_row = |row: &CardListRow,
+                            out_pdf: &mut Vec<(String, Option<String>)>,
+                            out_fav: &mut Vec<String>| {
                 let CardListRow::Item { item_index, .. } = row else {
                     return;
                 };
@@ -1460,29 +1492,36 @@ pub(crate) fn sync_visible_thumb_keys(
                 };
                 if let Some((att_key, path_hint)) =
                     crate::card_thumbs::pdf_attachment_key_and_path(item)
-                    && !this.card_thumbs.has_exact_pdf_thumb(att_key, tile_w)
                 {
-                    out.push((att_key.to_owned(), path_hint.map(str::to_owned)));
+                    if !this.card_thumbs.has_exact_pdf_thumb(att_key, tile_w) {
+                        out_pdf.push((att_key.to_owned(), path_hint.map(str::to_owned)));
+                    }
+                } else if fetch_site_icons
+                    && let Some(CardTile::Site { host, .. }) =
+                        resolve_card_tile(item, cfg.tile, webpage_of(item).as_deref())
+                    && !this.card_thumbs.has_cached_site_favicon(&host)
+                {
+                    out_fav.push(host);
                 }
             };
 
             if this.card_scroll_dir < 0 {
                 for row in this.card_rows[end_row..prefetch_below_end].iter().rev() {
-                    push_row(row, &mut targets);
+                    push_row(row, &mut targets, &mut favicon_hosts);
                 }
                 for row in &this.card_rows[prefetch_above_start..vis_start] {
-                    push_row(row, &mut targets);
+                    push_row(row, &mut targets, &mut favicon_hosts);
                 }
             } else {
                 for row in &this.card_rows[prefetch_above_start..vis_start] {
-                    push_row(row, &mut targets);
+                    push_row(row, &mut targets, &mut favicon_hosts);
                 }
                 for row in this.card_rows[end_row..prefetch_below_end].iter().rev() {
-                    push_row(row, &mut targets);
+                    push_row(row, &mut targets, &mut favicon_hosts);
                 }
             }
 
-            (tile_w, tile_h, targets)
+            (tile_w, tile_h, targets, favicon_hosts)
         };
 
         for (att_key, path_hint) in &prefetch_targets {
@@ -1494,6 +1533,9 @@ pub(crate) fn sync_visible_thumb_keys(
                 &this.state,
                 cx,
             );
+        }
+        for host in &prefetch_favicon_hosts {
+            this.card_thumbs.request_site_favicon(host, true, cx);
         }
     }
 }

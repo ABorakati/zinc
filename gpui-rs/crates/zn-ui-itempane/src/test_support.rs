@@ -330,6 +330,26 @@ impl ItemPaneView {
         *self.header_preview_scrollbar_bounds.borrow()
     }
 
+    /// Painted bounds of the bottom item-pane body's right-edge scrollbar strip, if scrollable.
+    pub fn test_body_scrollbar_bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        *self.body_scrollbar_bounds.borrow()
+    }
+
+    /// Painted bounds of the top item-pane header's right-edge scrollbar strip, if scrollable.
+    pub fn test_header_scrollbar_bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        *self.header_scrollbar_bounds.borrow()
+    }
+
+    /// How far down the top item-pane header is currently scrolled, in pixels.
+    pub fn test_header_scroll_y(&self) -> f32 {
+        f32::from(-self.header_scroll.offset().y)
+    }
+
+    /// Maximum scrollable vertical offset of the top item-pane header, in pixels.
+    pub fn test_header_max_scroll_y(&self) -> f32 {
+        f32::from(self.header_scroll.max_offset().y).max(0.0)
+    }
+
     /// Step the top header PDF preview by `delta` pages (`-1` previous, `+1` next).
     pub fn test_header_preview_step_page(&mut self, delta: isize, cx: &mut Context<Self>) {
         self.step_header_preview_page(delta, cx);

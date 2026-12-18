@@ -16,9 +16,10 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_itempane::{
-    HEADER_DEFAULT_COMPACT_H, HEADER_MINIMAL_THRESHOLD_H, HEADER_STAGE_THRESHOLD_H, ItemPaneView,
+    HEADER_DEFAULT_COMPACT_H, HEADER_DEFAULT_EXPANDED_H, HEADER_MINIMAL_THRESHOLD_H,
+    HEADER_STAGE_THRESHOLD_H, ItemPaneView,
 };
-use zn_ui_state::AppState;
+use zn_ui_state::{AppState, ItemPaneHeaderMode};
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
 use zn_ui_theme::{ThemeMode, ThemeTokens};
 
@@ -860,25 +861,107 @@ fn responsive_section_tab_labels_show_when_wide_and_hide_when_narrow(cx: &mut Te
 fn compact_default_and_vertical_splitter_drag_resize_and_reset(cx: &mut TestAppContext) {
     let mut r = open_pdf_item_rig(cx, "header-splitter-resize", 512.0, 820.0);
 
-    // 1. Default compact state: 240px tall with portrait thumbnail docked beside title/authors.
+    // 1. Default modest Expanded state: 356px tall with full-width preview below the title
+    //    (not expanded all the way to 460–630px, leaving ample editing room below).
     let init_h = r.cx.read(|cx| r.view.read(cx).test_header_height());
     assert!(
-        (init_h - HEADER_DEFAULT_COMPACT_H).abs() <= 0.5,
-        "PDF item must start at default compact height 240px (got {init_h})"
+        (init_h - HEADER_DEFAULT_EXPANDED_H).abs() <= 0.5,
+        "PDF item must start at modest default Expanded height 356px (got {init_h})"
+    );
+    assert!(
+        init_h < 400.0,
+        "default Expanded height must stay modest (<400px, got {init_h})"
+    );
+    assert!(r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+
+    let init_header = r.cx.debug_bounds("ip-header").expect("ip-header");
+    let init_title = r.cx.debug_bounds("ip-header-title").expect("ip-header-title");
+    let init_preview = r
+        .cx
+        .debug_bounds("ip-header-preview")
+        .expect("modest expanded full-width preview");
+    assert!(
+        (f32::from(init_header.size.height) - HEADER_DEFAULT_EXPANDED_H).abs() <= 2.0,
+        "default Expanded header height should be ~356px (got {:?})",
+        init_header.size.height
+    );
+    assert!(
+        f32::from(init_preview.size.width) > 400.0,
+        "default Expanded stage preview must span full header width (got {:?})",
+        init_preview.size
+    );
+    assert!(
+        init_preview.origin.y >= init_title.bottom() - px(2.0),
+        "default Expanded stage preview must sit below the title block"
+    );
+
+    // 2. Dragging ip-header-splitter downward to 520px grows the preview stage further.
+    let splitter = r
+        .cx
+        .debug_bounds("ip-header-splitter")
+        .expect("ip-header-splitter");
+    let drag_start = splitter.center();
+    let drag_down = point(drag_start.x, drag_start.y + px(164.0));
+    r.cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_move(drag_down, Some(MouseButton::Left), Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_up(drag_down, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+
+    let tall_h = r.cx.read(|cx| r.view.read(cx).test_header_height());
+    assert!(
+        (tall_h - 520.0).abs() <= 2.0,
+        "dragging splitter down by 164px must resize header to ~520px (got {tall_h})"
+    );
+    assert!(r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    let tall_preview = r
+        .cx
+        .debug_bounds("ip-header-preview")
+        .expect("tall stage preview");
+    assert!(
+        f32::from(tall_preview.size.height) > f32::from(init_preview.size.height) + 100.0,
+        "dragging splitter to 520px must grow the preview stage ({:?} vs {:?})",
+        tall_preview.size,
+        init_preview.size
+    );
+
+    // 3. Dragging ip-header-splitter upward to 240px docks the portrait thumbnail beside the title.
+    let splitter_tall = r
+        .cx
+        .debug_bounds("ip-header-splitter")
+        .expect("splitter at 520px");
+    let to_compact_start = splitter_tall.center();
+    let to_compact_target = point(to_compact_start.x, to_compact_start.y - px(280.0));
+    r.cx.simulate_mouse_down(to_compact_start, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_move(
+        to_compact_target,
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    r.settle_window();
+    r.cx.simulate_mouse_up(to_compact_target, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+
+    let compact_h = r.cx.read(|cx| r.view.read(cx).test_header_height());
+    assert!(
+        (compact_h - HEADER_DEFAULT_COMPACT_H).abs() <= 2.0,
+        "dragging splitter up to 240px must enter compact docked mode (got {compact_h})"
     );
     assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
-
-    let compact_header = r.cx.debug_bounds("ip-header").expect("ip-header");
-    let compact_title = r.cx.debug_bounds("ip-header-title").expect("ip-header-title");
+    let compact_title = r
+        .cx
+        .debug_bounds("ip-header-title")
+        .expect("compact ip-header-title");
     let compact_preview = r
         .cx
         .debug_bounds("ip-header-preview")
         .expect("compact portrait thumbnail");
-    assert!(
-        (f32::from(compact_header.size.height) - HEADER_DEFAULT_COMPACT_H).abs() <= 2.0,
-        "compact header height should be ~240px (got {:?})",
-        compact_header.size.height
-    );
     assert!(
         f32::from(compact_preview.size.width) <= 150.0,
         "compact thumbnail must be narrow portrait docked on the right (got {:?})",
@@ -889,58 +972,13 @@ fn compact_default_and_vertical_splitter_drag_resize_and_reset(cx: &mut TestAppC
         "compact thumbnail ({compact_preview:?}) must dock beside title ({compact_title:?})"
     );
 
-    // 2. Dragging ip-header-splitter downward to 480px transitions into full-width stage layout.
-    let splitter = r
+    // 4. Dragging ip-header-splitter upward to 120px enters minimal mode and hides preview.
+    let splitter_compact = r
         .cx
         .debug_bounds("ip-header-splitter")
-        .expect("ip-header-splitter");
-    let drag_start = splitter.center();
-    let drag_down = point(drag_start.x, drag_start.y + px(240.0));
-    r.cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::default());
-    r.settle_window();
-    r.cx.simulate_mouse_move(drag_down, Some(MouseButton::Left), Modifiers::default());
-    r.settle_window();
-    r.cx.simulate_mouse_up(drag_down, MouseButton::Left, Modifiers::default());
-    for _ in 0..4 {
-        r.settle_window();
-    }
-
-    let expanded_h = r.cx.read(|cx| r.view.read(cx).test_header_height());
-    assert!(
-        (expanded_h - 480.0).abs() <= 2.0,
-        "dragging splitter down by 240px must resize header to ~480px (got {expanded_h})"
-    );
-    assert!(r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
-    let expanded_header = r.cx.debug_bounds("ip-header").expect("expanded ip-header");
-    let expanded_title = r
-        .cx
-        .debug_bounds("ip-header-title")
-        .expect("expanded ip-header-title");
-    let expanded_preview = r
-        .cx
-        .debug_bounds("ip-header-preview")
-        .expect("expanded stage preview");
-    assert!(
-        f32::from(expanded_header.size.height) - f32::from(compact_header.size.height) >= 200.0,
-        "compact default saves >200px vs expanded view"
-    );
-    assert!(
-        f32::from(expanded_preview.size.width) > 400.0,
-        "expanded stage preview must span full header width (got {:?})",
-        expanded_preview.size
-    );
-    assert!(
-        expanded_preview.origin.y >= expanded_title.bottom() - px(2.0),
-        "expanded stage preview must sit below the title block"
-    );
-
-    // 3. Dragging ip-header-splitter upward to 120px enters minimal mode and hides preview.
-    let splitter_expanded = r
-        .cx
-        .debug_bounds("ip-header-splitter")
-        .expect("splitter at 480px");
-    let up_start = splitter_expanded.center();
-    let up_target = point(up_start.x, up_start.y - px(360.0));
+        .expect("splitter at 240px");
+    let up_start = splitter_compact.center();
+    let up_target = point(up_start.x, up_start.y - px(120.0));
     r.cx.simulate_mouse_down(up_start, MouseButton::Left, Modifiers::default());
     r.settle_window();
     r.cx.simulate_mouse_move(up_target, Some(MouseButton::Left), Modifiers::default());
@@ -961,7 +999,7 @@ fn compact_default_and_vertical_splitter_drag_resize_and_reset(cx: &mut TestAppC
         "minimal mode (<158px) must hide ip-header-preview"
     );
 
-    // 4. Double-clicking ip-header-splitter resets cleanly to default compact (240px).
+    // 5. Double-clicking ip-header-splitter resets cleanly to active Expanded default (356px).
     let splitter_min = r
         .cx
         .debug_bounds("ip-header-splitter")
@@ -981,23 +1019,112 @@ fn compact_default_and_vertical_splitter_drag_resize_and_reset(cx: &mut TestAppC
 
     let reset_h = r.cx.read(|cx| r.view.read(cx).test_header_height());
     assert!(
-        (reset_h - HEADER_DEFAULT_COMPACT_H).abs() <= 0.5,
-        "double-clicking splitter must reset header to 240px (got {reset_h})"
+        (reset_h - HEADER_DEFAULT_EXPANDED_H).abs() <= 0.5,
+        "double-clicking splitter in Expanded mode must reset header to 356px (got {reset_h})"
     );
-    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    assert!(r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
     assert!(!r.cx.read(|cx| r.view.read(cx).test_header_height_custom()));
     assert!(
         r.cx.debug_bounds("ip-header-preview").is_some(),
-        "resetting to 240px must restore the compact preview thumbnail"
+        "resetting to 356px must restore the full-width preview stage"
     );
+
+    // 6. Changing Settings > Layout default to Compact switches immediately to 240px portrait
+    //    docked thumbnail, and double-clicking the splitter resets to 240px.
+    r.state.update(r.cx, |s, cx| {
+        s.itempane_header_mode = ItemPaneHeaderMode::Compact;
+        cx.notify();
+    });
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    let mode_compact_h = r.cx.read(|cx| r.view.read(cx).test_header_height());
+    assert!(
+        (mode_compact_h - HEADER_DEFAULT_COMPACT_H).abs() <= 0.5,
+        "switching default mode to Compact must set header height to 240px (got {mode_compact_h})"
+    );
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    let mode_compact_title = r
+        .cx
+        .debug_bounds("ip-header-title")
+        .expect("Compact setting title");
+    let mode_compact_preview = r
+        .cx
+        .debug_bounds("ip-header-preview")
+        .expect("Compact setting portrait thumbnail");
+    assert!(
+        f32::from(mode_compact_preview.size.width) <= 150.0
+            && mode_compact_preview.origin.x > mode_compact_title.origin.x,
+        "Compact setting must dock the portrait thumbnail beside the title ({mode_compact_preview:?} vs {mode_compact_title:?})"
+    );
+
+    let splitter_c = r
+        .cx
+        .debug_bounds("ip-header-splitter")
+        .expect("splitter in Compact mode");
+    let c_start = splitter_c.center();
+    let c_down = point(c_start.x, c_start.y + px(200.0));
+    r.cx.simulate_mouse_down(c_start, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_move(c_down, Some(MouseButton::Left), Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_up(c_down, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+
+    let splitter_c2 = r
+        .cx
+        .debug_bounds("ip-header-splitter")
+        .expect("splitter after drag in Compact mode");
+    let dbl_c = splitter_c2.center();
+    r.cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: dbl_c,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    r.cx.simulate_mouse_up(dbl_c, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    let reset_compact_h = r.cx.read(|cx| r.view.read(cx).test_header_height());
+    assert!(
+        (reset_compact_h - HEADER_DEFAULT_COMPACT_H).abs() <= 0.5,
+        "double-clicking splitter in Compact mode must reset header to 240px (got {reset_compact_h})"
+    );
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_header_height_custom()));
 }
 
 #[gpui::test]
 fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
     let mut r = open_pdf_item_rig(cx, "header-click-half-expand", 512.0, 820.0);
+    assert!(
+        r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()),
+        "PDF item starts in modest Expanded mode by default"
+    );
+    assert!(
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()) - HEADER_DEFAULT_EXPANDED_H).abs()
+            <= 0.5
+    );
+
+    // 1. Clicking inside the bottom editing body returns the top pane to compact (240px).
+    let body_b = r.cx.debug_bounds("ip-scroll-body").expect("ip-scroll-body");
+    let body_pt = point(body_b.right() - px(28.0), body_b.bottom() - px(10.0));
+    r.cx.simulate_click(body_pt, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()) - HEADER_DEFAULT_COMPACT_H).abs()
+            <= 0.5
+    );
     assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
 
-    // 1. Clicking the top header container expands the top pane.
+    // 2. Clicking the top header container expands the top pane back to >= 324px.
     let header_b = r.cx.debug_bounds("ip-header").expect("ip-header");
     let header_bg_pt = point(header_b.origin.x + px(4.0), header_b.origin.y + px(4.0));
     r.cx.simulate_click(header_bg_pt, Modifiers::default());
@@ -1010,10 +1137,12 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
         "clicking top header must expand to >= 324px"
     );
 
-    // 2. Clicking inside the bottom editing body returns the top pane to default compact (240px).
-    let body_b = r.cx.debug_bounds("ip-scroll-body").expect("ip-scroll-body");
-    let body_pt = point(body_b.right() - px(10.0), body_b.bottom() - px(10.0));
-    r.cx.simulate_click(body_pt, Modifiers::default());
+    // 3. Clicking collapse button `[↙]` returns cleanly to compact without re-expanding.
+    let collapse_btn = r
+        .cx
+        .debug_bounds("ip-header-preview-expand")
+        .expect("collapse button");
+    r.cx.simulate_click(collapse_btn.center(), Modifiers::default());
     for _ in 0..4 {
         r.settle_window();
     }
@@ -1023,7 +1152,7 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
     );
     assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
 
-    // 3. Clicking the compact preview sheet expands the preview without opening a reader tab;
+    // 4. Clicking the compact preview sheet expands the preview without opening a reader tab;
     //    clicking the page sheet once already expanded opens it in the Reader tab.
     let tabs_before = r.cx.read(|cx| r.state.read(cx).reader_tabs.len());
     let compact_scroll = r
@@ -1060,22 +1189,13 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
         "clicking the page sheet while already expanded must open it in the Reader"
     );
 
-    // 4. Clicking collapse button `[↙]` returns cleanly to default compact without re-expanding.
-    let collapse_btn = r
-        .cx
-        .debug_bounds("ip-header-preview-expand")
-        .expect("collapse button");
-    r.cx.simulate_click(collapse_btn.center(), Modifiers::default());
-    for _ in 0..4 {
+    // 5. Starting a header title edit from compact expands the top pane.
+    let v = r.view.clone();
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_compact_top_pane(cx)));
+    for _ in 0..2 {
         r.settle_window();
     }
-    assert!(
-        (r.cx.read(|cx| r.view.read(cx).test_header_height()) - HEADER_DEFAULT_COMPACT_H).abs()
-            <= 0.5
-    );
     assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
-
-    // 5. Starting a header title edit expands the top pane.
     let v = r.view.clone();
     r.cx.update(|window, cx| {
         v.update(cx, |v, cx| {
@@ -1087,7 +1207,7 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
     }
     assert!(r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
 
-    // 6. Starting a bottom Info field edit returns top pane to default compact.
+    // 6. Starting a bottom Info field edit returns top pane to compact.
     let v = r.view.clone();
     r.cx.update(|window, cx| {
         v.update(cx, |v, cx| {
@@ -1103,7 +1223,7 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
     );
     assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
 
-    // 7. Starting a bottom creator edit also returns an expanded top pane to default compact.
+    // 7. Starting a bottom creator edit also returns an expanded top pane to compact.
     let v = r.view.clone();
     r.cx.update(|window, cx| {
         v.update(cx, |v, cx| {
@@ -1121,7 +1241,7 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
     );
     assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
 
-    // 8. Clicking a section tab also returns an expanded top pane to default compact.
+    // 8. Clicking a section tab also returns an expanded top pane to compact.
     let v = r.view.clone();
     r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_expand_top_pane(cx)));
     for _ in 0..2 {
@@ -1153,8 +1273,10 @@ fn dark_and_light_mode_parity_across_compact_expanded_splitter_and_accordions(
             cx.notify();
         });
         let tokens = r.cx.read(|cx| r.state.read(cx).build_theme_tokens());
+        let v = r.view.clone();
         r.cx.update(|window, cx| {
             cx.set_global(tokens);
+            v.update(cx, |v, cx| v.test_reset_header_height(cx));
             window.refresh();
         });
         for _ in 0..4 {
@@ -1167,7 +1289,11 @@ fn dark_and_light_mode_parity_across_compact_expanded_splitter_and_accordions(
             "theme global must reflect {mode:?}"
         );
 
-        // Compact state renders cleanly in both Dark and Light mode.
+        // Modest Expanded default renders cleanly in both Dark and Light mode.
+        assert!(
+            r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()),
+            "{mode:?}: default state must be Expanded"
+        );
         assert!(r.cx.debug_bounds("ip-header").is_some());
         assert!(r.cx.debug_bounds("ip-header-preview").is_some());
         let splitter = r
@@ -1180,7 +1306,19 @@ fn dark_and_light_mode_parity_across_compact_expanded_splitter_and_accordions(
         r.cx.simulate_mouse_move(splitter.center(), None, Modifiers::default());
         r.settle_window();
 
-        // Expand top pane via expand button.
+        // Collapse to compact via `[↙]` button, then expand back via `[↗]` button.
+        let collapse_btn = r
+            .cx
+            .debug_bounds("ip-header-preview-expand")
+            .expect("collapse button");
+        r.cx.simulate_click(collapse_btn.center(), Modifiers::default());
+        for _ in 0..4 {
+            r.settle_window();
+        }
+        assert!(
+            !r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()),
+            "{mode:?}: collapse button must return top pane to compact"
+        );
         let expand_btn = r
             .cx
             .debug_bounds("ip-header-preview-expand")
@@ -1215,7 +1353,7 @@ fn dark_and_light_mode_parity_across_compact_expanded_splitter_and_accordions(
         assert!(
             (r.cx.read(|cx| r.view.read(cx).test_header_height()) - HEADER_DEFAULT_COMPACT_H).abs()
                 <= 0.5,
-            "{mode:?}: clicking Info accordion header must return top pane to default compact"
+            "{mode:?}: clicking Info accordion header must return top pane to compact"
         );
         assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
 
@@ -1238,4 +1376,329 @@ fn dark_and_light_mode_parity_across_compact_expanded_splitter_and_accordions(
             "{mode:?}: second click on Info accordion header must re-open it"
         );
     }
+}
+
+fn ajt_ten_author_doi_fields() -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert("itemType".into(), json!("journalArticle"));
+    fields.insert(
+        "title".into(),
+        json!("Long-Term Graft Survival and Immunosuppression Outcomes in Multi-Center Organ Transplantation"),
+    );
+    fields.insert(
+        "publicationTitle".into(),
+        json!("American Journal of Transplantation"),
+    );
+    fields.insert("volume".into(), json!("26"));
+    fields.insert("issue".into(), json!("8"));
+    fields.insert("pages".into(), json!("S214-S320"));
+    fields.insert("date".into(), json!("Jun 2026"));
+    fields.insert("DOI".into(), json!("10.1016/j.ajt.2026.05.721"));
+    fields.insert(
+        "abstractNote".into(),
+        json!(
+            "A comprehensive multi-center cohort analysis of long-term graft survival, medication adherence, \
+             rejection episodes, and biomarker trajectories across adult and pediatric solid-organ transplant \
+             recipients followed over ten years."
+        ),
+    );
+    fields.insert(
+        "creators".into(),
+        json!([
+            { "creatorType": "author", "firstName": "Alice", "lastName": "Alvarez" },
+            { "creatorType": "author", "firstName": "Ben", "lastName": "Bennett" },
+            { "creatorType": "author", "firstName": "Clara", "lastName": "Chen" },
+            { "creatorType": "author", "firstName": "David", "lastName": "Diaz" },
+            { "creatorType": "author", "firstName": "Elena", "lastName": "Evans" },
+            { "creatorType": "author", "firstName": "Farid", "lastName": "Farouk" },
+            { "creatorType": "author", "firstName": "Grace", "lastName": "Gupta" },
+            { "creatorType": "author", "firstName": "Henry", "lastName": "Huang" },
+            { "creatorType": "author", "firstName": "Iris", "lastName": "Ibrahim" },
+            { "creatorType": "author", "firstName": "Jonas", "lastName": "Jensen" }
+        ]),
+    );
+    fields
+}
+
+#[gpui::test]
+fn doi_and_snapshot_header_preview_cards_never_crop_above_action_buttons(
+    cx: &mut TestAppContext,
+) {
+    // 1. DOI item with 10 authors (+4 more), multi-part venue, and no PDF (sciencedirect.com card).
+    let mut r = custom_item_rig(
+        cx,
+        "header-doi-uncropped",
+        ajt_ten_author_doi_fields(),
+        390.0,
+        760.0,
+    );
+
+    assert_eq!(
+        r.cx.read(|cx| r.view.read(cx).test_rendered_header_more_label())
+            .as_deref(),
+        Some("+4 more")
+    );
+
+    for width in [390.0_f32, 500.0_f32] {
+        r.resize_window(width, 760.0);
+        for header_mode in [ItemPaneHeaderMode::Expanded, ItemPaneHeaderMode::Compact] {
+            r.state.update(r.cx, |s, cx| {
+                s.itempane_header_mode = header_mode;
+                cx.notify();
+            });
+            for _ in 0..4 {
+                r.settle_window();
+            }
+
+            let preview_bounds = r
+                .cx
+                .debug_bounds("ip-header-preview")
+                .expect("DOI item must render ip-header-preview card");
+            let action_bounds = r.action_bounds();
+            assert!(
+                !action_bounds.is_empty(),
+                "action row must paint at {width}px ({header_mode:?})"
+            );
+            assert!(
+                f32::from(preview_bounds.size.height) >= 42.0,
+                "DOI preview card must keep full uncropped height >= 42px at {width}px ({header_mode:?}), got {:?}",
+                preview_bounds.size
+            );
+            assert!(
+                f32::from(preview_bounds.bottom()) <= f32::from(action_bounds[0].origin.y) - 4.0,
+                "DOI preview card ({preview_bounds:?}) must sit cleanly above action buttons ({:?}) at {width}px ({header_mode:?})",
+                action_bounds[0]
+            );
+            let header_bounds = r.cx.debug_bounds("ip-header").expect("ip-header");
+            assert!(
+                f32::from(action_bounds[0].bottom()) <= f32::from(header_bounds.bottom()) + 1.0,
+                "action row ({:?}) must remain unclipped inside ip-header ({header_bounds:?}) at {width}px ({header_mode:?})",
+                action_bounds[0]
+            );
+        }
+    }
+
+    // 2. Web Snapshot item (no PDF) also keeps its full uncropped card cleanly above the action row.
+    drop(r);
+    let fixture = TempLibraryFixture::empty("header-snapshot-uncropped").expect("empty fixture");
+    {
+        let db = fixture.open_db().expect("open db");
+        let mut fields = Map::new();
+        fields.insert("itemType".into(), json!("webpage"));
+        fields.insert(
+            "title".into(),
+            json!("Clinical Practice Guidelines for Solid Organ Transplantation"),
+        );
+        fields.insert(
+            "url".into(),
+            json!("https://www.sciencedirect.com/science/article/pii/S1600613526005721"),
+        );
+        fields.insert(
+            "abstractNote".into(),
+            json!("Updated consensus recommendations covering donor selection and post-transplant care."),
+        );
+        create_item(
+            &db,
+            &fields,
+            Some(1),
+            CreateItemOptions {
+                key: Some(CUSTOM_KEY.to_owned()),
+                now_iso: None,
+            },
+        )
+        .map_err(|e| e.to_string())
+        .expect("create webpage item");
+
+        let att_key = "HDRSNAP1";
+        let now = "2026-01-01T00:00:00Z";
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, publication, data, date_added, date_modified, deleted, library_id)
+             VALUES(?, 'attachment', ?, 'Snapshot', '', NULL, NULL, ?, ?, ?, 0, ?)",
+            &[
+                SqlValue::Text(att_key.to_owned()),
+                SqlValue::Text(CUSTOM_KEY.to_owned()),
+                SqlValue::Text(format!(
+                    "{{\"key\":\"{att_key}\",\"itemType\":\"attachment\",\"linkMode\":\"imported_url\",\"title\":\"Snapshot\",\"contentType\":\"text/html\",\"filename\":\"index.html\",\"parentItem\":\"{CUSTOM_KEY}\"}}"
+                )),
+                SqlValue::Text(now.to_owned()),
+                SqlValue::Text(now.to_owned()),
+                SqlValue::Integer(USER_LIBRARY),
+            ],
+        )
+        .expect("insert snapshot attachment item");
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path, url) VALUES(?, 'imported_url', 'text/html', 'storage:index.html', ?)",
+            &[
+                SqlValue::Text(att_key.to_owned()),
+                SqlValue::Text("https://www.sciencedirect.com/science/article/pii/S1600613526005721".to_owned()),
+            ],
+        )
+        .expect("insert snapshot attachment row");
+    }
+
+    let mut snap_rig = open_rig(cx, fixture, 390.0, 760.0);
+    snap_rig.select(CUSTOM_KEY);
+    for header_mode in [ItemPaneHeaderMode::Expanded, ItemPaneHeaderMode::Compact] {
+        snap_rig.state.update(snap_rig.cx, |s, cx| {
+            s.itempane_header_mode = header_mode;
+            cx.notify();
+        });
+        for _ in 0..4 {
+            snap_rig.settle_window();
+        }
+        let preview_bounds = snap_rig
+            .cx
+            .debug_bounds("ip-header-preview")
+            .expect("Web Snapshot item must render ip-header-preview");
+        let action_bounds = snap_rig.action_bounds();
+        assert!(
+            f32::from(preview_bounds.size.height) >= 60.0,
+            "Web Snapshot preview card must remain uncropped ({header_mode:?}, got {:?})",
+            preview_bounds.size
+        );
+        assert!(
+            f32::from(preview_bounds.bottom()) <= f32::from(action_bounds[0].origin.y) - 4.0,
+            "Web Snapshot preview card ({preview_bounds:?}) must sit above action buttons ({:?}) in {header_mode:?}",
+            action_bounds[0]
+        );
+    }
+}
+
+#[gpui::test]
+fn top_and_bottom_panes_render_draggable_vertical_scrollbars_when_overflowing(
+    cx: &mut TestAppContext,
+) {
+    let mut r = custom_item_rig(
+        cx,
+        "header-top-bottom-scrollbars",
+        ajt_ten_author_doi_fields(),
+        390.0,
+        560.0,
+    );
+    for _ in 0..4 {
+        r.settle_window();
+    }
+
+    // 1. Bottom editing pane (`ip-scroll-body`) overflows and renders a draggable scrollbar.
+    let was_expanded = r.cx.read(|cx| r.view.read(cx).test_is_header_expanded());
+    let body_sb = r
+        .cx
+        .read(|cx| r.view.read(cx).test_body_scrollbar_bounds())
+        .expect("overflowing bottom editing pane must paint a vertical scrollbar");
+    assert!(
+        f32::from(body_sb.size.height) > 60.0,
+        "bottom scrollbar track should span the body viewport: {body_sb:?}"
+    );
+
+    let body_x = body_sb.center().x;
+    let body_mid = point(body_x, body_sb.center().y);
+    let body_bottom = point(body_x, body_sb.bottom() - px(2.0));
+    let body_top = point(body_x, body_sb.top() + px(2.0));
+
+    r.cx.simulate_mouse_down(body_mid, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_move(body_bottom, Some(MouseButton::Left), Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_up(body_bottom, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+
+    let body_y_after = r.cx.read(|cx| r.view.read(cx).test_body_scroll_y());
+    assert!(
+        body_y_after > 100.0,
+        "dragging bottom scrollbar to end must scroll body down (got y={body_y_after})"
+    );
+    assert_eq!(
+        r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()),
+        was_expanded,
+        "dragging the bottom pane scrollbar must not collapse or expand the top header"
+    );
+
+    r.cx.simulate_mouse_down(body_bottom, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_move(body_top, Some(MouseButton::Left), Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_up(body_top, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    assert!(
+        r.cx.read(|cx| r.view.read(cx).test_body_scroll_y()) <= 2.0,
+        "dragging bottom scrollbar back to top must return body to y=0"
+    );
+
+    // 2. Top pane (`ip-header`) has no scrollbar while naturally sized, and renders a draggable
+    //    vertical scrollbar once dragged smaller than its content (e.g. 175px).
+    assert!(
+        r.cx.read(|cx| r.view.read(cx).test_header_scrollbar_bounds())
+            .is_none(),
+        "naturally sized header that fits all content must not show a redundant scrollbar"
+    );
+
+    let natural_h = f32::from(
+        r.cx.debug_bounds("ip-header")
+            .expect("natural ip-header")
+            .size
+            .height,
+    );
+    let splitter = r
+        .cx
+        .debug_bounds("ip-header-splitter")
+        .expect("ip-header-splitter");
+    let drag_delta = (natural_h - 175.0).max(40.0);
+    let drag_start = splitter.center();
+    let drag_up = point(drag_start.x, drag_start.y - px(drag_delta));
+    r.cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_move(drag_up, Some(MouseButton::Left), Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_up(drag_up, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+
+    let squished_h = r.cx.read(|cx| r.view.read(cx).test_header_height());
+    assert!(
+        (squished_h - 175.0).abs() <= 3.0,
+        "dragging splitter up should constrain header to ~175px (got {squished_h})"
+    );
+    let header_max_y = r.cx.read(|cx| r.view.read(cx).test_header_max_scroll_y());
+    assert!(
+        header_max_y > 15.0,
+        "constrained 175px header on 10-author DOI item must overflow vertically (max_scroll_y={header_max_y})"
+    );
+
+    let header_sb = r
+        .cx
+        .read(|cx| r.view.read(cx).test_header_scrollbar_bounds())
+        .expect("overflowing top header pane must paint a vertical scrollbar");
+    let hdr_x = header_sb.center().x;
+    let hdr_mid = point(hdr_x, header_sb.center().y);
+    let hdr_bottom = point(hdr_x, header_sb.bottom() - px(2.0));
+    let hdr_top = point(hdr_x, header_sb.top() + px(2.0));
+
+    r.cx.simulate_mouse_down(hdr_mid, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_move(hdr_bottom, Some(MouseButton::Left), Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_up(hdr_bottom, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+
+    let hdr_y_bottom = r.cx.read(|cx| r.view.read(cx).test_header_scroll_y());
+    assert!(
+        hdr_y_bottom >= header_max_y - 4.0 && hdr_y_bottom > 15.0,
+        "dragging top pane scrollbar to bottom must reveal lower header actions (y={hdr_y_bottom}, max={header_max_y})"
+    );
+    assert!(
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()) - squished_h).abs() <= 0.5,
+        "dragging top pane scrollbar must not expand or resize the header"
+    );
+
+    r.cx.simulate_mouse_down(hdr_bottom, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_move(hdr_top, Some(MouseButton::Left), Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_up(hdr_top, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    assert!(
+        r.cx.read(|cx| r.view.read(cx).test_header_scroll_y()) <= 1.5,
+        "dragging top pane scrollbar back to top must return header to y=0"
+    );
 }

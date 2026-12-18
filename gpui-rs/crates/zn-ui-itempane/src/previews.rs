@@ -79,7 +79,7 @@ pub const HEADER_MIN_H: f32 = 110.0;
 pub const HEADER_MINIMAL_THRESHOLD_H: f32 = 158.0;
 pub const HEADER_DEFAULT_COMPACT_H: f32 = 240.0;
 pub const HEADER_STAGE_THRESHOLD_H: f32 = 324.0;
-pub const HEADER_DEFAULT_EXPANDED_H: f32 = 460.0;
+pub const HEADER_DEFAULT_EXPANDED_H: f32 = 356.0;
 pub const HEADER_MAX_H: f32 = 630.0;
 /// Minimum item pane width (at scale 1.0) at which all 7 section tabs display text labels.
 pub const TAB_LABELS_MIN_WIDTH: f32 = 480.0;

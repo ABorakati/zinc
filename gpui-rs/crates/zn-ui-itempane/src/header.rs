@@ -207,7 +207,7 @@ pub fn render_header(
     let show_badge = !is_minimal && h >= 182.0;
     let show_creators = (!is_minimal && h >= 166.0) || view.header_authors_expanded;
     let title_lines: usize = if is_stage {
-        3
+        if h < 390.0 { 2 } else { 3 }
     } else if is_minimal {
         if h >= 136.0 { 2 } else { 1 }
     } else if !has_tall_preview && has_any_preview && h < 260.0 {
@@ -1062,12 +1062,13 @@ pub fn render_header(
         )
     };
 
-    let constrain_h = !editing_title
+    let fixed_h = !editing_title
         && !locate_open
         && !view.header_authors_expanded
-        && !unclamp_non_tall
-        && (has_any_preview || view.header_height_custom);
+        && (has_tall_preview || view.header_height_custom);
     let has_min_h = editing_title || locate_open || view.header_authors_expanded;
+    let stage_fill = fixed_h && is_stage && has_tall_preview;
+    let compact_fill = fixed_h && !is_stage && has_tall_preview;
 
     let identity_col = div()
         .flex()
@@ -1096,11 +1097,11 @@ pub fn render_header(
         div()
             .flex()
             .flex_row()
+            .flex_none()
             .w_full()
             .min_w_0()
             .items_start()
             .gap(px(if very_narrow { 10. } else { 14. }))
-            .when(constrain_h, |d| d.flex_1().min_h_0().overflow_hidden())
             .child(identity_col)
             .when_some(preview_stage, |d, el| d.child(el))
     } else {
@@ -1109,14 +1110,26 @@ pub fn render_header(
             .flex_col()
             .w_full()
             .min_w_0()
-            .when(constrain_h, |d| d.flex_1().min_h_0().overflow_hidden())
+            .when(stage_fill, |d| d.flex_1().min_h_0())
+            .when(!stage_fill, |d| d.flex_none())
             .child(identity_col)
             .when_some(preview_stage, |d, el| d.child(el))
     };
 
-    let mut root = div()
-        .id("ip-header")
-        .debug_selector(|| "ip-header".into())
+    let header_h_cell = Rc::clone(&view.rendered_header_h);
+    let header_h_probe = canvas(
+        move |bounds, _window, _app| {
+            let bh = f32::from(bounds.size.height);
+            if bh >= 1.0 {
+                header_h_cell.set(bh);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full();
+
+    let inner_col = div()
         .flex()
         .flex_col()
         .flex_none()
@@ -1124,21 +1137,58 @@ pub fn render_header(
         .px(px(pad_x))
         .pt(px(pad_top))
         .pb(px(pad_bot))
+        .when(stage_fill, |d| d.h(px(h)))
+        .when(compact_fill, |d| d.min_h(px(h)).justify_between())
+        .when(fixed_h && !has_tall_preview, |d| d.min_h(px(h)))
+        .when(
+            !fixed_h && has_min_h && (has_tall_preview || view.header_height_custom),
+            |d| d.min_h(px(h)),
+        )
+        .child(upper_body)
+        .child(actions_row)
+        .when_some(locate_panel, |d, el| d.child(el));
+
+    let header_scroll_viewport = div()
+        .id("ip-header-scroll")
+        .debug_selector(|| "ip-header-scroll".into())
+        .flex()
+        .flex_col()
+        .w_full()
+        .when(fixed_h, |d| d.flex_1().min_h_0())
+        .when(!fixed_h, |d| d.max_h(px(max_h)))
+        .overflow_y_scroll()
+        .track_scroll(&view.header_scroll)
+        .child(inner_col);
+
+    let header_scrollbar = pane_vertical_scrollbar(
+        "ip-header-scrollbar-grab",
+        &view.header_scroll,
+        Some(Rc::clone(&view.header_scrollbar_bounds)),
+        theme.muted_foreground,
+        |_, _| {},
+    );
+
+    let mut root = div()
+        .id("ip-header")
+        .debug_selector(|| "ip-header".into())
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
         .bg(theme.item_header_bg())
         .rounded_t(px(zn_ui_theme::CARD_INNER_RADIUS))
         .on_click(cx.listener(|this, _ev, _window, cx| {
             this.expand_top_pane(cx);
         }));
 
-    if constrain_h {
+    if fixed_h {
         root = root.h(px(h)).overflow_hidden();
-    } else if has_min_h && (has_any_preview || view.header_height_custom) {
-        root = root.min_h(px(h));
     }
 
-    root.child(upper_body)
-        .child(actions_row)
-        .when_some(locate_panel, |d, el| d.child(el))
+    root.child(header_h_probe)
+        .child(header_scroll_viewport)
+        .child(header_scrollbar)
 }
 
 /// Recessed Astra-style preview stage directly inside the Item Pane top header:
@@ -1527,7 +1577,7 @@ fn render_header_preview_stage(
                                 .mt(px(8.))
                                 .w_full()
                                 .flex_1()
-                                .min_h(px(120.))
+                                .min_h(px(108.))
                                 .rounded(px(10.))
                         };
 
@@ -1558,7 +1608,7 @@ fn render_header_preview_stage(
                                 .mt(px(8.))
                                 .w_full()
                                 .flex_1()
-                                .min_h(px(120.))
+                                .min_h(px(108.))
                                 .rounded(px(10.))
                         };
                         return Some(
@@ -1668,6 +1718,7 @@ fn render_header_preview_stage(
                                 .items_center()
                                 .gap(px(10.))
                                 .w_full()
+                                .when(!is_stage, |d| d.flex_none())
                                 .when(is_stage, |d| d.flex_1().min_h(px(96.)))
                                 .rounded(px(9.))
                                 .border_1()
@@ -1708,6 +1759,7 @@ fn render_header_preview_stage(
                                         .child(
                                             div()
                                                 .text_size(px(12. * theme.scale))
+                                                .line_height(px(17. * theme.scale))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.foreground)
                                                 .truncate()
@@ -1716,6 +1768,7 @@ fn render_header_preview_stage(
                                         .child(
                                             div()
                                                 .text_size(px(11. * theme.scale))
+                                                .line_height(px(16. * theme.scale))
                                                 .text_color(theme.muted_foreground)
                                                 .truncate()
                                                 .child(subtitle),
@@ -1772,7 +1825,7 @@ fn render_header_preview_stage(
                             .mt(px(8.))
                             .w_full()
                             .flex_1()
-                            .min_h(px(120.))
+                            .min_h(px(108.))
                             .rounded(px(10.))
                     };
 
@@ -1870,6 +1923,7 @@ fn render_header_preview_stage(
                         .debug_selector(|| "ip-header-preview".into())
                         .mt(px(8.))
                         .w_full()
+                        .when(!is_stage, |d| d.flex_none())
                         .when(is_stage, |d| d.flex_1().min_h(px(100.)))
                         .overflow_hidden()
                         .rounded(px(9.))
@@ -1915,6 +1969,7 @@ fn render_header_preview_stage(
                                                 .min_w_0()
                                                 .truncate()
                                                 .text_size(px(11. * theme.scale))
+                                                .line_height(px(16. * theme.scale))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.foreground)
                                                 .child(domain_label),
@@ -2007,7 +2062,13 @@ fn render_header_preview_stage(
             .unwrap_or(u)
             .to_owned()
     } else {
-        format!("DOI: {}", doi_opt.unwrap_or(""))
+        let d = doi_opt.unwrap_or("");
+        let bare = d
+            .strip_prefix("https://doi.org/")
+            .or_else(|| d.strip_prefix("http://doi.org/"))
+            .or_else(|| d.strip_prefix("doi.org/"))
+            .unwrap_or(d);
+        format!("doi.org/{bare}")
     };
     let fallback_icon = if url_opt.is_some() {
         "globe"
@@ -2023,6 +2084,7 @@ fn render_header_preview_stage(
             .debug_selector(|| "ip-header-preview".into())
             .mt(px(8.))
             .flex()
+            .flex_none()
             .items_center()
             .gap(px(9.))
             .w_full()
@@ -2031,7 +2093,7 @@ fn render_header_preview_stage(
             .border_color(theme.border_soft)
             .bg(theme.muted)
             .px(px(9.))
-            .py(px(7.))
+            .py(px(8.))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .tooltip(text_tooltip(format!("Open {domain_label}")))
@@ -2052,6 +2114,7 @@ fn render_header_preview_stage(
                     .child(
                         div()
                             .text_size(px(12. * theme.scale))
+                            .line_height(px(17. * theme.scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
                             .truncate()
@@ -2060,6 +2123,7 @@ fn render_header_preview_stage(
                     .child(
                         div()
                             .text_size(px(11. * theme.scale))
+                            .line_height(px(16. * theme.scale))
                             .text_color(theme.muted_foreground)
                             .truncate()
                             .child(subtitle),
@@ -2114,19 +2178,20 @@ impl HeaderPreviewThumb {
     }
 }
 
-/// Draggable right-edge vertical scrollbar for the top header PDF preview.
+/// Draggable right-edge vertical scrollbar overlay for any `ScrollHandle` container.
 ///
-/// Must be added as a child *after* the scroll container so `handle.bounds()` and
-/// `handle.max_offset()` are freshly populated during prepaint.
-fn header_preview_scrollbar(
+/// Must be added as a child *after* the scroll container inside a `.relative()` parent so
+/// `handle.bounds()` and `handle.max_offset()` are freshly populated during prepaint.
+/// Hides automatically (and clears `recorded_bounds`) when content fits (`max_offset.y < 1.0`).
+pub(crate) fn pane_vertical_scrollbar(
+    state_key: &'static str,
     handle: &ScrollHandle,
-    inertia: &ScrollInertia,
-    jump_pending: Rc<Cell<bool>>,
-    recorded_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    recorded_bounds: Option<Rc<RefCell<Option<Bounds<Pixels>>>>>,
     ink: Hsla,
-) -> impl IntoElement {
+    on_scroll: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
     let handle = handle.clone();
-    let inertia = inertia.clone();
+    let on_scroll: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(on_scroll);
     canvas(
         move |_, window, _| {
             let bounds = handle.bounds();
@@ -2135,7 +2200,9 @@ fn header_preview_scrollbar(
             let max_y = f32::from(handle.max_offset().y);
             let offset_y = f32::from(handle.offset().y);
             let Some(thumb) = HeaderPreviewThumb::new(viewport, track, max_y, offset_y) else {
-                *recorded_bounds.borrow_mut() = None;
+                if let Some(ref rec) = recorded_bounds {
+                    *rec.borrow_mut() = None;
+                }
                 return None;
             };
             let strip = Bounds::new(
@@ -2145,7 +2212,9 @@ fn header_preview_scrollbar(
                 ),
                 size(px(HEADER_SCROLLBAR_STRIP_W), px(track)),
             );
-            *recorded_bounds.borrow_mut() = Some(strip);
+            if let Some(ref rec) = recorded_bounds {
+                *rec.borrow_mut() = Some(strip);
+            }
             let hit = window.insert_hitbox(strip, HitboxBehavior::BlockMouseExceptScroll);
             Some((handle, thumb, hit))
         },
@@ -2155,7 +2224,7 @@ fn header_preview_scrollbar(
             };
             let view = window.current_view();
             let drag = window.use_keyed_state(
-                ("header-preview-scrollbar-grab", view),
+                (state_key, view),
                 cx,
                 |_, _| None::<f32>,
             );
@@ -2192,8 +2261,7 @@ fn header_preview_scrollbar(
             let press = drag.clone();
             let down_hit = hit.clone();
             let down_scroll = scroll.clone();
-            let down_inertia = inertia.clone();
-            let down_jump = Rc::clone(&jump_pending);
+            let down_on_scroll = Rc::clone(&on_scroll);
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble
                     && ev.button == MouseButton::Left
@@ -2201,8 +2269,7 @@ fn header_preview_scrollbar(
                 {
                     let pos = f32::from(ev.position.y - origin_y);
                     let grab = thumb.grab(pos);
-                    down_inertia.cancel();
-                    down_jump.set(false);
+                    down_on_scroll(window, cx);
                     press.write(cx, Some(grab));
                     down_scroll(pos, grab);
                     cx.notify(view);
@@ -2211,8 +2278,7 @@ fn header_preview_scrollbar(
             });
 
             let moving = drag.clone();
-            let move_inertia = inertia.clone();
-            let move_jump = Rc::clone(&jump_pending);
+            let move_on_scroll = Rc::clone(&on_scroll);
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture {
                     return;
@@ -2220,8 +2286,7 @@ fn header_preview_scrollbar(
                 if let Some(grab) = *moving.read(cx) {
                     if ev.dragging() {
                         let pos = f32::from(ev.position.y - origin_y);
-                        move_inertia.cancel();
-                        move_jump.set(false);
+                        move_on_scroll(window, cx);
                         scroll(pos, grab);
                         cx.stop_propagation();
                     } else {
@@ -2247,6 +2312,31 @@ fn header_preview_scrollbar(
     )
     .absolute()
     .inset_0()
+    .into_any_element()
+}
+
+/// Draggable right-edge vertical scrollbar for the top header PDF preview.
+///
+/// Must be added as a child *after* the scroll container so `handle.bounds()` and
+/// `handle.max_offset()` are freshly populated during prepaint.
+fn header_preview_scrollbar(
+    handle: &ScrollHandle,
+    inertia: &ScrollInertia,
+    jump_pending: Rc<Cell<bool>>,
+    recorded_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    ink: Hsla,
+) -> AnyElement {
+    let inertia = inertia.clone();
+    pane_vertical_scrollbar(
+        "header-preview-scrollbar-grab",
+        handle,
+        Some(recorded_bounds),
+        ink,
+        move |_, _| {
+            inertia.cancel();
+            jump_pending.set(false);
+        },
+    )
 }
 
 /// Crisp rounded favicon badge: renders the cached site PNG when available, falling back cleanly
@@ -2359,7 +2449,14 @@ pub fn render_header_splitter(
                     } else {
                         let start_y = f32::from(ev.position.y);
                         let _ = down_view.update(cx, |this, cx| {
-                            down_drag.set(Some((start_y, this.header_height)));
+                            let base_h = if this.header_height_custom
+                                || this.selected_has_tall_preview(cx)
+                            {
+                                this.header_height
+                            } else {
+                                this.rendered_header_h.get().max(HEADER_MIN_H)
+                            };
+                            down_drag.set(Some((start_y, base_h)));
                             cx.notify();
                         });
                     }

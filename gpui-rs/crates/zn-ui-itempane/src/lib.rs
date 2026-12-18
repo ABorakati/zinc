@@ -32,7 +32,8 @@ use gpui::{
 use serde_json::{Map, Value, json};
 use zn_db::db::items::{CreateItemOptions, add_related, create_item, remove_related};
 use zn_ui_state::{
-    AppState, ItemSection, MenuAction, PopupMenuItem, SectionDestination, ToastKind,
+    AppState, ItemPaneHeaderMode, ItemSection, MenuAction, PopupMenuItem, SectionDestination,
+    ToastKind,
 };
 use zn_ui_theme::{
     ElasticScroll, ScrollEdges, ScrollInertia, TextInputEvent, ThemeTokens, ZnTextInput,
@@ -40,7 +41,9 @@ use zn_ui_theme::{
 };
 
 use crate::note_toolbar::NotePanel;
-use crate::header::{render_header, render_header_splitter, render_section_tabs};
+use crate::header::{
+    pane_vertical_scrollbar, render_header, render_header_splitter, render_section_tabs,
+};
 use crate::rich_note::{is_rich_zotero_html, parse_note_source, serialize_zotero_note_html};
 use crate::sections::{
     render_abstract_section, render_attachments_section, render_collections_section,
@@ -109,6 +112,8 @@ pub struct ItemPaneView {
     pub(crate) related_search_input: Entity<ZnTextInput>,
     pub(crate) bulk_tag_input: Entity<ZnTextInput>,
     pub(crate) body_scroll: ScrollHandle,
+    pub(crate) body_scrollbar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) panel_scroll: ScrollHandle,
     /// Rubber-band stretch when the item pane's body is scrolled past its top or bottom.
     pub(crate) elastic: ElasticScroll,
     pub(crate) open_note_key: Option<String>,
@@ -120,6 +125,10 @@ pub struct ItemPaneView {
     pub(crate) header_height: f32,
     pub(crate) header_expanded_height: f32,
     pub(crate) header_height_custom: bool,
+    pub(crate) rendered_header_h: Rc<Cell<f32>>,
+    pub(crate) last_header_mode: ItemPaneHeaderMode,
+    pub(crate) header_scroll: ScrollHandle,
+    pub(crate) header_scrollbar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) pane_size: Rc<Cell<(f32, f32)>>,
     pub(crate) header_splitter_drag: Rc<Cell<Option<(f32, f32)>>>,
     pub(crate) header_preview_page: usize,
@@ -279,7 +288,14 @@ impl ItemPaneView {
             hot_call(|| this.on_bulk_tag_input_event(input.clone(), event, cx))
         });
 
-        let initial_key = state.read(cx).primary_selected.clone();
+        let (initial_key, init_mode) = {
+            let s = state.read(cx);
+            (s.primary_selected.clone(), s.itempane_header_mode)
+        };
+        let (init_header_h, init_header_expanded) = match init_mode {
+            ItemPaneHeaderMode::Expanded => (previews::HEADER_DEFAULT_EXPANDED_H, true),
+            ItemPaneHeaderMode::Compact => (previews::HEADER_DEFAULT_COMPACT_H, false),
+        };
         // Edits made within the save delay are written before Zinc quits.
         let sub_quit = cx.on_app_quit(|this: &mut Self, cx| {
             hot_call(|| {
@@ -298,6 +314,8 @@ impl ItemPaneView {
             related_search_input,
             bulk_tag_input,
             body_scroll: ScrollHandle::new(),
+            body_scrollbar_bounds: Rc::new(RefCell::new(None)),
+            panel_scroll: ScrollHandle::new(),
             elastic: ElasticScroll::new(),
             open_note_key: None,
             note_view_mode: NoteViewMode::Rich,
@@ -305,13 +323,17 @@ impl ItemPaneView {
             note_draft_key: None,
             expanded_creators: false,
             header_authors_expanded: false,
-            header_height: previews::HEADER_DEFAULT_COMPACT_H,
+            header_height: init_header_h,
             header_expanded_height: previews::HEADER_DEFAULT_EXPANDED_H,
             header_height_custom: false,
+            rendered_header_h: Rc::new(Cell::new(init_header_h)),
+            last_header_mode: init_mode,
+            header_scroll: ScrollHandle::new(),
+            header_scrollbar_bounds: Rc::new(RefCell::new(None)),
             pane_size: Rc::new(Cell::new((390.0, 760.0))),
             header_splitter_drag: Rc::new(Cell::new(None)),
             header_preview_page: 0,
-            header_preview_expanded: false,
+            header_preview_expanded: init_header_expanded,
             header_preview_scroll: ScrollHandle::new(),
             header_preview_inertia: ScrollInertia::new(),
             header_preview_jump_pending: Rc::new(Cell::new(false)),
@@ -375,13 +397,14 @@ impl ItemPaneView {
     }
 
     fn on_state_changed(&mut self, state: Entity<AppState>, cx: &mut Context<Self>) {
-        let (cur_key, cur_editing_field, editing_note, multi_select) = {
+        let (cur_key, cur_editing_field, editing_note, multi_select, cur_mode) = {
             let s = state.read(cx);
             (
                 s.primary_selected.clone(),
                 s.editing_field.clone(),
                 s.editing_note_key.clone(),
                 s.selected_keys.len() > 1,
+                s.itempane_header_mode,
             )
         };
 
@@ -406,11 +429,19 @@ impl ItemPaneView {
             self.note_draft_key = None;
             self.expanded_creators = false;
             self.header_authors_expanded = false;
-            self.header_height = previews::HEADER_DEFAULT_COMPACT_H;
+            self.last_header_mode = cur_mode;
+            let (def_h, def_exp) = self.default_header_state(cx);
+            self.header_height = def_h;
+            self.header_preview_expanded = def_exp;
+            self.header_expanded_height = previews::HEADER_DEFAULT_EXPANDED_H;
             self.header_height_custom = false;
+            self.rendered_header_h.set(def_h);
+            self.header_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            self.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            *self.header_scrollbar_bounds.borrow_mut() = None;
+            *self.body_scrollbar_bounds.borrow_mut() = None;
             self.header_splitter_drag.set(None);
             self.header_preview_page = 0;
-            self.header_preview_expanded = false;
             self.header_preview_scroll
                 .set_offset(gpui::point(px(0.), px(0.)));
             self.header_preview_inertia.cancel();
@@ -439,12 +470,23 @@ impl ItemPaneView {
                     }
                 }
             }
-        } else if cur_editing_field.is_none() && self.active_edit.is_some() {
-            if let Some((edit_item_key, edit_field, initial_val)) = self.active_edit.take() {
-                let typed = self.edit_snapshot(&edit_field, cx);
-                if should_autosave_snapshot(&edit_field, &typed, &initial_val) {
-                    self.apply_field_or_creator_patch(&edit_item_key, &edit_field, typed, cx);
+        } else {
+            if cur_editing_field.is_none() && self.active_edit.is_some() {
+                if let Some((edit_item_key, edit_field, initial_val)) = self.active_edit.take() {
+                    let typed = self.edit_snapshot(&edit_field, cx);
+                    if should_autosave_snapshot(&edit_field, &typed, &initial_val) {
+                        self.apply_field_or_creator_patch(&edit_item_key, &edit_field, typed, cx);
+                    }
                 }
+            }
+            if cur_mode != self.last_header_mode {
+                self.last_header_mode = cur_mode;
+                let (def_h, def_exp) = self.default_header_state(cx);
+                self.header_height = def_h;
+                self.header_preview_expanded = def_exp;
+                self.header_height_custom = false;
+                self.rendered_header_h.set(def_h);
+                self.header_scroll.set_offset(gpui::point(px(0.), px(0.)));
             }
         }
 
@@ -1889,6 +1931,19 @@ impl ItemPaneView {
             })
     }
 
+    /// Default `(header_height, header_preview_expanded)` from `Settings > Layout`.
+    pub(crate) fn default_header_state(&self, cx: &gpui::App) -> (f32, bool) {
+        match self.state.read(cx).itempane_header_mode {
+            ItemPaneHeaderMode::Expanded => {
+                let max_h = self.max_header_height();
+                let min_stage = previews::HEADER_STAGE_THRESHOLD_H.min(max_h);
+                let h = previews::HEADER_DEFAULT_EXPANDED_H.clamp(min_stage, max_h);
+                (h, h >= previews::HEADER_STAGE_THRESHOLD_H)
+            }
+            ItemPaneHeaderMode::Compact => (previews::HEADER_DEFAULT_COMPACT_H, false),
+        }
+    }
+
     /// Expand the top header pane (triggered by clicking/editing the top pane or clicking expand).
     pub(crate) fn expand_top_pane(&mut self, cx: &mut Context<Self>) {
         if self.selected_has_tall_preview(cx) {
@@ -1896,37 +1951,62 @@ impl ItemPaneView {
             let min_stage = previews::HEADER_STAGE_THRESHOLD_H.min(max_h);
             let target = self.header_expanded_height.clamp(min_stage, max_h);
             let expanded = target >= previews::HEADER_STAGE_THRESHOLD_H;
+            let (def_h, _) = self.default_header_state(cx);
+            let custom = self.state.read(cx).itempane_header_mode != ItemPaneHeaderMode::Expanded
+                || (target - def_h).abs() > 0.5;
             let changed = (self.header_height - target).abs() > 0.5
                 || self.header_preview_expanded != expanded
-                || !self.header_height_custom;
+                || self.header_height_custom != custom;
             self.header_height = target;
             self.header_preview_expanded = expanded;
-            self.header_height_custom = true;
+            self.header_height_custom = custom;
             if changed {
+                self.header_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 cx.notify();
             }
-        } else if !self.header_preview_expanded {
+        } else {
+            let changed = !self.header_preview_expanded || self.header_height_custom;
             self.header_preview_expanded = true;
+            self.header_height_custom = false;
+            if changed {
+                self.header_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Return the top header pane to compact height (`240px`), triggered by clicking/editing below
+    /// or clicking collapse on the preview.
+    pub(crate) fn compact_top_pane(&mut self, cx: &mut Context<Self>) {
+        let custom = self.selected_has_tall_preview(cx)
+            && self.state.read(cx).itempane_header_mode != ItemPaneHeaderMode::Compact;
+        let changed = (self.header_height - previews::HEADER_DEFAULT_COMPACT_H).abs() > 0.5
+            || self.header_preview_expanded
+            || self.header_height_custom != custom;
+        self.header_height = previews::HEADER_DEFAULT_COMPACT_H;
+        self.header_preview_expanded = false;
+        self.header_height_custom = custom;
+        if changed {
+            self.header_scroll.set_offset(gpui::point(px(0.), px(0.)));
             cx.notify();
         }
     }
 
-    /// Return the top header pane to its default compact height (`240px`).
-    pub(crate) fn compact_top_pane(&mut self, cx: &mut Context<Self>) {
-        let changed = (self.header_height - previews::HEADER_DEFAULT_COMPACT_H).abs() > 0.5
-            || self.header_preview_expanded
+    /// Double-click reset on the vertical header splitter: restores the configured default mode.
+    pub(crate) fn reset_header_height(&mut self, cx: &mut Context<Self>) {
+        let (def_h, def_exp) = self.default_header_state(cx);
+        let changed = (self.header_height - def_h).abs() > 0.5
+            || (self.header_expanded_height - previews::HEADER_DEFAULT_EXPANDED_H).abs() > 0.5
+            || self.header_preview_expanded != def_exp
             || self.header_height_custom;
-        self.header_height = previews::HEADER_DEFAULT_COMPACT_H;
-        self.header_preview_expanded = false;
+        self.header_height = def_h;
+        self.header_expanded_height = previews::HEADER_DEFAULT_EXPANDED_H;
+        self.header_preview_expanded = def_exp;
         self.header_height_custom = false;
+        self.header_scroll.set_offset(gpui::point(px(0.), px(0.)));
         if changed {
             cx.notify();
         }
-    }
-
-    /// Double-click reset on the vertical header splitter.
-    pub(crate) fn reset_header_height(&mut self, cx: &mut Context<Self>) {
-        self.compact_top_pane(cx);
     }
 
     /// Update the header height while dragging the vertical header splitter.
@@ -2087,6 +2167,8 @@ impl ItemPaneView {
         *self.rendered_header_more_label.borrow_mut() = None;
         self.rendered_tab_labels.borrow_mut().clear();
         *self.header_preview_scrollbar_bounds.borrow_mut() = None;
+        *self.header_scrollbar_bounds.borrow_mut() = None;
+        *self.body_scrollbar_bounds.borrow_mut() = None;
 
         let content = if let Some(only) = self.only_section {
             // A panel for one section moved out of the item pane.
@@ -2096,6 +2178,7 @@ impl ItemPaneView {
                     self.rendered_sections.push(only);
                     let section = self.render_one_section(only, &detail, &theme, cx);
                     div()
+                        .relative()
                         .flex()
                         .flex_col()
                         .size_full()
@@ -2110,8 +2193,16 @@ impl ItemPaneView {
                                 .min_h_0()
                                 .w_full()
                                 .overflow_y_scroll()
+                                .track_scroll(&self.panel_scroll)
                                 .child(section),
                         )
+                        .child(pane_vertical_scrollbar(
+                            "ip-panel-scrollbar-grab",
+                            &self.panel_scroll,
+                            None,
+                            theme.muted_foreground,
+                            |_, _| {},
+                        ))
                 }
                 _ => render_section_panel_hint(only, multi_count > 1, &theme),
             }
@@ -2214,7 +2305,21 @@ impl ItemPaneView {
                             })
                             .child(render_plugin_sections(self, &detail, &theme, cx))
                             .child(div().h(px(48.)).w_full().flex_none()),
-                    ))
+                    )
+                    .child(pane_vertical_scrollbar(
+                        "ip-body-scrollbar-grab",
+                        &self.body_scroll,
+                        Some(Rc::clone(&self.body_scrollbar_bounds)),
+                        theme.muted_foreground,
+                        {
+                            let pending = Rc::clone(&self.scroll_spy_jump_pending);
+                            let elastic = self.elastic.clone();
+                            move |_, _| {
+                                pending.set(false);
+                                elastic.reset();
+                            }
+                        },
+                    )))
             }
         } else {
             render_empty_state(&theme)

@@ -60,6 +60,8 @@ const MAX_FAST_IN_FLIGHT: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_COLD_IN_FLIGHT: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
+const MAX_FAST_FAVICON_IN_FLIGHT: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_FAVICON_IN_FLIGHT: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_PENDING_QUEUE: usize = 48;
@@ -110,7 +112,8 @@ const SCROLL_IDLE_MULTIPLIER: f32 = 1.6;
 /// Scroll speed threshold (px/s) above which mid-scroll GPU atlas uploads are suppressed completely.
 #[cfg(not(target_arch = "wasm32"))]
 const FLICK_VELOCITY_PX_PER_SEC: f32 = 1400.0;
-/// Maximum number of visible-only PDF thumbnails piggybacked onto an already-painting slow scroll frame.
+/// Maximum number of visible-only PDF thumbnails/favicons piggybacked onto an already-painting
+/// slow scroll frame.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_SLOW_SCROLL_UPLOADS_PER_FRAME: usize = 2;
 /// Maximum number of newly completed thumbnails/favicons promoted into the live caches per paint
@@ -726,6 +729,34 @@ enum FastFinishAction {
     Done,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+enum FastFaviconProbeOutcome {
+    /// Loaded directly from raw BGRA8 `ZNT2` disk cache (~15 µs); no disk write needed.
+    HitZnt2(Arc<RenderImage>),
+    /// Loaded from legacy `site-favicons-v1` PNG disk cache; upgrade to `ZNT2` asynchronously
+    /// after staging and notifying the view.
+    HitPngUpgrade {
+        image: Arc<RenderImage>,
+        znt2_path: PathBuf,
+    },
+    /// Not cached on disk; hand off to Cold network fetch lane.
+    Miss,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum FastFaviconFinishAction {
+    /// Favicon was staged into `ready_favicons` and warrants a coalesced UI notify.
+    Staged {
+        upgrade_znt2: Option<(Arc<RenderImage>, PathBuf)>,
+    },
+    /// Disk miss handed off to `pending_cold_favicons` and claimed a Cold worker slot to spawn.
+    SpawnCold,
+    /// Disk miss queued in `pending_cold_favicons`, deferred while scrolling is active.
+    DeferredForScroll { schedule_settle_wake: bool },
+    /// Handled silently (stale epoch or Cold pool already at capacity).
+    Done,
+}
+
 /// In-memory and demo libraries cannot be opened from a background thread.
 #[cfg(not(target_arch = "wasm32"))]
 fn is_in_memory_db(db_path: &str) -> bool {
@@ -756,13 +787,23 @@ struct CardThumbsInner {
     cold_in_flight: usize,
     favicon_failed: HashSet<String>,
     favicon_active: HashSet<String>,
-    pending_favicons: VecDeque<String>,
-    /// The hosts of `pending_favicons`.
-    pending_favicon_keys: HashSet<String>,
-    favicon_in_flight: usize,
+    /// Fast disk-cache probe queue for site favicons (`ZNT2` / legacy PNG reads), completely
+    /// decoupled from cold HTTP network fetches and never paused or wiped during scroll.
+    pending_fast_favicons: VecDeque<String>,
+    /// Hosts currently queued in `pending_fast_favicons`.
+    pending_fast_favicon_keys: HashSet<String>,
+    fast_favicon_in_flight: usize,
+    /// Cold network favicon fetch queue (`ureq` HTTP requests), fed by Fast lane disk misses.
+    pending_cold_favicons: VecDeque<String>,
+    /// Hosts currently queued in `pending_cold_favicons`.
+    pending_cold_favicon_keys: HashSet<String>,
+    cold_favicon_in_flight: usize,
     /// Attachment keys currently visible (plus near-viewport buffer) in the card list, used to
     /// prioritize both background decoding and UI-thread GPU cache promotion.
     visible_att_keys: HashSet<String>,
+    /// Site hosts currently visible (plus near-viewport buffer) in the card list, used to
+    /// prioritize both background favicon decoding/fetching and UI-thread GPU cache promotion.
+    visible_favicon_hosts: HashSet<String>,
     /// Completed PDF thumbnails staged for frame-paced promotion into `pdf_cache` so a burst of
     /// disk-cache hits never forces dozens of synchronous GPU uploads in one frame.
     ready_pdf: VecDeque<(PdfThumbKey, WeightedImage)>,
@@ -809,10 +850,14 @@ impl CardThumbsInner {
             cold_in_flight: 0,
             favicon_failed: HashSet::new(),
             favicon_active: HashSet::new(),
-            pending_favicons: VecDeque::new(),
-            pending_favicon_keys: HashSet::new(),
-            favicon_in_flight: 0,
+            pending_fast_favicons: VecDeque::new(),
+            pending_fast_favicon_keys: HashSet::new(),
+            fast_favicon_in_flight: 0,
+            pending_cold_favicons: VecDeque::new(),
+            pending_cold_favicon_keys: HashSet::new(),
+            cold_favicon_in_flight: 0,
             visible_att_keys: HashSet::new(),
+            visible_favicon_hosts: HashSet::new(),
             ready_pdf: VecDeque::new(),
             ready_pdf_keys: HashSet::new(),
             ready_favicons: VecDeque::new(),
@@ -1028,40 +1073,131 @@ impl CardThumbsInner {
         Some(job)
     }
 
-    /// Move a queued favicon request to the back. Returns `false` when `host` is not queued.
-    fn bump_pending_favicon(&mut self, host: &str) -> bool {
-        if !self.pending_favicon_keys.contains(host) {
+    /// Move a queued fast-lane favicon request to the back. Returns `false` when not queued.
+    fn bump_pending_fast_favicon(&mut self, host: &str) -> bool {
+        if !self.pending_fast_favicon_keys.contains(host) {
             return false;
         }
-        if self.pending_favicons.back().is_some_and(|h| h == host) {
+        if self.pending_fast_favicons.back().is_some_and(|h| h == host) {
             return true;
         }
-        if let Some(pos) = self.pending_favicons.iter().position(|h| h == host)
-            && let Some(queued) = self.pending_favicons.remove(pos)
+        if let Some(pos) = self.pending_fast_favicons.iter().position(|h| h == host)
+            && let Some(queued) = self.pending_fast_favicons.remove(pos)
         {
-            self.pending_favicons.push_back(queued);
+            self.pending_fast_favicons.push_back(queued);
         }
         true
     }
 
-    /// Queue a favicon request at the back, dropping the oldest past `MAX_PENDING_QUEUE`.
-    fn push_pending_favicon(&mut self, host: String) {
-        if self.bump_pending_favicon(&host) {
+    /// Queue a fast-lane favicon disk-probe request at the back, evicting oldest off-screen hosts
+    /// before visible hosts past `cap`.
+    fn push_pending_fast_favicon_with_cap(&mut self, host: String, cap: usize) {
+        if self.bump_pending_fast_favicon(&host) {
             return;
         }
-        while self.pending_favicons.len() >= MAX_PENDING_QUEUE
-            && let Some(old) = self.pending_favicons.pop_front()
-        {
-            self.pending_favicon_keys.remove(&old);
+        while self.pending_fast_favicons.len() >= cap {
+            let evict_pos = if !self.visible_favicon_hosts.is_empty() {
+                self.pending_fast_favicons
+                    .iter()
+                    .position(|queued| !self.visible_favicon_hosts.contains(queued))
+            } else {
+                None
+            };
+            let removed = match evict_pos {
+                Some(pos) => self.pending_fast_favicons.remove(pos),
+                None => self.pending_fast_favicons.pop_front(),
+            };
+            if let Some(old) = removed {
+                self.pending_fast_favicon_keys.remove(&old);
+            } else {
+                break;
+            }
         }
-        self.pending_favicon_keys.insert(host.clone());
-        self.pending_favicons.push_back(host);
+        self.pending_fast_favicon_keys.insert(host.clone());
+        self.pending_fast_favicons.push_back(host);
     }
 
-    /// Take the newest queued favicon request.
-    fn pop_pending_favicon(&mut self) -> Option<String> {
-        let host = self.pending_favicons.pop_back()?;
-        self.pending_favicon_keys.remove(&host);
+    fn push_pending_fast_favicon(&mut self, host: String) {
+        self.push_pending_fast_favicon_with_cap(host, MAX_PENDING_QUEUE);
+    }
+
+    /// Take the newest queued fast-lane favicon request, preferring currently visible hosts first.
+    fn pop_pending_fast_favicon(&mut self) -> Option<String> {
+        let host = if !self.visible_favicon_hosts.is_empty()
+            && let Some(pos) = self
+                .pending_fast_favicons
+                .iter()
+                .rposition(|h| self.visible_favicon_hosts.contains(h))
+        {
+            self.pending_fast_favicons.remove(pos)?
+        } else {
+            self.pending_fast_favicons.pop_back()?
+        };
+        self.pending_fast_favicon_keys.remove(&host);
+        Some(host)
+    }
+
+    /// Move a queued cold-lane favicon request to the back. Returns `false` when not queued.
+    fn bump_pending_cold_favicon(&mut self, host: &str) -> bool {
+        if !self.pending_cold_favicon_keys.contains(host) {
+            return false;
+        }
+        if self.pending_cold_favicons.back().is_some_and(|h| h == host) {
+            return true;
+        }
+        if let Some(pos) = self.pending_cold_favicons.iter().position(|h| h == host)
+            && let Some(queued) = self.pending_cold_favicons.remove(pos)
+        {
+            self.pending_cold_favicons.push_back(queued);
+        }
+        true
+    }
+
+    /// Queue a cold-lane favicon network request at the back, evicting oldest off-screen hosts
+    /// before visible hosts past `cap`.
+    fn push_pending_cold_favicon_with_cap(&mut self, host: String, cap: usize) {
+        if self.bump_pending_cold_favicon(&host) {
+            return;
+        }
+        while self.pending_cold_favicons.len() >= cap {
+            let evict_pos = if !self.visible_favicon_hosts.is_empty() {
+                self.pending_cold_favicons
+                    .iter()
+                    .position(|queued| !self.visible_favicon_hosts.contains(queued))
+            } else {
+                None
+            };
+            let removed = match evict_pos {
+                Some(pos) => self.pending_cold_favicons.remove(pos),
+                None => self.pending_cold_favicons.pop_front(),
+            };
+            if let Some(old) = removed {
+                self.pending_cold_favicon_keys.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.pending_cold_favicon_keys.insert(host.clone());
+        self.pending_cold_favicons.push_back(host);
+    }
+
+    fn push_pending_cold_favicon(&mut self, host: String) {
+        self.push_pending_cold_favicon_with_cap(host, MAX_PENDING_QUEUE);
+    }
+
+    /// Take the newest queued cold-lane favicon request, preferring currently visible hosts first.
+    fn pop_pending_cold_favicon(&mut self) -> Option<String> {
+        let host = if !self.visible_favicon_hosts.is_empty()
+            && let Some(pos) = self
+                .pending_cold_favicons
+                .iter()
+                .rposition(|h| self.visible_favicon_hosts.contains(h))
+        {
+            self.pending_cold_favicons.remove(pos)?
+        } else {
+            self.pending_cold_favicons.pop_back()?
+        };
+        self.pending_cold_favicon_keys.remove(&host);
         Some(host)
     }
 
@@ -1130,22 +1266,66 @@ impl CardThumbsInner {
         Some((key, image))
     }
 
-    fn push_ready_favicon(&mut self, host: String, image: WeightedImage) {
+    fn push_ready_favicon_with_cap(&mut self, host: String, image: WeightedImage, cap: usize) {
         if !self.ready_favicon_keys.insert(host.clone()) {
             if let Some(slot) = self.ready_favicons.iter_mut().find(|(h, _)| h == &host) {
                 slot.1 = image;
             }
             return;
         }
-        while self.ready_favicons.len() >= MAX_READY_QUEUE
-            && let Some((old_host, _)) = self.ready_favicons.pop_front()
-        {
-            self.ready_favicon_keys.remove(&old_host);
+        while self.ready_favicons.len() >= cap {
+            let evict_pos = if !self.visible_favicon_hosts.is_empty() {
+                self.ready_favicons
+                    .iter()
+                    .position(|(h, _)| !self.visible_favicon_hosts.contains(h))
+            } else {
+                None
+            };
+            let removed = match evict_pos {
+                Some(pos) => self.ready_favicons.remove(pos),
+                None => self.ready_favicons.pop_front(),
+            };
+            if let Some((old_host, _)) = removed {
+                self.ready_favicon_keys.remove(&old_host);
+            } else {
+                break;
+            }
         }
         self.ready_favicons.push_back((host, image));
     }
 
+    fn push_ready_favicon(&mut self, host: String, image: WeightedImage) {
+        self.push_ready_favicon_with_cap(host, image, MAX_READY_QUEUE);
+    }
+
+    /// Pop the newest staged site favicon that is currently visible on screen. Never pops
+    /// off-screen items (used during slow reading scroll and visible-first settled promotion).
+    fn pop_ready_visible_favicon_only(&mut self) -> Option<(String, WeightedImage)> {
+        if self.visible_favicon_hosts.is_empty() {
+            return None;
+        }
+        let pos = self
+            .ready_favicons
+            .iter()
+            .rposition(|(h, _)| self.visible_favicon_hosts.contains(h))?;
+        let (host, image) = self.ready_favicons.remove(pos)?;
+        self.ready_favicon_keys.remove(&host);
+        Some((host, image))
+    }
+
+    /// Pop the next staged site favicon for GPU promotion: visible hosts first, then newest
+    /// off-screen entries (trimming stale off-screen backlog past half the cap).
     fn pop_ready_favicon(&mut self) -> Option<(String, WeightedImage)> {
+        if let Some(vis) = self.pop_ready_visible_favicon_only() {
+            return Some(vis);
+        }
+        if !self.visible_favicon_hosts.is_empty() {
+            while self.ready_favicons.len() > MAX_READY_QUEUE / 2
+                && let Some((stale_host, _)) = self.ready_favicons.pop_front()
+            {
+                self.ready_favicon_keys.remove(&stale_host);
+            }
+        }
         let (host, image) = self.ready_favicons.pop_back()?;
         self.ready_favicon_keys.remove(&host);
         Some((host, image))
@@ -1156,8 +1336,10 @@ impl CardThumbsInner {
         self.pending_fast_keys.clear();
         self.pending_cold_pdf.clear();
         self.pending_cold_keys.clear();
-        self.pending_favicons.clear();
-        self.pending_favicon_keys.clear();
+        self.pending_fast_favicons.clear();
+        self.pending_fast_favicon_keys.clear();
+        self.pending_cold_favicons.clear();
+        self.pending_cold_favicon_keys.clear();
     }
 
     fn clear_ready(&mut self) {
@@ -1228,6 +1410,7 @@ impl CardThumbs {
                 guard.favicon_failed.clear();
                 guard.favicon_active.clear();
                 guard.visible_att_keys.clear();
+                guard.visible_favicon_hosts.clear();
                 guard.last_scroll_interval_ms = None;
                 guard.last_velocity_sample_at = None;
                 guard.scroll_velocity_px_s = 0.0;
@@ -1343,6 +1526,37 @@ impl CardThumbs {
         }
     }
 
+    /// Update the set of currently visible site favicon hosts so both background decoding/fetching
+    /// and UI-thread promotion prioritize cards on screen.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_visible_favicon_hosts<S: AsRef<str>>(
+        &self,
+        hosts: impl IntoIterator<Item = S>,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = hosts;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.visible_favicon_hosts.clear();
+                for host in hosts {
+                    let trimmed = host.as_ref().trim();
+                    if !trimmed.is_empty() {
+                        if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+                            guard.visible_favicon_hosts.insert(trimmed.to_owned());
+                        } else {
+                            guard
+                                .visible_favicon_hosts
+                                .insert(trimmed.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Record active scroll motion (without pixel delta) so worker repaints defer until scrolling
     /// settles past the adaptive idle gate.
     pub(crate) fn note_scroll_activity(&self, cx: &mut Context<ItemsPaneView>) {
@@ -1376,10 +1590,11 @@ impl CardThumbs {
     /// gate:
     /// - Fast flick (`velocity >= 1400 px/s` while scrolling): promotes `0` items.
     /// - Slow reading scroll (`velocity < 1400 px/s` while scrolling): piggybacks up to `2`
-    ///   visible-only PDF thumbnails onto the frame GPUI is already painting (never off-screen,
-    ///   never scheduling extra animation frames).
-    /// - Settled/idle: drains up to `idle_max_uploads` (6) items (visible first, then off-screen
-    ///   and favicons), stopping early if the per-frame time budget is reached.
+    ///   visible-only PDF thumbnails/favicons onto the frame GPUI is already painting (never
+    ///   off-screen, never scheduling extra animation frames).
+    /// - Settled/idle: drains up to `idle_max_uploads` (6) items (visible PDFs & visible favicons
+    ///   first, then off-screen PDFs & off-screen favicons), stopping early if the per-frame time
+    ///   budget is reached.
     #[cfg(not(target_arch = "wasm32"))]
     fn promote_ready_batch_at(
         &self,
@@ -1423,16 +1638,24 @@ impl CardThumbs {
                         return (promoted, false);
                     }
                     let pdf = guard.pop_ready_visible_pdf_only();
-                    (pdf, None, false)
+                    let fav = if pdf.is_none() {
+                        guard.pop_ready_visible_favicon_only()
+                    } else {
+                        None
+                    };
+                    (pdf, fav, false)
                 } else {
                     if guard.is_scrolling_at(now) {
                         return (promoted, false);
                     }
-                    let pdf = guard.pop_ready_pdf();
-                    let fav = if pdf.is_none() {
-                        guard.pop_ready_favicon()
+                    let (pdf, fav) = if let Some(vis_pdf) = guard.pop_ready_visible_pdf_only() {
+                        (Some(vis_pdf), None)
+                    } else if let Some(vis_fav) = guard.pop_ready_visible_favicon_only() {
+                        (None, Some(vis_fav))
+                    } else if let Some(off_pdf) = guard.pop_ready_pdf() {
+                        (Some(off_pdf), None)
                     } else {
-                        None
+                        (None, guard.pop_ready_favicon())
                     };
                     let more = !guard.ready_pdf.is_empty() || !guard.ready_favicons.is_empty();
                     (pdf, fav, more)
@@ -1657,14 +1880,22 @@ impl CardThumbs {
             if !fetch_enabled {
                 return;
             }
-            let host_norm = host.trim().to_ascii_lowercase();
-            // Zero-Mutex UI-thread hot path: already-decoded favicons return immediately.
-            if !is_fetchable_host(&host_norm) || self.favicon_cache.contains_key(host_norm.as_str())
-            {
-                return;
-            }
+            // Zero-Mutex, zero-allocation UI-thread hot path for already-decoded favicons.
+            let trimmed = host.trim();
+            let host_norm = if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+                if !is_fetchable_host(trimmed) || self.favicon_cache.contains_key(trimmed) {
+                    return;
+                }
+                trimmed.to_owned()
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                if !is_fetchable_host(&lower) || self.favicon_cache.contains_key(lower.as_str()) {
+                    return;
+                }
+                lower
+            };
 
-            let (deferred, schedule_settle_wake, should_spawn) = {
+            let (spawn_fast, spawn_cold, schedule_settle_wake) = {
                 let Ok(mut guard) = self.inner.lock() else {
                     return;
                 };
@@ -1674,39 +1905,96 @@ impl CardThumbs {
                 {
                     return;
                 }
-                if guard.is_scrolling() {
-                    let schedule = guard.mark_deferred_after_scroll();
-                    (true, schedule, false)
+                if guard.bump_pending_cold_favicon(&host_norm) {
+                    if guard.is_scrolling() {
+                        let schedule = guard.mark_deferred_after_scroll();
+                        (false, false, schedule)
+                    } else if guard.cold_favicon_in_flight < MAX_FAVICON_IN_FLIGHT {
+                        guard.cold_favicon_in_flight += 1;
+                        (false, true, false)
+                    } else {
+                        (false, false, false)
+                    }
                 } else {
-                    guard.push_pending_favicon(host_norm);
-                    let spawn = if guard.favicon_in_flight < MAX_FAVICON_IN_FLIGHT {
-                        guard.favicon_in_flight += 1;
+                    // Fast disk-cache lane is NEVER deferred or cleared during scroll.
+                    if !guard.bump_pending_fast_favicon(&host_norm) {
+                        guard.push_pending_fast_favicon(host_norm);
+                    }
+                    let spawn = if guard.fast_favicon_in_flight < MAX_FAST_FAVICON_IN_FLIGHT {
+                        guard.fast_favicon_in_flight += 1;
                         true
                     } else {
                         false
                     };
-                    (false, false, spawn)
+                    (spawn, false, false)
                 }
             };
-            if deferred {
-                if schedule_settle_wake {
-                    spawn_scroll_settle_wake_ctx(Arc::clone(&self.inner), cx);
-                }
-                return;
-            }
 
-            if should_spawn {
+            if schedule_settle_wake {
+                spawn_scroll_settle_wake_ctx(Arc::clone(&self.inner), cx);
+            }
+            if spawn_cold {
+                spawn_cold_favicon_worker_ctx(
+                    Arc::clone(&self.inner),
+                    Arc::clone(&self.favicon_cache),
+                    cx,
+                );
+            }
+            if spawn_fast {
                 let inner = Arc::clone(&self.inner);
                 let favicon_cache = Arc::clone(&self.favicon_cache);
                 cx.spawn(
                     async move |this: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
                         loop {
-                            let (epoch, host_job) = match pop_next_favicon_job(&inner, &favicon_cache)
-                            {
-                                NextJob::Run(epoch, host_job) => (epoch, host_job),
-                                NextJob::PausedForScroll {
+                            let Some((epoch, host_job)) =
+                                pop_next_fast_favicon_job(&inner, &favicon_cache)
+                            else {
+                                break;
+                            };
+                            let key = host_job.clone();
+                            let probed = cx
+                                .background_executor()
+                                .spawn_with_priority(Priority::Low, async move {
+                                    probe_fast_favicon_cache(&host_job)
+                                })
+                                .await;
+                            match finish_fast_favicon_job(&inner, epoch, key, probed) {
+                                FastFaviconFinishAction::Staged { upgrade_znt2 } => {
+                                    if !notify_view(&inner, &this, cx) {
+                                        release_fast_favicon_worker(&inner);
+                                        break;
+                                    }
+                                    // Upgrade legacy PNG disk cache to raw BGRA8 ZNT2 AFTER
+                                    // staging and notifying the view so disk writes never delay
+                                    // first paint.
+                                    if let Some((img, znt2_path)) = upgrade_znt2 {
+                                        cx.background_executor()
+                                            .spawn_with_priority(Priority::Low, async move {
+                                                save_render_image_znt2(&img, &znt2_path);
+                                            })
+                                            .await;
+                                    }
+                                }
+                                FastFaviconFinishAction::SpawnCold => {
+                                    if this.upgrade().is_none() {
+                                        release_cold_favicon_worker(&inner);
+                                        release_fast_favicon_worker(&inner);
+                                        break;
+                                    }
+                                    spawn_cold_favicon_worker_async(
+                                        Arc::clone(&inner),
+                                        Arc::clone(&favicon_cache),
+                                        this.clone(),
+                                        cx,
+                                    );
+                                }
+                                FastFaviconFinishAction::DeferredForScroll {
                                     schedule_settle_wake,
                                 } => {
+                                    if this.upgrade().is_none() {
+                                        release_fast_favicon_worker(&inner);
+                                        break;
+                                    }
                                     if schedule_settle_wake {
                                         spawn_scroll_settle_wake_async(
                                             Arc::clone(&inner),
@@ -1714,26 +2002,13 @@ impl CardThumbs {
                                             cx,
                                         );
                                     }
-                                    break;
                                 }
-                                NextJob::Empty => break,
-                            };
-                            let key = host_job.clone();
-                            let fetched = cx
-                                .background_executor()
-                                .spawn_with_priority(Priority::Low, async move {
-                                    load_or_fetch_favicon(&host_job)
-                                })
-                                .await;
-                            let staged = finish_favicon_job(&inner, epoch, key, fetched);
-                            if staged {
-                                if !notify_view(&inner, &this, cx) {
-                                    release_favicon_worker(&inner);
-                                    break;
+                                FastFaviconFinishAction::Done => {
+                                    if this.upgrade().is_none() {
+                                        release_fast_favicon_worker(&inner);
+                                        break;
+                                    }
                                 }
-                            } else if this.upgrade().is_none() {
-                                release_favicon_worker(&inner);
-                                break;
                             }
                         }
                     },
@@ -1741,6 +2016,20 @@ impl CardThumbs {
                 .detach();
             }
         }
+    }
+
+    /// Lock-free check whether a decoded site favicon for `host` is already in cache.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(dead_code, reason = "directional favicon prefetch is native-only")
+    )]
+    pub(crate) fn has_cached_site_favicon(&self, host: &str) -> bool {
+        let trimmed = host.trim();
+        if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            return self.favicon_cache.contains_key(trimmed);
+        }
+        let key = trimmed.to_ascii_lowercase();
+        self.favicon_cache.contains_key(key.as_str())
     }
 
     /// Lock-free check whether the exact quantized width bucket for `tile_w` is already in cache.
@@ -1828,6 +2117,7 @@ async fn run_scroll_settle_wake(
             std::mem::take(&mut guard.deferred_after_scroll)
                 || !guard.ready_pdf.is_empty()
                 || !guard.ready_favicons.is_empty()
+                || !guard.pending_cold_favicons.is_empty()
         };
         if should_notify {
             let _ = this.update(cx, |_view, cx| cx.notify());
@@ -2097,8 +2387,89 @@ fn spawn_cold_pdf_worker(
     .detach();
 }
 
+/// Pop the next queued fast-lane favicon disk-cache probe job.
+/// Fast favicon workers never drop `pending_fast_favicons` or pause mid-scroll, and never block
+/// on cold HTTP fetches.
 #[cfg(not(target_arch = "wasm32"))]
-fn pop_next_favicon_job(
+fn pop_next_fast_favicon_job(
+    inner: &Arc<Mutex<CardThumbsInner>>,
+    favicon_cache: &FaviconCache,
+) -> Option<(u64, String)> {
+    let Ok(mut guard) = inner.lock() else {
+        return None;
+    };
+    while let Some(host) = guard.pop_pending_fast_favicon() {
+        if favicon_cache.contains_key(host.as_str())
+            || guard.favicon_failed.contains(&host)
+            || guard.favicon_active.contains(&host)
+            || guard.ready_favicon_keys.contains(&host)
+            || guard.pending_cold_favicon_keys.contains(&host)
+        {
+            continue;
+        }
+        guard.favicon_active.insert(host.clone());
+        return Some((guard.generation, host));
+    }
+    guard.fast_favicon_in_flight = guard.fast_favicon_in_flight.saturating_sub(1);
+    None
+}
+
+/// Complete a fast-lane favicon disk probe: stage hits directly into `ready_favicons`, or hand
+/// disk misses off to the Cold network fetch lane without blocking Fast workers.
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_fast_favicon_job(
+    inner: &Arc<Mutex<CardThumbsInner>>,
+    epoch: u64,
+    host: String,
+    outcome: FastFaviconProbeOutcome,
+) -> FastFaviconFinishAction {
+    let Ok(mut guard) = inner.lock() else {
+        return FastFaviconFinishAction::Done;
+    };
+    if guard.generation != epoch {
+        return FastFaviconFinishAction::Done;
+    }
+    guard.favicon_active.remove(&host);
+    match outcome {
+        FastFaviconProbeOutcome::HitZnt2(img) => {
+            guard.push_ready_favicon(host, WeightedImage::new(img));
+            FastFaviconFinishAction::Staged { upgrade_znt2: None }
+        }
+        FastFaviconProbeOutcome::HitPngUpgrade { image, znt2_path } => {
+            guard.push_ready_favicon(host, WeightedImage::new(image.clone()));
+            FastFaviconFinishAction::Staged {
+                upgrade_znt2: Some((image, znt2_path)),
+            }
+        }
+        FastFaviconProbeOutcome::Miss => {
+            guard.push_pending_cold_favicon(host);
+            if guard.is_scrolling() {
+                let schedule_settle_wake = guard.mark_deferred_after_scroll();
+                FastFaviconFinishAction::DeferredForScroll {
+                    schedule_settle_wake,
+                }
+            } else if guard.cold_favicon_in_flight < MAX_FAVICON_IN_FLIGHT {
+                guard.cold_favicon_in_flight += 1;
+                FastFaviconFinishAction::SpawnCold
+            } else {
+                FastFaviconFinishAction::Done
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn release_fast_favicon_worker(inner: &Arc<Mutex<CardThumbsInner>>) {
+    if let Ok(mut guard) = inner.lock() {
+        guard.fast_favicon_in_flight = guard.fast_favicon_in_flight.saturating_sub(1);
+    }
+}
+
+/// Pop the next queued cold-lane favicon network fetch job. Pauses starting new 3s HTTP requests
+/// while actively scrolling WITHOUT wiping `pending_cold_favicons`, so queued hosts resume as
+/// soon as scrolling settles.
+#[cfg(not(target_arch = "wasm32"))]
+fn pop_next_cold_favicon_job(
     inner: &Arc<Mutex<CardThumbsInner>>,
     favicon_cache: &FaviconCache,
 ) -> NextJob<String> {
@@ -2106,17 +2477,13 @@ fn pop_next_favicon_job(
         return NextJob::Empty;
     };
     if guard.is_scrolling() {
-        if !guard.pending_favicons.is_empty() {
-            guard.pending_favicons.clear();
-            guard.pending_favicon_keys.clear();
-        }
         let schedule_settle_wake = guard.mark_deferred_after_scroll();
-        guard.favicon_in_flight = guard.favicon_in_flight.saturating_sub(1);
+        guard.cold_favicon_in_flight = guard.cold_favicon_in_flight.saturating_sub(1);
         return NextJob::PausedForScroll {
             schedule_settle_wake,
         };
     }
-    while let Some(host) = guard.pop_pending_favicon() {
+    while let Some(host) = guard.pop_pending_cold_favicon() {
         if favicon_cache.contains_key(host.as_str())
             || guard.favicon_failed.contains(&host)
             || guard.favicon_active.contains(&host)
@@ -2127,14 +2494,14 @@ fn pop_next_favicon_job(
         guard.favicon_active.insert(host.clone());
         return NextJob::Run(guard.generation, host);
     }
-    guard.favicon_in_flight = guard.favicon_in_flight.saturating_sub(1);
+    guard.cold_favicon_in_flight = guard.cold_favicon_in_flight.saturating_sub(1);
     NextJob::Empty
 }
 
-/// Stage a finished favicon for frame-paced cache insertion. Returns `true` when an image was
-/// staged and warrants a coalesced UI repaint.
+/// Stage a finished cold-lane network favicon for frame-paced cache insertion. Returns `true`
+/// when an image was staged and warrants a coalesced UI repaint.
 #[cfg(not(target_arch = "wasm32"))]
-fn finish_favicon_job(
+fn finish_cold_favicon_job(
     inner: &Arc<Mutex<CardThumbsInner>>,
     epoch: u64,
     host: String,
@@ -2157,10 +2524,93 @@ fn finish_favicon_job(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn release_favicon_worker(inner: &Arc<Mutex<CardThumbsInner>>) {
+fn release_cold_favicon_worker(inner: &Arc<Mutex<CardThumbsInner>>) {
     if let Ok(mut guard) = inner.lock() {
-        guard.favicon_in_flight = guard.favicon_in_flight.saturating_sub(1);
+        guard.cold_favicon_in_flight = guard.cold_favicon_in_flight.saturating_sub(1);
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn run_cold_favicon_worker(
+    inner: Arc<Mutex<CardThumbsInner>>,
+    favicon_cache: Arc<FaviconCache>,
+    this: WeakEntity<ItemsPaneView>,
+    cx: &mut AsyncApp,
+) {
+    loop {
+        let (epoch, host_job) = match pop_next_cold_favicon_job(&inner, &favicon_cache) {
+            NextJob::Run(epoch, host_job) => (epoch, host_job),
+            NextJob::PausedForScroll {
+                schedule_settle_wake,
+            } => {
+                if schedule_settle_wake {
+                    spawn_scroll_settle_wake_async(Arc::clone(&inner), this.clone(), cx);
+                }
+                break;
+            }
+            NextJob::Empty => break,
+        };
+        let key = host_job.clone();
+        let fetched = cx
+            .background_executor()
+            .spawn_with_priority(Priority::Low, async move {
+                fetch_cold_favicon_network(&host_job)
+            })
+            .await;
+        let (img_opt, png_bytes_opt) = match fetched {
+            Some((img, png_bytes)) => (Some(img), Some(png_bytes)),
+            None => (None, None),
+        };
+        let staged = finish_cold_favicon_job(&inner, epoch, key.clone(), img_opt.clone());
+        if staged {
+            if !notify_view(&inner, &this, cx) {
+                release_cold_favicon_worker(&inner);
+                break;
+            }
+            // Write PNG + ZNT2 disk caches AFTER staging and notifying the view so disk write
+            // latency never delays first paint.
+            if let (Some(img), Some(png_bytes)) = (img_opt, png_bytes_opt) {
+                let png_path = favicon_cache_path(&key);
+                let znt2_path = favicon_znt2_cache_path(&key);
+                cx.background_executor()
+                    .spawn_with_priority(Priority::Low, async move {
+                        save_bytes_atomic(&png_path, &png_bytes);
+                        save_render_image_znt2(&img, &znt2_path);
+                    })
+                    .await;
+            }
+        } else if this.upgrade().is_none() {
+            release_cold_favicon_worker(&inner);
+            break;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_cold_favicon_worker_ctx(
+    inner: Arc<Mutex<CardThumbsInner>>,
+    favicon_cache: Arc<FaviconCache>,
+    cx: &mut Context<ItemsPaneView>,
+) {
+    cx.spawn(
+        async move |this: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
+            run_cold_favicon_worker(inner, favicon_cache, this, cx).await;
+        },
+    )
+    .detach();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_cold_favicon_worker_async(
+    inner: Arc<Mutex<CardThumbsInner>>,
+    favicon_cache: Arc<FaviconCache>,
+    this: WeakEntity<ItemsPaneView>,
+    cx: &mut AsyncApp,
+) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        run_cold_favicon_worker(inner, favicon_cache, this, cx).await;
+    })
+    .detach();
 }
 
 /// Extract an embedded PNG payload from a Windows `.ico` container without needing
@@ -2308,6 +2758,14 @@ fn favicon_cache_path(host: &str) -> PathBuf {
     cache_root_dir(None)
         .join("site-favicons-v1")
         .join(format!("{safe_host}.png"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn favicon_znt2_cache_path(host: &str) -> PathBuf {
+    let safe_host = sanitize_cache_token(host);
+    cache_root_dir(None)
+        .join("site-favicons-v2")
+        .join(format!("{safe_host}.znt2"))
 }
 
 /// Scalar RGBA8 <-> BGRA8 swizzle preserving alpha and leaving any trailing `< 4` bytes untouched.
@@ -2711,15 +3169,32 @@ fn rasterize_cold_pdf_job(job: &ColdPdfJob) -> Option<Arc<RenderImage>> {
     zn_ui_reader::pdf_engine::rasterize_first_page_thumb(&bytes, w_px, target_h)
 }
 
+/// Fast-lane favicon disk-cache probe (zero network I/O): tries pre-swizzled raw BGRA8 `ZNT2`
+/// first (~15 µs), then falls back to legacy PNG (`site-favicons-v1`, signaling an async `ZNT2`
+/// upgrade write after UI staging).
 #[cfg(not(target_arch = "wasm32"))]
-fn load_or_fetch_favicon(host: &str) -> Option<Arc<RenderImage>> {
-    let cache_path = favicon_cache_path(host);
-    if let Ok(cached_png) = std::fs::read(&cache_path)
+fn probe_fast_favicon_cache(host: &str) -> FastFaviconProbeOutcome {
+    let znt2_path = favicon_znt2_cache_path(host);
+    if let Some(img) = load_znt2_render_image(&znt2_path) {
+        return FastFaviconProbeOutcome::HitZnt2(img);
+    }
+    let png_path = favicon_cache_path(host);
+    if let Ok(cached_png) = std::fs::read(&png_path)
         && let Some(img) = decode_png_to_render_image(&cached_png)
     {
-        return Some(img);
+        return FastFaviconProbeOutcome::HitPngUpgrade {
+            image: img,
+            znt2_path,
+        };
     }
+    FastFaviconProbeOutcome::Miss
+}
 
+/// Cold-lane favicon network fetch: queries candidate URLs over HTTPS and returns the decoded
+/// `RenderImage` alongside raw PNG bytes so the worker can stage + notify first and persist both
+/// PNG and `ZNT2` disk caches afterward.
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_cold_favicon_network(host: &str) -> Option<(Arc<RenderImage>, Vec<u8>)> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(FAVICON_TIMEOUT_SECS)))
         .user_agent("Zinc/0.1")
@@ -2749,16 +3224,15 @@ fn load_or_fetch_favicon(host: &str) -> Option<Arc<RenderImage>> {
         else {
             continue;
         };
-        let png_slice = if body.starts_with(PNG_MAGIC) {
-            body.as_slice()
+        let png_bytes = if body.starts_with(PNG_MAGIC) {
+            body
         } else if let Some(embedded) = extract_ico_png(&body) {
-            embedded
+            embedded.to_vec()
         } else {
             continue;
         };
-        if let Some(img) = decode_png_to_render_image(png_slice) {
-            save_bytes_atomic(&cache_path, png_slice);
-            return Some(img);
+        if let Some(img) = decode_png_to_render_image(&png_bytes) {
+            return Some((img, png_bytes));
         }
     }
 
@@ -3373,6 +3847,9 @@ mod tests {
 
         assert!(thumbs.cached_pdf_thumb("ATT_0", 48.0).is_some());
         assert!(thumbs.cached_pdf_thumb("ATT_MISSING", 48.0).is_none());
+        assert!(thumbs.has_cached_site_favicon("nature.com"));
+        assert!(thumbs.has_cached_site_favicon("  Nature.COM "));
+        assert!(!thumbs.has_cached_site_favicon("unknown.example.org"));
         assert!(thumbs.cached_site_favicon("nature.com").is_some());
         assert!(thumbs.cached_site_favicon("  Nature.COM ").is_some());
         assert!(thumbs.cached_site_favicon("unknown.example.org").is_none());
@@ -3381,6 +3858,7 @@ mod tests {
         assert!(thumbs.pdf_cache.is_empty());
         assert!(thumbs.favicon_cache.is_empty());
         assert!(thumbs.cached_pdf_thumb("ATT_0", 48.0).is_none());
+        assert!(!thumbs.has_cached_site_favicon("nature.com"));
         assert!(thumbs.cached_site_favicon("nature.com").is_none());
         assert!(thumbs.has_pending_dropped_images());
         let (cleared_drops, has_more) = thumbs.take_dropped_images(MAX_GPU_DROPS_PER_FRAME);
@@ -3430,9 +3908,9 @@ mod tests {
             // First scroll event uses the default 110 ms idle window.
             guard.push_pending_fast_pdf(fast_pdf_job("PDF_OFFSCREEN"));
             guard.push_pending_fast_pdf(fast_pdf_job("PDF_VISIBLE"));
-            guard.push_pending_favicon("stale.example.org".to_owned());
+            guard.push_pending_cold_favicon("stale.example.org".to_owned());
             guard.fast_in_flight = 1;
-            guard.favicon_in_flight = 1;
+            guard.cold_favicon_in_flight = 1;
             assert!(!guard.record_scroll_at(start, 60.0));
             assert!(guard.is_scrolling_at(start));
             assert!(guard.is_scrolling_at(
@@ -3479,19 +3957,22 @@ mod tests {
             assert_eq!(guard.fast_in_flight, 1);
         }
 
-        // Favicon network fetches still pause while scrolling and schedule a single settle wake.
-        match pop_next_favicon_job(&thumbs.inner, &thumbs.favicon_cache) {
+        // Cold favicon network fetches pause while scrolling WITHOUT wiping `pending_cold_favicons`,
+        // and schedule a single settle wake.
+        match pop_next_cold_favicon_job(&thumbs.inner, &thumbs.favicon_cache) {
             NextJob::PausedForScroll {
                 schedule_settle_wake,
             } => assert!(schedule_settle_wake),
-            _ => panic!("expected favicon worker to pause while scrolling"),
+            _ => panic!("expected cold favicon worker to pause while scrolling"),
         }
         {
             let guard = thumbs.inner.lock().expect("lock thumbs");
-            assert!(guard.pending_favicons.is_empty());
+            assert_eq!(guard.pending_cold_favicons.len(), 1);
+            assert!(guard.pending_cold_favicon_keys.contains("stale.example.org"));
             assert!(guard.deferred_after_scroll);
             assert!(guard.settle_wake_scheduled);
-            assert_eq!(guard.favicon_in_flight, 0);
+            assert_eq!(guard.cold_favicon_in_flight, 0);
+            assert_queues_in_sync(&guard);
         }
 
         // Stage a burst of completed PDF thumbnails during a fast flick: promotion must hold off
@@ -3629,13 +4110,28 @@ mod tests {
             "no ready PDF thumbnail is staged twice"
         );
         assert_eq!(ready, inner.ready_pdf_keys);
-        let hosts: HashSet<String> = inner.pending_favicons.iter().cloned().collect();
+        let fast_hosts: HashSet<String> = inner.pending_fast_favicons.iter().cloned().collect();
         assert_eq!(
-            hosts.len(),
-            inner.pending_favicons.len(),
-            "no host is queued twice"
+            fast_hosts.len(),
+            inner.pending_fast_favicons.len(),
+            "no fast favicon host is queued twice"
         );
-        assert_eq!(hosts, inner.pending_favicon_keys);
+        assert_eq!(fast_hosts, inner.pending_fast_favicon_keys);
+        let cold_hosts: HashSet<String> = inner.pending_cold_favicons.iter().cloned().collect();
+        assert_eq!(
+            cold_hosts.len(),
+            inner.pending_cold_favicons.len(),
+            "no cold favicon host is queued twice"
+        );
+        assert_eq!(cold_hosts, inner.pending_cold_favicon_keys);
+        let ready_hosts: HashSet<String> =
+            inner.ready_favicons.iter().map(|(h, _)| h.clone()).collect();
+        assert_eq!(
+            ready_hosts.len(),
+            inner.ready_favicons.len(),
+            "no ready site favicon is staged twice"
+        );
+        assert_eq!(ready_hosts, inner.ready_favicon_keys);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3690,19 +4186,33 @@ mod tests {
         {
             let mut inner = thumbs.inner.lock().expect("lock thumbs");
             for i in 0..(MAX_PENDING_QUEUE + 3) {
-                inner.push_pending_favicon(format!("host-{i}.example.org"));
+                inner.push_pending_fast_favicon(format!("fast-{i}.example.org"));
+                inner.push_pending_cold_favicon(format!("cold-{i}.example.org"));
             }
-            assert_eq!(inner.pending_favicons.len(), MAX_PENDING_QUEUE);
-            assert!(!inner.pending_favicon_keys.contains("host-0.example.org"));
-            assert!(inner.bump_pending_favicon("host-3.example.org"));
+            assert_eq!(inner.pending_fast_favicons.len(), MAX_PENDING_QUEUE);
+            assert!(!inner.pending_fast_favicon_keys.contains("fast-0.example.org"));
+            assert!(inner.bump_pending_fast_favicon("fast-3.example.org"));
             assert_eq!(
-                inner.pending_favicons.back().map(String::as_str),
-                Some("host-3.example.org")
+                inner.pending_fast_favicons.back().map(String::as_str),
+                Some("fast-3.example.org")
             );
             assert_eq!(
-                inner.pop_pending_favicon().as_deref(),
-                Some("host-3.example.org")
+                inner.pop_pending_fast_favicon().as_deref(),
+                Some("fast-3.example.org")
             );
+
+            assert_eq!(inner.pending_cold_favicons.len(), MAX_PENDING_QUEUE);
+            assert!(!inner.pending_cold_favicon_keys.contains("cold-0.example.org"));
+            assert!(inner.bump_pending_cold_favicon("cold-3.example.org"));
+            assert_eq!(
+                inner.pending_cold_favicons.back().map(String::as_str),
+                Some("cold-3.example.org")
+            );
+            assert_eq!(
+                inner.pop_pending_cold_favicon().as_deref(),
+                Some("cold-3.example.org")
+            );
+
             inner.push_pending_fast_pdf(fast_pdf_job("A"));
             inner.push_pending_cold_pdf(cold_pdf_job("B"));
             assert_queues_in_sync(&inner);
@@ -3711,11 +4221,305 @@ mod tests {
         thumbs.clear();
         let inner = thumbs.inner.lock().expect("lock thumbs");
         assert!(
-            inner.pending_favicons.is_empty()
+            inner.pending_fast_favicons.is_empty()
+                && inner.pending_cold_favicons.is_empty()
+                && inner.visible_favicon_hosts.is_empty()
                 && inner.pending_fast_pdf.is_empty()
                 && inner.pending_cold_pdf.is_empty()
         );
         assert_queues_in_sync(&inner);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fast_favicon_lane_continues_during_scroll_and_prefers_visible_hosts() {
+        let thumbs = CardThumbs::new();
+        thumbs.set_visible_favicon_hosts(["  Visible.Example.ORG "]);
+        {
+            let mut guard = thumbs.inner.lock().expect("lock thumbs");
+            guard.last_scroll_at = Some(Instant::now());
+            guard.scroll_velocity_px_s = FLICK_VELOCITY_PX_PER_SEC + 600.0;
+            assert!(guard.is_scrolling());
+
+            guard.push_pending_fast_favicon("offscreen-1.example.org".to_owned());
+            guard.push_pending_fast_favicon("visible.example.org".to_owned());
+            guard.push_pending_fast_favicon("offscreen-2.example.org".to_owned());
+            guard.fast_favicon_in_flight = 1;
+            assert_queues_in_sync(&guard);
+        }
+
+        // Fast-lane disk probes NEVER pause or wipe while scrolling, and pop visible hosts first.
+        let (epoch, first) = pop_next_fast_favicon_job(&thumbs.inner, &thumbs.favicon_cache)
+            .expect("fast favicon worker must keep popping while scrolling");
+        assert_eq!(first, "visible.example.org");
+
+        // Fast-lane ZNT2 hit stages directly into ready_favicons.
+        let hit_img = make_sized_render_image(32, 32, 77);
+        match finish_fast_favicon_job(
+            &thumbs.inner,
+            epoch,
+            first,
+            FastFaviconProbeOutcome::HitZnt2(hit_img),
+        ) {
+            FastFaviconFinishAction::Staged { upgrade_znt2 } => assert!(upgrade_znt2.is_none()),
+            _ => panic!("expected fast ZNT2 hit to stage immediately"),
+        }
+
+        // Remaining off-screen hosts were NOT wiped and pop in LIFO order.
+        let (epoch2, second) = pop_next_fast_favicon_job(&thumbs.inner, &thumbs.favicon_cache)
+            .expect("off-screen fast job remains queued");
+        assert_eq!(second, "offscreen-2.example.org");
+
+        // Fast-lane disk miss during scroll hands off to pending_cold_favicons and defers cold
+        // HTTP fetch until scroll settles without wiping the queue.
+        match finish_fast_favicon_job(
+            &thumbs.inner,
+            epoch2,
+            second.clone(),
+            FastFaviconProbeOutcome::Miss,
+        ) {
+            FastFaviconFinishAction::DeferredForScroll {
+                schedule_settle_wake,
+            } => assert!(schedule_settle_wake),
+            _ => panic!("expected disk miss during scroll to defer cold network fetch"),
+        }
+
+        let guard = thumbs.inner.lock().expect("lock thumbs");
+        assert_eq!(guard.pending_fast_favicons.len(), 1);
+        assert!(guard.pending_cold_favicon_keys.contains(&second));
+        assert!(guard.ready_favicon_keys.contains("visible.example.org"));
+        assert!(guard.deferred_after_scroll);
+        assert!(guard.settle_wake_scheduled);
+        assert_queues_in_sync(&guard);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cold_favicon_lane_pauses_without_wiping_and_evicts_offscreen_before_visible() {
+        let thumbs = CardThumbs::new();
+        thumbs.set_visible_favicon_hosts(["keep-visible.example.org"]);
+        {
+            let mut guard = thumbs.inner.lock().expect("lock thumbs");
+            guard.push_pending_fast_favicon("keep-visible.example.org".to_owned());
+            guard.push_pending_cold_favicon("keep-visible.example.org".to_owned());
+            for i in 0..(MAX_PENDING_QUEUE + 5) {
+                let off = format!("offscreen-{i}.example.org");
+                guard.push_pending_fast_favicon(off.clone());
+                guard.push_pending_cold_favicon(off);
+            }
+            assert_eq!(guard.pending_fast_favicons.len(), MAX_PENDING_QUEUE);
+            assert!(
+                guard
+                    .pending_fast_favicon_keys
+                    .contains("keep-visible.example.org"),
+                "visible host must survive fast-queue pressure"
+            );
+            assert_eq!(guard.pending_cold_favicons.len(), MAX_PENDING_QUEUE);
+            assert!(
+                guard
+                    .pending_cold_favicon_keys
+                    .contains("keep-visible.example.org"),
+                "visible host must survive cold-queue pressure"
+            );
+            assert_queues_in_sync(&guard);
+
+            // Engage fast-flick scroll and try popping a cold network job.
+            guard.last_scroll_at = Some(Instant::now());
+            guard.scroll_velocity_px_s = FLICK_VELOCITY_PX_PER_SEC + 500.0;
+            guard.cold_favicon_in_flight = 1;
+        }
+
+        match pop_next_cold_favicon_job(&thumbs.inner, &thumbs.favicon_cache) {
+            NextJob::PausedForScroll {
+                schedule_settle_wake,
+            } => assert!(schedule_settle_wake),
+            _ => panic!("expected cold favicon worker to pause during fast flick"),
+        }
+        {
+            let mut guard = thumbs.inner.lock().expect("lock thumbs");
+            assert_eq!(
+                guard.pending_cold_favicons.len(),
+                MAX_PENDING_QUEUE,
+                "pausing cold favicon worker must NOT wipe pending_cold_favicons"
+            );
+            assert!(
+                guard
+                    .pending_cold_favicon_keys
+                    .contains("keep-visible.example.org")
+            );
+            assert_eq!(guard.cold_favicon_in_flight, 0);
+            assert_queues_in_sync(&guard);
+
+            // Settle scroll and resume cold worker: visible host pops first.
+            guard.last_scroll_at = None;
+            guard.scroll_velocity_px_s = 0.0;
+            guard.cold_favicon_in_flight = 1;
+        }
+
+        match pop_next_cold_favicon_job(&thumbs.inner, &thumbs.favicon_cache) {
+            NextJob::Run(_, host) => assert_eq!(host, "keep-visible.example.org"),
+            _ => panic!("expected settled cold favicon worker to pop visible host first"),
+        }
+        let guard = thumbs.inner.lock().expect("lock thumbs");
+        assert_queues_in_sync(&guard);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn slow_scroll_promotes_visible_favicons_and_holds_offscreen_until_settled() {
+        let test_budget = Duration::from_secs(1);
+        let thumbs = CardThumbs::new();
+        let t0 = Instant::now();
+        thumbs.set_visible_favicon_hosts(["vis-a.org", "vis-b.org", "vis-c.org"]);
+
+        {
+            let mut guard = thumbs.inner.lock().expect("lock thumbs");
+            // Ready-queue cap eviction must preserve visible hosts over off-screen hosts.
+            guard.push_ready_favicon_with_cap(
+                "vis-a.org".to_owned(),
+                WeightedImage::new(make_sized_render_image(32, 32, 1)),
+                3,
+            );
+            guard.push_ready_favicon_with_cap(
+                "off-evict.org".to_owned(),
+                WeightedImage::new(make_sized_render_image(32, 32, 2)),
+                3,
+            );
+            guard.push_ready_favicon_with_cap(
+                "off-1.org".to_owned(),
+                WeightedImage::new(make_sized_render_image(32, 32, 3)),
+                3,
+            );
+            guard.push_ready_favicon_with_cap(
+                "off-2.org".to_owned(),
+                WeightedImage::new(make_sized_render_image(32, 32, 4)),
+                3,
+            );
+            assert!(guard.ready_favicon_keys.contains("vis-a.org"));
+            assert!(!guard.ready_favicon_keys.contains("off-evict.org"));
+
+            // Add two more visible favicons and an off-screen PDF.
+            guard.push_ready_favicon(
+                "vis-b.org".to_owned(),
+                WeightedImage::new(make_sized_render_image(32, 32, 5)),
+            );
+            guard.push_ready_favicon(
+                "vis-c.org".to_owned(),
+                WeightedImage::new(make_sized_render_image(32, 32, 6)),
+            );
+            guard.push_ready_pdf(
+                ("OFF_PDF".to_owned(), 96),
+                WeightedImage::new(make_sized_render_image(32, 32, 7)),
+            );
+            assert_queues_in_sync(&guard);
+
+            // Fast flick (>= 1400 px/s) must still promote 0 favicons.
+            guard.record_scroll_at(t0, 48.0);
+            guard.record_scroll_at(t0 + Duration::from_millis(16), 48.0);
+            assert!(guard.scroll_velocity_px_s >= FLICK_VELOCITY_PX_PER_SEC);
+        }
+
+        let (p_flick, more_flick) = thumbs.promote_ready_batch_at(
+            t0 + Duration::from_millis(16),
+            MAX_IDLE_GPU_UPLOADS_PER_FRAME,
+            test_budget,
+        );
+        assert_eq!(p_flick, 0);
+        assert!(!more_flick);
+        assert!(thumbs.favicon_cache.is_empty());
+
+        // Slow reading scroll (< 1400 px/s): piggybacks up to 2 visible favicons per frame.
+        let t_slow = t0 + Duration::from_secs(2);
+        {
+            let mut guard = thumbs.inner.lock().expect("lock thumbs");
+            guard.record_scroll_at(t_slow, 8.0);
+            guard.record_scroll_at(t_slow + Duration::from_millis(16), 8.0);
+            assert!(guard.scroll_velocity_px_s < FLICK_VELOCITY_PX_PER_SEC);
+        }
+
+        let (p1, m1) = thumbs.promote_ready_batch_at(
+            t_slow + Duration::from_millis(16),
+            MAX_IDLE_GPU_UPLOADS_PER_FRAME,
+            test_budget,
+        );
+        assert_eq!(p1, MAX_SLOW_SCROLL_UPLOADS_PER_FRAME);
+        assert!(!m1);
+        assert!(thumbs.has_cached_site_favicon("vis-c.org"));
+        assert!(thumbs.has_cached_site_favicon("vis-b.org"));
+        assert!(!thumbs.has_cached_site_favicon("off-1.org"));
+        assert!(!thumbs.has_cached_site_favicon("off-2.org"));
+
+        // Second slow frame finishes the 3rd visible favicon and still holds off-screen items.
+        let t_slow_2 = t_slow + Duration::from_millis(32);
+        {
+            let mut guard = thumbs.inner.lock().expect("lock thumbs");
+            guard.record_scroll_at(t_slow_2, 8.0);
+        }
+        let (p2, m2) = thumbs.promote_ready_batch_at(
+            t_slow_2,
+            MAX_IDLE_GPU_UPLOADS_PER_FRAME,
+            test_budget,
+        );
+        assert_eq!(p2, 1);
+        assert!(!m2);
+        assert!(thumbs.has_cached_site_favicon("vis-a.org"));
+        assert!(!thumbs.has_cached_site_favicon("off-1.org"));
+        assert!(!thumbs.has_cached_site_favicon("off-2.org"));
+        assert!(thumbs.pdf_cache.is_empty());
+
+        // Third slow frame: only off-screen favicons & off-screen PDF remain -> promotes 0.
+        let t_slow_3 = t_slow + Duration::from_millis(48);
+        {
+            let mut guard = thumbs.inner.lock().expect("lock thumbs");
+            guard.record_scroll_at(t_slow_3, 8.0);
+        }
+        let (p3, m3) = thumbs.promote_ready_batch_at(
+            t_slow_3,
+            MAX_IDLE_GPU_UPLOADS_PER_FRAME,
+            test_budget,
+        );
+        assert_eq!(p3, 0);
+        assert!(!m3);
+
+        // Once settled, visible favicons promote ahead of off-screen PDF backlog.
+        let settle_delay = {
+            let mut guard = thumbs.inner.lock().expect("lock thumbs");
+            guard.visible_favicon_hosts.insert("vis-d.org".to_owned());
+            guard.push_ready_favicon(
+                "vis-d.org".to_owned(),
+                WeightedImage::new(make_sized_render_image(32, 32, 8)),
+            );
+            for i in 0..6u8 {
+                guard.push_ready_pdf(
+                    (format!("OFF_BACKLOG_{i}"), 96),
+                    WeightedImage::new(make_sized_render_image(32, 32, 20 + i)),
+                );
+            }
+            guard.idle_delay()
+        };
+        let t_settled = t_slow_3 + settle_delay;
+        let (ps1, ms1) = thumbs.promote_ready_batch_at(
+            t_settled,
+            MAX_IDLE_GPU_UPLOADS_PER_FRAME,
+            test_budget,
+        );
+        assert_eq!(ps1, MAX_IDLE_GPU_UPLOADS_PER_FRAME);
+        assert!(ms1);
+        assert!(
+            thumbs.has_cached_site_favicon("vis-d.org"),
+            "visible favicon must promote ahead of off-screen PDFs once settled"
+        );
+
+        // Second settled frame drains remaining off-screen PDFs and off-screen favicons.
+        let (ps2, ms2) = thumbs.promote_ready_batch_at(
+            t_settled,
+            MAX_IDLE_GPU_UPLOADS_PER_FRAME,
+            test_budget,
+        );
+        assert_eq!(ps2, 4);
+        assert!(!ms2);
+        assert!(thumbs.has_cached_site_favicon("off-1.org"));
+        assert!(thumbs.has_cached_site_favicon("off-2.org"));
     }
 
     #[test]

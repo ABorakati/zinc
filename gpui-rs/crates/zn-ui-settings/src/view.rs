@@ -22,8 +22,8 @@ use zn_cite_runtime::{
 use zn_services::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, CardDensity, CardTileMode, CardViewConfig, Chord,
-    CiteEngine, CommandDef, GroupBy, InstalledPluginInfo, MenuAction, QuickSearchMode,
-    ServiceStatus, SyncState, ToastKind, ViewMode,
+    CiteEngine, CommandDef, GroupBy, InstalledPluginInfo, ItemPaneHeaderMode, MenuAction,
+    QuickSearchMode, ServiceStatus, SyncState, ToastKind, ViewMode,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{BaseDirInfo, BaseDirMode, StoragePatch, StorageView};
@@ -687,6 +687,7 @@ pub(crate) struct SettingsSnapshot {
     qmode: QuickSearchMode,
     view_mode: ViewMode,
     cards: CardViewConfig,
+    itempane_header_mode: ItemPaneHeaderMode,
     group_by: GroupBy,
 
     settings_section: SectionId,
@@ -777,6 +778,7 @@ impl SettingsSnapshot {
             qmode: s.qmode,
             view_mode: s.view_mode,
             cards: s.card_view_config(),
+            itempane_header_mode: s.itempane_header_mode,
             group_by: s.group_by,
             settings_section: SectionId::from_str_or_default(&s.settings_section),
             settings_query: s.settings_query.clone(),
@@ -3876,6 +3878,26 @@ impl SettingsView {
                         .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
+            "layout.itempane_header" => {
+                let ctrl = segmented(
+                    "settings-itempane-header-mode",
+                    snap.itempane_header_mode,
+                    &[
+                        (ItemPaneHeaderMode::Expanded, "Expanded"),
+                        (ItemPaneHeaderMode::Compact, "Compact"),
+                    ],
+                    theme,
+                    move |mode, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.itempane_header_mode = mode;
+                            s.save_prefs_now();
+                            cx.notify();
+                        });
+                    },
+                )
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
             "layout.reset" => {
                 let ctrl = button(
                     "settings-layout-reset",
@@ -3891,6 +3913,7 @@ impl SettingsView {
                         s.right_open = true;
                         s.sidebar_width = 244.0;
                         s.itempane_width = 390.0;
+                        s.itempane_header_mode = ItemPaneHeaderMode::Expanded;
                         s.collections_fraction = 0.62;
                         s.view_mode = ViewMode::Cards;
                         s.reset_card_defaults(cx);
