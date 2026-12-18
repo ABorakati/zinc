@@ -7,13 +7,16 @@ use std::rc::{Rc, Weak};
 use std::sync::{Arc, RwLock};
 
 use gpui::{
-    Anchor, App, Bounds, Div, FontWeight, HighlightStyle, Hsla, InteractiveElement,
-    InteractiveText, MouseButton, ObjectFit, ParentElement, Pixels, Point, RenderImage,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, StyledText,
-    TextLayout, UnderlineStyle, Window, anchored, deferred, div, img, px, rgb,
+    Anchor, AnyElement, App, Bounds, Div, FontWeight, HighlightStyle, Hsla, InteractiveElement,
+    InteractiveText, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Point,
+    RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    StyledText, TextLayout, UnderlineStyle, Window, anchored, deferred, div, img, px, rgb,
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, is_rtl, safe_truncate_chars};
-use zn_ui_theme::{ColorSchemeId, ThemeTokens, WhenExt, icon, parse_hex_color, with_alpha};
+use zn_ui_theme::{
+    ColorSchemeId, ElasticScroll, ScrollEdges, ThemeTokens, WhenExt, elastic_viewport, icon,
+    parse_hex_color, with_alpha,
+};
 
 use crate::citations_overlay::{
     ActiveReaderPopover, InternalLinkCard, PdfLinkHit, PopoverAction, PopoverRefView,
@@ -8631,6 +8634,7 @@ pub fn render_reading_view(
         &mut local_cache,
         false,
         overlay,
+        None,
         on_action,
     )
 }
@@ -8713,6 +8717,7 @@ pub(crate) fn render_reading_view_cached(
     cache: &mut ReadingViewCache,
     tier_a_loading: bool,
     overlay: ReadingOverlay<'_>,
+    elastic: Option<(&ElasticScroll, f32)>,
     on_action: impl Fn(ReadingViewAction, &mut Window, &mut App) + 'static,
 ) -> Div {
     let dispatch: Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)> = Rc::new(on_action);
@@ -9450,6 +9455,21 @@ pub(crate) fn render_reading_view_cached(
         })
         .child(article);
 
+    let scroll_viewport: AnyElement = if let Some((elastic, stretch)) = elastic {
+        let edge_handle = scroll_handle.clone();
+        elastic_viewport(
+            elastic,
+            stretch,
+            move || ScrollEdges::of_handle(&edge_handle),
+            scroll_canvas,
+        )
+        .min_w_0()
+        .bg(paper_bg)
+        .into_any_element()
+    } else {
+        scroll_canvas.into_any_element()
+    };
+
     // Seamless full-viewport Quiet Paper surface: sticky 1px-hairline top bar + continuous scroll canvas.
     let mut root = div()
         .relative()
@@ -9461,7 +9481,7 @@ pub(crate) fn render_reading_view_cached(
         .min_h_0()
         .bg(paper_bg)
         .child(typography_bar)
-        .child(scroll_canvas)
+        .child(scroll_viewport)
         .child(crate::scrollbar::reader_scrollbar_with_on_scroll(
             scroll_handle,
             gpui::Axis::Vertical,

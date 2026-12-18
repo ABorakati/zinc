@@ -17,8 +17,8 @@ use gpui::{
 use zn_ui_state::{AppState, MenuAction, ToastKind};
 use zn_ui_theme::bidi::safe_truncate_chars;
 use zn_ui_theme::{
-    TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, hot_call, icon, icon_button,
-    parse_hex_color, v_divider, with_alpha,
+    ElasticScroll, ScrollEdges, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
+    elastic_viewport, hot_call, icon, icon_button, parse_hex_color, v_divider, with_alpha,
 };
 
 use crate::annotation_store::AnnotationStore;
@@ -1530,8 +1530,10 @@ pub struct ReaderView {
     thumb_queue: ReaderThumbQueue,
 
     canvas_scroll: ScrollHandle,
+    pdf_elastic: ElasticScroll,
     sidebar_scroll: ScrollHandle,
     reading_scroll: ScrollHandle,
+    reading_elastic: ElasticScroll,
     /// Window position of the Reading View hover card, and the enlarged figure, if any.
     reading_popover_anchor: Option<(f32, f32)>,
     reading_lightbox: Option<crate::reading_view::ReadingLightbox>,
@@ -2173,8 +2175,10 @@ impl ReaderView {
             thumb_cache: HashMap::new(),
             thumb_queue: ReaderThumbQueue::new(),
             canvas_scroll: ScrollHandle::new(),
+            pdf_elastic: ElasticScroll::new(),
             sidebar_scroll: ScrollHandle::new(),
             reading_scroll: ScrollHandle::new(),
+            reading_elastic: ElasticScroll::new(),
             reading_popover_anchor: None,
             reading_lightbox: None,
             reading_lightbox_scroll: ScrollHandle::new(),
@@ -2842,8 +2846,14 @@ impl ReaderView {
         self.thumb_queue.clear_generation();
     }
 
+    fn reset_all_elastic(&self) {
+        self.pdf_elastic.reset();
+        self.reading_elastic.reset();
+    }
+
     pub fn set_reading_view(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.reading_view != on {
+            self.reset_all_elastic();
             self.close_popover(cx);
             self.reading_view = on;
             if on {
@@ -3030,6 +3040,7 @@ impl ReaderView {
             return false;
         };
 
+        self.reset_all_elastic();
         self.reading_view = false;
         let clamped_page = page_idx.min(self.page_count().saturating_sub(1));
         if let Some(q) = query_opt.filter(|s| !s.trim().is_empty()) {
@@ -3127,6 +3138,7 @@ impl ReaderView {
         if count == 0 {
             return;
         }
+        self.reset_all_elastic();
         let target = self
             .display_page_for_raw(raw_or_display_page)
             .unwrap_or_else(|| raw_or_display_page.min(count - 1));
@@ -3169,6 +3181,7 @@ impl ReaderView {
         if count == 0 {
             return;
         }
+        self.pdf_elastic.reset();
         let target = display_page.min(count - 1);
         self.current_page = target;
         self.pending_scroll_target = Some((target, 0.0));
@@ -3188,6 +3201,7 @@ impl ReaderView {
 
     fn set_scroll_mode(&mut self, mode: ScrollMode, cx: &mut Context<Self>) {
         if self.scroll_mode != mode {
+            self.pdf_elastic.reset();
             self.scroll_mode = mode;
             self.pending_scroll_target = Some((self.current_page, 0.0));
             self.persist_session();
@@ -3197,6 +3211,7 @@ impl ReaderView {
 
 
     fn zoom_by(&mut self, factor: f32, current_effective: f32, cx: &mut Context<Self>) {
+        self.pdf_elastic.reset();
         // In Custom zoom `self.zoom` is what is on screen, and already includes steps taken since
         // the last frame (a fast wheel sends several); `current_effective` may lag behind it.
         let base = if self.zoom_mode == ZoomMode::Custom {
@@ -3255,6 +3270,7 @@ impl ReaderView {
     }
 
     fn toggle_fit_mode(&mut self, cx: &mut Context<Self>) {
+        self.pdf_elastic.reset();
         self.zoom_mode = match self.zoom_mode {
             ZoomMode::FitWidth => ZoomMode::FitPage,
             ZoomMode::FitPage | ZoomMode::Custom => ZoomMode::FitWidth,
@@ -3273,6 +3289,7 @@ impl ReaderView {
     }
 
     fn cycle_zoom_readout(&mut self, cx: &mut Context<Self>) {
+        self.pdf_elastic.reset();
         match self.zoom_mode {
             ZoomMode::FitWidth => {
                 self.zoom_mode = ZoomMode::Custom;
@@ -3296,6 +3313,7 @@ impl ReaderView {
 
     fn set_spread_mode(&mut self, mode: SpreadMode, cx: &mut Context<Self>) {
         if self.spread_mode != mode {
+            self.pdf_elastic.reset();
             self.spread_mode = mode;
             self.pending_scroll_target = Some((self.current_page, 0.0));
             self.persist_session();
@@ -3392,6 +3410,7 @@ impl ReaderView {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
+        self.reading_elastic.reset();
         let cur = self.reading_options.clamped_font_size();
         let next = (cur * factor).clamp(
             ReadingViewOptions::MIN_FONT_SIZE,
@@ -3406,6 +3425,7 @@ impl ReaderView {
     }
 
     fn reading_reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.reading_elastic.reset();
         let default_sz = ReadingViewOptions::default().font_size;
         if (self.reading_options.font_size - default_sz).abs() > 1e-4 {
             self.reading_options.font_size = default_sz;
@@ -3443,6 +3463,7 @@ impl ReaderView {
             None
         };
         self.close_popover(cx);
+        self.reading_elastic.reset();
         self.reading_lightbox_scroll
             .set_offset(point(px(0.), px(0.)));
         self.reading_lightbox = Some(ReadingLightbox {
@@ -3646,6 +3667,7 @@ impl ReaderView {
                     } else if self.reading_view {
                         self.reading_reset_zoom(cx);
                     } else {
+                        self.pdf_elastic.reset();
                         if self.zoom_mode != ZoomMode::FitWidth {
                             self.zoom_mode = ZoomMode::FitWidth;
                             self.demote_rendered_pages_to_stale();
@@ -3686,6 +3708,7 @@ impl ReaderView {
     }
 
     fn scroll_reading_view_by(&mut self, delta_y: f32, cx: &mut Context<Self>) {
+        self.reading_elastic.reset();
         crate::reading_view::clear_pending_reading_jump(&self.reading_ref_bounds);
         let off = self.reading_scroll.offset();
         let cur_y = (-f32::from(off.y)).max(0.0);
@@ -3713,6 +3736,7 @@ impl ReaderView {
     }
 
     fn scroll_reading_view_to_edge(&mut self, to_bottom: bool, cx: &mut Context<Self>) {
+        self.reading_elastic.reset();
         crate::reading_view::clear_pending_reading_jump(&self.reading_ref_bounds);
         let off = self.reading_scroll.offset();
         let target_y = if to_bottom {
@@ -5527,6 +5551,7 @@ impl ReaderView {
         if count == 0 {
             return;
         }
+        self.reset_all_elastic();
         if self.reading_view {
             self.push_nav_history();
             let target = self
@@ -5560,6 +5585,7 @@ impl ReaderView {
     }
 
     fn restore_nav_location(&mut self, loc: NavLocation, cx: &mut Context<Self>) {
+        self.reset_all_elastic();
         self.jump_highlight = None;
         self.reading_view = loc.reading_view;
         self.current_page = loc.page.min(self.page_count().saturating_sub(1));
@@ -6142,6 +6168,57 @@ impl ReaderView {
         cx.notify();
     }
 
+    /// Test hook: maximum vertical scroll distance of the PDF canvas.
+    #[doc(hidden)]
+    pub fn canvas_scroll_max_y_for_test(&self) -> f32 {
+        f32::from(self.canvas_scroll.max_offset().y).max(0.0)
+    }
+
+    /// Test hook: current elastic overscroll stretch of the PDF canvas, in pixels.
+    #[doc(hidden)]
+    pub fn pdf_overscroll_stretch_for_test(&self) -> f32 {
+        self.pdf_elastic.stretch()
+    }
+
+    /// Test hook: current elastic overscroll stretch of the Reading View, in pixels.
+    #[doc(hidden)]
+    pub fn reading_overscroll_stretch_for_test(&self) -> f32 {
+        self.reading_elastic.stretch()
+    }
+
+    /// Test hook: maximum vertical scroll distance of the Reading View.
+    #[doc(hidden)]
+    pub fn reading_scroll_max_y_for_test(&self) -> f32 {
+        f32::from(self.reading_scroll.max_offset().y).max(0.0)
+    }
+
+    /// Test hook: window bounds of the Reading View scroll container.
+    #[doc(hidden)]
+    pub fn reading_scroll_bounds_for_test(&self) -> Bounds<Pixels> {
+        self.reading_scroll.bounds()
+    }
+
+    /// Test hook: manually move the Reading View vertical scroll offset to `y`.
+    #[doc(hidden)]
+    pub fn set_reading_scroll_y_for_test(&mut self, y: f32, cx: &mut Context<Self>) {
+        crate::reading_view::clear_pending_reading_jump(&self.reading_ref_bounds);
+        let max_y = f32::from(self.reading_scroll.max_offset().y).max(0.0);
+        let clamped = if max_y > 0.0 {
+            y.clamp(0.0, max_y)
+        } else {
+            y.max(0.0)
+        };
+        self.reading_scroll.set_offset(point(px(0.), px(-clamped)));
+        self.last_scroll_y = clamped;
+        cx.notify();
+    }
+
+    /// Test hook: switch the PDF scroll mode (vertical, horizontal, wrapped).
+    #[doc(hidden)]
+    pub fn set_scroll_mode_for_test(&mut self, mode: ScrollMode, cx: &mut Context<Self>) {
+        self.set_scroll_mode(mode, cx);
+    }
+
     /// Test hook: open the left sidebar directly on the Thumbnails tab.
     #[doc(hidden)]
     pub fn open_thumbnails_for_test(&mut self, cx: &mut Context<Self>) {
@@ -6286,11 +6363,13 @@ impl ReaderView {
     fn handle_reading_view_action(&mut self, action: ReadingViewAction, cx: &mut Context<Self>) {
         match action {
             ReadingViewAction::SetFont(font) => {
+                self.reading_elastic.reset();
                 self.reading_options.font_family = font;
                 self.persist_session();
                 cx.notify();
             }
             ReadingViewAction::SetFontSize(sz) => {
+                self.reading_elastic.reset();
                 self.reading_options.font_size = sz.clamp(
                     ReadingViewOptions::MIN_FONT_SIZE,
                     ReadingViewOptions::MAX_FONT_SIZE,
@@ -6300,6 +6379,7 @@ impl ReaderView {
                 cx.notify();
             }
             ReadingViewAction::SetMeasure(w) => {
+                self.reading_elastic.reset();
                 self.reading_options.max_width = if w <= 0.0 || w >= 1400.0 {
                     ReadingViewOptions::MEASURE_FULL
                 } else {
@@ -6433,6 +6513,7 @@ impl ReaderView {
         if idx >= self.find_matches.len() {
             return;
         }
+        self.reset_all_elastic();
         self.active_match_idx = idx;
         self.find_ui
             .results_scroll
@@ -8209,6 +8290,7 @@ impl ReaderView {
         dpr: f32,
         viewport_w: f32,
         viewport_h: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let page_count = self.page_count();
@@ -8333,6 +8415,7 @@ impl ReaderView {
 
         // Apply pending programmatic jump-to-page / search-match scroll (supports vertical fraction).
         if let Some((target_disp_page, y_frac)) = self.pending_scroll_target.take() {
+            self.pdf_elastic.reset();
             if let Some(row_idx) = canvas_geom.row_of_display_page(target_disp_page) {
                 let raw_p = self.raw_page_index(target_disp_page);
                 let page_h = page_layout
@@ -8357,6 +8440,7 @@ impl ReaderView {
                 self.last_scroll_y = target_main;
             }
         } else if let Some(target_main) = zoom_anchor_scroll {
+            self.pdf_elastic.reset();
             self.canvas_scroll.set_offset(if horizontal {
                 point(px(-target_main), px(0.))
             } else {
@@ -9713,6 +9797,24 @@ impl ReaderView {
             None
         };
 
+        let elastic_on = self.state.read(cx).elastic_scrolling && !horizontal;
+        let pdf_stretch = self.pdf_elastic.frame(elastic_on, window, cx);
+        let canvas_viewport: AnyElement = if horizontal {
+            canvas.into_any_element()
+        } else {
+            let edge_handle = self.canvas_scroll.clone();
+            elastic_viewport(
+                &self.pdf_elastic,
+                pdf_stretch,
+                move || ScrollEdges::of_handle(&edge_handle),
+                canvas,
+            )
+            .h_full()
+            .min_w_0()
+            .bg(theme.muted)
+            .into_any_element()
+        };
+
         let scroll_entity = cx.entity();
         let mut wrapper = div()
             .relative()
@@ -9721,7 +9823,7 @@ impl ReaderView {
             .min_w_0()
             .min_h_0()
             .child(zoom_wheel_layer(cx.entity().downgrade(), eff_zoom))
-            .child(canvas)
+            .child(canvas_viewport)
             .child(crate::scrollbar::reader_scrollbar_with_on_scroll(
                 &self.canvas_scroll,
                 if horizontal {
@@ -10011,6 +10113,13 @@ impl ReaderView {
             }
 
             if self.reading_view {
+                if self.pdf_elastic.is_active() {
+                    self.pdf_elastic.reset();
+                }
+                let reading_elastic_on = self.state.read(cx).elastic_scrolling
+                    && self.reading_lightbox.is_none()
+                    && !self.reading_tier_a_loading;
+                let reading_stretch = self.reading_elastic.frame(reading_elastic_on, window, cx);
                 let rd_scroll = self.reading_scroll.clone();
                 let entity = cx.entity();
                 let reading_render_scale = (eff_zoom * CSS_PER_PT * dpr).clamp(0.4, 4.0);
@@ -10066,6 +10175,7 @@ impl ReaderView {
                         &mut reading_cache,
                         self.reading_tier_a_loading,
                         reading_overlay,
+                        Some((&self.reading_elastic, reading_stretch)),
                         move |act, _win, cx| {
                             entity.update(cx, |this, cx| this.handle_reading_view_action(act, cx));
                         },
@@ -10097,7 +10207,12 @@ impl ReaderView {
                 }
                 row = row.child(rv_pane);
             } else {
-                row = row.child(self.render_pdf_canvas(&theme, eff_zoom, dpr, vp_w, vp_h, cx));
+                if self.reading_elastic.is_active() {
+                    self.reading_elastic.reset();
+                }
+                row = row.child(self.render_pdf_canvas(
+                    &theme, eff_zoom, dpr, vp_w, vp_h, window, cx,
+                ));
             }
 
             if show_overlay_sidebar {

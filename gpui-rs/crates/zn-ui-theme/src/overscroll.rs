@@ -42,8 +42,9 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::{
-    canvas, div, px, App, DispatchPhase, Div, HitboxBehavior, IntoElement, MouseDownEvent,
-    ParentElement, ScrollDelta, ScrollEvent, ScrollHandle, Styled, TouchPhase, Window,
+    canvas, div, px, App, DispatchPhase, Div, HitboxBehavior, IntoElement, Modifiers,
+    MouseDownEvent, ParentElement, ScrollDelta, ScrollEvent, ScrollHandle, Styled, TouchPhase,
+    Window,
 };
 use web_time::Instant;
 
@@ -660,6 +661,13 @@ impl ElasticInput {
         &mut self.state
     }
 
+    /// Immediately drop any active stretch and reset gesture/momentum tracking, keeping the
+    /// configured scroller bounds.
+    pub fn reset(&mut self) {
+        self.state.cancel();
+        self.gesture = Gesture::default();
+    }
+
     /// One vertical scroll step of `dy` pixels (positive scrolls up) in `phase`, at `now` seconds
     /// on any steady clock, with the container on `edges`. A mouse wheel reports every step as
     /// `Moved`; a touchpad brackets the fingers' part with `Started` / `Ended` and sends its
@@ -852,6 +860,14 @@ impl ElasticScroll {
         self.0.borrow().input.state().is_active()
     }
 
+    /// Immediately cancel any active stretch or bounce and reset gesture tracking.
+    /// Call on programmatic scroll jumps, zoom changes, or mode switches.
+    pub fn reset(&self) {
+        let mut shared = self.0.borrow_mut();
+        shared.input.reset();
+        shared.last_frame = None;
+    }
+
     /// Trigger a one-shot edge bounce when synthesized kinetic scroll momentum hits a boundary.
     pub fn bounce_from_momentum(&self, delta: f32, speed: f32) {
         let mut shared = self.0.borrow_mut();
@@ -905,14 +921,20 @@ fn follows_scroll(delta: &ScrollDelta) -> bool {
     delta.precise()
 }
 
+/// Wheel steps with modifier keys (such as Ctrl/Cmd+wheel zoom, Shift horizontal scroll, or
+/// Alt+wheel shortcuts) never trigger vertical elastic overscroll.
+fn ignores_modifiers(mods: Modifiers) -> bool {
+    mods.shift || mods.control || mods.platform || mods.alt
+}
+
 /// The invisible layer that feeds vertical wheel input into `elastic`. Add it as the first child
 /// of the `relative()` box that holds the scroll container. `edges` says where the container's
 /// scroll position is; it is called for every wheel step over the box.
 ///
 /// Wheel steps past an edge stretch the content and are kept from the container; a step the other
 /// way relaxes the stretch; any mouse press springs it back at once. Touchpad phases are followed
-/// as [`ElasticInput::step`] describes. Horizontal and modified (shift, control, platform) wheel
-/// steps are left alone.
+/// as [`ElasticInput::step`] describes. Horizontal and modified (shift, control, platform, alt)
+/// wheel steps are left alone.
 pub fn elastic_listener<F>(elastic: &ElasticScroll, edges: F) -> impl IntoElement + use<F>
 where
     F: Fn() -> ScrollEdges + 'static,
@@ -928,8 +950,7 @@ where
                 if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
                     return;
                 }
-                let mods = event.modifiers;
-                if mods.shift || mods.control || mods.platform {
+                if ignores_modifiers(event.modifiers) {
                     return;
                 }
                 let delta = event.delta.pixel_delta(window.line_height());
@@ -1600,6 +1621,36 @@ mod tests {
         assert!(
             input.state().stretch() > 2.0,
             "fresh swipe must stretch again immediately, got {}",
+            input.state().stretch()
+        );
+    }
+
+    #[test]
+    fn modified_wheel_events_are_ignored_by_overscroll() {
+        assert!(!ignores_modifiers(Modifiers::default()));
+        assert!(ignores_modifiers(Modifiers::control()));
+        assert!(ignores_modifiers(Modifiers::command()));
+        assert!(ignores_modifiers(Modifiers::shift()));
+        assert!(ignores_modifiers(Modifiers::alt()));
+    }
+
+    #[test]
+    fn elastic_input_reset_clears_stretch_and_gesture_state_preserving_bounds() {
+        let mut input = ElasticInput::default();
+        input.state_mut().set_bounds(500.0);
+        assert_eq!(
+            input.step(30.0, TouchPhase::Started, 0.0, TOP),
+            StepResult::Handled
+        );
+        assert!(input.state().stretch() > 0.0);
+        input.reset();
+        assert_eq!(input.state().stretch(), 0.0);
+        assert!(!input.state().is_active());
+        // Bounds stay at 500 px (cap 50 px) and stale pinned fingers are cleared.
+        input.state_mut().push(1.0e6);
+        assert!(
+            input.state().stretch() <= 50.0 && input.state().stretch() > 49.0,
+            "expected preserved 50 px cap, got {}",
             input.state().stretch()
         );
     }

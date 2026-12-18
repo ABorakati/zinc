@@ -1547,6 +1547,7 @@ impl ReaderView {
             return;
         }
         ra.last_followed_reading_child = Some(child_index);
+        self.reading_elastic.reset();
         if let Some(new_y) = crate::reading_view::request_reading_child_jump(
             &self.reading_ref_bounds,
             &self.reading_scroll,

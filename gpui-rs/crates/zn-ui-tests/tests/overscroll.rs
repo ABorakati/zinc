@@ -8,12 +8,13 @@
 use std::time::Duration;
 
 use gpui::{
-    point, px, size, AppContext as _, Entity, IntoElement, Modifiers, MouseButton, ScrollDelta,
-    ScrollEvent, TestAppContext, TouchPhase, VisualTestContext,
+    point, px, size, AppContext as _, Entity, IntoElement, Modifiers, MouseButton, Pixels, Point,
+    ScrollDelta, ScrollEvent, TestAppContext, TouchPhase, VisualTestContext,
 };
 use zn_ui_list::ItemsPaneView;
+use zn_ui_reader::{controls::ScrollMode, ReaderView};
 use zn_ui_state::{AppState, ViewMode};
-use zn_ui_tests::{seed_large_library, EnvIsolationGuard, TempLibraryFixture};
+use zn_ui_tests::{find_repo_demo_pdf, seed_large_library, EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::MAX_STRETCH;
 
 const ITEMS: usize = 300;
@@ -487,4 +488,536 @@ fn native_phased_scroll_never_triggers_synthetic_list_inertia(cx: &mut TestAppCo
         "list moved after native TouchPhase::Ended without momentum events ({at_end} -> {})",
         r.fraction()
     );
+}
+
+struct ReaderElasticRig<'a> {
+    cx: &'a mut VisualTestContext,
+    reader: Entity<ReaderView>,
+    state: Entity<AppState>,
+    _fixture: TempLibraryFixture,
+    _env: EnvIsolationGuard,
+}
+
+fn open_reader_elastic_rig<'a>(cx: &'a mut TestAppContext, label: &str) -> ReaderElasticRig<'a> {
+    let fixture = TempLibraryFixture::empty(label).expect("temp library fixture");
+    let env = EnvIsolationGuard::enter(Some(&fixture));
+    let pdf_path = find_repo_demo_pdf()
+        .expect("demo-article.pdf must exist in the repository")
+        .to_string_lossy()
+        .into_owned();
+
+    cx.executor().allow_parking();
+    let app_state = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open temp library");
+    cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let st = state.clone();
+    let (reader, vcx) = cx.add_window_view(move |_, cx| {
+        ReaderView::new(
+            format!("ATT_ELASTIC_{label}"),
+            "Demo Elastic Article".to_owned(),
+            Some(pdf_path),
+            st,
+            cx,
+        )
+    });
+    vcx.simulate_resize(size(px(1000.), px(720.)));
+
+    for _ in 0..80 {
+        vcx.run_until_parked();
+        if vcx.read(|cx| reader.read(cx).is_ready_for_test()) {
+            break;
+        }
+        vcx.executor().advance_clock(Duration::from_millis(100));
+    }
+    assert!(
+        vcx.read(|cx| reader.read(cx).is_ready_for_test()),
+        "demo PDF should finish loading"
+    );
+
+    reader.update(vcx, |v, cx| {
+        v.set_reading_view(false, cx);
+        v.set_sidebar_open_for_test(false, cx);
+    });
+
+    let mut rig = ReaderElasticRig {
+        cx: vcx,
+        reader,
+        state,
+        _fixture: fixture,
+        _env: env,
+    };
+    rig.draw_frame();
+    // Hiding the sidebar widens FitWidth zoom and triggers zoom_anchor_scroll; return cleanly to top.
+    rig.reader
+        .update(rig.cx, |v, cx| v.set_canvas_scroll_y_for_test(0.0, cx));
+    rig.draw_frame();
+    rig
+}
+
+impl ReaderElasticRig<'_> {
+    fn draw_frame(&mut self) {
+        self.cx.update(|window, cx| {
+            window.refresh();
+            let clear = window.draw(cx);
+            clear.clear(cx);
+        });
+        self.cx.run_until_parked();
+    }
+
+    fn frame(&mut self) {
+        self.cx.executor().advance_clock(FRAME);
+        self.draw_frame();
+    }
+
+    fn wheel_at(&mut self, pos: Point<Pixels>, dy: f32, modifiers: Modifiers) {
+        self.cx.simulate_event(ScrollEvent {
+            position: pos,
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            modifiers,
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        });
+    }
+
+    fn pdf_center(&self) -> Point<Pixels> {
+        self.cx
+            .read(|cx| self.reader.read(cx).canvas_scroll_bounds_for_test().center())
+    }
+
+    fn reading_center(&self) -> Point<Pixels> {
+        self.cx
+            .read(|cx| self.reader.read(cx).reading_scroll_bounds_for_test().center())
+    }
+
+    fn pdf_stretch(&self) -> f32 {
+        self.cx
+            .read(|cx| self.reader.read(cx).pdf_overscroll_stretch_for_test())
+    }
+
+    fn reading_stretch(&self) -> f32 {
+        self.cx
+            .read(|cx| self.reader.read(cx).reading_overscroll_stretch_for_test())
+    }
+
+    fn pdf_scroll_y(&self) -> f32 {
+        self.cx
+            .read(|cx| self.reader.read(cx).canvas_scroll_offset_for_test().1)
+    }
+
+    fn pdf_max_y(&self) -> f32 {
+        self.cx
+            .read(|cx| self.reader.read(cx).canvas_scroll_max_y_for_test())
+    }
+
+    fn reading_scroll_y(&self) -> f32 {
+        self.cx
+            .read(|cx| self.reader.read(cx).reading_scroll_y_for_test())
+    }
+
+    fn reading_max_y(&self) -> f32 {
+        self.cx
+            .read(|cx| self.reader.read(cx).reading_scroll_max_y_for_test())
+    }
+
+    fn enter_reading_view(&mut self) {
+        self.reader.update(self.cx, |v, cx| v.set_reading_view(true, cx));
+        for _ in 0..80 {
+            self.cx.executor().advance_clock(Duration::from_millis(50));
+            self.draw_frame();
+            if self.reading_max_y() > 100.0 {
+                break;
+            }
+        }
+        assert!(
+            self.reading_max_y() > 100.0,
+            "Reading View should overflow vertically, got max_y={}",
+            self.reading_max_y()
+        );
+        self.reader
+            .update(self.cx, |v, cx| v.set_reading_scroll_y_for_test(0.0, cx));
+        self.draw_frame();
+    }
+
+    fn run_pdf_until_settled(&mut self) -> Vec<f32> {
+        let mut seen = Vec::new();
+        for _ in 0..120 {
+            self.frame();
+            let s = self.pdf_stretch();
+            seen.push(s);
+            if s == 0.0 {
+                return seen;
+            }
+        }
+        panic!("PDF reader elastic stretch never settled: {seen:?}");
+    }
+
+    fn run_reading_until_settled(&mut self) -> Vec<f32> {
+        let mut seen = Vec::new();
+        for _ in 0..120 {
+            self.frame();
+            let s = self.reading_stretch();
+            seen.push(s);
+            if s == 0.0 {
+                return seen;
+            }
+        }
+        panic!("Reading View elastic stretch never settled: {seen:?}");
+    }
+}
+
+#[gpui::test]
+fn pdf_reader_overscrolls_at_top_and_bottom_and_springs_back(cx: &mut TestAppContext) {
+    let mut r = open_reader_elastic_rig(cx, "pdf_top_bottom");
+    let max_y = r.pdf_max_y();
+    assert!(max_y > 200.0, "PDF canvas must overflow vertically, got {max_y}");
+    assert_eq!(r.pdf_scroll_y(), 0.0);
+    assert_eq!(r.pdf_stretch(), 0.0);
+
+    let rest_top = f32::from(
+        r.cx.read(|cx| r.reader.read(cx).canvas_scroll_bounds_for_test().origin.y),
+    );
+    let pos = r.pdf_center();
+
+    // Overscroll past top edge: stretches downward (positive) without moving real scroll offset.
+    for _ in 0..4 {
+        r.wheel_at(pos, 60.0, Modifiers::default());
+    }
+    r.draw_frame();
+    let pulled_top = r.pdf_stretch();
+    assert!(
+        pulled_top > 5.0 && pulled_top < MAX_STRETCH,
+        "expected visible top stretch, got {pulled_top}"
+    );
+    assert_eq!(r.pdf_scroll_y(), 0.0, "real PDF scroll offset must stay at top");
+    let shifted_top = f32::from(
+        r.cx.read(|cx| r.reader.read(cx).canvas_scroll_bounds_for_test().origin.y),
+    );
+    assert!(
+        ((shifted_top - rest_top) - pulled_top).abs() < 1.5,
+        "PDF canvas should shift by stretch ({} vs {pulled_top})",
+        shifted_top - rest_top
+    );
+
+    // Let frames run: springs back smoothly to 0.
+    let mut prev = pulled_top;
+    let seen = r.run_pdf_until_settled();
+    for s in &seen {
+        assert!(*s >= 0.0, "top spring-back crossed zero: {seen:?}");
+        assert!(*s <= prev + 0.01, "top spring-back grew: {seen:?}");
+        prev = *s;
+    }
+    assert!(seen.len() >= 6, "top spring-back snapped instead of animating");
+    assert_eq!(r.pdf_stretch(), 0.0);
+    assert_eq!(r.pdf_scroll_y(), 0.0);
+
+    // Jump to bottom edge and overscroll past the end.
+    r.reader
+        .update(r.cx, |v, cx| v.set_canvas_scroll_y_for_test(max_y, cx));
+    r.draw_frame();
+    let at_bottom = r.pdf_scroll_y();
+    assert!(
+        (at_bottom - max_y).abs() < 2.0,
+        "expected PDF at bottom ({max_y}), got {at_bottom}"
+    );
+    let pos = r.pdf_center();
+    for _ in 0..4 {
+        r.wheel_at(pos, -60.0, Modifiers::default());
+    }
+    r.draw_frame();
+    let pulled_bottom = r.pdf_stretch();
+    assert!(
+        pulled_bottom < -5.0 && pulled_bottom.abs() < MAX_STRETCH,
+        "expected visible bottom stretch, got {pulled_bottom}"
+    );
+    assert!(
+        (r.pdf_scroll_y() - at_bottom).abs() < 0.5,
+        "real PDF scroll offset must stay pinned at bottom"
+    );
+
+    let mut prev = pulled_bottom.abs();
+    let seen = r.run_pdf_until_settled();
+    for s in &seen {
+        assert!(*s <= 0.0, "bottom spring-back crossed zero: {seen:?}");
+        assert!(s.abs() <= prev + 0.01, "bottom spring-back grew: {seen:?}");
+        prev = s.abs();
+    }
+    assert_eq!(r.pdf_stretch(), 0.0);
+
+    // Horizontal mode disables vertical elastic stretch cleanly.
+    r.reader.update(r.cx, |v, cx| {
+        v.set_scroll_mode_for_test(ScrollMode::Horizontal, cx);
+    });
+    r.draw_frame();
+    let pos = r.pdf_center();
+    r.wheel_at(pos, 80.0, Modifiers::default());
+    r.draw_frame();
+    assert_eq!(
+        r.pdf_stretch(),
+        0.0,
+        "horizontal scroll mode must not apply vertical elastic stretch"
+    );
+
+    // Programmatic page jump resets an active vertical stretch immediately.
+    r.reader.update(r.cx, |v, cx| {
+        v.set_scroll_mode_for_test(ScrollMode::Vertical, cx);
+        v.go_to_page(0, cx);
+    });
+    r.draw_frame();
+    let pos = r.pdf_center();
+    r.wheel_at(pos, 80.0, Modifiers::default());
+    r.draw_frame();
+    assert!(r.pdf_stretch() > 0.0);
+    r.reader.update(r.cx, |v, cx| v.go_to_page(1, cx));
+    assert_eq!(
+        r.pdf_stretch(),
+        0.0,
+        "programmatic page jump must cancel elastic stretch immediately"
+    );
+}
+
+#[gpui::test]
+fn reading_view_overscrolls_at_top_and_bottom_and_springs_back(cx: &mut TestAppContext) {
+    let mut r = open_reader_elastic_rig(cx, "reading_top_bottom");
+    r.enter_reading_view();
+
+    let max_y = r.reading_max_y();
+    assert_eq!(r.reading_scroll_y(), 0.0);
+    assert_eq!(r.reading_stretch(), 0.0);
+
+    let rest_top = f32::from(
+        r.cx.read(|cx| r.reader.read(cx).reading_scroll_bounds_for_test().origin.y),
+    );
+    let pos = r.reading_center();
+
+    // Overscroll past top edge in Reading View.
+    for _ in 0..4 {
+        r.wheel_at(pos, 60.0, Modifiers::default());
+    }
+    r.draw_frame();
+    let pulled_top = r.reading_stretch();
+    assert!(
+        pulled_top > 5.0 && pulled_top < MAX_STRETCH,
+        "expected visible Reading View top stretch, got {pulled_top}"
+    );
+    assert_eq!(r.reading_scroll_y(), 0.0);
+    let shifted_top = f32::from(
+        r.cx.read(|cx| r.reader.read(cx).reading_scroll_bounds_for_test().origin.y),
+    );
+    assert!(
+        ((shifted_top - rest_top) - pulled_top).abs() < 1.5,
+        "Reading View canvas should shift by stretch ({} vs {pulled_top})",
+        shifted_top - rest_top
+    );
+
+    let mut prev = pulled_top;
+    let seen = r.run_reading_until_settled();
+    for s in &seen {
+        assert!(*s >= 0.0, "Reading View top spring-back crossed zero: {seen:?}");
+        assert!(*s <= prev + 0.01, "Reading View top spring-back grew: {seen:?}");
+        prev = *s;
+    }
+    assert!(seen.len() >= 6, "Reading View top spring-back snapped");
+    assert_eq!(r.reading_stretch(), 0.0);
+
+    // Jump to bottom edge and overscroll past bottom.
+    r.reader
+        .update(r.cx, |v, cx| v.set_reading_scroll_y_for_test(max_y, cx));
+    r.draw_frame();
+    let at_bottom = r.reading_scroll_y();
+    let updated_max = r.reading_max_y();
+    // Virtualized height measurement may refine max_y after jumping to the bottom; snap once more.
+    if (updated_max - at_bottom).abs() > 1.0 {
+        r.reader
+            .update(r.cx, |v, cx| v.set_reading_scroll_y_for_test(updated_max, cx));
+        r.draw_frame();
+    }
+    let at_bottom = r.reading_scroll_y();
+    let pos = r.reading_center();
+    for _ in 0..4 {
+        r.wheel_at(pos, -60.0, Modifiers::default());
+    }
+    r.draw_frame();
+    let pulled_bottom = r.reading_stretch();
+    assert!(
+        pulled_bottom < -5.0 && pulled_bottom.abs() < MAX_STRETCH,
+        "expected visible Reading View bottom stretch, got {pulled_bottom}"
+    );
+    assert!(
+        (r.reading_scroll_y() - at_bottom).abs() < 0.5,
+        "real Reading View scroll offset must stay pinned at bottom"
+    );
+
+    let mut prev = pulled_bottom.abs();
+    let seen = r.run_reading_until_settled();
+    for s in &seen {
+        assert!(*s <= 0.0, "Reading View bottom spring-back crossed zero: {seen:?}");
+        assert!(s.abs() <= prev + 0.01, "Reading View bottom spring-back grew: {seen:?}");
+        prev = s.abs();
+    }
+    assert_eq!(r.reading_stretch(), 0.0);
+}
+
+#[gpui::test]
+fn ctrl_wheel_zoom_in_pdf_reader_and_reading_view_never_triggers_elastic_stretch(
+    cx: &mut TestAppContext,
+) {
+    let mut r = open_reader_elastic_rig(cx, "ctrl_wheel_no_stretch");
+
+    // 1. PDF Reader: Ctrl+wheel and Cmd+wheel zoom at the top edge must zoom and never stretch.
+    let zoom_before = r.cx.read(|cx| r.reader.read(cx).effective_zoom_for_test());
+    let pos = r.pdf_center();
+    r.wheel_at(pos, 60.0, Modifiers::control());
+    r.draw_frame();
+    let zoom_after = r.cx.read(|cx| r.reader.read(cx).effective_zoom_for_test());
+    assert!(
+        zoom_after > zoom_before,
+        "Ctrl+wheel should zoom PDF ({zoom_before} -> {zoom_after})"
+    );
+    assert_eq!(
+        r.pdf_stretch(),
+        0.0,
+        "Ctrl+wheel zoom in PDF Reader must not trigger elastic stretch"
+    );
+
+    r.wheel_at(pos, 60.0, Modifiers::command());
+    r.draw_frame();
+    assert_eq!(
+        r.pdf_stretch(),
+        0.0,
+        "Cmd+wheel zoom in PDF Reader must not trigger elastic stretch"
+    );
+
+    // An active PDF stretch is also cancelled immediately when Ctrl+wheel zoom arrives.
+    // Snap back to top first because zooming in above shifted the anchored scroll offset.
+    r.reader
+        .update(r.cx, |v, cx| v.set_canvas_scroll_y_for_test(0.0, cx));
+    r.draw_frame();
+    let pos = r.pdf_center();
+    r.wheel_at(pos, 80.0, Modifiers::default());
+    r.draw_frame();
+    assert!(r.pdf_stretch() > 0.0);
+    r.wheel_at(pos, 60.0, Modifiers::control());
+    r.draw_frame();
+    assert_eq!(
+        r.pdf_stretch(),
+        0.0,
+        "Ctrl+wheel zoom must cancel any existing PDF stretch"
+    );
+
+    // 2. Reading View: Ctrl+wheel and Cmd+wheel font zoom at the top edge must never stretch.
+    r.enter_reading_view();
+    let font_before = r.cx.read(|cx| r.reader.read(cx).reading_font_size_for_test());
+    let pos = r.reading_center();
+    r.wheel_at(pos, 60.0, Modifiers::control());
+    r.draw_frame();
+    let font_after = r.cx.read(|cx| r.reader.read(cx).reading_font_size_for_test());
+    assert!(
+        font_after > font_before,
+        "Ctrl+wheel should scale Reading View font ({font_before} -> {font_after})"
+    );
+    assert_eq!(
+        r.reading_stretch(),
+        0.0,
+        "Ctrl+wheel zoom in Reading View must not trigger elastic stretch"
+    );
+
+    r.wheel_at(pos, 60.0, Modifiers::command());
+    r.draw_frame();
+    assert_eq!(
+        r.reading_stretch(),
+        0.0,
+        "Cmd+wheel zoom in Reading View must not trigger elastic stretch"
+    );
+}
+
+#[gpui::test]
+fn reader_elastic_stretch_respects_preference_and_reduce_motion(cx: &mut TestAppContext) {
+    let mut r = open_reader_elastic_rig(cx, "pref_and_reduce_motion");
+
+    // --- PDF Reader ---
+    r.state.update(r.cx, |st, cx| {
+        st.elastic_scrolling = false;
+        cx.notify();
+    });
+    r.draw_frame();
+    let pos = r.pdf_center();
+    r.wheel_at(pos, 80.0, Modifiers::default());
+    r.draw_frame();
+    assert_eq!(
+        r.pdf_stretch(),
+        0.0,
+        "PDF stretch must stay 0 when elastic_scrolling = false"
+    );
+
+    r.state.update(r.cx, |st, cx| {
+        st.elastic_scrolling = true;
+        cx.notify();
+    });
+    r.draw_frame();
+    r.wheel_at(pos, 80.0, Modifiers::default());
+    r.draw_frame();
+    assert!(r.pdf_stretch() > 0.0, "PDF stretches when re-enabled");
+
+    // Turning reduce_motion on drops the stretch and suppresses further stretches.
+    r.cx.update(|_, cx| cx.set_reduce_motion(true));
+    r.draw_frame();
+    assert_eq!(
+        r.pdf_stretch(),
+        0.0,
+        "reduce_motion = true must immediately drop active PDF stretch"
+    );
+    r.wheel_at(pos, 80.0, Modifiers::default());
+    r.draw_frame();
+    assert_eq!(
+        r.pdf_stretch(),
+        0.0,
+        "reduce_motion = true must prevent new PDF stretch"
+    );
+    r.cx.update(|_, cx| cx.set_reduce_motion(false));
+    r.draw_frame();
+
+    // --- Reading View ---
+    r.enter_reading_view();
+    let pos = r.reading_center();
+    r.state.update(r.cx, |st, cx| {
+        st.elastic_scrolling = false;
+        cx.notify();
+    });
+    r.draw_frame();
+    r.wheel_at(pos, 80.0, Modifiers::default());
+    r.draw_frame();
+    assert_eq!(
+        r.reading_stretch(),
+        0.0,
+        "Reading View stretch must stay 0 when elastic_scrolling = false"
+    );
+
+    r.state.update(r.cx, |st, cx| {
+        st.elastic_scrolling = true;
+        cx.notify();
+    });
+    r.draw_frame();
+    r.wheel_at(pos, 80.0, Modifiers::default());
+    r.draw_frame();
+    assert!(
+        r.reading_stretch() > 0.0,
+        "Reading View stretches when re-enabled"
+    );
+
+    r.cx.update(|_, cx| cx.set_reduce_motion(true));
+    r.draw_frame();
+    assert_eq!(
+        r.reading_stretch(),
+        0.0,
+        "reduce_motion = true must immediately drop active Reading View stretch"
+    );
+    r.wheel_at(pos, 80.0, Modifiers::default());
+    r.draw_frame();
+    assert_eq!(
+        r.reading_stretch(),
+        0.0,
+        "reduce_motion = true must prevent new Reading View stretch"
+    );
+    r.cx.update(|_, cx| cx.set_reduce_motion(false));
 }

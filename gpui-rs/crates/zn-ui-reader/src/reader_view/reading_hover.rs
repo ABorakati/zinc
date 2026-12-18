@@ -542,6 +542,7 @@ impl ReaderView {
                 })
                 .map(|e| e.title.clone())
         });
+        self.reading_elastic.reset();
         if let Some(new_y) = request_reading_page_jump(
             &self.reading_ref_bounds,
             &self.reading_scroll,
@@ -562,6 +563,7 @@ impl ReaderView {
     /// using cached virtualized item offsets when the reference is currently offscreen.
     /// Falls back to the References panel if the entry does not exist in the Reading View list.
     fn scroll_reading_to_reference(&mut self, ref_index: usize, cx: &mut Context<Self>) {
+        self.reading_elastic.reset();
         let bounds = self.reading_ref_bounds.borrow().get(&ref_index).copied();
         let view = self.reading_scroll.bounds();
         if let Some(b) = bounds
@@ -640,6 +642,7 @@ impl ReaderView {
             },
         };
         self.close_popover(cx);
+        self.reading_elastic.reset();
         self.reading_lightbox_scroll
             .set_offset(point(px(0.), px(0.)));
         self.reading_lightbox = Some(lightbox);
