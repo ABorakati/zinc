@@ -6,6 +6,11 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-18
+
+### Fixed
+- **Contextual Find Jumping & Active Highlight in Reading View:** clicking a match in the contextual Find list (or stepping through results with Enter/Up/Down) in Reading View now scrolls directly to the exact paragraph and line of the match using word-level PDF-to-Reading-View provenance (accurate on two-column papers, repeated words on the same page, stitched paragraphs, headings, and tables), highlights the active hit in bright orange over yellow matches, and also scrolls Reading View on page jumps.
+
 ## [0.5.3] - 2026-12-17
 
 ### Added
@@ -798,7 +803,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.5.3...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/ABorakati/zinc/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/ABorakati/zinc/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/ABorakati/zinc/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/ABorakati/zinc/compare/v0.5.0...v0.5.1
