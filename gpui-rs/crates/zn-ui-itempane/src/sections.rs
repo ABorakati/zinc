@@ -16,7 +16,7 @@ use zn_ui_theme::bidi::{
     Dir, auto_bidi, bidi_isolate, field_direction, is_rtl, safe_truncate_chars,
 };
 use zn_ui_theme::{
-    PRESS_OFFSET, ThemeTokens, collection_folder_color, count_badge, glow_layer_rounded, icon,
+    ThemeTokens, collection_folder_color, count_badge, glow_layer_rounded, icon,
     icon_button, item_type_icon, item_type_label, parse_hex_color, scroll_thumb_overlay,
     with_alpha,
 };
@@ -72,6 +72,7 @@ fn render_section_frame(
     // The glow, hover fill, and press feedback cover the whole header row, edge to edge.
     let mut head_row = div()
         .id(SharedString::from(format!("ip-sec-head-{id}")))
+        .debug_selector(move || format!("ip-sec-head-{id}"))
         .relative()
         .flex()
         .flex_none()
@@ -84,11 +85,13 @@ fn render_section_frame(
         .cursor_pointer()
         .hover(move |s| s.bg(head_hover))
         .active(move |s| {
-            s.bg(glass.pressed_fill(head_hover))
-                .shadow(glass.pressed_shadows())
-                .top(px(PRESS_OFFSET))
+            s.bg(glass.accordion_pressed_fill(head_bg))
+                .shadow(glass.accordion_pressed_shadows())
         })
         .on_click(cx.listener(move |this, _ev, _window, cx| {
+            if this.only_section.is_none() {
+                this.compact_top_pane(cx);
+            }
             this.state.update(cx, |s, cx| {
                 if s.collapsed_itempane_sections.contains(id) {
                     s.collapsed_itempane_sections.remove(id);

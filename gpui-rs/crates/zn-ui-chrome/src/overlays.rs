@@ -15,7 +15,7 @@ use zn_ui_state::{
     palette_hex,
 };
 use zn_ui_theme::{
-    ButtonVariant, PRESS_OFFSET, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
+    ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
     collection_folder_color, divider, glow_layer_rounded, hot_call, icon, item_type_icon,
     parse_hex_color, toggle_switch, with_alpha,
 };
@@ -1444,11 +1444,7 @@ impl OverlayHostView {
                             d.cursor_pointer()
                                 .relative()
                                 .hover(move |s| s.bg(hover_bg).shadow(row_glow))
-                                .active(move |s| {
-                                    s.bg(pressed_bg)
-                                        .shadow(pressed_shadows)
-                                        .top(px(PRESS_OFFSET))
-                                })
+                                .active(move |s| s.bg(pressed_bg).shadow(pressed_shadows))
                         })
                         .when(highlighted, move |d| d.bg(hover_bg))
                         .when(*disabled, |d| d.opacity(0.45));
@@ -6719,9 +6715,8 @@ impl OverlayHostView {
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .active(move |s| {
-                                s.bg(glass.pressed_fill(hover_bg))
-                                    .shadow(glass.pressed_shadows())
-                                    .top(px(PRESS_OFFSET))
+                                s.bg(glass.accordion_pressed_fill(hover_bg))
+                                    .shadow(glass.accordion_pressed_shadows())
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.plugin_dialog_accordions

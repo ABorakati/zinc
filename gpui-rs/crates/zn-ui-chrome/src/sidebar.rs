@@ -17,7 +17,7 @@ use zn_ui_state::{
 use zn_ui_theme::{
     ElasticScroll, ScrollEdges, ScrollInertia, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
     bidi::{auto_bidi, is_rtl},
-    PRESS_OFFSET, collection_folder_color, count_badge, elastic_viewport_with_inertia, hot_call,
+    collection_folder_color, count_badge, elastic_viewport_with_inertia, hot_call,
     icon, parse_hex_color, sidebar_glow_layer, with_alpha,
 };
 
@@ -1065,9 +1065,8 @@ impl SidebarView {
             .when(add_top_gap, |d| d.mt(px(6.)))
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| {
-                s.bg(glass.pressed_fill(hover_bg))
-                    .shadow(glass.pressed_shadows())
-                    .top(px(PRESS_OFFSET))
+                s.bg(glass.accordion_pressed_fill(hover_bg))
+                    .shadow(glass.accordion_pressed_shadows())
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 let gid = id_click.clone();
@@ -2089,9 +2088,8 @@ fn section_header(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| {
-            s.bg(glass.pressed_fill(hover_bg))
-                .shadow(glass.pressed_shadows())
-                .top(px(PRESS_OFFSET))
+            s.bg(glass.accordion_pressed_fill(hover_bg))
+                .shadow(glass.accordion_pressed_shadows())
         })
         .on_click(on_toggle)
         .child(toggle);

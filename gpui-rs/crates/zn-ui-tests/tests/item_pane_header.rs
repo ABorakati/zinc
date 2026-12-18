@@ -8,16 +8,19 @@ use std::fs;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Bounds, Entity, IntoElement, Modifiers, MouseButton, Pixels, ScrollDelta,
-    ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, point, px, size,
+    AppContext as _, Bounds, Entity, IntoElement, Modifiers, MouseButton, MouseDownEvent, Pixels,
+    ScrollDelta, ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, point, px, size,
 };
 use serde_json::{Map, Value, json};
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail};
 use zn_db::db::libraries::USER_LIBRARY;
-use zn_ui_itempane::ItemPaneView;
+use zn_ui_itempane::{
+    HEADER_DEFAULT_COMPACT_H, HEADER_MINIMAL_THRESHOLD_H, HEADER_STAGE_THRESHOLD_H, ItemPaneView,
+};
 use zn_ui_state::AppState;
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
+use zn_ui_theme::{ThemeMode, ThemeTokens};
 
 const CUSTOM_KEY: &str = "ITEMHDR1";
 
@@ -132,6 +135,21 @@ impl Rig<'_> {
 
     fn action_bounds(&self) -> Vec<Bounds<Pixels>> {
         self.cx.read(|cx| self.view.read(cx).test_action_row_bounds())
+    }
+
+    fn settle_window(&mut self) {
+        self.cx.executor().advance_clock(Duration::from_millis(50));
+        self.cx.run_until_parked();
+    }
+
+    fn resize_window(&mut self, width: f32, height: f32) {
+        self.width = width;
+        self.height = height;
+        self.cx.simulate_resize(size(px(width), px(height)));
+        self.cx.update(|window, _| window.refresh());
+        for _ in 0..4 {
+            self.settle_window();
+        }
     }
 }
 
@@ -660,4 +678,564 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
         tabs_before,
         "dragging the header preview scrollbar must not open a reader tab"
     );
+}
+
+fn open_pdf_item_rig<'a>(
+    cx: &'a mut TestAppContext,
+    label: &str,
+    width: f32,
+    height: f32,
+) -> Rig<'a> {
+    let fixture = TempLibraryFixture::empty(label).expect("empty fixture");
+    let pdf_dir = fixture.dir.join("linked-files");
+    fs::create_dir_all(&pdf_dir).expect("create linked-files dir");
+    let pdf_path = pdf_dir.join("five_pages.pdf");
+    fs::write(&pdf_path, make_pdf(5)).expect("write five_pages.pdf");
+    let pdf_path_str = pdf_path.to_string_lossy().into_owned();
+
+    {
+        let db = fixture.open_db().expect("open db");
+        let mut fields = Map::new();
+        fields.insert("itemType".into(), json!("journalArticle"));
+        fields.insert(
+            "title".into(),
+            json!("Growth Trajectories of Medication Adherence in Pediatric Organ Transplantation"),
+        );
+        fields.insert("publicationTitle".into(), json!("Transplantation Direct"));
+        fields.insert("volume".into(), json!("12"));
+        fields.insert("issue".into(), json!("3"));
+        fields.insert("pages".into(), json!("e1907"));
+        fields.insert("date".into(), json!("Feb 2026"));
+        fields.insert("DOI".into(), json!("10.1097/TXD.0000000000001907"));
+        fields.insert(
+            "abstractNote".into(),
+            json!("Medication adherence is essential to long-term graft health in pediatric organ transplantation."),
+        );
+        fields.insert(
+            "creators".into(),
+            json!([
+                { "creatorType": "author", "firstName": "Michael O.", "lastName": "Killian" },
+                { "creatorType": "author", "firstName": "Callie W.", "lastName": "Little" }
+            ]),
+        );
+        create_item(
+            &db,
+            &fields,
+            Some(1),
+            CreateItemOptions {
+                key: Some(CUSTOM_KEY.to_owned()),
+                now_iso: None,
+            },
+        )
+        .map_err(|e| e.to_string())
+        .expect("create parent item");
+
+        let att_key = "HDRPDF01";
+        let now = "2026-01-01T00:00:00Z";
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, publication, data, date_added, date_modified, deleted, library_id)
+             VALUES(?, 'attachment', ?, 'five_pages.pdf', '', NULL, NULL, ?, ?, ?, 0, ?)",
+            &[
+                SqlValue::Text(att_key.to_owned()),
+                SqlValue::Text(CUSTOM_KEY.to_owned()),
+                SqlValue::Text(format!(
+                    "{{\"key\":\"{att_key}\",\"itemType\":\"attachment\",\"linkMode\":\"linked_file\",\"title\":\"five_pages.pdf\",\"contentType\":\"application/pdf\",\"filename\":\"five_pages.pdf\",\"parentItem\":\"{CUSTOM_KEY}\"}}"
+                )),
+                SqlValue::Text(now.to_owned()),
+                SqlValue::Text(now.to_owned()),
+                SqlValue::Integer(USER_LIBRARY),
+            ],
+        )
+        .expect("insert pdf attachment item");
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path, url) VALUES(?, 'linked_file', 'application/pdf', ?, NULL)",
+            &[SqlValue::Text(att_key.to_owned()), SqlValue::Text(pdf_path_str)],
+        )
+        .expect("insert pdf attachment row");
+    }
+
+    let mut r = open_rig(cx, fixture, width, height);
+    r.state.update(r.cx, |s, cx| {
+        let idx = s.items.iter().position(|it| it.key == CUSTOM_KEY).unwrap_or(0);
+        s.select_item(CUSTOM_KEY.to_owned(), idx, false, false, cx);
+    });
+    for _ in 0..8 {
+        r.settle_window();
+    }
+    r
+}
+
+#[gpui::test]
+fn responsive_section_tab_labels_show_when_wide_and_hide_when_narrow(cx: &mut TestAppContext) {
+    let mut r = seeded_rig(cx, "header-responsive-tabs", 512.0, 760.0);
+    r.state.update(r.cx, |s, cx| {
+        let idx = s
+            .items
+            .iter()
+            .position(|it| it.key == seed_keys::ITEM_LANCET)
+            .unwrap_or(0);
+        s.select_item(seed_keys::ITEM_LANCET.to_owned(), idx, false, false, cx);
+    });
+    for _ in 0..4 {
+        r.settle_window();
+    }
+
+    let expected_wide: Vec<(String, Option<String>)> = vec![
+        ("info".into(), Some("Details".into())),
+        ("abstract".into(), Some("Abstract".into())),
+        ("notes".into(), Some("Notes".into())),
+        ("attachments".into(), Some("Files".into())),
+        ("collections".into(), Some("Collections".into())),
+        ("tags".into(), Some("Tags".into())),
+        ("related".into(), Some("Related".into())),
+    ];
+
+    const TAB_SELECTORS: &[(&str, &str)] = &[
+        ("ip-tab-info", "ip-tab-label-info"),
+        ("ip-tab-abstract", "ip-tab-label-abstract"),
+        ("ip-tab-notes", "ip-tab-label-notes"),
+        ("ip-tab-attachments", "ip-tab-label-attachments"),
+        ("ip-tab-collections", "ip-tab-label-collections"),
+        ("ip-tab-tags", "ip-tab-label-tags"),
+        ("ip-tab-related", "ip-tab-label-related"),
+    ];
+
+    let tabs_wide = r.cx.read(|cx| r.view.read(cx).test_rendered_tab_labels());
+    assert_eq!(
+        tabs_wide, expected_wide,
+        "at 512px width all 7 section tabs must show their text labels"
+    );
+    for &(tab_sel, lbl_sel) in TAB_SELECTORS {
+        assert!(
+            r.cx.debug_bounds(tab_sel).is_some(),
+            "wide tab `{tab_sel}` must render"
+        );
+        assert!(
+            r.cx.debug_bounds(lbl_sel).is_some(),
+            "wide tab label `{lbl_sel}` must render"
+        );
+    }
+
+    // Resize below the 480px breakpoint -> all 7 tab text labels disappear cleanly while
+    // every icon tab remains mounted and clickable.
+    for narrow_w in [360.0_f32, 320.0_f32] {
+        r.resize_window(narrow_w, 760.0);
+        let tabs_narrow = r.cx.read(|cx| r.view.read(cx).test_rendered_tab_labels());
+        assert_eq!(tabs_narrow.len(), 7, "all 7 tabs stay present at {narrow_w}px");
+        assert!(
+            tabs_narrow.iter().all(|(_, lbl)| lbl.is_none()),
+            "all tab text labels must hide at {narrow_w}px (got {tabs_narrow:?})"
+        );
+        for &(tab_sel, lbl_sel) in TAB_SELECTORS {
+            assert!(
+                r.cx.debug_bounds(tab_sel).is_some(),
+                "icon tab `{tab_sel}` must remain rendered at {narrow_w}px"
+            );
+            assert!(
+                r.cx.debug_bounds(lbl_sel).is_none(),
+                "tab label `{lbl_sel}` must be hidden at {narrow_w}px"
+            );
+        }
+    }
+
+    // Clicking an icon-only tab at 320px still activates that section cleanly.
+    let notes_tab = r
+        .cx
+        .debug_bounds("ip-tab-notes")
+        .expect("Notes icon tab at 320px");
+    r.cx.simulate_click(notes_tab.center(), Modifiers::default());
+    r.settle_window();
+    assert_eq!(r.active_section(), "notes");
+
+    // Widening back to 512px restores all 7 text labels.
+    r.resize_window(512.0, 760.0);
+    let tabs_restored = r.cx.read(|cx| r.view.read(cx).test_rendered_tab_labels());
+    assert_eq!(
+        tabs_restored, expected_wide,
+        "widening back to 512px must restore all 7 tab labels"
+    );
+}
+
+#[gpui::test]
+fn compact_default_and_vertical_splitter_drag_resize_and_reset(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-splitter-resize", 512.0, 820.0);
+
+    // 1. Default compact state: 240px tall with portrait thumbnail docked beside title/authors.
+    let init_h = r.cx.read(|cx| r.view.read(cx).test_header_height());
+    assert!(
+        (init_h - HEADER_DEFAULT_COMPACT_H).abs() <= 0.5,
+        "PDF item must start at default compact height 240px (got {init_h})"
+    );
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+
+    let compact_header = r.cx.debug_bounds("ip-header").expect("ip-header");
+    let compact_title = r.cx.debug_bounds("ip-header-title").expect("ip-header-title");
+    let compact_preview = r
+        .cx
+        .debug_bounds("ip-header-preview")
+        .expect("compact portrait thumbnail");
+    assert!(
+        (f32::from(compact_header.size.height) - HEADER_DEFAULT_COMPACT_H).abs() <= 2.0,
+        "compact header height should be ~240px (got {:?})",
+        compact_header.size.height
+    );
+    assert!(
+        f32::from(compact_preview.size.width) <= 150.0,
+        "compact thumbnail must be narrow portrait docked on the right (got {:?})",
+        compact_preview.size
+    );
+    assert!(
+        compact_preview.origin.x > compact_title.origin.x,
+        "compact thumbnail ({compact_preview:?}) must dock beside title ({compact_title:?})"
+    );
+
+    // 2. Dragging ip-header-splitter downward to 480px transitions into full-width stage layout.
+    let splitter = r
+        .cx
+        .debug_bounds("ip-header-splitter")
+        .expect("ip-header-splitter");
+    let drag_start = splitter.center();
+    let drag_down = point(drag_start.x, drag_start.y + px(240.0));
+    r.cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_move(drag_down, Some(MouseButton::Left), Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_up(drag_down, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+
+    let expanded_h = r.cx.read(|cx| r.view.read(cx).test_header_height());
+    assert!(
+        (expanded_h - 480.0).abs() <= 2.0,
+        "dragging splitter down by 240px must resize header to ~480px (got {expanded_h})"
+    );
+    assert!(r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    let expanded_header = r.cx.debug_bounds("ip-header").expect("expanded ip-header");
+    let expanded_title = r
+        .cx
+        .debug_bounds("ip-header-title")
+        .expect("expanded ip-header-title");
+    let expanded_preview = r
+        .cx
+        .debug_bounds("ip-header-preview")
+        .expect("expanded stage preview");
+    assert!(
+        f32::from(expanded_header.size.height) - f32::from(compact_header.size.height) >= 200.0,
+        "compact default saves >200px vs expanded view"
+    );
+    assert!(
+        f32::from(expanded_preview.size.width) > 400.0,
+        "expanded stage preview must span full header width (got {:?})",
+        expanded_preview.size
+    );
+    assert!(
+        expanded_preview.origin.y >= expanded_title.bottom() - px(2.0),
+        "expanded stage preview must sit below the title block"
+    );
+
+    // 3. Dragging ip-header-splitter upward to 120px enters minimal mode and hides preview.
+    let splitter_expanded = r
+        .cx
+        .debug_bounds("ip-header-splitter")
+        .expect("splitter at 480px");
+    let up_start = splitter_expanded.center();
+    let up_target = point(up_start.x, up_start.y - px(360.0));
+    r.cx.simulate_mouse_down(up_start, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_move(up_target, Some(MouseButton::Left), Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_up(up_target, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+
+    let min_h = r.cx.read(|cx| r.view.read(cx).test_header_height());
+    assert!(
+        (min_h - 120.0).abs() <= 2.0 && min_h < HEADER_MINIMAL_THRESHOLD_H,
+        "dragging splitter up to 120px must enter minimal mode (got {min_h})"
+    );
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    assert!(
+        r.cx.debug_bounds("ip-header-preview").is_none(),
+        "minimal mode (<158px) must hide ip-header-preview"
+    );
+
+    // 4. Double-clicking ip-header-splitter resets cleanly to default compact (240px).
+    let splitter_min = r
+        .cx
+        .debug_bounds("ip-header-splitter")
+        .expect("splitter at 120px");
+    let dbl_pt = splitter_min.center();
+    r.cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: dbl_pt,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    r.cx.simulate_mouse_up(dbl_pt, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+
+    let reset_h = r.cx.read(|cx| r.view.read(cx).test_header_height());
+    assert!(
+        (reset_h - HEADER_DEFAULT_COMPACT_H).abs() <= 0.5,
+        "double-clicking splitter must reset header to 240px (got {reset_h})"
+    );
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_header_height_custom()));
+    assert!(
+        r.cx.debug_bounds("ip-header-preview").is_some(),
+        "resetting to 240px must restore the compact preview thumbnail"
+    );
+}
+
+#[gpui::test]
+fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-click-half-expand", 512.0, 820.0);
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+
+    // 1. Clicking the top header container expands the top pane.
+    let header_b = r.cx.debug_bounds("ip-header").expect("ip-header");
+    let header_bg_pt = point(header_b.origin.x + px(4.0), header_b.origin.y + px(4.0));
+    r.cx.simulate_click(header_bg_pt, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    assert!(
+        r.cx.read(|cx| r.view.read(cx).test_header_height()) >= HEADER_STAGE_THRESHOLD_H,
+        "clicking top header must expand to >= 324px"
+    );
+
+    // 2. Clicking inside the bottom editing body returns the top pane to default compact (240px).
+    let body_b = r.cx.debug_bounds("ip-scroll-body").expect("ip-scroll-body");
+    let body_pt = point(body_b.right() - px(10.0), body_b.bottom() - px(10.0));
+    r.cx.simulate_click(body_pt, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()) - HEADER_DEFAULT_COMPACT_H).abs()
+            <= 0.5
+    );
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+
+    // 3. Clicking the compact preview sheet expands the preview without opening a reader tab;
+    //    clicking the page sheet once already expanded opens it in the Reader tab.
+    let tabs_before = r.cx.read(|cx| r.state.read(cx).reader_tabs.len());
+    let compact_scroll = r
+        .cx
+        .debug_bounds("ip-header-preview-scroll")
+        .expect("compact preview scroll");
+    let compact_sheet_pt = point(compact_scroll.center().x, compact_scroll.top() + px(30.0));
+    r.cx.simulate_click(compact_sheet_pt, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(
+        r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()),
+        "clicking compact preview sheet must expand the top pane"
+    );
+    assert_eq!(
+        r.cx.read(|cx| r.state.read(cx).reader_tabs.len()),
+        tabs_before,
+        "expanding from compact preview click must not immediately open a reader tab"
+    );
+
+    let expanded_scroll = r
+        .cx
+        .debug_bounds("ip-header-preview-scroll")
+        .expect("expanded preview scroll");
+    let expanded_sheet_pt = point(expanded_scroll.center().x, expanded_scroll.top() + px(30.0));
+    r.cx.simulate_click(expanded_sheet_pt, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert_eq!(
+        r.cx.read(|cx| r.state.read(cx).reader_tabs.len()),
+        tabs_before + 1,
+        "clicking the page sheet while already expanded must open it in the Reader"
+    );
+
+    // 4. Clicking collapse button `[↙]` returns cleanly to default compact without re-expanding.
+    let collapse_btn = r
+        .cx
+        .debug_bounds("ip-header-preview-expand")
+        .expect("collapse button");
+    r.cx.simulate_click(collapse_btn.center(), Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()) - HEADER_DEFAULT_COMPACT_H).abs()
+            <= 0.5
+    );
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+
+    // 5. Starting a header title edit expands the top pane.
+    let v = r.view.clone();
+    r.cx.update(|window, cx| {
+        v.update(cx, |v, cx| {
+            v.test_begin_field_edit("header:title", "Title", window, cx);
+        });
+    });
+    for _ in 0..2 {
+        r.settle_window();
+    }
+    assert!(r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+
+    // 6. Starting a bottom Info field edit returns top pane to default compact.
+    let v = r.view.clone();
+    r.cx.update(|window, cx| {
+        v.update(cx, |v, cx| {
+            v.test_begin_field_edit("volume", "12", window, cx);
+        });
+    });
+    for _ in 0..2 {
+        r.settle_window();
+    }
+    assert!(
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()) - HEADER_DEFAULT_COMPACT_H).abs()
+            <= 0.5
+    );
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+
+    // 7. Starting a bottom creator edit also returns an expanded top pane to default compact.
+    let v = r.view.clone();
+    r.cx.update(|window, cx| {
+        v.update(cx, |v, cx| {
+            v.test_expand_top_pane(cx);
+            assert!(v.test_is_header_expanded());
+            v.test_begin_creator_edit(Some(0), false, window, cx);
+        });
+    });
+    for _ in 0..2 {
+        r.settle_window();
+    }
+    assert!(
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()) - HEADER_DEFAULT_COMPACT_H).abs()
+            <= 0.5
+    );
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+
+    // 8. Clicking a section tab also returns an expanded top pane to default compact.
+    let v = r.view.clone();
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_expand_top_pane(cx)));
+    for _ in 0..2 {
+        r.settle_window();
+    }
+    assert!(r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    let abs_tab = r.cx.debug_bounds("ip-tab-abstract").expect("Abstract tab");
+    r.cx.simulate_click(abs_tab.center(), Modifiers::default());
+    for _ in 0..2 {
+        r.settle_window();
+    }
+    assert_eq!(r.active_section(), "abstract");
+    assert!(
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()) - HEADER_DEFAULT_COMPACT_H).abs()
+            <= 0.5
+    );
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+}
+
+#[gpui::test]
+fn dark_and_light_mode_parity_across_compact_expanded_splitter_and_accordions(
+    cx: &mut TestAppContext,
+) {
+    let mut r = open_pdf_item_rig(cx, "header-dark-light-parity", 512.0, 820.0);
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        r.state.update(r.cx, |s, cx| {
+            s.theme_mode = mode;
+            cx.notify();
+        });
+        let tokens = r.cx.read(|cx| r.state.read(cx).build_theme_tokens());
+        r.cx.update(|window, cx| {
+            cx.set_global(tokens);
+            window.refresh();
+        });
+        for _ in 0..4 {
+            r.settle_window();
+        }
+
+        assert_eq!(
+            r.cx.read(|cx| cx.global::<ThemeTokens>().dark),
+            mode == ThemeMode::Dark,
+            "theme global must reflect {mode:?}"
+        );
+
+        // Compact state renders cleanly in both Dark and Light mode.
+        assert!(r.cx.debug_bounds("ip-header").is_some());
+        assert!(r.cx.debug_bounds("ip-header-preview").is_some());
+        let splitter = r
+            .cx
+            .debug_bounds("ip-header-splitter")
+            .expect("splitter must render in both modes");
+        assert!(r.cx.debug_bounds("ip-section-tabs").is_some());
+
+        // Hovering the splitter exercises the hover-glow paint path in both modes.
+        r.cx.simulate_mouse_move(splitter.center(), None, Modifiers::default());
+        r.settle_window();
+
+        // Expand top pane via expand button.
+        let expand_btn = r
+            .cx
+            .debug_bounds("ip-header-preview-expand")
+            .expect("expand button");
+        r.cx.simulate_click(expand_btn.center(), Modifiers::default());
+        for _ in 0..4 {
+            r.settle_window();
+        }
+        assert!(
+            r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()),
+            "{mode:?}: expand button must expand top pane"
+        );
+
+        // Clicking an accordion section header both toggles collapse and returns top pane to compact.
+        let info_head = r
+            .cx
+            .debug_bounds("ip-sec-head-info")
+            .expect("Info accordion header");
+        r.cx.simulate_click(info_head.center(), Modifiers::default());
+        for _ in 0..4 {
+            r.settle_window();
+        }
+        assert!(
+            r.cx.read(|cx| {
+                r.state
+                    .read(cx)
+                    .collapsed_itempane_sections
+                    .contains("info")
+            }),
+            "{mode:?}: clicking Info accordion header must toggle it collapsed"
+        );
+        assert!(
+            (r.cx.read(|cx| r.view.read(cx).test_header_height()) - HEADER_DEFAULT_COMPACT_H).abs()
+                <= 0.5,
+            "{mode:?}: clicking Info accordion header must return top pane to default compact"
+        );
+        assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+
+        // Click Info accordion header again to restore it open before the next mode pass.
+        let info_head_again = r
+            .cx
+            .debug_bounds("ip-sec-head-info")
+            .expect("Info accordion header after compact");
+        r.cx.simulate_click(info_head_again.center(), Modifiers::default());
+        for _ in 0..2 {
+            r.settle_window();
+        }
+        assert!(
+            !r.cx.read(|cx| {
+                r.state
+                    .read(cx)
+                    .collapsed_itempane_sections
+                    .contains("info")
+            }),
+            "{mode:?}: second click on Info accordion header must re-open it"
+        );
+    }
 }

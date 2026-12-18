@@ -14,6 +14,10 @@ mod views;
 
 pub use header::item_copy_menu_items;
 pub use native_note::NoteSaveOutcome;
+pub use previews::{
+    HEADER_DEFAULT_COMPACT_H, HEADER_DEFAULT_EXPANDED_H, HEADER_MAX_H, HEADER_MIN_H,
+    HEADER_MINIMAL_THRESHOLD_H, HEADER_STAGE_THRESHOLD_H, TAB_LABELS_MIN_WIDTH,
+};
 pub use sections::{CitekeyRowWidths, citekey_row_widths, meta_value_width};
 
 use std::cell::{Cell, RefCell};
@@ -22,8 +26,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gpui::{
-    Bounds, Context, Entity, Focusable, IntoElement, Pixels, Point, Render, ScrollHandle,
-    Subscription, Window, div, prelude::*, px,
+    Bounds, Context, Entity, Focusable, IntoElement, MouseButton, Pixels, Point, Render,
+    ScrollHandle, Subscription, Window, canvas, div, prelude::*, px,
 };
 use serde_json::{Map, Value, json};
 use zn_db::db::items::{CreateItemOptions, add_related, create_item, remove_related};
@@ -36,7 +40,7 @@ use zn_ui_theme::{
 };
 
 use crate::note_toolbar::NotePanel;
-use crate::header::{render_header, render_section_tabs};
+use crate::header::{render_header, render_header_splitter, render_section_tabs};
 use crate::rich_note::{is_rich_zotero_html, parse_note_source, serialize_zotero_note_html};
 use crate::sections::{
     render_abstract_section, render_attachments_section, render_collections_section,
@@ -113,6 +117,11 @@ pub struct ItemPaneView {
     pub(crate) note_draft_key: Option<String>,
     pub(crate) expanded_creators: bool,
     pub(crate) header_authors_expanded: bool,
+    pub(crate) header_height: f32,
+    pub(crate) header_expanded_height: f32,
+    pub(crate) header_height_custom: bool,
+    pub(crate) pane_size: Rc<Cell<(f32, f32)>>,
+    pub(crate) header_splitter_drag: Rc<Cell<Option<(f32, f32)>>>,
     pub(crate) header_preview_page: usize,
     pub(crate) header_preview_expanded: bool,
     pub(crate) header_preview_scroll: ScrollHandle,
@@ -157,6 +166,7 @@ pub struct ItemPaneView {
     pub(crate) rendered_abstract: Option<String>,
     pub(crate) rendered_header_authors: RefCell<Option<String>>,
     pub(crate) rendered_header_more_label: RefCell<Option<String>>,
+    pub(crate) rendered_tab_labels: RefCell<Vec<(String, Option<String>)>>,
     /// The Info rows (field names, top to bottom), the tag suggestions (with whether each got a
     /// color dot) and the collection choices the last draw showed.
     pub(crate) rendered_info_fields: RefCell<Vec<String>>,
@@ -295,6 +305,11 @@ impl ItemPaneView {
             note_draft_key: None,
             expanded_creators: false,
             header_authors_expanded: false,
+            header_height: previews::HEADER_DEFAULT_COMPACT_H,
+            header_expanded_height: previews::HEADER_DEFAULT_EXPANDED_H,
+            header_height_custom: false,
+            pane_size: Rc::new(Cell::new((390.0, 760.0))),
+            header_splitter_drag: Rc::new(Cell::new(None)),
             header_preview_page: 0,
             header_preview_expanded: false,
             header_preview_scroll: ScrollHandle::new(),
@@ -327,6 +342,7 @@ impl ItemPaneView {
             rendered_abstract: None,
             rendered_header_authors: RefCell::new(None),
             rendered_header_more_label: RefCell::new(None),
+            rendered_tab_labels: RefCell::new(Vec::new()),
             rendered_info_fields: RefCell::new(Vec::new()),
             rendered_tag_suggestions: RefCell::new(Vec::new()),
             rendered_collection_choices: RefCell::new(Vec::new()),
@@ -390,6 +406,9 @@ impl ItemPaneView {
             self.note_draft_key = None;
             self.expanded_creators = false;
             self.header_authors_expanded = false;
+            self.header_height = previews::HEADER_DEFAULT_COMPACT_H;
+            self.header_height_custom = false;
+            self.header_splitter_drag.set(None);
             self.header_preview_page = 0;
             self.header_preview_expanded = false;
             self.header_preview_scroll
@@ -623,6 +642,12 @@ impl ItemPaneView {
             _ => "",
         };
 
+        if field.starts_with("header:") {
+            self.expand_top_pane(cx);
+        } else if self.only_section.is_none() {
+            self.compact_top_pane(cx);
+        }
+
         let item_key = self
             .last_item_key
             .clone()
@@ -787,6 +812,9 @@ impl ItemPaneView {
         let Some(item_key) = item_key else {
             return;
         };
+        if self.only_section.is_none() {
+            self.compact_top_pane(cx);
+        }
         let already_editing = self
             .active_edit
             .as_ref()
@@ -1115,6 +1143,9 @@ impl ItemPaneView {
     }
 
     pub(crate) fn jump_to_section(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.only_section.is_none() {
+            self.compact_top_pane(cx);
+        }
         let idx = self
             .state
             .read(cx)
@@ -1350,6 +1381,9 @@ impl ItemPaneView {
             self.sync_note_input_text(note_key, &src, cx);
         }
         if mode != NoteViewMode::Rich {
+            if self.only_section.is_none() {
+                self.compact_top_pane(cx);
+            }
             let fh = self.note_input.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
         }
@@ -1830,13 +1864,93 @@ impl ItemPaneView {
         }
     }
 
-    /// Current height of the top header preview stage (collapsed vs expanded).
-    pub(crate) fn header_preview_viewport_h(&self) -> f32 {
-        if self.header_preview_expanded {
-            previews::HEADER_PREVIEW_EXPANDED_H
+    /// Effective maximum height of the top header given the current pane height.
+    pub(crate) fn max_header_height(&self) -> f32 {
+        let pane_h = self.pane_size.get().1;
+        if pane_h < 520.0 {
+            (pane_h - 140.0).max(previews::HEADER_DEFAULT_COMPACT_H)
         } else {
-            previews::HEADER_PREVIEW_COLLAPSED_H
+            (pane_h - 190.0).clamp(previews::HEADER_STAGE_THRESHOLD_H, previews::HEADER_MAX_H)
         }
+    }
+
+    /// Whether the currently selected item has a PDF or Image attachment (tall preview stage).
+    pub(crate) fn selected_has_tall_preview(&self, cx: &gpui::App) -> bool {
+        self.state
+            .read(cx)
+            .selected_detail
+            .as_ref()
+            .and_then(previews::header_preview_attachment)
+            .is_some_and(|att| {
+                matches!(
+                    att.kind,
+                    zn_ui_state::AttachmentKind::Pdf | zn_ui_state::AttachmentKind::Image
+                )
+            })
+    }
+
+    /// Expand the top header pane (triggered by clicking/editing the top pane or clicking expand).
+    pub(crate) fn expand_top_pane(&mut self, cx: &mut Context<Self>) {
+        if self.selected_has_tall_preview(cx) {
+            let max_h = self.max_header_height();
+            let min_stage = previews::HEADER_STAGE_THRESHOLD_H.min(max_h);
+            let target = self.header_expanded_height.clamp(min_stage, max_h);
+            let expanded = target >= previews::HEADER_STAGE_THRESHOLD_H;
+            let changed = (self.header_height - target).abs() > 0.5
+                || self.header_preview_expanded != expanded
+                || !self.header_height_custom;
+            self.header_height = target;
+            self.header_preview_expanded = expanded;
+            self.header_height_custom = true;
+            if changed {
+                cx.notify();
+            }
+        } else if !self.header_preview_expanded {
+            self.header_preview_expanded = true;
+            cx.notify();
+        }
+    }
+
+    /// Return the top header pane to its default compact height (`240px`).
+    pub(crate) fn compact_top_pane(&mut self, cx: &mut Context<Self>) {
+        let changed = (self.header_height - previews::HEADER_DEFAULT_COMPACT_H).abs() > 0.5
+            || self.header_preview_expanded
+            || self.header_height_custom;
+        self.header_height = previews::HEADER_DEFAULT_COMPACT_H;
+        self.header_preview_expanded = false;
+        self.header_height_custom = false;
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Double-click reset on the vertical header splitter.
+    pub(crate) fn reset_header_height(&mut self, cx: &mut Context<Self>) {
+        self.compact_top_pane(cx);
+    }
+
+    /// Update the header height while dragging the vertical header splitter.
+    pub(crate) fn set_header_height_from_drag(&mut self, raw_h: f32, cx: &mut Context<Self>) {
+        let max_h = self.max_header_height().max(previews::HEADER_MIN_H);
+        let clamped = raw_h.round().clamp(previews::HEADER_MIN_H, max_h);
+        let expanded = clamped >= previews::HEADER_STAGE_THRESHOLD_H;
+        if expanded {
+            self.header_expanded_height = clamped;
+        }
+        let changed = (self.header_height - clamped).abs() > 0.5
+            || self.header_preview_expanded != expanded
+            || !self.header_height_custom;
+        self.header_height = clamped;
+        self.header_preview_expanded = expanded;
+        self.header_height_custom = true;
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Current painted viewport height of the top header preview stage.
+    pub(crate) fn header_preview_viewport_h(&self) -> f32 {
+        self.attachment_previews.header_stage_h()
     }
 
     /// Layout geometry for the top header PDF preview when the selected item has a loaded PDF.
@@ -1971,6 +2085,7 @@ impl ItemPaneView {
         self.rendered_abstract = None;
         *self.rendered_header_authors.borrow_mut() = None;
         *self.rendered_header_more_label.borrow_mut() = None;
+        self.rendered_tab_labels.borrow_mut().clear();
         *self.header_preview_scrollbar_bounds.borrow_mut() = None;
 
         let content = if let Some(only) = self.only_section {
@@ -2054,6 +2169,7 @@ impl ItemPaneView {
                     .min_h_0()
                     .overflow_hidden()
                     .child(render_header(self, &detail, &theme, cx))
+                    .child(render_header_splitter(self, &theme, cx))
                     .child(render_section_tabs(self, &detail, &order, &theme, cx))
                     .child(elastic_viewport(
                         &elastic,
@@ -2063,6 +2179,12 @@ impl ItemPaneView {
                             move || ScrollEdges::of_handle(&handle)
                         },
                         div()
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _window, cx| {
+                                    this.compact_top_pane(cx);
+                                }),
+                            )
                             .on_children_prepainted(move |_bounds, _window, _cx| {
                                 // A tab click keeps its tab active (`scroll_spy_jump_pending`
                                 // stays set) until the reader scrolls the body themselves: a
@@ -2078,6 +2200,7 @@ impl ItemPaneView {
                                 move |_ev, _window, _cx| pending.set(false)
                             })
                             .id("ip-scroll-body")
+                            .debug_selector(|| "ip-scroll-body".into())
                             .flex()
                             .flex_col()
                             .flex_1()
@@ -2097,13 +2220,37 @@ impl ItemPaneView {
             render_empty_state(&theme)
         };
 
+        let pane_size = Rc::clone(&self.pane_size);
+        let weak_pane = cx.entity().downgrade();
+        let size_probe = canvas(
+            move |bounds, _window, app| {
+                let new_w = f32::from(bounds.size.width);
+                let new_h = f32::from(bounds.size.height);
+                let (old_w, old_h) = pane_size.get();
+                if new_w >= 1.0
+                    && new_h >= 1.0
+                    && ((new_w - old_w).abs() >= 1.0 || (new_h - old_h).abs() >= 1.0)
+                {
+                    pane_size.set((new_w, new_h));
+                    app.defer(move |app| {
+                        let _ = weak_pane.update(app, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+
         card_surface(&theme)
+            .relative()
             .flex()
             .flex_col()
             .size_full()
             .overflow_hidden()
             .font_family(theme.font_sans.clone())
             .text_color(theme.foreground)
+            .child(size_probe)
             .child(content)
     }
 }

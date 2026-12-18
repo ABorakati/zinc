@@ -17,7 +17,7 @@ use zn_ui_state::{
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
-    PRESS_OFFSET, ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener,
+    ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener,
     format_number, glow_layer_rounded, icon, inertia_listener, item_type_icon, item_type_label,
     list_checkbox, mix_hsla, parse_hex_color, stretch_layer, with_alpha,
 };
@@ -1872,6 +1872,7 @@ fn render_table_group_row(
     let state_c = state.clone();
     let gkey = group_key.to_owned();
     let glass = theme.glass;
+    let head_bg = theme.section_header_bg();
     let hover_bg = theme.section_header_hover();
 
     div()
@@ -1886,14 +1887,13 @@ fn render_table_group_row(
         .gap(px(8.))
         .border_b_1()
         .border_color(theme.section_header_border())
-        .bg(theme.section_header_bg())
+        .bg(head_bg)
         .px(px(12.))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| {
-            s.bg(glass.pressed_fill(hover_bg))
-                .shadow(glass.pressed_shadows())
-                .top(px(PRESS_OFFSET))
+            s.bg(glass.accordion_pressed_fill(head_bg))
+                .shadow(glass.accordion_pressed_shadows())
         })
         .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
             state_c.update(cx, |st, cx| {

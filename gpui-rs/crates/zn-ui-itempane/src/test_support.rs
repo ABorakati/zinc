@@ -334,6 +334,48 @@ impl ItemPaneView {
     pub fn test_header_preview_step_page(&mut self, delta: isize, cx: &mut Context<Self>) {
         self.step_header_preview_page(delta, cx);
     }
+
+    /// Current height of the vertically resizable top header, in logical pixels.
+    pub fn test_header_height(&self) -> f32 {
+        self.header_height
+    }
+
+    /// Whether the top header is currently in expanded preview mode (`>= HEADER_STAGE_THRESHOLD_H`
+    /// for tall previews, or unclamped for non-tall previews).
+    pub fn test_is_header_expanded(&self) -> bool {
+        self.header_preview_expanded
+    }
+
+    /// Whether the user has customized/expanded the top header height away from default compact.
+    pub fn test_header_height_custom(&self) -> bool {
+        self.header_height_custom
+    }
+
+    /// Last measured `(width, height)` of the item pane root.
+    pub fn test_pane_size(&self) -> (f32, f32) {
+        self.pane_size.get()
+    }
+
+    /// Section tab ids and rendered text labels (`Some(label)` when wide, `None` when narrow)
+    /// from the last draw.
+    pub fn test_rendered_tab_labels(&self) -> Vec<(String, Option<String>)> {
+        self.rendered_tab_labels.borrow().clone()
+    }
+
+    /// Expand the top header pane, as clicking or editing the top pane does.
+    pub fn test_expand_top_pane(&mut self, cx: &mut Context<Self>) {
+        self.expand_top_pane(cx);
+    }
+
+    /// Return the top header pane to default compact (`240px`), as clicking/editing below does.
+    pub fn test_compact_top_pane(&mut self, cx: &mut Context<Self>) {
+        self.compact_top_pane(cx);
+    }
+
+    /// Reset the header height to default compact (`240px`), as double-clicking the splitter does.
+    pub fn test_reset_header_height(&mut self, cx: &mut Context<Self>) {
+        self.reset_header_height(cx);
+    }
 }
 
 // Schema-driven Info rows, the item type list, collections, tag suggestions and related items.

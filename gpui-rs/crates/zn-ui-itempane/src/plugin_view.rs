@@ -6,7 +6,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use zn_ui_state::{MenuAction, PluginSectionDef, ToastKind};
-use zn_ui_theme::{PRESS_OFFSET, ThemeTokens, icon, parse_hex_color, toggle_switch, with_alpha};
+use zn_ui_theme::{ThemeTokens, icon, parse_hex_color, toggle_switch, with_alpha};
 
 use crate::ItemPaneView;
 use crate::util::open_external_url_in_app;
@@ -1563,9 +1563,8 @@ pub fn render_plugin_section(
                 .cursor_pointer()
                 .hover(move |s| s.bg(head_hover))
                 .active(move |s| {
-                    s.bg(glass.pressed_fill(head_hover))
-                        .shadow(glass.pressed_shadows())
-                        .top(px(PRESS_OFFSET))
+                    s.bg(glass.accordion_pressed_fill(head_hover))
+                        .shadow(glass.accordion_pressed_shadows())
                 })
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     let k = toggle_key.clone();
@@ -3223,9 +3222,8 @@ fn render_ui_node(
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
                         .active(move |s| {
-                            s.bg(glass.pressed_fill(hover_bg))
-                                .shadow(glass.pressed_shadows())
-                                .top(px(PRESS_OFFSET))
+                            s.bg(glass.accordion_pressed_fill(hover_bg))
+                                .shadow(glass.accordion_pressed_shadows())
                         })
                         .on_click(cx.listener(move |_this, _ev, _window, cx| {
                             let k = state_key.clone();

@@ -15,7 +15,7 @@ use zn_ui_theme::bidi::{bidi_isolate, field_direction, safe_truncate_chars, Dir}
 use zn_ui_theme::{
     elastic_listener, format_number, glow_layer_rounded, icon, inertia_listener, item_type_icon,
     item_type_label, list_checkbox, mix_hsla, parse_hex_color, pressable, stretch_layer,
-    with_alpha, PRESS_OFFSET, ScrollEdges, ThemeTokens, WhenExt,
+    with_alpha, ScrollEdges, ThemeTokens, WhenExt,
 };
 
 use crate::card_thumbs::{render_card_tile, resolve_card_tile, CardTile};
@@ -2021,6 +2021,7 @@ fn render_group_header(
     let state_c = state.clone();
     let gkey = group_key.to_owned();
     let glass = theme.glass;
+    let head_bg = theme.section_header_bg();
     let hover_bg = theme.section_header_hover();
     let (pad_top, pad_bottom) = group_header_padding(theme.scale);
 
@@ -2044,16 +2045,15 @@ fn render_group_header(
                 .border_t_1()
                 .border_b_1()
                 .border_color(theme.section_header_border())
-                .bg(theme.section_header_bg())
+                .bg(head_bg)
                 .px(px(20.))
                 .pt(px(pad_top))
                 .pb(px(pad_bottom))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .active(move |s| {
-                    s.bg(glass.pressed_fill(hover_bg))
-                        .shadow(glass.pressed_shadows())
-                        .top(px(PRESS_OFFSET))
+                    s.bg(glass.accordion_pressed_fill(head_bg))
+                        .shadow(glass.accordion_pressed_shadows())
                 })
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                     state_c.update(cx, |st, cx| {

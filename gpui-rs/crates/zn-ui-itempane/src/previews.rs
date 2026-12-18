@@ -74,11 +74,26 @@ const PREVIEW_NOTIFY_COALESCE_MS: u64 = 40;
 const DEFAULT_AVAIL_W: f32 = 360.0;
 /// Pixel width used when rasterizing a PDF page for the top header preview stage.
 pub(crate) const HEADER_PREVIEW_W_PX: u32 = 344;
-/// Collapsed and expanded heights of the top header preview stage.
-pub(crate) const HEADER_PREVIEW_COLLAPSED_H: f32 = 156.0;
+/// Vertically resizable Item Pane top header height limits and layout thresholds.
+pub const HEADER_MIN_H: f32 = 110.0;
+pub const HEADER_MINIMAL_THRESHOLD_H: f32 = 158.0;
+pub const HEADER_DEFAULT_COMPACT_H: f32 = 240.0;
+pub const HEADER_STAGE_THRESHOLD_H: f32 = 324.0;
+pub const HEADER_DEFAULT_EXPANDED_H: f32 = 460.0;
+pub const HEADER_MAX_H: f32 = 630.0;
+/// Minimum item pane width (at scale 1.0) at which all 7 section tabs display text labels.
+pub const TAB_LABELS_MIN_WIDTH: f32 = 480.0;
+/// Default collapsed (compact portrait thumbnail) and expanded heights of the header preview stage.
+pub(crate) const HEADER_PREVIEW_COLLAPSED_H: f32 = 154.0;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const HEADER_PREVIEW_EXPANDED_H: f32 = 300.0;
 /// Default measured width of the header preview stage before layout runs.
 pub(crate) const HEADER_PREVIEW_DEFAULT_STAGE_W: f32 = 350.0;
+/// Width cutoff below which the header preview stage uses compact horizontal padding.
+pub(crate) const HEADER_PREVIEW_COMPACT_STAGE_W_CUTOFF: f32 = 180.0;
+/// Compact horizontal padding around the page sheet in the docked portrait thumbnail.
+pub(crate) const HEADER_PREVIEW_COMPACT_PAD_LEFT: f32 = 8.0;
+pub(crate) const HEADER_PREVIEW_COMPACT_PAD_RIGHT: f32 = 12.0;
 /// Horizontal padding around the page sheet inside the scrollable header preview stage
 /// (extra space on the right keeps the sheet clear of the vertical scrollbar track).
 pub(crate) const HEADER_PREVIEW_PAD_LEFT: f32 = 12.0;
@@ -393,7 +408,6 @@ pub(crate) struct LayoutNote {
 }
 
 /// Previews already made (or being made), by attachment key.
-#[derive(Default)]
 pub(crate) struct AttachmentPreviews {
     entries: HashMap<String, PreviewState>,
     pending: HashSet<String>,
@@ -411,8 +425,29 @@ pub(crate) struct AttachmentPreviews {
     layouts: RefCell<HashMap<String, LayoutNote>>,
     /// Measured width of the top header preview stage (f32 bits).
     pub(crate) header_avail_bits: Arc<AtomicU32>,
+    /// Measured height of the top header preview stage (f32 bits).
+    pub(crate) header_avail_h_bits: Arc<AtomicU32>,
     /// Last drawn header PDF preview layout window (used by cache trimming and headless tests).
     header_layout: RefCell<Option<(String, LayoutNote)>>,
+}
+
+impl Default for AttachmentPreviews {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            pending: HashSet::new(),
+            pages: HashMap::new(),
+            pending_gpu_drops: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            page_queue: PreviewPageQueue::default(),
+            scrolls: HashMap::new(),
+            avail_bits: Arc::new(AtomicU32::new(0)),
+            layouts: RefCell::new(HashMap::new()),
+            header_avail_bits: Arc::new(AtomicU32::new(0)),
+            header_avail_h_bits: Arc::new(AtomicU32::new(HEADER_PREVIEW_COLLAPSED_H.to_bits())),
+            header_layout: RefCell::new(None),
+        }
+    }
 }
 
 /// Geometry of a PDF's strip: one column of pages, each as wide as `page_w`.
@@ -500,17 +535,36 @@ impl PdfLayout {
 #[derive(Clone, Debug)]
 pub(crate) struct HeaderPdfLayout {
     pub(crate) sheet_w: f32,
+    pub(crate) pad_left: f32,
+    pub(crate) pad_right: f32,
     pub(crate) viewport_h: f32,
     pub(crate) heights: Vec<f32>,
     pub(crate) offsets: Vec<f32>,
     pub(crate) bottom_pad: f32,
 }
 
+pub(crate) fn header_preview_horizontal_pads(stage_w: f32) -> (f32, f32) {
+    if stage_w < HEADER_PREVIEW_COMPACT_STAGE_W_CUTOFF {
+        (HEADER_PREVIEW_COMPACT_PAD_LEFT, HEADER_PREVIEW_COMPACT_PAD_RIGHT)
+    } else {
+        (HEADER_PREVIEW_PAD_LEFT, HEADER_PREVIEW_PAD_RIGHT)
+    }
+}
+
 impl HeaderPdfLayout {
     pub(crate) fn new(sizes: &[(f32, f32)], stage_w: f32, viewport_h: f32) -> Self {
-        let sheet_w = (stage_w - HEADER_PREVIEW_PAD_LEFT - HEADER_PREVIEW_PAD_RIGHT)
-            .floor()
-            .max(80.0);
+        let (pad_left, pad_right) = header_preview_horizontal_pads(stage_w);
+        Self::new_with_pads(sizes, stage_w, viewport_h, pad_left, pad_right)
+    }
+
+    pub(crate) fn new_with_pads(
+        sizes: &[(f32, f32)],
+        stage_w: f32,
+        viewport_h: f32,
+        pad_left: f32,
+        pad_right: f32,
+    ) -> Self {
+        let sheet_w = (stage_w - pad_left - pad_right).floor().max(80.0);
         let heights: Vec<f32> = sizes
             .iter()
             .map(|(w, h)| (sheet_w * h / w.max(1.0)).round().max(1.0))
@@ -528,6 +582,8 @@ impl HeaderPdfLayout {
         };
         Self {
             sheet_w,
+            pad_left,
+            pad_right,
             viewport_h: viewport_h.max(1.0),
             heights,
             offsets,
@@ -739,6 +795,16 @@ impl AttachmentPreviews {
             w
         } else {
             HEADER_PREVIEW_DEFAULT_STAGE_W
+        }
+    }
+
+    /// Measured height of the top header preview stage (falls back to default compact thumbnail height).
+    pub(crate) fn header_stage_h(&self) -> f32 {
+        let h = f32::from_bits(self.header_avail_h_bits.load(Ordering::Relaxed));
+        if h >= 1.0 {
+            h
+        } else {
+            HEADER_PREVIEW_COLLAPSED_H
         }
     }
 
@@ -2321,6 +2387,14 @@ mod tests {
                 );
             }
         }
+
+        // Compact docked portrait thumbnail uses compact horizontal pads (8px / 12px).
+        let compact_lay = HeaderPdfLayout::new(&sizes, 136.0, 154.0);
+        assert_eq!(compact_lay.pad_left, HEADER_PREVIEW_COMPACT_PAD_LEFT);
+        assert_eq!(compact_lay.pad_right, HEADER_PREVIEW_COMPACT_PAD_RIGHT);
+        assert_eq!(compact_lay.sheet_w, 116.0);
+        assert_eq!(compact_lay.heights[0], 150.0);
+        assert_eq!(compact_lay.current_page(compact_lay.page_top(1) + 90.0), 1);
 
         // Short landscape slides in an expanded viewport report each slide at its exact page_top
         // and transition cleanly to the final slide near the bottom.

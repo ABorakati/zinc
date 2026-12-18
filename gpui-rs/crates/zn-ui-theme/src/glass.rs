@@ -31,8 +31,8 @@ pub const GLOW_FADE_IN_SECS: f32 = 0.10;
 pub const GLOW_FADE_OUT_SECS: f32 = 0.28;
 /// A frame that arrives later than this after the previous one counts as this long.
 const MAX_FRAME_SECS: f32 = 0.05;
-/// How far a pressed button moves down, in pixels.
-pub const PRESS_OFFSET: f32 = 1.0;
+/// How far a pressed control moves down, in pixels (`0.0` keeps controls and bars flush).
+pub const PRESS_OFFSET: f32 = 0.0;
 /// Duration after the latest scroll event during which per-row hover glow
 /// animations and shadow-blur quads are suppressed.
 pub const SCROLL_ACTIVITY_SUPPRESS_MS: u64 = 150;
@@ -156,6 +156,10 @@ pub struct GlassTokens {
     pub pressed_glow: Hsla,
     /// Darkening laid over a pressed button's fill.
     pub pressed_shade: Hsla,
+    /// Subtle inner shadow of a pressed full-width accordion / group header (`inset 0 1px 2px`).
+    pub accordion_pressed_inset: Hsla,
+    /// Gentle darkening laid over a pressed accordion / group header's fill.
+    pub accordion_pressed_shade: Hsla,
 }
 
 fn black(a: f32) -> Hsla {
@@ -206,9 +210,11 @@ impl GlassTokens {
                 rest_shadow: black(0.35),
                 hover_drop: black(0.40),
                 hover_glow: rgba(0xFFFFFF2E).into(),
-                pressed_inset: black(0.60),
-                pressed_glow: rgba(0xFFFFFF1A).into(),
-                pressed_shade: black(0.14),
+                pressed_inset: black(0.18),
+                pressed_glow: rgba(0xFFFFFF00).into(),
+                pressed_shade: black(0.05),
+                accordion_pressed_inset: black(0.18),
+                accordion_pressed_shade: black(0.05),
             }
         } else {
             Self {
@@ -236,9 +242,11 @@ impl GlassTokens {
                 rest_shadow: black(0.06),
                 hover_drop: black(0.08),
                 hover_glow: rgba(0x0000001F).into(),
-                pressed_inset: black(0.22),
-                pressed_glow: rgba(0x00000014).into(),
-                pressed_shade: black(0.08),
+                pressed_inset: black(0.10),
+                pressed_glow: rgba(0x00000000).into(),
+                pressed_shade: black(0.04),
+                accordion_pressed_inset: black(0.10),
+                accordion_pressed_shade: black(0.04),
             }
         }
     }
@@ -407,13 +415,15 @@ impl GlassTokens {
         shadows
     }
 
-    /// Shadows of a pressed button: an inner shadow (the button looks pushed in) and a tighter
-    /// glow.
+    /// Whisper-subtle inner shadow of a pressed control (`inset 0 1px 2px`, no outer glow halo).
     pub fn pressed_shadows(&self) -> Vec<BoxShadow> {
-        vec![
-            shadow(self.pressed_inset, 2., 4., true),
-            shadow(self.pressed_glow, 0., 5., false),
-        ]
+        vec![shadow(self.pressed_inset, 1., 2., true)]
+    }
+
+    /// Whisper-subtle inner shadow for pressed full-width accordion and list-group headers
+    /// (`inset 0 1px 2px`, with no outer glow halo).
+    pub fn accordion_pressed_shadows(&self) -> Vec<BoxShadow> {
+        vec![shadow(self.accordion_pressed_inset, 1., 2., true)]
     }
 
     /// Soft glow around a menu entry under the pointer.
@@ -441,6 +451,18 @@ impl GlassTokens {
                 ..self.pressed_shade
             },
             self.pressed_shade.a,
+            base,
+        )
+    }
+
+    /// `base` with the subtle accordion pressed darkening (`5%` dark, `4%` light) laid over it.
+    pub fn accordion_pressed_fill(&self, base: Hsla) -> Hsla {
+        mix_hsla(
+            Hsla {
+                a: 1.0,
+                ..self.accordion_pressed_shade
+            },
+            self.accordion_pressed_shade.a,
             base,
         )
     }
@@ -746,11 +768,7 @@ where
         el
     };
     el.hover(move |s| s.bg(hover_bg).shadow(hover_shadows))
-        .active(move |s| {
-            s.bg(pressed_bg)
-                .shadow(pressed_shadows)
-                .top(px(PRESS_OFFSET))
-        })
+        .active(move |s| s.bg(pressed_bg).shadow(pressed_shadows))
 }
 
 /// A glass pane: rounded card with a gradient backdrop and a translucent panel fill
@@ -945,11 +963,11 @@ mod tests {
         assert_eq!(hover.len(), 2);
         assert_eq!(t.hover_shadows(false).len(), 1, "no drop shadow under a see-through button");
         let pressed = t.pressed_shadows();
-        assert!(
-            pressed.iter().any(|s| s.inset),
-            "pressed uses an inner shadow"
-        );
-        assert!(pressed.iter().any(|s| s.blur_radius == px(5.) && !s.inset));
+        assert_eq!(pressed.len(), 1, "pressed uses a single subtle inner shadow with no outer glow");
+        assert!(pressed[0].inset, "pressed uses an inner shadow");
+        assert_eq!((pressed[0].offset.y, pressed[0].blur_radius), (px(1.), px(2.)));
+        assert!((pressed[0].color.a - 0.18).abs() < 1e-6);
+        assert_eq!(PRESS_OFFSET, 0.0);
     }
 
     #[test]
@@ -968,6 +986,8 @@ mod tests {
                 ("glow", g.glow),
                 ("hover_glow", g.hover_glow),
                 ("pressed_glow", g.pressed_glow),
+                ("accordion_pressed_inset", g.accordion_pressed_inset),
+                ("accordion_pressed_shade", g.accordion_pressed_shade),
             ] {
                 // Blue is what the user rejected: blue must never stand out over red and green.
                 let rgb: gpui::Rgba = c.into();
@@ -975,6 +995,65 @@ mod tests {
                     rgb.b - rgb.r.min(rgb.g) < 0.01,
                     "dark={dark}: {name} {c:?} is tinted blue"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn accordion_pressed_tokens_are_subtle_and_neutral_across_all_palettes() {
+        for &palette in BasePalette::ALL {
+            for dark in [true, false] {
+                let g = GlassTokens::for_palette(palette, dark, false);
+                let shadows = g.accordion_pressed_shadows();
+                assert_eq!(
+                    shadows.len(),
+                    1,
+                    "palette={palette:?} dark={dark}: accordion press uses 1 inset shadow with no outer glow"
+                );
+                let s = &shadows[0];
+                assert!(s.inset, "palette={palette:?} dark={dark}: shadow must be inset");
+                assert_eq!(s.offset.x, px(0.));
+                assert_eq!(s.offset.y, px(1.));
+                assert_eq!(s.blur_radius, px(2.));
+                assert_eq!(s.spread_radius, px(0.));
+
+                let button_pressed = g.pressed_shadows();
+                assert_eq!(
+                    button_pressed, shadows,
+                    "palette={palette:?} dark={dark}: controls and accordions share the same subtle press shadow"
+                );
+                let expected_inset_a = if dark { 0.18 } else { 0.10 };
+                let expected_shade_a = if dark { 0.05 } else { 0.04 };
+                assert!((s.color.a - expected_inset_a).abs() < 1e-6);
+                assert!((g.accordion_pressed_shade.a - expected_shade_a).abs() < 1e-6);
+                assert!((g.pressed_shade.a - expected_shade_a).abs() < 1e-6);
+
+                let base: Hsla = if dark {
+                    rgb(0x262626).into()
+                } else {
+                    rgb(0xECECEC).into()
+                };
+                let pressed = g.accordion_pressed_fill(base);
+                let button_fill = g.pressed_fill(base);
+                assert!(
+                    pressed.l < base.l,
+                    "palette={palette:?} dark={dark}: {} !< {}",
+                    pressed.l,
+                    base.l
+                );
+                assert_eq!(
+                    pressed, button_fill,
+                    "palette={palette:?} dark={dark}: controls and accordions share the same subtle press fill"
+                );
+                assert_eq!(
+                    pressed.s, 0.0,
+                    "palette={palette:?} dark={dark}: neutral base must remain unsaturated"
+                );
+                assert!((pressed.a - 1.0).abs() < 1e-4);
+
+                let ghost = g.accordion_pressed_fill(Hsla::transparent_black());
+                assert!((ghost.a - expected_shade_a).abs() < 1e-4);
+                assert_eq!(ghost.s, 0.0);
             }
         }
     }
