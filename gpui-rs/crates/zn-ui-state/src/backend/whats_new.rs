@@ -368,7 +368,18 @@ mod tests {
             "embedded CHANGELOG.md must yield at least one release"
         );
         assert!(releases.len() <= MAX_RECENT_RELEASES);
-        let v050 = releases
+        let latest = &releases[0];
+        assert!(
+            !latest.version.is_empty() && !latest.groups.is_empty(),
+            "newest release in CHANGELOG.md must have version and grouped items"
+        );
+        assert!(
+            latest.groups.iter().all(|g| !g.items.is_empty()),
+            "every group in newest release must contain at least one item"
+        );
+
+        let all_releases = parse_changelog_releases(CHANGELOG_MD, usize::MAX);
+        let v050 = all_releases
             .iter()
             .find(|r| r.version == "0.5.0")
             .expect("embedded CHANGELOG.md must include 0.5.0");
@@ -385,8 +396,8 @@ mod tests {
             "0.5.0 Added highlights should include What's New"
         );
         assert!(
-            releases.iter().any(|r| r.version == "0.4.11"),
-            "recent releases should include 0.4.11"
+            all_releases.iter().any(|r| r.version == "0.4.11"),
+            "embedded CHANGELOG.md should include 0.4.11"
         );
     }
 

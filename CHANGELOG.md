@@ -6,6 +6,20 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-18
+
+### Added
+- **Resizable Item Pane Header with Live Previews, Scrollbars & Labeled Tabs:** added an inline scrollable PDF and image preview stage (with `< 1 / N >` page navigation, expand/collapse toggle, and right-edge scrollbar), saved web snapshot and website-favicon DOI/URL preview cards, a hover-glow vertical resize splitter between the top header and section tabs, automatic expand/compact when clicking or editing either half, a **Default top pane view** (`Expanded` vs `Compact`) setting under `Settings > Layout`, responsive text labels next to all 7 section tab icons when wide, and draggable vertical scrollbars on both the top and bottom item panes.
+- **Elastic Overscroll in the PDF Reader & Reading View:** scrolling past the top or bottom edge of a PDF or Reading View article now smoothly stretches and springs back (matching the library list's **Elastic scrolling** setting under `Settings > Appearance`).
+
+### Changed
+- **Instant Website Favicons When Scrolling the Library:** upgraded website favicons in Card view to use a pre-decoded raw-pixel disk cache, directional scroll prefetching ahead of the viewport, and visible-first slow-scroll GPU promotion so cached favicons appear immediately without pop-in while scrolling.
+- **Subtle Press Feedback in Dark & Light Modes:** softened the active press shadow across section accordions, list group bands, sidebar headers, the search-mode dropdown, and menus to a subtle inset press without outer glow or 1 px vertical shift in both Dark and Light themes.
+- **Forge `v0.2.3` Across All Release Platforms:** upgraded Linux, macOS Apple Silicon, and Windows release builds to Forge `v0.2.3`.
+
+### Fixed
+- **Uncropped DOI, URL & Snapshot Header Preview Cards:** fixed non-PDF items with long author lists or venue lines clipping the bottom of the website/DOI preview card above the action buttons in the Item Pane header.
+
 ## [0.5.4] - 2026-12-18
 
 ### Fixed
@@ -803,7 +817,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.5.4...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/ABorakati/zinc/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/ABorakati/zinc/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/ABorakati/zinc/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/ABorakati/zinc/compare/v0.5.1...v0.5.2
