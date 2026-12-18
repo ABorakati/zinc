@@ -233,4 +233,51 @@ describe("workflows", () => {
 		expect(nightlyRuns).toContain("-p zn-onnx");
 		expect(nightlyRuns).toContain("-p zn-cite");
 	});
+
+	test("gpui-rs.yml supports optional targets selection, merged macOS test+package, and on-demand wasm builds", () => {
+		const raw = text("gpui-rs.yml");
+		const wf = parse("gpui-rs.yml") as Workflow & {
+			on?: {
+				workflow_dispatch?: {
+					inputs?: Record<string, { default?: string; required?: boolean }>;
+				};
+			};
+		};
+		const targetsInput = wf.on?.workflow_dispatch?.inputs?.targets;
+		expect(targetsInput).toBeDefined();
+		expect(targetsInput?.required).toBe(false);
+		expect(targetsInput?.default).toBe("all");
+
+		// macOS tests and packaging are merged into one single-runner `macos` job (no separate `package-macos`).
+		expect(wf.jobs["package-macos"]).toBeUndefined();
+		const macos = wf.jobs.macos!;
+		expect(macos).toBeDefined();
+		expect(needsOf(macos)).toEqual(["gate"]);
+		const macRuns = (macos.steps ?? []).map((s) => s.run ?? "").join("\n");
+		expect(macRuns).toContain("package-velopack-unix.sh");
+		expect(macRuns).toContain("citeproc_commonjs.js");
+		expect(raw).toContain('ZN_CITEPROC_JS: ""');
+		expect(
+			(macos.steps ?? []).some(
+				(s) => s.uses?.startsWith("actions/upload-artifact@") && s.with?.name === "zinc-gpui-rs-macos-latest",
+			),
+		).toBe(true);
+
+		// On-demand WASM package job is read-only and never runs on release runs.
+		const pkgWasm = wf.jobs["package-wasm"]!;
+		expect(pkgWasm).toBeDefined();
+		expect(writes(pkgWasm.permissions)).toBe(false);
+		expect(pkgWasm.if).toContain("inputs.release_tag == ''");
+		expect(pkgWasm.if).toContain("needs.gate.outputs.run_package_wasm == 'true'");
+		expect(
+			(pkgWasm.steps ?? []).some(
+				(s) => s.uses?.startsWith("actions/upload-artifact@") && s.with?.name === "zinc-web-wasm",
+			),
+		).toBe(true);
+
+		// Release job still requires both desktop packaging jobs (`package` and `macos`).
+		expect(needsOf(wf.jobs.release!)).toContain("package");
+		expect(needsOf(wf.jobs.release!)).toContain("macos");
+		expect(wf.jobs.release!.if).toContain("needs.macos.result == 'success'");
+	});
 });
