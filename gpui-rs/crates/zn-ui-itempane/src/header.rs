@@ -1,15 +1,26 @@
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use gpui::{
-    div, img, point, prelude::*, px, AnyElement, AnyView, App, Context, CursorStyle, Div,
-    FontWeight, HighlightStyle, Hsla, ImageSource, MouseButton, MouseDownEvent, ObjectFit, Render,
-    SharedString, StyledText, Window,
+    AnyElement, AnyView, App, Bounds, Context, CursorStyle, DispatchPhase, Div, FontWeight,
+    HighlightStyle, HitboxBehavior, Hsla, ImageSource, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Render, ScrollHandle, SharedString,
+    StyledText, Window, canvas, div, fill, img, point, prelude::*, px, size,
 };
 use zn_ui_state::{AttachmentKind, ItemDetail, ItemSection, MenuAction, PopupMenuItem, ToastKind};
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, Dir};
-use zn_ui_theme::{icon, item_type_icon, item_type_label, with_alpha, ThemeTokens};
+use zn_ui_theme::{
+    ScrollEdges, ScrollInertia, ThemeTokens, icon, inertia_listener, item_type_icon,
+    item_type_label, with_alpha,
+};
 
-use crate::previews::{header_preview_attachment, PreviewState};
+use crate::previews::{
+    HEADER_PREVIEW_COLLAPSED_H, HEADER_PREVIEW_EXPANDED_H, HEADER_PREVIEW_PAD_LEFT,
+    HEADER_PREVIEW_PAD_RIGHT, HEADER_PREVIEW_PAGE_GAP, HEADER_PREVIEW_TOP_PAD, HeaderPdfLayout,
+    LayoutNote, PreviewState, header_preview_attachment, scroll_top,
+};
 use crate::util::{
     container_venue, data_str, has_pdf_attachment, header_authors, primary_attachment,
     reader_button_icon, reader_button_label, venue_rest_parts, MAX_HEADER_AUTHORS,
@@ -968,7 +979,9 @@ pub fn render_header(
 }
 
 /// Recessed Astra-style preview stage directly inside the Item Pane top header:
-/// * PDF attachment: rendered page sheet with page flipper (`< 1 / N >`) & expand toggle;
+/// * PDF attachment: continuously scrollable page strip starting at the top of page 1, with
+///   touchpad/wheel scrolling, a draggable right-edge scrollbar, page-top arrow navigation
+///   (`< 1 / N >`), and an expand toggle;
 /// * Image attachment: fitted image inside the same recessed stage;
 /// * Web Snapshot (no PDF): miniature browser card with the site's favicon, domain & excerpt;
 /// * URL or DOI without a PDF/snapshot: compact favicon + domain source preview card;
@@ -981,13 +994,10 @@ fn render_header_preview_stage(
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Option<gpui::Stateful<Div>> {
-    const COLLAPSED_H: f32 = 156.0;
-    const EXPANDED_H: f32 = 300.0;
-
     let stage_h = if view.header_preview_expanded {
-        EXPANDED_H
+        HEADER_PREVIEW_EXPANDED_H
     } else {
-        COLLAPSED_H
+        HEADER_PREVIEW_COLLAPSED_H
     };
 
     if let Some(att) = header_preview_attachment(detail) {
@@ -1012,88 +1022,185 @@ fn render_header_preview_stage(
                 match state {
                     PreviewState::Pdf { doc, .. } => {
                         let total_pages = doc.sizes.len().max(1);
+                        let stage_w = view.attachment_previews.header_stage_w();
+                        let lay = HeaderPdfLayout::new(&doc.sizes, stage_w, stage_h);
+                        let top = scroll_top(&view.header_preview_scroll);
+                        let (first, last) = lay.visible(top);
+                        view.attachment_previews.set_header_layout(
+                            &att.key,
+                            LayoutNote {
+                                page_w: lay.sheet_w,
+                                first,
+                                last,
+                                pages: doc.sizes.len(),
+                            },
+                        );
                         let page_idx = view.header_preview_page.min(total_pages - 1);
-                        let page_img = view
-                            .attachment_previews
-                            .header_page_image(&att.key, page_idx);
 
-                        let sheet_inner: AnyElement = if let Some(rendered) = page_img {
-                            img(ImageSource::Render(rendered))
-                                .w_full()
-                                .when(!expanded, |el| el.object_fit(ObjectFit::Cover))
-                                .when(expanded, |el| el.h_full().object_fit(ObjectFit::Contain))
-                                .into_any_element()
-                        } else {
-                            // Calm Quiet Paper skeleton while the page rasterizes off-thread.
-                            div()
-                                .flex()
-                                .flex_col()
-                                .size_full()
-                                .p(px(14.))
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .h(px(10.))
-                                        .w(px(120.))
-                                        .rounded(px(4.))
-                                        .bg(theme.border_soft),
-                                )
-                                .child(
-                                    div()
-                                        .h(px(14.))
-                                        .w_full()
-                                        .rounded(px(4.))
-                                        .bg(theme.muted),
-                                )
-                                .child(
-                                    div()
-                                        .h(px(8.))
-                                        .w_full()
-                                        .rounded(px(3.))
-                                        .bg(theme.border_soft),
-                                )
-                                .child(
-                                    div()
-                                        .h(px(8.))
-                                        .w(px(180.))
-                                        .rounded(px(3.))
-                                        .bg(theme.border_soft),
-                                )
-                                .into_any_element()
-                        };
-
-                        let open_key = att_key.clone();
-                        let open_title = tab_title.clone();
-                        let open_parent = parent_key.clone();
-                        let sheet = div()
-                            .id("ip-header-preview-sheet")
+                        let mut pages_column = div()
                             .flex()
                             .flex_col()
                             .w_full()
-                            .h_full()
-                            .overflow_hidden()
-                            .rounded_t(px(6.))
-                            .when(expanded, |d| d.rounded_b(px(6.)))
-                            .border_1()
-                            .border_color(with_alpha(theme.border, 0.85))
-                            .bg(gpui::rgb(0xFFFFFF))
-                            .shadow(theme.sm_shadow())
-                            .cursor_pointer()
-                            .tooltip(text_tooltip("Open in Reader"))
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                this.state.update(cx, |s, cx| {
-                                    s.open_attachment_tab(&open_key, &open_title, &open_parent, cx);
-                                });
+                            .flex_none()
+                            .pl(px(HEADER_PREVIEW_PAD_LEFT))
+                            .pr(px(HEADER_PREVIEW_PAD_RIGHT))
+                            .pt(px(HEADER_PREVIEW_TOP_PAD))
+                            .pb(px(lay.bottom_pad))
+                            .child(div().w_full().h(px(lay.offsets[first])).flex_none());
+
+                        for i in first..last {
+                            let page_h = lay.heights[i];
+                            let page_img = view.attachment_previews.header_page_image(&att.key, i);
+
+                            let sheet_inner: AnyElement = if let Some(rendered) = page_img {
+                                img(ImageSource::Render(rendered))
+                                    .w(px((lay.sheet_w - 2.0).max(1.0)))
+                                    .h(px((page_h - 2.0).max(1.0)))
+                                    .object_fit(ObjectFit::Fill)
+                                    .into_any_element()
+                            } else {
+                                // Calm Quiet Paper skeleton while the page rasterizes off-thread.
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .size_full()
+                                    .p(px(14.))
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .h(px(10.))
+                                            .w(px(120.))
+                                            .rounded(px(4.))
+                                            .bg(theme.border_soft),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(14.))
+                                            .w_full()
+                                            .rounded(px(4.))
+                                            .bg(theme.muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(8.))
+                                            .w_full()
+                                            .rounded(px(3.))
+                                            .bg(theme.border_soft),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(8.))
+                                            .w(px(180.))
+                                            .rounded(px(3.))
+                                            .bg(theme.border_soft),
+                                    )
+                                    .into_any_element()
+                            };
+
+                            let open_key = att_key.clone();
+                            let open_title = tab_title.clone();
+                            let open_parent = parent_key.clone();
+                            let page_sheet = div()
+                                .id(SharedString::from(format!("ip-header-preview-page-{i}")))
+                                .debug_selector(move || format!("ip-header-preview-page-{i}"))
+                                .flex()
+                                .flex_col()
+                                .flex_none()
+                                .w(px(lay.sheet_w))
+                                .h(px(page_h))
+                                .overflow_hidden()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(with_alpha(theme.border, 0.85))
+                                .bg(gpui::rgb(0xFFFFFF))
+                                .shadow(theme.sm_shadow())
+                                .cursor_pointer()
+                                .tooltip(text_tooltip("Open in Reader"))
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.open_attachment_tab(
+                                            &open_key,
+                                            &open_title,
+                                            &open_parent,
+                                            cx,
+                                        );
+                                    });
+                                }))
+                                .child(sheet_inner);
+
+                            let has_next_gap = i + 1 < doc.sizes.len();
+                            pages_column = pages_column.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_none()
+                                    .w_full()
+                                    .when(has_next_gap, |d| d.pb(px(HEADER_PREVIEW_PAGE_GAP)))
+                                    .child(page_sheet),
+                            );
+                        }
+
+                        pages_column = pages_column.child(
+                            div()
+                                .w_full()
+                                .flex_none()
+                                .h(px(lay.trailing_spacer(last))),
+                        );
+
+                        // Measure the actual inner width of the preview stage so page aspect ratios
+                        // fill the pane cleanly across resizes.
+                        let width_bits = Arc::clone(&view.attachment_previews.header_avail_bits);
+                        let weak_view = cx.entity().downgrade();
+                        let measure = canvas(
+                            move |bounds, _window, app| {
+                                let w = f32::from(bounds.size.width);
+                                let old = f32::from_bits(width_bits.load(Ordering::Relaxed));
+                                if w >= 1.0 && (w - old).abs() >= 1.0 {
+                                    width_bits.store(w.to_bits(), Ordering::Relaxed);
+                                    app.defer(move |app| {
+                                        let _ = weak_view.update(app, |_, cx| cx.notify());
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full();
+
+                        let inertia_layer = inertia_listener(&view.header_preview_inertia, {
+                            let h = view.header_preview_scroll.clone();
+                            move || ScrollEdges::of_handle(&h)
+                        });
+
+                        let scroll_jump_pending = Rc::clone(&view.header_preview_jump_pending);
+                        let scroll_viewport = div()
+                            .id("ip-header-preview-scroll")
+                            .debug_selector(|| "ip-header-preview-scroll".into())
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&view.header_preview_scroll)
+                            .on_scroll(cx.listener(move |_this, _ev, _window, cx| {
+                                scroll_jump_pending.set(false);
+                                cx.notify();
                             }))
-                            .child(sheet_inner);
+                            .child(pages_column);
+
+                        let scrollbar = header_preview_scrollbar(
+                            &view.header_preview_scroll,
+                            &view.header_preview_inertia,
+                            Rc::clone(&view.header_preview_jump_pending),
+                            Rc::clone(&view.header_preview_scrollbar_bounds),
+                            theme.muted_foreground,
+                        );
 
                         let expand_bg = with_alpha(theme.card, 0.94);
                         let expand_hover = theme.card;
                         let expand_btn = div()
                             .id("ip-header-preview-expand")
+                            .debug_selector(|| "ip-header-preview-expand".into())
                             .absolute()
                             .top(px(8.))
-                            .right(px(8.))
+                            .right(px(18.))
                             .flex()
                             .size(px(26.))
                             .items_center()
@@ -1141,7 +1248,7 @@ fn render_header_preview_stage(
                                 .absolute()
                                 .bottom(px(8.))
                                 .left_0()
-                                .right_0()
+                                .right(px(14.))
                                 .flex()
                                 .justify_center()
                                 .child(
@@ -1162,19 +1269,18 @@ fn render_header_preview_stage(
                                         .child(
                                             div()
                                                 .id("ip-header-preview-prev")
+                                                .debug_selector(|| "ip-header-preview-prev".into())
                                                 .flex()
                                                 .size(px(20.))
                                                 .items_center()
                                                 .justify_center()
                                                 .rounded_full()
+                                                .tooltip(text_tooltip("Previous page"))
                                                 .when(can_prev, |d| {
                                                     d.cursor_pointer().hover(move |s| s.bg(hover_bg))
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if this.header_preview_page > 0 {
-                                                        this.header_preview_page -= 1;
-                                                        cx.notify();
-                                                    }
+                                                    this.step_header_preview_page(-1, cx);
                                                 }))
                                                 .child(icon("chevron-left", 12., prev_color)),
                                         )
@@ -1190,19 +1296,18 @@ fn render_header_preview_stage(
                                         .child(
                                             div()
                                                 .id("ip-header-preview-next")
+                                                .debug_selector(|| "ip-header-preview-next".into())
                                                 .flex()
                                                 .size(px(20.))
                                                 .items_center()
                                                 .justify_center()
                                                 .rounded_full()
+                                                .tooltip(text_tooltip("Next page"))
                                                 .when(can_next, |d| {
                                                     d.cursor_pointer().hover(move |s| s.bg(hover_bg))
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if this.header_preview_page + 1 < total_pages {
-                                                        this.header_preview_page += 1;
-                                                        cx.notify();
-                                                    }
+                                                    this.step_header_preview_page(1, cx);
                                                 }))
                                                 .child(icon("chevron-right", 12., next_color)),
                                         ),
@@ -1222,10 +1327,10 @@ fn render_header_preview_stage(
                                 .border_1()
                                 .border_color(theme.border_soft)
                                 .bg(theme.muted)
-                                .px(px(14.))
-                                .pt(px(10.))
-                                .when(expanded, |d| d.pb(px(10.)))
-                                .child(sheet)
+                                .child(inertia_layer)
+                                .child(measure)
+                                .child(scroll_viewport)
+                                .child(scrollbar)
                                 .child(expand_btn)
                                 .when_some(pager, |d, el| d.child(el)),
                         );
@@ -1237,7 +1342,7 @@ fn render_header_preview_stage(
                                 .debug_selector(|| "ip-header-preview".into())
                                 .mt(px(12.))
                                 .w_full()
-                                .h(px(COLLAPSED_H))
+                                .h(px(HEADER_PREVIEW_COLLAPSED_H))
                                 .overflow_hidden()
                                 .rounded(px(10.))
                                 .border_1()
@@ -1658,6 +1763,186 @@ fn render_header_preview_stage(
     )
 }
 
+const HEADER_SCROLLBAR_STRIP_W: f32 = 12.0;
+const HEADER_SCROLLBAR_INSET_Y: f32 = 4.0;
+const HEADER_SCROLLBAR_MIN_THUMB: f32 = 24.0;
+
+#[derive(Clone, Copy)]
+struct HeaderPreviewThumb {
+    start: f32,
+    length: f32,
+    travel: f32,
+    max: f32,
+}
+
+impl HeaderPreviewThumb {
+    fn new(viewport: f32, track: f32, max: f32, offset: f32) -> Option<Self> {
+        if max < 1.0 || viewport <= 1.0 || track <= HEADER_SCROLLBAR_MIN_THUMB {
+            return None;
+        }
+        let length = (track * viewport / (viewport + max)).clamp(HEADER_SCROLLBAR_MIN_THUMB, track);
+        let travel = (track - length).max(0.0);
+        Some(Self {
+            start: travel * (-offset / max).clamp(0.0, 1.0),
+            length,
+            travel,
+            max,
+        })
+    }
+
+    // Track click centres the thumb on the pointer; thumb press preserves the grabbed offset.
+    fn grab(self, pos: f32) -> f32 {
+        let relative = (pos - self.start) / self.length;
+        if (0.0..=1.0).contains(&relative) {
+            relative
+        } else {
+            0.5
+        }
+    }
+
+    fn offset(self, pos: f32, grab: f32) -> f32 {
+        if self.travel <= 0.0 {
+            return 0.0;
+        }
+        -self.max * ((pos - grab * self.length) / self.travel).clamp(0.0, 1.0)
+    }
+}
+
+/// Draggable right-edge vertical scrollbar for the top header PDF preview.
+///
+/// Must be added as a child *after* the scroll container so `handle.bounds()` and
+/// `handle.max_offset()` are freshly populated during prepaint.
+fn header_preview_scrollbar(
+    handle: &ScrollHandle,
+    inertia: &ScrollInertia,
+    jump_pending: Rc<Cell<bool>>,
+    recorded_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    ink: Hsla,
+) -> impl IntoElement {
+    let handle = handle.clone();
+    let inertia = inertia.clone();
+    canvas(
+        move |_, window, _| {
+            let bounds = handle.bounds();
+            let viewport = f32::from(bounds.size.height);
+            let track = (viewport - HEADER_SCROLLBAR_INSET_Y * 2.0).max(0.0);
+            let max_y = f32::from(handle.max_offset().y);
+            let offset_y = f32::from(handle.offset().y);
+            let Some(thumb) = HeaderPreviewThumb::new(viewport, track, max_y, offset_y) else {
+                *recorded_bounds.borrow_mut() = None;
+                return None;
+            };
+            let strip = Bounds::new(
+                point(
+                    bounds.origin.x + bounds.size.width - px(HEADER_SCROLLBAR_STRIP_W),
+                    bounds.origin.y + px(HEADER_SCROLLBAR_INSET_Y),
+                ),
+                size(px(HEADER_SCROLLBAR_STRIP_W), px(track)),
+            );
+            *recorded_bounds.borrow_mut() = Some(strip);
+            let hit = window.insert_hitbox(strip, HitboxBehavior::BlockMouseExceptScroll);
+            Some((handle, thumb, hit))
+        },
+        move |_, state, window, cx| {
+            let Some((handle, thumb, hit)) = state else {
+                return;
+            };
+            let view = window.current_view();
+            let drag = window.use_keyed_state(
+                ("header-preview-scrollbar-grab", view),
+                cx,
+                |_, _| None::<f32>,
+            );
+            let dragging = drag.read(cx).is_some();
+            let hovered = hit.is_hovered(window);
+            let thumb_w = if hovered || dragging { 7.0 } else { 4.5 };
+            let alpha = if dragging {
+                0.78
+            } else if hovered {
+                0.58
+            } else {
+                0.38
+            };
+            if hovered || dragging {
+                window.paint_quad(
+                    fill(hit.bounds, with_alpha(ink, 0.07))
+                        .corner_radii(px(HEADER_SCROLLBAR_STRIP_W / 2.0)),
+                );
+            }
+            let bar = Bounds::new(
+                point(
+                    hit.origin.x + px((HEADER_SCROLLBAR_STRIP_W - thumb_w) / 2.0),
+                    hit.origin.y + px(thumb.start),
+                ),
+                size(px(thumb_w), px(thumb.length)),
+            );
+            window.paint_quad(fill(bar, with_alpha(ink, alpha)).corner_radii(px(thumb_w / 2.0)));
+
+            let origin_y = hit.origin.y;
+            let scroll = move |pos_y: f32, grab: f32| {
+                handle.set_offset(point(px(0.0), px(thumb.offset(pos_y, grab))));
+            };
+
+            let press = drag.clone();
+            let down_hit = hit.clone();
+            let down_scroll = scroll.clone();
+            let down_inertia = inertia.clone();
+            let down_jump = Rc::clone(&jump_pending);
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && ev.button == MouseButton::Left
+                    && down_hit.is_hovered(window)
+                {
+                    let pos = f32::from(ev.position.y - origin_y);
+                    let grab = thumb.grab(pos);
+                    down_inertia.cancel();
+                    down_jump.set(false);
+                    press.write(cx, Some(grab));
+                    down_scroll(pos, grab);
+                    cx.notify(view);
+                    cx.stop_propagation();
+                }
+            });
+
+            let moving = drag.clone();
+            let move_inertia = inertia.clone();
+            let move_jump = Rc::clone(&jump_pending);
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                if let Some(grab) = *moving.read(cx) {
+                    if ev.dragging() {
+                        let pos = f32::from(ev.position.y - origin_y);
+                        move_inertia.cancel();
+                        move_jump.set(false);
+                        scroll(pos, grab);
+                        cx.stop_propagation();
+                    } else {
+                        moving.write(cx, None);
+                    }
+                    cx.notify(view);
+                } else if hovered != hit.is_hovered(window) {
+                    window.refresh();
+                }
+            });
+
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture
+                    && ev.button == MouseButton::Left
+                    && drag.read(cx).is_some()
+                {
+                    drag.write(cx, None);
+                    cx.notify(view);
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 /// Crisp rounded favicon badge: renders the cached site PNG when available, falling back cleanly
 /// to a vector icon (e.g. `globe` or `book-open`).
 fn render_header_favicon_badge(
@@ -1788,4 +2073,36 @@ pub fn render_section_tabs(
                     )
                 })
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_preview_scrollbar_thumb_geometry_and_clamping() {
+        assert!(HeaderPreviewThumb::new(156., 148., 0., 0.).is_none());
+        assert!(HeaderPreviewThumb::new(20., 12., 500., 0.).is_none());
+
+        let thumb = HeaderPreviewThumb::new(156., 148., 624., -312.).unwrap();
+        assert!((thumb.length - 148. * 156. / 780.).abs() < 0.01);
+        assert!((thumb.start - thumb.travel * 0.5).abs() < 0.01);
+
+        // Grabbing on the thumb keeps the current scroll offset unchanged.
+        let pos_on_thumb = thumb.start + thumb.length * 0.25;
+        let grab = thumb.grab(pos_on_thumb);
+        assert!((thumb.offset(pos_on_thumb, grab) - (-312.)).abs() < 0.01);
+
+        // Grabbing outside the thumb centres the thumb on the click point.
+        assert_eq!(thumb.grab(0.0), 0.5);
+
+        // Clamps cleanly at top and bottom ends.
+        assert_eq!(thumb.offset(-50., grab), 0.0);
+        assert_eq!(thumb.offset(500., grab), -624.0);
+
+        // Very long PDF respects MIN_THUMB and reaches the end of the track.
+        let long = HeaderPreviewThumb::new(156., 148., 100_000., -100_000.).unwrap();
+        assert_eq!(long.length, HEADER_SCROLLBAR_MIN_THUMB);
+        assert!((long.start + long.length - 148.).abs() < 0.01);
+    }
 }

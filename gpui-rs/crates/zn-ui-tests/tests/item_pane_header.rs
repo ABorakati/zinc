@@ -4,15 +4,17 @@
 //! All tests run against isolated throwaway SQLite libraries (`TempLibraryFixture`) and
 //! never touch `data/library.sqlite`.
 
+use std::fs;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Bounds, Entity, IntoElement, Pixels, TestAppContext, VisualTestContext, point,
-    px, size,
+    AppContext as _, Bounds, Entity, IntoElement, Modifiers, MouseButton, Pixels, ScrollDelta,
+    ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, point, px, size,
 };
 use serde_json::{Map, Value, json};
-use zn_base::traits::SqlBackend;
+use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail};
+use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_state::AppState;
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
@@ -42,6 +44,7 @@ fn open_rig<'a>(
     let state = cx.update(|cx| cx.new(|_| app_state));
     let st = state.clone();
     let (view, vcx) = cx.add_window_view(move |_, cx| ItemPaneView::new(st, cx));
+    vcx.simulate_resize(size(px(width), px(height)));
     Rig {
         cx: vcx,
         view,
@@ -387,5 +390,274 @@ fn header_preview_shows_pdf_or_favicon_web_card_and_omits_empty_items(cx: &mut T
     assert!(
         bare.cx.debug_bounds("ip-header-preview").is_none(),
         "bare item without PDF, snapshot, URL, or DOI must omit the header preview box"
+    );
+}
+
+fn make_pdf(pages: usize) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    let mut add = |out: &mut Vec<u8>, body: String| {
+        offsets.push(out.len());
+        out.extend_from_slice(body.as_bytes());
+    };
+    add(&mut out, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_owned());
+    let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 3 + i)).collect();
+    add(
+        &mut out,
+        format!(
+            "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {pages} >>\nendobj\n",
+            kids.join(" ")
+        ),
+    );
+    for i in 0..pages {
+        add(
+            &mut out,
+            format!(
+                "{} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+                3 + i
+            ),
+        );
+    }
+    let xref = out.len();
+    let mut tail = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1);
+    for o in &offsets {
+        tail.push_str(&format!("{o:010} 00000 n \n"));
+    }
+    tail.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        offsets.len() + 1
+    ));
+    out.extend_from_slice(tail.as_bytes());
+    out
+}
+
+#[gpui::test]
+fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_steps_to_page_tops(
+    cx: &mut TestAppContext,
+) {
+    let fixture = TempLibraryFixture::empty("header-preview-pdf-scroll").expect("empty fixture");
+    let pdf_dir = fixture.dir.join("linked-files");
+    fs::create_dir_all(&pdf_dir).expect("create linked-files dir");
+    let pdf_path = pdf_dir.join("five_pages.pdf");
+    fs::write(&pdf_path, make_pdf(5)).expect("write five_pages.pdf");
+    let pdf_path_str = pdf_path.to_string_lossy().into_owned();
+
+    {
+        let db = fixture.open_db().expect("open db");
+        let mut fields = Map::new();
+        fields.insert("itemType".into(), json!("journalArticle"));
+        fields.insert("title".into(), json!("Multi-page PDF header preview study"));
+        create_item(
+            &db,
+            &fields,
+            Some(1),
+            CreateItemOptions {
+                key: Some(CUSTOM_KEY.to_owned()),
+                now_iso: None,
+            },
+        )
+        .map_err(|e| e.to_string())
+        .expect("create parent item");
+
+        let att_key = "HDRPDF01";
+        let now = "2026-01-01T00:00:00Z";
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, publication, data, date_added, date_modified, deleted, library_id)
+             VALUES(?, 'attachment', ?, 'five_pages.pdf', '', NULL, NULL, ?, ?, ?, 0, ?)",
+            &[
+                SqlValue::Text(att_key.to_owned()),
+                SqlValue::Text(CUSTOM_KEY.to_owned()),
+                SqlValue::Text(format!(
+                    "{{\"key\":\"{att_key}\",\"itemType\":\"attachment\",\"linkMode\":\"linked_file\",\"title\":\"five_pages.pdf\",\"contentType\":\"application/pdf\",\"filename\":\"five_pages.pdf\",\"parentItem\":\"{CUSTOM_KEY}\"}}"
+                )),
+                SqlValue::Text(now.to_owned()),
+                SqlValue::Text(now.to_owned()),
+                SqlValue::Integer(USER_LIBRARY),
+            ],
+        )
+        .expect("insert pdf attachment item");
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path, url) VALUES(?, 'linked_file', 'application/pdf', ?, NULL)",
+            &[SqlValue::Text(att_key.to_owned()), SqlValue::Text(pdf_path_str)],
+        )
+        .expect("insert pdf attachment row");
+    }
+
+    let mut r = open_rig(cx, fixture, 390.0, 760.0);
+    let settle_window = |r: &mut Rig<'_>| {
+        r.cx.executor().advance_clock(Duration::from_millis(50));
+        r.cx.run_until_parked();
+    };
+    r.state.update(r.cx, |s, cx| {
+        let idx = s.items.iter().position(|it| it.key == CUSTOM_KEY).unwrap_or(0);
+        s.select_item(CUSTOM_KEY.to_owned(), idx, false, false, cx);
+    });
+    // Let background PDF metadata loading, width measurement, and page rasterization settle.
+    for _ in 0..8 {
+        settle_window(&mut r);
+    }
+
+    // 1. Default position is the top of page 1 (scroll_y == 0, page 0), with page 0 aligned at
+    //    the top inset of the preview scroll viewport (not centered/cropped).
+    let scroll_bounds = r
+        .cx
+        .debug_bounds("ip-header-preview-scroll")
+        .expect("header preview scroll viewport must render");
+    let page0_bounds = r
+        .cx
+        .debug_bounds("ip-header-preview-page-0")
+        .expect("page 0 must render at the top of the header preview");
+    let initial_scroll_y = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
+    let max_scroll_y = r
+        .cx
+        .read(|cx| r.view.read(cx).test_header_preview_max_scroll_y());
+    assert!(
+        initial_scroll_y.abs() <= 0.5,
+        "header PDF preview must start at scroll_y=0 (got {initial_scroll_y})"
+    );
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_page()), 0);
+    assert!(
+        max_scroll_y > 500.0,
+        "multi-page PDF header preview must be vertically scrollable (max_scroll_y={max_scroll_y})"
+    );
+    let page0_top_inset = f32::from(page0_bounds.top() - scroll_bounds.top());
+    assert!(
+        (page0_top_inset - 10.0).abs() <= 2.0,
+        "top of page 1 must align to the top of the header preview stage (inset={page0_top_inset}, scroll={scroll_bounds:?}, page0={page0_bounds:?})"
+    );
+
+    let scrollbar = r
+        .cx
+        .read(|cx| r.view.read(cx).test_header_preview_scrollbar_bounds())
+        .expect("scrollable header PDF preview must paint a right-edge scrollbar");
+    assert!(
+        f32::from(scrollbar.size.height) > 80.0,
+        "scrollbar track should span the preview height: {scrollbar:?}"
+    );
+
+    // 2. Touchpad / trackpad pixel scroll moves the PDF down smoothly and updates page index.
+    let scroll_center = scroll_bounds.center();
+    r.cx.simulate_event(ScrollEvent {
+        position: scroll_center,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        ..Default::default()
+    });
+    settle_window(&mut r);
+    let after_touchpad_y = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
+    assert!(
+        (after_touchpad_y - 120.0).abs() <= 2.0,
+        "touchpad scroll must scroll the header PDF preview down by ~120px (got y={after_touchpad_y})"
+    );
+
+    // Scroll further into page 2 (index 1), stopping partway down page 2.
+    let page1_top = r
+        .cx
+        .read(|cx| r.view.read(cx).test_header_preview_page_top(1, cx))
+        .expect("page 1 top offset");
+    let page2_top = r
+        .cx
+        .read(|cx| r.view.read(cx).test_header_preview_page_top(2, cx))
+        .expect("page 2 top offset");
+    let delta_into_page1 = -((page1_top + 90.0) - after_touchpad_y);
+    r.cx.simulate_event(ScrollEvent {
+        position: scroll_center,
+        delta: ScrollDelta::Pixels(point(px(0.), px(delta_into_page1))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        ..Default::default()
+    });
+    settle_window(&mut r);
+    let after_second_y = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
+    assert_eq!(
+        r.cx.read(|cx| r.view.read(cx).test_header_preview_page()),
+        1,
+        "touchpad scrolling into page 2 must update the pager to page 2 (index 1); after_touchpad_y={after_touchpad_y}, delta={delta_into_page1}, after_second_y={after_second_y}, page1_top={page1_top}, max={max_scroll_y}"
+    );
+
+    // 3. Clicking next/previous arrows jumps directly to the TOP of the next/previous page.
+    let next_btn = r
+        .cx
+        .debug_bounds("ip-header-preview-next")
+        .expect("next page arrow button");
+    r.cx.simulate_click(next_btn.center(), Modifiers::default());
+    settle_window(&mut r);
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_page()), 2);
+    let y_on_page2 = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
+    assert!(
+        (y_on_page2 - page2_top).abs() <= 1.5,
+        "clicking next arrow must jump to top of page 3 ({page2_top}), got {y_on_page2}"
+    );
+    let page2_bounds = r
+        .cx
+        .debug_bounds("ip-header-preview-page-2")
+        .expect("page 2 must be mounted after jumping to it");
+    let page2_top_inset = f32::from(page2_bounds.top() - scroll_bounds.top());
+    assert!(
+        (page2_top_inset - 10.0).abs() <= 2.0,
+        "page 3 top edge must align with top of preview stage (inset={page2_top_inset})"
+    );
+
+    let prev_btn = r
+        .cx
+        .debug_bounds("ip-header-preview-prev")
+        .expect("previous page arrow button");
+    r.cx.simulate_click(prev_btn.center(), Modifiers::default());
+    settle_window(&mut r);
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_page()), 1);
+    let y_on_page1 = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
+    assert!(
+        (y_on_page1 - page1_top).abs() <= 1.5,
+        "clicking previous arrow must jump to top of page 2 ({page1_top}), got {y_on_page1}"
+    );
+
+    r.cx.simulate_click(prev_btn.center(), Modifiers::default());
+    settle_window(&mut r);
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_page()), 0);
+    let y_back_to_0 = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
+    assert!(
+        y_back_to_0.abs() <= 1.0,
+        "clicking previous arrow from page 2 must return to top of page 1 (got {y_back_to_0})"
+    );
+
+    // 4. Clicking and dragging the scrollbar scrolls through the PDF without opening the reader.
+    let tabs_before = r.cx.read(|cx| r.state.read(cx).reader_tabs.len());
+    let sb_x = scrollbar.center().x;
+    let sb_mid = point(sb_x, scrollbar.center().y);
+    let sb_bottom = point(sb_x, scrollbar.bottom() - px(2.0));
+    let sb_top = point(sb_x, scrollbar.top() + px(2.0));
+
+    r.cx.simulate_mouse_down(sb_mid, MouseButton::Left, Modifiers::default());
+    settle_window(&mut r);
+    let y_mid = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
+    assert!(
+        y_mid > max_scroll_y * 0.25 && y_mid < max_scroll_y * 0.75,
+        "clicking middle of scrollbar track must jump near middle of PDF (y={y_mid}, max={max_scroll_y})"
+    );
+
+    r.cx.simulate_mouse_move(sb_bottom, Some(MouseButton::Left), Modifiers::default());
+    settle_window(&mut r);
+    let y_bottom = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
+    assert!(
+        y_bottom >= max_scroll_y - 4.0,
+        "dragging scrollbar to bottom must scroll to end of PDF (y={y_bottom}, max={max_scroll_y})"
+    );
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_page()), 4);
+
+    r.cx.simulate_mouse_move(sb_top, Some(MouseButton::Left), Modifiers::default());
+    settle_window(&mut r);
+    r.cx.simulate_mouse_up(sb_top, MouseButton::Left, Modifiers::default());
+    settle_window(&mut r);
+    let y_top = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
+    assert!(
+        y_top <= 1.0,
+        "dragging scrollbar back to top must return to top of page 1 (y={y_top})"
+    );
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_page()), 0);
+    assert_eq!(
+        r.cx.read(|cx| r.state.read(cx).reader_tabs.len()),
+        tabs_before,
+        "dragging the header preview scrollbar must not open a reader tab"
     );
 }

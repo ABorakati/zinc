@@ -302,6 +302,38 @@ impl ItemPaneView {
     pub fn test_rendered_header_more_label(&self) -> Option<String> {
         self.rendered_header_more_label.borrow().clone()
     }
+
+    /// How far down the top header PDF preview is currently scrolled, in pixels.
+    pub fn test_header_preview_scroll_y(&self) -> f32 {
+        f32::from(-self.header_preview_scroll.offset().y)
+    }
+
+    /// Maximum scrollable vertical offset of the top header PDF preview, in pixels.
+    pub fn test_header_preview_max_scroll_y(&self) -> f32 {
+        f32::from(self.header_preview_scroll.max_offset().y).max(0.0)
+    }
+
+    /// Current 0-based page index tracked by the top header PDF preview.
+    pub fn test_header_preview_page(&self) -> usize {
+        self.header_preview_page
+    }
+
+    /// Expected scroll offset `y` for the top of `page` (0-based) in the top header PDF preview.
+    pub fn test_header_preview_page_top(&self, page: usize, cx: &gpui::App) -> Option<f32> {
+        let detail = self.state.read(cx).selected_detail.as_ref()?;
+        let (_, lay) = self.header_preview_pdf_layout(detail)?;
+        Some(lay.page_top(page))
+    }
+
+    /// Painted bounds of the top header PDF preview's right-edge scrollbar strip, if scrollable.
+    pub fn test_header_preview_scrollbar_bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        *self.header_preview_scrollbar_bounds.borrow()
+    }
+
+    /// Step the top header PDF preview by `delta` pages (`-1` previous, `+1` next).
+    pub fn test_header_preview_step_page(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.step_header_preview_page(delta, cx);
+    }
 }
 
 // Schema-driven Info rows, the item type list, collections, tag suggestions and related items.

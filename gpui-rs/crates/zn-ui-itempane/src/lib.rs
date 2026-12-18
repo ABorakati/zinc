@@ -31,8 +31,8 @@ use zn_ui_state::{
     AppState, ItemSection, MenuAction, PopupMenuItem, SectionDestination, ToastKind,
 };
 use zn_ui_theme::{
-    ElasticScroll, ScrollEdges, TextInputEvent, ThemeTokens, ZnTextInput, card_surface,
-    elastic_viewport, hot_call,
+    ElasticScroll, ScrollEdges, ScrollInertia, TextInputEvent, ThemeTokens, ZnTextInput,
+    card_surface, elastic_viewport, hot_call,
 };
 
 use crate::note_toolbar::NotePanel;
@@ -115,6 +115,10 @@ pub struct ItemPaneView {
     pub(crate) header_authors_expanded: bool,
     pub(crate) header_preview_page: usize,
     pub(crate) header_preview_expanded: bool,
+    pub(crate) header_preview_scroll: ScrollHandle,
+    pub(crate) header_preview_inertia: ScrollInertia,
+    pub(crate) header_preview_jump_pending: Rc<Cell<bool>>,
+    pub(crate) header_preview_scrollbar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     #[cfg(not(target_arch = "wasm32"))]
     header_favicon_poll_host: Option<String>,
     pub(crate) locate_menu_open: bool,
@@ -293,6 +297,10 @@ impl ItemPaneView {
             header_authors_expanded: false,
             header_preview_page: 0,
             header_preview_expanded: false,
+            header_preview_scroll: ScrollHandle::new(),
+            header_preview_inertia: ScrollInertia::new(),
+            header_preview_jump_pending: Rc::new(Cell::new(false)),
+            header_preview_scrollbar_bounds: Rc::new(RefCell::new(None)),
             #[cfg(not(target_arch = "wasm32"))]
             header_favicon_poll_host: None,
             locate_menu_open: false,
@@ -384,6 +392,11 @@ impl ItemPaneView {
             self.header_authors_expanded = false;
             self.header_preview_page = 0;
             self.header_preview_expanded = false;
+            self.header_preview_scroll
+                .set_offset(gpui::point(px(0.), px(0.)));
+            self.header_preview_inertia.cancel();
+            self.header_preview_jump_pending.set(false);
+            *self.header_preview_scrollbar_bounds.borrow_mut() = None;
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.header_favicon_poll_host = None;
@@ -1817,6 +1830,91 @@ impl ItemPaneView {
         }
     }
 
+    /// Current height of the top header preview stage (collapsed vs expanded).
+    pub(crate) fn header_preview_viewport_h(&self) -> f32 {
+        if self.header_preview_expanded {
+            previews::HEADER_PREVIEW_EXPANDED_H
+        } else {
+            previews::HEADER_PREVIEW_COLLAPSED_H
+        }
+    }
+
+    /// Layout geometry for the top header PDF preview when the selected item has a loaded PDF.
+    pub(crate) fn header_preview_pdf_layout(
+        &self,
+        detail: &zn_ui_state::ItemDetail,
+    ) -> Option<(String, previews::HeaderPdfLayout)> {
+        let att = previews::header_preview_attachment(detail)?;
+        if att.kind != zn_ui_state::AttachmentKind::Pdf {
+            return None;
+        }
+        let previews::PreviewState::Pdf { doc, .. } = self.attachment_previews.state(&att.key)?
+        else {
+            return None;
+        };
+        if doc.sizes.is_empty() {
+            return None;
+        }
+        let lay = previews::HeaderPdfLayout::new(
+            &doc.sizes,
+            self.attachment_previews.header_stage_w(),
+            self.header_preview_viewport_h(),
+        );
+        Some((att.key, lay))
+    }
+
+    /// Keep `header_preview_page` synced with the scrollable header preview offset unless a recent
+    /// prev/next arrow click is holding the chosen page against bottom-clamping.
+    fn sync_header_preview_page(&mut self, detail: &zn_ui_state::ItemDetail) {
+        let Some((_, lay)) = self.header_preview_pdf_layout(detail) else {
+            return;
+        };
+        let total = lay.page_count();
+        if total == 0 {
+            self.header_preview_page = 0;
+            return;
+        }
+        if self.header_preview_jump_pending.get() {
+            self.header_preview_page = self.header_preview_page.min(total - 1);
+            return;
+        }
+        let scroll_y = previews::scroll_top(&self.header_preview_scroll);
+        self.header_preview_page = lay.current_page(scroll_y);
+    }
+
+    /// Step the top header PDF preview by `delta` pages (`-1` for previous, `+1` for next),
+    /// scrolling directly to the top of the target page.
+    pub(crate) fn step_header_preview_page(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(detail) = self.state.read(cx).selected_detail.clone() else {
+            return;
+        };
+        let Some((_, lay)) = self.header_preview_pdf_layout(&detail) else {
+            return;
+        };
+        let total = lay.page_count();
+        if total == 0 {
+            return;
+        }
+        let cur = if self.header_preview_jump_pending.get() {
+            self.header_preview_page.min(total - 1)
+        } else {
+            let scroll_y = previews::scroll_top(&self.header_preview_scroll);
+            lay.current_page(scroll_y)
+        };
+        let next = if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs())
+        } else {
+            cur.saturating_add(delta as usize).min(total - 1)
+        };
+        let target_y = lay.page_top(next);
+        self.header_preview_inertia.cancel();
+        self.header_preview_scroll
+            .set_offset(gpui::point(px(0.), px(-target_y)));
+        self.header_preview_page = next;
+        self.header_preview_jump_pending.set(true);
+        cx.notify();
+    }
+
     /// Draw one movable section of the selected item.
     fn render_one_section(
         &mut self,
@@ -1851,12 +1949,19 @@ impl ItemPaneView {
     ) -> impl IntoElement + use<> {
         self.ensure_native_editor(window, cx);
         self.attachment_previews.drain_pending_gpu_drops(window);
+        self.attachment_previews.clear_visible_pages();
         self.open_pending_title_edit(window, cx);
         self.open_pending_attach_form(window, cx);
         self.open_pending_section_jump(cx);
         let theme = cx.global::<ThemeTokens>().clone();
         let elastic = self.elastic.clone();
         let stretch = elastic.frame(self.state.read(cx).elastic_scrolling, window, cx);
+        let header_inertia_dy = self
+            .header_preview_inertia
+            .frame_handle(&self.header_preview_scroll, None, window, cx);
+        if header_inertia_dy.abs() > 0.01 {
+            self.header_preview_jump_pending.set(false);
+        }
         let (multi_count, detail_opt) = {
             let s = self.state.read(cx);
             (s.selected_keys.len(), s.selected_detail.clone())
@@ -1866,6 +1971,7 @@ impl ItemPaneView {
         self.rendered_abstract = None;
         *self.rendered_header_authors.borrow_mut() = None;
         *self.rendered_header_more_label.borrow_mut() = None;
+        *self.header_preview_scrollbar_bounds.borrow_mut() = None;
 
         let content = if let Some(only) = self.only_section {
             // A panel for one section moved out of the item pane.
@@ -1938,6 +2044,7 @@ impl ItemPaneView {
                     .iter()
                     .map(|&s| self.render_one_section(s, &detail, &theme, cx))
                     .collect();
+                self.sync_header_preview_page(&detail);
                 self.ensure_header_preview(&detail, cx);
                 self.schedule_header_favicon_refresh(&detail, cx);
                 div()
