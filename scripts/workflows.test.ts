@@ -275,6 +275,18 @@ describe("workflows", () => {
 			),
 		).toBe(true);
 
+		// On-demand fast Windows portable job (`cargo-xwin` on Ubuntu) is read-only, isolated from release artifacts, and never runs on release runs.
+		const pkgWinFast = wf.jobs["package-windows-portable"]!;
+		expect(pkgWinFast).toBeDefined();
+		expect(writes(pkgWinFast.permissions)).toBe(false);
+		expect(pkgWinFast.if).toContain("inputs.release_tag == ''");
+		expect(pkgWinFast.if).toContain("needs.gate.outputs.run_package_win_portable == 'true'");
+		expect(
+			(pkgWinFast.steps ?? []).some(
+				(s) => s.uses?.startsWith("actions/upload-artifact@") && s.with?.name === "zinc-win-fast-portable",
+			),
+		).toBe(true);
+
 		// Release job still requires both desktop packaging jobs (`package` and `macos`).
 		expect(needsOf(wf.jobs.release!)).toContain("package");
 		expect(needsOf(wf.jobs.release!)).toContain("macos");

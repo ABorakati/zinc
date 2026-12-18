@@ -140,6 +140,16 @@ inherits = "release"
 lto = "thin"
 codegen-units = 16
 
+# Fast non-LTO profile for on-demand UI test portable builds (`targets=windows-portable` via
+# `cargo-xwin` on Ubuntu): embeds precompiled DXBC shaders (`debug-assertions = false`) and skips
+# ThinLTO so quick Windows portable test ZIPs build in ~2-4 minutes.
+[profile.fast-portable]
+inherits = "release"
+opt-level = 2
+lto = "off"
+codegen-units = 16
+strip = "symbols"
+
 # GPUI 1.30.2 with Zinc's patches (see third_party/README.md).
 [patch.crates-io]
 gpui = { package = "gpui-unofficial", path = "third_party/gpui" }

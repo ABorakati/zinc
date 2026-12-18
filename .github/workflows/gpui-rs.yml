@@ -40,7 +40,9 @@ on:
       targets:
         description: >-
           Optional comma-separated targets to run on demand: all (default), or any combination of
-          windows, macos, linux, wasm (e.g. "windows", "macos", "wasm", "windows,wasm").
+          windows, windows-portable, macos, linux, wasm (e.g. "windows-portable", "windows", "macos", "wasm").
+          "windows-portable" cross-compiles a fast non-LTO Windows portable ZIP via cargo-xwin on Ubuntu
+          (skipping tests, Word add-in, and Velopack Setup.exe) for rapid UI testing.
           Explicitly including "wasm" builds and uploads the standalone WASM browser app artifact.
           Releases (release_tag) always require all desktop targets.
         required: false
@@ -83,6 +85,7 @@ jobs:
       macos_test: ${{ steps.check.outputs.macos_test }}
       macos_package: ${{ steps.check.outputs.macos_package }}
       run_package_wasm: ${{ steps.check.outputs.run_package_wasm }}
+      run_package_win_portable: ${{ steps.check.outputs.run_package_win_portable }}
     steps:
       - name: Check prior test status, target selection, and optional artifact promotion
         id: check
@@ -101,6 +104,7 @@ jobs:
           fi
 
           want_windows=0
+          want_win_portable=0
           want_macos=0
           want_linux=0
           want_wasm=0
@@ -120,6 +124,9 @@ jobs:
               windows|win|windows-latest)
                 want_windows=1
                 ;;
+              windows-portable|win-portable|fast-portable)
+                want_win_portable=1
+                ;;
               macos|mac|osx|macos-latest)
                 want_macos=1
                 ;;
@@ -130,7 +137,7 @@ jobs:
                 want_wasm=1; explicit_wasm=1
                 ;;
               *)
-                echo "::error::Unknown target '$tok' in inputs.targets. Allowed: all, windows, macos, linux, wasm."
+                echo "::error::Unknown target '$tok' in inputs.targets. Allowed: all, windows, windows-portable, macos, linux, wasm."
                 exit 1
                 ;;
             esac
@@ -216,6 +223,7 @@ jobs:
           macos_package="false"
           run_macos="false"
           run_package_wasm="false"
+          run_package_win_portable="false"
 
           if [ -z "$verified_promote" ]; then
             if [ "$want_windows" -eq 1 ]; then
@@ -240,12 +248,15 @@ jobs:
                 run_package_wasm="true"
               fi
             fi
+            if [ "$want_win_portable" -eq 1 ] && [ "$event" = "workflow_dispatch" ] && [ -z "$RELEASE_TAG" ]; then
+              run_package_win_portable="true"
+            fi
           fi
 
           test_matrix="$(printf '%s\n' "${test_oses[@]+"${test_oses[@]}"}" | jq -R 'select(length > 0)' | jq -sc '.')"
           package_matrix="$(printf '%s\n' "${pkg_oses[@]+"${pkg_oses[@]}"}" | jq -R 'select(length > 0)' | jq -sc '.')"
 
-          echo "Targets='$raw_targets' -> test_matrix=$test_matrix, package_matrix=$package_matrix, no_default_features=$run_nodf, wasm32=$run_wasm32, macos=(run=$run_macos test=$macos_test pkg=$macos_package), package_wasm=$run_package_wasm"
+          echo "Targets='$raw_targets' -> test_matrix=$test_matrix, package_matrix=$package_matrix, no_default_features=$run_nodf, wasm32=$run_wasm32, macos=(run=$run_macos test=$macos_test pkg=$macos_package), package_wasm=$run_package_wasm, package_win_portable=$run_package_win_portable"
           {
             echo "tests_already_passed=$tests_passed"
             echo "promote_run_id=$verified_promote"
@@ -257,6 +268,7 @@ jobs:
             echo "macos_test=$macos_test"
             echo "macos_package=$macos_package"
             echo "run_package_wasm=$run_package_wasm"
+            echo "run_package_win_portable=$run_package_win_portable"
           } >> "$GITHUB_OUTPUT"
 
   test:
@@ -958,6 +970,79 @@ jobs:
         with:
           name: zinc-web-wasm
           path: gpui-rs/dist/web
+          retention-days: 14
+          if-no-files-found: error
+
+  # Fast on-demand Windows x64 portable ZIP cross-compiled on Ubuntu via `cargo-xwin` + `--profile fast-portable`
+  # (`lto = "off"`, `codegen-units = 16`, `--no-default-features`, skipping tests, Word add-in, and Velopack Setup.exe)
+  # when `workflow_dispatch` explicitly requests `windows-portable` (or `fast-portable`) in `inputs.targets`.
+  package-windows-portable:
+    name: package (windows-portable · xwin)
+    needs: [gate]
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      && inputs.release_tag == ''
+      && needs.gate.outputs.promote_run_id == ''
+      && needs.gate.outputs.run_package_win_portable == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      XWIN_CACHE_DIR: ${{ github.workspace }}/.xwin-cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install clang, lld-link, llvm-rc, and zip
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm zip
+
+      - name: Add x86_64-pc-windows-msvc target
+        shell: bash
+        run: rustup target add x86_64-pc-windows-msvc
+
+      - *cache-cargo-registry
+
+      - name: Cache cargo-xwin Microsoft CRT & Windows SDK sysroot
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .xwin-cache
+          key: cargo-xwin-msvc-x64-v1
+
+      - name: Set up kache Rust build cache (windows-portable xwin)
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+        with:
+          s3-bucket: ${{ secrets.KACHE_S3_BUCKET }}
+          s3-region: ${{ vars.KACHE_S3_REGION || 'auto' }}
+          s3-endpoint: ${{ secrets.KACHE_S3_ENDPOINT }}
+          s3-access-key-id: ${{ secrets.KACHE_S3_ACCESS_KEY_ID }}
+          s3-secret-access-key: ${{ secrets.KACHE_S3_SECRET_ACCESS_KEY }}
+          manifest-key: gpui-win-xwin-fast
+          cache-key-prefix: kache-win-xwin-fast
+          max-size: 6GiB
+          pr-comment: false
+          save-cache: true
+
+      - name: Install prebuilt cargo-xwin
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-xwin
+
+      - name: Cross-compile and package fast Windows portable ZIP
+        shell: bash
+        run: bash gpui-rs/scripts/package-fast-portable-win.sh
+
+      - name: Upload fast Windows portable ZIP artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zinc-win-fast-portable
+          path: |
+            gpui-rs/dist/fast-portable/Zinc-win-Portable.zip
+            gpui-rs/dist/fast-portable/Zinc-win-Portable.zip.sha256
+            gpui-rs/dist/fast-portable/Zinc-win-Portable.zip.version
           retention-days: 14
           if-no-files-found: error
 

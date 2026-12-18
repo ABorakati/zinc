@@ -1,17 +1,34 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 
+use std::path::PathBuf;
+
 fn main() {
-    #[cfg(not(all(target_os = "windows", not(debug_assertions))))]
     println!("cargo:rerun-if-changed=build.rs");
-    #[cfg(target_os = "windows")]
-    {
-        // Compile HLSL shaders
-        #[cfg(not(debug_assertions))]
-        compile_shaders();
+    let target_is_windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let target_debug_assertions = std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();
+
+    if target_is_windows && !target_debug_assertions {
+        let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+        let shader_path = manifest_dir.join("src/shaders.hlsl");
+        let prebuilt_path = manifest_dir.join("src/prebuilt_shaders_bytes.rs");
+        let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+        let rust_binding_path = out_dir.join("shaders_bytes.rs");
+
+        println!("cargo:rerun-if-changed={}", shader_path.display());
+        println!("cargo:rerun-if-changed={}", prebuilt_path.display());
+
+        #[cfg(target_os = "windows")]
+        if let Some(fxc_path) = shader_compilation::try_find_fxc_compiler() {
+            shader_compilation::compile_shaders(&fxc_path, &shader_path, &out_dir, &rust_binding_path);
+            return;
+        }
+
+        std::fs::copy(&prebuilt_path, &rust_binding_path)
+            .expect("Failed to copy prebuilt_shaders_bytes.rs to OUT_DIR/shaders_bytes.rs");
     }
 }
 
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
+#[cfg(target_os = "windows")]
 mod shader_compilation {
     use std::{
         fs,
@@ -20,17 +37,12 @@ mod shader_compilation {
         process::{self, Command},
     };
 
-    pub fn compile_shaders() {
-        let shader_path =
-            PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/shaders.hlsl");
-        let out_dir = std::env::var("OUT_DIR").unwrap();
-
-        println!("cargo:rerun-if-changed={}", shader_path.display());
-
-        // Check if fxc.exe is available
-        let fxc_path = find_fxc_compiler();
-
-        // Define all modules
+    pub fn compile_shaders(
+        fxc_path: &str,
+        shader_path: &Path,
+        out_dir: &Path,
+        rust_binding_path: &Path,
+    ) {
         let modules = [
             "quad",
             "opaque_quad",
@@ -42,18 +54,20 @@ mod shader_compilation {
             "polychrome_sprite",
         ];
 
-        let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);
-        if Path::new(&rust_binding_path).exists() {
-            fs::remove_file(&rust_binding_path)
+        if rust_binding_path.exists() {
+            fs::remove_file(rust_binding_path)
                 .expect("Failed to remove existing Rust binding file");
         }
+        let out_dir_str = out_dir.to_str().unwrap();
+        let shader_path_str = shader_path.to_str().unwrap();
+        let rust_binding_str = rust_binding_path.to_str().unwrap();
         for module in modules {
             compile_shader_for_module(
                 module,
-                &out_dir,
-                &fxc_path,
-                shader_path.to_str().unwrap(),
-                &rust_binding_path,
+                out_dir_str,
+                fxc_path,
+                shader_path_str,
+                rust_binding_str,
             );
         }
     }
@@ -65,7 +79,7 @@ mod shader_compilation {
         let key = windows_registry::LOCAL_MACHINE
             .open("SOFTWARE\\WOW6432Node\\Microsoft\\Microsoft SDKs\\Windows\\v10.0")?;
 
-        let install_folder: String = key.get_string("InstallationFolder")?; // "C:\Program Files (x86)\Windows Kits\10\"
+        let install_folder: String = key.get_string("InstallationFolder")?;
         let install_folder_bin = Path::new(&install_folder).join("bin");
 
         let mut versions: Vec<_> = std::fs::read_dir(&install_folder_bin)?
@@ -90,42 +104,47 @@ mod shader_compilation {
         };
 
         if let Some(highest_version) = versions.last() {
-            return Ok(Some(
-                install_folder_bin
-                    .join(highest_version)
-                    .join(arch)
-                    .join(binary),
-            ));
+            let candidate = install_folder_bin
+                .join(highest_version)
+                .join(arch)
+                .join(binary);
+            if candidate.exists() {
+                return Ok(Some(candidate));
+            }
         }
 
         Ok(None)
     }
 
-    /// You can set the `GPUI_FXC_PATH` environment variable to specify the path to the fxc.exe compiler.
-    fn find_fxc_compiler() -> String {
-        // Check environment variable
+    /// Locate `fxc.exe` via `GPUI_FXC_PATH`, `where.exe`, or the Windows 10/11 SDK registry entry.
+    pub fn try_find_fxc_compiler() -> Option<String> {
         if let Ok(path) = std::env::var("GPUI_FXC_PATH")
             && Path::new(&path).exists()
         {
-            return path;
+            return Some(path);
         }
 
-        // Try to find in PATH
-        // NOTE: This has to be `where.exe` on Windows, not `where`, it must be ended with `.exe`
         if let Ok(output) = std::process::Command::new("where.exe")
             .arg("fxc.exe")
             .output()
             && output.status.success()
         {
-            let path = String::from_utf8_lossy(&output.stdout);
-            return path.trim().to_string();
+            let first = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !first.is_empty() {
+                return Some(first);
+            }
         }
 
         if let Ok(Some(path)) = find_latest_windows_sdk_binary("fxc.exe") {
-            return path.to_string_lossy().into_owned();
+            return Some(path.to_string_lossy().into_owned());
         }
 
-        panic!("Failed to find fxc.exe");
+        None
     }
 
     fn compile_shader_for_module(
@@ -135,7 +154,6 @@ mod shader_compilation {
         shader_path: &str,
         rust_binding_path: &str,
     ) {
-        // Compile vertex shader
         let output_file = format!("{}/{}_vs.h", out_dir, module);
         let const_name = format!("{}_VERTEX_BYTES", module.to_uppercase());
         compile_shader_impl(
@@ -148,7 +166,6 @@ mod shader_compilation {
         );
         generate_rust_binding(&const_name, &output_file, rust_binding_path);
 
-        // Compile fragment shader
         let output_file = format!("{}/{}_ps.h", out_dir, module);
         let const_name = format!("{}_FRAGMENT_BYTES", module.to_uppercase());
         compile_shader_impl(
@@ -227,6 +244,3 @@ mod shader_compilation {
             .expect("Failed to write Rust binding file");
     }
 }
-
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
-use shader_compilation::compile_shaders;
