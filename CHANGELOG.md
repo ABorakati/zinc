@@ -6,6 +6,12 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-19
+
+### Added
+- **Themed Window Title Bar Across Windows, macOS & Linux:** Zinc's top bar now extends seamlessly into the window frame in every Light and Dark palette — with flush right-hand Minimize, Maximize/Restore, and crimson-hover Close buttons on Windows (preserving Windows 11 Snap Layouts on hover, Aero Snap dragging, rounded corners, and drop shadows), integrated traffic-light buttons on macOS (centered automatically whether the in-window menu bar is hidden or shown, preserving Split View / Window Tiling menus, smooth tab dragging, and the system double-click title bar action), and themed window controls with resize edges on Linux Wayland and X11. When the in-window menu bar is enabled, window controls and drag areas pin cleanly to the top row.
+- **Themed Window Title Bar Setting:** added a **Themed window title bar** toggle under `Settings > General > Window` so you can switch back to the operating system's standard title bar (applied immediately on Linux with clear desktop feedback when a compositor requires app-drawn controls, and on restart on Windows and macOS).
+
 ## [0.5.5] - 2026-12-18
 
 ### Added
@@ -817,7 +823,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.5.5...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/ABorakati/zinc/compare/v0.5.5...v0.6.0
 [0.5.5]: https://github.com/ABorakati/zinc/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/ABorakati/zinc/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/ABorakati/zinc/compare/v0.5.2...v0.5.3
