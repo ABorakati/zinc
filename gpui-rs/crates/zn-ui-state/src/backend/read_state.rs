@@ -248,18 +248,15 @@ pub fn open_read_state(path: Option<&std::path::Path>, is_demo: bool) -> (HashSe
             let _ = save_read_state(p, &file);
         }
     }
-    let read: HashSet<String> = file
-        .items
-        .iter()
-        .filter(|(_, v)| **v)
-        .map(|(k, _)| k.clone())
-        .collect();
-    let unread: HashSet<String> = file
-        .items
-        .iter()
-        .filter(|(_, v)| !**v)
-        .map(|(k, _)| k.clone())
-        .collect();
+    let mut read = HashSet::with_capacity(file.items.len());
+    let mut unread = HashSet::new();
+    for (k, v) in file.items {
+        if v {
+            read.insert(k);
+        } else {
+            unread.insert(k);
+        }
+    }
     let meta = ReadMeta {
         unread_keys: unread,
         installed_at_ms: parse_date_ms(&file.installed_at),
@@ -317,13 +314,20 @@ impl AppState {
 
     /// The same as [`key_is_unread`](Self::key_is_unread) for an item shown in the list.
     pub fn is_key_unread_in_list(&self, key: &str) -> bool {
+        if !self.read_meta.enabled || self.read_keys.contains(key) {
+            return false;
+        }
+        if self.read_meta.unread_keys.contains(key) {
+            return true;
+        }
         let date = self
             .items
             .iter()
             .find(|i| i.key == key)
             .map(|i| i.date_added.as_str())
             .unwrap_or("");
-        self.key_is_unread(key, date)
+        let added = parse_date_ms(date);
+        added > 0 && added > self.read_meta.installed_at_ms
     }
 }
 

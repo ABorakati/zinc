@@ -19,6 +19,9 @@ use zn_db::db::rusqlite_backend::RusqliteBackend;
 /// First part of a backup's file name; the rest is `<stamp>.sqlite`.
 pub const BACKUP_PREFIX: &str = "library.backup-gpui-";
 
+/// Tiny hidden marker recording the confirmed backup filename so repeat launches skip `read_dir`.
+const BACKUP_MARKER: &str = ".library.backup-gpui";
+
 /// The backup file name for a fixed stamp.
 pub fn backup_file_name(stamp: &str) -> String {
     format!("{BACKUP_PREFIX}{stamp}.sqlite")
@@ -26,8 +29,12 @@ pub fn backup_file_name(stamp: &str) -> String {
 
 /// Is `name` a first-write backup (`library.backup-gpui-*.sqlite`, any case)?
 fn is_backup_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with(BACKUP_PREFIX) && lower.ends_with(".sqlite")
+    let bytes = name.as_bytes();
+    let prefix = BACKUP_PREFIX.as_bytes();
+    let suffix = b".sqlite";
+    bytes.len() >= prefix.len() + suffix.len()
+        && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+        && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 /// The folder the library file lives in (`"."` for a bare file name).
@@ -35,6 +42,25 @@ fn library_dir(db_path: &str) -> &Path {
     match Path::new(db_path).parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
+    }
+}
+
+fn read_backup_marker(dir: &Path) -> Option<PathBuf> {
+    let marker = dir.join(BACKUP_MARKER);
+    let raw = std::fs::read_to_string(marker).ok()?;
+    let name = raw.trim();
+    if !is_backup_name(name) {
+        return None;
+    }
+    let path = dir.join(name);
+    path.is_file().then_some(path)
+}
+
+fn write_backup_marker(dir: &Path, backup_path: &Path) {
+    if let Some(name) = backup_path.file_name().and_then(|n| n.to_str()) {
+        if is_backup_name(name) {
+            let _ = std::fs::write(dir.join(BACKUP_MARKER), name);
+        }
     }
 }
 
@@ -59,7 +85,29 @@ pub fn backups_in(db_path: &str) -> Vec<PathBuf> {
 
 /// The backup already made for this library, if any.
 pub fn existing_backup(db_path: &str) -> Option<PathBuf> {
-    backups_in(db_path).into_iter().next()
+    let dir = library_dir(db_path);
+    if let Some(marked) = read_backup_marker(dir) {
+        return Some(marked);
+    }
+    let mut best: Option<PathBuf> = None;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_backup_name)
+            {
+                if best.as_ref().is_none_or(|cur| path < *cur) {
+                    best = Some(path);
+                }
+            }
+        }
+    }
+    if let Some(ref found) = best {
+        write_backup_marker(dir, found);
+    }
+    best
 }
 
 /// The short UTC stamp of a backup's name: `YYYYMMDD-HHMM` (the old app took
@@ -91,24 +139,24 @@ fn has_library_file(db_path: &str) -> bool {
 /// `Ok(None)` means there was nothing to copy (an in-memory or not-yet-created library).
 /// `Err` means the copy could not be made, and the library must not be opened for writing.
 pub fn backup_once(db_path: &str) -> CoreResult<Option<PathBuf>> {
-    if !has_library_file(db_path) {
-        return Ok(None);
-    }
-    if let Some(existing) = existing_backup(db_path) {
-        return Ok(Some(existing));
-    }
-    backup_once_with(db_path, &utc_stamp_now())
+    backup_once_inner(db_path, utc_stamp_now)
 }
 
 /// `backup_once` with a fixed stamp, so a test can name the copy it expects.
 pub fn backup_once_with(db_path: &str, stamp: &str) -> CoreResult<Option<PathBuf>> {
+    backup_once_inner(db_path, || stamp.to_owned())
+}
+
+fn backup_once_inner(db_path: &str, make_stamp: impl FnOnce() -> String) -> CoreResult<Option<PathBuf>> {
     if !has_library_file(db_path) {
         return Ok(None);
     }
     if let Some(existing) = existing_backup(db_path) {
         return Ok(Some(existing));
     }
-    let out = library_dir(db_path).join(backup_file_name(stamp));
+    let stamp = make_stamp();
+    let dir = library_dir(db_path);
+    let out = dir.join(backup_file_name(&stamp));
     let out_str = out.to_string_lossy().into_owned();
     let src = RusqliteBackend::open_readonly(db_path).map_err(|e| {
         CoreError::Io(format!(
@@ -123,6 +171,7 @@ pub fn backup_once_with(db_path: &str, stamp: &str) -> CoreResult<Option<PathBuf
         )));
     }
     drop(src);
+    write_backup_marker(dir, &out);
     Ok(Some(out))
 }
 

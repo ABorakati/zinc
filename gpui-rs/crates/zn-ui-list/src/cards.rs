@@ -278,13 +278,29 @@ fn has_authors(item: &ItemSummary) -> bool {
     }
 }
 
-/// Whether [`abstract_snippet`] returns a snippet, without collapsing the whole abstract.
-fn has_abstract(item: &ItemSummary) -> bool {
-    match item.fields.as_ref().and_then(|f| f.get("abstractNote")) {
+#[inline]
+fn trimmed_str(val: Option<&Value>) -> Option<&str> {
+    match val {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn has_abstract_val(val: Option<&Value>) -> bool {
+    match val {
         Some(Value::String(s)) => !s.trim().is_empty(),
         Some(Value::Number(_)) => true,
         _ => false,
     }
+}
+
+/// Whether [`abstract_snippet`] returns a snippet, without collapsing the whole abstract.
+fn has_abstract(item: &ItemSummary) -> bool {
+    has_abstract_val(item.fields.as_ref().and_then(|f| f.get("abstractNote")))
 }
 
 /// Whether the item has a tag pill to draw (the star is drawn as the star button).
@@ -332,15 +348,17 @@ fn clean_doi(item: &ItemSummary) -> Option<String> {
     clean_doi_str(&doi).map(str::to_owned)
 }
 
-fn has_clean_doi(item: &ItemSummary) -> bool {
-    let Some(val) = item.fields.as_ref().and_then(|m| m.get("DOI")) else {
-        return false;
-    };
+#[inline]
+fn has_clean_doi_val(val: Option<&Value>) -> bool {
     match val {
-        Value::String(s) => clean_doi_str(s).is_some(),
-        Value::Number(_) => true,
+        Some(Value::String(s)) => clean_doi_str(s).is_some(),
+        Some(Value::Number(_)) => true,
         _ => false,
     }
+}
+
+fn has_clean_doi(item: &ItemSummary) -> bool {
+    has_clean_doi_val(item.fields.as_ref().and_then(|m| m.get("DOI")))
 }
 
 fn citekey_from_extra(extra: &str) -> Option<&str> {
@@ -359,8 +377,9 @@ fn citekey_from_extra(extra: &str) -> Option<&str> {
     None
 }
 
-fn has_item_citekey(item: &ItemSummary) -> bool {
-    let Some(map) = item.fields.as_ref() else {
+#[inline]
+fn has_item_citekey_fields(map: Option<&serde_json::Map<String, Value>>) -> bool {
+    let Some(map) = map else {
         return false;
     };
     match map.get("citationKey") {
@@ -372,6 +391,10 @@ fn has_item_citekey(item: &ItemSummary) -> bool {
         return citekey_from_extra(extra).is_some();
     }
     false
+}
+
+fn has_item_citekey(item: &ItemSummary) -> bool {
+    has_item_citekey_fields(item.fields.as_ref())
 }
 
 #[inline]
@@ -414,22 +437,35 @@ fn clean_doi_for_url(raw: &str) -> Option<&str> {
     }
 }
 
-/// Zero-allocation equivalent of `webpage_of(item).is_some()`.
-fn has_webpage(item: &ItemSummary) -> bool {
+#[inline]
+fn has_webpage_from_fields(
+    item: &ItemSummary,
+    url_str: Option<&str>,
+    doi_str: Option<&str>,
+) -> bool {
     if !is_regular(item) {
         return false;
     }
-    if let Some(u) = field_str_ref(item, "url")
+    if let Some(u) = url_str
         && starts_with_http_scheme(u)
     {
         return true;
     }
-    if let Some(d) = field_str_ref(item, "DOI")
+    if let Some(d) = doi_str
         && clean_doi_for_url(d).is_some()
     {
         return true;
     }
     false
+}
+
+/// Zero-allocation equivalent of `webpage_of(item).is_some()`.
+#[allow(dead_code)]
+fn has_webpage(item: &ItemSummary) -> bool {
+    let fields = item.fields.as_ref();
+    let url_str = fields.and_then(|m| trimmed_str(m.get("url")));
+    let doi_str = fields.and_then(|m| trimmed_str(m.get("DOI")));
+    has_webpage_from_fields(item, url_str, doi_str)
 }
 
 /// Zero-allocation equivalent of `card_thumbs::extract_host(raw).is_some()`.
@@ -477,8 +513,8 @@ fn has_valid_host(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
-fn has_normalized_doi_for_tile(item: &ItemSummary) -> bool {
-    let Some(raw) = field_str_ref(item, "DOI") else {
+fn has_normalized_doi_for_tile_str(doi_str: Option<&str>) -> bool {
+    let Some(raw) = doi_str else {
         return false;
     };
     let mut s = raw.trim();
@@ -498,8 +534,13 @@ fn has_normalized_doi_for_tile(item: &ItemSummary) -> bool {
     s.starts_with("10.") && !s.contains(char::is_whitespace) && s.contains('/')
 }
 
-/// Zero-allocation equivalent of `resolve_card_tile(item, mode, webpage.as_deref()).is_some()`.
-fn has_card_tile(item: &ItemSummary, mode: CardTileMode) -> bool {
+fn has_card_tile_from_fields(
+    item: &ItemSummary,
+    mode: CardTileMode,
+    fields: Option<&serde_json::Map<String, Value>>,
+    url_str: Option<&str>,
+    doi_str: Option<&str>,
+) -> bool {
     if matches!(mode, CardTileMode::Off) {
         return false;
     }
@@ -509,11 +550,12 @@ fn has_card_tile(item: &ItemSummary, mode: CardTileMode) -> bool {
         return true;
     }
     if item.item_type == "attachment" {
-        let is_linked_url = field_str_ref(item, "linkMode")
+        let is_linked_url = fields
+            .and_then(|m| trimmed_str(m.get("linkMode")))
             .is_some_and(|m| m.eq_ignore_ascii_case("linked_url"));
         if !is_linked_url {
-            let ct = field_str_ref(item, "contentType");
-            let filename = field_str_ref(item, "filename");
+            let ct = fields.and_then(|m| trimmed_str(m.get("contentType")));
+            let filename = fields.and_then(|m| trimmed_str(m.get("filename")));
             let ct_pdf = ct.is_some_and(|s| contains_ascii_ci(s, b"pdf"));
             let fn_pdf = filename.is_some_and(ends_with_pdf_ci);
             let title_pdf = ends_with_pdf_ci(&item.title);
@@ -531,24 +573,35 @@ fn has_card_tile(item: &ItemSummary, mode: CardTileMode) -> bool {
         return false;
     }
     if is_regular(item) {
-        if let Some(u) = field_str_ref(item, "url")
+        if let Some(u) = url_str
             && starts_with_http_scheme(u)
         {
             if has_valid_host(u) {
                 return true;
             }
-        } else if let Some(d) = field_str_ref(item, "DOI")
+        } else if let Some(d) = doi_str
             && clean_doi_for_url(d).is_some()
         {
             return true;
         }
     }
-    if let Some(raw_url) = field_str_ref(item, "url")
+    if let Some(raw_url) = url_str
         && has_valid_host(raw_url)
     {
         return true;
     }
-    has_normalized_doi_for_tile(item)
+    has_normalized_doi_for_tile_str(doi_str)
+}
+
+/// Zero-allocation equivalent of `resolve_card_tile(item, mode, webpage.as_deref()).is_some()`.
+#[allow(dead_code)]
+fn has_card_tile(item: &ItemSummary, mode: CardTileMode) -> bool {
+    let fields = item.fields.as_ref();
+    let (url_str, doi_str) = match (matches!(mode, CardTileMode::Off | CardTileMode::PdfOnly), fields) {
+        (false, Some(map)) => (trimmed_str(map.get("url")), trimmed_str(map.get("DOI"))),
+        _ => (None, None),
+    };
+    has_card_tile_from_fields(item, mode, fields, url_str, doi_str)
 }
 
 /// The website's host name (without `www.`) for the source line's host cue.
@@ -647,12 +700,14 @@ fn card_actions(
     [primary, webpage, cite, quick_copy].into_iter().flatten()
 }
 
-fn card_item_height_with_metrics(
+fn card_item_height_with_flags(
     item: &ItemSummary,
     cfg: &CardViewConfig,
     tier: CardTier,
     tile_present: bool,
     has_any_action: bool,
+    ident_present: bool,
+    abstract_present: bool,
     m: &CardMetrics,
 ) -> f32 {
     let mark = has_mark(item, cfg);
@@ -672,12 +727,12 @@ fn card_item_height_with_metrics(
     let tile_h = if tile_present { m.tile_h } else { 0.0 };
     let band_h = head_h.max(rail_h).max(tile_h);
 
-    let ident_h = if has_ident_row(item, cfg) {
+    let ident_h = if ident_present {
         m.abs_mt + m.pill_h
     } else {
         0.0
     };
-    let abstract_h = if cfg.show_abstract && has_abstract(item) {
+    let abstract_h = if abstract_present {
         m.abs_mt + m.abs_h
     } else {
         0.0
@@ -697,6 +752,26 @@ fn card_item_height_with_metrics(
     let main_h = band_h + ident_h + abstract_h + tags_h + footer_h;
     let body_h = main_h.max(m.lead_h(cfg, card_has_children(item)));
     (CARD_OUTER_PAD_Y + CARD_BORDER_Y + m.pad_t + m.pad_b + body_h + CARD_SLACK_Y).ceil()
+}
+
+fn card_item_height_with_metrics(
+    item: &ItemSummary,
+    cfg: &CardViewConfig,
+    tier: CardTier,
+    tile_present: bool,
+    has_any_action: bool,
+    m: &CardMetrics,
+) -> f32 {
+    card_item_height_with_flags(
+        item,
+        cfg,
+        tier,
+        tile_present,
+        has_any_action,
+        has_ident_row(item, cfg),
+        cfg.show_abstract && has_abstract(item),
+        m,
+    )
 }
 
 /// Height of one collapsed card row. Only the parts the card draws take space: the authors and
@@ -721,10 +796,36 @@ fn card_item_height_of_with_metrics(
     tier: CardTier,
     m: &CardMetrics,
 ) -> f32 {
-    let tile_present = has_card_tile(item, cfg.tile);
-    let webpage_present = cfg.show_actions && cfg.actions.webpage && has_webpage(item);
+    let fields = item.fields.as_ref();
+    let need_url_doi = !matches!(cfg.tile, CardTileMode::Off | CardTileMode::PdfOnly)
+        || (cfg.show_actions && cfg.actions.webpage)
+        || cfg.show_doi;
+    let (url_str, doi_val, doi_str) = match (need_url_doi, fields) {
+        (true, Some(map)) => {
+            let doi_val = map.get("DOI");
+            (trimmed_str(map.get("url")), doi_val, trimmed_str(doi_val))
+        }
+        _ => (None, None, None),
+    };
+    let tile_present = has_card_tile_from_fields(item, cfg.tile, fields, url_str, doi_str);
+    let webpage_present = cfg.show_actions
+        && cfg.actions.webpage
+        && has_webpage_from_fields(item, url_str, doi_str);
     let has_any_action = card_actions(item, cfg, webpage_present).next().is_some();
-    card_item_height_with_metrics(item, cfg, tier, tile_present, has_any_action, m)
+    let ident_present = (cfg.show_doi && has_clean_doi_val(doi_val))
+        || (cfg.show_citekey && has_item_citekey_fields(fields));
+    let abstract_present = cfg.show_abstract
+        && fields.is_some_and(|map| has_abstract_val(map.get("abstractNote")));
+    card_item_height_with_flags(
+        item,
+        cfg,
+        tier,
+        tile_present,
+        has_any_action,
+        ident_present,
+        abstract_present,
+        m,
+    )
 }
 
 /// [`card_item_height`] for an item as the list renders it: resolves its tile and actions the way
@@ -1294,6 +1395,7 @@ fn items_content_fingerprint(
     items.first().map(|it| it.key.as_str()).hash(&mut hasher);
     items.last().map(|it| it.key.as_str()).hash(&mut hasher);
     for item in items {
+        let fields = item.fields.as_ref();
         item.key.hash(&mut hasher);
         item.item_type.hash(&mut hasher);
         item.title.hash(&mut hasher);
@@ -1301,7 +1403,9 @@ fn items_content_fingerprint(
         item.year.hash(&mut hasher);
         item.publication.as_deref().hash(&mut hasher);
         item.date_added.hash(&mut hasher);
-        field_str_ref(item, "dateModified").hash(&mut hasher);
+        fields
+            .and_then(|m| trimmed_str(m.get("dateModified")))
+            .hash(&mut hasher);
         if let Some(ref pa) = item.primary_attachment {
             1u8.hash(&mut hasher);
             pa.key.hash(&mut hasher);
@@ -1319,10 +1423,19 @@ fn items_content_fingerprint(
         } else {
             0usize.hash(&mut hasher);
         }
-        has_abstract(item).hash(&mut hasher);
-        has_clean_doi(item).hash(&mut hasher);
-        has_item_citekey(item).hash(&mut hasher);
-        has_webpage(item).hash(&mut hasher);
+        let doi_val = fields.and_then(|m| m.get("DOI"));
+        let doi_str = trimmed_str(doi_val);
+        let url_str = if is_regular(item) {
+            fields.and_then(|m| trimmed_str(m.get("url")))
+        } else {
+            None
+        };
+        fields
+            .is_some_and(|m| has_abstract_val(m.get("abstractNote")))
+            .hash(&mut hasher);
+        has_clean_doi_val(doi_val).hash(&mut hasher);
+        has_item_citekey_fields(fields).hash(&mut hasher);
+        has_webpage_from_fields(item, url_str, doi_str).hash(&mut hasher);
     }
     groups.len().hash(&mut hasher);
     for g in groups {

@@ -97,9 +97,18 @@ impl DirectWriteTextSystem {
 
         let system_font_collection = unsafe {
             let mut result = None;
-            components
+            // Zinc: pass `checkForUpdates = false` to map the cached Windows font collection
+            // immediately (~3 ms) instead of blocking on a synchronous Font Cache Service rescan
+            // (~100-380 ms on launch); only retry with `true` if the cached call fails.
+            let cached_res = components
                 .factory
-                .GetSystemFontCollection(false, &mut result, true)?;
+                .GetSystemFontCollection(false, &mut result, false);
+            if cached_res.is_err() || result.is_none() {
+                result = None;
+                components
+                    .factory
+                    .GetSystemFontCollection(false, &mut result, true)?;
+            }
             result.context("Failed to get system font collection")?
         };
         let custom_font_set = unsafe { components.builder.CreateFontSet()? };
@@ -238,6 +247,12 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         fonts: Vec<Cow<'static, [u8]>>,
     ) -> Result<()> {
+        if fonts.is_empty() {
+            // Zinc: skip rebuilding the font set/collection when no fonts are supplied,
+            // while still clearing cached negative lookups.
+            self.font_to_font_id.retain(|_, font_id| font_id.is_some());
+            return Ok(());
+        }
         for font_data in fonts {
             match font_data {
                 Cow::Borrowed(data) => unsafe {

@@ -782,7 +782,7 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
 pub(crate) struct LocalSyncUi {
     worker: Option<Worker>,
     on: bool,
-    data_dir: String,
+    pub(super) data_dir: String,
     folder_source: ZoteroFolderSource,
     folder_found: bool,
     status: ZoteroLocalStatus,
@@ -875,7 +875,7 @@ impl AppState {
         self.zotero_local.running_probe = Some(probe);
     }
 
-    fn refresh_zotero_local_dir(&mut self) {
+    pub(super) fn refresh_zotero_local_dir(&mut self) {
         let (dir, source) = zotero_local_dir_in_use(self.zotero_local_db_file());
         self.zotero_local.folder_found = Path::new(&dir).join("zotero.sqlite").exists();
         self.zotero_local.data_dir = dir;
@@ -935,7 +935,9 @@ impl AppState {
 
     /// Start syncing when the library opens, if the person turned it on before.
     pub(super) fn start_zotero_local_sync_on_open(&mut self) {
-        self.refresh_zotero_local_dir();
+        if !self.fast_boot {
+            self.refresh_zotero_local_dir();
+        }
         if self.zotero_local_db_file().is_none() {
             return;
         }
@@ -946,6 +948,9 @@ impl AppState {
         let route_is_local = matches!(sync_mode(&*self.db), Ok(SyncModeName::ZoteroLocal));
         self.zotero_local.on = switched_on && route_is_local;
         if self.zotero_local.on {
+            if self.fast_boot {
+                self.refresh_zotero_local_dir();
+            }
             self.start_zotero_local_worker();
         }
     }

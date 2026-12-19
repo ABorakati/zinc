@@ -197,6 +197,10 @@ impl TraceSpan {
     fn start(_phase: &'static str, _detail: impl Into<String>) -> Self {
         Self
     }
+
+    fn with_slow_warn(self, _threshold: Duration) -> Self {
+        self
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1021,8 +1025,16 @@ impl AppState {
             };
             // One backup before this app first writes to an existing library; no backup, no open
             // (`library_backup::backup_once`).
-            library_backup::backup_once(&path)?;
-            let db = RusqliteBackend::open_library(&path)?;
+            {
+                let _span = TraceSpan::start("db_backup_open", "")
+                    .with_slow_warn(Duration::from_millis(50));
+                library_backup::backup_once(&path)?;
+            }
+            let db = {
+                let _span = TraceSpan::start("sqlite_open_library", "")
+                    .with_slow_warn(Duration::from_millis(50));
+                RusqliteBackend::open_library(&path)?
+            };
             (Box::new(db), path, base, false)
         } else {
             // Safe default: check user config dir DB, else fall back to in-memory demo so we never touch repo `data/library.sqlite`.
@@ -1032,8 +1044,16 @@ impl AppState {
                 let base = p
                     .parent()
                     .map(|d| d.join("attachments").to_string_lossy().into_owned());
-                library_backup::backup_once(&path)?;
-                let db = RusqliteBackend::open_library(&path)?;
+                {
+                    let _span = TraceSpan::start("db_backup_open", "")
+                        .with_slow_warn(Duration::from_millis(50));
+                    library_backup::backup_once(&path)?;
+                }
+                let db = {
+                    let _span = TraceSpan::start("sqlite_open_library", "")
+                        .with_slow_warn(Duration::from_millis(50));
+                    RusqliteBackend::open_library(&path)?
+                };
                 (Box::new(db), path, base, false)
             } else {
                 let db = RusqliteBackend::open_library(":memory:")?;
@@ -1057,26 +1077,43 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         maintenance_extra::register_library_styles(&db_path, is_demo);
 
-        let (prefs, had_existing_prefs_on_load) = load_prefs();
-        let fulltext_settings = prefs.fulltext_settings.unwrap_or_else(|| {
-            if is_demo || db_path == ":memory:" {
-                return Default::default();
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(dir) = Path::new(&db_path)
-                .parent()
-                .and_then(Path::to_str)
-                .filter(|dir| !dir.is_empty()) {
-                return zn_services::fulltext_sources::FullTextSettings::load_legacy(
-                    &zn_db::files::storage::NativeFs, dir,
-                );
-            }
-            Default::default()
-        });
-        let collection_styles = CollectionStyleStore::load(collection_style_path(is_demo));
-        let read_state_file = read_state_path(is_demo);
-        let (initial_read_keys, read_meta) =
-            read_state::open_read_state(read_state_file.as_deref(), is_demo);
+        let (prefs, had_existing_prefs_on_load, fulltext_settings, collection_styles) = {
+            let _span = TraceSpan::start("prefs_styles_load", "")
+                .with_slow_warn(Duration::from_millis(50));
+            let (mut prefs, had_existing_prefs_on_load) = load_prefs();
+            let fulltext_settings = prefs.fulltext_settings.take().unwrap_or_else(|| {
+                if is_demo || db_path == ":memory:" {
+                    return Default::default();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(dir) = Path::new(&db_path)
+                    .parent()
+                    .and_then(Path::to_str)
+                    .filter(|dir| !dir.is_empty())
+                {
+                    return zn_services::fulltext_sources::FullTextSettings::load_legacy(
+                        &zn_db::files::storage::NativeFs,
+                        dir,
+                    );
+                }
+                Default::default()
+            });
+            let collection_styles = CollectionStyleStore::load(collection_style_path(is_demo));
+            (
+                prefs,
+                had_existing_prefs_on_load,
+                fulltext_settings,
+                collection_styles,
+            )
+        };
+        let (read_state_file, initial_read_keys, read_meta) = {
+            let _span = TraceSpan::start("read_state_open", "")
+                .with_slow_warn(Duration::from_millis(50));
+            let read_state_file = read_state_path(is_demo);
+            let (initial_read_keys, read_meta) =
+                read_state::open_read_state(read_state_file.as_deref(), is_demo);
+            (read_state_file, initial_read_keys, read_meta)
+        };
         let mut col_widths = default_column_widths();
         for (k, v) in prefs.column_widths {
             col_widths.insert(k, v);
@@ -1088,46 +1125,70 @@ impl AppState {
         };
 
         let defer_services = fast_boot && !is_demo;
-        let cite_runtime = if defer_services {
-            Arc::new(CiteRuntime::new_fast())
-        } else {
-            Arc::new(CiteRuntime::new())
+        let (cite_runtime, translators, plugin_host, services) = {
+            let _span = TraceSpan::start("services_runtime_init", "")
+                .with_slow_warn(Duration::from_millis(50));
+            let cite_runtime = if defer_services {
+                Arc::new(CiteRuntime::new_fast())
+            } else {
+                Arc::new(CiteRuntime::new())
+            };
+            // Word, LibreOffice, Google Docs and the browser connector format with the app's engine
+            cite_runtime.set_document_engine(cite_jobs::runtime_engine(prefs.cite_engine));
+            cite_runtime.set_include_paper_urls(prefs.cite_paper_article_urls);
+            let translators = TranslatorCatalog::discover_background();
+            let (plugin_host, services) = if defer_services {
+                let mut ph = PluginHostRuntime::empty();
+                ph.set_host_context(build_plugin_host_context(
+                    &db_path,
+                    is_demo,
+                    attachments_base_dir.as_deref(),
+                    Arc::clone(&cite_runtime),
+                ));
+                (Arc::new(Mutex::new(ph)), ServicesManager::new())
+            } else {
+                let mut ph = PluginHostRuntime::discover();
+                ph.set_host_context(build_plugin_host_context(
+                    &db_path,
+                    is_demo,
+                    attachments_base_dir.as_deref(),
+                    Arc::clone(&cite_runtime),
+                ));
+                let _ = ph.start_enabled_plugins();
+                // File types that plugins open in the reader (DjVu, ...), kept current from now on.
+                ph.publish_document_formats();
+                let ph_arc = Arc::new(Mutex::new(ph));
+                let mut svcs = ServicesManager::new();
+                svcs.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&ph_arc))));
+                #[cfg(not(target_arch = "wasm32"))]
+                svcs.set_cite_runtime(Arc::clone(&cite_runtime));
+                let connector_db = if is_demo { None } else { Some(db_path.clone()) };
+                let _ = svcs.start_default(connector_db);
+                if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
+                    svcs.start_db_watcher(&db_path);
+                }
+                (ph_arc, svcs)
+            };
+            (cite_runtime, translators, plugin_host, services)
         };
-        // Word, LibreOffice, Google Docs and the browser connector format with the app's engine
-        cite_runtime.set_document_engine(cite_jobs::runtime_engine(prefs.cite_engine));
-        cite_runtime.set_include_paper_urls(prefs.cite_paper_article_urls);
-        let translators = TranslatorCatalog::discover_background();
-        let (plugin_host, services) = if defer_services {
-            let mut ph = PluginHostRuntime::empty();
-            ph.set_host_context(build_plugin_host_context(
-                &db_path,
-                is_demo,
-                attachments_base_dir.as_deref(),
-                Arc::clone(&cite_runtime),
-            ));
-            (Arc::new(Mutex::new(ph)), ServicesManager::new())
-        } else {
-            let mut ph = PluginHostRuntime::discover();
-            ph.set_host_context(build_plugin_host_context(
-                &db_path,
-                is_demo,
-                attachments_base_dir.as_deref(),
-                Arc::clone(&cite_runtime),
-            ));
-            let _ = ph.start_enabled_plugins();
-            // File types that plugins open in the reader (DjVu, ...), kept current from now on.
-            ph.publish_document_formats();
-            let ph_arc = Arc::new(Mutex::new(ph));
-            let mut svcs = ServicesManager::new();
-            svcs.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&ph_arc))));
-            #[cfg(not(target_arch = "wasm32"))]
-            svcs.set_cite_runtime(Arc::clone(&cite_runtime));
-            let connector_db = if is_demo { None } else { Some(db_path.clone()) };
-            let _ = svcs.start_default(connector_db);
-            if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
-                svcs.start_db_watcher(&db_path);
-            }
-            (ph_arc, svcs)
+        let (extra_state, proxy_config) = {
+            let _span = TraceSpan::start("extra_proxy_load", "")
+                .with_slow_warn(Duration::from_millis(50));
+            let extra_state = menus_extra::ExtraState::open(is_demo);
+            let proxy_config = if cfg!(test) {
+                Default::default()
+            } else {
+                platform_config_dir("zotero-next-gpui")
+                    .as_deref()
+                    .map(zn_services::proxies::ProxyConfig::load)
+                    .unwrap_or_default()
+            };
+            (extra_state, proxy_config)
+        };
+        let zotero_sync = {
+            let _span = TraceSpan::start("sync_account_load", "")
+                .with_slow_warn(Duration::from_millis(50));
+            sync_account::ZoteroSyncAccountState::load(is_demo)
         };
         let svc_st = services.status();
         let sync_conflicts = services.sync_conflicts();
@@ -1249,7 +1310,7 @@ impl AppState {
             read_keys: initial_read_keys,
             read_state_path: read_state_file,
             read_meta,
-            extra: menus_extra::ExtraState::open(is_demo),
+            extra: extra_state,
             active_itempane_section: "info".into(),
             collapsed_itempane_sections: HashSet::new(),
             item_section_order: merge_section_order(&prefs.item_section_order),
@@ -1409,14 +1470,7 @@ impl AppState {
             metadata_http_hook: None,
             #[cfg(not(target_arch = "wasm32"))]
             fulltext_pdf_finder: None,
-            proxy_config: if cfg!(test) {
-                Default::default()
-            } else {
-                platform_config_dir("zotero-next-gpui")
-                    .as_deref()
-                    .map(zn_services::proxies::ProxyConfig::load)
-                    .unwrap_or_default()
-            },
+            proxy_config,
             #[cfg(not(target_arch = "wasm32"))]
             bg_services_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1449,7 +1503,7 @@ impl AppState {
             live_bib: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             zotero_local: Default::default(),
-            zotero_sync: sync_account::ZoteroSyncAccountState::load(is_demo),
+            zotero_sync,
             watched_folders: prefs.watched_folders,
             watched_folders_rt: Default::default(),
             last_seen_version: prefs.last_seen_version,
@@ -1464,6 +1518,8 @@ impl AppState {
             if let Some(first) = state.items.first().map(|i| i.key.clone()) {
                 state.selected_keys = vec![first.clone()];
                 state.primary_selected = Some(first.clone());
+                let _span = TraceSpan::start("initial_selected_detail", "")
+                    .with_slow_warn(Duration::from_millis(50));
                 state.load_selected_detail_sync();
             }
             state.sync_services_selection();
@@ -1495,7 +1551,11 @@ impl AppState {
             state.sync_watched_folders_service();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        state.start_zotero_local_sync_on_open();
+        {
+            let _span = TraceSpan::start("local_sync_open", "")
+                .with_slow_warn(Duration::from_millis(50));
+            state.start_zotero_local_sync_on_open();
+        }
         {
             #[cfg(not(target_arch = "wasm32"))]
             let local_on = state.zotero_local_is_on();
@@ -2645,41 +2705,54 @@ impl AppState {
     /// or group-bucket aggregation.
     #[cfg(not(target_arch = "wasm32"))]
     fn reload_fast_first_paint_sync(&mut self) {
-        let _span = TraceSpan::start("first_paint_query", "");
-        self.libraries = list_libraries(&*self.db, false).unwrap_or_default();
-        self.collections = list_collections(&*self.db, self.library_id).unwrap_or_default();
-        if self
-            .collection_styles
-            .sync_stamps(&self.collections, zn_ops::maintenance::now_ms())
+        let _span = TraceSpan::start("first_paint_query", "")
+            .with_slow_warn(Duration::from_millis(50));
         {
-            let _ = self.collection_styles.save_atomic();
+            let _sidebar_span = TraceSpan::start("initial_sidebar_counts", "")
+                .with_slow_warn(Duration::from_millis(50));
+            self.libraries = list_libraries(&*self.db, false).unwrap_or_default();
+            self.collections = list_collections(&*self.db, self.library_id).unwrap_or_default();
+            if self
+                .collection_styles
+                .sync_stamps(&self.collections, zn_ops::maintenance::now_ms())
+            {
+                let _ = self.collection_styles.save_atomic();
+            }
+            let db_searches: Vec<SavedSearchDef> = list_saved_searches(&*self.db)
+                .unwrap_or_default()
+                .into_iter()
+                .map(saved_search_from_db)
+                .collect();
+            self.saved_search_defs = db_searches;
+            self.saved_searches = self
+                .saved_search_defs
+                .iter()
+                .map(|s| SavedSearchInfo {
+                    key: s.key.clone(),
+                    name: s.name.clone(),
+                })
+                .collect();
         }
-        let db_searches: Vec<SavedSearchDef> = list_saved_searches(&*self.db)
-            .unwrap_or_default()
-            .into_iter()
-            .map(saved_search_from_db)
-            .collect();
-        self.saved_search_defs = db_searches;
-        self.saved_searches = self
-            .saved_search_defs
-            .iter()
-            .map(|s| SavedSearchInfo {
-                key: s.key.clone(),
-                name: s.name.clone(),
-            })
-            .collect();
-        self.tag_colors = get_tag_colors(&*self.db)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| (c.name.clone(), c))
-            .collect();
+        {
+            let _tags_span = TraceSpan::start("initial_tags_collections", "")
+                .with_slow_warn(Duration::from_millis(50));
+            self.tag_colors = get_tag_colors(&*self.db)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| (c.name.clone(), c))
+                .collect();
+        }
 
-        let opts = self.build_list_options(60, 0);
-        if let Ok(list) = list_items(&*self.db, &opts) {
-            self.total_items = list.total;
-            self.items = list.items;
-            self.groups = compute_groups_from_items(&self.items, self.group_by);
-            self.bump_items_revision();
+        {
+            let _items_span = TraceSpan::start("initial_items_fast", "")
+                .with_slow_warn(Duration::from_millis(50));
+            let opts = self.build_list_options(60, 0);
+            if let Ok(list) = list_items(&*self.db, &opts) {
+                self.total_items = list.total;
+                self.items = list.items;
+                self.groups = compute_groups_from_items(&self.items, self.group_by);
+                self.bump_items_revision();
+            }
         }
         self.duplicates_loaded = false;
     }
@@ -3232,9 +3305,12 @@ impl AppState {
                     return;
                 };
 
-                // Hydrate the WHOLE current view page by page, sending each page as it loads so
-                // the list fills in. Exact group buckets go first so grouped lists show correct
-                // counts from the start (tags & duplicates stay lazy until opened).
+                // Hydrate the current view in two phases: a quick 500-item near-viewport buffer so
+                // an immediate flick scroll has rows right after first paint, then coalesced
+                // large batches (`BG_HYDRATE_BATCH_ITEMS`) read in 1,000-row SQL pages so a 12k+
+                // library triggers 1-2 UI list rebuilds instead of 13 consecutive rebuild stalls.
+                // Exact group buckets go first so grouped lists show correct counts from the start
+                // (tags & duplicates stay lazy until opened).
                 let _span = TraceSpan::start("bg_items_groups", "");
                 if let Some(by) = group_by_key {
                     let groups = list_item_groups(&ro_db, by, list_opts.dir.as_deref(), &list_opts)
@@ -3252,19 +3328,93 @@ impl AppState {
                         return;
                     }
                 }
-                list_item_pages(&ro_db, &mut list_opts, |offset, items, total| {
+                let mut offset = 0i64;
+                let mut first_batch = true;
+                let mut batch_offset = 0usize;
+                let mut batch: Vec<ItemSummary> = Vec::new();
+                let mut last_total = 0i64;
+                loop {
                     if cancelled() {
-                        return false;
+                        return;
                     }
-                    tx.send(BgHydrateMsg::Page {
-                        library_id: lib_id,
-                        boot_gen,
-                        offset: offset as usize,
-                        items,
-                        total,
-                    })
-                    .is_ok()
-                });
+                    list_opts.limit = Some(if first_batch {
+                        BG_HYDRATE_FIRST_BATCH_ITEMS
+                    } else {
+                        ITEM_PAGE_SIZE
+                    });
+                    list_opts.offset = Some(offset);
+                    let page = match list_items(&ro_db, &list_opts) {
+                        Ok(p) => p,
+                        Err(_) if offset > 0 => {
+                            if !batch.is_empty() && !cancelled() {
+                                let _ = tx.send(BgHydrateMsg::Page {
+                                    library_id: lib_id,
+                                    boot_gen,
+                                    offset: batch_offset,
+                                    items: std::mem::take(&mut batch),
+                                    total: last_total,
+                                });
+                            }
+                            return;
+                        }
+                        Err(_) => return,
+                    };
+                    if cancelled() {
+                        return;
+                    }
+                    let total = page.total;
+                    last_total = total;
+                    let n = page.items.len() as i64;
+                    if first_batch {
+                        first_batch = false;
+                        if tx
+                            .send(BgHydrateMsg::Page {
+                                library_id: lib_id,
+                                boot_gen,
+                                offset: 0,
+                                items: page.items,
+                                total,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        offset += n;
+                        if n == 0 || offset >= total {
+                            return;
+                        }
+                        batch_offset = offset as usize;
+                        continue;
+                    }
+                    if batch.is_empty() {
+                        batch_offset = offset as usize;
+                        let remaining = (total - offset).max(0) as usize;
+                        batch.reserve(remaining.min(BG_HYDRATE_BATCH_ITEMS));
+                    }
+                    batch.extend(page.items);
+                    offset += n;
+                    let done = n == 0 || offset >= total;
+                    if done || batch.len() >= BG_HYDRATE_BATCH_ITEMS {
+                        if !batch.is_empty()
+                            && (cancelled()
+                                || tx
+                                    .send(BgHydrateMsg::Page {
+                                        library_id: lib_id,
+                                        boot_gen,
+                                        offset: batch_offset,
+                                        items: std::mem::take(&mut batch),
+                                        total,
+                                    })
+                                    .is_err())
+                        {
+                            return;
+                        }
+                        if done {
+                            return;
+                        }
+                        batch_offset = offset as usize;
+                    }
+                }
             });
         if spawned.is_ok() {
             self.bg_hydrate_rx = Some(rx);
@@ -3302,6 +3452,9 @@ impl AppState {
                 self.sync_services_selection();
                 self.sync_translator_status_bridge();
                 self.sync_watched_folders_service();
+                if self.zotero_local.data_dir.is_empty() {
+                    self.refresh_zotero_local_dir();
+                }
                 let _ = self.refresh_service_status();
                 self.sync_conflicts = self.services.sync_conflicts();
                 self.fulltext_progress = self.services.fulltext_progress();
@@ -3331,6 +3484,8 @@ impl AppState {
     #[cfg(not(target_arch = "wasm32"))]
     fn drain_bg_hydration(&mut self) -> bool {
         let mut changed = false;
+        let mut groups_changed = false;
+        let mut items_changed = false;
         let mut disconnected = false;
         if let Some(rx) = self.bg_hydrate_rx.as_ref() {
             loop {
@@ -3342,7 +3497,7 @@ impl AppState {
                     }) => {
                         if library_id == self.library_id && boot_gen == self.boot_generation {
                             self.groups = groups;
-                            self.items_revision = self.items_revision.wrapping_add(1);
+                            groups_changed = true;
                             changed = true;
                         }
                     }
@@ -3363,12 +3518,8 @@ impl AppState {
                                 continue;
                             }
                             self.total_items = total;
-                            self.items_revision = self.items_revision.wrapping_add(1);
                             self.bg_hydrate_batches += 1;
-                            trace_mark(
-                                "bg_items_page",
-                                &format!("loaded={} total={total}", self.items.len()),
-                            );
+                            items_changed = true;
                             changed = true;
                         }
                     }
@@ -3381,6 +3532,20 @@ impl AppState {
             }
         }
         if changed {
+            self.items_revision = self.items_revision.wrapping_add(1);
+            if items_changed {
+                trace_mark(
+                    "bg_items_page",
+                    &format!(
+                        "loaded={} total={} batches={}",
+                        self.items.len(),
+                        self.total_items,
+                        self.bg_hydrate_batches
+                    ),
+                );
+            } else if groups_changed {
+                trace_mark("bg_groups_ready", &format!("groups={}", self.groups.len()));
+            }
             // The last page is in: a selected item that the list does not hold is hidden.
             self.reconcile_selection(false);
         }
@@ -8937,6 +9102,14 @@ const ITEM_PAGE_SIZE: i64 = 1000;
 /// First synchronous page when the rest of the view is loaded in the background.
 #[cfg(not(target_arch = "wasm32"))]
 const FIRST_PAGE_ITEMS: i64 = 500;
+/// Quick near-viewport buffer sent first by `spawn_background_hydration` so an immediate flick
+/// scroll has rows right after first paint.
+#[cfg(not(target_arch = "wasm32"))]
+const BG_HYDRATE_FIRST_BATCH_ITEMS: i64 = FIRST_PAGE_ITEMS;
+/// Target coalesced size for subsequent `spawn_background_hydration` batches so a 12k+ library
+/// merges in 1-2 UI rebuilds instead of 13 consecutive 1,000-row rebuild storms.
+#[cfg(not(target_arch = "wasm32"))]
+const BG_HYDRATE_BATCH_ITEMS: usize = 15_000;
 
 /// Walk the view described by `opts` page by page, handing each page (with its starting row and
 /// the reported total) to `on_page`; stop early when it returns `false`. Returns the reported

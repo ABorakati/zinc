@@ -520,8 +520,10 @@ impl ZoteroSyncAccountState {
         let key_store = default_key_store();
         let path = sync_account_path(is_demo);
         let saved = load_saved_account(path.as_deref());
-        // A key that is gone (removed elsewhere) means nothing is linked, whatever the file says.
-        let key_set = matches!(key_store.get(), Ok(Some(key)) if !key.trim().is_empty());
+        // Skip the OS keychain lookup when no saved account exists (avoids synchronous
+        // Credential Manager / Keychain latency on cold start).
+        let key_set = saved.is_some()
+            && matches!(key_store.get(), Ok(Some(key)) if !key.trim().is_empty());
         let mut account = ZoteroSyncAccount::default();
         if let Some(saved) = saved {
             account.settings = saved.settings;

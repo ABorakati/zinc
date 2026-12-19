@@ -652,6 +652,15 @@ fn is_app_role_response(status: u16, body: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Fast TCP connect timeout for `127.0.0.1` loopback probes.
+///
+/// An active localhost `LISTEN` backlog completes the kernel TCP handshake in `< 1 ms`, whereas on
+/// Windows Winsock a SYN to an unbound `127.0.0.1` port waits out the full connect timeout instead
+/// of failing immediately (`~760 ms` at `750 ms` on cold startup). Read/write I/O after connecting
+/// still gets the full `750 ms` budget.
+#[cfg(not(target_arch = "wasm32"))]
+const LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_millis(25);
+
 /// Probe `GET /api/internal/role` on `127.0.0.1:{api_port}` to check whether the full Zinc
 /// desktop app (not just the headless `--serve` daemon) is currently running.
 ///
@@ -667,7 +676,7 @@ pub fn is_desktop_app_running(api_port: u16) -> bool {
         let addr = SocketAddr::from(([127, 0, 0, 1], api_port));
         let io_timeout = Duration::from_millis(750);
 
-        let mut stream = match TcpStream::connect_timeout(&addr, io_timeout) {
+        let mut stream = match TcpStream::connect_timeout(&addr, LOOPBACK_CONNECT_TIMEOUT) {
             Ok(stream) => stream,
             Err(_) => return false,
         };
@@ -708,7 +717,7 @@ pub fn signal_daemon_handoff(api_port: u16) -> bool {
         let addr = SocketAddr::from(([127, 0, 0, 1], api_port));
         let io_timeout = Duration::from_millis(750);
 
-        let mut role_stream = match TcpStream::connect_timeout(&addr, io_timeout) {
+        let mut role_stream = match TcpStream::connect_timeout(&addr, LOOPBACK_CONNECT_TIMEOUT) {
             Ok(stream) => stream,
             Err(_) => return false,
         };
@@ -732,7 +741,7 @@ pub fn signal_daemon_handoff(api_port: u16) -> bool {
             return false;
         }
 
-        let mut handoff_stream = match TcpStream::connect_timeout(&addr, io_timeout) {
+        let mut handoff_stream = match TcpStream::connect_timeout(&addr, LOOPBACK_CONNECT_TIMEOUT) {
             Ok(stream) => stream,
             Err(_) => return false,
         };
@@ -800,6 +809,7 @@ fn local_daemon_agent(timeout: Duration) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
+        .timeout_connect(Some(LOOPBACK_CONNECT_TIMEOUT))
         .timeout_global(Some(timeout))
         .build();
     ureq::Agent::new_with_config(config)
@@ -1750,5 +1760,21 @@ mod tests {
         }
 
         server.stop();
+    }
+
+    #[test]
+    fn closed_loopback_port_handoff_and_app_probes_fail_fast() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+
+        let t0 = Instant::now();
+        assert!(!signal_daemon_handoff(closed_port));
+        assert!(!is_desktop_app_running(closed_port));
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "closed loopback probes must fail fast without 750ms Windows SYN timeout (took {elapsed:?})"
+        );
     }
 }

@@ -2473,6 +2473,18 @@ fn main() {
             })
             .detach();
 
+            // Pre-compile Vello GPU compute pipelines in the background shortly after startup so
+            // opening the first PDF never stalls on shader compilation.
+            if !launch.demo {
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(800))
+                        .await;
+                    zn_ui_reader::gpu_render::prewarm_pdf_gpu_renderer();
+                })
+                .detach();
+            }
+
             if !launch.demo && prev_crash.is_some() {
                 app_state.update(cx, |st, cx| {
                     st.toast(

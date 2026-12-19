@@ -252,13 +252,22 @@ impl ListObserveSnapshot {
         };
 
         let mut selected_unread_mask = 0u16;
-        if let Some(ref pk) = st.primary_selected
-            && st.is_key_unread_in_list(pk)
-        {
+        let pk_unread = st
+            .primary_selected
+            .as_deref()
+            .map(|pk| (pk, st.is_key_unread_in_list(pk)));
+        if matches!(pk_unread, Some((_, true))) {
             selected_unread_mask |= 1;
         }
         for (idx, key) in st.selected_keys.iter().take(15).enumerate() {
-            if st.is_key_unread_in_list(key) {
+            let unread = if let Some((pk, val)) = pk_unread
+                && pk == key.as_str()
+            {
+                val
+            } else {
+                st.is_key_unread_in_list(key)
+            };
+            if unread {
                 selected_unread_mask |= 1u16 << (idx + 1);
             }
         }

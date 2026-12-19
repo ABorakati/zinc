@@ -1219,17 +1219,58 @@ mod native {
     }
 
     static GPU_ENGINE: OnceLock<Mutex<Option<GpuContext>>> = OnceLock::new();
+    static GPU_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+    static GPU_READY: AtomicBool = AtomicBool::new(false);
 
-    fn engine() -> &'static Mutex<Option<GpuContext>> {
-        GPU_ENGINE.get_or_init(|| Mutex::new(GpuContext::init()))
+    /// Spawn a background thread to initialize `wgpu` + `vello::Renderer` and compile WGSL
+    /// compute pipelines (with persistent disk `PipelineCache`) off the UI and page-render paths.
+    ///
+    /// Safe to call multiple times from any thread; does nothing if GPU rendering is disabled or
+    /// initialization has already started.
+    pub fn prewarm_pdf_gpu_renderer() {
+        if !is_pdf_gpu_enabled() || GPU_ENGINE.get().is_some() {
+            return;
+        }
+        if GPU_PREWARM_STARTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("zn-pdf-gpu-warm".into())
+            .spawn(|| {
+                let _ = GPU_ENGINE.get_or_init(|| {
+                    let ctx = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        GpuContext::init,
+                    ))
+                    .ok()
+                    .flatten();
+                    if ctx.is_some() {
+                        GPU_READY.store(true, Ordering::Release);
+                    }
+                    Mutex::new(ctx)
+                });
+            });
+        if spawned.is_err() {
+            GPU_PREWARM_STARTED.store(false, Ordering::Release);
+        }
+    }
+
+    /// Returns `true` when GPU rendering is enabled and the background `wgpu` + `vello::Renderer`
+    /// initialization succeeded. Lock-free and never blocks.
+    pub fn is_pdf_gpu_ready() -> bool {
+        is_pdf_gpu_enabled() && GPU_READY.load(Ordering::Acquire)
     }
 
     /// Render a `[region_x, region_y, region_w, region_h]` device-pixel region of `scene` at
     /// `target_scale` on the GPU into GPUI premultiplied BGRA8 pixels `(bgra, solid_bgra)`.
     ///
+    /// Non-blocking: if the GPU renderer has not finished initializing in the background (or is
+    /// currently busy rendering on another worker thread), triggers [`prewarm_pdf_gpu_renderer`]
+    /// and immediately returns `None` so the caller falls back cleanly to CPU `vello_cpu`.
+    ///
     /// Returns `None` whenever:
     /// - [`is_pdf_gpu_enabled`] is `false`,
     /// - target is `wasm32`,
+    /// - GPU initialization is still in progress or another render holds the device lock,
     /// - `scene.fallback_reason().is_some()`,
     /// - no compute-capable `wgpu` hardware adapter is available, or
     /// - the page exceeds `MAX_WORK_BYTES` (1 GiB) or `WATCHDOG` (2 s),
@@ -1245,25 +1286,36 @@ mod native {
         if !is_pdf_gpu_enabled() || scene.fallback_reason().is_some() {
             return None;
         }
-        let mut guard = engine().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(lock) = GPU_ENGINE.get() else {
+            prewarm_pdf_gpu_renderer();
+            return None;
+        };
+        let Ok(mut guard) = lock.try_lock() else {
+            return None;
+        };
         let ctx = guard.as_mut()?;
         ctx.render_region(scene, target_scale, region_x, region_y, region_w, region_h)
     }
 
     /// Returns a human-readable summary of the initialized GPU adapter (for example
-    /// `"NVIDIA GeForce RTX 4080 (Dx12)"`), or `None` when disabled or using CPU fallback.
+    /// `"NVIDIA GeForce RTX 4080 (Dx12)"`), or `None` when disabled, still initializing, or
+    /// using CPU fallback. Non-blocking.
     pub fn gpu_adapter_summary() -> Option<String> {
         if !is_pdf_gpu_enabled() {
             return None;
         }
-        let guard = engine().lock().unwrap_or_else(|e| e.into_inner());
+        let lock = GPU_ENGINE.get()?;
+        let guard = lock.try_lock().ok()?;
         let ctx = guard.as_ref()?;
         (!ctx.stalled).then(|| ctx.adapter_summary.clone())
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{gpu_adapter_summary, render_scene_region_bgra, GpuPageScene};
+pub use native::{
+    gpu_adapter_summary, is_pdf_gpu_ready, prewarm_pdf_gpu_renderer, render_scene_region_bgra,
+    GpuPageScene,
+};
 
 // ============================================================================
 // WebAssembly (`wasm32-unknown-unknown`) stub implementation
@@ -1317,6 +1369,14 @@ mod wasm_stub {
         None
     }
 
+    /// No-op on `wasm32`.
+    pub fn prewarm_pdf_gpu_renderer() {}
+
+    /// Always returns `false` on `wasm32`.
+    pub fn is_pdf_gpu_ready() -> bool {
+        false
+    }
+
     /// Always returns `None` on `wasm32`.
     pub fn gpu_adapter_summary() -> Option<String> {
         None
@@ -1324,7 +1384,10 @@ mod wasm_stub {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use wasm_stub::{gpu_adapter_summary, render_scene_region_bgra, GpuPageScene};
+pub use wasm_stub::{
+    gpu_adapter_summary, is_pdf_gpu_ready, prewarm_pdf_gpu_renderer, render_scene_region_bgra,
+    GpuPageScene,
+};
 
 // ============================================================================
 // Unit tests

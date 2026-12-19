@@ -496,6 +496,10 @@ const CANVAS_PAD_X: f32 = 24.0;
 const SIDEBAR_WIDTH: f32 = 236.0;
 const MAX_CACHED_PAGES: usize = 18;
 const PAGE_CACHE_WINDOW_RADIUS: usize = 6;
+/// Warm page budget kept per inactive open PDF tab so switching back paints the visible spread
+/// on the first frame without blank placeholders or re-rasterizing.
+const INACTIVE_WARM_PAGE_RADIUS: usize = 1;
+const MAX_INACTIVE_WARM_PAGES: usize = 4;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn max_parallel_page_renders() -> usize {
@@ -591,6 +595,31 @@ fn trim_page_caches(
     appearance: PageAppearance,
     rot_for_page: impl Fn(usize) -> u16,
 ) {
+    trim_page_caches_with_limits(
+        rendered_pages,
+        stale_page_cache,
+        pending_gpu_drops,
+        visible_window,
+        link_card_range,
+        appearance,
+        rot_for_page,
+        PAGE_CACHE_WINDOW_RADIUS,
+        MAX_CACHED_PAGES,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trim_page_caches_with_limits(
+    rendered_pages: &mut HashMap<RenderKey, Arc<RenderImage>>,
+    stale_page_cache: &mut HashMap<usize, Arc<RenderImage>>,
+    pending_gpu_drops: &mut Vec<Arc<RenderImage>>,
+    visible_window: (usize, usize),
+    link_card_range: Option<(usize, usize)>,
+    appearance: PageAppearance,
+    rot_for_page: impl Fn(usize) -> u16,
+    window_radius: usize,
+    max_pages: usize,
+) {
     let in_card =
         |page: usize| link_card_range.is_some_and(|(first, last)| (first..=last).contains(&page));
 
@@ -604,8 +633,7 @@ fn trim_page_caches(
             k.rotation != rot_for_page(k.page)
                 || k.appearance != appearance
                 || (!in_card(k.page)
-                    && page_distance_from_window(k.page, visible_window)
-                        > PAGE_CACHE_WINDOW_RADIUS)
+                    && page_distance_from_window(k.page, visible_window) > window_radius)
         })
         .collect();
     for key in drop_keys {
@@ -614,8 +642,8 @@ fn trim_page_caches(
         }
     }
 
-    // 2. Cap total active cached pages to `MAX_CACHED_PAGES`.
-    if rendered_pages.len() > MAX_CACHED_PAGES {
+    // 2. Cap total active cached pages to `max_pages`.
+    if rendered_pages.len() > max_pages {
         let mut keys: Vec<RenderKey> = rendered_pages.keys().copied().collect();
         keys.sort_by_key(|k| {
             let dist = if in_card(k.page) {
@@ -625,7 +653,7 @@ fn trim_page_caches(
             };
             (dist, k.page)
         });
-        for stale_key in keys.into_iter().skip(MAX_CACHED_PAGES) {
+        for stale_key in keys.into_iter().skip(max_pages) {
             if let Some(img) = rendered_pages.remove(&stale_key) {
                 evicted.push(img);
             }
@@ -637,8 +665,7 @@ fn trim_page_caches(
         .keys()
         .copied()
         .filter(|&page| {
-            !in_card(page)
-                && page_distance_from_window(page, visible_window) > PAGE_CACHE_WINDOW_RADIUS
+            !in_card(page) && page_distance_from_window(page, visible_window) > window_radius
         })
         .collect();
     for page in drop_stale_pages {
@@ -646,7 +673,7 @@ fn trim_page_caches(
             evicted.push(img);
         }
     }
-    if stale_page_cache.len() > MAX_CACHED_PAGES {
+    if stale_page_cache.len() > max_pages {
         let mut pages: Vec<usize> = stale_page_cache.keys().copied().collect();
         pages.sort_by_key(|&p| {
             let dist = if in_card(p) {
@@ -656,7 +683,7 @@ fn trim_page_caches(
             };
             (dist, p)
         });
-        for stale_page in pages.into_iter().skip(MAX_CACHED_PAGES) {
+        for stale_page in pages.into_iter().skip(max_pages) {
             if let Some(img) = stale_page_cache.remove(&stale_page) {
                 evicted.push(img);
             }
@@ -1396,6 +1423,11 @@ pub struct ReaderView {
 
     pub(crate) doc: Option<Arc<PdfDocumentData>>,
     loading: bool,
+    /// True once Phase-2 background enrichment (word layers, embedded annotations, outline,
+    /// references, figures, and document intelligence) has finished for the active document.
+    analysis_ready: bool,
+    /// Guards the one-shot `pdf_first_page_ready` telemetry mark per document open.
+    first_page_traced: bool,
     pdf_password_required: bool,
     pdf_password_error: Option<String>,
     /// Why the file could not be opened, for a file type an extension opens (DjVu, ...). PDFs
@@ -2065,19 +2097,8 @@ impl ReaderView {
                 this.tile_cache.clear();
                 this.clear_all_caches_for_document_reload();
             }
-            let has_refs = !this.doc_analysis.references.is_empty()
-                || !this.doc_analysis.cited_by.is_empty();
-            if has_refs {
-                let sig = {
-                    let state_ref = st.read(cx);
-                    (state_ref.items.as_ptr() as usize, state_ref.items.len())
-                };
-                if this.last_matched_items_sig != Some(sig) {
-                    let hints = this.snapshot_library_match_hints(cx);
-                    match_references_with_hints(&mut this.doc_analysis.references, &hints);
-                    match_cited_by_with_hints(&mut this.doc_analysis.cited_by, &hints);
-                    this.last_matched_items_sig = Some(sig);
-                }
+            if this.needs_live_ref_matching() {
+                this.ensure_refs_matched_to_library(cx);
             }
             this.apply_pending_reader_jump(cx);
             this.apply_pending_sidebar_tab(cx);
@@ -2104,6 +2125,8 @@ impl ReaderView {
             state,
             doc: None,
             loading: true,
+            analysis_ready: false,
+            first_page_traced: false,
             pdf_password_required: false,
             load_error: None,
             pdf_password_error: None,
@@ -2269,21 +2292,48 @@ impl ReaderView {
         hints
     }
 
+    fn needs_live_ref_matching(&self) -> bool {
+        (self.sidebar_open
+            && matches!(self.sidebar_tab, SidebarTab::References | SidebarTab::CitedBy))
+            || self.active_popover.is_some()
+    }
+
+    fn ensure_refs_matched_to_library(&mut self, cx: &App) {
+        let has_refs = !self.doc_analysis.references.is_empty()
+            || !self.doc_analysis.cited_by.is_empty();
+        if !has_refs {
+            return;
+        }
+        let sig = {
+            let state_ref = self.state.read(cx);
+            (state_ref.items.as_ptr() as usize, state_ref.items.len())
+        };
+        if self.last_matched_items_sig != Some(sig) {
+            let hints = self.snapshot_library_match_hints(cx);
+            match_references_with_hints(&mut self.doc_analysis.references, &hints);
+            match_cited_by_with_hints(&mut self.doc_analysis.cited_by, &hints);
+            self.last_matched_items_sig = Some(sig);
+        }
+    }
+
     fn start_load(&mut self, password: Option<String>, cx: &mut Context<Self>) {
         self.loading = true;
+        self.analysis_ready = false;
+        self.first_page_traced = false;
         self.reading_tier_a_loading = false;
         self.reading_tier_a_gen = self.reading_tier_a_gen.wrapping_add(1);
         self.pdf_password_error = None;
         self.load_error = None;
+        let load_gen = self.doc_generation.wrapping_add(1);
+        self.doc_generation = load_gen;
+        zn_ui_theme::telemetry::trace_mark("pdf_open_start", &self.attachment_key);
+
         let path_for_load = self.file_path.clone();
         let title_for_load = self.title.clone();
+        let password_for_p2 = password.clone();
         let has_password_attempt = password.is_some();
         let layout_cache = self.reading_cache.borrow().layout_cache();
-        let match_hints = self.snapshot_library_match_hints(cx);
-        let items_sig = {
-            let st = self.state.read(cx);
-            (st.items.as_ptr() as usize, st.items.len())
-        };
+        let open_in_reading_view = self.reading_view;
         #[cfg(not(target_arch = "wasm32"))]
         let bg_ann_target: Option<(String, String)> = {
             let st = self.state.read(cx);
@@ -2296,11 +2346,14 @@ impl ReaderView {
         };
         #[cfg(target_arch = "wasm32")]
         let bg_ann_target: Option<(String, String)> = None;
+
+        // Phase 1 (critical path): parse PDF xref/page dims (caching `Arc<Pdf>`) and read
+        // stored annotations for this attachment so Page 1 can start rasterizing immediately.
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let loaded = cx
+            let phase1 = cx
                 .background_executor()
                 .spawn(async move {
-                    let doc_res = PdfDocumentData::try_load(
+                    let doc_res = PdfDocumentData::try_load_header(
                         path_for_load.as_deref(),
                         &title_for_load,
                         password.as_deref(),
@@ -2314,60 +2367,6 @@ impl ReaderView {
                         }
                         Err(err) => return Err(err),
                     };
-                    let mut refs = extract_references_from_pdf(&doc);
-                    let figures = extract_figures_from_pdf(&doc);
-                    let mut cited_by = if doc.is_demo {
-                        demo_cited_by_for_title(&title_for_load)
-                    } else {
-                        Vec::new()
-                    };
-                    match_references_with_hints(&mut refs, &match_hints);
-                    match_cited_by_with_hints(&mut cited_by, &match_hints);
-                    let author_year_idx: Vec<(usize, String, Option<String>)> = refs
-                        .iter()
-                        .filter_map(|r| {
-                            let surname = r
-                                .authors
-                                .first()?
-                                .split([',', ' '])
-                                .next()?
-                                .trim()
-                                .to_lowercase();
-                            if surname.len() >= 2 {
-                                Some((r.index, surname, r.year.clone()))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    let intel = DocumentIntelligence::analyze(&doc, &author_year_idx);
-                    let fig_targets: Vec<(String, usize, NormalizedRect)> = figures
-                        .iter()
-                        .map(|f| (f.id.clone(), f.page_index, f.rect))
-                        .collect();
-                    let fig_thumbs: HashMap<String, Arc<RenderImage>> =
-                        crop_figure_thumbnails_batch(&doc.bytes, &fig_targets, 2.0)
-                            .into_iter()
-                            .map(|(k, img)| (k, downscale_figure_render_image(img)))
-                            .collect();
-                    let reading_figures: Vec<ReadingFigureAsset> = figures
-                        .iter()
-                        .map(|f| ReadingFigureAsset {
-                            label: f.id.clone(),
-                            kind: f.kind.clone(),
-                            number: f.number,
-                            page_index: f.page_index,
-                            caption: f.caption.clone(),
-                            image: fig_thumbs.get(&f.id).cloned(),
-                        })
-                        .collect();
-                    let prebuilt_reading = build_reading_doc_model_off_thread(
-                        title_for_load.clone(),
-                        Arc::clone(&doc),
-                        reading_figures,
-                        intel.links_by_page.clone(),
-                        layout_cache,
-                    );
                     #[cfg(not(target_arch = "wasm32"))]
                     let stored_annotations_bg: Option<Vec<serde_json::Value>> =
                         bg_ann_target.and_then(|(db_path, att_key)| {
@@ -2382,153 +2381,337 @@ impl ReaderView {
                         let _ = bg_ann_target;
                         None
                     };
-                    Ok((
-                        doc,
-                        refs,
-                        figures,
-                        cited_by,
-                        intel,
-                        fig_thumbs,
-                        prebuilt_reading,
-                        stored_annotations_bg,
-                    ))
+                    Ok((doc, stored_annotations_bg))
                 })
                 .await;
 
-            let _ = this.update(cx, |view, cx| match loaded {
-                Ok((
-                    doc,
-                    mut refs,
-                    figures,
-                    mut cited_by,
-                    intel,
-                    fig_thumbs,
-                    prebuilt_reading,
-                    stored_annotations_bg,
-                )) => {
-                    view.pdf_password_required = false;
-                    view.pdf_password_error = None;
-                    view.needs_password_focus = false;
-                    view.pdf_password_input
-                        .update(cx, |inp, cx| inp.set_text("", cx));
+            let _ = this.update(cx, |view, cx| {
+                if view.doc_generation != load_gen {
+                    return;
+                }
+                match phase1 {
+                    Ok((doc, stored_annotations_bg)) => {
+                        view.pdf_password_required = false;
+                        view.pdf_password_error = None;
+                        view.needs_password_focus = false;
+                        view.pdf_password_input
+                            .update(cx, |inp, cx| inp.set_text("", cx));
 
-                    let old_fig_thumbs: Vec<Arc<RenderImage>> =
-                        view.figure_thumbs.drain().map(|(_, img)| img).collect();
-                    let old_reading_figs: Vec<Arc<RenderImage>> = view
-                        .reading_figures_cache
-                        .drain(..)
-                        .filter_map(|f| f.image)
-                        .collect();
-                    view.reading_figures_key = (0, 0, 0);
-                    view.figure_thumbs = fig_thumbs;
-                    for img in old_fig_thumbs.into_iter().chain(old_reading_figs) {
-                        view.enqueue_gpu_drop(img);
-                    }
-
-                    let cur_sig = {
-                        let st = view.state.read(cx);
-                        (st.items.as_ptr() as usize, st.items.len())
-                    };
-                    if cur_sig != items_sig {
-                        let fresh_hints = view.snapshot_library_match_hints(cx);
-                        match_references_with_hints(&mut refs, &fresh_hints);
-                        match_cited_by_with_hints(&mut cited_by, &fresh_hints);
-                    }
-                    view.last_matched_items_sig = Some(cur_sig);
-                    view.doc_analysis = ReaderDocumentAnalysis {
-                        references: refs,
-                        cited_by,
-                        figures,
-                    };
-                    view.doc_intel = intel;
-                    let stored_annotations = stored_annotations_bg.unwrap_or_else(|| {
-                        view.state
-                            .read(cx)
-                            .reader_annotations(&view.attachment_key)
-                            .unwrap_or_default()
-                    });
-                    view.annotations = view.annotation_store.load(
-                        &doc.annotations,
-                        &stored_annotations,
-                        &doc.page_dims,
-                    );
-                    view.next_user_ann_id = view
-                        .annotations
-                        .iter()
-                        .filter_map(|annotation| {
-                            ["USER_ANN_", "USER_INK_", "USER_AREA_"]
-                                .iter()
-                                .find_map(|prefix| annotation.id.strip_prefix(prefix))
-                                .and_then(|suffix| suffix.parse::<usize>().ok())
-                        })
-                        .max()
-                        .unwrap_or(0)
-                        .saturating_add(1);
-                    let page_count = doc.page_count();
-                    let saved_order = &view.pending_saved_order;
-                    let mut seen = vec![false; page_count];
-                    let order_is_valid = saved_order.len() == page_count
-                        && saved_order.iter().all(|&page| {
-                            if page >= page_count || seen[page] {
-                                false
-                            } else {
-                                seen[page] = true;
-                                true
-                            }
+                        let stored_annotations = stored_annotations_bg.unwrap_or_else(|| {
+                            view.state
+                                .read(cx)
+                                .reader_annotations(&view.attachment_key)
+                                .unwrap_or_default()
                         });
-                    view.page_order = if order_is_valid {
-                        saved_order.clone()
-                    } else {
-                        (0..page_count).collect()
-                    };
-                    view.page_rotations = view.pending_saved_rotations.iter().copied().collect();
-                    view.last_scroll_y = view.pending_saved_scroll_y.max(0.0);
-                    let doc_ptr = Arc::as_ptr(&doc) as usize;
-                    view.doc = Some(Arc::clone(&doc));
-                    view.doc_generation = view.doc_generation.wrapping_add(1);
-                    view.refresh_tile_doc_registration();
-                    view.find_ui.index = find_results::FindIndex::default();
-                    view.ensure_reading_figures();
-                    view.reading_cache.borrow_mut().install_prebuilt_model(
-                        doc_ptr,
-                        &view.title,
-                        &doc,
-                        &view.reading_figures_cache,
-                        view.doc_intel.links_by_page.as_slice(),
-                        prebuilt_reading,
-                    );
-                    view.reading_tier_a_loading = false;
-                    view.canvas_scroll
-                        .set_offset(point(px(0.), px(-view.last_scroll_y)));
-                    view.loading = false;
-                    let max_p = view.page_order.len().saturating_sub(1);
-                    view.apply_pending_sidebar_tab(cx);
-                    if !view.apply_pending_reader_jump(cx) {
-                        view.current_page = view.pending_restore_page.min(max_p);
-                        if view.current_page > 0 {
-                            view.pending_scroll_target = Some((view.current_page, 0.0));
+                        view.annotations = view.annotation_store.load(
+                            &doc.annotations,
+                            &stored_annotations,
+                            &doc.page_dims,
+                        );
+                        view.next_user_ann_id = view
+                            .annotations
+                            .iter()
+                            .filter_map(|annotation| {
+                                ["USER_ANN_", "USER_INK_", "USER_AREA_"]
+                                    .iter()
+                                    .find_map(|prefix| annotation.id.strip_prefix(prefix))
+                                    .and_then(|suffix| suffix.parse::<usize>().ok())
+                            })
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_add(1);
+                        let phase1_ann_count = view.annotations.len();
+
+                        let page_count = doc.page_count();
+                        let saved_order = &view.pending_saved_order;
+                        let mut seen = vec![false; page_count];
+                        let order_is_valid = saved_order.len() == page_count
+                            && saved_order.iter().all(|&page| {
+                                if page >= page_count || seen[page] {
+                                    false
+                                } else {
+                                    seen[page] = true;
+                                    true
+                                }
+                            });
+                        view.page_order = if order_is_valid {
+                            saved_order.clone()
+                        } else {
+                            (0..page_count).collect()
+                        };
+                        view.page_rotations =
+                            view.pending_saved_rotations.iter().copied().collect();
+                        view.last_scroll_y = view.pending_saved_scroll_y.max(0.0);
+                        view.doc = Some(Arc::clone(&doc));
+                        view.refresh_tile_doc_registration();
+                        view.find_ui.index = find_results::FindIndex::default();
+                        view.canvas_scroll
+                            .set_offset(point(px(0.), px(-view.last_scroll_y)));
+                        view.loading = false;
+                        if open_in_reading_view {
+                            view.reading_tier_a_loading = true;
                         }
-                        if !view.find_query.trim().is_empty() {
-                            let q = view.find_query.clone();
-                            view.run_find(q, cx);
+                        let max_p = view.page_order.len().saturating_sub(1);
+                        view.apply_pending_sidebar_tab(cx);
+                        if !view.apply_pending_reader_jump(cx) {
+                            view.current_page = view.pending_restore_page.min(max_p);
+                            if view.current_page > 0 {
+                                view.pending_scroll_target = Some((view.current_page, 0.0));
+                            }
                         }
+                        zn_ui_theme::telemetry::trace_mark(
+                            "pdf_doc_ready",
+                            &format!("{} {}p", view.attachment_key, page_count),
+                        );
+                        cx.notify();
+
+                        // Phase 2 (background enrichment): word layers, outline, embedded
+                        // annotations, references, figures, document intelligence, figure crops,
+                        // and (only when opening in Reading View) the reflowed reading model.
+                        let title_for_p2 = view.title.clone();
+                        let match_hints = view.snapshot_library_match_hints(cx);
+                        let items_sig = {
+                            let st = view.state.read(cx);
+                            (st.items.as_ptr() as usize, st.items.len())
+                        };
+                        let build_reading = open_in_reading_view || view.reading_view;
+                        let layout_cache_p2 = layout_cache.clone();
+                        let base_doc = Arc::clone(&doc);
+                        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                            let phase2 = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let enriched_doc =
+                                        if base_doc.is_demo || base_doc.is_plugin_document() {
+                                            base_doc
+                                        } else {
+                                            Arc::new(base_doc.enrich_from_header(
+                                                &title_for_p2,
+                                                password_for_p2.as_deref(),
+                                            ))
+                                        };
+                                    let mut refs = extract_references_from_pdf(&enriched_doc);
+                                    let figures = extract_figures_from_pdf(&enriched_doc);
+                                    let mut cited_by = if enriched_doc.is_demo {
+                                        demo_cited_by_for_title(&title_for_p2)
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    match_references_with_hints(&mut refs, &match_hints);
+                                    match_cited_by_with_hints(&mut cited_by, &match_hints);
+                                    let author_year_idx: Vec<(usize, String, Option<String>)> =
+                                        refs.iter()
+                                            .filter_map(|r| {
+                                                let surname = r
+                                                    .authors
+                                                    .first()?
+                                                    .split([',', ' '])
+                                                    .next()?
+                                                    .trim()
+                                                    .to_lowercase();
+                                                if surname.len() >= 2 {
+                                                    Some((r.index, surname, r.year.clone()))
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .collect();
+                                    let intel = DocumentIntelligence::analyze(
+                                        &enriched_doc,
+                                        &author_year_idx,
+                                    );
+                                    let fig_targets: Vec<(String, usize, NormalizedRect)> = figures
+                                        .iter()
+                                        .map(|f| (f.id.clone(), f.page_index, f.rect))
+                                        .collect();
+                                    let fig_thumbs: HashMap<String, Arc<RenderImage>> =
+                                        crop_figure_thumbnails_batch(
+                                            &enriched_doc.bytes,
+                                            &fig_targets,
+                                            2.0,
+                                        )
+                                        .into_iter()
+                                        .map(|(k, img)| (k, downscale_figure_render_image(img)))
+                                        .collect();
+                                    let prebuilt_reading = if build_reading {
+                                        let reading_figures: Vec<ReadingFigureAsset> = figures
+                                            .iter()
+                                            .map(|f| ReadingFigureAsset {
+                                                label: f.id.clone(),
+                                                kind: f.kind.clone(),
+                                                number: f.number,
+                                                page_index: f.page_index,
+                                                caption: f.caption.clone(),
+                                                image: fig_thumbs.get(&f.id).cloned(),
+                                            })
+                                            .collect();
+                                        Some(build_reading_doc_model_off_thread(
+                                            title_for_p2,
+                                            Arc::clone(&enriched_doc),
+                                            reading_figures,
+                                            intel.links_by_page.clone(),
+                                            layout_cache_p2,
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    (
+                                        enriched_doc,
+                                        refs,
+                                        figures,
+                                        cited_by,
+                                        intel,
+                                        fig_thumbs,
+                                        prebuilt_reading,
+                                    )
+                                })
+                                .await;
+
+                            let _ = this.update(cx, |view, cx| {
+                                if view.doc_generation != load_gen {
+                                    return;
+                                }
+                                let (
+                                    enriched_doc,
+                                    mut refs,
+                                    figures,
+                                    mut cited_by,
+                                    intel,
+                                    fig_thumbs,
+                                    prebuilt_reading,
+                                ) = phase2;
+                                let old_fig_thumbs: Vec<Arc<RenderImage>> =
+                                    view.figure_thumbs.drain().map(|(_, img)| img).collect();
+                                let old_reading_figs: Vec<Arc<RenderImage>> = view
+                                    .reading_figures_cache
+                                    .drain(..)
+                                    .filter_map(|f| f.image)
+                                    .collect();
+                                view.reading_figures_key = (0, 0, 0);
+                                view.figure_thumbs = fig_thumbs;
+                                for img in old_fig_thumbs.into_iter().chain(old_reading_figs) {
+                                    view.enqueue_gpu_drop(img);
+                                }
+
+                                let cur_sig = {
+                                    let st = view.state.read(cx);
+                                    (st.items.as_ptr() as usize, st.items.len())
+                                };
+                                if cur_sig != items_sig {
+                                    let fresh_hints = view.snapshot_library_match_hints(cx);
+                                    match_references_with_hints(&mut refs, &fresh_hints);
+                                    match_cited_by_with_hints(&mut cited_by, &fresh_hints);
+                                }
+                                let refs_len = refs.len();
+                                let figs_len = figures.len();
+                                view.last_matched_items_sig = Some(cur_sig);
+                                view.doc_analysis = ReaderDocumentAnalysis {
+                                    references: refs,
+                                    cited_by,
+                                    figures,
+                                };
+                                view.doc_intel = intel;
+
+                                if !enriched_doc.annotations.is_empty()
+                                    && view.annotations.len() == phase1_ann_count
+                                {
+                                    view.annotations = view.annotation_store.load(
+                                        &enriched_doc.annotations,
+                                        &stored_annotations,
+                                        &enriched_doc.page_dims,
+                                    );
+                                    view.next_user_ann_id = view
+                                        .annotations
+                                        .iter()
+                                        .filter_map(|annotation| {
+                                            ["USER_ANN_", "USER_INK_", "USER_AREA_"]
+                                                .iter()
+                                                .find_map(|prefix| {
+                                                    annotation.id.strip_prefix(prefix)
+                                                })
+                                                .and_then(|suffix| suffix.parse::<usize>().ok())
+                                        })
+                                        .max()
+                                        .unwrap_or(0)
+                                        .saturating_add(1);
+                                }
+
+                                // Swap in the enriched document sharing the exact same
+                                // `Arc<Vec<u8>>`, preserving all rendered pages, thumbnails, and
+                                // tile registrations started during Phase 1.
+                                let doc_ptr = Arc::as_ptr(&enriched_doc) as usize;
+                                view.doc = Some(Arc::clone(&enriched_doc));
+                                view.find_ui.index = find_results::FindIndex::default();
+                                view.ensure_reading_figures();
+                                if let Some(prebuilt) = prebuilt_reading {
+                                    view.reading_cache.borrow_mut().install_prebuilt_model(
+                                        doc_ptr,
+                                        &view.title,
+                                        &enriched_doc,
+                                        &view.reading_figures_cache,
+                                        view.doc_intel.links_by_page.as_slice(),
+                                        prebuilt,
+                                    );
+                                }
+                                view.reading_tier_a_loading = false;
+                                if !view.find_query.trim().is_empty() {
+                                    let target_page = view.current_page;
+                                    let q = view.find_query.clone();
+                                    view.run_find(q, cx);
+                                    if target_page > 0 {
+                                        if let Some((m_idx, m)) = view
+                                            .find_matches
+                                            .iter()
+                                            .enumerate()
+                                            .find(|(_, m)| m.page == target_page)
+                                        {
+                                            let page = m.page;
+                                            let y_frac = m
+                                                .rects
+                                                .first()
+                                                .map(|r| (r.y - 0.18).clamp(0.0, 0.85))
+                                                .unwrap_or(0.0);
+                                            view.active_match_idx = m_idx;
+                                            view.find_ui.results_scroll.scroll_to_item(
+                                                m_idx,
+                                                gpui::ScrollStrategy::Nearest,
+                                            );
+                                            view.go_to_page_at(page, y_frac, cx);
+                                        } else {
+                                            view.go_to_page(target_page, cx);
+                                        }
+                                    }
+                                }
+                                view.analysis_ready = true;
+                                zn_ui_theme::telemetry::trace_mark(
+                                    "pdf_analysis_ready",
+                                    &format!(
+                                        "{} {}r {}f",
+                                        view.attachment_key, refs_len, figs_len
+                                    ),
+                                );
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     }
-                    cx.notify();
-                }
-                Err(PdfLoadError::Unreadable(message)) => {
-                    view.loading = false;
-                    view.load_error = Some(message);
-                    cx.notify();
-                }
-                Err(err) => {
-                    apply_pdf_load_error_state(
-                        err,
-                        &mut view.loading,
-                        &mut view.pdf_password_required,
-                        &mut view.pdf_password_error,
-                        &mut view.needs_password_focus,
-                    );
-                    cx.notify();
+                    Err(PdfLoadError::Unreadable(message)) => {
+                        view.loading = false;
+                        view.analysis_ready = true;
+                        view.load_error = Some(message);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        apply_pdf_load_error_state(
+                            err,
+                            &mut view.loading,
+                            &mut view.pdf_password_required,
+                            &mut view.pdf_password_error,
+                            &mut view.needs_password_focus,
+                        );
+                        view.analysis_ready = true;
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -2877,8 +3060,38 @@ impl ReaderView {
         self.last_canvas_appearance = self.appearance;
     }
 
+    /// Trim distant off-screen page bitmaps when switching away from a still-open PDF tab while
+    /// keeping the currently visible spread (`visible_page_range ± 1`, up to
+    /// `MAX_INACTIVE_WARM_PAGES`) warm so returning paints immediately with zero blank flash.
+    pub fn trim_inactive_tab_caches(&mut self) {
+        self.persist_session();
+        let visible_window = self.visible_raw_page_window();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.render_queue.clear();
+        }
+        self.pending_pages.retain(|k| {
+            page_distance_from_window(k.page, visible_window) <= INACTIVE_WARM_PAGE_RADIUS
+        });
+        self.thumb_queue.clear_generation();
+        let app = self.appearance;
+        let base_rot = self.rotation;
+        let page_rotations = &self.page_rotations;
+        trim_page_caches_with_limits(
+            &mut self.rendered_pages,
+            &mut self.stale_page_cache,
+            &mut self.pending_gpu_drops,
+            visible_window,
+            None,
+            app,
+            |page| (base_rot + page_rotations.get(&page).copied().unwrap_or(0)) % 360,
+            INACTIVE_WARM_PAGE_RADIUS,
+            MAX_INACTIVE_WARM_PAGES,
+        );
+    }
+
     /// Release full-resolution rendered page bitmaps and clear in-flight page render tracking
-    /// when this tab is inactive or under memory pressure, keeping parsed document data,
+    /// when this tab is closed or under memory pressure, keeping parsed document data,
     /// `ReadingViewCache`, thumbnails, outline, and annotations intact.
     pub fn evict_inactive_caches(&mut self) {
         self.persist_session();
@@ -5926,7 +6139,7 @@ impl ReaderView {
     /// Test hook: true once the document, its references and in-text citations are analysed.
     #[doc(hidden)]
     pub fn is_ready_for_test(&self) -> bool {
-        self.doc.is_some() && !self.loading
+        self.doc.is_some() && !self.loading && self.analysis_ready
     }
 
     /// Test hook: behaves exactly like hovering citation `c_idx` on `page`.
@@ -6677,6 +6890,13 @@ impl ReaderView {
         }
         if let Some(stale) = self.stale_page_cache.remove(&key.page) {
             self.enqueue_gpu_drop(stale);
+        }
+        if !self.first_page_traced {
+            self.first_page_traced = true;
+            zn_ui_theme::telemetry::trace_mark(
+                "pdf_first_page_ready",
+                &format!("{} p{}", self.attachment_key, key.page),
+            );
         }
         self.trim_page_cache();
     }
@@ -10193,6 +10413,12 @@ impl ReaderView {
         }
         let show_inline_sidebar = !is_narrow_vp && self.sidebar_open;
         let show_overlay_sidebar = is_narrow_vp && self.narrow_sidebar_open;
+        if ((show_inline_sidebar || show_overlay_sidebar)
+            && matches!(self.sidebar_tab, SidebarTab::References | SidebarTab::CitedBy))
+            || self.active_popover.is_some()
+        {
+            self.ensure_refs_matched_to_library(cx);
+        }
 
         let dpr = window.scale_factor().clamp(1.0, 2.5);
         let eff_zoom = self.effective_zoom(vp_w, vp_h);
@@ -10815,6 +11041,53 @@ mod tests {
         assert!(pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &far_stale)));
         assert!(!pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &imgs[10])));
         assert!(!pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &imgs[20])));
+    }
+
+    #[test]
+    fn trim_inactive_tab_caches_keeps_visible_spread_warm() {
+        let mut rendered_pages: HashMap<RenderKey, Arc<RenderImage>> = HashMap::new();
+        let mut stale_page_cache: HashMap<usize, Arc<RenderImage>> = HashMap::new();
+        let mut pending_gpu_drops: Vec<Arc<RenderImage>> = Vec::new();
+
+        let mut imgs: Vec<Arc<RenderImage>> = Vec::new();
+        for p in 0..10 {
+            let img = make_test_render_image(4, 4);
+            rendered_pages.insert(
+                RenderKey {
+                    page: p,
+                    scale_x100: 150,
+                    rotation: 0,
+                    appearance: PageAppearance::Normal,
+                },
+                Arc::clone(&img),
+            );
+            imgs.push(img);
+        }
+        let far_stale = make_test_render_image(3, 3);
+        stale_page_cache.insert(9, Arc::clone(&far_stale));
+
+        trim_page_caches_with_limits(
+            &mut rendered_pages,
+            &mut stale_page_cache,
+            &mut pending_gpu_drops,
+            (4, 5),
+            None,
+            PageAppearance::Normal,
+            |_| 0,
+            INACTIVE_WARM_PAGE_RADIUS,
+            MAX_INACTIVE_WARM_PAGES,
+        );
+
+        assert!(rendered_pages.len() <= MAX_INACTIVE_WARM_PAGES);
+        assert!(rendered_pages.keys().any(|k| k.page == 4));
+        assert!(rendered_pages.keys().any(|k| k.page == 5));
+        assert!(!rendered_pages.keys().any(|k| k.page == 0));
+        assert!(!rendered_pages.keys().any(|k| k.page == 9));
+        assert!(!stale_page_cache.contains_key(&9));
+        assert!(pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &imgs[0])));
+        assert!(pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &imgs[9])));
+        assert!(!pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &imgs[4])));
+        assert!(!pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &imgs[5])));
     }
 
     #[test]

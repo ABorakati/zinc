@@ -340,6 +340,101 @@ fn resolve_password<'a>(bytes: &Arc<Vec<u8>>, explicit: Option<&'a str>) -> Opti
     }
 }
 
+const MAX_PARSED_PDF_CACHE: usize = 12;
+
+struct ParsedPdfEntry {
+    ptr: usize,
+    weak: Weak<Vec<u8>>,
+    password: Option<String>,
+    pdf: Arc<Pdf>,
+}
+
+impl ParsedPdfEntry {
+    fn matches(&self, bytes: &Arc<Vec<u8>>, password: Option<&str>) -> bool {
+        self.ptr == Arc::as_ptr(bytes) as usize
+            && self.password.as_deref() == password
+            && self.weak.upgrade().is_some_and(|b| Arc::ptr_eq(&b, bytes))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parsed_pdf_cache() -> &'static Mutex<Vec<ParsedPdfEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<ParsedPdfEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_PARSED_PDF_CACHE)))
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static PARSED_PDF_CACHE: std::cell::RefCell<Vec<ParsedPdfEntry>> =
+        std::cell::RefCell::new(Vec::with_capacity(MAX_PARSED_PDF_CACHE));
+}
+
+fn normalize_pw(password: Option<&str>) -> Option<&str> {
+    password.filter(|p| !p.is_empty())
+}
+
+fn store_parsed_pdf(bytes: &Arc<Vec<u8>>, password: Option<&str>, pdf: Arc<Pdf>) {
+    let pw = normalize_pw(password);
+    let entry = ParsedPdfEntry {
+        ptr: Arc::as_ptr(bytes) as usize,
+        weak: Arc::downgrade(bytes),
+        password: pw.map(str::to_owned),
+        pdf,
+    };
+    let update = |cache: &mut Vec<ParsedPdfEntry>| {
+        cache.retain(|e| e.weak.strong_count() > 0 && !e.matches(bytes, pw));
+        cache.push(entry);
+        while cache.len() > MAX_PARSED_PDF_CACHE {
+            cache.remove(0);
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(mut cache) = parsed_pdf_cache().lock() {
+        update(&mut cache);
+    }
+    #[cfg(target_arch = "wasm32")]
+    PARSED_PDF_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            update(&mut cache);
+        }
+    });
+}
+
+fn lookup_parsed_pdf(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Option<Arc<Pdf>> {
+    let pw = normalize_pw(password);
+    let find = |cache: &mut Vec<ParsedPdfEntry>| {
+        let pos = cache.iter().position(|e| e.matches(bytes, pw))?;
+        let entry = cache.remove(pos);
+        let pdf = Arc::clone(&entry.pdf);
+        cache.push(entry);
+        Some(pdf)
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut cache = parsed_pdf_cache().lock().ok()?;
+        find(&mut cache)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        PARSED_PDF_CACHE.with(|cell| {
+            let mut cache = cell.try_borrow_mut().ok()?;
+            find(&mut cache)
+        })
+    }
+}
+
+fn get_or_parse_pdf(
+    bytes: &Arc<Vec<u8>>,
+    password: Option<&str>,
+) -> Result<Arc<Pdf>, LoadPdfError> {
+    if let Some(cached) = lookup_parsed_pdf(bytes, password) {
+        return Ok(cached);
+    }
+    let parsed = Arc::new(parse_pdf(Arc::clone(bytes), password)?);
+    store_parsed_pdf(bytes, password, Arc::clone(&parsed));
+    Ok(parsed)
+}
+
 /// Register raw PDF bytes under `key_or_path` (for example `"mem://demo-article.pdf"`) so
 /// [`PdfDocumentData::load`] can open the document directly from memory without filesystem access.
 pub fn register_memory_pdf(key_or_path: impl Into<String>, bytes: Vec<u8>) {
@@ -398,7 +493,7 @@ impl PdfDocumentData {
         }
         let password = resolve_password(&self.bytes, None).map(Cow::into_owned);
         let parsed = match catch_unwind(AssertUnwindSafe(|| {
-            parse_pdf(Arc::clone(&self.bytes), password.as_deref())
+            get_or_parse_pdf(&self.bytes, password.as_deref())
         })) {
             Ok(Ok(pdf)) => pdf,
             _ => return Vec::new(),
@@ -657,6 +752,187 @@ impl PdfDocumentData {
             outline,
             annotations,
         })
+    }
+
+    /// Fast Phase-1 PDF open: reads bytes, parses the xref/page tree once (caching `Arc<Pdf>`
+    /// for immediate page rasterization), and returns page dimensions and a lightweight page
+    /// outline without extracting text layers, embedded annotations, or document intelligence.
+    pub(crate) fn try_load_header(
+        file_path: Option<&str>,
+        title: &str,
+        password: Option<&str>,
+    ) -> Result<Self, PdfLoadError> {
+        if let Some(path) = file_path {
+            let raw = if let Some(mem) = lookup_memory_pdf(path) {
+                mem
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    std::fs::read(path).map_err(|e| {
+                        PdfLoadError::Other(format!("Could not read PDF file: {e}"))
+                    })?
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    return Err(PdfLoadError::Other(
+                        "PDF file is not available in browser memory.".to_owned(),
+                    ));
+                }
+            };
+            let bytes = Arc::new(raw);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(opened) = crate::plugin_pages::claim_for_reader(&bytes) {
+                return match opened {
+                    Ok(session) => Ok(Self::from_plugin_session(bytes, session, false, title)),
+                    Err(err) => Err(PdfLoadError::Unreadable(err.to_string())),
+                };
+            }
+            let parsed = match catch_unwind(AssertUnwindSafe(|| {
+                get_or_parse_pdf(&bytes, password)
+            })) {
+                Ok(Ok(pdf)) => pdf,
+                Ok(Err(err)) => return Err(map_load_pdf_error(err, password)),
+                Err(_) => {
+                    return Err(PdfLoadError::Other(
+                        "Unable to open this PDF file due to an internal parser error.".to_owned(),
+                    ));
+                }
+            };
+            let pages = parsed.pages();
+            if pages.is_empty() {
+                return Err(PdfLoadError::Other(
+                    "This PDF file contains no readable pages.".to_owned(),
+                ));
+            }
+            register_pdf_password(&bytes, password);
+            let page_dims: Vec<(f32, f32)> = pages
+                .iter()
+                .map(|p| {
+                    let (w, h) = p.render_dimensions();
+                    (
+                        if w.is_finite() && w > 1.0 { w } else { 612.0 },
+                        if h.is_finite() && h > 1.0 { h } else { 792.0 },
+                    )
+                })
+                .collect();
+            let page_count = page_dims.len();
+            let outline = fallback_outline(page_count, title);
+            return Ok(Self {
+                bytes,
+                is_demo: false,
+                page_dims,
+                page_words: vec![Vec::new(); page_count],
+                page_texts: vec![String::new(); page_count],
+                outline,
+                annotations: Vec::new(),
+            });
+        }
+        Ok(Self::build_demo(title))
+    }
+
+    /// Phase-2 enrichment over an already-opened [`Self::try_load_header`] document: reuses the
+    /// same `Arc<Vec<u8>>` and cached `Arc<Pdf>` to extract word layers (up to
+    /// [`OPEN_WORD_PAGES`]), real bookmarks/outline, and embedded PDF annotations.
+    pub(crate) fn enrich_from_header(&self, title: &str, password: Option<&str>) -> Self {
+        let bytes = Arc::clone(&self.bytes);
+        let page_dims = self.page_dims.clone();
+        let page_count = page_dims.len();
+        let resolved_pw = resolve_password(&bytes, password).map(Cow::into_owned);
+        let has_password = resolved_pw.is_some();
+
+        let parsed = match catch_unwind(AssertUnwindSafe(|| {
+            get_or_parse_pdf(&bytes, resolved_pw.as_deref())
+        })) {
+            Ok(Ok(pdf)) => pdf,
+            _ => {
+                return Self {
+                    bytes,
+                    is_demo: self.is_demo,
+                    page_dims,
+                    page_words: self.page_words.clone(),
+                    page_texts: self.page_texts.clone(),
+                    outline: self.outline.clone(),
+                    annotations: self.annotations.clone(),
+                };
+            }
+        };
+        let pages = parsed.pages();
+
+        let mut page_words = Vec::with_capacity(page_count);
+        let mut page_texts = Vec::with_capacity(page_count);
+        let mut interp_cache = InterpreterCache::new();
+        for (idx, page) in pages.iter().enumerate() {
+            if idx < OPEN_WORD_PAGES {
+                let words = match catch_unwind(AssertUnwindSafe(|| {
+                    extract_page_words(page, &interp_cache)
+                })) {
+                    Ok(w) => w,
+                    Err(_) => {
+                        interp_cache = InterpreterCache::new();
+                        Vec::new()
+                    }
+                };
+                let plain = words_to_plain_text(&words);
+                page_words.push(words);
+                page_texts.push(plain);
+            } else {
+                page_words.push(Vec::new());
+                page_texts.push(String::new());
+            }
+        }
+        page_words.resize(page_count, Vec::new());
+        page_texts.resize(page_count, String::new());
+
+        if page_texts.iter().all(|t| t.trim().is_empty()) && !page_texts.is_empty() {
+            let mut fallback_text = None;
+            if !has_password {
+                if let Ok(extracted) =
+                    zn_pdf::pdf_hayro::extract_pdf_text(&bytes, Some(64), Some(200_000))
+                {
+                    if !extracted.text.trim().is_empty() {
+                        fallback_text = Some(extracted.text);
+                    }
+                }
+            }
+            if fallback_text.is_none() {
+                let unlocked = extract_fallback_text_from_pdf(&parsed, 64, 200_000);
+                if !unlocked.trim().is_empty() {
+                    fallback_text = Some(unlocked);
+                }
+            }
+            if let Some(text) = fallback_text {
+                page_texts[0] = text;
+            }
+        }
+
+        let mut outline = catch_unwind(AssertUnwindSafe(|| extract_outline(&parsed)))
+            .unwrap_or_default();
+        if outline.is_empty() {
+            outline = fallback_outline(page_dims.len(), title);
+        }
+
+        let imported = if has_password {
+            Vec::new()
+        } else {
+            catch_unwind(AssertUnwindSafe(|| zn_pdf_annot::read_pdf_annotations(&bytes)))
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        };
+        let annotations = imported
+            .into_iter()
+            .map(|ann| convert_pdf_annotation(ann, &page_dims, &page_words))
+            .collect();
+
+        Self {
+            bytes,
+            is_demo: self.is_demo,
+            page_dims,
+            page_words,
+            page_texts,
+            outline,
+            annotations,
+        }
     }
 
     /// A document whose pages a plugin draws ([`crate::plugin_pages`]): page sizes, the words of
@@ -991,7 +1267,7 @@ impl PdfDocumentData {
         let bytes = Arc::clone(&self.bytes);
         let password = self.password();
         catch_unwind(AssertUnwindSafe(move || {
-            let Ok(pdf) = parse_pdf(bytes, password.as_deref()) else {
+            let Ok(pdf) = get_or_parse_pdf(&bytes, password.as_deref()) else {
                 return vec![Vec::new(); page_count];
             };
             extract_native_pdf_links(&pdf, page_count)
@@ -1027,49 +1303,45 @@ fn with_vello_resources<R>(f: impl FnOnce(&mut Resources) -> R) -> R {
     })
 }
 
-/// Shared single-page BGRA8 rasterizer over any zero-copy [`PdfData`] backing
-/// (`Arc<Vec<u8>>` or `Arc<memmap2::Mmap>`), using GPU `vello` compute shaders by default
-/// with automatic seamless fallback to `hayro_render` (`vello_cpu` SIMD), and applying
-/// perceptual Oklab photo-preserving Dark Mode / Sepia at paint & whole-image classification time.
-fn rasterize_pdf_data_page_bgra(
-    data: PdfData,
+/// Render one page from an already-parsed [`Pdf`] into BGRA8 pixels, using GPU `vello`
+/// compute shaders when initialized and enabled, or falling straight back to `hayro_render`
+/// (`vello_cpu` SIMD) without stalling or recording an unused GPU display list.
+fn rasterize_parsed_pdf_page_bgra(
+    pdf: &Pdf,
     page_index: usize,
     scale: f32,
     rotation: u16,
     appearance: PageAppearance,
-    password: Option<&str>,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let password_owned = password.map(str::to_owned);
-    catch_unwind(AssertUnwindSafe(move || {
-        let pdf = Pdf::new_with_password(data, password_owned.as_deref().unwrap_or("")).ok()?;
-        let pages = pdf.pages();
-        let page = pages.get(page_index)?;
-        let (pw, ph) = page.render_dimensions();
-        let rot = rotation % 360;
-        let (bw, bh) = if rot % 180 == 0 { (pw, ph) } else { (ph, pw) };
-        let eff_scale = clamp_scale(bw, bh, scale);
-        let fw = ((bw * eff_scale) as u16).max(1) as u32;
-        let fh = ((bh * eff_scale) as u16).max(1) as u32;
+    let pages = pdf.pages();
+    let page = pages.get(page_index)?;
+    let (pw, ph) = page.render_dimensions();
+    let rot = rotation % 360;
+    let (bw, bh) = if rot % 180 == 0 { (pw, ph) } else { (ph, pw) };
+    let eff_scale = clamp_scale(bw, bh, scale);
+    let fw = ((bw * eff_scale) as u16).max(1) as u32;
+    let fh = ((bh * eff_scale) as u16).max(1) as u32;
 
-        let rotm = match rot {
-            90 => Affine::new([0.0, 1.0, -1.0, 0.0, ph as f64, 0.0]),
-            180 => Affine::new([-1.0, 0.0, 0.0, -1.0, pw as f64, ph as f64]),
-            270 => Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, pw as f64]),
-            _ => Affine::IDENTITY,
-        };
-        let transform =
-            Affine::scale(eff_scale as f64) * rotm * page.initial_transform(true).to_kurbo();
+    let rotm = match rot {
+        90 => Affine::new([0.0, 1.0, -1.0, 0.0, ph as f64, 0.0]),
+        180 => Affine::new([-1.0, 0.0, 0.0, -1.0, pw as f64, ph as f64]),
+        270 => Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, pw as f64]),
+        _ => Affine::IDENTITY,
+    };
+    let transform =
+        Affine::scale(eff_scale as f64) * rotm * page.initial_transform(true).to_kurbo();
 
-        let render_theme = appearance.to_render_theme();
-        let hr_cache = crate::hayro_render::RenderCache::new();
-        let interp_settings = InterpreterSettings::default();
-        let hr_settings = crate::hayro_render::RenderSettings::default();
+    let render_theme = appearance.to_render_theme();
+    let hr_cache = crate::hayro_render::RenderCache::new();
+    let interp_settings = InterpreterSettings::default();
+    let hr_settings = crate::hayro_render::RenderSettings::default();
 
-        // 1. Default GPU path (`vello 0.11` + `wgpu 30`) when enabled and not on wasm32:
-        //    record the page DisplayList once; if GPU-compatible, render on the GPU; if the
-        //    hardware/driver declines GPU while the DisplayList itself had no soft masks, replay
-        //    the already-recorded DisplayList on CPU without interpreting the PDF a second time!
-        if crate::gpu_render::is_pdf_gpu_enabled() && fw <= 4096 && fh <= 4096 {
+    // 1. Default GPU path (`vello 0.11` + `wgpu 30`) when enabled AND already initialized off
+    //    the critical path. While the GPU pipeline cache is still warming (or on wasm32 /
+    //    CPU-only devices), trigger background prewarm and go straight to `vello_cpu` SIMD
+    //    without blocking or wasting time recording an unused GPU display list.
+    if crate::gpu_render::is_pdf_gpu_enabled() && fw <= 4096 && fh <= 4096 {
+        if crate::gpu_render::is_pdf_gpu_ready() {
             let dl = crate::hayro_render::record_page_display_list(
                 page,
                 &hr_cache,
@@ -1103,25 +1375,47 @@ fn rasterize_pdf_data_page_bgra(
                 let buf = expand_or_take_bgra(fw, fh, bgra, solid);
                 return Some((fw, fh, buf));
             }
-        }
-
-        // 2. Automatic CPU fallback (`vello_cpu` SIMD with full /SMask & stencil support and
-        //    identical Oklab photo-preserving Dark Mode / Sepia).
-        let buf = crate::hayro_render::render_page_into_bgra(
-            page,
-            &hr_cache,
-            &interp_settings,
-            &hr_settings,
-            fw as u16,
-            fh as u16,
-            transform,
-            render_theme,
-        );
-        if buf.len() == (fw as usize) * (fh as usize) * 4 {
-            Some((fw, fh, buf))
         } else {
-            None
+            crate::gpu_render::prewarm_pdf_gpu_renderer();
         }
+    }
+
+    // 2. Automatic CPU fallback (`vello_cpu` SIMD with full /SMask & stencil support and
+    //    identical Oklab photo-preserving Dark Mode / Sepia).
+    let buf = crate::hayro_render::render_page_into_bgra(
+        page,
+        &hr_cache,
+        &interp_settings,
+        &hr_settings,
+        fw as u16,
+        fh as u16,
+        transform,
+        render_theme,
+    );
+    if buf.len() == (fw as usize) * (fh as usize) * 4 {
+        Some((fw, fh, buf))
+    } else {
+        None
+    }
+}
+
+/// Shared single-page BGRA8 rasterizer over any zero-copy [`PdfData`] backing
+/// (`Arc<Vec<u8>>` or `Arc<memmap2::Mmap>`), using GPU `vello` compute shaders by default
+/// with automatic seamless fallback to `hayro_render` (`vello_cpu` SIMD), and applying
+/// perceptual Oklab photo-preserving Dark Mode / Sepia at paint & whole-image classification time.
+#[cfg(not(target_arch = "wasm32"))]
+fn rasterize_pdf_data_page_bgra(
+    data: PdfData,
+    page_index: usize,
+    scale: f32,
+    rotation: u16,
+    appearance: PageAppearance,
+    password: Option<&str>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let password_owned = password.map(str::to_owned);
+    catch_unwind(AssertUnwindSafe(move || {
+        let pdf = Pdf::new_with_password(data, password_owned.as_deref().unwrap_or("")).ok()?;
+        rasterize_parsed_pdf_page_bgra(&pdf, page_index, scale, rotation, appearance)
     }))
     .ok()
     .flatten()
@@ -1245,11 +1539,7 @@ impl PdfTileBackend {
 
         let render_theme = PageAppearance::from_tile_tag(key.appearance).to_render_theme();
         let recorded = catch_unwind(AssertUnwindSafe(|| {
-            let pdf = Pdf::new_with_password(
-                PdfData::from(bytes),
-                password.as_deref().unwrap_or(""),
-            )
-            .ok()?;
+            let pdf = get_or_parse_pdf(&bytes, password.as_deref()).ok()?;
             let page = pdf.pages().get(key.page_index as usize)?;
             let (pw, ph) = page.render_dimensions();
             let rot = key.rotation % 360;
@@ -1279,7 +1569,9 @@ impl PdfTileBackend {
                 transform,
                 render_theme,
             );
-            let gpu_scene = if dl.gpu_fallback_reason().is_none() {
+            let gpu_scene = if crate::gpu_render::is_pdf_gpu_ready()
+                && dl.gpu_fallback_reason().is_none()
+            {
                 let bg_bgra = render_theme.bg_bgra8();
                 let paper_rgba = [bg_bgra[2], bg_bgra[1], bg_bgra[0], bg_bgra[3]];
                 let default_ink = render_theme.ink([0, 0, 0, 255], false);
@@ -1528,15 +1820,13 @@ pub fn rasterize_page_bgra_with_password(
     }
 
     let resolved_pw = resolve_password(bytes, password).map(Cow::into_owned);
-    let data = PdfData::from(Arc::clone(bytes));
-    rasterize_pdf_data_page_bgra(
-        data,
-        page_index,
-        scale,
-        rotation,
-        appearance,
-        resolved_pw.as_deref(),
-    )
+    let bytes = Arc::clone(bytes);
+    catch_unwind(AssertUnwindSafe(move || {
+        let pdf = get_or_parse_pdf(&bytes, resolved_pw.as_deref()).ok()?;
+        rasterize_parsed_pdf_page_bgra(&pdf, page_index, scale, rotation, appearance)
+    }))
+    .ok()
+    .flatten()
 }
 
 /// Crop `rect` (top-left normalized `[0, 1]`) with 2% padding from a rendered BGRA8 page bitmap

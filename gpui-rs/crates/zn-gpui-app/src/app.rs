@@ -242,8 +242,9 @@ fn is_epub_attachment(content_type: &str, file_path: Option<&str>) -> bool {
 pub type CloseRequest = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 
 /// Maximum number of inactive, still-open PDF tabs kept warm in memory (parsed PDF +
-/// `DocumentIntelligence` + `ReadingViewCache`, with page bitmaps evicted) for instant tab switches.
-const MAX_INACTIVE_PDF_LRU: usize = 3;
+/// `DocumentIntelligence` + `ReadingViewCache` + currently visible page bitmaps) for instant
+/// tab switches.
+const MAX_INACTIVE_PDF_LRU: usize = 8;
 
 pub struct ZincApp {
     state: Entity<AppState>,
@@ -256,10 +257,11 @@ pub struct ZincApp {
     settings_view: Entity<SettingsView>,
     overlay_host: Entity<OverlayHostView>,
     reader_views: HashMap<String, Entity<ReaderView>>,
-    /// 3-entry LRU of inactive open PDF tabs (MRU at back) whose heavy page bitmaps are evicted
-    /// while parsed PDF / `DocumentIntelligence` / `ReadingViewCache` stay warm across tab switches.
+    /// LRU of inactive open PDF tabs (MRU at back) whose distant off-screen page bitmaps are
+    /// trimmed while the currently visible page spread, parsed PDF, `DocumentIntelligence`, and
+    /// `ReadingViewCache` stay warm across tab switches.
     inactive_reader_lru: Vec<(String, Entity<ReaderView>)>,
-    /// Inactive LRU views that need their evicted page bitmaps dropped from the GPU atlas on next render.
+    /// Inactive LRU views that need their trimmed distant page bitmaps dropped from the GPU atlas on next render.
     evicted_reader_views: Vec<Entity<ReaderView>>,
     retired_reader_views: Vec<Entity<ReaderView>>,
     web_views: HashMap<String, Entity<WebTabView>>,
@@ -1148,10 +1150,11 @@ impl ZincApp {
             });
         }
 
-        // Keep up to `MAX_INACTIVE_PDF_LRU` (3) recently visited, still-open PDF tabs warm across
-        // tab switches: evict only their heavy page bitmaps (`evict_inactive_caches`), keeping
-        // parsed `Arc<PdfDocumentData>`, `DocumentIntelligence`, and `ReadingViewCache` intact so
-        // returning to a PDF tab is instant. Closed tabs are removed and fully released.
+        // Keep up to `MAX_INACTIVE_PDF_LRU` (8) recently visited, still-open PDF tabs warm across
+        // tab switches: trim only distant off-screen page bitmaps (`trim_inactive_tab_caches`),
+        // keeping the currently visible spread, parsed `Arc<PdfDocumentData>`,
+        // `DocumentIntelligence`, and `ReadingViewCache` intact so returning to a PDF tab paints
+        // immediately with zero blank flash. Closed tabs are removed and fully released.
         let open_pdf_ids: HashSet<String> = tabs
             .iter()
             .filter(|t| !open_web_ids.contains(&t.id) && !open_image_ids.contains(&t.id))
@@ -1180,7 +1183,7 @@ impl ZincApp {
         for retired_id in retired_ids {
             if let Some(rv) = self.reader_views.remove(&retired_id) {
                 if open_pdf_ids.contains(&retired_id) {
-                    rv.update(cx, |v, _cx| v.evict_inactive_caches());
+                    rv.update(cx, |v, _cx| v.trim_inactive_tab_caches());
                     self.evicted_reader_views.push(rv.clone());
                     self.inactive_reader_lru.retain(|(id, _)| id != &retired_id);
                     self.inactive_reader_lru.push((retired_id, rv));
@@ -1202,8 +1205,13 @@ impl ZincApp {
                     .position(|(id, _)| id == active_id)
                 {
                     let (id, rv) = self.inactive_reader_lru.remove(pos);
+                    zn_ui_theme::telemetry::trace_mark("pdf_tab_switch", &format!("warm {id}"));
                     self.reader_views.insert(id, rv);
                 } else if let Some(tab) = tabs.into_iter().find(|t| t.id == active_id) {
+                    zn_ui_theme::telemetry::trace_mark(
+                        "pdf_tab_switch",
+                        &format!("cold {}", tab.id),
+                    );
                     let st = state.clone();
                     let id = tab.id.clone();
                     let title = tab.title.clone();

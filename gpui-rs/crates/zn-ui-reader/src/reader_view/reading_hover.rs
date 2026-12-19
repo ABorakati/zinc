@@ -804,7 +804,7 @@ impl ReaderView {
             _ => (None, Vec::new(), Vec::new(), None),
         };
         ReadingViewProbe {
-            ready: self.doc.is_some() && !self.loading,
+            ready: self.doc.is_some() && !self.loading && self.analysis_ready,
             reading_view: self.reading_view,
             references: self
                 .doc_analysis
